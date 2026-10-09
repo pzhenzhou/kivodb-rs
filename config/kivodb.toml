@@ -1,0 +1,62 @@
+# Priority: KIVODB_ environment > this file > built-in defaults.
+# All values below match built-in defaults. Unspecified fields retain defaults.
+# Set s3.bucket here or through KIVODB_S3__BUCKET before loading.
+# KIVODB_ENV defaults to dev and cannot be set in TOML.
+# Production requires an explicit wal.dir on a persistent volume.
+# Byte sizes are integers; durations use strings such as "200us", "30s", "1m".
+format_version = 1
+
+[s3]
+bucket = ""
+prefix = "kivodb/"
+region = ""
+endpoint = ""
+force_path_style = false
+
+[catalog]
+io_timeout = "5s"
+operation_timeout = "30s"
+receipt_ttl = "24h"
+drop_retention = "24h"
+max_snapshot_bytes = 16777216
+restore_concurrency = 4
+
+[checkpoint]
+publish = true
+base_bloom = true
+interval = "1m"
+trigger_bytes = 67108864
+workers = 1
+directory = "./data/checkpoints"
+memory_bytes = 16777216
+temp_bytes = 33554432
+max_rows = 32768
+rows_per_file = 8192
+max_files = 4
+
+[wal]
+dir = "./data/wal"
+segment_bytes = 268435456
+max_record_bytes = 8388608
+max_group_bytes = 16777216
+max_group_records = 128
+max_mutations = 65536
+max_buffer_bytes = 67108864
+max_decode_bytes = 67108864
+max_disk_bytes = 8589934592
+high_watermark_percent = 80
+recycle_files_per_log = 2
+max_open_logs = 32
+sync_concurrency = 4
+
+[write]
+max_rps = 0
+maintenance_bytes = 335544320
+prepare_workers = 2
+commit_workers = 2
+wal_workers = 2
+index_workers = 1
+index_workspace_bytes = 65536
+queue_capacity = 1024
+pending_capacity = 128
+group_delay = "200us"

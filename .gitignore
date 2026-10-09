@@ -1,0 +1,74 @@
+# macOS
+**/*.DS_Store
+
+tmp/
+# IDE & Editor Configuration
+## Visual Studio Code
+.vscode/*
+!.vscode/*.example
+.devcontainer/
+
+## JetBrains IDEs
+.idea/
+*.iml
+.fleet/
+
+## Other Editors & Tools
+.gitpod.yml
+cmake-build-debug/
+/cmake-build-wsl_profile/
+
+## Rust - Compilation Artifacts
+.cargo/
+src/**/target
+src/**/target_tarpaulin
+target/
+target-bisector-*/
+
+## Rust - Generated Code (Protocol Buffers)
+src/proto/
+src/prost/src/*.rs
+src/prost/src/sim/*.rs
+!src/prost/src/lib.rs
+!src/prost/src/id.rs
+!src/prost/src/imp.rs
+**/file_descriptor_set.bin
+
+## Rust - Build Outputs & Binaries
+*.exe
+*.app
+build/
+
+## Rust - Compiler & Build Tools
+rustc-ice-*
+rustc-ice-*.txt
+
+# IDE Metadata & Code Analysis
+**/srcy-tags.vi
+**/tags
+
+# Logs & Traces
+src/log/
+log/
+*.log
+.trace
+dhat-heap.json
+
+# Test Generated Files & Outputs
+ft.txt
+.sqlsmith/
+src/tests/regress/output/*
+src/tests/sync_point/slt/e2e_test
+e2e_test/generated/*
+!e2e_test/generated/README.md
+scale-test.tar.zst
+simulation-it-test.tar.zst
+*.slt*.temp
+
+# Development Tools
+.direnv/
+book/
+
+# Code agent temporary files
+docs/superpowers
+.context/

@@ -1,0 +1,33 @@
+[package]
+name = "kivodb-rs"
+version = "0.1.0"
+edition = "2024"
+build = "src/engine/wal/build.rs"
+
+[lib]
+name = "kivodb"
+path = "src/engine/lib.rs"
+
+[[bin]]
+name = "kivodb"
+path = "src/cmd/main.rs"
+
+[dependencies]
+arrow-array = { version = "=59.3.0", default-features = false }
+arrow-schema = { version = "=59.3.0", default-features = false }
+arrow-ipc = { version = "=59.3.0", default-features = false }
+crc32c = "0.6"
+protobuf = "=2.28.0"
+raft-engine = { version = "=0.4.2", default-features = false }
+config = { version = "0.15", default-features = false, features = ["toml"] }
+humantime-serde = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+url = "2"
+
+[build-dependencies]
+protobuf-codegen-pure = "=2.28.0"
+
+[dev-dependencies]
+tempfile = "3"

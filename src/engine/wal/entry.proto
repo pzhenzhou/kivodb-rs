@@ -1,0 +1,6 @@
+syntax = "proto3";
+
+message KivoWalEntry {
+  uint64 index = 1;
+  bytes record = 2;
+}
