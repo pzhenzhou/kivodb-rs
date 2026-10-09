@@ -29,8 +29,8 @@ use crate::common::config::WalConfig;
 /// ```no_run
 /// use kivodb::common::config::WalConfig;
 /// use kivodb::wal::{
-///     AppendGroup, DurableReceipt, RecoveryBaseline, RecoveryReader, RecoverySummary,
-///     SchemaDefinition, WalStorage,
+///     AppendGroup, DecidedRecord, DurableReceipt, RecoveryBaseline, RecoveryReader,
+///     RecoverySummary, SchemaDefinition, WalStorage,
 /// };
 ///
 /// fn create_and_write<S: WalStorage>(
@@ -50,16 +50,19 @@ use crate::common::config::WalConfig;
 ///     Ok(receipt)
 /// }
 ///
-/// fn recover<S: WalStorage>(
+/// fn recover<S: WalStorage, T>(
 ///     store: &S,
 ///     baseline: RecoveryBaseline,
+///     state: &mut T,
+///     mut apply: impl FnMut(&mut T, DecidedRecord) -> Result<(), Box<dyn std::error::Error>>,
+///     finish_replay: impl FnOnce(&mut T) -> Result<(), Box<dyn std::error::Error>>,
 /// ) -> Result<RecoverySummary, Box<dyn std::error::Error>> {
 ///     let mut reader = store.recover(baseline)?;
 ///     while let Some(record) = reader.next()? {
-///         // A caller can retain owned records or apply them to private state.
-///         drop(record);
+///         apply(state, record)?;
 ///     }
-///     Ok(reader.summary().ok_or("recovery did not finish")?.clone())
+///     finish_replay(state)?;
+///     Ok(store.finish_recovery(reader)?)
 /// }
 /// ```
 pub trait WalStorage: Send + Sync {
@@ -83,8 +86,8 @@ pub trait WalStorage: Send + Sync {
     /// Open initialized storage and verify its database identity.
     ///
     /// Takes ownership of configuration and the expected database ID. Existing
-    /// histories require complete recovery before append. Never initialize a
-    /// missing directory implicitly.
+    /// histories require complete replay and explicit confirmation before append.
+    /// Never initialize a missing directory implicitly.
     ///
     /// # Errors
     ///
@@ -131,12 +134,15 @@ pub trait WalStorage: Send + Sync {
     /// Stop service after this fatal durability failure.
     fn append_group(&self, group: AppendGroup) -> Result<DurableReceipt, AppendError>;
 
-    /// Start sequential recovery after a caller-validated checkpoint.
+    /// Start logical record replay after a caller-validated checkpoint.
+    ///
+    /// Backend physical recovery already ran during open.
     ///
     /// Takes ownership of the baseline and fixes the readable end for the
     /// history. Only one reader can exist for a history in NeedsRecovery.
-    /// Successful EOF makes that history ready for append. WAL does not load S3
-    /// objects or publish Engine state.
+    /// Successful EOF completes WAL reading only. Append remains disabled until
+    /// finish_recovery confirms the caller's replay. WAL does not load S3 objects
+    /// or publish Engine state.
     ///
     /// # Errors
     ///
@@ -144,6 +150,25 @@ pub trait WalStorage: Send + Sync {
     /// match storage. Returns Conflict for an active reader or a ready history.
     /// RecoveryFailed, Failed, and Closed reject the call in their respective states.
     fn recover(&self, baseline: RecoveryBaseline) -> Result<Self::Reader, WalError>;
+
+    /// Confirm the caller's completed replay and enable append for that history.
+    ///
+    /// Consumes the reader on success or failure. It must belong to this store
+    /// instance and its active recovery session, and must have reached successful
+    /// EOF. Success installs the recovered schema references and returns the WAL
+    /// read statistics. It performs no persistent write.
+    ///
+    /// The caller confirms that it applied all delivered records and completed
+    /// replay. WAL cannot verify Engine state. This is not an atomic transaction
+    /// with Engine publication; Engine still owns service admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns Conflict for a foreign instance, an inactive session, or missing
+    /// EOF. Returns RecoveryFailed for a failed reader, or Failed/Closed for store
+    /// state. Dropping a rejected, unconfirmed reader abandons only its own active
+    /// session and permits replay again. A failed history remains RecoveryFailed.
+    fn finish_recovery(&self, reader: Self::Reader) -> Result<RecoverySummary, WalError>;
 
     /// Stop new operations and release backend resources and the directory lock.
     ///
@@ -159,9 +184,12 @@ pub trait WalStorage: Send + Sync {
     /// it logs preallocation-truncation errors and panics on fsync failure.
     fn close(&self) -> Result<(), WalError>;
 
-    /// Request logical reclamation within an installed checkpoint and consumer floor.
+    /// Request logical reclamation through a caller-authorized safe revision.
     ///
-    /// The caller owns authorization. Both tokens must identify the same history.
+    /// Engine computes the boundary from installed checkpoint coverage and all
+    /// required consumers. An implementation must validate local identity, durable
+    /// coverage, monotonic reclamation, and exclusion from recovery sessions.
+    /// Repeated or older boundaries must be idempotent when implemented.
     /// The default returns Unsupported without reading or changing storage.
     fn reclaim(&self, _boundary: ReclaimBoundary) -> Result<ReclaimReport, WalError> {
         Err(WalError::Unsupported {
@@ -191,15 +219,17 @@ pub trait WalStorage: Send + Sync {
 /// An owned cursor over a fixed recovery range `(checkpoint, readable_end]`.
 ///
 /// The cursor can move between threads, but reading requires exclusive access.
-/// Dropping an unfinished reader returns its history to NeedsRecovery. A failed
-/// reader leaves the history in RecoveryFailed until the store is reopened.
+/// Dropping an unconfirmed reader returns its active session to NeedsRecovery,
+/// even after EOF. A failed reader leaves the history in RecoveryFailed until
+/// the store is reopened.
 /// An idle cursor must not keep the backend or directory lock alive after close.
 pub trait RecoveryReader: Send {
     /// Read and validate the next complete record in revision order.
     ///
     /// Each output owns its metadata and Arrow references. The caller can retain
-    /// records across calls. Return None only after successful complete recovery.
-    /// Subsequent calls return None while the store remains open.
+    /// records across calls. Return None only after validating the complete WAL
+    /// range. EOF does not confirm Engine replay or enable append. Subsequent
+    /// calls return None while the store and recovery session remain active.
     ///
     /// # Errors
     ///
@@ -207,10 +237,10 @@ pub trait RecoveryReader: Send {
     /// Subsequent calls return RecoveryFailed. Calls after store close return Closed.
     fn next(&mut self) -> Result<Option<DecidedRecord>, WalError>;
 
-    /// Borrow the completed recovery summary without performing I/O.
+    /// Borrow successful WAL read statistics without performing I/O.
     ///
     /// Return None before successful EOF, including after failure. A completed
     /// summary remains available after store close. This method does not advance
-    /// recovery or release the caller's records.
+    /// recovery, confirm Engine replay, enable append, or release caller records.
     fn summary(&self) -> Option<&RecoverySummary>;
 }

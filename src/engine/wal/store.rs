@@ -40,13 +40,18 @@ struct HistoryMetadata {
     last_revision: u64,
     reclaimed_through: u64,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum HistoryState {
     NeedsRecovery,
-    Recovering,
+    Recovering(Arc<()>),
     Ready,
     RecoveryFailed,
 }
+impl HistoryState {
+    fn owns_session(&self, session: &Arc<()>) -> bool {
+        matches!(self, Self::Recovering(active) if Arc::ptr_eq(active, session))
+    }
+}
+
 struct History {
     group: u64,
     metadata: HistoryMetadata,
@@ -115,6 +120,9 @@ pub struct WalRecoveryReader {
     schemas: HashMap<u64, SchemaDefinition>,
     failed: bool,
     summary: Option<RecoverySummary>,
+    // Private allocation identity binds this cursor to one recovery attempt.
+    session: Arc<()>,
+    confirmed: bool,
 }
 
 struct Operation<'a> {
@@ -663,7 +671,8 @@ impl WalStorage for WalStore {
                 return Err(invalid("conflicting baseline schemas"));
             }
         }
-        history.state = HistoryState::Recovering;
+        let session = Arc::new(());
+        history.state = HistoryState::Recovering(session.clone());
         Ok(WalRecoveryReader {
             shared: Arc::downgrade(&self.shared),
             identity: id,
@@ -673,7 +682,46 @@ impl WalStorage for WalStore {
             schemas,
             failed: false,
             summary: None,
+            session,
+            confirmed: false,
         })
+    }
+
+    fn finish_recovery(&self, mut reader: Self::Reader) -> Result<RecoverySummary, WalError> {
+        // Validate the owner before acquiring any operation lease. A rejected
+        // cursor is dropped against its own store, never under this store's lease.
+        if !Weak::ptr_eq(&reader.shared, &Arc::downgrade(&self.shared)) {
+            return Err(WalError::Conflict {
+                reason: "recovery reader belongs to another store instance".into(),
+            });
+        }
+        let mut operation = self.shared.enter()?;
+        let history = operation
+            .resources()
+            .histories
+            .get_mut(&reader.identity)
+            .ok_or_else(|| WalError::HistoryNotFound {
+                identity: reader.identity.clone(),
+            })?;
+        if reader.failed {
+            return Err(WalError::RecoveryFailed {
+                identity: reader.identity.clone(),
+            });
+        }
+        if !history.state.owns_session(&reader.session) {
+            return Err(WalError::Conflict {
+                reason: "recovery session is no longer active".into(),
+            });
+        }
+        let summary = reader.summary.take().ok_or_else(|| WalError::Conflict {
+            reason: "recovery reader has not reached successful EOF".into(),
+        })?;
+        history.schemas = std::mem::take(&mut reader.schemas);
+        history.state = HistoryState::Ready;
+        reader.confirmed = true;
+        // On every return path the local lease drops before the reader parameter.
+        // Its Drop may need a fresh lease to abandon an unconfirmed session.
+        Ok(summary)
     }
 
     fn close(&self) -> Result<(), WalError> {
@@ -739,16 +787,19 @@ impl RecoveryReader for WalRecoveryReader {
                 identity: self.identity.clone(),
             });
         }
-        if self.summary.is_some() {
-            return Ok(None);
-        }
         let history = r
             .histories
             .get_mut(&self.identity)
             .expect("reader owns an existing history");
+        if !history.state.owns_session(&self.session) {
+            return Err(WalError::Conflict {
+                reason: "recovery session is no longer active".into(),
+            });
+        }
+        if self.summary.is_some() {
+            return Ok(None);
+        }
         if self.delivered == self.end {
-            history.schemas = std::mem::take(&mut self.schemas);
-            history.state = HistoryState::Ready;
             self.summary = Some(RecoverySummary {
                 identity: self.identity.clone(),
                 checkpoint_revision: self.checkpoint,
@@ -801,12 +852,13 @@ impl RecoveryReader for WalRecoveryReader {
 }
 impl Drop for WalRecoveryReader {
     fn drop(&mut self) {
-        if self.summary.is_some() || self.failed {
+        if self.confirmed || self.failed {
             return;
         }
         if let Some(shared) = self.shared.upgrade()
             && let Ok(mut operation) = shared.enter()
             && let Some(history) = operation.resources().histories.get_mut(&self.identity)
+            && history.state.owns_session(&self.session)
         {
             history.state = HistoryState::NeedsRecovery;
         }
@@ -855,6 +907,7 @@ mod tests {
         let mut reader = store.recover(baseline(0)).unwrap();
         assert_eq!(reader.next().unwrap().unwrap(), result_only(1, 1));
         assert!(reader.next().unwrap().is_none());
+        store.finish_recovery(reader).unwrap();
         append(&store, vec![result_only(2, 1)]).unwrap();
         store.close().unwrap();
     }
@@ -899,7 +952,10 @@ mod tests {
             reader.next(),
             Err(WalError::RecoveryFailed { .. })
         ));
-        drop(reader);
+        assert!(matches!(
+            store.finish_recovery(reader),
+            Err(WalError::RecoveryFailed { .. })
+        ));
         assert!(matches!(
             store.recover(baseline(0)),
             Err(WalError::RecoveryFailed { .. })
@@ -963,5 +1019,103 @@ mod tests {
         assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
         assert!(results.iter().any(|r| matches!(r, Err(AppendError::Rejected { source }) if matches!(**source, WalError::RevisionMismatch { .. }))));
         store.close().unwrap();
+    }
+    #[test]
+    fn stale_session_cannot_confirm_or_abandon_current_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(&directory);
+        let store = WalStore::initialize(config.clone(), "db".into()).unwrap();
+        store.create_history(identity(), definition(1)).unwrap();
+        append(&store, fixtures()).unwrap();
+        store.close().unwrap();
+        let store = WalStore::open(config, "db".into()).unwrap();
+        let mut stale = store.recover(baseline(0)).unwrap();
+        while stale.next().unwrap().is_some() {}
+        // Inject a superseded session to verify the private token guard. Public
+        // readers cannot be cloned or superseded while they remain active.
+        store
+            .shared
+            .enter()
+            .unwrap()
+            .resources()
+            .histories
+            .get_mut(&identity())
+            .unwrap()
+            .state = HistoryState::NeedsRecovery;
+        let mut current = store.recover(baseline(0)).unwrap();
+        assert!(matches!(stale.next(), Err(WalError::Conflict { .. })));
+        assert!(matches!(
+            store.finish_recovery(stale),
+            Err(WalError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.recover(baseline(0)),
+            Err(WalError::Conflict { .. })
+        ));
+        while current.next().unwrap().is_some() {}
+        store.finish_recovery(current).unwrap();
+        append(&store, vec![result_only(4, 2)]).unwrap();
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn failed_store_rejects_confirmation_even_after_eof() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(&directory);
+        let store = WalStore::initialize(config.clone(), "db".into()).unwrap();
+        store.create_history(identity(), definition(1)).unwrap();
+        store.close().unwrap();
+        let store = WalStore::open(config, "db".into()).unwrap();
+        let mut reader = store.recover(baseline(0)).unwrap();
+        assert!(reader.next().unwrap().is_none());
+        let other = LogIdentity {
+            table_id: "other".into(),
+            history_epoch: "other-history".into(),
+        };
+        store.create_history(other.clone(), definition(1)).unwrap();
+        store.shared.enter().unwrap().resources().fail_after_write = true;
+        assert!(matches!(
+            store.append_group(AppendGroup {
+                identity: other,
+                records: vec![result_only(1, 1)]
+            }),
+            Err(AppendError::OutcomeUnknown { .. })
+        ));
+        assert!(matches!(
+            store.finish_recovery(reader),
+            Err(WalError::Failed)
+        ));
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn closing_store_rejects_confirmation_without_waiting_for_idle_reader() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(&directory);
+        let store = WalStore::initialize(config.clone(), "db".into()).unwrap();
+        store.create_history(identity(), definition(1)).unwrap();
+        store.close().unwrap();
+        let store = Arc::new(WalStore::open(config.clone(), "db".into()).unwrap());
+        let mut reader = store.recover(baseline(0)).unwrap();
+        assert!(reader.next().unwrap().is_none());
+        let active = store.shared.enter().unwrap();
+        let closer = {
+            let store = store.clone();
+            std::thread::spawn(move || store.close())
+        };
+        let mut gate = store.shared.gate.lock().unwrap();
+        while gate.state == State::Open {
+            gate = store.shared.changed.wait(gate).unwrap();
+        }
+        drop(gate);
+        // Both confirmation and the consumed reader's Drop must respect Closing.
+        assert!(matches!(
+            store.finish_recovery(reader),
+            Err(WalError::Closed)
+        ));
+        drop(active);
+        closer.join().unwrap().unwrap();
+        let reopened = WalStore::open(config, "db".into()).unwrap();
+        reopened.close().unwrap();
     }
 }

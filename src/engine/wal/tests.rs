@@ -236,16 +236,17 @@ fn local_workflow_restart_recover_and_append() {
     assert_eq!(recovered, records);
     assert_eq!(reader.summary().unwrap().replayed_records, 3);
     assert!(reader.next().unwrap().is_none());
+    let summary = store.finish_recovery(reader).unwrap();
+    assert_eq!(summary.recovered_revision, 3);
     append(&store, vec![result_only(4, 2)]).unwrap();
     store.close().unwrap();
-    assert!(matches!(reader.next(), Err(WalError::Closed)));
-    assert_eq!(reader.summary().unwrap().recovered_revision, 3);
     // Arrow data remains owned by the caller after both store and reader close.
     assert_eq!(recovered, records);
     let store = WalStore::open(config, "database".into()).unwrap();
     let mut reader = store.recover(baseline(4)).unwrap();
     assert!(reader.next().unwrap().is_none());
     assert_eq!(reader.summary().unwrap().replayed_records, 0);
+    store.finish_recovery(reader).unwrap();
     append(&store, vec![result_only(5, 2)]).unwrap();
     store.close().unwrap();
 }
@@ -280,6 +281,7 @@ fn checkpoint_and_incomplete_recovery_gate() {
     assert!(append(&store, vec![result_only(4, 2)]).is_err());
     assert!(reader.next().unwrap().is_none());
     assert_eq!(reader.summary().unwrap().replayed_records, 2);
+    store.finish_recovery(reader).unwrap();
     append(&store, vec![result_only(4, 2)]).unwrap();
     store.close().unwrap();
 }
@@ -329,8 +331,7 @@ fn lifecycle_identity_exclusion_and_reserved_operations() {
     let token = baseline(0).checkpoint;
     assert!(matches!(
         store.reclaim(ReclaimBoundary {
-            checkpoint: token.clone(),
-            consumer_floor: token
+            safe_through: token
         }),
         Err(WalError::Unsupported { .. })
     ));
@@ -356,6 +357,7 @@ fn lifecycle_identity_exclusion_and_reserved_operations() {
     let store = WalStore::open(config, "db".into()).unwrap();
     let mut reader = store.recover(baseline(0)).unwrap();
     assert!(reader.next().unwrap().is_none());
+    store.finish_recovery(reader).unwrap();
     append(&store, vec![result_only(1, 1)]).unwrap();
     store.close().unwrap();
 }
@@ -453,4 +455,148 @@ fn codec_rejects_unknown_formats_and_incomplete_ipc_with_valid_crc() {
         codec::encode(&identity(), &record, &tight),
         Err(WalError::ResourceExhausted { .. })
     ));
+}
+
+fn reopened_fixture() -> (tempfile::TempDir, WalStore) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = config(&directory);
+    let store = WalStore::initialize(config.clone(), "db".into()).unwrap();
+    store.create_history(identity(), definition(1)).unwrap();
+    append(&store, fixtures()).unwrap();
+    store.close().unwrap();
+    let store = WalStore::open(config, "db".into()).unwrap();
+    (directory, store)
+}
+
+#[test]
+fn eof_requires_confirmation_including_empty_checkpoint_tail() {
+    for checkpoint in [0, 3] {
+        let (_directory, store) = reopened_fixture();
+        let mut reader = store.recover(baseline(checkpoint)).unwrap();
+        let mut applied = vec![];
+        while let Some(record) = reader.next().unwrap() {
+            applied.push(record);
+        }
+        assert_eq!(applied, fixtures()[checkpoint as usize..]);
+        let summary = reader.summary().unwrap().clone();
+        assert_eq!(summary.replayed_records, 3 - checkpoint);
+        assert!(reader.next().unwrap().is_none());
+        store.create_history(identity(), definition(1)).unwrap();
+        assert!(
+            matches!(append(&store, vec![result_only(4, 2)]), Err(AppendError::Rejected { source }) if matches!(*source, WalError::RecoveryRequired { .. }))
+        );
+        assert!(matches!(
+            store.recover(baseline(checkpoint)),
+            Err(WalError::Conflict { .. })
+        ));
+
+        // The caller can fail during final replay processing, after WAL EOF.
+        // Abandoning that attempt must permit full replay without opening append.
+        drop(reader);
+        assert!(
+            matches!(append(&store, vec![result_only(4, 2)]), Err(AppendError::Rejected { source }) if matches!(*source, WalError::RecoveryRequired { .. }))
+        );
+        let mut reader = store.recover(baseline(checkpoint)).unwrap();
+        while reader.next().unwrap().is_some() {}
+        assert_eq!(store.finish_recovery(reader).unwrap(), summary);
+        assert!(matches!(
+            store.recover(baseline(checkpoint)),
+            Err(WalError::Conflict { .. })
+        ));
+        append(&store, vec![result_only(4, 2)]).unwrap();
+        store.close().unwrap();
+    }
+}
+
+#[test]
+fn premature_confirmation_consumes_reader_and_permits_fresh_replay() {
+    let (_directory, store) = reopened_fixture();
+    for delivered in [0, 1, 3] {
+        let mut reader = store.recover(baseline(0)).unwrap();
+        for _ in 0..delivered {
+            assert!(reader.next().unwrap().is_some());
+        }
+        // Reading the last record is not the EOF step, even for the exact range.
+        assert!(matches!(
+            store.finish_recovery(reader),
+            Err(WalError::Conflict { .. })
+        ));
+        assert!(
+            matches!(append(&store, vec![result_only(4, 2)]), Err(AppendError::Rejected { source }) if matches!(*source, WalError::RecoveryRequired { .. }))
+        );
+    }
+    let reader = store.recover(baseline(3)).unwrap();
+    assert!(matches!(
+        store.finish_recovery(reader),
+        Err(WalError::Conflict { .. })
+    ));
+    let mut reader = store.recover(baseline(0)).unwrap();
+    while reader.next().unwrap().is_some() {}
+    store.finish_recovery(reader).unwrap();
+    append(&store, vec![result_only(4, 2)]).unwrap();
+    store.close().unwrap();
+}
+
+#[test]
+fn foreign_store_confirmation_does_not_change_target_session() {
+    // Both stores deliberately have the same database and history identities.
+    let (_first_directory, first) = reopened_fixture();
+    let (_second_directory, second) = reopened_fixture();
+    let mut first_reader = first.recover(baseline(0)).unwrap();
+    let mut second_reader = second.recover(baseline(0)).unwrap();
+    while first_reader.next().unwrap().is_some() {}
+    assert!(matches!(
+        second.finish_recovery(first_reader),
+        Err(WalError::Conflict { .. })
+    ));
+    assert!(matches!(
+        second.recover(baseline(0)),
+        Err(WalError::Conflict { .. })
+    ));
+    assert!(
+        matches!(append(&second, vec![result_only(4, 2)]), Err(AppendError::Rejected { source }) if matches!(*source, WalError::RecoveryRequired { .. }))
+    );
+    while second_reader.next().unwrap().is_some() {}
+    second.finish_recovery(second_reader).unwrap();
+    append(&second, vec![result_only(4, 2)]).unwrap();
+    let mut first_reader = first.recover(baseline(0)).unwrap();
+    while first_reader.next().unwrap().is_some() {}
+    first.finish_recovery(first_reader).unwrap();
+    append(&first, vec![result_only(4, 2)]).unwrap();
+    first.close().unwrap();
+    second.close().unwrap();
+}
+
+#[test]
+fn closed_store_reader_cannot_confirm_after_reopen() {
+    for target_new_instance in [false, true] {
+        let (directory, old_store) = reopened_fixture();
+        let mut old_reader = old_store.recover(baseline(0)).unwrap();
+        while old_reader.next().unwrap().is_some() {}
+        old_store.close().unwrap();
+        assert_eq!(old_reader.summary().unwrap().recovered_revision, 3);
+        assert!(matches!(old_reader.next(), Err(WalError::Closed)));
+        // A cursor at EOF does not retain the directory lock either.
+        let store = WalStore::open(config(&directory), "db".into()).unwrap();
+        let mut reader = store.recover(baseline(0)).unwrap();
+        if target_new_instance {
+            assert!(matches!(
+                store.finish_recovery(old_reader),
+                Err(WalError::Conflict { .. })
+            ));
+        } else {
+            assert!(matches!(
+                old_store.finish_recovery(old_reader),
+                Err(WalError::Closed)
+            ));
+        }
+        assert!(matches!(
+            store.recover(baseline(0)),
+            Err(WalError::Conflict { .. })
+        ));
+        while reader.next().unwrap().is_some() {}
+        store.finish_recovery(reader).unwrap();
+        append(&store, vec![result_only(4, 2)]).unwrap();
+        store.close().unwrap();
+    }
 }

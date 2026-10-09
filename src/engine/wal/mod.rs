@@ -241,8 +241,10 @@ pub struct SchemaSnapshot {
 
 /// Evidence that the reader reached successful EOF for its fixed recovery range.
 ///
-/// No summary is available for an incomplete or failed recovery. An empty tail
-/// has `recovered_revision == checkpoint_revision` and zero replayed records.
+/// No summary is available before successful WAL EOF. These statistics do not
+/// confirm Engine replay or permit append. [`WalStorage::finish_recovery`] returns
+/// them after the caller explicitly confirms replay. An empty tail has
+/// `recovered_revision == checkpoint_revision` and zero replayed records.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoverySummary {
     /// Recovered history.
@@ -255,17 +257,17 @@ pub struct RecoverySummary {
     pub replayed_records: u64,
 }
 
-/// Caller authorization for reclamation, not a request to publish a checkpoint.
+/// Caller authorization for a safe inclusive WAL truncation boundary.
 ///
-/// Both tokens must identify the same history. The caller guarantees confirmed
-/// remote publication and local installation. WAL cannot verify S3 from tokens.
+/// Engine computes this boundary from the confirmed, locally installed checkpoint
+/// and all required consumer retention floors. WAL cannot verify those external
+/// facts. Every later recovery must have a valid checkpoint covering this prefix.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReclaimBoundary {
-    /// Installed checkpoint, including this revision.
-    pub checkpoint: RevisionToken,
-    /// Prefix all required consumers permit WAL to release, inclusive.
-    /// Set this to `checkpoint` when there are no additional consumers.
-    pub consumer_floor: RevisionToken,
+    /// History and inclusive revision that the caller authorizes WAL to release.
+    /// Future reclamation must validate local durable coverage and preserve a
+    /// monotonic reclaimed prefix. Repeating an older boundary is a no-op.
+    pub safe_through: RevisionToken,
 }
 
 /// Logical reclamation result. It does not report physical disk space release.

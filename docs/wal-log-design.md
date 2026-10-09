@@ -153,6 +153,7 @@ pub trait WalStorage: Send + Sync {
 
     fn append_group(&self, group: AppendGroup) -> Result<DurableReceipt, AppendError>;
     fn recover(&self, baseline: RecoveryBaseline) -> Result<Self::Reader, WalError>;
+    fn finish_recovery(&self, reader: Self::Reader) -> Result<RecoverySummary, WalError>;
     fn close(&self) -> Result<(), WalError>;
 
     fn reclaim(&self, boundary: ReclaimBoundary) -> Result<ReclaimReport, WalError>;
@@ -166,8 +167,8 @@ The last three methods have defaults in the source trait. Each default returns `
 - `initialize` accepts only an absent or empty directory. It must not overwrite a nonempty directory left by a failed initialization. It creates the database identity and persists it with synchronization.
 - `open` accepts only an initialized directory. It fails for an absent directory, an empty directory, or an identity mismatch. It does not initialize storage implicitly. It obtains exclusive directory protection before access. This protection is a local lock, not a distributed lease.
 - `create_history` creates a new identity with schema version 1 and revision 0. A retry with the same identity and initial schema succeeds. Different content returns Conflict. It must not overwrite existing logs or reuse a group.
-- After open, each existing history starts in `NeedsRecovery`. Append becomes available only after the reader reaches the complete recovery end. A new history starts in Ready. Engine must also install its private state before it serves requests.
-- A history permits at most one recovery reader. Recovery and writes do not run concurrently for that history. If the caller drops the reader, the history stays in NeedsRecovery. The caller can restart recovery from the same baseline.
+- After open, each existing history starts in `NeedsRecovery`. EOF completes WAL reading only. The caller must apply all delivered records, finish replay, and call `finish_recovery(reader)` before append becomes available. A new history starts in Ready. Engine owns state publication and service admission.
+- A history permits at most one recovery reader. Recovery and writes do not run concurrently for that history. Dropping an unconfirmed reader returns its active session to NeedsRecovery, including after EOF. The caller can restart recovery from the same baseline. A failed reader leaves its history in RecoveryFailed.
 
 ### 3.2 Operation contracts
 
@@ -180,8 +181,9 @@ All storage methods block the calling thread. The caller selects the execution e
 | create_history | Owns an identity and complete initial schema. | Requires an open store. Persists a new group with revision 0 and schema version 1. Same identity and schema are idempotent. | InvalidInput for invalid values; Conflict for different existing content; ResourceExhausted for enforced limits; Failed/Closed for store state. Storage errors can leave the creation outcome uncertain. Close and reopen before resolving such errors. |
 | append_group | Owns a nonempty group and its Arrow references for the call. | Requires a Ready history and consecutive revisions. Returns a receipt only after synchronization. | Rejected before write; OutcomeUnknown after a returned backend write error. A backend fsync failure panics and requires service shutdown. Preserve the source. An uncertain backend mutation fails the store. |
 | recover | Owns the caller-validated baseline and schema snapshots. | Requires an existing history in NeedsRecovery. Captures a fixed end and returns one reader. | HistoryNotFound, IdentityMismatch, InvalidInput, RevisionMismatch, or Corruption for an invalid baseline. Conflict for an active reader or a history already Ready. RecoveryFailed for an already failed history. Failed/Closed for store state. |
+| finish_recovery | Consumes the reader on success or failure. | Requires the same store instance, its active recovery session, and successful EOF. The caller confirms completed replay. Installs schema references, enters Ready, and returns read statistics without a persistent write. | Conflict for a foreign instance, inactive session, or missing EOF; RecoveryFailed for a failed reader; Failed/Closed for store state. Dropping a rejected reader abandons only its own active session. |
 | close | Borrows the store and controls shared lifecycle state. | Rejects new calls, waits for active synchronous calls, releases the backend and directory lock. | Report directory-lock release errors. Backend Drop logs truncation errors and panics on fsync failure. Never reopen admission after close. Close remains available after a returned store failure. |
-| reclaim | Owns ReclaimBoundary with matching history tokens. | Reserved contract: release only the prefix covered by installed checkpoint and consumer permission. | This release always returns Unsupported without changing storage. |
+| reclaim | Owns ReclaimBoundary with one safe revision token. | Reserved contract: Engine authorizes a prefix covered by installed checkpoint and consumer permission. WAL validates local identity, coverage, and exclusion from recovery. | This release always returns Unsupported without changing storage. |
 | retire_history | Owns the history identity. | Reserved contract: the caller owns DDL publication, retention, and retirement authorization. | This release always returns Unsupported without changing storage. |
 | purge | Borrows the store. | Reserved contract: reclaim physical files after logical reclamation permits it. | This release always returns Unsupported without changing storage. |
 
@@ -216,13 +218,17 @@ pub struct RecoverySummary {
 
 `next()` returns `Ok(None)` only after it validates the complete fixed recovery range. An error is not EOF. After an error, the reader enters a failed state. The caller discards the private state from that replay attempt.
 
-`summary()` becomes available only after successful EOF. An empty tail gives `recovered_revision=C`.
+`summary()` becomes available only after successful EOF. An empty tail gives `recovered_revision=C`. The summary reports WAL reading statistics. It does not confirm Engine replay or enable append.
 
 Each output owns its metadata and Arrow references. The caller can retain an output across later `next()` calls. The reader must not keep an unbounded cache of delivered records. Do not invent discarded-byte or segment statistics when the backend does not supply reliable values.
 
 `next()` requires exclusive access to its reader through `&mut self`. It returns one owned record or the original validation/storage error. After a failure, later calls return RecoveryFailed. After successful EOF, later calls return `Ok(None)` while the store remains open. Calls after store close return Closed.
 
-`summary()` borrows immutable local reader state. It performs no I/O and returns None before successful EOF. A completed summary remains available after close. Dropping a reader releases its current resources. An unfinished reader returns its history to NeedsRecovery. A failed reader leaves its history in RecoveryFailed.
+`summary()` borrows immutable local reader state. It performs no I/O and returns None before successful EOF. A completed summary remains available after close. Dropping a reader releases its current resources. An unconfirmed reader returns its active session to NeedsRecovery, including after EOF. A failed reader leaves its history in RecoveryFailed.
+
+`finish_recovery(reader)` consumes the cursor. It verifies the store instance, the active recovery session, and successful EOF. The implementation uses private in-memory session identities. A cursor from a prior open cannot confirm a new instance, even when database and history identities match. An old session cannot reset a replacement session on Drop.
+
+The caller must apply every delivered record and finish replay before confirmation. WAL cannot verify these external facts. Confirmation is not an atomic transaction with Engine state publication. Engine must still install a usable state and control service admission. If confirmation rejects a healthy cursor before EOF, its Drop abandons that attempt. The caller must replay again with a new cursor. Failed histories require reopen.
 
 ### 3.4 State and concurrency contracts
 
@@ -233,7 +239,7 @@ Each output owns its metadata and Arrow references. The caller can retain an out
 | Store Closing | Wait for the same close operation | Backend and lock release -> Closed |
 | Store Closed | Repeated close and local reader summary | No transition back to Open |
 | History NeedsRecovery | Start one recovery reader | recover -> Recovering |
-| History Recovering | Read through its reader | Successful EOF -> Ready; early reader drop -> NeedsRecovery; validation failure -> RecoveryFailed |
+| History Recovering | Read through its reader; confirm after EOF | EOF retains Recovering; finish_recovery -> Ready; unconfirmed reader drop -> NeedsRecovery; validation failure -> RecoveryFailed |
 | History Ready | Append consecutive groups | Remains Ready after successful append or definite rejection |
 | History RecoveryFailed | Diagnostic error reporting and store close | A new open is required before another recovery attempt |
 
@@ -402,10 +408,13 @@ The caller reads CURRENT and the manifest, then validates checkpoint metadata.
   -> The caller calls recover(baseline) for each active history.
   -> The reader reads and validates records with revision > C in sequence.
   -> The caller replays each record into private state.
-  -> After successful replay, the caller installs Engine state and starts service.
+  -> Successful WAL EOF leaves the history in Recovering.
+  -> The caller finishes replay and calls finish_recovery(reader).
+  -> Confirmation enables WAL append for the history.
+  -> Engine installs its usable state and admits requests under its own lifecycle rules.
 ```
 
-There is no Inventory step. Backend open still performs the physical scan needed to build its index. Removing the additional Inventory scan does not let the backend skip all files that contain old entries.
+`open()` performs backend physical recovery. `recover()` reads logical records after the checkpoint; it does not repeat the physical file scan. There is no Inventory step. Backend open still performs the physical scan needed to build its index. Removing the additional Inventory scan does not let the backend skip all files that contain old entries.
 
 The caller supplies a baseline from validated remote publication. It can load metadata first and load base data according to Engine policy. Before service starts, Engine must establish a complete usable base and read view. A checkpoint number alone is insufficient.
 
@@ -419,12 +428,12 @@ For `C=0`, recovery starts with the initial schema stored by create_history. A n
 | --- | --- |
 | C=100 and WAL retains complete revisions 1..120 | Deliver only 101..120. |
 | Remote CURRENT publishes C=120 before local installation or reclamation | Use validated remote revision 120. Skip <=120, regardless of an older local hint. |
-| A crash interrupts the write of 121; backend recovery ends at 120 | Replay through 120. The next writable revision is 121. |
+| A crash interrupts the write of 121; backend recovery ends at 120 | Replay through 120 and confirm recovery. The next writable revision is 121. |
 | 121 is complete on disk, but its response was not delivered | Replay 121 if backend recovery includes it. Do not discard it because the caller lacked a success response. |
 | C=100 and revision 110 is absent, but 111..120 exist | Return Corruption or RevisionMismatch. Do not skip the gap. |
 | The backend returns a complete entry with invalid envelope CRC or IPC | Return an error, even for the last entry. Kivo does not truncate it. |
 | In the first release, C exceeds stored last_revision, or an active history/directory is absent | Fail startup because the baseline or directory is inconsistent. Do not create the history implicitly. |
-| A new history has C=0 and no business entries | Complete empty recovery. Start writes at revision 1. |
+| An existing empty history is reopened with C=0 | Read successful empty EOF and confirm recovery. Start writes at revision 1. |
 
 Future recovery after reclamation must use last_revision, reclaimed_through, and C when `last_index=None`. Entry absence alone cannot establish a valid empty tail. That reclamation path is outside this implementation.
 
@@ -436,7 +445,7 @@ Use the raft-engine `TolerateTailCorruption` recovery mode. Kivo validates logic
 
 Use focused crash tests to check incomplete trailing writes and short writes. These tests do not prove that recovery distinguishes every incomplete suffix from every suffix damaged after confirmation.
 
-This phase does not add an external confirmation boundary. It does not guarantee detection of all missing suffixes. A CRC alone does not prove that the history is complete.
+This phase does not add a separate durable confirmation boundary for physical tail recovery. It does not guarantee detection of all missing suffixes. A CRC alone does not prove that the history is complete.
 
 ## 8. Reclamation, resource release, and close
 
@@ -444,8 +453,7 @@ This phase does not add an external confirmation boundary. It does not guarantee
 
 ```rust
 pub struct ReclaimBoundary {
-    pub checkpoint: RevisionToken,
-    pub consumer_floor: RevisionToken,
+    pub safe_through: RevisionToken,
 }
 
 pub struct ReclaimReport {
@@ -458,13 +466,15 @@ pub struct PurgeReport {
 }
 ```
 
-`consumer_floor` is the highest common revision that all required WAL consumers have completed and permit WAL to release. It includes that revision. With no other consumers, set consumer_floor to checkpoint explicitly. Both tokens must belong to the same history.
+Engine computes a safe revision from the confirmed, locally installed checkpoint and all required consumer retention floors. It supplies that history-bound revision as `safe_through`. WAL does not recompute the external retention policy or maintain a separate checkpoint publication state machine.
 
-The caller guarantees confirmed remote checkpoint publication and local installation. WAL cannot verify S3 state from these tokens alone.
+The caller guarantees checkpoint publication, local installation, and consumer permission. Every later recovery must have access to a valid checkpoint that covers the reclaimed prefix. WAL cannot verify S3 or Engine state from the token.
 
-Future reclamation uses `R=min(checkpoint, consumer_floor)`. A raft-engine Compact command uses index `R+1`. This removes entries with indexes below `R+1`. Use checked addition to prevent overflow.
+A future reclamation implementation must validate the history identity and ensure the requested revision does not exceed local durable coverage. It must exclude conflicting recovery sessions. The persisted reclaimed prefix must never decrease. Repeating the same or an older authorized boundary is an idempotent no-op.
 
-Write reclaimed_through and the Compact command in the same synchronized LogBatch. Report logical reclamation only after success. Repeating the same or an older boundary must be idempotent.
+For `R=safe_through.revision`, a raft-engine Compact command uses index `R+1`. This removes entries with indexes below `R+1`. Use checked addition to prevent overflow.
+
+Write reclaimed_through and the Compact command in the same synchronized LogBatch. Report logical reclamation only after success. Do not use the 0.4.2 `compact_to()` convenience method for this durability contract: it writes without synchronization and logs write errors instead of returning them.
 
 Physical purge is separate from logical compaction. A physical file can contain live entries from other histories. The backend can require a rewrite before it removes that file. Do not delete shared files based on one table's checkpoint. Do not release physical disk budget immediately from the logical byte count removed by compaction. A purge failure does not roll back a confirmed checkpoint.
 
@@ -581,20 +591,20 @@ fn recover<S: WalStorage>(
     while let Some(record) = reader.next()? {
         consume_decided_record(record)?;
     }
-    Ok(reader.summary().ok_or("recovery did not finish")?.clone())
+    finish_replay()?;
+    Ok(store.finish_recovery(reader)?)
 }
 ```
 
 The caller first opens a concrete storage type through `S::open(config, database_id)`. It supplies validated baseline metadata directly. No S3 client, Engine, or async runtime is required by this interface. A database integration validates checkpoint publication before it supplies that baseline.
 
-On failure, release the reader and discard private replay state. Close the store before a new startup attempt. Do not publish a partial recovery result or evaluate business operations again.
+If caller-side replay fails, drop the unconfirmed reader and discard private replay state. A fresh recovery attempt can then read the same history, including when the prior attempt reached EOF. A WAL validation failure leaves the history in RecoveryFailed and requires reopen. Do not publish a partial recovery result or evaluate business operations again.
 
 ### 11.3 Reserved maintenance call
 
 ```rust,ignore
 let boundary = ReclaimBoundary {
-    checkpoint: installed_checkpoint.clone(),
-    consumer_floor: installed_checkpoint,
+    safe_through: engine_authorized_boundary,
 };
 let result = store.reclaim(boundary);
 // The default returns Unsupported without changing storage.
@@ -615,7 +625,7 @@ Add dependencies when an implemented type or flow needs them. Do not create a se
 | Scenario | Minimum checks |
 | --- | --- |
 | Persistence | Write Data, Schema, and result-only records. Close and reopen. Preserve values, identities, metadata, and original results. |
-| Recovery | Skip records through C. Recover the complete range through L, including an empty tail. Append the next revision after successful EOF. |
+| Recovery | Skip records through C. Recover the complete range through L, including an empty tail. EOF must still reject append. Confirm recovery, then append the next revision. |
 | Failures | Reject representative oversized, invalid, or corrupt input. Preserve backend error sources. Report uncertain writes as OutcomeUnknown and stop writes. |
 | Lifecycle | Check identity conflict, repeated history creation, directory exclusion, explicit close, and reopen. |
 
