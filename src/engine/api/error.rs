@@ -1,0 +1,75 @@
+use std::sync::Arc;
+
+use thiserror::Error;
+
+use super::{LogIdentity, OperationId};
+use crate::wal::WalError;
+
+/// Matchable errors shared by admission and accepted-write observation.
+///
+/// Clones preserve source errors so repeated ticket waits report the original
+/// outcome. Classification of WAL failures depends on the call phase; there is
+/// deliberately no blanket conversion from WalError to rejection or uncertainty.
+#[derive(Clone, Debug, Error)]
+pub enum EngineError {
+    /// Request validation failed without a business decision.
+    #[error("invalid engine input: {reason}")]
+    InvalidInput { reason: String },
+    /// Existing authority or a stale precondition conflicts with the request.
+    #[error("engine conflict: {reason}")]
+    Conflict { reason: String },
+    /// Persisted state failed integrity or protocol validation.
+    #[error("engine corruption: {reason}")]
+    Corruption { reason: String },
+    /// A terminal component failure blocks uncovered work or barriers.
+    #[error("{component} failed: {reason}")]
+    ComponentFailed {
+        component: &'static str,
+        reason: String,
+    },
+    /// The requested name/history is unavailable. Old handles never rebind.
+    #[error("table not found")]
+    NotFound,
+    /// The capability is declared but performs no work.
+    #[error("unsupported engine operation: {operation}")]
+    Unsupported { operation: &'static str },
+    /// The instance-wide batch limiter rejected admission without an ID.
+    #[error("Put rate limited")]
+    RateLimited,
+    /// A project-owned queue, counter, or retained resource reached its limit.
+    #[error("engine resource exhausted: {resource}")]
+    ResourceExhausted { resource: &'static str },
+    /// Shutdown prevents new admission. Accepted operations retain their outcome.
+    #[error("engine is closed")]
+    Closed,
+    /// Remote checkpoint completion is unresolved. This blocks uncovered
+    /// barriers, but cannot replace an already successful Put result.
+    #[error("checkpoint publication {publication_id} is unresolved for {identity:?}")]
+    PublicationUnknown {
+        identity: LogIdentity,
+        publication_id: String,
+    },
+    /// Observation cannot establish the accepted operation's original outcome.
+    /// This variant never authorizes automatic submission of a replacement Put.
+    #[error("outcome unknown for {identity:?}, operation {operation}: {cause}")]
+    OutcomeUnknown {
+        identity: LogIdentity,
+        operation: OperationId,
+        #[source]
+        cause: UnknownCause,
+    },
+}
+
+/// The reason an observer cannot establish a completed write result.
+#[derive(Clone, Debug, Error)]
+pub enum UnknownCause {
+    /// The observation deadline expired; accepted work is not canceled.
+    #[error("observation deadline expired")]
+    Deadline,
+    /// The completion owner disappeared before publishing a result.
+    #[error("completion owner ended without an outcome")]
+    CompletionLost,
+    /// A started WAL append could have reached durable storage.
+    #[error("WAL completion is uncertain: {0}")]
+    Wal(#[source] Arc<WalError>),
+}

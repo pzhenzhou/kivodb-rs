@@ -1,0 +1,27 @@
+services:
+  seaweedfs:
+    image: "${SEAWEEDFS_IMAGE:-chrislusf/seaweedfs:4.44}"
+    command: ["mini", "-dir=/data"]
+    environment:
+      AWS_ACCESS_KEY_ID: kivodb-rs-dev
+      AWS_SECRET_ACCESS_KEY: local-test-only
+      S3_BUCKET: kivodb-rs-tests
+    ports:
+      - "127.0.0.1:${KIVODB_E2E_PORT:-18334}:8333"
+    volumes:
+      - seaweedfs-data:/data
+
+  s3-check:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["checks"]
+    environment:
+      KIVODB_E2E_ENDPOINT: http://seaweedfs:8333
+      AWS_ACCESS_KEY_ID: kivodb-rs-dev
+      AWS_SECRET_ACCESS_KEY: local-test-only
+      AWS_REGION: us-east-1
+      KIVODB_E2E_BUCKET: kivodb-rs-tests
+
+volumes:
+  seaweedfs-data:

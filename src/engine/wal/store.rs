@@ -91,6 +91,9 @@ enum State {
 }
 struct Gate {
     state: State,
+    // Entered append calls retain backend lifetime while encoding without a lease.
+    active_appends: usize,
+    failed: bool,
     // None while an admitted call exclusively owns the resources.
     resources: Option<Resources>,
     close_error: Option<Arc<io::Error>>,
@@ -104,7 +107,8 @@ struct Shared {
 /// A synchronous raft-engine WAL with exclusive directory ownership.
 ///
 /// Use [`WalStorage`] for constructors and operations. Calls serialize through
-/// an operation lease. Close stops admission before waiting for that lease.
+/// an operation lease. Append encoding runs before acquiring that lease.
+/// Close seals admission and drains entered calls, including their encoding.
 /// Recovery cursors hold only a weak reference; they cannot retain an open store.
 pub struct WalStore {
     shared: Arc<Shared>,
@@ -129,6 +133,46 @@ struct Operation<'a> {
     shared: &'a Shared,
     resources: Option<Resources>,
 }
+
+/// An entered call may obtain its write lease while Close drains the store.
+/// Prepared bytes alone carry no such admission right.
+struct EnteredAppend<'a> {
+    shared: &'a Shared,
+}
+
+impl EnteredAppend<'_> {
+    fn lease(&self) -> Result<Operation<'_>, WalError> {
+        let mut gate = self.shared.gate.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if gate.failed {
+                return Err(WalError::Failed);
+            }
+            if let Some(resources) = &gate.resources {
+                if resources.failed {
+                    return Err(WalError::Failed);
+                }
+                return Ok(Operation {
+                    shared: self.shared,
+                    resources: gate.resources.take(),
+                });
+            }
+            gate = self
+                .shared
+                .changed
+                .wait(gate)
+                .unwrap_or_else(|p| p.into_inner());
+        }
+    }
+}
+
+impl Drop for EnteredAppend<'_> {
+    fn drop(&mut self) {
+        let mut gate = self.shared.gate.lock().unwrap_or_else(|p| p.into_inner());
+        gate.active_appends -= 1;
+        gate.failed |= std::thread::panicking();
+        self.shared.changed.notify_all();
+    }
+}
 impl Operation<'_> {
     fn resources(&mut self) -> &mut Resources {
         self.resources
@@ -151,11 +195,29 @@ impl Drop for Operation<'_> {
     }
 }
 impl Shared {
+    fn enter_append(&self) -> Result<EnteredAppend<'_>, WalError> {
+        let mut gate = self.gate.lock().unwrap_or_else(|p| p.into_inner());
+        if gate.state != State::Open {
+            return Err(WalError::Closed);
+        }
+        if gate.failed || gate.resources.as_ref().is_some_and(|r| r.failed) {
+            return Err(WalError::Failed);
+        }
+        gate.active_appends = gate
+            .active_appends
+            .checked_add(1)
+            .ok_or_else(|| invalid("active append count overflow"))?;
+        Ok(EnteredAppend { shared: self })
+    }
+
     fn enter(&self) -> Result<Operation<'_>, WalError> {
         let mut gate = self.gate.lock().unwrap_or_else(|p| p.into_inner());
         loop {
             if gate.state != State::Open {
                 return Err(WalError::Closed);
+            }
+            if gate.failed {
+                return Err(WalError::Failed);
             }
             if let Some(resources) = &gate.resources {
                 if resources.failed {
@@ -235,6 +297,71 @@ fn check_indexes(engine: &Backend, history: &History) -> Result<(), WalError> {
         return Err(corrupt("history metadata and backend index range disagree"));
     }
     Ok(())
+}
+
+/// State-dependent checks retained after the original rows have been encoded.
+struct RecordBinding {
+    revision: u64,
+    schema_version: u64,
+    definition: Option<SchemaDefinition>,
+}
+
+/// Checked envelopes retain schema bindings, but do not retain raw input rows.
+/// Construction depends only on immutable input and the store's fixed limits.
+struct PreparedAppend {
+    identity: LogIdentity,
+    bindings: Vec<RecordBinding>,
+    entries: Vec<KivoWalEntry>,
+    encoded_bytes: u64,
+}
+
+impl PreparedAppend {
+    fn new(input: AppendGroup, config: &WalConfig) -> Result<Self, WalError> {
+        codec::identity(&input.identity)?;
+        if input.records.is_empty() {
+            return Err(invalid("empty append group"));
+        }
+        limit(
+            "group records",
+            input.records.len() as u64,
+            config.max_group_records as u64,
+        )?;
+        let mut encoded_bytes = 0u64;
+        let mut wrapped_bytes = 0u64;
+        let mut entries = Vec::with_capacity(input.records.len());
+        let mut bindings = Vec::with_capacity(input.records.len());
+        for record in input.records {
+            let binding = RecordBinding {
+                revision: record.revision,
+                schema_version: record.schema_version,
+                definition: match &record.body {
+                    RecordBody::Schema { definition } => Some(definition.clone()),
+                    RecordBody::Data { .. } => None,
+                },
+            };
+            let bytes = codec::encode_owned(input.identity.clone(), record, config)?;
+            encoded_bytes = encoded_bytes
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| invalid("group byte overflow"))?;
+            limit("group bytes", encoded_bytes, config.max_group_bytes)?;
+            // Protobuf adds at most 16 bytes per entry (tag, index, length).
+            wrapped_bytes = wrapped_bytes
+                .checked_add(bytes.len() as u64 + 16)
+                .ok_or_else(|| invalid("backend byte overflow"))?;
+            limit("backend entry bytes", wrapped_bytes, i32::MAX as u64)?;
+            let mut entry = KivoWalEntry::new();
+            entry.index = binding.revision;
+            entry.record = bytes;
+            entries.push(entry);
+            bindings.push(binding);
+        }
+        Ok(Self {
+            identity: input.identity,
+            bindings,
+            entries,
+            encoded_bytes,
+        })
+    }
 }
 
 impl WalStore {
@@ -422,6 +549,8 @@ impl WalStore {
                 config,
                 gate: Mutex::new(Gate {
                     state: State::Open,
+                    active_appends: 0,
+                    failed: false,
                     resources: Some(Resources {
                         backend: engine,
                         directory_lock,
@@ -436,6 +565,94 @@ impl WalStore {
                 changed: Condvar::new(),
             }),
         })
+    }
+}
+
+impl WalStore {
+    fn append_prepared(
+        &self,
+        entered: &EnteredAppend<'_>,
+        prepared: PreparedAppend,
+    ) -> Result<DurableReceipt, AppendError> {
+        let rejected = |source| AppendError::Rejected {
+            source: Box::new(source),
+        };
+        let mut operation = entered.lease().map_err(rejected)?;
+        let r = operation.resources();
+        let config = &self.shared.config;
+        let prepared = (|| {
+            let history =
+                r.histories
+                    .get(&prepared.identity)
+                    .ok_or_else(|| WalError::HistoryNotFound {
+                        identity: prepared.identity.clone(),
+                    })?;
+            match history.state {
+                HistoryState::Ready => {}
+                HistoryState::RecoveryFailed => {
+                    return Err(WalError::RecoveryFailed {
+                        identity: prepared.identity.clone(),
+                    });
+                }
+                _ => {
+                    return Err(WalError::RecoveryRequired {
+                        identity: prepared.identity.clone(),
+                    });
+                }
+            }
+            let mut schemas = history.schemas.clone();
+            let mut last = history.metadata.last_revision;
+            for record in &prepared.bindings {
+                let expected = last
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("revision overflow"))?;
+                if record.revision != expected {
+                    return Err(WalError::RevisionMismatch {
+                        identity: prepared.identity.clone(),
+                        expected,
+                        actual: record.revision,
+                    });
+                }
+                codec::apply_schema_binding(
+                    &mut schemas,
+                    record.schema_version,
+                    record.definition.as_ref(),
+                )?;
+                last = record.revision;
+            }
+            let mut metadata = history.metadata.clone();
+            metadata.last_revision = last;
+            let mut batch = LogBatch::default();
+            batch
+                .add_entries::<Entries>(history.group, &prepared.entries)
+                .map_err(|e| backend::error("encode entries", e))?;
+            put(&mut batch, history.group, HISTORY, &metadata, config)?;
+            let receipt = DurableReceipt {
+                identity: prepared.identity.clone(),
+                first_revision: prepared.bindings[0].revision,
+                last_revision: last,
+                record_count: prepared.bindings.len(),
+                encoded_bytes: prepared.encoded_bytes,
+            };
+            Ok((batch, metadata, schemas, receipt))
+        })();
+        let (mut batch, metadata, schemas, receipt) = prepared.map_err(rejected)?;
+        if let Err(source) = r.write(&mut batch) {
+            r.failed = true;
+            return Err(AppendError::OutcomeUnknown {
+                identity: receipt.identity,
+                first_revision: receipt.first_revision,
+                last_revision: receipt.last_revision,
+                source: Box::new(source),
+            });
+        }
+        let history = r
+            .histories
+            .get_mut(&receipt.identity)
+            .expect("validated history under exclusive operation");
+        history.metadata = metadata;
+        history.schemas = schemas;
+        Ok(receipt)
     }
 }
 
@@ -519,104 +736,9 @@ impl WalStorage for WalStore {
         let rejected = |source| AppendError::Rejected {
             source: Box::new(source),
         };
-        let mut operation = self.shared.enter().map_err(rejected)?;
-        let r = operation.resources();
-        let config = &self.shared.config;
-        let prepared = (|| {
-            codec::identity(&group.identity)?;
-            if group.records.is_empty() {
-                return Err(invalid("empty append group"));
-            }
-            limit(
-                "group records",
-                group.records.len() as u64,
-                config.max_group_records as u64,
-            )?;
-            let history =
-                r.histories
-                    .get(&group.identity)
-                    .ok_or_else(|| WalError::HistoryNotFound {
-                        identity: group.identity.clone(),
-                    })?;
-            match history.state {
-                HistoryState::Ready => {}
-                HistoryState::RecoveryFailed => {
-                    return Err(WalError::RecoveryFailed {
-                        identity: group.identity.clone(),
-                    });
-                }
-                _ => {
-                    return Err(WalError::RecoveryRequired {
-                        identity: group.identity.clone(),
-                    });
-                }
-            }
-            let mut schemas = history.schemas.clone();
-            let mut last = history.metadata.last_revision;
-            let mut encoded_bytes = 0u64;
-            let mut wrapped_bytes = 0u64;
-            let mut entries = Vec::with_capacity(group.records.len());
-            for record in &group.records {
-                let expected = last
-                    .checked_add(1)
-                    .ok_or_else(|| invalid("revision overflow"))?;
-                if record.revision != expected {
-                    return Err(WalError::RevisionMismatch {
-                        identity: group.identity.clone(),
-                        expected,
-                        actual: record.revision,
-                    });
-                }
-                let bytes = codec::encode(&group.identity, record, config)?;
-                codec::apply_schema(&mut schemas, record)?;
-                encoded_bytes = encoded_bytes
-                    .checked_add(bytes.len() as u64)
-                    .ok_or_else(|| invalid("group byte overflow"))?;
-                limit("group bytes", encoded_bytes, config.max_group_bytes)?;
-                // Protobuf adds at most 16 bytes per entry (tag, index, length).
-                wrapped_bytes = wrapped_bytes
-                    .checked_add(bytes.len() as u64 + 16)
-                    .ok_or_else(|| invalid("backend byte overflow"))?;
-                limit("backend entry bytes", wrapped_bytes, i32::MAX as u64)?;
-                let mut entry = KivoWalEntry::new();
-                entry.index = record.revision;
-                entry.record = bytes;
-                entries.push(entry);
-                last = record.revision;
-            }
-            let mut metadata = history.metadata.clone();
-            metadata.last_revision = last;
-            let mut batch = LogBatch::default();
-            batch
-                .add_entries::<Entries>(history.group, &entries)
-                .map_err(|e| backend::error("encode entries", e))?;
-            put(&mut batch, history.group, HISTORY, &metadata, config)?;
-            let receipt = DurableReceipt {
-                identity: group.identity.clone(),
-                first_revision: group.records[0].revision,
-                last_revision: last,
-                record_count: group.records.len(),
-                encoded_bytes,
-            };
-            Ok((batch, metadata, schemas, receipt))
-        })();
-        let (mut batch, metadata, schemas, receipt) = prepared.map_err(rejected)?;
-        if let Err(source) = r.write(&mut batch) {
-            r.failed = true;
-            return Err(AppendError::OutcomeUnknown {
-                identity: group.identity,
-                first_revision: receipt.first_revision,
-                last_revision: receipt.last_revision,
-                source: Box::new(source),
-            });
-        }
-        let history = r
-            .histories
-            .get_mut(&group.identity)
-            .expect("validated history under exclusive operation");
-        history.metadata = metadata;
-        history.schemas = schemas;
-        Ok(receipt)
+        let entered = self.shared.enter_append().map_err(rejected)?;
+        let prepared = PreparedAppend::new(group, &self.shared.config).map_err(rejected)?;
+        self.append_prepared(&entered, prepared)
     }
 
     fn recover(&self, baseline: RecoveryBaseline) -> Result<Self::Reader, WalError> {
@@ -738,7 +860,7 @@ impl WalStorage for WalStore {
         }
         gate.state = State::Closing;
         self.shared.changed.notify_all();
-        while gate.resources.is_none() {
+        while gate.resources.is_none() || gate.active_appends != 0 {
             gate = self
                 .shared
                 .changed
@@ -814,7 +936,11 @@ impl RecoveryReader for WalRecoveryReader {
                 .backend
                 .get_entry::<Entries>(history.group, revision)
                 .map_err(|e| backend::error("read entry", e))?
-                .ok_or_else(|| corrupt("missing revision in recovery range"))?;
+                .ok_or_else(|| WalError::Corruption {
+                    identity: Some(self.identity.clone()),
+                    revision: Some(revision),
+                    reason: "missing revision in recovery range".into(),
+                })?;
             if entry.index != revision {
                 return Err(WalError::RevisionMismatch {
                     identity: self.identity.clone(),
@@ -868,9 +994,174 @@ impl Drop for WalRecoveryReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wal::ordered_tests::ordered_record;
     use crate::wal::tests::{
         append, baseline, config, definition, fixtures, identity, result_only,
     };
+
+    #[test]
+    fn preparation_progresses_without_write_lease_and_close_drains_entered_call() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(&directory);
+        let store = Arc::new(WalStore::initialize(config.clone(), "db".into()).unwrap());
+        store.create_history(identity(), definition(1)).unwrap();
+        let busy = store.shared.enter().unwrap();
+        let (ready, prepared) = std::sync::mpsc::channel();
+        let writer = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                let entered = store.shared.enter_append().unwrap();
+                let group = PreparedAppend::new(
+                    AppendGroup {
+                        identity: identity(),
+                        records: vec![ordered_record(1, true)],
+                    },
+                    &store.shared.config,
+                )
+                .unwrap();
+                ready.send(group.encoded_bytes).unwrap();
+                store.append_prepared(&entered, group)
+            })
+        };
+        // The exclusive operation is still held. Full IPC/envelope preparation
+        // must finish before that operation releases its write turn.
+        assert!(
+            prepared
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                > 0
+        );
+        let closer = {
+            let store = store.clone();
+            std::thread::spawn(move || store.close())
+        };
+        let mut gate = store.shared.gate.lock().unwrap();
+        while gate.state == State::Open {
+            gate = store.shared.changed.wait(gate).unwrap();
+        }
+        assert_eq!(gate.active_appends, 1);
+        drop(gate);
+        assert!(!closer.is_finished());
+        assert!(matches!(append(&store, vec![result_only(2, 1)]),
+            Err(AppendError::Rejected { source }) if matches!(*source, WalError::Closed)));
+        drop(busy);
+        assert_eq!(writer.join().unwrap().unwrap().last_revision, 1);
+        closer.join().unwrap().unwrap();
+        let reopened = WalStore::open(config, "db".into()).unwrap();
+        let mut reader = reopened.recover(baseline(0)).unwrap();
+        assert_eq!(reader.next().unwrap().unwrap(), ordered_record(1, true));
+        assert!(reader.next().unwrap().is_none());
+        reopened.finish_recovery(reader).unwrap();
+        reopened.close().unwrap();
+    }
+
+    #[test]
+    fn prepared_group_rechecks_revision_before_backend_mutation() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = WalStore::initialize(config(&directory), "db".into()).unwrap();
+        store.create_history(identity(), definition(1)).unwrap();
+        let entered = store.shared.enter_append().unwrap();
+        let prepared = PreparedAppend::new(
+            AppendGroup {
+                identity: identity(),
+                records: vec![ordered_record(1, false)],
+            },
+            &store.shared.config,
+        )
+        .unwrap();
+        append(&store, vec![result_only(1, 1)]).unwrap();
+        assert!(matches!(store.append_prepared(&entered, prepared),
+            Err(AppendError::Rejected { source }) if matches!(*source,
+                WalError::RevisionMismatch { expected: 2, actual: 1, .. })));
+        drop(entered);
+        append(&store, vec![result_only(2, 1)]).unwrap();
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn mixed_envelope_history_recovers_in_order_and_can_continue() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(&directory);
+        let store = WalStore::initialize(config.clone(), "db".into()).unwrap();
+        store.create_history(identity(), definition(1)).unwrap();
+        let records = fixtures();
+        // Seed real raft-engine entries with the historical encoder. This is
+        // test-only storage setup; production append cannot submit raw bytes.
+        {
+            let mut op = store.shared.enter().unwrap();
+            let r = op.resources();
+            let history = r.histories.get_mut(&identity()).unwrap();
+            let entries: Vec<_> = records
+                .iter()
+                .map(|record| {
+                    let mut entry = KivoWalEntry::new();
+                    entry.index = record.revision;
+                    entry.record = codec::encode_v1(&identity(), record, &config).unwrap();
+                    entry
+                })
+                .collect();
+            history.metadata.last_revision = 3;
+            let mut batch = LogBatch::default();
+            batch
+                .add_entries::<Entries>(history.group, &entries)
+                .unwrap();
+            put(
+                &mut batch,
+                history.group,
+                HISTORY,
+                &history.metadata,
+                &config,
+            )
+            .unwrap();
+            backend::write(&r.backend, &mut batch).unwrap();
+        }
+        store.close().unwrap();
+        let store = WalStore::open(config.clone(), "db".into()).unwrap();
+        let mut reader = store.recover(baseline(0)).unwrap();
+        for record in &records {
+            assert_eq!(reader.next().unwrap().as_ref(), Some(record));
+        }
+        assert!(reader.next().unwrap().is_none());
+        store.finish_recovery(reader).unwrap();
+        let mut ordered = ordered_record(4, true);
+        ordered.schema_version = 2;
+        append(&store, vec![ordered.clone()]).unwrap();
+        store.close().unwrap();
+
+        let store = WalStore::open(config, "db".into()).unwrap();
+        let mut reader = store.recover(baseline(0)).unwrap();
+        for record in records.into_iter().chain([ordered]) {
+            assert_eq!(reader.next().unwrap().unwrap(), record);
+        }
+        assert!(reader.next().unwrap().is_none());
+        assert_eq!(store.finish_recovery(reader).unwrap().recovered_revision, 4);
+        append(&store, vec![result_only(5, 2)]).unwrap();
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn unknown_ordered_group_recovers_exact_atomic_records() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(&directory);
+        let store = WalStore::initialize(config.clone(), "db".into()).unwrap();
+        store.create_history(identity(), definition(1)).unwrap();
+        let records = vec![ordered_record(1, false), ordered_record(2, true)];
+        store.shared.enter().unwrap().resources().fail_after_write = true;
+        assert!(matches!(append(&store, records.clone()),
+            Err(AppendError::OutcomeUnknown { identity: id, first_revision: 1, last_revision: 2, .. }) if id == identity()));
+        assert!(matches!(append(&store, vec![result_only(3, 1)]),
+            Err(AppendError::Rejected { source }) if matches!(*source, WalError::Failed)));
+        store.close().unwrap();
+        let store = WalStore::open(config, "db".into()).unwrap();
+        let mut reader = store.recover(baseline(0)).unwrap();
+        for original in records {
+            assert_eq!(reader.next().unwrap().unwrap(), original);
+        }
+        assert!(reader.next().unwrap().is_none());
+        assert_eq!(store.finish_recovery(reader).unwrap().recovered_revision, 2);
+        append(&store, vec![result_only(3, 1)]).unwrap();
+        store.close().unwrap();
+    }
 
     #[test]
     fn unknown_completion_fails_store_and_preserves_original_record() {
@@ -963,6 +1254,47 @@ mod tests {
         assert!(
             matches!(append(&store, vec![result_only(2, 1)]), Err(AppendError::Rejected { source }) if matches!(*source, WalError::RecoveryFailed { .. }))
         );
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn missing_revision_during_replay_fails_without_eof() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(&directory);
+        let store = WalStore::initialize(config.clone(), "db".into()).unwrap();
+        store.create_history(identity(), definition(1)).unwrap();
+        append(&store, fixtures()).unwrap();
+        store.close().unwrap();
+        let store = WalStore::open(config, "db".into()).unwrap();
+        let mut reader = store.recover(baseline(0)).unwrap();
+        assert_eq!(reader.next().unwrap().unwrap(), fixtures()[0]);
+        // Test-only removal after the reader captures its range forces a
+        // missing next entry while revision 3 still exists. This is a logical
+        // read fault, not a physical tail-write simulation or public reclaim.
+        {
+            let mut operation = store.shared.enter().unwrap();
+            let r = operation.resources();
+            let group = r.histories[&identity()].group;
+            let mut batch = LogBatch::default();
+            batch.add_command(group, raft_engine::Command::Compact { index: 3 });
+            backend::write(&r.backend, &mut batch).unwrap();
+            assert!(r.backend.get_entry::<Entries>(group, 2).unwrap().is_none());
+            assert!(r.backend.get_entry::<Entries>(group, 3).unwrap().is_some());
+        }
+        assert!(matches!(reader.next(), Err(WalError::Corruption {
+            identity: Some(id), revision: Some(2), ..
+        }) if id == identity()));
+        assert!(reader.summary().is_none());
+        assert!(matches!(
+            reader.next(),
+            Err(WalError::RecoveryFailed { .. })
+        ));
+        assert!(matches!(
+            store.finish_recovery(reader),
+            Err(WalError::RecoveryFailed { .. })
+        ));
+        assert!(matches!(append(&store, vec![result_only(4, 2)]),
+            Err(AppendError::Rejected { source }) if matches!(*source, WalError::RecoveryFailed { .. })));
         store.close().unwrap();
     }
 

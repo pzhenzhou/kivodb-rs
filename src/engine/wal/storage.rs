@@ -121,6 +121,9 @@ pub trait WalStorage: Send + Sync {
     /// Revisions must continue the durable prefix without duplicates or gaps.
     /// Serialize validation, write, and durable-position updates per history.
     /// Concurrent callers receive no automatic revision reordering.
+    /// New records use envelope v2 and preserve repeated PK mutations in order.
+    /// Encoding precedes the exclusive write lease. Close drains calls that
+    /// entered before it sealed admission, including their encoding work.
     ///
     /// # Errors
     ///

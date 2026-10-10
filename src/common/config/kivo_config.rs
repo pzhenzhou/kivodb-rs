@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::time::Duration;
 
@@ -24,6 +25,7 @@ pub struct KivoConfig {
     pub checkpoint: CheckpointConfig,
     pub wal: WalConfig,
     pub write: WriteConfig,
+    pub dynamic: super::DynamicLimits,
 }
 
 impl Default for KivoConfig {
@@ -36,6 +38,7 @@ impl Default for KivoConfig {
             checkpoint: CheckpointConfig::default(),
             wal: WalConfig::default(),
             write: WriteConfig::default(),
+            dynamic: super::DynamicLimits::default(),
         }
     }
 }
@@ -125,6 +128,8 @@ impl KivoConfig {
         self.checkpoint.validate()?;
         self.wal.validate()?;
         self.write.validate()?;
+        self.dynamic.validate()?;
+        super::MaintenanceLimits::derive(&self.write, &self.checkpoint, &self.dynamic)?;
         ensure(
             self.write.index_workers + self.checkpoint.workers <= 128,
             "write.index_workers and checkpoint.workers exceed the shared maintenance limit",
@@ -478,6 +483,8 @@ impl WalConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WriteConfig {
+    /// Batches per second; zero disables admission limiting. Positive values
+    /// must retain a nonzero nanosecond replenishment interval.
     pub max_rps: u64,
     pub maintenance_bytes: u64,
     pub prepare_workers: usize,
@@ -509,7 +516,19 @@ impl Default for WriteConfig {
 }
 
 impl WriteConfig {
+    /// Derive the batch rate before constructing a limiter. Zero disables it.
+    pub fn batch_rate(&self) -> Result<Option<NonZeroU32>, ConfigError> {
+        ensure(
+            self.max_rps <= 1_000_000_000,
+            "write.max_rps must be zero (disabled) or in 1..=1000000000",
+        )?;
+        let rate = u32::try_from(self.max_rps)
+            .map_err(|_| ConfigError::Message("write.max_rps does not fit u32".into()))?;
+        Ok(NonZeroU32::new(rate))
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.batch_rate()?;
         for (name, workers) in [
             ("prepare_workers", self.prepare_workers),
             ("commit_workers", self.commit_workers),
@@ -597,6 +616,7 @@ mod tests {
                 ("KIVODB_S3__FORCE_PATH_STYLE", "true"),
                 ("KIVODB_CHECKPOINT__INTERVAL", "2m"),
                 ("KIVODB_WRITE__MAX_RPS", "23"),
+                ("KIVODB_DYNAMIC__MAX_NODES", "4096"),
                 ("KIVODB_ENV", "prod"),
                 ("KIVODB_WAL__DIR", "/persistent/wal"),
                 ("UNRELATED", "ignored"),
@@ -609,6 +629,7 @@ mod tests {
         assert_eq!(merged.checkpoint.interval, Duration::from_secs(120));
         assert_eq!(merged.checkpoint.workers, 2);
         assert_eq!(merged.write.max_rps, 23);
+        assert_eq!(merged.dynamic.max_nodes, 4096);
         assert_eq!(
             merged.write.prepare_workers,
             WriteConfig::default().prepare_workers
@@ -641,5 +662,38 @@ mod tests {
             .to_string()
             .contains("explicit wal.dir")
         );
+    }
+
+    #[test]
+    fn write_rate_range_is_checked_before_quota_construction() {
+        for rate in [0, 1, 1_000_000_000] {
+            assert!(
+                WriteConfig {
+                    max_rps: rate,
+                    ..WriteConfig::default()
+                }
+                .validate()
+                .is_ok()
+            );
+        }
+        for rate in [1_000_000_001, u32::MAX as u64, u64::MAX] {
+            assert!(
+                WriteConfig {
+                    max_rps: rate,
+                    ..WriteConfig::default()
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        let config = KivoConfig::load_with_environment(
+            None,
+            env(&[
+                ("KIVODB_S3__BUCKET", "test"),
+                ("KIVODB_WRITE__MAX_RPS", "1000000001"),
+            ]),
+        )
+        .unwrap_err();
+        assert!(config.to_string().contains("write.max_rps"));
     }
 }

@@ -1,0 +1,143 @@
+use std::sync::Arc;
+
+use arrow_array::types::Int8Type;
+use arrow_array::{
+    ArrayRef, BinaryArray, BooleanArray, Decimal128Array, DictionaryArray, Int32Array, Int64Array,
+    NullArray, RecordBatch, StringArray, TimestampMicrosecondArray, UInt64Array,
+};
+use arrow_schema::{Field, Schema};
+use serde_json::json;
+
+use super::*;
+use crate::catalog::TableSpec;
+use crate::common::config::SchemaLimits;
+use crate::common::identity::LogIdentity;
+use crate::common::schema::TableDef;
+
+fn definition(column: serde_json::Value) -> TableDef {
+    let spec = json!({"name":"events", "columns":{"key":column}, "keys":{"pk":["key"]}, "primary_key":"pk"});
+    TableSpec::decode_json(
+        &serde_json::to_vec(&spec).unwrap(),
+        &SchemaLimits::default(),
+    )
+    .unwrap()
+    .compile(
+        LogIdentity {
+            table_id: "table".into(),
+            history_epoch: "history".into(),
+        },
+        &SchemaLimits::default(),
+    )
+    .unwrap()
+}
+
+fn batch(keys: ArrayRef) -> RecordBatch {
+    let rows = keys.len();
+    // Column order differs from the catalog. The key codec does not convert value.
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("value", arrow_schema::DataType::Null, true),
+            Field::new("key", keys.data_type().clone(), true),
+        ])),
+        vec![Arc::new(NullArray::new(rows)), keys],
+    )
+    .unwrap()
+}
+
+#[test]
+fn typed_keys_follow_scalar_order_and_keep_all_mutations() {
+    let fixtures: Vec<(serde_json::Value, ArrayRef)> = vec![
+        (
+            json!({"type":"bool"}),
+            Arc::new(BooleanArray::from(vec![false, true])),
+        ),
+        (
+            json!({"type":"int32"}),
+            Arc::new(Int32Array::from(vec![i32::MIN, -1, 0, i32::MAX])),
+        ),
+        (
+            json!({"type":"int64"}),
+            Arc::new(Int64Array::from(vec![i64::MIN, -1, 0, i64::MAX])),
+        ),
+        (
+            json!({"type":"uint64"}),
+            Arc::new(UInt64Array::from(vec![0, u64::MAX])),
+        ),
+        (
+            json!({"type":"utf8"}),
+            Arc::new(StringArray::from(vec!["", "a", "a\0", "a\0b", "b"])),
+        ),
+        (
+            json!({"type":"binary"}),
+            Arc::new(BinaryArray::from_vec(vec![b"", b"\0", b"\0\xff", b"\xff"])),
+        ),
+        (
+            json!({"type":"timestamp_us_utc"}),
+            Arc::new(TimestampMicrosecondArray::from(vec![-1, 0, 1]).with_timezone("UTC")),
+        ),
+        (
+            json!({"type":"decimal","precision":9,"scale":2}),
+            Arc::new(
+                Decimal128Array::from(vec![-999999999, -1, 0, 999999999])
+                    .with_precision_and_scale(9, 2)
+                    .unwrap(),
+            ),
+        ),
+    ];
+    let codec = KeyCodec::new(&SchemaLimits::default());
+    for (spec, values) in fixtures {
+        let definition = definition(spec);
+        let batch = batch(values);
+        let bound = codec.bind(&definition, &batch).unwrap();
+        let keys = bound.encode_primary().unwrap();
+        assert!(keys.windows(2).all(|pair| pair[0].key < pair[1].key));
+        assert_eq!(bound.encode_row(0).unwrap().primary, keys[0].key);
+    }
+    let definition = definition(json!({"type":"int64"}));
+    let batch = batch(Arc::new(Int64Array::from(vec![7, 9, 7])));
+    let keys = codec
+        .bind(&definition, &batch)
+        .unwrap()
+        .encode_primary()
+        .unwrap();
+    assert_eq!(
+        keys.iter().map(|row| row.input_ordinal).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    assert_eq!(keys[0].key, keys[2].key);
+}
+
+#[test]
+fn dictionary_keys_use_logical_values_and_key_errors_remain_explicit() {
+    let definition = definition(json!({"type":"utf8"}));
+    let dictionary: DictionaryArray<Int8Type> =
+        [Some("z"), Some("a"), Some("z")].into_iter().collect();
+    let encoded = batch(Arc::new(dictionary));
+    let plain = batch(Arc::new(StringArray::from(vec!["z", "a", "z"])));
+    let codec = KeyCodec::new(&SchemaLimits::default());
+    assert_eq!(
+        codec
+            .bind(&definition, &encoded)
+            .unwrap()
+            .encode_primary()
+            .unwrap(),
+        codec
+            .bind(&definition, &plain)
+            .unwrap()
+            .encode_primary()
+            .unwrap()
+    );
+    let null = batch(Arc::new(StringArray::from(vec![None, Some("a")])));
+    assert!(matches!(
+        codec.bind(&definition, &null),
+        Err(KeyError::InvalidInput(_))
+    ));
+    let bounded = KeyCodec::new(&SchemaLimits {
+        max_key_bytes: 3,
+        ..SchemaLimits::default()
+    });
+    assert!(matches!(
+        bounded.bind(&definition, &plain).unwrap().encode_primary(),
+        Err(KeyError::ResourceExhausted { .. })
+    ));
+}

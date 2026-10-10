@@ -1,0 +1,12 @@
+//! Dynamic input conversion and checkpoint data encoding. Manifest authority and remote publication belong
+//! to the checkpoint owner; this module only constructs and restores artifacts.
+
+mod dynamic;
+mod variant;
+mod vortex_file;
+
+pub use dynamic::{convert_dynamic, convert_dynamic_batch};
+pub use vortex_file::{StorageError, VortexCodec};
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,465 @@
+//! Typed, order-preserving tuple encoding for write preparation and replay.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+
+use arrow_array::cast::AsArray;
+use arrow_array::{
+    Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, Int32Array, Int64Array,
+    RecordBatch, StringArray, StructArray, TimestampMicrosecondArray, UInt64Array,
+};
+use arrow_schema::{DataType, TimeUnit};
+use thiserror::Error;
+
+use crate::common::config::SchemaLimits;
+use crate::common::schema::{Field, FieldPath, KeyId, LogicalType, SchemaError, TableDef};
+
+/// Bytes compare lexically only within the same schema and key definition.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EncodedKey(Arc<[u8]>);
+
+impl EncodedKey {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// A complete input row's primary key. Duplicate keys keep distinct ordinals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrimaryRow {
+    pub key: EncodedKey,
+    pub input_ordinal: u64,
+}
+
+/// Owned key bytes for one row. Index construction consumes these in mutation order.
+#[derive(Clone, Debug)]
+pub struct RowKeys {
+    pub primary: EncodedKey,
+    pub named: Vec<(KeyId, EncodedKey)>,
+    pub fields: Vec<(FieldPath, EncodedKey)>,
+    /// Partition tuple, sort tuple, then primary tuple with one encoding header.
+    pub timeline: EncodedKey,
+}
+
+#[derive(Debug, Error)]
+pub enum KeyError {
+    #[error("invalid key input: {0}")]
+    InvalidInput(&'static str),
+    #[error("unsupported key type: {0:?}")]
+    Unsupported(DataType),
+    #[error("encoded key exceeds {limit} bytes")]
+    ResourceExhausted { limit: usize },
+    #[error(transparent)]
+    Schema(#[from] SchemaError),
+}
+
+/// Bind schema once and encode typed tuples without a PK lookup or deduplication.
+pub struct KeyCodec {
+    max_bytes: usize,
+}
+
+impl KeyCodec {
+    pub fn new(limits: &SchemaLimits) -> Self {
+        Self {
+            max_bytes: limits.max_key_bytes,
+        }
+    }
+
+    /// Bind declared key fields by name and stable path. Value-column validation
+    /// and Dynamic conversion belong to write preparation, not this codec.
+    pub fn bind<'a>(
+        &self,
+        definition: &'a TableDef,
+        batch: &'a RecordBatch,
+    ) -> Result<BoundKeys<'a>, KeyError> {
+        if definition.fields().len() != batch.num_columns() {
+            return Err(KeyError::InvalidInput("missing or extra top-level columns"));
+        }
+        let columns = unique_columns(batch.schema_ref().fields())?;
+        if definition
+            .fields()
+            .iter()
+            .any(|field| !columns.contains_key(field.name.as_str()))
+        {
+            return Err(KeyError::InvalidInput("missing declared column"));
+        }
+        let needed: HashSet<_> = definition
+            .keys()
+            .iter()
+            .flat_map(|key| &key.fields)
+            .flat_map(|path| path.0.iter().copied())
+            .collect();
+        let mut values = BTreeMap::new();
+        bind_columns(
+            definition.fields(),
+            batch.schema_ref().fields(),
+            batch.columns(),
+            &columns,
+            &needed,
+            &mut values,
+        )?;
+        let mut bindings = Vec::new();
+        let mut slots = BTreeMap::new();
+        let mut keys = BTreeMap::new();
+        for key in definition.keys() {
+            let mut tuple = Vec::with_capacity(key.fields.len());
+            for path in &key.fields {
+                let slot = if let Some(slot) = slots.get(path) {
+                    *slot
+                } else {
+                    let (field, _) = definition.resolve(path)?;
+                    let value = values
+                        .remove(&field.id)
+                        .ok_or(KeyError::InvalidInput("missing field binding"))?;
+                    let slot = bindings.len();
+                    bindings.push((path.clone(), value));
+                    slots.insert(path.clone(), slot);
+                    slot
+                };
+                tuple.push(slot);
+            }
+            keys.insert(key.id, tuple);
+        }
+        let primary = keys
+            .get(&definition.primary_key())
+            .cloned()
+            .ok_or(KeyError::InvalidInput("missing primary binding"))?;
+        let mut timeline = Vec::new();
+        if let Some(partition) = definition.partition_key() {
+            timeline.extend_from_slice(
+                keys.get(&partition)
+                    .ok_or(KeyError::InvalidInput("missing partition binding"))?,
+            );
+        }
+        timeline.extend_from_slice(
+            keys.get(&definition.sort_key())
+                .ok_or(KeyError::InvalidInput("missing sort binding"))?,
+        );
+        timeline.extend_from_slice(&primary);
+        Ok(BoundKeys {
+            bindings,
+            keys,
+            primary,
+            timeline,
+            rows: batch.num_rows(),
+            max_bytes: self.max_bytes,
+        })
+    }
+}
+
+/// Borrowed immutable arrays and pre-bound field positions. Encoding has no
+/// side effects; a failed row never produces a partially published key.
+pub struct BoundKeys<'a> {
+    bindings: Vec<(FieldPath, BoundValue<'a>)>,
+    keys: BTreeMap<KeyId, Vec<usize>>,
+    primary: Vec<usize>,
+    timeline: Vec<usize>,
+    rows: usize,
+    max_bytes: usize,
+}
+
+impl BoundKeys<'_> {
+    /// Preserve all input rows and input order, including repeated full PKs.
+    pub fn encode_primary(&self) -> Result<Vec<PrimaryRow>, KeyError> {
+        (0..self.rows)
+            .map(|row| {
+                Ok(PrimaryRow {
+                    key: self.tuple(&self.primary, row)?,
+                    input_ordinal: row as u64,
+                })
+            })
+            .collect()
+    }
+
+    pub fn encode_row(&self, ordinal: u64) -> Result<RowKeys, KeyError> {
+        let row = usize::try_from(ordinal)
+            .map_err(|_| KeyError::InvalidInput("row ordinal out of bounds"))?;
+        if row >= self.rows {
+            return Err(KeyError::InvalidInput("row ordinal out of bounds"));
+        }
+        Ok(RowKeys {
+            primary: self.tuple(&self.primary, row)?,
+            named: self
+                .keys
+                .iter()
+                .map(|(id, tuple)| Ok((*id, self.tuple(tuple, row)?)))
+                .collect::<Result<_, KeyError>>()?,
+            fields: self
+                .bindings
+                .iter()
+                .enumerate()
+                .map(|(slot, (path, _))| Ok((path.clone(), self.tuple(&[slot], row)?)))
+                .collect::<Result<_, KeyError>>()?,
+            timeline: self.tuple(&self.timeline, row)?,
+        })
+    }
+
+    fn tuple(&self, slots: &[usize], row: usize) -> Result<EncodedKey, KeyError> {
+        let mut out = KeyBytes {
+            bytes: Vec::new(),
+            max: self.max_bytes,
+        };
+        out.write(&[1])?;
+        for slot in slots {
+            self.bindings[*slot].1.encode(row, &mut out)?;
+        }
+        Ok(EncodedKey(out.bytes.into()))
+    }
+}
+
+fn unique_columns(fields: &arrow_schema::Fields) -> Result<BTreeMap<&str, usize>, KeyError> {
+    let mut columns = BTreeMap::new();
+    for (index, field) in fields.iter().enumerate() {
+        if columns.insert(field.name().as_str(), index).is_some() {
+            return Err(KeyError::InvalidInput("duplicate Arrow field name"));
+        }
+    }
+    Ok(columns)
+}
+
+fn bind_columns<'a>(
+    declared: &[Field],
+    physical: &arrow_schema::Fields,
+    arrays: &'a [ArrayRef],
+    columns: &BTreeMap<&str, usize>,
+    needed: &HashSet<u64>,
+    values: &mut BTreeMap<u64, BoundValue<'a>>,
+) -> Result<(), KeyError> {
+    for field in declared.iter().filter(|field| needed.contains(&field.id)) {
+        let index = *columns
+            .get(field.name.as_str())
+            .ok_or(KeyError::InvalidInput("missing key column"))?;
+        check_field_metadata(field, &physical[index])?;
+        let array = arrays[index].as_ref();
+        if array.null_count() != 0 {
+            return Err(KeyError::InvalidInput("NULL key or parent"));
+        }
+        if let LogicalType::Struct { fields } = &field.logical_type {
+            let parent = array
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .ok_or(KeyError::InvalidInput("Arrow key parent is not a struct"))?;
+            let columns = unique_columns(parent.fields())?;
+            bind_columns(
+                fields,
+                parent.fields(),
+                parent.columns(),
+                &columns,
+                needed,
+                values,
+            )?;
+        } else {
+            values.insert(field.id, BoundValue::new(array, &field.logical_type)?);
+        }
+    }
+    Ok(())
+}
+
+fn check_field_metadata(declared: &Field, physical: &arrow_schema::Field) -> Result<(), KeyError> {
+    if physical.metadata().contains_key("ARROW:extension:name") {
+        return Err(KeyError::Unsupported(physical.data_type().clone()));
+    }
+    if let Some(id) = physical.metadata().get("kivodb.field_id")
+        && id.parse::<u64>().ok() != Some(declared.id)
+    {
+        return Err(KeyError::InvalidInput("field identity metadata disagrees"));
+    }
+    Ok(())
+}
+
+struct BoundValue<'a> {
+    dictionary_keys: Option<&'a dyn Array>,
+    scalar: Scalar<'a>,
+}
+
+impl<'a> BoundValue<'a> {
+    fn new(array: &'a dyn Array, logical: &LogicalType) -> Result<Self, KeyError> {
+        if let Some(dictionary) = array.as_any_dictionary_opt() {
+            return Ok(Self {
+                dictionary_keys: Some(dictionary.keys()),
+                scalar: Scalar::bind(dictionary.values().as_ref(), logical)?,
+            });
+        }
+        Ok(Self {
+            dictionary_keys: None,
+            scalar: Scalar::bind(array, logical)?,
+        })
+    }
+
+    fn encode(&self, row: usize, out: &mut KeyBytes) -> Result<(), KeyError> {
+        let row = match self.dictionary_keys {
+            Some(keys) => dictionary_index(keys, row)?,
+            None => row,
+        };
+        self.scalar.encode(row, out)
+    }
+}
+
+fn dictionary_index(keys: &dyn Array, row: usize) -> Result<usize, KeyError> {
+    if row >= keys.len() || keys.is_null(row) {
+        return Err(KeyError::InvalidInput("invalid dictionary key"));
+    }
+    macro_rules! key {
+        ($ty:ty) => {
+            keys.as_primitive_opt::<$ty>()
+                .and_then(|keys| usize::try_from(keys.value(row)).ok())
+                .ok_or(KeyError::InvalidInput("invalid dictionary index"))
+        };
+    }
+    use arrow_array::types::*;
+    match keys.data_type() {
+        DataType::Int8 => key!(Int8Type),
+        DataType::Int16 => key!(Int16Type),
+        DataType::Int32 => key!(Int32Type),
+        DataType::Int64 => key!(Int64Type),
+        DataType::UInt8 => key!(UInt8Type),
+        DataType::UInt16 => key!(UInt16Type),
+        DataType::UInt32 => key!(UInt32Type),
+        DataType::UInt64 => key!(UInt64Type),
+        ty => Err(KeyError::Unsupported(ty.clone())),
+    }
+}
+
+enum Scalar<'a> {
+    Bool(&'a BooleanArray),
+    Int32(&'a Int32Array),
+    Int64(&'a Int64Array),
+    Uint64(&'a UInt64Array),
+    Utf8(&'a StringArray),
+    Binary(&'a BinaryArray),
+    Timestamp(&'a TimestampMicrosecondArray),
+    Decimal(&'a Decimal128Array, u8),
+}
+
+impl<'a> Scalar<'a> {
+    fn bind(array: &'a dyn Array, logical: &LogicalType) -> Result<Self, KeyError> {
+        let mismatch = || KeyError::InvalidInput("Arrow key type differs from declared type");
+        macro_rules! bound {
+            ($variant:ident, $ty:ty) => {
+                Self::$variant(array.as_any().downcast_ref::<$ty>().ok_or_else(mismatch)?)
+            };
+        }
+        Ok(match (logical, array.data_type()) {
+            (LogicalType::Bool, DataType::Boolean) => bound!(Bool, BooleanArray),
+            (LogicalType::Int32, DataType::Int32) => bound!(Int32, Int32Array),
+            (LogicalType::Int64, DataType::Int64) => bound!(Int64, Int64Array),
+            (LogicalType::Uint64, DataType::UInt64) => bound!(Uint64, UInt64Array),
+            (LogicalType::Utf8, DataType::Utf8) => bound!(Utf8, StringArray),
+            (LogicalType::Binary, DataType::Binary) => bound!(Binary, BinaryArray),
+            (LogicalType::Timestamp, DataType::Timestamp(TimeUnit::Microsecond, Some(tz)))
+                if tz.as_ref() == "UTC" =>
+            {
+                bound!(Timestamp, TimestampMicrosecondArray)
+            }
+            (LogicalType::Decimal { precision, scale }, DataType::Decimal128(p, s))
+                if precision == p && i16::from(*scale) == i16::from(*s) =>
+            {
+                Self::Decimal(
+                    array
+                        .as_any()
+                        .downcast_ref::<Decimal128Array>()
+                        .ok_or_else(mismatch)?,
+                    *precision,
+                )
+            }
+            (logical, _) if !logical.is_key_type() => {
+                return Err(KeyError::Unsupported(array.data_type().clone()));
+            }
+            _ => return Err(mismatch()),
+        })
+    }
+
+    fn encode(&self, row: usize, out: &mut KeyBytes) -> Result<(), KeyError> {
+        macro_rules! value {
+            ($array:expr) => {{
+                let array = $array;
+                if row >= array.len() || array.is_null(row) {
+                    return Err(KeyError::InvalidInput(
+                        "NULL key or invalid dictionary reference",
+                    ));
+                }
+                array.value(row)
+            }};
+        }
+        match self {
+            Self::Bool(a) => out.write(&[1, u8::from(value!(a))]),
+            Self::Int32(a) => {
+                out.write(&[2])?;
+                out.write(&((value!(a) as u32) ^ (1 << 31)).to_be_bytes())
+            }
+            Self::Int64(a) => {
+                out.write(&[3])?;
+                out.write(&((value!(a) as u64) ^ (1 << 63)).to_be_bytes())
+            }
+            Self::Uint64(a) => {
+                out.write(&[4])?;
+                out.write(&value!(a).to_be_bytes())
+            }
+            Self::Utf8(a) => {
+                out.write(&[5])?;
+                out.variable(value!(a).as_bytes())
+            }
+            Self::Binary(a) => {
+                out.write(&[6])?;
+                out.variable(value!(a))
+            }
+            Self::Timestamp(a) => {
+                out.write(&[7])?;
+                out.write(&((value!(a) as u64) ^ (1 << 63)).to_be_bytes())
+            }
+            Self::Decimal(a, precision) => {
+                let coefficient = value!(a);
+                if coefficient.unsigned_abs() >= 10u128.pow(u32::from(*precision)) {
+                    return Err(KeyError::InvalidInput(
+                        "decimal coefficient exceeds declared precision",
+                    ));
+                }
+                out.write(&[8])?;
+                out.write(&((coefficient as u128) ^ (1 << 127)).to_be_bytes())
+            }
+        }
+    }
+}
+
+struct KeyBytes {
+    bytes: Vec<u8>,
+    max: usize,
+}
+impl KeyBytes {
+    fn check(&self, additional: usize) -> Result<(), KeyError> {
+        if self
+            .bytes
+            .len()
+            .checked_add(additional)
+            .is_none_or(|len| len > self.max)
+        {
+            return Err(KeyError::ResourceExhausted { limit: self.max });
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<(), KeyError> {
+        self.check(bytes.len())?;
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn variable(&mut self, value: &[u8]) -> Result<(), KeyError> {
+        self.check(value.len())?;
+        let extra = value.iter().filter(|byte| **byte == 0).count();
+        let encoded = value
+            .len()
+            .checked_add(extra)
+            .and_then(|len| len.checked_add(2))
+            .ok_or(KeyError::ResourceExhausted { limit: self.max })?;
+        self.check(encoded)?;
+        for byte in value {
+            self.bytes.push(*byte);
+            if *byte == 0 {
+                self.bytes.push(255);
+            }
+        }
+        self.bytes.extend_from_slice(&[0, 0]);
+        Ok(())
+    }
+}
