@@ -348,7 +348,9 @@ claims. Spill and post-confirmation rebase remain separate protocol extensions.
 
 ### SD1: Incremental checkpoint, result segments, and independent compaction
 
-This is a separate detailed-design task. It can run after WP4 establishes exact
+The [SD1 protocol proposal](incremental-checkpoint-design.md) now defines the
+object graph, resource model, publication, conversion, and implementation gates.
+Implementation remains a separate phase. It can run after WP4 establishes exact
 visibility contracts; it need not wait for all WP8 checks. Do not replace the
 full-rewrite algorithm with a delta list without resolving these obligations.
 

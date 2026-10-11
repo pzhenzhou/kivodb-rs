@@ -105,6 +105,7 @@ impl Owner {
 
     async fn run(&self) -> Vec<String> {
         let mut failures = Vec::new();
+        let mut capacity = self.writers.wal.maintenance_changes();
         loop {
             if self.stopped.load(Ordering::Acquire) {
                 return failures;
@@ -148,11 +149,17 @@ impl Owner {
                         .as_ref()
                         .is_none_or(|r| r.writer.retirement_ready())
                 {
-                    let result = self
-                        .writers
-                        .wal
-                        .retire_and_purge(entry.identity.clone())
-                        .await;
+                    let result = match self.writers.wal.try_retire(entry.identity.clone()) {
+                        Ok(ticket) => ticket.wait().await.map(|_| ()),
+                        Err(crate::wal::MaintenanceAdmission::Busy) => {
+                            self.queue
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push_back(entry);
+                            continue;
+                        }
+                        Err(crate::wal::MaintenanceAdmission::Rejected(error)) => Err(error),
+                    };
                     if self.wal.is_failed() || result.is_err() {
                         self.writers.mark_failed();
                     }
@@ -180,7 +187,7 @@ impl Owner {
                     .unwrap_or_else(|e| e.into_inner())
                     .push_back(entry);
             }
-            tokio::select! { _ = self.wake.notified() => {}, _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {} }
+            tokio::select! { _ = capacity.changed() => {}, _ = self.wake.notified() => {}, _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {} }
         }
     }
 }

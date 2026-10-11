@@ -98,6 +98,22 @@ struct Gate {
     resources: Option<Resources>,
     close_error: Option<Arc<io::Error>>,
 }
+// Declared before lock guards and owned resources, so unwind cleanup precedes notification.
+struct CloseCompletion<'a> {
+    shared: &'a Shared,
+    armed: bool,
+}
+impl Drop for CloseCompletion<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut state = self.shared.gate.lock().unwrap_or_else(|e| e.into_inner());
+        state.close_error = Some(Arc::new(io::Error::other("WAL close owner panicked")));
+        state.state = State::Closed;
+        self.shared.changed.notify_all();
+    }
+}
 struct Shared {
     backend: Weak<Backend>,
     #[cfg(test)]
@@ -951,6 +967,10 @@ impl WalStorage for HistoryLog {
     }
 
     fn close(&self) -> Result<(), WalError> {
+        let mut completion = CloseCompletion {
+            shared: &self.shared,
+            armed: false,
+        };
         let mut gate = self.shared.gate.lock().unwrap_or_else(|p| p.into_inner());
         if gate.state != State::Open {
             while gate.state == State::Closing {
@@ -963,6 +983,7 @@ impl WalStorage for HistoryLog {
             return close_result(&gate.close_error);
         }
         gate.state = State::Closing;
+        completion.armed = true;
         self.shared.changed.notify_all();
         while gate.resources.is_none() || gate.active_appends != 0 {
             gate = self
@@ -990,6 +1011,7 @@ impl WalStorage for HistoryLog {
         let mut gate = self.shared.gate.lock().unwrap_or_else(|p| p.into_inner());
         gate.close_error = error;
         gate.state = State::Closed;
+        completion.armed = false;
         self.shared.changed.notify_all();
         close_result(&gate.close_error)
     }

@@ -292,6 +292,29 @@ fn finish(table: &Arc<Table>, result: Result<RevisionToken, EngineError>) {
     drop(s);
     table.index_changed.send_modify(|n| *n = n.wrapping_add(1));
 }
+fn base_admission(table: &Table) -> Result<Arc<tokio::sync::OwnedSemaphorePermit>, EngineError> {
+    let current = table
+        .publication
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .2
+        .view
+        .resident_base()
+        .and_then(|b| b._admission.clone());
+    if let Some(current) = current {
+        return Ok(current);
+    }
+    table
+        .service
+        .resident_bases
+        .clone()
+        .try_acquire_owned()
+        .map(Arc::new)
+        .map_err(|_| EngineError::ResourceExhausted {
+            resource: "checkpoint resident base admission",
+        })
+}
+
 async fn start(
     table: &Arc<Table>,
     remote: &Remote,
@@ -308,6 +331,19 @@ async fn start(
     }
     hook(table, CheckpointPhase::Upload).await;
     let c = table.service.config.checkpoint.clone();
+    let admission = base_admission(table)?;
+    // Reserve resident handoff before taking the Q pause. Old views retain their
+    // own reservation; failure cannot revoke them to make space.
+    let lease = Arc::new(
+        table
+            .service
+            .resident_space
+            .clone()
+            .try_acquire_many_owned(c.memory_bytes as u32)
+            .map_err(|_| EngineError::ResourceExhausted {
+                resource: "checkpoint resident ownership",
+            })?,
+    );
     let prefix = format!(
         "rust-v1/tables/{}/{}/artifacts/{}",
         manifest.history.table_id, manifest.history.history_epoch, manifest.publication
@@ -366,23 +402,13 @@ async fn start(
     .await
     .map_err(remote_error)?;
     phase(table, CheckpointPhase::PrepareInstall);
-    // Reserve resident handoff before taking the Q pause. Old views retain their
-    // own reservation; failure cannot revoke them to make space.
-    let lease = Arc::new(
-        table
-            .service
-            .resident_space
-            .clone()
-            .try_acquire_many_owned(c.memory_bytes as u32)
-            .map_err(|_| EngineError::ResourceExhausted {
-                resource: "checkpoint resident ownership",
-            })?,
-    );
     let permit = cpu(table).await?;
     let config = c.clone();
     let base = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        checkpoint::load_resident(&path, manifest, objects, &config, lease)
+        let mut base = checkpoint::load_resident(&path, manifest, objects, &config, lease)?;
+        base._admission = Some(admission);
+        Ok::<_, EngineError>(base)
     })
     .await
     .map_err(error)??;
@@ -710,18 +736,20 @@ async fn install(
             return Err(e);
         }
         let mut s = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+        p.2.checkpoint_raw_bytes = p.0.prefix_bytes(pending.current.checkpoint);
         let old = std::mem::replace(&mut p.2.view, pending.prepared.clone());
         p.2.pause = None;
         s.head = Some(head);
         s.paused_at = None;
         s.pending = None;
         s.blocked = None;
+        // Charge retired owners atomically with the new visible base.
+        super::maintenance::installed(table, &old, pending.current.checkpoint);
         // I, the complete result root, and accepted membership are untouched.
         old
     };
     #[cfg(test)]
     super::recovery_crashpoint("after_install");
-    super::maintenance::installed(table, &old, pending.current.checkpoint);
     drop(old);
     table.service.scheduler.request(table);
     table.index_changed.send_modify(|n| *n = n.wrapping_add(1));
@@ -771,6 +799,7 @@ impl WriteTable {
             return Ok(None);
         }
         let c = self.inner.service.config.checkpoint.clone();
+        let admission = base_admission(&self.inner)?;
         let lease = Arc::new(
             self.inner
                 .service
@@ -872,7 +901,10 @@ impl WriteTable {
             .map_err(error)?;
         let base = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            checkpoint::load_resident(&path, envelope.proposal, envelope.objects, &c, lease)
+            let mut base =
+                checkpoint::load_resident(&path, envelope.proposal, envelope.objects, &c, lease)?;
+            base._admission = Some(admission);
+            Ok::<_, EngineError>(base)
         })
         .await
         .map_err(error)??;

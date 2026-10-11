@@ -83,7 +83,12 @@ disk settings still do not enforce quotas. Executor buffer reservations are enfo
 
 The WP4 scheduler has coalesced index, build, and maintenance lanes. Each live
 history has at most one queued or active maintenance turn. A FIFO queue rotates
-histories. The open-history limit bounds queue and timer ownership. Checkpoint CPU
+histories. A submitted WAL ticket has a service-owned completion task. Waiting
+for it releases the maintenance execution slot. The executor still bounds accepted
+WAL commands. WAL observation uses separate bounded blocking capacity, with at
+most one sample per history and `checkpoint.workers` concurrent samples. Close
+and DROP join those samples and accepted tickets. The open-history limit bounds
+queue and timer ownership. Checkpoint CPU
 and temporary reservations remain separate from maintenance execution slots.
 Network waits and retry timers do not hold checkpoint CPU capacity.
 
@@ -95,7 +100,11 @@ continues to expose local artifact construction for explicit callers.
 
 A completed install triggers covered-memory release, reclaim, purge, and local
 source cleanup. A failed reclaim retries the same boundary after
-`checkpoint.retry_interval`. Build or definite pre-CAS failure can clean up and
+`checkpoint.retry_interval`. Queue saturation is a distinct pre-admission outcome.
+It does not consume an execution retry or fail the service. Retirement retains
+its tombstone and receipt and retries after a capacity notification. Accepted
+uncertain execution and fatal worker failure still require recovery.
+Build or definite pre-CAS failure can clean up and
 start another bounded attempt. `checkpoint.retry_attempts` caps these attempts.
 Exhaustion remains observable until an explicit request resumes maintenance.
 Impossible capacity and corrupt/uncertain authority do not become governor rejects.
@@ -125,8 +134,12 @@ Unknown publication remains a named recovery obligation in the close report.
 - Maintenance queue duration and completed turn count.
 
 Retained-view debt includes raw pins and other surviving owners of replaced state.
-It is not a count of only query readers or a process RSS meter. Weak observations
-stop charging released owners. Resident reservations can exceed decoded byte
+It is not a count of only query readers or a process RSS meter. A single debt
+charge follows each raw or base buffer owner, including escaped Arrow slices.
+The final owner releases that charge. Admission reads published I/Q/C byte
+counters and result counters; it does not enumerate history. Diagnostics capture
+immutable roots under the publication lock, then enumerate outside it. Automatic
+diagnostics run on bounded blocking capacity. Resident reservations can exceed decoded byte
 estimates. `CheckpointSample` adds cumulative build queue, upload CPU queue, and
 PrepareInstall CPU queue duration. Publication and resolution have no separate
 queued CPU stage. Existing index samples retain dispatch and build timing.

@@ -96,6 +96,8 @@ pub struct IndexSample {
     pub oldest_unindexed_age: Duration,
 }
 pub(super) struct State {
+    pub queryable_raw_bytes: u64,
+    pub checkpoint_raw_bytes: u64,
     pub view: Arc<ReadView>,
     pub pause: Option<String>,
     pub failure: Option<EngineError>,
@@ -105,6 +107,8 @@ impl State {
     pub fn new(schema: Arc<TableDef>, tail: RunPin) -> Self {
         let roots = Arc::new(IndexSnapshot::empty(&schema));
         Self {
+            queryable_raw_bytes: 0,
+            checkpoint_raw_bytes: 0,
             view: Arc::new(ReadView {
                 reader: None,
                 schema,
@@ -326,6 +330,7 @@ fn publish(
         sample.max_microbatch = sample.max_microbatch.max(built.revisions);
         sample.last_microbatch = built.revisions;
         sample.soft_overruns += u64::from(built.overrun);
+        p.2.queryable_raw_bytes = p.0.prefix_bytes(view.queryable());
         let old = std::mem::replace(&mut p.2.view, view);
         p.2.sample.publication += publish_start.elapsed();
         old

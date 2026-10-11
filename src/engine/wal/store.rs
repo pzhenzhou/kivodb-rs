@@ -45,6 +45,27 @@ struct Registry {
     directory_lock: Option<File>,
     close_error: Option<Arc<WalError>>,
 }
+// Declared before lock guards and owned resources, so unwind cleanup precedes notification.
+struct CloseCompletion<'a> {
+    shared: &'a Shared,
+    armed: bool,
+}
+impl Drop for CloseCompletion<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut state = self
+            .shared
+            .registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.shared.failed.store(true, Ordering::Release);
+        state.close_error = Some(Arc::new(WalError::Failed));
+        state.state = State::Closed;
+        self.shared.changed.notify_all();
+    }
+}
 struct Shared {
     config: WalConfig,
     database_id: String,
@@ -715,6 +736,10 @@ impl WalStorage for WalStore {
     }
 
     fn close(&self) -> Result<(), WalError> {
+        let mut completion = CloseCompletion {
+            shared: &self.shared,
+            armed: false,
+        };
         let mut r = self
             .shared
             .registry
@@ -722,6 +747,7 @@ impl WalStorage for WalStore {
             .unwrap_or_else(|e| e.into_inner());
         if r.state == State::Open {
             r.state = State::Closing;
+            completion.armed = true;
             while r.calls != 0 {
                 r = self
                     .shared
@@ -752,6 +778,7 @@ impl WalStorage for WalStore {
                 .unwrap_or_else(|e| e.into_inner());
             r.close_error = error;
             r.state = State::Closed;
+            completion.armed = false;
             self.shared.changed.notify_all();
         }
         while r.state == State::Closing {
@@ -768,5 +795,48 @@ impl WalStorage for WalStore {
             }),
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod close_unwind_tests {
+    use super::*;
+
+    #[test]
+    fn close_panic_completes_store_and_history_observers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            WalStore::initialize(crate::wal::tests::config(&dir), "close".into()).unwrap(),
+        );
+        let id = crate::wal::tests::identity();
+        store
+            .create_history(id.clone(), crate::wal::tests::definition(1))
+            .unwrap();
+        let log = store.log(&id).unwrap();
+        let fault = store.sync_fault(&id);
+        fault.arm(true);
+        let owner = store.clone();
+        let closer = std::thread::spawn(move || owner.close());
+        fault.wait();
+        let (done, wait) = std::sync::mpsc::channel();
+        let observer = store.clone();
+        let concurrent = std::thread::spawn(move || {
+            done.send(observer.close().is_err()).unwrap();
+        });
+        fault.release();
+        assert!(closer.join().is_err());
+        assert!(
+            wait.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+        );
+        concurrent.join().unwrap();
+        assert!(store.shared.registry.lock().unwrap().state == State::Closed);
+        assert!(store.close().is_err());
+        assert!(log.close().is_err());
+        assert!(
+            store
+                .create_history(id, crate::wal::tests::definition(1))
+                .is_err()
+        );
     }
 }

@@ -12,6 +12,8 @@ pub struct BacklogSample {
 }
 #[derive(Default)]
 pub(super) struct State {
+    #[cfg(test)]
+    pub(super) fail_observation: bool,
     paused: bool,
     reason: Option<&'static str>,
     peak: u64,
@@ -36,7 +38,7 @@ pub(super) fn admit(table: &WriteTable, gate: &Gate, charge: u64) -> Result<(), 
     if !cfg.backlog.enabled {
         return Ok(());
     }
-    let m = table.maintenance_sample();
+    let m = super::maintenance::admission_sample(&table.inner);
     let c = &cfg.backlog;
     let mut b = table
         .inner

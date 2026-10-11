@@ -41,6 +41,25 @@ impl AppendTicket {
         })
     }
 }
+/// An observer of accepted maintenance. Dropping it cannot revoke the command.
+pub(crate) struct MaintenanceTicket {
+    wait: oneshot::Receiver<Result<PurgeReport, WalError>>,
+}
+impl MaintenanceTicket {
+    pub(crate) async fn wait(self) -> Result<PurgeReport, WalError> {
+        self.wait.await.map_err(|_| WalError::Failed)?
+    }
+}
+/// Only Busy is safe to reschedule without consuming an execution attempt.
+pub(crate) enum MaintenanceAdmission {
+    Busy,
+    Rejected(WalError),
+}
+impl From<WalError> for MaintenanceAdmission {
+    fn from(error: WalError) -> Self {
+        Self::Rejected(error)
+    }
+}
 struct Admission {
     sender: Option<mpsc::Sender<Command>>,
     histories: HashSet<LogIdentity>,
@@ -49,6 +68,9 @@ struct Admission {
 }
 struct Control {
     gate: Mutex<Admission>,
+    maintenance_changed: watch::Sender<u64>,
+    #[cfg(test)]
+    maintenance_busy: AtomicU64,
     failed: AtomicBool,
     prepared: AtomicU64,
     finalized: AtomicU64,
@@ -109,6 +131,9 @@ impl Drop for MaintenanceJob {
             .unwrap_or_else(|e| e.into_inner())
             .maintenance
             .remove(&self.identity);
+        self.control
+            .maintenance_changed
+            .send_modify(|n| *n = n.wrapping_add(1));
     }
 }
 struct Ready {
@@ -147,6 +172,9 @@ impl WalExecutor {
                 bytes: 0,
                 maintenance: HashSet::new(),
             }),
+            maintenance_changed: watch::channel(0).0,
+            #[cfg(test)]
+            maintenance_busy: AtomicU64::new(0),
             failed: AtomicBool::new(false),
             prepared: AtomicU64::new(0),
             finalized: AtomicU64::new(0),
@@ -265,55 +293,103 @@ impl WalExecutor {
         Ok(AppendTicket { wait })
     }
 
+    #[cfg(test)]
+    pub(crate) fn maintenance_busy_count(&self) -> u64 {
+        self.control.maintenance_busy.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn maintenance_changes(&self) -> watch::Receiver<u64> {
+        self.control.maintenance_changed.subscribe()
+    }
+
     pub(crate) async fn create_history(
         &self,
         identity: LogIdentity,
         schema: SchemaDefinition,
     ) -> Result<(), WalError> {
-        self.maintenance(identity, Maintenance::Create(schema))
+        self.try_maintenance(identity, Maintenance::Create(schema))
+            .map_err(|e| match e {
+                MaintenanceAdmission::Busy => {
+                    capacity("maintenance groups", 1, self.limits.queued_groups as u64)
+                }
+                MaintenanceAdmission::Rejected(e) => e,
+            })?
+            .wait()
             .await
             .map(|_| ())
     }
 
+    pub(crate) fn try_reclaim(
+        &self,
+        boundary: ReclaimBoundary,
+    ) -> Result<MaintenanceTicket, MaintenanceAdmission> {
+        self.try_maintenance(
+            boundary.safe_through.identity.clone(),
+            Maintenance::Reclaim(boundary),
+        )
+    }
+
+    pub(crate) fn try_retire(
+        &self,
+        identity: LogIdentity,
+    ) -> Result<MaintenanceTicket, MaintenanceAdmission> {
+        self.try_maintenance(identity, Maintenance::Retire)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn reclaim_and_purge(
         &self,
         boundary: ReclaimBoundary,
     ) -> Result<PurgeReport, WalError> {
-        self.maintenance(
-            boundary.safe_through.identity.clone(),
-            Maintenance::Reclaim(boundary),
-        )
-        .await
+        self.try_reclaim(boundary)
+            .map_err(|e| match e {
+                MaintenanceAdmission::Busy => {
+                    capacity("maintenance groups", 1, self.limits.queued_groups as u64)
+                }
+                MaintenanceAdmission::Rejected(e) => e,
+            })?
+            .wait()
+            .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn retire_and_purge(&self, identity: LogIdentity) -> Result<(), WalError> {
-        self.maintenance(identity, Maintenance::Retire)
+        self.try_retire(identity)
+            .map_err(|e| match e {
+                MaintenanceAdmission::Busy => {
+                    capacity("maintenance groups", 1, self.limits.queued_groups as u64)
+                }
+                MaintenanceAdmission::Rejected(e) => e,
+            })?
+            .wait()
             .await
             .map(|_| ())
     }
 
-    async fn maintenance(
+    fn try_maintenance(
         &self,
         identity: LogIdentity,
         operation: Maintenance,
-    ) -> Result<PurgeReport, WalError> {
+    ) -> Result<MaintenanceTicket, MaintenanceAdmission> {
         let wait = {
             let mut gate = self.control.gate.lock().map_err(|_| WalError::Failed)?;
             let sender = gate.sender.as_ref().ok_or(WalError::Closed)?.clone();
             if self.control.failed.load(Ordering::Acquire) || self.store.is_failed() {
-                return Err(WalError::Failed);
+                return Err(WalError::Failed.into());
             }
             if gate.maintenance.len() >= self.limits.queued_groups {
-                return Err(capacity(
-                    "maintenance groups",
-                    gate.maintenance.len() as u64 + 1,
-                    self.limits.queued_groups as u64,
-                ));
+                #[cfg(test)]
+                self.control
+                    .maintenance_busy
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(MaintenanceAdmission::Busy);
             }
             if !gate.maintenance.insert(identity.clone()) {
-                return Err(WalError::Conflict {
-                    reason: "history already has pending maintenance".into(),
-                });
+                #[cfg(test)]
+                self.control
+                    .maintenance_busy
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(MaintenanceAdmission::Busy);
             }
             let (reply, wait) = oneshot::channel();
             let job = MaintenanceJob {
@@ -323,16 +399,17 @@ impl WalExecutor {
                 reply: Some(reply),
             };
             drop(gate);
-            sender.try_send(Command::Maintenance(job)).map_err(|_| {
-                WalError::ResourceExhausted {
-                    resource: "WAL command queue",
-                    requested: 1,
-                    limit: self.limits.queued_groups as u64,
-                }
-            })?;
+            sender
+                .try_send(Command::Maintenance(job))
+                .map_err(|e| match e {
+                    mpsc::error::TrySendError::Full(_) => MaintenanceAdmission::Busy,
+                    mpsc::error::TrySendError::Closed(_) => {
+                        MaintenanceAdmission::Rejected(WalError::Failed)
+                    }
+                })?;
             wait
         };
-        wait.await.map_err(|_| WalError::Failed)?
+        Ok(MaintenanceTicket { wait })
     }
 
     /// Number of completed CPU phases; useful for progress and overlap evidence.

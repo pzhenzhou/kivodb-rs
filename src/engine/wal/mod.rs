@@ -54,6 +54,7 @@ mod backend;
 mod codec;
 mod error;
 mod executor;
+pub(crate) use executor::MaintenanceAdmission;
 mod filesystem;
 mod history;
 mod measure;

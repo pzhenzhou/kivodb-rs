@@ -23,7 +23,12 @@ The scheduler admits one publication owner per LocalReady reservation. Each
 reservation uses one of the finite checkpoint temporary-space tokens. CPU work
 uses a separate FIFO semaphore. Network waits hold no CPU permit. Published
 bases and prepared installations reserve `checkpoint.memory_bytes` from the
-global `checkpoint.resident_bytes` budget. The default global budget is 64 MiB.
+global `checkpoint.resident_bytes` budget. Reserve base admission and handoff bytes
+before any artifact upload. The total budget must cover at least two base charges.
+At most `floor(resident_bytes / memory_bytes) - 1` histories can own resident bases.
+The default 64 MiB supports three 16 MiB bases; four need at least 80 MiB.
+Empty tables consume no base admission token. Replacement bases share their
+history token. Recovery uses the same rule before opening admission.
 ReadViews retain this reservation until their last base owner releases it.
 These bounds cover project estimates and ownership, not process RSS.
 

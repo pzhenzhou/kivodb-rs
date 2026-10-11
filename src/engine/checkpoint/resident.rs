@@ -29,7 +29,8 @@ pub struct BaseState {
     pub data: BTreeMap<String, RecordBatch>,
     pub(crate) results: super::ResultSegment,
     pub(crate) bytes: u64,
-    pub(crate) _lease: Arc<OwnedSemaphorePermit>,
+    pub(crate) _admission: Option<Arc<OwnedSemaphorePermit>>,
+    pub(crate) _lease: Arc<crate::storage::Retention>,
 }
 pub(crate) fn load_resident(
     path: &Path,
@@ -64,7 +65,8 @@ pub(crate) fn load_resident(
         objects,
         primary: BTreeMap::new(),
         data: BTreeMap::new(),
-        _lease: lease,
+        _lease: Arc::new(crate::storage::Retention::new(Some(lease))),
+        _admission: None,
     };
     bound("resident metadata/results", base.bytes, c.memory_bytes)?;
     let runtime = tokio::runtime::Handle::current();

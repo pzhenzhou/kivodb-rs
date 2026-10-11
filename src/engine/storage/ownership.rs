@@ -1,7 +1,8 @@
 //! Attach the existing resident reservation to Arrow backing storage without
 //! copying its contents. Descendant arrays can escape their BaseState owner.
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use arrow_array::{RecordBatch, make_array};
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
@@ -9,11 +10,49 @@ use arrow_data::ArrayData;
 use arrow_schema::ArrowError;
 use tokio::sync::OwnedSemaphorePermit;
 
-struct Owner {
-    _buffer: Buffer,
-    _reservation: Arc<OwnedSemaphorePermit>,
+/// A single debt charge follows every shared buffer owner. Retirement is idempotent.
+#[derive(Debug)]
+pub(crate) struct Retention {
+    _permit: Option<Arc<OwnedSemaphorePermit>>,
+    debt: Mutex<Option<(Arc<AtomicU64>, u64)>>,
 }
-fn buffer(value: &Buffer, reservation: &Arc<OwnedSemaphorePermit>) -> Result<Buffer, ArrowError> {
+impl Retention {
+    pub(crate) fn new(permit: Option<Arc<OwnedSemaphorePermit>>) -> Self {
+        Self {
+            _permit: permit,
+            debt: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn retire(&self, counter: &Arc<AtomicU64>, bytes: u64) {
+        let mut debt = self.debt.lock().unwrap_or_else(|e| e.into_inner());
+        if debt.is_none() {
+            counter.fetch_add(bytes, Ordering::AcqRel);
+            *debt = Some((counter.clone(), bytes));
+        }
+    }
+}
+impl Drop for Retention {
+    fn drop(&mut self) {
+        if let Some((counter, bytes)) = self
+            .debt
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            counter.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+struct Owner<T> {
+    _buffer: Buffer,
+    _reservation: Arc<T>,
+}
+fn buffer<T: Send + Sync + std::panic::RefUnwindSafe + 'static>(
+    value: &Buffer,
+    reservation: &Arc<T>,
+) -> Result<Buffer, ArrowError> {
     let pointer = NonNull::new(value.as_ptr().cast_mut())
         .ok_or_else(|| ArrowError::InvalidArgumentError("null Arrow buffer pointer".into()))?;
     let owner = Arc::new(Owner {
@@ -26,9 +65,9 @@ fn buffer(value: &Buffer, reservation: &Arc<OwnedSemaphorePermit>) -> Result<Buf
     // pointer itself. Arrow propagates this owner through slices and children.
     Ok(unsafe { Buffer::from_custom_allocation(pointer, value.len(), owner) })
 }
-fn data(
+fn data<T: Send + Sync + std::panic::RefUnwindSafe + 'static>(
     value: ArrayData,
-    reservation: &Arc<OwnedSemaphorePermit>,
+    reservation: &Arc<T>,
 ) -> Result<ArrayData, ArrowError> {
     let buffers = value
         .buffers()
@@ -57,9 +96,9 @@ fn data(
         .nulls(nulls)
         .build()
 }
-pub(crate) fn retain_reservation(
+pub(crate) fn retain_reservation<T: Send + Sync + std::panic::RefUnwindSafe + 'static>(
     batch: RecordBatch,
-    reservation: Arc<OwnedSemaphorePermit>,
+    reservation: Arc<T>,
 ) -> Result<RecordBatch, ArrowError> {
     let arrays = batch
         .columns()

@@ -1,7 +1,7 @@
 # Write path review after the parallel WAL refactor
 
 Review date: 2026-10-11. Scope: HEAD `5cdca37` plus the current working-tree
-parallel WAL implementation. This is a review, not a record of fixes.
+parallel WAL implementation. The remediation section records the later fixes.
 
 The refactor provides independent physical writes across histories. The reviewed
 commit and publication paths preserve the intended division between WAL durability,
@@ -9,6 +9,30 @@ ingestion at I, queryability at Q, and checkpoint installation at C. The remaini
 issues are mainly availability, resource scheduling, and CPU work under locks.
 No data-loss defect was identified in the inspected normal commit path. This is
 not a proof against all failures.
+
+## Remediation status (2026-10-12)
+
+The findings below describe the reviewed implementation before the fixes. The
+current changes address all five paths. Verification evidence is recorded in
+[the fix report](../tmp/write-path-fixes-progress.md).
+
+| Finding | Current behavior | Regression evidence |
+| --- | --- | --- |
+| WP-R1 | Typed Busy admission keeps retirement pending; accepted uncertainty remains fatal. | `retirement_queue_capacity_waits_without_failing_other_tables`; `uncertain_retirement_execution_still_seals_service` |
+| WP-R2 | Owned ticket waits release maintenance capacity; bounded independent sampling stays active. Close drains actual work. | `blocked_reclaim_keeps_other_observations_fresh_and_close_drains`, including observation failure gating |
+| WP-R3 | Reserve history admission and resident bytes before upload. Keep one handoff inside the total budget. | `resident_base_admission_preserves_handoff_and_recovery_capacity`; `concurrent_first_bases_reserve_handoff_and_slices_keep_byte_leases`; existing unknown/stale-install tests |
+| WP-R4 | Store and history guards publish terminal failure after unwind cleanup. The owner still panics. | `close_panic_completes_store_and_history_observers` |
+| WP-R5 | Admission reads published byte/result counters and owner-based retained debt. Diagnostics enumerate immutable snapshots outside publication locks. | `admission_counters_follow_i_q_c_recovery_and_last_buffer_owner`; schema/result-only coverage; separate admission profile |
+
+The default v1 resident budget now admits three bases with one handoff. Four bases
+require at least 80 MiB. Long-lived readers and escaped buffers can still block
+handoff. Full rewrite workspace and complete result-history limits still apply.
+The [incremental checkpoint protocol](incremental-checkpoint-design.md) defines
+SD1 and its implementation tasks. Incremental storage is not implemented here.
+
+The remaining review sections are historical evidence, including the original
+reproduction outcomes and follow-up recommendations. Their line numbers refer
+to the reviewed source, not the fixed source.
 
 ## 1. Questions and evaluation criteria
 
@@ -304,8 +328,8 @@ from source files after the run. WP-R5 is a static analysis finding.
 The unchanged implementation was then checked with
 `CARGO_INCREMENTAL=0 cargo test --locked --lib`: 113 tests passed and 7 profiles
 were ignored. Local documentation links and whitespace were checked. This review does not claim real-S3, power-loss, peak-RSS, or new
-throughput verification. The requested deliverable is this document; no production
-fixes are included.
+throughput verification. The original review deliverable included no production fixes; the remediation
+section above describes the subsequent change.
 
 Fix WP-R1 and WP-R2 first. Then establish checkpoint handoff headroom and panic-safe
 close completion. Address the admission scan before drawing sustained-throughput

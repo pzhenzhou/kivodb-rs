@@ -13,6 +13,9 @@ pub struct RawRecord {
     pub record: DecidedRecord,
     /// Fresh memory domain, including when this record is reconstructed from WAL.
     pub run: crate::common::identity::RunId,
+    logical_bytes: u64,
+    cumulative_bytes: u64,
+    pub(crate) retention: Arc<crate::storage::Retention>,
     pub(crate) ingested_at: std::time::Instant,
 }
 /// A fixed, fully ingested interval (after, through] in one history.
@@ -68,6 +71,9 @@ pub(super) struct RunStore {
     pub runs: OrdMap<u64, Arc<RawRecord>>,
     pub results: HashMap<OperationId, RetainedResult>,
     pub bytes: u64,
+    pub result_bytes: u64,
+    pub(super) total_raw_bytes: u64,
+    covered_raw_bytes: u64,
 }
 impl RunStore {
     pub fn restore_results(
@@ -96,6 +102,7 @@ impl RunStore {
                     },
                 );
                 self.bytes = self.bytes.saturating_add(operation.len() as u64 + 256);
+                self.result_bytes += operation.len() as u64 + 256;
             }
         }
         if self.bytes > budget {
@@ -116,6 +123,7 @@ impl RunStore {
             .map(|(_, r)| r.clone())
             .collect();
         for raw in &removed {
+            self.covered_raw_bytes = raw.cumulative_bytes;
             self.runs.remove(&raw.record.revision);
             self.bytes = self.bytes.saturating_sub(raw.logical_bytes());
         }
@@ -146,7 +154,7 @@ impl RunStore {
     pub fn append(
         &mut self,
         identity: &LogIdentity,
-        record: DecidedRecord,
+        mut record: DecidedRecord,
         budget: u64,
     ) -> Result<(), EngineError> {
         if self.ingested.checked_add(1) != Some(record.revision) {
@@ -208,11 +216,30 @@ impl RunStore {
                 resource: "retained runs/results",
             });
         }
+        self.result_bytes += result_charge;
+        self.total_raw_bytes =
+            self.total_raw_bytes
+                .checked_add(charge)
+                .ok_or(EngineError::ResourceExhausted {
+                    resource: "history logical byte counter",
+                })?;
+        let retention = Arc::new(crate::storage::Retention::new(None));
+        if let crate::wal::RecordBody::Data {
+            payload: Some(payload),
+            ..
+        } = &mut record.body
+        {
+            *payload = crate::storage::retain_reservation(payload.clone(), retention.clone())
+                .map_err(super::input::invalid)?;
+        }
         self.ingested = record.revision;
         self.runs.insert(
             record.revision,
             Arc::new(RawRecord {
                 record,
+                logical_bytes: charge,
+                cumulative_bytes: self.total_raw_bytes,
+                retention,
                 run: crate::common::identity::RunId::fresh(),
                 ingested_at: std::time::Instant::now(),
             }),
@@ -223,19 +250,18 @@ impl RunStore {
 
 impl RawRecord {
     pub(crate) fn logical_bytes(&self) -> u64 {
-        match &self.record.body {
-            crate::wal::RecordBody::Data {
-                payload, mutations, ..
-            } => {
-                1024 + payload
-                    .as_ref()
-                    .map_or(0, |b| b.get_array_memory_size() as u64)
-                    + mutations
-                        .iter()
-                        .map(|m| m.primary_key.len() as u64 + 64)
-                        .sum::<u64>()
-            }
-            crate::wal::RecordBody::Schema { .. } => 1024,
+        self.logical_bytes
+    }
+}
+impl RunStore {
+    /// Prefix sums live in immutable roots. Published counters exclude private preparation.
+    pub(super) fn prefix_bytes(&self, revision: u64) -> u64 {
+        if revision <= self.covered {
+            self.covered_raw_bytes
+        } else {
+            self.runs
+                .get(&revision)
+                .map_or(self.total_raw_bytes, |r| r.cumulative_bytes)
         }
     }
 }

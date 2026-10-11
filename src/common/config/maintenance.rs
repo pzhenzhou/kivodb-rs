@@ -81,6 +81,9 @@ mod tests {
             limits.total_workspace_bytes,
             write.index_workspace_bytes + checkpoint.memory_bytes + checkpoint.resident_bytes
         );
+        let mut no_handoff = checkpoint.clone();
+        no_handoff.resident_bytes = no_handoff.memory_bytes;
+        assert!(MaintenanceLimits::derive(&write, &no_handoff, &dynamic).is_err());
         write.maintenance_bytes = write.index_workspace_bytes;
         assert!(MaintenanceLimits::derive(&write, &checkpoint, &dynamic).is_err());
     }

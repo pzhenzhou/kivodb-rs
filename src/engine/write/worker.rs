@@ -116,8 +116,8 @@ fn decide(
     mut candidates: VecDeque<Prepared>,
     mut publication: RunStore,
     checkpoint: u64,
+    debt: u64,
 ) -> Decision {
-    let debt = super::maintenance::retained_debt(table, publication.covered);
     let retained_budget = table
         .service
         .config
@@ -274,9 +274,13 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Prepared
             }
             continue;
         }
-        let (publication, checkpoint) = {
+        let (publication, checkpoint, debt) = {
             let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-            (p.0.clone(), p.2.view.checkpoint())
+            (
+                p.0.clone(),
+                p.2.view.checkpoint(),
+                super::maintenance::retained_debt(&table, p.0.covered),
+            )
         };
         let started = Instant::now();
         let permit = match table.service.finalizers.clone().acquire_owned().await {
@@ -291,7 +295,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Prepared
         let finalized = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let queue = started.elapsed();
-            let mut d = decide(&owner, work, publication, checkpoint);
+            let mut d = decide(&owner, work, publication, checkpoint, debt);
             d.sample.finalize_queue = queue;
             d
         })

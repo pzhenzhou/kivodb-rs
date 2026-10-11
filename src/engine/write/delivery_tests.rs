@@ -771,3 +771,203 @@ async fn profile_automatic_backlog_delivery() {
     assert_eq!(held.resident_base().unwrap().primary.len(), 64);
     db.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retirement_queue_capacity_waits_without_failing_other_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = configured(&dir);
+    c.write.queue_capacity = 1;
+    c.checkpoint.workers = 2;
+    c.catalog.drop_retention = Duration::ZERO;
+    let db = Database::initialize(Arc::new(Memory::default()), c, "queue".into())
+        .await
+        .unwrap();
+    let a = create(&db, "a").await;
+    let b = create(&db, "b").await;
+    let healthy = create(&db, "healthy").await;
+    let consumer = a
+        .retain_wal(RevisionToken {
+            identity: a.identity().clone(),
+            revision: 0,
+        })
+        .unwrap();
+    a.put(batch(vec![1])).await.unwrap();
+    checkpoint(&a).await;
+    let fault = a.inner.service.store.sync_fault(a.identity());
+    fault.arm(false);
+    drop(consumer);
+    let f = fault.clone();
+    tokio::task::spawn_blocking(move || f.wait()).await.unwrap();
+    db.catalog()
+        .drop_table("b", drop_options("queue-drop"))
+        .await
+        .unwrap();
+    until(|| a.inner.service.wal.maintenance_busy_count() > 0).await;
+    assert!(!a.inner.service.failed.load(Ordering::Acquire));
+    healthy.put(batch(vec![7])).await.unwrap();
+    fault.release();
+    until(|| {
+        a.inner
+            .service
+            .store
+            .histories()
+            .unwrap()
+            .iter()
+            .any(|h| &h.identity == b.identity() && h.retired)
+    })
+    .await;
+    healthy.put(batch(vec![8])).await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_reclaim_keeps_other_observations_fresh_and_close_drains() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = configured(&dir);
+    c.backlog.enabled = true;
+    c.backlog.wal_high_bytes = 8 << 30;
+    c.backlog.wal_low_bytes = 4 << 30;
+    c.checkpoint.retry_interval = Duration::from_millis(30);
+    let db = Database::initialize(Arc::new(Memory::default()), c, "observe".into())
+        .await
+        .unwrap();
+    let a = create(&db, "a").await;
+    let b = create(&db, "b").await;
+    until(|| a.backlog_sample().wal_bytes.is_some() && b.backlog_sample().wal_bytes.is_some())
+        .await;
+    let consumer = a
+        .retain_wal(RevisionToken {
+            identity: a.identity().clone(),
+            revision: 0,
+        })
+        .unwrap();
+    a.put(batch(vec![1])).await.unwrap();
+    checkpoint(&a).await;
+    let fault = a.inner.service.store.sync_fault(a.identity());
+    fault.arm(false);
+    drop(consumer);
+    let f = fault.clone();
+    tokio::task::spawn_blocking(move || f.wait()).await.unwrap();
+    let held_at = Instant::now();
+    until(|| {
+        b.inner
+            .backlog
+            .lock()
+            .unwrap()
+            .wal
+            .is_some_and(|(_, at)| at > held_at + Duration::from_millis(120))
+    })
+    .await;
+    b.put(batch(vec![2])).await.unwrap();
+    b.inner.backlog.lock().unwrap().fail_observation = true;
+    until(|| b.backlog_sample().wal_bytes.is_none()).await;
+    assert!(matches!(
+        b.submit_put(batch(vec![3])),
+        Err(EngineError::Backlog {
+            reason: "WAL observation unavailable or stale"
+        })
+    ));
+    b.inner.backlog.lock().unwrap().fail_observation = false;
+    until(|| b.backlog_sample().wal_bytes.is_some()).await;
+    b.put(batch(vec![3])).await.unwrap();
+    let closing = {
+        let a = a.clone();
+        tokio::spawn(async move { a.close().await })
+    };
+    until(|| a.inner.index_stopped.load(Ordering::Acquire) && *a.inner.timer_done.borrow()).await;
+    assert!(!closing.is_finished());
+    fault.release();
+    assert!(closing.await.unwrap().unwrap().failures.is_empty());
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resident_base_admission_preserves_handoff_and_recovery_capacity() {
+    for count in [3, 4] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = configured(&dir);
+        c.checkpoint.resident_bytes = (count + 1) * c.checkpoint.memory_bytes;
+        let memory = Arc::new(Memory::default());
+        let db = Database::initialize(memory.clone(), c.clone(), "bases".into())
+            .await
+            .unwrap();
+        let mut tables = Vec::new();
+        for n in 0..count {
+            let t = create(&db, &format!("t{n}")).await;
+            t.put(batch(vec![1])).await.unwrap();
+            checkpoint(&t).await;
+            tables.push(t);
+        }
+        for t in &tables {
+            t.put(batch(vec![2])).await.unwrap();
+            checkpoint(t).await;
+        }
+        let extra = create(&db, "extra").await;
+        let put = extra.put(batch(vec![1])).await.unwrap();
+        extra.await_queryable(put.revision()).await.unwrap();
+        extra.request_checkpoint().unwrap().wait().await.unwrap();
+        let objects = memory.objects.lock().unwrap().len();
+        assert!(matches!(
+            extra.publish_checkpoint().unwrap().wait().await,
+            Err(EngineError::ResourceExhausted {
+                resource: "checkpoint resident base admission"
+            })
+        ));
+        assert_eq!(memory.objects.lock().unwrap().len(), objects);
+        extra.discard_local_checkpoint().await.unwrap();
+        // The explicit failed attempt remains in the close report.
+        let _ = db.close().await;
+        drop(tables);
+        drop(extra);
+        drop(db);
+        let reopened = Database::open(memory.clone(), c.clone(), "bases".into())
+            .await
+            .unwrap();
+        reopened.close().await.unwrap();
+        drop(reopened);
+        if count == 4 {
+            c.checkpoint.resident_bytes = 64 << 20;
+            assert!(
+                Database::open(memory.clone(), c.clone(), "bases".into())
+                    .await
+                    .is_err()
+            );
+            c.checkpoint.resident_bytes = 80 << 20;
+            let recovered = Database::open(memory, c, "bases".into()).await.unwrap();
+            recovered.close().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uncertain_retirement_execution_still_seals_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = configured(&dir);
+    c.catalog.drop_retention = Duration::ZERO;
+    let db = Database::initialize(Arc::new(Memory::default()), c, "retire-fail".into())
+        .await
+        .unwrap();
+    let a = create(&db, "a").await;
+    let b = create(&db, "b").await;
+    let fault = a.inner.service.store.sync_fault(a.identity());
+    fault.arm(true);
+    let receipt = db
+        .catalog()
+        .drop_table("a", drop_options("failed-retire"))
+        .await
+        .unwrap();
+    let f = fault.clone();
+    tokio::task::spawn_blocking(move || f.wait()).await.unwrap();
+    fault.release();
+    until(|| b.inner.service.failed.load(Ordering::Acquire)).await;
+    assert!(b.put(batch(vec![1])).await.is_err());
+    assert!(a.inner.service.store.is_failed());
+    assert_eq!(
+        db.catalog()
+            .resolve_drop("failed-retire".into())
+            .await
+            .unwrap(),
+        receipt
+    );
+    assert!(db.close().await.is_err());
+}

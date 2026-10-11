@@ -191,6 +191,11 @@ async fn unknown_keeps_original_and_accepted_results_then_installs_survivors() {
     memory.mode.store(1, Ordering::Release);
     let publication = t.publish_checkpoint().unwrap();
     let result = publication.wait().await;
+    assert_eq!(service.resident_bases.available_permits(), 2);
+    assert_eq!(
+        service.resident_space.available_permits(),
+        (c.checkpoint.resident_bytes - c.checkpoint.memory_bytes) as usize
+    );
     assert!(
         matches!(result, Err(EngineError::PublicationUnknown { .. })),
         "{result:?}"
@@ -428,6 +433,7 @@ async fn pre_cas_resident_failure_never_publishes_and_stale_install_blocks() {
         .read(ReadTarget::Latest(key.clone()), 65536)
         .await
         .unwrap();
+    let object_count = memory.objects.lock().unwrap().len();
     let reservation = service
         .resident_space
         .clone()
@@ -440,6 +446,8 @@ async fn pre_cas_resident_failure_never_publishes_and_stale_install_blocks() {
         })
     ));
     assert!(memory.attempts.lock().unwrap().is_empty());
+    assert_eq!(memory.objects.lock().unwrap().len(), object_count);
+    assert_eq!(service.resident_bases.available_permits(), 3);
     assert_eq!(
         memory
             .read(ReadTarget::Latest(key.clone()), 65536)
@@ -503,17 +511,8 @@ async fn uploaded_orphans_do_not_change_fenced_restart_authority() {
     let put = writer.put(batch(vec![8, 8])).await.unwrap();
     writer.await_queryable(put.revision()).await.unwrap();
     let local = writer.request_checkpoint().unwrap().wait().await.unwrap();
-    let reservation = writer
-        .inner
-        .service
-        .resident_space
-        .clone()
-        .try_acquire_many_owned(c.checkpoint.resident_bytes as u32)
-        .unwrap();
-    assert!(matches!(
-        writer.publish_checkpoint().unwrap().wait().await,
-        Err(EngineError::ResourceExhausted { .. })
-    ));
+    memory.mode.store(4, Ordering::Release);
+    assert!(writer.publish_checkpoint().unwrap().wait().await.is_err());
     assert!(
         memory
             .objects
@@ -522,7 +521,7 @@ async fn uploaded_orphans_do_not_change_fenced_restart_authority() {
             .keys()
             .any(|key| key.as_str().contains(local.publication.as_ref().unwrap()))
     );
-    drop(reservation);
+    memory.mode.store(0, Ordering::Release);
     assert!(db.close().await.is_err());
     let reopened = Database::open(memory, c, "db".into()).await.unwrap();
     let recovered = reopened.writer(&receipt.identity).unwrap();
@@ -533,4 +532,114 @@ async fn uploaded_orphans_do_not_change_fenced_restart_authority() {
         matches!(recovered.resolve_operation(put.operation).await.unwrap().state, OperationState::Committed(r) if r.result.original.affected_rows == 2)
     );
     reopened.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_first_bases_reserve_handoff_and_slices_keep_byte_leases() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = configured(&dir);
+    c.checkpoint.workers = 4;
+    c.write.maintenance_bytes = 256 << 20;
+    let (_, service, tables) = fixture(&c, &["a", "b", "c", "d"]).await;
+    let mut memories = Vec::new();
+    for t in &tables {
+        memories.push(bind(t, &c).await);
+        let result = t.put(batch(vec![1])).await.unwrap();
+        t.await_queryable(result.revision()).await.unwrap();
+        t.request_checkpoint().unwrap().wait().await.unwrap();
+    }
+    let mut tickets = Vec::new();
+    for t in &tables[..3] {
+        t.inner
+            .publication_hooks
+            .arm(CheckpointPhase::PrepareInstall);
+        tickets.push(t.publish_checkpoint().unwrap());
+    }
+    until(|| {
+        tables[..3]
+            .iter()
+            .all(|t| t.inner.publication_hooks.entered.load(Ordering::Acquire))
+    })
+    .await;
+    assert_eq!(service.resident_bases.available_permits(), 0);
+    assert_eq!(
+        service.resident_space.available_permits(),
+        c.checkpoint.memory_bytes as usize
+    );
+    let before = memories[3].objects.lock().unwrap().len();
+    assert!(matches!(
+        tables[3].publish_checkpoint().unwrap().wait().await,
+        Err(EngineError::ResourceExhausted {
+            resource: "checkpoint resident base admission"
+        })
+    ));
+    assert_eq!(memories[3].objects.lock().unwrap().len(), before);
+    for t in &tables[..3] {
+        t.inner.publication_hooks.release.notify_one();
+    }
+    for ticket in tickets {
+        ticket.wait().await.unwrap();
+    }
+    for t in &tables {
+        t.discard_local_checkpoint().await.unwrap();
+    }
+
+    let old = tables[0].read_view().unwrap();
+    let slice = old
+        .resident_base()
+        .unwrap()
+        .data
+        .values()
+        .next()
+        .unwrap()
+        .column(0)
+        .slice(0, 1);
+    let put = tables[0].put(batch(vec![2])).await.unwrap();
+    tables[0].await_queryable(put.revision()).await.unwrap();
+    tables[0]
+        .request_checkpoint()
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    tables[0]
+        .publish_checkpoint()
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    tables[0].discard_local_checkpoint().await.unwrap();
+    drop(old);
+    let put = tables[1].put(batch(vec![2])).await.unwrap();
+    tables[1].await_queryable(put.revision()).await.unwrap();
+    tables[1]
+        .request_checkpoint()
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let before = memories[1].objects.lock().unwrap().len();
+    assert!(matches!(
+        tables[1].publish_checkpoint().unwrap().wait().await,
+        Err(EngineError::ResourceExhausted {
+            resource: "checkpoint resident ownership"
+        })
+    ));
+    assert_eq!(memories[1].objects.lock().unwrap().len(), before);
+    assert_eq!(slice.len(), 1);
+    drop(slice);
+    tables[1].discard_local_checkpoint().await.unwrap();
+    tables[1]
+        .request_checkpoint()
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    tables[1]
+        .publish_checkpoint()
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    close(&service, &tables).await;
 }

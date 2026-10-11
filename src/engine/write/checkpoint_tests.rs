@@ -304,6 +304,11 @@ async fn result_only_and_schema_positions_are_complete() {
         },
     })
     .unwrap();
+    super::maintenance_tests::assert_admission_counters(&t);
+    assert_eq!(
+        super::maintenance::admission_sample(&t.inner).uncheckpointed_bytes,
+        2048
+    );
     let (payload, mutations, digest) =
         super::input::prepare(&def, batch(vec![7]).records, &c.dynamic).unwrap();
     let pk = mutations[0].primary_key.clone();

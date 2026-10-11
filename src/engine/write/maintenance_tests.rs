@@ -23,7 +23,14 @@ pub(super) async fn checkpoint(t: &WriteTable) {
     let token = t.request_maintenance().unwrap();
     tokio::time::timeout(Duration::from_secs(15), t.await_checkpoint(token))
         .await
-        .unwrap()
+        .unwrap_or_else(|e| {
+            panic!(
+                "checkpoint timeout: {e}; progress={:?}; checkpoint={:?}; maintenance={:?}",
+                t.progress(),
+                t.checkpoint_sample(),
+                t.maintenance_sample()
+            )
+        })
         .unwrap();
     until(|| {
         t.checkpoint_sample().phase == CheckpointPhase::Idle
@@ -422,5 +429,111 @@ async fn unresolved_automatic_publication_releases_workers_and_keeps_original_ow
         .wait()
         .await
         .unwrap();
+    close(&service, &tables).await;
+}
+
+pub(super) fn assert_admission_counters(t: &WriteTable) {
+    let cheap = super::maintenance::admission_sample(&t.inner);
+    let full = t.maintenance_sample();
+    assert_eq!(cheap.result_records, full.result_records);
+    assert_eq!(cheap.result_bytes, full.result_bytes);
+    assert_eq!(cheap.uncheckpointed_bytes, full.uncheckpointed_bytes);
+    assert_eq!(cheap.index_backlog_bytes, full.index_backlog_bytes);
+    assert_eq!(cheap.retained_view_bytes, full.retained_view_bytes);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_counters_follow_i_q_c_recovery_and_last_buffer_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = configured(&dir);
+    let memory = Arc::new(Memory::default());
+    let db = Database::initialize(memory.clone(), c.clone(), "counters".into())
+        .await
+        .unwrap();
+    let t = create(&db, "t").await;
+    t.inner.index_hooks.hold();
+    let first = t.put(batch(vec![1, 1])).await.unwrap();
+    assert_admission_counters(&t);
+    assert!(super::maintenance::admission_sample(&t.inner).index_backlog_bytes > 0);
+    t.inner.index_hooks.release();
+    t.await_queryable(first.revision()).await.unwrap();
+    let old = t.read_view().unwrap();
+    let raw = old.tail().records().next().unwrap();
+    let crate::wal::RecordBody::Data {
+        payload: Some(payload),
+        ..
+    } = &raw.record.body
+    else {
+        panic!("data required")
+    };
+    let escaped = payload.column(0).slice(0, 1);
+    checkpoint(&t).await;
+    drop(old);
+    assert_admission_counters(&t);
+    assert!(super::maintenance::admission_sample(&t.inner).retained_view_bytes > 0);
+    drop(escaped);
+    until(|| super::maintenance::admission_sample(&t.inner).retained_view_bytes == 0).await;
+    let base = t.read_view().unwrap();
+    let escaped = base
+        .resident_base()
+        .unwrap()
+        .data
+        .values()
+        .next()
+        .unwrap()
+        .column(0)
+        .slice(0, 1);
+    t.put(batch(vec![1])).await.unwrap();
+    checkpoint(&t).await;
+    drop(base);
+    assert_admission_counters(&t);
+    assert!(super::maintenance::admission_sample(&t.inner).retained_view_bytes > 0);
+    drop(escaped);
+    until(|| super::maintenance::admission_sample(&t.inner).retained_view_bytes == 0).await;
+    db.close().await.unwrap();
+    let reopened = Database::open(memory, c, "counters".into()).await.unwrap();
+    let restored = reopened.writer(t.identity()).unwrap();
+    assert_admission_counters(&restored);
+    assert_eq!(
+        super::maintenance::admission_sample(&restored.inner).result_records,
+        2
+    );
+    restored.put(batch(vec![1])).await.unwrap();
+    checkpoint(&restored).await;
+    assert_admission_counters(&restored);
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "admission cost with fixed live PK and growing original result history"]
+async fn profile_admission_result_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = configured(&dir);
+    c.backlog.enabled = true;
+    // Keep the v1 full rewrite capacity from confounding the admission measurement.
+    c.checkpoint.memory_bytes = 256 << 20;
+    c.checkpoint.resident_bytes = 512 << 20;
+    c.write.maintenance_bytes = 1 << 30;
+    c.checkpoint.retry_interval = Duration::from_millis(20);
+    let (_, service, tables) = fixture(&c, &["profile"]).await;
+    let t = &tables[0];
+    bind(t, &c).await;
+    let mut count = 0;
+    for target in [16, 128, 1024] {
+        while count < target {
+            t.put(batch(vec![1])).await.unwrap();
+            count += 1;
+        }
+        checkpoint(t).await;
+        assert_admission_counters(t);
+        let gate = t.inner.gate.lock().unwrap();
+        let started = Instant::now();
+        for _ in 0..100_000 {
+            std::hint::black_box(super::backlog::admit(t, &gate, 0)).unwrap();
+        }
+        let ns = started.elapsed().as_nanos() / 100_000;
+        eprintln!("admission results={target} live_pk=1 samples=100000 mean_wall_ns={ns}");
+        drop(gate);
+    }
     close(&service, &tables).await;
 }

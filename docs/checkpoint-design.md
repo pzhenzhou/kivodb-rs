@@ -1,5 +1,8 @@
 # Rust Checkpoint Design
 
+The separate [incremental checkpoint protocol](incremental-checkpoint-design.md)
+defines SD1 and its later implementation stages. The full v1 path remains active.
+
 Status: Detailed design. Explicit remote publication and installation are
 implemented within the [current publication boundary](checkpoint-publication.md).
 Automatic WAL reclaim and private recovery are implemented within the
