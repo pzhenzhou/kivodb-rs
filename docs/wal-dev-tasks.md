@@ -1,5 +1,12 @@
 # WAL Development Tasks
 
+The M1-M3 tasks below record the original component scope. The current
+[WAL design](wal-log-design.md) supersedes its shared-backend layout and reserved
+concurrency settings. Independent history backends now use bounded physical
+parallelism and owned maintenance. Reclaim and retirement are implemented.
+Historical test counts below do not describe the current suite.
+
+
 Status: M1, M2, and M3 are complete for the independent synchronous WAL scope.
 
 ## 1. Scope and working rules

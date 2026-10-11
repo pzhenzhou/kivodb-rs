@@ -36,7 +36,8 @@ their data independently. No remote garbage collection occurs.
 Retirement requires confirmed DROP, completed local work, the persisted retention
 deadline, released ReadView pins, and released WAL consumers. The worker persists
 logical compaction and the retirement marker in one synced WAL batch. Physical
-purge preserves other groups. Permanent identity metadata prevents history reuse.
+purge touches only that history backend. The executor then closes the retired
+backend and releases its open-history slot. Permanent identity metadata prevents history reuse.
 A retirement I/O failure quarantines the task and requires restart; it does not
 infer success. Startup validates tombstones against WAL metadata, fences dropped
 table CURRENT when retirement is pending, and resumes eligible cleanup. Missing
@@ -56,7 +57,7 @@ behavior. Enable and size this policy for a capacity-managed deployment. Neither
 setting alone establishes unattended sustained-service acceptance.
 
 Before assigning an operation ID, admission observes uncheckpointed logical
-bytes, retained-view debt, complete result count, and optional shared WAL usage.
+bytes, retained-view debt, complete result count, and optional per-history WAL usage.
 High watermarks pause new acceptance. Admission resumes only after applicable
 low watermarks are met. A pause requests maintenance even when regular byte and
 interval triggers are not due. Unknown publication and terminal checkpoint
@@ -79,10 +80,10 @@ object, and resident limits. A terminal impossible rewrite blocks admission;
 restarting does not make its data smaller. Existing accepted results remain
 resolvable from WAL and checkpoint recovery.
 
-Optional WAL watermarks use shared backend file usage sampled on the blocking
+Optional WAL watermarks use per-history backend segment-span estimates sampled on the blocking
 maintenance lane. Missing observations, observations older than three retry
 intervals, and high usage pause admission. Zero disables this observation gate.
-Backend preallocation, other histories, consumer retention, sampling delay, and
+Backend preallocation, consumer retention, sampling delay, and
 pending writes can exceed a watermark. This is not a filesystem quota or proof
 that purge can reach the low watermark. A threshold below mandatory backend
 metadata requires operator correction. Restart samples again before accepting.

@@ -1,16 +1,12 @@
 # KivoDB Rust WAL Design
 
-Status: WAL reclaim and physical purge now follow the
-[recovery and maintenance contract](recovery-maintenance.md). History retirement
-remains unsupported. The synchronous WAL implementation and its M1-M3 component verification are complete. See the development tasks for acceptance evidence and verification limits.
-
-The [write path design](write-path-design.md) adds ordered batch upsert with
-repeated PKs. New appends emit envelope v2. Recovery accepts v1 and v2 with their
-respective validation rules. Section 14 defines that format change. Section 15
-defines the preparation boundary. Checked IPC and envelope encoding now run
-outside the global lease. The optional [WAL executor](wal-execution.md) adds
-bounded CPU lanes and one fair physical slot. Historical M1-M3 evidence remains
-separate from these changes. Put and I publication remain outside this component.
+Status: Each table/history owns one raft-engine instance and its segment files.
+WalExecutor runs bounded physical writes in parallel across histories. Reclaim,
+purge, and retirement follow the [maintenance contract](recovery-maintenance.md).
+The [write path](write-path-design.md) preserves commit order within each history.
+New appends use envelope v2. Recovery accepts v1 and v2 records in the new local
+layout. Old shared-backend directories are unsupported; no migration is provided.
+Put success still requires ingestion publication at I after WAL durability.
 
 The types, errors, WalStorage trait, RecoveryReader trait, WalStore, and WalRecoveryReader are available in `kivodb::wal`. Record implementation progress in `tmp/wal-log-progress.md`. Do not update `rust-refactor-plan.md` after each successful build or test.
 
@@ -25,16 +21,16 @@ Use `raft-engine = "=0.4.2"`. This component does not use Raft consensus, networ
 | Basic component to implement | Operation reserved for later integration |
 | --- | --- |
 | Explicit initialization, open, exclusive access, and close | Catalog initialization and Create/Drop publication |
-| Persistent mapping from table/history to group | Complete DDL failure compensation and history retirement |
+| Persistent history directories and retirement markers | Catalog DDL publication |
 | Data/Schema record codecs and Arrow IPC storage | Complete business schema management, Dynamic conversion, and KeyCodec |
 | Size-limited append groups, synchronous persistence, and typed errors | Request scheduling, backpressure, Put, operation lookup, and I/Q publication |
 | Sequential recovery reads from a checkpoint baseline | S3 checkpoint loading and reconstruction of Engine state and indexes |
 | Basic limits for write buffers and recovery reads | Complete process memory accounting, hard disk quotas, and maintenance scheduling |
-| Reclamation and retirement interface contracts | Logical compaction, physical purge, automatic reclamation, and complete DROP |
+| Logical compaction, physical purge, and retirement | Engine retention and checkpoint authorization |
 
 Do not implement Inventory in this phase. Recovery does not require an Inventory scan. Do not add a separate confirmation file, a second WAL, a Header/Seal/STATE protocol, or another full scan. Methods without an implementation must return `Unsupported`. They must not return success without performing the operation.
 
-The original component release did not reclaim entries. The current WalStore implements caller-authorized logical reclaim and shared physical purge. Engine installation and consumer retention authorize reclaim. Configured disk and buffer budgets remain reserved settings, not enforced quotas.
+The original component release did not reclaim entries. The current WalStore implements caller-authorized logical reclaim and per-history physical purge. Engine installation and consumer retention authorize reclaim. WalExecutor enforces buffer reservations. Disk quota settings remain reserved.
 
 ## 2. Authority and invariants
 
@@ -168,7 +164,7 @@ pub trait WalStorage: Send + Sync {
 
     fn reclaim(&self, boundary: ReclaimBoundary) -> Result<ReclaimReport, WalError>;
     fn retire_history(&self, identity: LogIdentity) -> Result<(), WalError>;
-    fn purge(&self) -> Result<PurgeReport, WalError>;
+    fn purge(&self, identity: &LogIdentity) -> Result<PurgeReport, WalError>;
 }
 ```
 
@@ -182,7 +178,9 @@ The last three methods have defaults in the source trait. Each default returns `
 
 ### 3.2 Operation contracts
 
-All storage methods block the calling thread. The caller selects the execution environment. WAL does not create a runtime, request queue, or worker pool.
+WalStorage methods block the calling thread. WalExecutor supplies the bounded
+runtime queue. Each backend has an isolated read/purge lane; no method creates a
+Tokio runtime.
 
 | Operation | Inputs and ownership | Success and preconditions | Failure behavior |
 | --- | --- | --- | --- |
@@ -194,8 +192,8 @@ All storage methods block the calling thread. The caller selects the execution e
 | finish_recovery | Consumes the reader on success or failure. | Requires the same store instance, its active recovery session, and successful EOF. The caller confirms completed replay. Installs schema references, enters Ready, and returns read statistics without a persistent write. | Conflict for a foreign instance, inactive session, or missing EOF; RecoveryFailed for a failed reader; Failed/Closed for store state. Dropping a rejected reader abandons only its own active session. |
 | close | Borrows the store and controls shared lifecycle state. | Rejects new calls, waits for active synchronous calls, releases the backend and directory lock. | Report directory-lock release errors. Backend Drop logs truncation errors and panics on fsync failure. Never reopen admission after close. Close remains available after a returned store failure. |
 | reclaim | Owns ReclaimBoundary with one safe revision token. | Engine authorizes installed coverage and consumer permission. WAL validates identity, coverage, and Ready state. One sync batch persists compaction and monotonic metadata. | InvalidInput, HistoryNotFound, Conflict, storage error, or failed/closed state. A possibly applied write error fails the store until reopen. |
-| retire_history | Owns the history identity. | Reserved contract: the caller owns DDL publication, retention, and retirement authorization. | This release always returns Unsupported without changing storage. |
-| purge | Borrows the store. | The backend preserves live entries and metadata across all groups. Suggested compaction IDs do not authorize further logical reclaim. | Storage error or failed/closed state. Byte observations are not quota refunds. |
+| retire_history | Owns the history identity. | Caller authorizes DROP completion and retention. Persist compaction and a permanent retirement marker atomically. | Conflict for invalid lifecycle, storage error, or failed/closed state. An uncertain write fails the store. |
+| purge | Borrows the store. | The selected history backend preserves its live entries and metadata. Suggested compaction IDs do not authorize further logical reclaim. | Storage error or failed/closed state. Byte observations are not quota refunds. |
 
 A failed open or initialize must release resources acquired by that call. Do not remove partial data automatically. Initialization errors can require explicit inspection before a retry.
 
@@ -244,7 +242,7 @@ The caller must apply every delivered record and finish replay before confirmati
 
 | State | Allowed operations | Transition |
 | --- | --- | --- |
-| Store Open | Normal operations subject to history state | Uncertain mutation or shared backend failure -> Failed; close -> Closing |
+| Store Open | Normal operations subject to history state | Uncertain mutation or backend failure -> Failed; close -> Closing |
 | Store Failed | close and local reader summary | close -> Closing; reopen requires a new store instance |
 | Store Closing | Wait for the same close operation | Backend and lock release -> Closed |
 | Store Closed | Repeated close and local reader summary | No transition back to Open |
@@ -255,7 +253,11 @@ The caller must apply every delivered record and finish replay before confirmati
 
 New histories start in Ready. Repeating create_history does not bypass recovery or change the existing history state. A new open restores existing histories to NeedsRecovery.
 
-WalStore uses one exclusive operation lease across histories. The lease covers revision checks, backend writes, and durable-position updates as one ordered operation. A short lifecycle mutex grants the lease. No mutex guard spans encoding, I/O, or backend destruction. It must also protect group allocation and lifecycle state. Concurrent callers do not receive an automatic revision reordering service. A caller that submits revisions out of order can receive RevisionMismatch.
+Each HistoryLog has an exclusive operation lease. The lease covers revision checks,
+backend writes, and durable-position updates for that history. WalStore holds its
+registry mutex only to admit calls and copy handles. No registry guard spans
+encoding, I/O, lease waits, or backend destruction. Concurrent callers receive no
+revision reordering service. Out-of-order revisions can fail RevisionMismatch.
 
 Close changes the store state before it waits for active synchronous calls.
 Append enters before encoding and holds a counted guard until the call ends.
@@ -265,23 +267,85 @@ Close does not wait for an idle reader object to be dropped. Reader handles must
 not retain the backend lock after close. Repeated close calls observe the same
 completion outcome. WAL owns no detached request queue.
 
-## 4. Group mapping and local metadata
+## 4. History directories and local metadata
 
-One database instance uses one physical raft-engine. Tables share physical log files. Each table/history has a separate group. Business interfaces do not expose group IDs.
+### Layout and publication
 
-Reserve group 0 for small control key-value pairs. These pairs store the format version, database ID, next group ID, and identity-to-group mapping. Allocate group IDs from 1 in increasing order. Report overflow as an error. Encode each identity key as two UTF-8 strings with length prefixes. Do not concatenate identity strings without boundaries.
+WalStore owns the database root lock and routes calls to HistoryLog instances.
+Each HistoryLog owns one raft-engine instance. An instance rotates multiple
+append and rewrite segment files. There is no engine per segment file.
 
-Create a history with one synchronized LogBatch. Include the mapping, the next group ID, and the new group's initial schema and identity metadata. On a repeated create request, compare existing metadata before allocation. Do not allocate a second group.
+```text
+wal/
+  KIVO.LOCK
+  STORE.json
+  histories/
+    <history-key>/
+      KIVO.LOCK
+      LOCK
+      <raft-engine segment files>
+    .creating-<unique-id>/
+```
 
-Each history stores its format version, identity, initial schema, and `last_revision` in control metadata. It also reserves `reclaimed_through` for future use. Append entries and update `last_revision` in the same synchronized LogBatch.
+STORE.json records `format_version=2` and the database identity. The history key
+is SHA-256 over the table ID and history epoch. Each UTF-8 string has a preceding
+little-endian u64 byte length. Open validates the stored identity against the
+key. Hashing does not replace identity validation.
 
-This metadata supports backend consistency and later revision assignment. It is not independent proof of confirmation. It cannot prove that an entire physical suffix has not disappeared with its metadata.
+CREATE reserves an open-history slot, then releases the registry guard. It
+initializes a temporary directory and syncs the initial metadata. It closes that
+backend, renames the directory to its final key, and syncs the histories parent.
+Only final directories are authoritative. Open ignores `.creating-*` remnants;
+it does not infer successful creation from them or automatically delete them.
+A repeated CREATE compares the original identity and schema. Partial root
+initialization is never overwritten. Each backend also holds its native lock.
 
-Compaction retains control metadata even when it removes all entries. Do not interpret `last_index=None` as a new history. Store large Arrow payloads in entries, never in control key-value pairs.
+Group 0 contains backend format and database identity metadata. Group 1 contains
+the only history and its entries. No global group allocator or next-group counter
+is needed. History metadata includes identity, initial schema, last_revision,
+reclaimed_through, and retirement state. Append updates entries and last_revision
+in the same synchronized batch. Compaction preserves control metadata.
 
-Kivo uses `KIVO.LOCK` for directory exclusion before backend open. This empty lock file carries no persistent identity or confirmation state. It remains after close. Partial initialization must not be overwritten. raft-engine also holds its own directory lock.
+Root metadata uses JSON version 2. Backend control values retain JSON version 1.
+Decoders reject unknown versions, unknown fields, and duplicate fields. Each
+control value is subject to max_record_bytes. Metadata is not proof that a whole
+physical suffix has survived local volume loss.
 
-Encode control values as Serde JSON with explicit `format_version=1`. Reject unknown fields, duplicate fields, and unknown versions. Apply `max_record_bytes` to each control value. Persist control values through raft-engine only. Do not write a separate Kivo STATE file.
+### Resource and lifecycle ownership
+
+max_open_logs limits active backend instances, including dropped histories that
+still await retirement. Retirement persists its marker and compaction, purges the
+history, publishes immutable retired metadata, and closes the backend. Permanent
+metadata prevents identity reuse. Retired entries no longer consume an open slot.
+Startup finishes purge for durable retirement markers left by an interrupted
+cleanup. Database Close drains entered calls and closes every remaining backend once.
+
+Each raft-engine 0.4.2 instance owns a metrics thread. Kivo also owns one bounded
+read/purge thread per instance. The dependency's thread-local block cache keys
+FileBlockHandle without Engine identity. Both reads and purge rewrites use that
+cache, so they must stay on their instance's isolated thread. Shared blocking
+workers perform appends. Backend indexes, buffers, file descriptors, threads, and
+baseline append/rewrite files scale with active histories. Queue byte accounting
+does not cover all these costs.
+
+### Changes from the previous implementation
+
+The previous shared Engine, global operation lease, and single physical dispatch
+slot could overlap encoding with sync but could not persist B while A's sync was
+blocked. Separate raft-engine groups did not remove that serialization.
+
+- store.rs now owns root locking, directory publication, routing, and global failure.
+- history.rs holds the existing codec/backend protocol for one history.
+- executor.rs replaces the global turn with bounded history dispatch and one
+  reserved maintenance lane. Runtime CREATE, reclaim/purge, and retirement use it.
+- backend.rs isolates both reads and purge on the history cache lane.
+- Lifecycle, retirement, and maintenance callers submit owned executor commands.
+- Config derives physical capacity; backlog samples each history separately.
+- Obsolete global-turn tests are replaced by WAL and Put-to-I concurrency tests.
+  Existing codec, recovery, uncertain-result, and retention tests remain.
+
+Directory helpers stay in store.rs. This change adds no directory.rs module,
+new storage trait, dependency, index format, or checkpoint format.
 
 ## 5. WAL record format
 
@@ -380,18 +444,16 @@ The upstream `write(..., true)` synchronizes the log after writing. Do not retur
 
 ### 6.2 Ownership and limits
 
-The current WalStore encodes checked IPC and envelopes before its global
-operation lease. The lease covers final mutable-state checks, backend framing,
-write, and synchronization. Recovery and control operations also use the lease.
-The optional [WalExecutor](wal-execution.md) owns bounded accepted groups,
-separate CPU lanes, and one FIFO physical turn among ready histories. It does
-not assign revisions or publish I. Direct synchronous callers own their own
-admission and scheduling; they must not bypass an executor's fairness policy.
+Encoding runs before the history operation lease. The lease covers final state
+checks, backend framing, write, and sync. The [executor](wal-execution.md) bounds
+CPU work and physical writes. Foreground capacity is
+`min(write.wal_workers, wal.sync_concurrency - 1)`. One additional slot is reserved
+for maintenance. A busy history cannot occupy another history's dispatch turn.
+Once an executor claims a store, direct runtime mutations fail Conflict.
 
-Close drains entered operations, including work that has not acquired the lease.
-Dropping an executor ticket does not cancel accepted work. These component
-bounds are not a process memory budget. Reserved concurrency settings do not
-provide concurrent backend append or cross-history physical group commit.
+Close drains entered operations and accepted executor commands. Dropping a
+ticket cannot cancel accepted work. These limits are not a process RSS budget.
+Parallel history backends do not provide a cross-table transaction.
 
 Submitting a group in one backend LogBatch does not create a business transaction across its separate operations. Each Data record retains its original result.
 
@@ -405,7 +467,7 @@ raft-engine 0.4.2 panics when a backend fsync fails. Kivo preserves this behavio
 
 A process can stop after synchronization but before its caller observes the receipt. Such a record can appear after restart. WAL does not implement ResolveOperation. The caller uses operation identities, digests, and original results when integrating business retries.
 
-A recovery decode failure puts that history in RecoveryFailed. If the failure makes shared backend I/O unavailable, the complete store enters Failed.
+A recovery decode failure puts that history in RecoveryFailed. If the failure makes backend I/O unavailable, the complete store enters Failed.
 
 ## 7. Checkpoints and restart recovery
 
@@ -502,11 +564,15 @@ For `R=safe_through.revision`, a raft-engine Compact command uses index `R+1`. T
 
 Write reclaimed_through and the Compact command in the same synchronized LogBatch. Report logical reclamation only after success. Do not use the 0.4.2 `compact_to()` convenience method for this durability contract: it writes without synchronization and logs write errors instead of returning them.
 
-Physical purge is separate from logical compaction. A physical file can contain live entries from other histories. The backend can require a rewrite before it removes that file. Do not delete shared files based on one table's checkpoint. Do not release physical disk budget immediately from the logical byte count removed by compaction. A purge failure does not roll back a confirmed checkpoint.
+Physical purge is separate from logical compaction. It acts only on the selected
+history backend. The backend can rewrite live entries before removing a file.
+Never delete files to meet a byte watermark or file-count limit. Logical reclaim
+is not an immediate disk-space refund. A purge failure does not roll back a
+confirmed checkpoint.
 
-The original component release returned Unsupported for maintenance. WalStore now implements reclaim and purge. History retirement still returns Unsupported.
+The original component release returned Unsupported for maintenance. WalStore now implements reclaim and purge. History retirement persists a permanent marker and compacts its entries.
 
-Future lifecycle integration can call retire_history only after active writes complete and the retired identity is durable. Retention and consumer conditions must also permit retirement. The old identity remains permanently unavailable for reuse. A DROP request alone does not authorize cleanup.
+Engine lifecycle calls retire_history only after active writes complete and the retired identity is durable. Retention and consumer conditions must also permit retirement. The old identity remains permanently unavailable for reuse. A DROP request alone does not authorize cleanup.
 
 ### 8.2 Memory and close
 
@@ -549,9 +615,9 @@ Do not use `#[from]` to convert every Backend error into Rejected. The failure s
 
 ## 10. Configuration and dependencies
 
-Keep the precedence `defaults < TOML < KIVODB_ environment variables`. Keep all configuration in the existing kivo_config.rs. This task does not change configuration module organization.
+Keep the precedence `defaults < TOML < KIVODB_ environment variables`. Keep configuration types and derived limits under common::config.
 
-| Existing setting | Default | Meaning in the first WAL release |
+| Existing setting | Default | Current meaning |
 | --- | --- | --- |
 | dir | ./data/wal | Local persistent directory |
 | segment_bytes | 256 MiB | Backend target file size, not an absolute file-size limit |
@@ -561,8 +627,8 @@ Keep the precedence `defaults < TOML < KIVODB_ environment variables`. Keep all 
 | max_mutations | 65536 | Maximum mutations per Data record |
 | max_buffer_bytes | 256 MiB | Conservative accepted-work charge limit in WalExecutor. The direct synchronous API does not enforce this aggregate budget. |
 | max_decode_bytes | 64 MiB | Per-record decode charge: envelope bytes plus eight bytes per IPC field-node element |
-| max_open_logs | 32 | Maximum registered histories. It does not define a request queue or physical file-handle count. |
-| sync_concurrency | 4 | Reserved for caller-side scheduling. WAL does not create synchronization workers. |
+| max_open_logs | 32 | Maximum open history backends, not a segment or file-descriptor limit. |
+| sync_concurrency | 4 | Global physical capacity; one slot is reserved for maintenance. |
 | max_disk_bytes / high_watermark_percent | 8 GiB / 80 | Reserved for disk admission and maintenance. The first release does not enforce a hard disk quota. |
 | recycle_files_per_log | 2 | Retained configuration. No custom file recycling pool in this phase. |
 
@@ -743,16 +809,14 @@ Private Data preparation now owns IPC before revision assignment. Finalization
 binds the original result and enforces the combined record/decode limits without
 encoding IPC again. WalExecutor now provides bounded CPU lanes, fair dispatch,
 and owned completion. See [execution contracts](wal-execution.md) for the
-implemented boundary and measurement limits. Put/I, retirement, and checkpoint
-integration remain later work.
+implemented boundary and measurement limits. Engine owns Put/I publication
+and checkpoint authorization.
 
 ### Physical layout and private preparation
 
-Keep one raft-engine with one group per table/history. Keep one Engine physical
-write-dispatch slot initially. Independent table CPU work must not wait for that
-slot. Per-table prepared queues and one commit owner retain history ordering.
-Cross-history backend group commit is a later experiment, not a capability gained
-by adding workers or by assigning separate raft-engine groups.
+Use the independent history backends in section 4. Bounded physical capacity
+permits parallel sync across histories. Per-table prepared queues and one commit
+owner retain ordering through I. Cross-history group commit is outside this design.
 
 Use sealed preparation values inside the WAL codec/adapter boundary. Constructors
 are private. They bind codec version, validated limits, payload/schema identity,
@@ -857,8 +921,32 @@ Required verification before enabling the prepared path:
    group fill for mixed small/large tables, long PKs, and high-row-count batches.
 6. Re-run real-storage crash, post-write error, fsync panic, and recovery gates.
 
-Optimize physical parallelism or cross-history batching only after these results.
-A shared physical batch would need per-history receipts, atomic backend metadata,
-uncertainty fan-out to every included history, and exclusion of concurrent control
-operations. A separate-backend design would instead require globally bounded
-fsync concurrency and per-instance resource/lifecycle accounting.
+Physical parallelism uses the explicit global limit in section 6.2. Cross-history
+batching is not part of this implementation.
+
+## 16. Segment sizing and WAL growth
+
+`wal.segment_bytes` maps to raft-engine target_file_size for each history. The
+backend checks rotation before an append, so this target is not an absolute file
+size. purge_threshold is twice the target. Recycling and prefill remain disabled.
+No max-file-count setting is added: deleting a required segment would lose decided
+operations, and stopping solely on file count would ignore segment size and lag.
+
+Optional `backlog.wal_high_bytes` and `wal_low_bytes` apply to each history when
+backlog is enabled. High usage pauses new Put admission and requests maintenance.
+Low usage resumes admission after retained consumers permit reclaim. Accepted
+work must still finish. The observation is raft-engine's segment-span estimate,
+including append and rewrite files, not allocated filesystem blocks. Observation
+retains an entered-call guard but does not wait for the append lease. Sampling,
+pending writes, rewrites, and consumer retention can exceed the high watermark.
+Keep thresholds above mandatory backend files. These are soft admission limits,
+not a disk quota. Existing max_disk_bytes and high_watermark_percent stay reserved.
+
+MySQL uses redo capacity to drive checkpoint flushing and log-space pressure;
+see [MySQL redo logs](https://dev.mysql.com/doc/refman/8.4/en/innodb-redo-log.html).
+PostgreSQL treats max_wal_size as a soft checkpoint threshold; slots and archive
+lag can retain more WAL; see [PostgreSQL WAL configuration](https://www.postgresql.org/docs/18/wal-configuration.html).
+Both use shared logging. Kivo chooses independent backends to meet its explicit
+cross-table persistence requirement. That choice is not a general claim that
+separate logs outperform shared group commit. Throughput depends on sync latency,
+I/O capacity, workload size, CPU work, and the active-history resource cost.

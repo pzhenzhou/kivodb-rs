@@ -449,8 +449,9 @@ impl CheckpointConfig {
 /// Synchronous WAL limits and settings retained for database integration.
 ///
 /// The WAL enforces record/group/mutation/decode limits and `max_open_logs`.
-/// `segment_bytes` sets the backend target file size. Buffer/disk budgets,
-/// watermarks, recycling, and sync concurrency remain integration settings.
+/// `segment_bytes` sets each backend target file size. WalExecutor enforces
+/// buffer reservations and global physical concurrency. Disk quota and recycling
+/// settings remain reserved; optional history watermarks live in BacklogConfig.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WalConfig {
@@ -471,9 +472,10 @@ pub struct WalConfig {
     pub high_watermark_percent: usize,
     /// Reserved. The standalone WAL disables backend recycling.
     pub recycle_files_per_log: usize,
-    /// Maximum registered table histories, not a file descriptor limit.
+    /// Maximum open history backends, including dropped histories awaiting retirement.
+    /// Retired metadata does not consume this capacity. This is not an FD limit.
     pub max_open_logs: usize,
-    /// Reserved for caller scheduling. The standalone WAL serializes its operations.
+    /// Global executor physical capacity, including one reserved maintenance slot.
     pub sync_concurrency: usize,
 }
 

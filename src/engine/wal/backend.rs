@@ -46,16 +46,21 @@ pub(super) fn write(engine: &Backend, batch: &mut LogBatch) -> Result<(), WalErr
 
 /// raft-engine 0.4.2's thread-local entry cache keys only FileBlockHandle, not
 /// Engine identity. Reusing a caller thread across stores can return another
-/// store's block. One bounded read lane per open store isolates that cache.
+/// store's block. One bounded read/purge lane per history isolates that cache.
 /// The lane is joined before releasing the store's exclusive directory lock.
 pub(super) struct ReadLane {
     sender: Option<std::sync::mpsc::SyncSender<ReadRequest>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
-struct ReadRequest {
-    group: u64,
-    revision: u64,
-    reply: std::sync::mpsc::SyncSender<Result<Option<KivoWalEntry>, WalError>>,
+enum ReadRequest {
+    Entry {
+        group: u64,
+        revision: u64,
+        reply: std::sync::mpsc::SyncSender<Result<Option<KivoWalEntry>, WalError>>,
+    },
+    Purge {
+        reply: std::sync::mpsc::SyncSender<Result<(), WalError>>,
+    },
 }
 impl ReadLane {
     pub fn new(engine: std::sync::Arc<Backend>) -> Result<Self, WalError> {
@@ -64,10 +69,25 @@ impl ReadLane {
             .name("kivodb-wal-read".into())
             .spawn(move || {
                 while let Ok(request) = receiver.recv() {
-                    let result = engine
-                        .get_entry::<Entries>(request.group, request.revision)
-                        .map_err(|e| error("read entry", e));
-                    let _ = request.reply.send(result);
+                    match request {
+                        ReadRequest::Entry {
+                            group,
+                            revision,
+                            reply,
+                        } => {
+                            let result = engine
+                                .get_entry::<Entries>(group, revision)
+                                .map_err(|e| error("read entry", e));
+                            let _ = reply.send(result);
+                        }
+                        ReadRequest::Purge { reply } => {
+                            let result = engine
+                                .purge_expired_files()
+                                .map(|_| ())
+                                .map_err(|e| error("purge", e));
+                            let _ = reply.send(result);
+                        }
+                    }
                 }
             })
             .map_err(|e| WalError::Backend {
@@ -80,12 +100,22 @@ impl ReadLane {
         })
     }
 
+    pub fn purge(&self) -> Result<(), WalError> {
+        let (reply, receiver) = std::sync::mpsc::sync_channel(1);
+        self.sender
+            .as_ref()
+            .ok_or(WalError::Closed)?
+            .send(ReadRequest::Purge { reply })
+            .map_err(|_| WalError::Failed)?;
+        receiver.recv().map_err(|_| WalError::Failed)?
+    }
+
     pub fn read(&self, group: u64, revision: u64) -> Result<Option<KivoWalEntry>, WalError> {
         let (reply, receiver) = std::sync::mpsc::sync_channel(1);
         self.sender
             .as_ref()
             .ok_or(WalError::Closed)?
-            .send(ReadRequest {
+            .send(ReadRequest::Entry {
                 group,
                 revision,
                 reply,

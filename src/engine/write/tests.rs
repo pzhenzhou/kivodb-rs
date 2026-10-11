@@ -110,9 +110,9 @@ pub(super) async fn fixture(
             format_version: 1,
             definition: serde_json::to_value(def.as_ref()).unwrap(),
         };
-        let s = store.clone();
-        let id = def.identity().clone();
-        tokio::task::spawn_blocking(move || s.create_history(id, initial).unwrap())
+        service
+            .wal
+            .create_history(def.identity().clone(), initial)
             .await
             .unwrap();
         let table = WriteTable::prepared(def, service.clone());
@@ -215,55 +215,11 @@ async fn put_i_order_duplicates_pending_and_retention() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn real_sync_overlap_and_service_owned_close() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut c = config(&dir);
-    c.write.pending_capacity = 1;
-    let (store, service, tables) = fixture(&c, &["one", "two"]).await;
-    let fault = store.sync_fault();
-    fault.arm(false);
-    let first = tables[0].submit_put(batch(vec![1])).unwrap();
-    let f = fault.clone();
-    tokio::task::spawn_blocking(move || f.wait()).await.unwrap();
-    let later = tables[0].submit_put(batch(vec![2])).unwrap();
-    let other = tables[1].submit_put(batch(vec![3])).unwrap();
-    until(|| {
-        tables[0].inner.hooks.prepared.load(Ordering::Acquire) == 2
-            && tables[1].inner.hooks.prepared.load(Ordering::Acquire) == 1
-    })
-    .await;
-    let overflow = tables[0].submit_put(batch(vec![99])).unwrap();
-    assert!(matches!(
-        overflow.wait().await,
-        Err(EngineError::ResourceExhausted {
-            resource: "table prepared queue"
-        })
-    ));
-    drop(later);
-    drop(other);
-    let t = tables[0].clone();
-    let waiter = tokio::spawn(async move { t.close().await });
-    until(|| tables[0].inner.closing.load(Ordering::Acquire)).await;
-    assert!(!waiter.is_finished());
-    assert!(tables[0].inner.gate.lock().unwrap().accepted >= 2);
-    waiter.abort();
-    fault.release();
-    assert_eq!(first.wait().await.unwrap().original.revision, 1);
-    close(&service, &tables).await;
-    assert_eq!(tables[0].progress().unwrap().ingested().revision, 2);
-    assert_eq!(tables[1].progress().unwrap().ingested().revision, 1);
-    assert_eq!(*service.bytes.lock().unwrap(), 0);
-    eprintln!(
-        "Put-to-I overlap: native backend sync held; same-history later IPC and other-history IPC completed; canceled observers drained"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn returned_unknown_replays_original_and_fatal_sync_seals_service() {
     let dir = tempfile::tempdir().unwrap();
     let c = config(&dir);
     let (store, service, tables) = fixture(&c, &["one"]).await;
-    store.fail_next_write();
+    store.fail_next_write(tables[0].identity());
     let ticket = tables[0].submit_put(batch(vec![4, 4])).unwrap();
     let id = ticket.operation_id().clone();
     assert!(matches!(
@@ -319,7 +275,7 @@ async fn returned_unknown_replays_original_and_fatal_sync_seals_service() {
     };
     assert_eq!(original.result.original.affected_rows, 2);
     assert_eq!(original.result.original.observed_checkpoint, 0);
-    let fault = store.sync_fault();
+    let fault = store.sync_fault(t.identity());
     fault.arm(true);
     let ticket = t.submit_put(batch(vec![5])).unwrap();
     let f = fault.clone();

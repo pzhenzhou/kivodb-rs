@@ -330,7 +330,7 @@ fn lifecycle_identity_exclusion_and_reserved_operations() {
     ] {
         store.create_history(id, definition(1)).unwrap();
     }
-    assert!(store.purge().is_ok());
+    assert!(store.purge(&identity()).is_ok());
     let token = baseline(0).checkpoint;
     assert_eq!(
         store
@@ -649,7 +649,7 @@ fn incomplete_physical_tail_recovers_only_complete_batches() {
         store.create_history(identity(), definition(1)).unwrap();
         append(&store, vec![result_only(1, 1)]).unwrap();
         store.close().unwrap();
-        let logs: Vec<_> = std::fs::read_dir(&config.dir)
+        let logs: Vec<_> = std::fs::read_dir(store.history_directory(&identity()))
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "raftlog"))
@@ -1013,7 +1013,7 @@ fn reclaimed_prefix_is_durable_empty_and_shared_history_safe() {
             .reclaimed_through,
         through
     );
-    store.purge().unwrap();
+    store.purge(&identity()).unwrap();
     store.close().unwrap();
     let store = WalStore::open(c.clone(), "db".into()).unwrap();
     assert!(store.recover(baseline(2)).is_err());
@@ -1055,7 +1055,7 @@ fn reclaim_lost_completion_recovers_atomic_metadata_without_republication() {
     let store = WalStore::initialize(c.clone(), "db".into()).unwrap();
     store.create_history(identity(), definition(1)).unwrap();
     append(&store, fixtures()).unwrap();
-    store.fail_next_write();
+    store.fail_next_write(&identity());
     assert!(
         store
             .reclaim(ReclaimBoundary {
@@ -1084,7 +1084,7 @@ fn reclaim_lost_completion_recovers_atomic_metadata_without_republication() {
 }
 
 #[test]
-fn physical_purge_rewrites_other_history_entries_and_control_metadata() {
+fn physical_purge_preserves_other_history_files_and_results() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = config(&dir);
     c.segment_bytes = 1 << 20;
@@ -1103,6 +1103,14 @@ fn physical_purge_rewrites_other_history_entries_and_control_metadata() {
             records: vec![fixtures()[0].clone()],
         })
         .unwrap();
+    let other_directory = store.history_directory(&other);
+    let before: Vec<_> = std::fs::read_dir(&other_directory)
+        .unwrap()
+        .map(|e| {
+            let p = e.unwrap().path();
+            (p.clone(), std::fs::read(p).unwrap())
+        })
+        .collect();
     for revision in 1..=16 {
         let mut record = fixtures().remove(0);
         record.revision = revision;
@@ -1133,11 +1141,14 @@ fn physical_purge_rewrites_other_history_entries_and_control_metadata() {
             safe_through: baseline(16).checkpoint,
         })
         .unwrap();
-    let report = store.purge().unwrap();
+    let report = store.purge(&identity()).unwrap();
     assert!(
         report.observed_bytes_after < report.observed_bytes_before,
         "{report:?}"
     );
+    for (path, bytes) in before {
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
     store.close().unwrap();
     let store = WalStore::open(c, "db".into()).unwrap();
     let mut b = baseline(0);
@@ -1162,7 +1173,7 @@ fn retirement_is_durable_and_prevents_identity_reuse() {
     store.retire_history(identity()).unwrap();
     store.retire_history(identity()).unwrap();
     assert!(append(&store, vec![result_only(2, 1)]).is_err());
-    store.purge().unwrap();
+    store.purge(&identity()).unwrap();
     store.close().unwrap();
     let store = WalStore::open(cfg, "db".into()).unwrap();
     assert!(store.histories().unwrap()[0].retired);

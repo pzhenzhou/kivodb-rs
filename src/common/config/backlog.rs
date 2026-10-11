@@ -12,7 +12,7 @@ pub struct BacklogConfig {
     pub pending_bytes: u64,
     pub retained_high_bytes: u64,
     pub retained_low_bytes: u64,
-    /// Zero disables the shared WAL observation gate. This is not a disk quota.
+    /// Zero disables the per-history WAL observation gate. This is not a disk quota.
     pub wal_high_bytes: u64,
     pub wal_low_bytes: u64,
 }

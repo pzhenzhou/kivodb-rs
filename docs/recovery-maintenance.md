@@ -2,7 +2,7 @@
 
 The Engine recovers a fenced remote checkpoint plus the ordered local WAL tail.
 The existing maintenance scheduler drives indexing, checkpoint construction,
-publication, logical WAL reclaim, and shared physical purge. It does not execute
+publication, logical WAL reclaim, and per-history physical purge. It does not execute
 queries, retire histories, collect remote orphans, or recover a lost local volume.
 
 ## Private recovery and activation
@@ -72,12 +72,12 @@ metadata survives complete compaction, and the next append uses `last_revision +
 A possibly applied write error fails the shared WAL and write service. Restart
 validates the durable command/metadata pair; in-memory guesses do not resume writes.
 
-Physical purge uses the backend's live entries and metadata for all histories.
+Physical purge uses only the selected history backend's live entries and metadata.
 Backend suggestions to compact a group do not provide authorization. The Engine
-ignores these suggestions. Physical byte observations cover the shared store,
-including backend allocation behavior. Logical reclaim is not a disk-space refund.
+ignores these suggestions. Physical byte observations cover that history,
+including backend segment-span estimates. Logical reclaim is not a disk-space refund.
 The backend purge threshold is twice the configured segment target. Reserved WAL
-disk and buffer settings still do not enforce quotas.
+disk settings still do not enforce quotas. Executor buffer reservations are enforced.
 
 ## Scheduler and retry ownership
 

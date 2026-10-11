@@ -1,7 +1,8 @@
-//! Derived execution bounds for one shared WAL backend.
+//! Derived execution bounds for independent history WAL backends.
 use super::{ConfigError, WalConfig, WriteConfig};
 #[derive(Clone, Debug)]
 pub struct WalExecutionLimits {
+    pub physical_workers: usize,
     pub prepare_workers: usize,
     pub finalize_workers: usize,
     pub queued_groups: usize,
@@ -21,6 +22,7 @@ impl WalExecutionLimits {
             ));
         }
         Ok(Self {
+            physical_workers: write.wal_workers.min(wal.sync_concurrency - 1),
             prepare_workers: write.prepare_workers,
             finalize_workers: write.commit_workers,
             queued_groups: write.queue_capacity,

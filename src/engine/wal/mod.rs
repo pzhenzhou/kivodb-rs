@@ -3,7 +3,7 @@
 //! Records preserve decided operations, original results, and owned Arrow data.
 //! Receipts describe WAL durability. Recovery baselines identify the checkpoint
 //! prefix that replay must skip. [`WalExecutor`] provides bounded CPU work and
-//! one physical write slot. The caller retains business commit and I ownership.
+//! parallel history write slots. The caller retains business commit and I ownership.
 //!
 //! Public fields carry decided values. Construction does not validate them.
 //! Append and recovery must check the documented invariants.
@@ -55,6 +55,7 @@ mod codec;
 mod error;
 mod executor;
 mod filesystem;
+mod history;
 mod measure;
 mod storage;
 mod store;
@@ -290,3 +291,6 @@ pub struct WalHistory {
 
 mod prepared;
 pub(crate) use prepared::{EncodedPut, PutPayload};
+
+#[cfg(test)]
+mod concurrency_tests;

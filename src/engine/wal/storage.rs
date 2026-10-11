@@ -210,11 +210,11 @@ pub trait WalStorage: Send + Sync {
         })
     }
 
-    /// Request physical reclamation of files no longer needed by live histories.
+    /// Request physical reclamation of files no longer needed by this history.
     ///
     /// Logical compaction alone does not establish physical space release.
     /// The default returns Unsupported without reading or changing storage.
-    fn purge(&self) -> Result<PurgeReport, WalError> {
+    fn purge(&self, _identity: &LogIdentity) -> Result<PurgeReport, WalError> {
         Err(WalError::Unsupported { operation: "purge" })
     }
 }

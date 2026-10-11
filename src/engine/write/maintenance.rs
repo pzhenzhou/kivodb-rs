@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use super::indexing::Scheduler;
 use super::{RawRecord, Table, WriteTable};
 use crate::api::{CheckpointPhase, EngineError, RevisionToken};
-use crate::wal::{ReclaimBoundary, WalStorage};
+use crate::wal::ReclaimBoundary;
 
 #[derive(Clone, Debug, Default)]
 pub struct MaintenanceSample {
@@ -380,7 +380,8 @@ async fn turn(table: &Arc<Table>) {
     }
     if table.service.config.backlog.enabled && table.service.config.backlog.wal_high_bytes > 0 {
         let store = table.service.store.clone();
-        let observed = tokio::task::spawn_blocking(move || store.observed_bytes()).await;
+        let identity = table.definition.identity().clone();
+        let observed = tokio::task::spawn_blocking(move || store.observed_bytes(&identity)).await;
         table.backlog.lock().unwrap_or_else(|e| e.into_inner()).wal = match observed {
             Ok(Ok(n)) => Some((n, Instant::now())),
             _ => None,
@@ -415,7 +416,6 @@ async fn turn(table: &Arc<Table>) {
         m.sample.reclaim_pending
     };
     if let Some(boundary) = boundary {
-        let store = table.service.store.clone();
         let token = RevisionToken {
             identity: table.definition.identity().clone(),
             revision: boundary,
@@ -427,7 +427,7 @@ async fn turn(table: &Arc<Table>) {
             m.fail_reclaims = m.fail_reclaims.saturating_sub(1);
             fail
         };
-        let result = tokio::task::spawn_blocking(move || {
+        let result = async {
             #[cfg(test)]
             if fail {
                 return Err(EngineError::ComponentFailed {
@@ -435,13 +435,15 @@ async fn turn(table: &Arc<Table>) {
                     reason: "injected pre-write failure".into(),
                 });
             }
-            store
-                .reclaim(ReclaimBoundary {
+            table
+                .service
+                .wal
+                .reclaim_and_purge(ReclaimBoundary {
                     safe_through: token,
                 })
-                .map_err(wal_error)?;
-            store.purge().map_err(wal_error)
-        })
+                .await
+                .map_err(wal_error)
+        }
         .await;
         if table.service.store.is_failed() {
             table.service.mark_failed();
@@ -449,7 +451,7 @@ async fn turn(table: &Arc<Table>) {
         let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
         m.sample.reclaim_attempts += 1;
         match result {
-            Ok(Ok(report)) => {
+            Ok(report) => {
                 m.sample.reclaimed_through = boundary;
                 m.sample.reclaim_pending = None;
                 m.sample.wal_bytes_before_purge = report.observed_bytes_before;
@@ -457,15 +459,8 @@ async fn turn(table: &Arc<Table>) {
                 m.sample.failure = None;
                 m.attempts = 0;
             }
-            result => {
-                m.sample.failure = Some(match result {
-                    Ok(Err(e)) => e,
-                    Err(e) => {
-                        table.service.mark_failed();
-                        crate::checkpoint::io(e)
-                    }
-                    _ => unreachable!(),
-                });
+            Err(error) => {
+                m.sample.failure = Some(error);
                 m.attempts += 1;
                 m.sample.retry_exhausted =
                     m.attempts >= table.service.config.checkpoint.retry_attempts;

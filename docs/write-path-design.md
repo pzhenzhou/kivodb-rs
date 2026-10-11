@@ -573,47 +573,32 @@ separate batches. Never split a logical batch into partial successful operations
 
 ### Physical WAL scheduling boundary
 
-The [WAL executor](wal-execution.md) implements bounded preparation/finalization
-and one FIFO physical turn among ready histories. The [Put owner](put-ingestion.md) now prepares later same-history input and
-retains commit ordering through I. Q and checkpoint integration remain later work.
+The [WAL executor](wal-execution.md) bounds preparation, finalization, and physical
+work. Each table/history owns an independent raft-engine instance and directory.
+The [WAL design](wal-log-design.md#4-history-directories-and-local-metadata)
+defines directory publication and lifecycle. A stalled sync in A does not occupy
+B's backend lease. Physical foreground capacity is
+`min(write.wal_workers, wal.sync_concurrency - 1)`.
 
-The [WalStore](../src/engine/wal/store.rs) encodes checked IPC and envelopes before
-acquiring its global operation lease. It rechecks history, schema, and revisions
-under that lease before backend framing and synchronized write. Physical writes
-remain serialized. `wal.sync_concurrency` is a reserved
-integration setting, not an implemented parallel-write capability.
+Preparation encodes checked IPC before the table owner decides revisions and
+results. Finalization constructs sealed envelopes once. A physical worker checks
+identity, lifecycle, expected revision, and schema under the history lease before
+writing and syncing. Stale prepared work cannot bypass recovery or retirement.
 
-Keep one shared raft-engine backend with a separate group for each table/history.
-This is the selected physical layout, not one backend or thread per table. Shared
-physical files do not change each history's revision domain. Independent backend
-instances would need a separate global fsync limit and lifecycle/resource design;
-they are not the first implementation choice.
+One history has at most one decided queued or in-flight group. Its commit owner
+waits for publication at I before deciding the next group. Later requests may
+prepare in bounded queues while the first group is syncing. Across histories,
+ready work runs concurrently up to the physical cap. No CPU slot waits for a
+physical slot. A durable receipt releases physical capacity before I publication.
 
-The first optimization moves state-independent encoding outside the WAL lease.
-Preparation computes the logical input digest and checked IPC bytes. The table
-owner chooses a bounded group and decides revisions/results. A bounded CPU worker
-then finalizes envelopes and any backend framing that can use a captured mapping.
-The exclusive phase rechecks lifecycle, history mapping/generation, expected last
-revision, and schema state; it performs ordered append plus synchronized metadata
-updates. Recheck every mutable precondition after encoding. Stale prepared work
-cannot write against a recovered or retired history. See the precise ownership
-and Close requirements in [WAL preparation](wal-log-design.md#15-proposed-wal-preparation-and-serialization-boundary).
-
-Use one physical-write dispatch slot initially. Fair round-robin history turns
-select already encoded groups. No CPU slot waits behind the global WAL lease.
-One table's fsync can overlap preparation/IPC encoding for all tables and envelope
-encoding for another table. Later batches of the same table can prepare while
-its current group is in flight, but do not decide a second group until its first
-group completes I. There is at most one decided, queued, or in-flight group per
-history. Bounded prepared queues retain later work. Per-table ordering therefore
-does not serialize independent CPU work. This does not claim concurrent physical
-append; the first optimization deliberately retains one synchronized backend turn.
-
-Acquire execution capacity before spawning. Return the durable receipt to the
-table owner and release the physical dispatch slot before I publication. Include
-reclaim and other runtime WAL consumers in fair bounded dispatch. Recovery is
-startup-only. Engine Close joins preparation, envelope work, and physical calls
-before closing WAL. A stalled fsync has no promised completion time bound.
+One separate physical slot is reserved for runtime CREATE, reclaim/purge, and
+retirement. Maintenance skips busy histories and cannot overlap an append for the
+same history. Retirement also waits for accepted groups still encoding. Recovery
+runs during startup. Direct runtime mutations cannot bypass the claimed executor.
+Close joins accepted CPU, append, and maintenance work before closing the database
+WAL owner. Cancellation drops an observer, not the accepted work. A stalled fsync
+has no promised completion bound. Backend uncertainty retains global service
+failure policy; separate files do not introduce per-table failure isolation.
 
 ### Group commit policy
 
@@ -658,9 +643,7 @@ Each backend synchronized write records request count, mutation rows, encoded
 bytes, deliberate batch wait, ready-queue wait, encode time, lease wait, and
 write/fsync time. Report group fill ratios and small-table latency under a hot
 large-table workload. A group is a synchronization unit, not a cross-operation
-transaction. Cross-history physical group commit is a later measured experiment
-for this shared-backend layout. It needs receipts for each history and a failure
-fan-out protocol; it is not part of this first change.
+transaction. Cross-history physical group commit is outside this independent-backend design.
 
 ### Encoding allocation policy
 

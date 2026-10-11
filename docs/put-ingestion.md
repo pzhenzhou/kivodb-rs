@@ -98,9 +98,10 @@ metadata/footer, before write. The upstream API does not expose an exact sealed
 batch size before write. Measurements record actual file bytes. No unchecked
 encoded-byte API is public.
 
-One shared WalExecutor gives ready histories FIFO physical turns. Its aggregate
-budget still applies and can reject before append. wal_workers and
-sync_concurrency remain reserved; neither creates parallel physical append.
+One WalExecutor dispatches ready histories to independent backends. Its aggregate
+buffer budget applies before append. Foreground physical capacity is
+min(write.wal_workers, wal.sync_concurrency - 1). One maintenance slot is reserved.
+Each history keeps its own ordered commit turn through I.
 Groups contain one history only. The maximum intentional collection delay is not
 an end-to-end latency bound when CPU or the physical slot is busy.
 

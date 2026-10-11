@@ -591,37 +591,93 @@ async fn backlog_reserves_pending_completion_before_assigning_another_id() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn wal_observation_gate_is_shared_and_refreshes_after_restart() {
+async fn wal_watermarks_pause_only_the_growing_history_and_refresh_after_restart() {
+    use arrow_array::{Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
     let dir = tempfile::tempdir().unwrap();
     let mut c = configured(&dir);
+    c.wal.segment_bytes = 512 << 10;
+    c.wal.max_record_bytes = 128 << 10;
+    c.wal.max_group_bytes = 256 << 10;
+    c.write.max_group_encoded_bytes = c.wal.max_group_bytes;
+    c.dynamic.max_output_bytes = 96 << 10;
+    c.checkpoint.memory_bytes = 64 << 20;
+    c.checkpoint.resident_bytes = 320 << 20;
+    c.write.maintenance_bytes = 1 << 30;
     c.backlog.enabled = true;
-    c.backlog.wal_high_bytes = 1;
-    c.backlog.wal_low_bytes = 0;
-    c.checkpoint.retry_interval = Duration::from_millis(10);
+    c.backlog.wal_high_bytes = 4 * c.wal.segment_bytes;
+    c.backlog.wal_low_bytes = 3 * c.wal.segment_bytes;
+    c.checkpoint.retry_interval = Duration::from_millis(100);
     let objects = Arc::new(Memory::default());
     let db = Database::initialize(objects.clone(), c.clone(), "db".into())
         .await
         .unwrap();
     let a = create(&db, "disk_a").await;
     let b = create(&db, "disk_b").await;
-    for t in [&a, &b] {
-        until(|| t.backlog_sample().wal_bytes.is_some()).await;
-        assert!(matches!(
-            t.submit_put(batch(vec![1])),
-            Err(EngineError::Backlog { .. })
-        ));
-        assert_eq!(t.progress().unwrap().ingested().revision, 0);
-        assert!(t.backlog_sample().wal_bytes.unwrap() > 1);
+    until(|| a.backlog_sample().wal_bytes.is_some() && b.backlog_sample().wal_bytes.is_some())
+        .await;
+    let consumer = a
+        .retain_wal(RevisionToken {
+            identity: a.identity().clone(),
+            revision: 0,
+        })
+        .unwrap();
+    for _ in 0..64 {
+        if a.backlog_sample()
+            .wal_bytes
+            .is_some_and(|n| n >= c.backlog.wal_high_bytes)
+        {
+            break;
+        }
+        let input = Put {
+            records: RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Int64, false),
+                    Field::new("value", DataType::Utf8, true),
+                ])),
+                vec![
+                    Arc::new(Int64Array::from(vec![1])),
+                    Arc::new(StringArray::from(vec!["x".repeat(64 << 10)])),
+                ],
+            )
+            .unwrap(),
+        };
+        match a.put(input).await {
+            Ok(_) => (),
+            Err(EngineError::Backlog { .. }) => break,
+            other => panic!("unexpected write outcome: {other:?}"),
+        }
     }
+    until(|| {
+        a.backlog_sample()
+            .wal_bytes
+            .is_some_and(|n| n >= c.backlog.wal_high_bytes)
+    })
+    .await;
+    assert!(matches!(
+        a.submit_put(batch(vec![2])),
+        Err(EngineError::Backlog { .. })
+    ));
+    assert!(b.backlog_sample().wal_bytes.unwrap() < c.backlog.wal_high_bytes);
+    b.put(batch(vec![7])).await.unwrap();
+    drop(consumer);
+    checkpoint(&a).await;
+    until(|| {
+        a.backlog_sample()
+            .wal_bytes
+            .is_some_and(|n| n <= c.backlog.wal_low_bytes)
+    })
+    .await;
+    a.put(batch(vec![3])).await.unwrap();
+    let a_id = a.identity().clone();
+    let b_id = b.identity().clone();
     db.close().await.unwrap();
-    // Explicit operator capacity change is the remediation for this artificial
-    // threshold below backend metadata/preallocation. Restart samples anew.
-    c.backlog.wal_high_bytes = 1 << 30;
-    c.backlog.wal_low_bytes = 1 << 29;
     let db = Database::open(objects, c, "db".into()).await.unwrap();
-    let a = db.writer(a.identity()).unwrap();
-    until(|| a.backlog_sample().wal_bytes.is_some()).await;
-    a.put(batch(vec![1])).await.unwrap();
+    let a = db.writer(&a_id).unwrap();
+    let b = db.writer(&b_id).unwrap();
+    until(|| a.backlog_sample().wal_bytes.is_some() && b.backlog_sample().wal_bytes.is_some())
+        .await;
+    b.put(batch(vec![8])).await.unwrap();
     db.close().await.unwrap();
 }
 

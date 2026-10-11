@@ -174,12 +174,12 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
     ) -> Result<PreparedTable, CatalogError> {
         let initial = schema(&definition)?;
         let token = self.reserve(definition.clone(), operation)?;
-        let wal = self.wal.clone();
         let id = definition.identity().clone();
         let result = async {
-            tokio::task::spawn_blocking(move || wal.create_history(id, initial))
+            self.writers
+                .wal
+                .create_history(id, initial)
                 .await
-                .map_err(|e| CatalogError::Lifecycle(e.to_string()))?
                 .map_err(wal_error)?;
             let base =
                 super::authority::initialize(self.objects.as_ref(), &definition, &self.limits)

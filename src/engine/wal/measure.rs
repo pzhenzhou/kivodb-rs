@@ -4,7 +4,6 @@ use std::time::Duration;
 
 #[derive(Clone, Debug, Default)]
 pub struct AppendTimings {
-    pub physical_turn: u64,
     pub prepare_queue: Duration,
     pub prepare: Duration,
     pub finalize_queue: Duration,

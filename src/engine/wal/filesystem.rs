@@ -136,6 +136,10 @@ impl SyncFault {
         );
     }
 
+    pub fn entered(&self) -> bool {
+        self.state.lock().unwrap().1
+    }
+
     pub fn release(&self) {
         self.state.lock().unwrap().2 = true;
         self.changed.notify_all();

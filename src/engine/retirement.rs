@@ -148,19 +148,16 @@ impl Owner {
                         .as_ref()
                         .is_none_or(|r| r.writer.retirement_ready())
                 {
-                    let wal = self.wal.clone();
-                    let id = entry.identity.clone();
-                    let result = tokio::task::spawn_blocking(move || {
-                        wal.retire_history(id)?;
-                        wal.purge()?;
-                        Ok::<_, crate::wal::WalError>(())
-                    })
-                    .await;
+                    let result = self
+                        .writers
+                        .wal
+                        .retire_and_purge(entry.identity.clone())
+                        .await;
                     if self.wal.is_failed() || result.is_err() {
                         self.writers.mark_failed();
                     }
                     match result {
-                        Ok(Ok(())) => {
+                        Ok(()) => {
                             let removed = self
                                 .tables
                                 .lock()

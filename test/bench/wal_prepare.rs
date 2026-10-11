@@ -275,7 +275,7 @@ fn profile_store() -> Result<(), BenchError> {
         report(workload, "serial_append_including_sync", &mut samples);
     }
 
-    // Two independent histories contend for the production store's one lease.
+    // Two independent histories use separate backend leases.
     // There is no Engine dispatcher, group fill policy, or injected fsync delay.
     let barrier = Arc::new(Barrier::new(3));
     let mut threads = Vec::new();
@@ -304,6 +304,9 @@ fn profile_store() -> Result<(), BenchError> {
 }
 
 fn main() -> Result<(), BenchError> {
+    if std::env::var_os("KIVO_WAL_MATRIX").is_some() {
+        return profile_matrix();
+    }
     println!("wal_prepare_profile,version=1,warmup={WARMUP},samples={SAMPLES},concurrency=1_or_2");
     println!(
         "profile,release={},os={},arch={}",
@@ -481,4 +484,68 @@ async fn executor_samples(
         workload.name
     );
     Ok(())
+}
+
+/// Same layout at each concurrency level; one slot is the serial dispatch control.
+fn profile_matrix() -> Result<(), BenchError> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        for tables in [1, 4, 16] {
+            for slots in [1, 2, 4] {
+                for mixed in [false, true] {
+                    let directory = tempfile::tempdir()?;
+                    let config = common::config::WalConfig {
+                        dir: directory.path().join("wal").to_string_lossy().into_owned(),
+                        sync_concurrency: slots + 1,
+                        max_buffer_bytes: 2 << 30,
+                        ..Default::default()
+                    };
+                    let store = Arc::new(WalStore::initialize(config, "matrix".into())?);
+                    let identities: Vec<_> = (0..tables).map(|i| LogIdentity { table_id: format!("table-{i}"), history_epoch: "matrix".into() }).collect();
+                    for id in &identities { store.create_history(id.clone(), SchemaDefinition { format_version: 1, definition: serde_json::json!({"profile":true}) })?; }
+                    let executor = WalExecutor::new(store.clone(), &common::config::WriteConfig { wal_workers: slots, ..Default::default() })?;
+                    let barrier = Arc::new(tokio::sync::Barrier::new(tables + 1));
+                    let mut tasks = tokio::task::JoinSet::new();
+                    for (index, id) in identities.iter().cloned().enumerate() {
+                        let executor = executor.clone();
+                        let barrier = barrier.clone();
+                        tasks.spawn(async move {
+                            let workload = if mixed && index % 4 == 0 { Workload { name: "medium", rows: 512, key_bytes: 128 } } else { SMALL };
+                            let fixture = record(workload)?;
+                            let mut timings = Vec::new();
+                            for revision in 1..=36 {
+                                if revision == 5 { barrier.wait().await; }
+                                let mut record = fixture.clone(); record.revision = revision;
+                                if let RecordBody::Data { operation_id, result, .. } = &mut record.body { *operation_id = format!("op-{revision}"); result.revision = revision; }
+                                let start = Instant::now();
+                                let receipt = executor.submit(AppendGroup { identity: id.clone(), records: vec![record] })?.wait().await?;
+                                if revision > 4 { timings.push((start.elapsed(), receipt)); }
+                            }
+                            Ok::<_, BenchError>(timings)
+                        });
+                    }
+                    barrier.wait().await;
+                    let start = Instant::now();
+                    let mut samples = Vec::new();
+                    while let Some(result) = tasks.join_next().await { samples.extend(result??); }
+                    let elapsed = start.elapsed().as_secs_f64();
+                    samples.sort_unstable_by_key(|s| s.0);
+                    let count = samples.len();
+                    let p95 = samples[count * 95 / 100].0.as_secs_f64() * 1e6;
+                    let dispatch = samples.iter().map(|s| s.1.timings.dispatch_queue.as_secs_f64()).sum::<f64>() * 1e6 / count as f64;
+                    let sync = samples.iter().map(|s| s.1.timings.sync.as_secs_f64()).sum::<f64>() * 1e6 / count as f64;
+                    let written: u64 = samples.iter().map(|s| s.1.timings.written_bytes).sum();
+                    let logical: u64 = samples.iter().map(|s| s.1.receipt.encoded_bytes).sum();
+                    let syncs: u64 = samples.iter().map(|s| s.1.timings.sync_calls).sum();
+                    let observed: u64 = identities.iter().map(|id| store.observed_bytes(id).unwrap()).sum();
+                    println!("matrix,tables={tables},slots={slots},mixed={mixed},groups={count},groups_s={:.1},p95_us={p95:.1},dispatch_mean_us={dispatch:.1},sync_mean_us={sync:.1},logical={logical},written={written},syncs={syncs},observed={observed}", count as f64 / elapsed);
+                    executor.close().await.map_err(|e| std::io::Error::other(e.to_string()))?;
+                }
+            }
+        }
+        Ok(())
+    })
 }

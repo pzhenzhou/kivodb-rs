@@ -1,4 +1,4 @@
-//! Owned bounded CPU work followed by one FIFO turn among ready histories.
+//! Owned bounded CPU work and parallel physical turns across ready histories.
 //! A history has at most one accepted decided group. Its commit owner must also
 //! wait for ingestion before deciding another group; this component supplies no I.
 use std::collections::{HashSet, VecDeque};
@@ -9,7 +9,8 @@ use std::time::Instant;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
-use super::store::{EnteredAppend, PreparedAppend, PreparedGroup};
+use super::prepared::{PreparedAppend, PreparedGroup};
+use super::store::EnteredAppend;
 use super::*;
 use crate::common::config::{WalConfig, WalExecutionLimits, WriteConfig};
 
@@ -41,9 +42,10 @@ impl AppendTicket {
     }
 }
 struct Admission {
-    sender: Option<mpsc::Sender<Job>>,
+    sender: Option<mpsc::Sender<Command>>,
     histories: HashSet<LogIdentity>,
     bytes: u64,
+    maintenance: HashSet<LogIdentity>,
 }
 struct Control {
     gate: Mutex<Admission>,
@@ -84,6 +86,31 @@ struct Job {
     ready: Instant,
     timings: AppendTimings,
 }
+enum Command {
+    Append(Box<Job>),
+    Maintenance(MaintenanceJob),
+}
+enum Maintenance {
+    Create(SchemaDefinition),
+    Reclaim(ReclaimBoundary),
+    Retire,
+}
+struct MaintenanceJob {
+    identity: LogIdentity,
+    operation: Maintenance,
+    control: Arc<Control>,
+    reply: Option<oneshot::Sender<Result<PurgeReport, WalError>>>,
+}
+impl Drop for MaintenanceJob {
+    fn drop(&mut self) {
+        self.control
+            .gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .maintenance
+            .remove(&self.identity);
+    }
+}
 struct Ready {
     job: Job,
     bytes: Result<PreparedAppend, ExecutionError>,
@@ -112,12 +139,13 @@ impl WalExecutor {
         let limits = WalExecutionLimits::derive(&config, write)
             .map_err(|e| super::codec::invalid(e.to_string()))?;
         store.claim_executor()?;
-        let (sender, receiver) = mpsc::channel(limits.queued_groups);
+        let (sender, receiver) = mpsc::channel(limits.queued_groups.saturating_mul(2));
         let control = Arc::new(Control {
             gate: Mutex::new(Admission {
                 sender: Some(sender),
                 histories: HashSet::new(),
                 bytes: 0,
+                maintenance: HashSet::new(),
             }),
             failed: AtomicBool::new(false),
             prepared: AtomicU64::new(0),
@@ -185,7 +213,7 @@ impl WalExecutor {
         if gate.sender.is_none() {
             return Err(WalError::Closed);
         }
-        if self.control.failed.load(Ordering::Acquire) {
+        if self.control.failed.load(Ordering::Acquire) || self.store.is_failed() {
             return Err(WalError::Failed);
         }
         if gate.histories.contains(&identity) {
@@ -207,7 +235,7 @@ impl WalExecutor {
         if total > self.limits.buffer_bytes {
             return Err(capacity("executor bytes", total, self.limits.buffer_bytes));
         }
-        let entered = self.store.admit_append()?;
+        let entered = self.store.admit_append(&identity)?;
         let (reply, wait) = oneshot::channel();
         gate.bytes = total;
         gate.histories.insert(identity.clone());
@@ -231,8 +259,80 @@ impl WalExecutor {
         let sender = gate.sender.as_ref().expect("admission checked").clone();
         // Release the gate before a rejected send can drop its reservation.
         drop(gate);
-        sender.try_send(job).map_err(|_| WalError::Closed)?;
+        sender
+            .try_send(Command::Append(Box::new(job)))
+            .map_err(|_| WalError::Closed)?;
         Ok(AppendTicket { wait })
+    }
+
+    pub(crate) async fn create_history(
+        &self,
+        identity: LogIdentity,
+        schema: SchemaDefinition,
+    ) -> Result<(), WalError> {
+        self.maintenance(identity, Maintenance::Create(schema))
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn reclaim_and_purge(
+        &self,
+        boundary: ReclaimBoundary,
+    ) -> Result<PurgeReport, WalError> {
+        self.maintenance(
+            boundary.safe_through.identity.clone(),
+            Maintenance::Reclaim(boundary),
+        )
+        .await
+    }
+
+    pub(crate) async fn retire_and_purge(&self, identity: LogIdentity) -> Result<(), WalError> {
+        self.maintenance(identity, Maintenance::Retire)
+            .await
+            .map(|_| ())
+    }
+
+    async fn maintenance(
+        &self,
+        identity: LogIdentity,
+        operation: Maintenance,
+    ) -> Result<PurgeReport, WalError> {
+        let wait = {
+            let mut gate = self.control.gate.lock().map_err(|_| WalError::Failed)?;
+            let sender = gate.sender.as_ref().ok_or(WalError::Closed)?.clone();
+            if self.control.failed.load(Ordering::Acquire) || self.store.is_failed() {
+                return Err(WalError::Failed);
+            }
+            if gate.maintenance.len() >= self.limits.queued_groups {
+                return Err(capacity(
+                    "maintenance groups",
+                    gate.maintenance.len() as u64 + 1,
+                    self.limits.queued_groups as u64,
+                ));
+            }
+            if !gate.maintenance.insert(identity.clone()) {
+                return Err(WalError::Conflict {
+                    reason: "history already has pending maintenance".into(),
+                });
+            }
+            let (reply, wait) = oneshot::channel();
+            let job = MaintenanceJob {
+                identity,
+                operation,
+                control: self.control.clone(),
+                reply: Some(reply),
+            };
+            drop(gate);
+            sender.try_send(Command::Maintenance(job)).map_err(|_| {
+                WalError::ResourceExhausted {
+                    resource: "WAL command queue",
+                    requested: 1,
+                    limit: self.limits.queued_groups as u64,
+                }
+            })?;
+            wait
+        };
+        wait.await.map_err(|_| WalError::Failed)?
     }
 
     /// Number of completed CPU phases; useful for progress and overlap evidence.
@@ -344,7 +444,7 @@ fn finish(job: Job, result: Result<MeasuredReceipt, ExecutionError>) {
 async fn run(
     store: Arc<WalStore>,
     control: Arc<Control>,
-    mut receiver: mpsc::Receiver<Job>,
+    mut receiver: mpsc::Receiver<Command>,
     config: WalConfig,
     limits: WalExecutionLimits,
 ) -> Result<(), Arc<WalError>> {
@@ -352,97 +452,170 @@ async fn run(
     let finalize = Arc::new(Semaphore::new(limits.finalize_workers));
     let mut cpu = JoinSet::new();
     let mut physical = JoinSet::new();
+    let mut maintenance = JoinSet::new();
+    let mut busy = HashSet::<LogIdentity>::new();
     let mut ready = VecDeque::<Ready>::new();
+    let mut pending = VecDeque::<MaintenanceJob>::new();
     let mut receiving = true;
-    let mut physical_turn = 0_u64;
     loop {
-        if physical.is_empty()
-            && let Some(next) = ready.pop_front()
+        // Reserve the maintenance lane before foreground dispatch. Busy histories
+        // are skipped without consuming a worker or preventing other histories.
+        if maintenance.is_empty()
+            && let Some(index) = pending.iter().position(|j| {
+                if busy.contains(&j.identity) {
+                    return false;
+                }
+                // Retirement closes its backend. It must first drain even an
+                // accepted append that is still encoding and holds admission.
+                !matches!(j.operation, Maintenance::Retire)
+                    || !control
+                        .gate
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .histories
+                        .contains(&j.identity)
+            })
         {
-            let Ready { mut job, bytes } = next;
-            match bytes {
-                Err(error) => {
-                    if matches!(error, ExecutionError::WorkerFailed { .. }) {
-                        store.fail_executor();
-                        control.failed.store(true, Ordering::Release);
-                    }
-                    finish(job, Err(error));
-                }
-                Ok(_) if control.failed.load(Ordering::Acquire) => {
-                    finish(job, Err(reject(WalError::Failed)))
-                }
-                Ok(bytes) => {
-                    physical_turn += 1;
-                    job.timings.physical_turn = physical_turn;
-                    let store = store.clone();
-                    let control = control.clone();
-                    job.timings.dispatch_queue = job.ready.elapsed();
-                    physical.spawn(async move {
-                        // The blocking job owns all lifetime/budget guards until actual return.
-                        let reply_job = tokio::task::spawn_blocking(move || {
-                            job.timings.dispatch_queue = job.ready.elapsed();
-                            super::measure::reset();
-                            let result = store.append_prepared(&job.work.entered, bytes);
-                            let mut measured = super::measure::take();
-                            measured.physical_turn = job.timings.physical_turn;
-                            measured.prepare_queue = job.timings.prepare_queue;
-                            measured.prepare = job.timings.prepare;
-                            measured.finalize_queue = job.timings.finalize_queue;
-                            measured.finalize = job.timings.finalize;
-                            measured.dispatch_queue = job.timings.dispatch_queue;
-                            let result = result
-                                .map(|receipt| MeasuredReceipt {
-                                    receipt,
-                                    timings: measured,
-                                })
-                                .map_err(ExecutionError::from);
-                            finish(job, result);
-                        })
-                        .await;
-                        if reply_job.is_err() {
-                            control.failed.store(true, Ordering::Release);
+            let mut job = pending.remove(index).expect("selected maintenance");
+            busy.insert(job.identity.clone());
+            let store = store.clone();
+            let control = control.clone();
+            maintenance.spawn(async move {
+                let identity = job.identity.clone();
+                let child = store.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let result = (|| {
+                        if child.is_failed() {
+                            return Err(WalError::Failed);
                         }
-                    });
+                        match &job.operation {
+                            Maintenance::Create(schema) => {
+                                child.create_managed(job.identity.clone(), schema.clone())?;
+                                return Ok(PurgeReport {
+                                    observed_bytes_before: 0,
+                                    observed_bytes_after: 0,
+                                });
+                            }
+                            Maintenance::Reclaim(boundary) => {
+                                child.reclaim_managed(boundary.clone())?;
+                            }
+                            Maintenance::Retire => {
+                                child.retire_managed(job.identity.clone())?;
+                            }
+                        }
+                        child.purge_managed(&job.identity)
+                    })();
+                    let reply = job.reply.take();
+                    drop(job);
+                    if let Some(reply) = reply {
+                        let _ = reply.send(result);
+                    }
+                })
+                .await;
+                if outcome.is_err() {
+                    store.fail_executor();
+                    control.failed.store(true, Ordering::Release);
                 }
-            }
-            continue;
+                identity
+            });
         }
-        if !receiving && cpu.is_empty() && physical.is_empty() && ready.is_empty() {
+        while physical.len() < limits.physical_workers {
+            let Some(index) = ready
+                .iter()
+                .position(|r| !busy.contains(&r.job.work.reservation.identity))
+            else {
+                break;
+            };
+            let Ready { mut job, bytes } = ready.remove(index).expect("selected append");
+            let bytes = match bytes {
+                Err(error) => {
+                    finish(job, Err(error));
+                    continue;
+                }
+                Ok(_) if store.is_failed() || control.failed.load(Ordering::Acquire) => {
+                    finish(job, Err(reject(WalError::Failed)));
+                    continue;
+                }
+                Ok(bytes) => bytes,
+            };
+            let identity = job.work.reservation.identity.clone();
+            busy.insert(identity.clone());
+            let store = store.clone();
+            let control = control.clone();
+            physical.spawn(async move {
+                let child = store.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    job.timings.dispatch_queue = job.ready.elapsed();
+                    super::measure::reset();
+                    let result = child.append_prepared(&job.work.entered, bytes);
+                    let mut measured = super::measure::take();
+                    measured.prepare_queue = job.timings.prepare_queue;
+                    measured.prepare = job.timings.prepare;
+                    measured.finalize_queue = job.timings.finalize_queue;
+                    measured.finalize = job.timings.finalize;
+                    measured.dispatch_queue = job.timings.dispatch_queue;
+                    finish(
+                        job,
+                        result
+                            .map(|receipt| MeasuredReceipt {
+                                receipt,
+                                timings: measured,
+                            })
+                            .map_err(ExecutionError::from),
+                    );
+                })
+                .await;
+                if outcome.is_err() {
+                    store.fail_executor();
+                    control.failed.store(true, Ordering::Release);
+                }
+                identity
+            });
+        }
+        if !receiving
+            && cpu.is_empty()
+            && physical.is_empty()
+            && maintenance.is_empty()
+            && ready.is_empty()
+            && pending.is_empty()
+        {
             break;
         }
         tokio::select! {
             command = receiver.recv(), if receiving => match command {
-                Some(job) => { cpu.spawn(encode(job, prepare.clone(), finalize.clone(), config.clone())); }
+                Some(Command::Append(job)) => { cpu.spawn(encode(*job, prepare.clone(), finalize.clone(), config.clone())); }
+                Some(Command::Maintenance(job)) => pending.push_back(job),
                 None => receiving = false,
             },
             result = cpu.join_next(), if !cpu.is_empty() => match result {
                 Some(Ok(result)) => {
                     if let Err(error) = result.bytes {
-                        if matches!(error, ExecutionError::WorkerFailed { .. }) {
-                            store.fail_executor();
-                            control.failed.store(true, Ordering::Release);
-                        }
+                        if matches!(error, ExecutionError::WorkerFailed { .. }) { store.fail_executor(); control.failed.store(true, Ordering::Release); }
                         finish(result.job, Err(error));
-                    } else {
-                        control.finalized.fetch_add(1, Ordering::Release);
-                        ready.push_back(result);
-                    }
-                },
-                _ => { store.fail_executor(); control.failed.store(true, Ordering::Release); },
+                    } else { control.finalized.fetch_add(1, Ordering::Release); ready.push_back(result); }
+                }
+                _ => { store.fail_executor(); control.failed.store(true, Ordering::Release); }
             },
-            result = physical.join_next(), if !physical.is_empty() => {
-                if matches!(result, Some(Err(_))) { control.failed.store(true, Ordering::Release); }
-            }
+            result = physical.join_next(), if !physical.is_empty() => match result {
+                Some(Ok(identity)) => { busy.remove(&identity); }
+                _ => { store.fail_executor(); control.failed.store(true, Ordering::Release); }
+            },
+            result = maintenance.join_next(), if !maintenance.is_empty() => match result {
+                Some(Ok(identity)) => { busy.remove(&identity); }
+                _ => { store.fail_executor(); control.failed.store(true, Ordering::Release); }
+            },
         }
     }
-    let result = tokio::task::spawn_blocking(move || store.close())
+    let failed = control.failed.load(Ordering::Acquire);
+    let closed = tokio::task::spawn_blocking(move || store.close())
         .await
         .map_err(|_| Arc::new(WalError::Failed))?
         .map_err(Arc::new);
-    if control.failed.load(Ordering::Acquire) {
+    closed?;
+    if failed {
         Err(Arc::new(WalError::Failed))
     } else {
-        result
+        Ok(())
     }
 }
 

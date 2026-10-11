@@ -64,7 +64,7 @@ checkpoint consistency remain in scope.
 | Async success and visibility stay separate | put/ticket.wait succeed only after durable WAL and I. Q remains independent; read-your-writes waits for Q and then pins a new view. |
 | Cancelable observation retains identity | Standard flow obtains ticket/ID before deadline waiting. Plain put under an external timeout is not cancellation-safe for result resolution. |
 | Cross-batch order is commit order | Even successive submit_put calls on one thread can reorder during preparation. Causal writers await the earlier ticket before submitting the next write. |
-| Shared backend, separate history groups | Move IPC, input digest, and pure envelope work outside the global lease. Keep one physical write slot and one decided group per history initially; overlap bounded CPU work with I/O. |
+| Independent history backends | Encode outside each history lease. Bound physical foreground slots by min(wal_workers, sync_concurrency - 1), reserve one maintenance slot, and keep one decided group per history through I. |
 | Explicit group commit | FIFO prefix bounded by record count, exact encoded bytes, and fixed oldest eligible deadline. Idle dispatch is immediate by default. |
 | Index microbatches | Bound consecutive complete revisions by records, bytes, and CPU work; publish one coherent Q prefix and rotate tables. |
 | Unknown checkpoint publication blocks new submissions | Keep first-version pre-CAS Q pause, but stop new acceptance on that table and report uncovered Q/C barriers. Accepted writes still finish at I. |
@@ -163,8 +163,9 @@ internal fixture callers; do not wait for WP8 to identify serialization costs.
   exclusive append boundary. Count entered calls during pre-lease encoding so
   Close drains real work; prepared bytes alone do not reserve a write right.
 - WP2A.3 Separate bounded CPU preparation/finalization from fair physical writes.
-  Keep shared raft-engine groups and one physical write slot initially. Add no
-  per-table threads or multiple unresolved groups for the same history.
+  Use one raft-engine instance per history and globally bounded physical slots.
+  Account for its metrics thread and isolated read/purge cache lane. Do not add
+  per-table append workers or multiple unresolved groups for the same history.
 - WP2A.4 Measure JSON/hex metadata, IPC, framing, copied bytes, and allocations.
   Remove avoidable temporary storage through supported APIs. Leave compact binary
   metadata to a separate versioned proposal if the measurements justify it.
@@ -189,9 +190,9 @@ Prerequisite: WP1, WP2, and WP2A; Dynamic requires the WP0 codec proof.
 - WP3.4 Implement bounded preparation, nonblocking table queue handoff, single
   table commit ordering, group limits, and managed synchronous WAL execution.
   Keep preparation-completion order explicit for successive submissions. Match
-  the prepared WAL path to one physical slot with fair bounded history turns.
+  the prepared WAL path to bounded parallel history slots and one maintenance slot.
   Pipeline input digest/IPC ahead of current fsync. Finalize decided envelopes on
-  bounded CPU capacity. Report effective concurrency separately from reserved settings.
+  bounded CPU capacity. Report effective foreground and maintenance concurrency separately.
 - WP3.4a Add record/encoded-byte group limits, fixed oldest eligible deadline, and
   immediate idle dispatch by default. Enforce exact envelope/backend sizes and
   FIFO suffix handling before append. Use fake-time group-fill/deadline tests.
@@ -292,7 +293,7 @@ Prerequisite: WP6.
   Finish private replay before existing finish_recovery and service activation.
 - WP7.2 Implement WAL reclaim with durable monotonic metadata and consumer floors,
   including empty retained logs and recovery after compaction.
-- WP7.3 Implement physical purge without damaging shared-history files. Reclaim
+- WP7.3 Implement per-history physical purge without changing other history files. Reclaim
   failures retry the same boundary without a second install/publication.
 - WP7.4 Enable interval/byte triggers, bounded retry timers, manual request
   coalescing, follow-up targets, retained resource reporting, and fairness across
@@ -300,7 +301,7 @@ Prerequisite: WP6.
 - WP7.5 Report uncheckpointed logical bytes, index backlog bytes/age, Q/C lag,
   result usage, per-stage queue time, physical WAL
   observations, and measurable retained-view debt. Keep fault-driven admission
-  blocks separate from governor. Do not treat currently reserved WAL disk/buffer
+  blocks separate from governor. Do not treat reserved WAL disk
   settings as already enforced limits.
 
 Acceptance: C10-C13, recovery crash windows, and all scheduler retry tests. EOF

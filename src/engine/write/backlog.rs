@@ -63,7 +63,7 @@ pub(super) fn admit(table: &WriteTable, gate: &Gate, charge: u64) -> Result<(), 
         } else if wal_stale {
             Some("WAL observation unavailable or stale")
         } else if wal_high {
-            Some("shared WAL high watermark")
+            Some("history WAL high watermark")
         } else if m.retained_view_bytes >= c.retained_high_bytes {
             Some("retained view high watermark")
         } else if m.uncheckpointed_bytes >= c.high_bytes {
