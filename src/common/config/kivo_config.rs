@@ -21,11 +21,13 @@ pub struct KivoConfig {
     #[serde(rename = "env")]
     pub environment: String,
     pub s3: S3Config,
+    pub objects: super::ObjectLimits,
     pub catalog: CatalogConfig,
     pub checkpoint: CheckpointConfig,
     pub wal: WalConfig,
     pub write: WriteConfig,
     pub dynamic: super::DynamicLimits,
+    pub backlog: super::BacklogConfig,
 }
 
 impl Default for KivoConfig {
@@ -34,11 +36,13 @@ impl Default for KivoConfig {
             format_version: FORMAT_VERSION,
             environment: "dev".into(),
             s3: S3Config::default(),
+            objects: super::ObjectLimits::default(),
             catalog: CatalogConfig::default(),
             checkpoint: CheckpointConfig::default(),
             wal: WalConfig::default(),
             write: WriteConfig::default(),
             dynamic: super::DynamicLimits::default(),
+            backlog: super::BacklogConfig::default(),
         }
     }
 }
@@ -124,11 +128,24 @@ impl KivoConfig {
             "KIVODB_ENV must be dev, test, staging, or prod",
         )?;
         self.s3.validate()?;
+        self.objects.validate()?;
         self.catalog.validate()?;
+        ensure(
+            self.objects.max_object_bytes >= 64 << 10
+                && self.catalog.max_snapshot_bytes <= self.objects.max_object_bytes as u64,
+            "objects.max_object_bytes must cover Catalog snapshots and 64 KiB pointers",
+        )?;
         self.checkpoint.validate()?;
         self.wal.validate()?;
         self.write.validate()?;
+        self.backlog.validate()?;
         self.dynamic.validate()?;
+        super::WalExecutionLimits::derive(&self.wal, &self.write)?;
+        ensure(
+            self.write.max_group_records <= self.wal.max_group_records
+                && self.write.max_group_encoded_bytes <= self.wal.max_group_bytes,
+            "write group limits exceed WAL limits",
+        )?;
         super::MaintenanceLimits::derive(&self.write, &self.checkpoint, &self.dynamic)?;
         ensure(
             self.write.index_workers + self.checkpoint.workers <= 128,
@@ -328,36 +345,78 @@ pub struct CheckpointConfig {
     #[serde(with = "humantime_serde")]
     pub interval: Duration,
     pub trigger_bytes: u64,
+    /// Delay between maintenance retries; timers do not hold execution slots.
+    #[serde(with = "humantime_serde")]
+    pub retry_interval: Duration,
+    pub retry_attempts: usize,
     pub workers: usize,
     pub directory: String,
     pub memory_bytes: u64,
+    /// Global resident checkpoint budget, retained by prepared installs and readers.
+    pub resident_bytes: u64,
     pub temp_bytes: u64,
     pub max_rows: usize,
     pub rows_per_file: usize,
     pub max_files: usize,
+    pub max_artifacts: usize,
+    pub max_object_bytes: usize,
+    pub max_manifest_bytes: usize,
+    pub max_result_bytes: usize,
+    pub max_result_records: usize,
 }
 
 impl Default for CheckpointConfig {
     fn default() -> Self {
         Self {
             publish: true,
-            base_bloom: true,
+            base_bloom: false,
             interval: Duration::from_secs(60),
             trigger_bytes: 64 << 20,
+            retry_interval: Duration::from_secs(1),
+            retry_attempts: 3,
             workers: 1,
             directory: "./data/checkpoints".into(),
             memory_bytes: 16 << 20,
+            resident_bytes: 64 << 20,
             temp_bytes: 32 << 20,
             max_rows: 32768,
             rows_per_file: 8192,
             max_files: 4,
+            max_artifacts: 1024,
+            max_object_bytes: 8 << 20,
+            max_manifest_bytes: 4 << 20,
+            max_result_bytes: 8 << 20,
+            max_result_records: 65_536,
         }
     }
 }
 
 impl CheckpointConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
+        ensure(
+            self.resident_bytes >= self.memory_bytes && self.resident_bytes <= u32::MAX as u64,
+            "checkpoint resident_bytes must cover memory_bytes and fit u32",
+        )?;
+        ensure(!self.base_bloom, "checkpoint.base_bloom is unsupported")?;
+        ensure(
+            self.max_artifacts > 0
+                && self.max_artifacts <= 65536
+                && self.max_object_bytes > 0
+                && self.max_object_bytes as u64 <= self.temp_bytes
+                && self.max_manifest_bytes > 0
+                && self.max_manifest_bytes as u64 <= self.memory_bytes
+                && self.max_result_bytes > 0
+                && self.max_result_bytes <= self.max_object_bytes
+                && self.max_result_records > 0
+                && self.max_result_records <= 1 << 24,
+            "invalid checkpoint artifact/result limits",
+        )?;
         validate_duration(self.interval, true, "checkpoint.interval")?;
+        validate_duration(self.retry_interval, false, "checkpoint.retry_interval")?;
+        ensure(
+            (1..=128).contains(&self.retry_attempts),
+            "checkpoint.retry_attempts must be in 1..=128",
+        )?;
         ensure(
             !self.interval.is_zero() || self.trigger_bytes > 0,
             "at least one checkpoint trigger must be enabled",
@@ -401,7 +460,7 @@ pub struct WalConfig {
     pub max_group_bytes: u64,
     pub max_group_records: usize,
     pub max_mutations: usize,
-    /// Reserved for integration. The standalone WAL has no shared buffer budget.
+    /// Owned executor buffer reservations. Direct synchronous callers do not share this quota.
     pub max_buffer_bytes: u64,
     /// Per-record decode charge: envelope bytes plus eight bytes per IPC field-node element.
     /// This excludes backend physical recovery buffers and is not a process memory limit.
@@ -427,7 +486,7 @@ impl Default for WalConfig {
             max_group_bytes: 16 << 20,
             max_group_records: 128,
             max_mutations: 65536,
-            max_buffer_bytes: 64 << 20,
+            max_buffer_bytes: 256 << 20,
             max_decode_bytes: 64 << 20,
             max_disk_bytes: 8 << 30,
             high_watermark_percent: 80,
@@ -492,8 +551,17 @@ pub struct WriteConfig {
     pub wal_workers: usize,
     pub index_workers: usize,
     pub index_workspace_bytes: u64,
+    pub index_max_revisions: usize,
+    pub index_max_input_bytes: u64,
+    #[serde(with = "humantime_serde")]
+    pub index_cpu_budget: Duration,
     pub queue_capacity: usize,
     pub pending_capacity: usize,
+    pub max_group_records: usize,
+    pub max_group_encoded_bytes: u64,
+    pub wait_for_batch_on_idle: bool,
+    pub accepted_bytes: u64,
+    pub retained_bytes: u64,
     #[serde(with = "humantime_serde")]
     pub group_delay: Duration,
 }
@@ -507,9 +575,17 @@ impl Default for WriteConfig {
             commit_workers: 2,
             wal_workers: 2,
             index_workers: 1,
-            index_workspace_bytes: 64 << 10,
+            index_workspace_bytes: 64 << 20,
+            index_max_revisions: 64,
+            index_max_input_bytes: 4 << 20,
+            index_cpu_budget: Duration::from_millis(5),
             queue_capacity: 1024,
             pending_capacity: 128,
+            max_group_records: 64,
+            max_group_encoded_bytes: 16 << 20,
+            wait_for_batch_on_idle: false,
+            accepted_bytes: 256 << 20,
+            retained_bytes: 512 << 20,
             group_delay: Duration::from_micros(200),
         }
     }
@@ -551,6 +627,22 @@ impl WriteConfig {
                 && self.index_workspace_bytes <= self.maintenance_bytes / self.index_workers as u64,
             "write.index_workspace_bytes must be >= 4096 and fit the shared maintenance budget for every index worker",
         )?;
+        ensure(
+            self.max_group_records > 0
+                && self.max_group_records <= 1 << 20
+                && self.max_group_encoded_bytes > 0
+                && self.max_group_encoded_bytes < i32::MAX as u64
+                && self.accepted_bytes > 0
+                && self.retained_bytes > 0,
+            "invalid write group or byte limits",
+        )?;
+        ensure(
+            self.index_max_revisions > 0
+                && self.index_max_revisions <= 1 << 20
+                && self.index_max_input_bytes > 0,
+            "invalid index turn limits",
+        )?;
+        validate_duration(self.index_cpu_budget, false, "write.index_cpu_budget")?;
         validate_duration(self.group_delay, true, "write.group_delay")
     }
 }

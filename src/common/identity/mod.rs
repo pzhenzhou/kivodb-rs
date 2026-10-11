@@ -75,3 +75,18 @@ pub struct VersionStamp {
     /// Zero-based mutation position within that operation.
     pub mutation_ordinal: u64,
 }
+
+/// Fresh publication/history nonce. Never derived from a reused name or counter.
+pub(crate) fn fresh_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// Identity of one in-memory raw run. Recovery creates fresh identities.
+/// This value is never a persisted FileID or a business revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RunId(u128);
+impl RunId {
+    pub(crate) fn fresh() -> Self {
+        Self(uuid::Uuid::new_v4().as_u128())
+    }
+}

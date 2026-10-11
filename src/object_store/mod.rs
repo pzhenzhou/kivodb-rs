@@ -1,1 +1,139 @@
-//! Object storage.
+//! Bounded object values and concrete adapters. Publication policy belongs to
+//! Catalog or the checkpoint owner, never to this module.
+mod s3;
+use std::sync::Arc;
+
+pub use s3::{S3Credentials, S3Store};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ObjectKey(String);
+impl ObjectKey {
+    pub fn new(key: impl Into<String>) -> Result<Self, ObjectError> {
+        let key = key.into();
+        if key.is_empty()
+            || key.len() > 1024
+            || key.starts_with('/')
+            || key.contains('\\')
+            || key.chars().any(char::is_control)
+            || key
+                .split('/')
+                .any(|p| p.is_empty() || p == "." || p == "..")
+        {
+            return Err(ObjectError::InvalidInput(
+                "invalid relative object key".into(),
+            ));
+        }
+        Ok(Self(key))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+impl TryFrom<String> for ObjectKey {
+    type Error = ObjectError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+impl From<ObjectKey> for String {
+    fn from(value: ObjectKey) -> Self {
+        value.0
+    }
+}
+
+/// Adapter-owned opaque condition token, not an ordering counter or digest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ObjectVersion(pub(crate) String);
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectIdentity {
+    pub key: ObjectKey,
+    pub version: ObjectVersion,
+    pub length: u64,
+    pub sha256: [u8; 32],
+}
+#[derive(Clone, Debug)]
+pub enum ReadTarget {
+    Latest(ObjectKey),
+    Pinned(ObjectIdentity),
+}
+impl ReadTarget {
+    pub fn key(&self) -> &ObjectKey {
+        match self {
+            Self::Latest(k) => k,
+            Self::Pinned(p) => &p.key,
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub enum WriteCondition {
+    IfAbsent,
+    IfVersion(ObjectVersion),
+}
+
+/// Immutable bounded bytes. Clones share the original allocation.
+#[derive(Clone, Debug)]
+pub struct ObjectBytes(Arc<[u8]>);
+impl ObjectBytes {
+    pub fn new(bytes: Vec<u8>, limit: usize) -> Result<Self, ObjectError> {
+        if bytes.len() > limit {
+            return Err(ObjectError::ResourceExhausted);
+        }
+        Ok(Self(bytes.into()))
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+#[derive(Clone, Debug)]
+pub struct Object {
+    pub identity: ObjectIdentity,
+    pub bytes: ObjectBytes,
+}
+
+pub fn digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum ObjectError {
+    #[error("object not found")]
+    NotFound,
+    #[error("object condition failed")]
+    PreconditionFailed,
+    #[error("object conflict: {0}")]
+    Conflict(String),
+    #[error("invalid object input: {0}")]
+    InvalidInput(String),
+    #[error("invalid object configuration: {0}")]
+    Configuration(String),
+    #[error("object authorization failed: {0}")]
+    Authorization(String),
+    #[error("unsupported object capability: {0}")]
+    Unsupported(String),
+    #[error("object resource limit exceeded")]
+    ResourceExhausted,
+    #[error("corrupt object: {0}")]
+    Corruption(String),
+    #[error("temporary object read failure: {0}")]
+    Transient(String),
+    #[error("object write outcome unknown: {0}")]
+    OutcomeUnknown(String),
+    #[error("object adapter is closed")]
+    Closed,
+}

@@ -6,7 +6,7 @@ use arrow_array::types::Int64Type;
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, Float32Array, Float64Array,
     Int8Array, Int16Array, Int32Array, Int64Array, ListArray, RecordBatch, StringArray,
-    StructArray, TimestampMicrosecondArray, TimestampNanosecondArray, UInt32Array, UInt64Array,
+    StructArray, TimestampMicrosecondArray, TimestampNanosecondArray, UInt16Array, UInt64Array,
 };
 use arrow_schema::{DataType, Field, Schema};
 use parquet_variant::{
@@ -273,7 +273,7 @@ fn checkpoint_codec_rejects_bad_descriptors_types_and_limits() {
             Err(StorageError::Corruption(_))
         ));
         let unsupported =
-            RecordBatch::try_from_iter([("u32", Arc::new(UInt32Array::from(vec![1])) as ArrayRef)])
+            RecordBatch::try_from_iter([("u16", Arc::new(UInt16Array::from(vec![1])) as ArrayRef)])
                 .unwrap();
         assert!(matches!(
             codec.encode(unsupported).await,
@@ -433,6 +433,11 @@ fn dynamic_typed_conversion_preserves_values_through_files_and_wal_restart() {
     else {
         panic!()
     };
+    // The actual recovered project batch gains a resident reservation. Its
+    // escaped child must retain that reservation as well as the data.
+    let capacity = Arc::new(tokio::sync::Semaphore::new(1));
+    let permit = Arc::new(capacity.clone().try_acquire_owned().unwrap());
+    let replayed = super::retain_reservation(replayed, permit).unwrap();
     // A child escapes its RecordBatch and storage owner, as later ReadViews can.
     let child = replayed
         .column(0)
@@ -442,6 +447,7 @@ fn dynamic_typed_conversion_preserves_values_through_files_and_wal_restart() {
         .column(1)
         .clone();
     drop(replayed);
+    assert_eq!(capacity.available_permits(), 0);
     assert!(
         !child
             .as_any()
@@ -450,6 +456,8 @@ fn dynamic_typed_conversion_preserves_values_through_files_and_wal_restart() {
             .value(1)
             .is_empty()
     );
+    drop(child);
+    assert_eq!(capacity.available_permits(), 1);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -622,4 +630,25 @@ fn dynamic_conversion_rejects_unsupported_input_and_complete_batch_limits() {
         ),
         Err(StorageError::InvalidInput(_))
     ));
+}
+
+#[test]
+fn checkpoint_decimal_precision_is_not_rounded() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let codec = VortexCodec::new(StorageLimits::default(), TokioRuntime::current()).unwrap();
+        let array = Decimal128Array::from(vec![Some(12345), None])
+            .with_precision_and_scale(12, 3)
+            .unwrap();
+        let batch = RecordBatch::try_from_iter([("amount", Arc::new(array) as ArrayRef)]).unwrap();
+        let bytes = codec.encode(batch.clone()).await.unwrap();
+        let restored = codec
+            .restore(bytes, batch.schema(), batch.num_rows())
+            .await
+            .unwrap();
+        assert_eq!(restored, batch);
+    });
 }

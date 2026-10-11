@@ -1,0 +1,426 @@
+//! Schema binding and versioned logical hashing; no old-row lookup or PK reduction.
+use std::sync::Arc;
+
+use arrow_array::cast::AsArray;
+use arrow_array::*;
+use arrow_schema::{DataType, Field as ArrowField, TimeUnit};
+use sha2::{Digest, Sha256};
+
+use crate::api::EngineError;
+use crate::common::config::{DynamicLimits, SchemaLimits};
+use crate::common::schema::{Field, LogicalType, TableDef, ValueMode};
+use crate::index::KeyCodec;
+use crate::wal::{Mutation, MutationKind};
+
+pub(super) fn invalid(reason: impl ToString) -> EngineError {
+    EngineError::InvalidInput {
+        reason: reason.to_string(),
+    }
+}
+
+pub(super) fn input_bytes(batch: &RecordBatch) -> u64 {
+    batch.schema_ref().metadata().iter().fold(
+        (batch.get_array_memory_size() as u64)
+            .saturating_add(batch.schema_ref().fields().size() as u64),
+        |n, (k, v)| {
+            n.saturating_add(k.capacity() as u64)
+                .saturating_add(v.capacity() as u64)
+                .saturating_add(64)
+        },
+    )
+}
+
+pub(super) fn prepare(
+    def: &TableDef,
+    batch: RecordBatch,
+    limits: &DynamicLimits,
+) -> Result<(RecordBatch, Vec<Mutation>, [u8; 32]), EngineError> {
+    if batch.num_rows() == 0
+        || batch.num_rows() > limits.max_rows
+        || input_bytes(&batch) > limits.max_input_bytes as u64
+    {
+        return Err(invalid("empty or oversized input batch"));
+    }
+    for a in batch.columns() {
+        a.to_data().validate_full().map_err(invalid)?;
+    }
+    // Resolve in declaration order. Physical column order and metadata layout do
+    // not define request identity. Keep the original arrays and row ordinals.
+    let mut fields = Vec::with_capacity(def.fields().len());
+    let mut arrays = Vec::with_capacity(def.fields().len());
+    if batch.num_columns() != def.fields().len() {
+        return Err(invalid("column count"));
+    }
+    for field in def.fields() {
+        let matches: Vec<_> = batch
+            .schema_ref()
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.name() == &field.name)
+            .collect();
+        if matches.len() != 1 {
+            return Err(invalid("missing or duplicate column"));
+        }
+        let (i, physical) = matches[0];
+        fields.push(physical.clone());
+        arrays.push(batch.column(i).clone());
+    }
+    let batch = RecordBatch::try_new(
+        Arc::new(arrow_schema::Schema::new_with_metadata(
+            fields,
+            batch.schema_ref().metadata().clone(),
+        )),
+        arrays,
+    )
+    .map_err(invalid)?;
+    let batch = if def.value_mode() == ValueMode::Dynamic {
+        crate::storage::convert_dynamic_batch(&batch, limits).map_err(|e| match e {
+            crate::storage::StorageError::Unsupported(_) => EngineError::Unsupported {
+                operation: "Dynamic input type",
+            },
+            crate::storage::StorageError::ResourceExhausted { .. } => {
+                EngineError::ResourceExhausted {
+                    resource: "Dynamic conversion",
+                }
+            }
+            e => invalid(e),
+        })?
+    } else {
+        batch
+    };
+    let mut hash = Sha256::new();
+    hash.update(b"kivodb.logical-put/1");
+    hash.update(def.fingerprint());
+    bytes(&mut hash, def.identity().table_id.as_bytes());
+    bytes(&mut hash, def.identity().history_epoch.as_bytes());
+    hash.update(def.schema_version().to_le_bytes());
+    hash.update((batch.num_rows() as u64).to_le_bytes());
+    // Bind once, then visit values in schema/row order. Dictionaries resolve to
+    // logical values, and slices never hash backing-buffer padding or offsets.
+    let nodes = def
+        .fields()
+        .iter()
+        .zip(batch.schema_ref().fields())
+        .zip(batch.columns())
+        .map(|((f, p), a)| bind(&f.logical_type, f.nullable, Some(f), p, a))
+        .collect::<Result<Vec<_>, _>>()?;
+    for row in 0..batch.num_rows() {
+        for node in &nodes {
+            node.hash(row, &mut hash)?;
+        }
+    }
+    let codec = KeyCodec::new(&SchemaLimits::default());
+    let bound = codec.bind(def, &batch).map_err(invalid)?;
+    bound.check_secondary().map_err(invalid)?;
+    let keys = bound.encode_primary().map_err(invalid)?;
+    let mutations = keys
+        .into_iter()
+        .map(|r| Mutation {
+            primary_key: r.key.as_bytes().to_vec(),
+            kind: MutationKind::Put,
+            payload_row: Some(r.input_ordinal),
+        })
+        .collect();
+    Ok((batch, mutations, hash.finalize().into()))
+}
+
+struct Node<'a> {
+    array: &'a ArrayRef,
+    nullable: bool,
+    kind: Kind<'a>,
+}
+enum Kind<'a> {
+    Scalar,
+    Json,
+    Struct(Vec<Node<'a>>),
+    List(Box<Node<'a>>),
+    Dictionary(Vec<usize>, Box<Node<'a>>),
+    Dynamic,
+}
+fn bind<'a>(
+    logical: &LogicalType,
+    nullable: bool,
+    declared: Option<&Field>,
+    physical: &ArrowField,
+    array: &'a ArrayRef,
+) -> Result<Node<'a>, EngineError> {
+    if let Some(declared) = declared
+        && physical
+            .metadata()
+            .get("kivodb.field_id")
+            .is_some_and(|v| v.parse::<u64>().ok() != Some(declared.id))
+    {
+        return Err(invalid("field identity"));
+    }
+    if *logical != LogicalType::Dynamic && physical.metadata().contains_key("ARROW:extension:name")
+    {
+        return Err(EngineError::Unsupported {
+            operation: "typed extension",
+        });
+    }
+    if let Some(d) = array.as_any_dictionary_opt() {
+        let synthetic = ArrowField::new(physical.name(), d.values().data_type().clone(), nullable);
+        return Ok(Node {
+            array,
+            nullable,
+            kind: Kind::Dictionary(
+                d.normalized_keys(),
+                Box::new(bind(logical, nullable, None, &synthetic, d.values())?),
+            ),
+        });
+    }
+    use LogicalType as L;
+    let kind = match (logical, array.data_type()) {
+        (L::Bool, DataType::Boolean)
+        | (L::Int32, DataType::Int32)
+        | (L::Int64, DataType::Int64)
+        | (L::Uint64, DataType::UInt64)
+        | (L::Float64, DataType::Float64)
+        | (L::Utf8, DataType::Utf8)
+        | (L::Binary, DataType::Binary) => Kind::Scalar,
+        (L::Json, DataType::Utf8) => Kind::Json,
+        (L::Timestamp, DataType::Timestamp(TimeUnit::Microsecond, tz))
+            if tz.as_deref().is_none_or(|s| s == "UTC" || s == "+00:00") =>
+        {
+            Kind::Scalar
+        }
+        (L::Decimal { precision, scale }, DataType::Decimal128(p, s))
+            if precision == p && *scale as i8 == *s =>
+        {
+            Kind::Scalar
+        }
+        (L::Struct { fields }, DataType::Struct(_)) => {
+            let a = array.as_struct();
+            if fields.len() != a.num_columns() {
+                return Err(invalid("struct field count"));
+            }
+            let mut children = Vec::with_capacity(fields.len());
+            for f in fields {
+                let matches: Vec<_> = a
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.name() == &f.name)
+                    .collect();
+                if matches.len() != 1 {
+                    return Err(invalid("missing/duplicate struct field"));
+                }
+                let (i, p) = matches[0];
+                children.push(bind(&f.logical_type, f.nullable, Some(f), p, a.column(i))?);
+            }
+            Kind::Struct(children)
+        }
+        (
+            L::List {
+                element,
+                element_nullable,
+            },
+            DataType::List(f),
+        ) => Kind::List(Box::new(bind(
+            element,
+            *element_nullable,
+            None,
+            f,
+            array.as_list::<i32>().values(),
+        )?)),
+        (L::Dynamic, DataType::Struct(_))
+            if physical
+                .metadata()
+                .get("ARROW:extension:name")
+                .map(String::as_str)
+                == Some("arrow.parquet.variant") =>
+        {
+            Kind::Dynamic
+        }
+        _ => return Err(invalid(format!("type mismatch for {}", physical.name()))),
+    };
+    Ok(Node {
+        array,
+        nullable,
+        kind,
+    })
+}
+fn bytes(hash: &mut Sha256, value: &[u8]) {
+    hash.update((value.len() as u64).to_le_bytes());
+    hash.update(value);
+}
+impl Node<'_> {
+    fn hash(&self, row: usize, hash: &mut Sha256) -> Result<(), EngineError> {
+        if self.array.is_null(row) {
+            if !self.nullable {
+                return Err(invalid("NULL in nonnullable field"));
+            }
+            hash.update([0]);
+            return Ok(());
+        }
+        // Dictionary wrappers are not part of logical identity.
+        if let Kind::Dictionary(keys, value) = &self.kind {
+            return value.hash(keys[row], hash);
+        }
+        hash.update([1]);
+        match &self.kind {
+            Kind::Struct(children) => {
+                for n in children {
+                    n.hash(row, hash)?;
+                }
+            }
+            Kind::List(child) => {
+                let offsets = self.array.as_list::<i32>().value_offsets();
+                hash.update(((offsets[row + 1] - offsets[row]) as u64).to_le_bytes());
+                for i in offsets[row]..offsets[row + 1] {
+                    child.hash(i as usize, hash)?;
+                }
+            }
+            Kind::Dynamic => {
+                let a = self.array.as_struct();
+                let metadata = a.column(0).as_binary::<i32>().value(row);
+                let value = a.column(1).as_binary::<i32>().value(row);
+                variant(
+                    parquet_variant::Variant::try_new(metadata, value).map_err(invalid)?,
+                    hash,
+                )?;
+            }
+            Kind::Json => {
+                let text = self.array.as_string::<i32>().value(row);
+                let value: serde_json::Value = serde_json::from_str(text).map_err(invalid)?;
+                let normalized = serde_json::to_vec(&value).map_err(invalid)?;
+                bytes(hash, &normalized);
+            }
+            Kind::Scalar => {
+                macro_rules! primitive {
+                    ($t:ty) => {
+                        hash.update(self.array.as_primitive::<$t>().value(row).to_le_bytes())
+                    };
+                }
+                use arrow_array::types::*;
+                match self.array.data_type() {
+                    DataType::Boolean => hash.update([self.array.as_boolean().value(row) as u8]),
+                    DataType::Int32 => primitive!(Int32Type),
+                    DataType::Int64 => primitive!(Int64Type),
+                    DataType::UInt64 => primitive!(UInt64Type),
+                    DataType::Float64 => {
+                        let v = self.array.as_primitive::<Float64Type>().value(row);
+                        if !v.is_finite() {
+                            return Err(invalid("nonfinite float"));
+                        }
+                        hash.update((if v == 0.0 { 0.0 } else { v }).to_le_bytes());
+                    }
+                    DataType::Timestamp(..) => primitive!(TimestampMicrosecondType),
+                    DataType::Decimal128(p, _) => {
+                        let v = self.array.as_primitive::<Decimal128Type>().value(row);
+                        if v.unsigned_abs() >= 10_u128.pow(*p as u32) {
+                            return Err(invalid("decimal precision"));
+                        }
+                        hash.update(v.to_le_bytes());
+                    }
+                    DataType::Utf8 => {
+                        bytes(hash, self.array.as_string::<i32>().value(row).as_bytes())
+                    }
+                    DataType::Binary => bytes(hash, self.array.as_binary::<i32>().value(row)),
+                    _ => return Err(invalid("unbound scalar")),
+                }
+            }
+            Kind::Dictionary(..) => unreachable!(),
+        }
+        Ok(())
+    }
+}
+
+fn variant(value: parquet_variant::Variant<'_, '_>, hash: &mut Sha256) -> Result<(), EngineError> {
+    use parquet_variant::Variant as V;
+    macro_rules! number {
+        ($tag:expr, $v:expr) => {{
+            hash.update([$tag]);
+            hash.update($v.to_le_bytes());
+        }};
+    }
+    match value {
+        V::Null => hash.update([0]),
+        V::BooleanFalse => hash.update([1]),
+        V::BooleanTrue => hash.update([2]),
+        V::Int8(v) => number!(3, v),
+        V::Int16(v) => number!(4, v),
+        V::Int32(v) => number!(5, v),
+        V::Int64(v) => number!(6, v),
+        V::Float(v) => {
+            if !v.is_finite() {
+                return Err(invalid("nonfinite Dynamic float"));
+            }
+            number!(7, if v == 0.0 { 0.0_f32 } else { v });
+        }
+        V::Double(v) => {
+            if !v.is_finite() {
+                return Err(invalid("nonfinite Dynamic double"));
+            }
+            number!(8, if v == 0.0 { 0.0_f64 } else { v });
+        }
+        V::String(v) => {
+            hash.update([9]);
+            bytes(hash, v.as_bytes());
+        }
+        V::ShortString(v) => {
+            hash.update([9]);
+            bytes(hash, v.as_str().as_bytes());
+        }
+        V::Binary(v) => {
+            hash.update([10]);
+            bytes(hash, v);
+        }
+        V::Decimal4(v) => {
+            number!(11, v.integer());
+            hash.update([v.scale()]);
+        }
+        V::Decimal8(v) => {
+            number!(12, v.integer());
+            hash.update([v.scale()]);
+        }
+        V::Decimal16(v) => {
+            number!(13, v.integer());
+            hash.update([v.scale()]);
+        }
+        V::Date(v) => {
+            hash.update([14]);
+            bytes(hash, v.to_string().as_bytes());
+        }
+        V::TimestampMicros(v) => number!(15, v.timestamp_micros()),
+        V::TimestampNtzMicros(v) => number!(16, v.and_utc().timestamp_micros()),
+        V::TimestampNanos(v) => {
+            number!(17, v.timestamp());
+            hash.update(v.timestamp_subsec_nanos().to_le_bytes());
+        }
+        V::TimestampNtzNanos(v) => {
+            number!(18, v.and_utc().timestamp());
+            hash.update(v.and_utc().timestamp_subsec_nanos().to_le_bytes());
+        }
+        V::Time(v) => {
+            hash.update([19]);
+            bytes(hash, v.to_string().as_bytes());
+        }
+        V::Uuid(v) => {
+            hash.update([20]);
+            hash.update(v.as_bytes());
+        }
+        V::List(v) => {
+            hash.update([21]);
+            hash.update((v.len() as u64).to_le_bytes());
+            for child in v.iter_try() {
+                variant(child.map_err(invalid)?, hash)?;
+            }
+        }
+        V::Object(v) => {
+            hash.update([22]);
+            let mut fields = v
+                .iter_try()
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(invalid)?;
+            fields.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            hash.update((fields.len() as u64).to_le_bytes());
+            for (name, value) in fields {
+                bytes(hash, name.as_bytes());
+                variant(value, hash)?;
+            }
+        }
+    }
+    Ok(())
+}

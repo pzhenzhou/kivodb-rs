@@ -1,0 +1,150 @@
+# Recovery and automatic maintenance
+
+The Engine recovers a fenced remote checkpoint plus the ordered local WAL tail.
+The existing maintenance scheduler drives indexing, checkpoint construction,
+publication, logical WAL reclaim, and shared physical purge. It does not execute
+queries, retire histories, collect remote orphans, or recover a lost local volume.
+
+## Private recovery and activation
+
+Startup fences Catalog and each active table CURRENT. It loads the exact manifest
+and every required object through pinned identities. It checks lengths, digests,
+physical schemas, full VersionStamp values, indexes, postings, and result coverage.
+A missing active manifest or WAL is an error. Uploaded or LocalReady objects do
+not define a recovery baseline.
+
+The private RunStore first restores complete original operation IDs, digests, and
+results from the checkpoint. It starts at I = Q = C with empty tail index roots.
+The WAL baseline contains C, the manifest generation, and the supported schema.
+The reader delivers only `(C,L]`, in order. Engine validates each delivered record
+and appends it without executing Put or selecting PK winners again. Duplicate
+operation IDs across the base and tail are corruption. Empty and result-only
+checkpoints use the same path.
+
+WAL checks `reclaimed_through <= C <= last_revision`. If all entries are compacted,
+`first_index` and `last_index` must both be absent and the durable boundaries must
+agree. An empty backend index is not a new history. A successful EOF does not
+permit writes. Engine calls `finish_recovery` only after complete private replay.
+All required histories finish before Catalog activation opens admission.
+
+A crash after remote CAS uses the new remote baseline even if local installation
+did not run. A crash before CAS uses the old baseline. Startup fencing excludes a
+delayed old conditional write. Private replay or confirmation failure returns no
+service handle. Restart always reconstructs state from authority and durable WAL.
+
+## Building after reclaim
+
+A checkpoint pins its resident base and complete `(C,T]` tail. The builder copies
+base results and appends every tail result or schema position. It seeds PK winners
+from the base and compares each tail mutation by full VersionStamp. Only then does
+it sort surviving rows and assign new file ordinals. Tombstones remove earlier
+base winners. Complete original results survive even when no data row survives.
+
+This is a bounded full rewrite. Base size and complete result history both grow
+its cost. Fixed-input capacity failures stop new admission. The implementation
+does not expire results, add incremental compaction, or promise constant cost.
+
+Installation and later ingestion release covered raw roots. A prepared Put can
+span installation; its ingestion handoff applies the latest installed coverage.
+RunPin selects an actual interval root, so current views do not secretly retain
+covered records. Old views and raw pins keep their own immutable owners. Retained
+raw-owner debt remains charged against the table's retained-memory estimate.
+Resident base leases survive until the last owner releases them.
+
+## Reclaim authorization and physical purge
+
+The authorized boundary is `min(installed C, all consumer safe_through values)`.
+With no additional consumer it is C. Normal ReadViews are memory/object consumers,
+not WAL consumers. `retain_wal` registers a bounded runtime consumer before its
+required prefix is authorized for release. `WalRetention::advance` accepts only
+monotonic boundaries in the same history and within I. Dropping the handle removes
+that runtime constraint. This API is not a persistent external consumer registry.
+A future durable replication consumer needs its own startup/retention protocol.
+
+The maintenance owner freezes a reclaim boundary before dispatch. A late consumer
+cannot register below an already authorized boundary. Failure retains that exact
+boundary. Retry does not publish CURRENT again or install a checkpoint twice.
+
+WalStore requires Ready state and local durable coverage. One synchronized
+LogBatch contains the compact command and updated `reclaimed_through` metadata.
+The prefix never decreases. A repeated or older boundary is a no-op. Control
+metadata survives complete compaction, and the next append uses `last_revision + 1`.
+A possibly applied write error fails the shared WAL and write service. Restart
+validates the durable command/metadata pair; in-memory guesses do not resume writes.
+
+Physical purge uses the backend's live entries and metadata for all histories.
+Backend suggestions to compact a group do not provide authorization. The Engine
+ignores these suggestions. Physical byte observations cover the shared store,
+including backend allocation behavior. Logical reclaim is not a disk-space refund.
+The backend purge threshold is twice the configured segment target. Reserved WAL
+disk and buffer settings still do not enforce quotas.
+
+## Scheduler and retry ownership
+
+The WP4 scheduler has coalesced index, build, and maintenance lanes. Each live
+history has at most one queued or active maintenance turn. A FIFO queue rotates
+histories. The open-history limit bounds queue and timer ownership. Checkpoint CPU
+and temporary reservations remain separate from maintenance execution slots.
+Network waits and retry timers do not hold checkpoint CPU capacity.
+
+`checkpoint.interval` and `checkpoint.trigger_bytes` enable automatic checkpoints.
+`request_maintenance` coalesces a manual full-maintenance request through captured I.
+Use `await_checkpoint` to observe that revision. Later requests retain a follow-up
+target without changing an active checkpoint's fixed T. `request_checkpoint`
+continues to expose local artifact construction for explicit callers.
+
+A completed install triggers covered-memory release, reclaim, purge, and local
+source cleanup. A failed reclaim retries the same boundary after
+`checkpoint.retry_interval`. Build or definite pre-CAS failure can clean up and
+start another bounded attempt. `checkpoint.retry_attempts` caps these attempts.
+Exhaustion remains observable until an explicit request resumes maintenance.
+Impossible capacity and corrupt/uncertain authority do not become governor rejects.
+
+Unknown publication uses the existing bounded exact-publication resolution window.
+The automatic lane does not start another window after exhaustion. It retains the
+original objects, bytes, condition, Q pause, and admission block. Explicit exact-ID
+resume or fenced restart resolves that obligation. Other histories can use free
+workers and reservations. A retained proposal can still consume finite temporary
+capacity; worker availability does not imply unlimited memory or disk capacity.
+
+Close seals admission, wakes timers, stops new turns, and joins started build,
+publication, reclaim, purge, and cleanup work. An observer cannot cancel ownership.
+Unknown publication remains a named recovery obligation in the close report.
+
+## Observations
+
+`MaintenanceSample` reports:
+
+- I minus Q and I minus C.
+- Uncheckpointed logical bytes and oldest age.
+- Unindexed logical bytes and oldest age.
+- Original result count, conservative resident result bytes, and record capacity.
+- Retained covered raw/base bytes and oldest retention age.
+- Frozen reclaim target, completed boundary, attempts, failure, and retry exhaustion.
+- Shared WAL bytes before and after physical purge.
+- Maintenance queue duration and completed turn count.
+
+Retained-view debt includes raw pins and other surviving owners of replaced state.
+It is not a count of only query readers or a process RSS meter. Weak observations
+stop charging released owners. Resident reservations can exceed decoded byte
+estimates. `CheckpointSample` adds cumulative build queue, upload CPU queue, and
+PrepareInstall CPU queue duration. Publication and resolution have no separate
+queued CPU stage. Existing index samples retain dispatch and build timing.
+
+## Verification boundary
+
+Project tests cover nonempty base/tail recovery, empty retained logs, result-only
+recovery, repeated checkpoint construction after reclaim, consumer floors,
+reclaim retry, physical purge with another live history, and old-view ownership.
+An injected lost reclaim completion verifies the atomic durable metadata pair.
+Automatic byte and interval triggers, manual request coalescing, retry exhaustion,
+explicit resume, and unknown-owner fairness have scheduler tests.
+
+Seven child-process exits bypass destructors before/after CAS, installation,
+reclaim, and finish_recovery. Reopen checks the authoritative C, continuous I, and
+original operation result. These are process-crash tests, not power-loss tests.
+A persistent test object adapter supports this deterministic harness. Separate
+real Rust S3 adapter tests cover conditional transport, lost replies, Close, and
+fenced checkpoint reopen. The shell readiness fixture is not their substitute.
+Corrupt remote content fails private startup. Existing independent artifact tests
+cover typed keys, index/posting validation, and complete result coverage.

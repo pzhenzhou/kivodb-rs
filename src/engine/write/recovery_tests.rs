@@ -1,0 +1,214 @@
+//! Abrupt child-process exits bypass Drop at protocol boundaries. This proves
+//! process restart behavior, not power-loss durability of the test object store.
+use super::publication_tests::configured;
+use super::tests::{batch, until};
+use super::*;
+use crate::catalog::{CreateOptions, MetadataObjects, TableSpec};
+use crate::database::Database;
+use crate::object_store::*;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Stored {
+    identity: ObjectIdentity,
+    bytes: Vec<u8>,
+}
+struct Disk {
+    root: std::path::PathBuf,
+    gate: Mutex<()>,
+}
+impl Disk {
+    fn new(root: &std::path::Path) -> Arc<Self> {
+        Arc::new(Self {
+            root: root.join("objects"),
+            gate: Mutex::new(()),
+        })
+    }
+
+    fn load(&self, key: &ObjectKey) -> Result<Stored, ObjectError> {
+        let bytes = std::fs::read(self.root.join(key.as_str())).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ObjectError::NotFound
+            } else {
+                ObjectError::Transient(e.to_string())
+            }
+        })?;
+        serde_json::from_slice(&bytes).map_err(|e| ObjectError::Corruption(e.to_string()))
+    }
+}
+impl MetadataObjects for Disk {
+    async fn read(&self, target: ReadTarget, limit: usize) -> Result<Object, ObjectError> {
+        let _gate = self.gate.lock().unwrap();
+        let s = self.load(target.key())?;
+        if let ReadTarget::Pinned(expected) = &target
+            && expected != &s.identity
+        {
+            return Err(ObjectError::PreconditionFailed);
+        }
+        if s.identity.length != s.bytes.len() as u64 || s.identity.sha256 != digest(&s.bytes) {
+            return Err(ObjectError::Corruption("test object digest".into()));
+        }
+        Ok(Object {
+            identity: s.identity,
+            bytes: ObjectBytes::new(s.bytes, limit)?,
+        })
+    }
+
+    async fn put(
+        &self,
+        key: ObjectKey,
+        bytes: ObjectBytes,
+        condition: WriteCondition,
+    ) -> Result<ObjectIdentity, ObjectError> {
+        let _gate = self.gate.lock().unwrap();
+        let old = match self.load(&key) {
+            Ok(s) => Some(s.identity),
+            Err(ObjectError::NotFound) => None,
+            Err(e) => return Err(e),
+        };
+        let valid = match condition {
+            WriteCondition::IfAbsent => old.is_none(),
+            WriteCondition::IfVersion(v) => old.is_some_and(|s| s.version == v),
+        };
+        if !valid {
+            return Err(ObjectError::PreconditionFailed);
+        }
+        let identity = ObjectIdentity {
+            key: key.clone(),
+            version: ObjectVersion(crate::common::identity::fresh_id()),
+            length: bytes.len() as u64,
+            sha256: digest(bytes.as_slice()),
+        };
+        let s = Stored {
+            identity: identity.clone(),
+            bytes: bytes.as_slice().to_vec(),
+        };
+        let path = self.root.join(key.as_str());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let temporary = path.with_extension("pending");
+        std::fs::write(&temporary, serde_json::to_vec(&s).unwrap()).unwrap();
+        std::fs::File::open(&temporary).unwrap().sync_all().unwrap();
+        std::fs::rename(temporary, &path).unwrap();
+        std::fs::File::open(path.parent().unwrap())
+            .unwrap()
+            .sync_all()
+            .unwrap();
+        Ok(identity)
+    }
+
+    async fn close(&self) {}
+}
+async fn create(db: &Database<Disk>) -> WriteTable {
+    let spec: TableSpec = serde_json::from_value(serde_json::json!({"name":"crash","columns":{"id":{"type":"int64"}},"keys":{"pk":["id"]},"primary_key":"pk","value":{"nullable":true}})).unwrap();
+    let r = db
+        .catalog()
+        .create_table(
+            spec,
+            CreateOptions {
+                operation_id: "create".into(),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap();
+    db.writer(&r.identity).unwrap()
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_crash_child() {
+    let Ok(root) = std::env::var("KIVO_RECOVERY_CHILD") else {
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let c: KivoConfig =
+        serde_json::from_slice(&std::fs::read(root.join("config.json")).unwrap()).unwrap();
+    let id: LogIdentity =
+        serde_json::from_slice(&std::fs::read(root.join("identity.json")).unwrap()).unwrap();
+    let db = Database::open(Disk::new(&root), c, "db".into())
+        .await
+        .unwrap();
+    let t = db.writer(&id).unwrap();
+    let target = t.progress().unwrap().ingested().clone();
+    t.await_queryable(target).await.unwrap();
+    t.request_maintenance().unwrap();
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    panic!("crash hook not reached");
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_restart_windows_preserve_remote_baseline_full_results_and_tail() {
+    for point in [
+        "before_cas",
+        "after_cas",
+        "after_install",
+        "before_reclaim",
+        "after_reclaim",
+        "before_finish",
+        "after_finish",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = configured(&dir);
+        c.checkpoint.retry_interval = Duration::from_millis(20);
+        let objects = Disk::new(dir.path());
+        let db = Database::initialize(objects.clone(), c.clone(), "db".into())
+            .await
+            .unwrap();
+        let t = create(&db).await;
+        let first = t.put(batch(vec![8, 8])).await.unwrap();
+        t.await_queryable(first.revision()).await.unwrap();
+        let is_recovery = point.ends_with("finish");
+        if is_recovery {
+            t.request_maintenance().unwrap();
+            t.await_checkpoint(first.revision()).await.unwrap();
+            until(|| t.maintenance_sample().reclaimed_through == 1).await;
+            t.put(batch(vec![9])).await.unwrap();
+        }
+        let id = t.identity().clone();
+        db.close().await.unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&c).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("identity.json"),
+            serde_json::to_vec(&id).unwrap(),
+        )
+        .unwrap();
+        let root = dir.path().to_owned();
+        let status = tokio::task::spawn_blocking(move || {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "write::recovery_tests::recovery_crash_child",
+                    "--nocapture",
+                ])
+                .env("KIVO_RECOVERY_CHILD", root)
+                .env("KIVO_RECOVERY_CRASH", point)
+                .status()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(status.code(), Some(86), "{point}");
+        let reopened = Database::open(objects, c, "db".into()).await.unwrap();
+        let t = reopened.writer(&id).unwrap();
+        let p = t.progress().unwrap();
+        assert_eq!(
+            p.checkpoint().revision,
+            u64::from(point != "before_cas"),
+            "{point}"
+        );
+        assert_eq!(
+            p.ingested().revision,
+            if is_recovery { 2 } else { 1 },
+            "{point}"
+        );
+        assert!(
+            matches!(t.resolve_operation(first.operation).await.unwrap().state, OperationState::Committed(r) if r.result.original == first.original)
+        );
+        t.await_queryable(p.ingested().clone()).await.unwrap();
+        assert_eq!(
+            t.put(batch(vec![10])).await.unwrap().original.revision,
+            p.ingested().revision + 1
+        );
+        reopened.close().await.unwrap();
+    }
+}

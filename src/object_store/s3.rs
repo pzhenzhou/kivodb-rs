@@ -1,0 +1,437 @@
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use futures_util::TryStreamExt;
+use object_store_client::aws::{AmazonS3, AmazonS3Builder, S3ConditionalPut};
+use object_store_client::{
+    ClientOptions, GetOptions, ObjectStore, PutMode, RetryConfig, UpdateVersion,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+
+use super::*;
+use crate::common::config::{ObjectLimits, S3Config};
+
+/// Explicit credentials for composition/tests. Debug intentionally omits secrets.
+pub struct S3Credentials {
+    pub access_key: String,
+    pub secret_key: String,
+    pub token: Option<String>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Token {
+    scope: String,
+    etag: String,
+    version: Option<String>,
+}
+struct Gate {
+    closed: bool,
+    active: usize,
+}
+struct Shared {
+    gate: Mutex<Gate>,
+    changed: watch::Sender<usize>,
+}
+struct Entered(Arc<Shared>);
+struct RequestLease {
+    _entered: Entered,
+    _slot: OwnedSemaphorePermit,
+    _bytes: OwnedSemaphorePermit,
+}
+
+// Blocking jobs retain the request and byte leases even if their observer drops.
+async fn hash_bytes(
+    body: ObjectBytes,
+    lease: RequestLease,
+) -> Result<([u8; 32], RequestLease), ObjectError> {
+    tokio::task::spawn_blocking(move || (digest(body.as_slice()), lease))
+        .await
+        .map_err(|e| ObjectError::Corruption(format!("hash worker failed: {e}")))
+}
+impl Drop for Entered {
+    fn drop(&mut self) {
+        let mut gate = self.0.gate.lock().unwrap_or_else(|e| e.into_inner());
+        gate.active -= 1;
+        self.0.changed.send_replace(gate.active);
+    }
+}
+
+/// No transport retries and no publication policy. Each PUT uses one atomic
+/// backend condition. Caller cancellation cannot establish remote rejection.
+/// Single PUTs and owned outputs are bounded; multipart is not enabled.
+pub struct S3Store {
+    backend: AmazonS3,
+    prefix: String,
+    scope: String,
+    limits: ObjectLimits,
+    slots: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+    shared: Arc<Shared>,
+}
+impl S3Store {
+    pub fn new(
+        config: &S3Config,
+        limits: ObjectLimits,
+        credentials: Option<S3Credentials>,
+    ) -> Result<Self, ObjectError> {
+        config
+            .validate()
+            .map_err(|e| ObjectError::Configuration(e.to_string()))?;
+        limits
+            .validate()
+            .map_err(|e| ObjectError::Configuration(e.to_string()))?;
+        let client = ClientOptions::new()
+            .with_timeout(limits.timeout)
+            .with_connect_timeout(limits.timeout)
+            .with_allow_http(config.endpoint.starts_with("http://"));
+        let mut builder = AmazonS3Builder::from_env()
+            .with_bucket_name(&config.bucket)
+            .with_virtual_hosted_style_request(!config.force_path_style)
+            .with_client_options(client)
+            .with_conditional_put(S3ConditionalPut::ETagMatch)
+            .with_retry(RetryConfig {
+                max_retries: 0,
+                retry_timeout: limits.timeout,
+                ..RetryConfig::default()
+            });
+        if !config.region.is_empty() {
+            builder = builder.with_region(&config.region);
+        }
+        if !config.endpoint.is_empty() {
+            builder = builder.with_endpoint(&config.endpoint);
+        }
+        if let Some(c) = credentials {
+            builder = builder
+                .with_access_key_id(c.access_key)
+                .with_secret_access_key(c.secret_key);
+            if let Some(token) = c.token {
+                builder = builder.with_token(token);
+            }
+        }
+        let backend = builder
+            .build()
+            .map_err(|e| ObjectError::Configuration(e.to_string()))?;
+        let prefix = config.prefix.trim_end_matches('/').to_owned();
+        if !prefix.is_empty() {
+            ObjectKey::new(prefix.clone())?;
+        }
+        let scope = format!("{}/{}/{}", config.endpoint, config.bucket, prefix);
+        Ok(Self {
+            backend,
+            prefix,
+            scope,
+            slots: Arc::new(Semaphore::new(limits.concurrent_requests)),
+            bytes: Arc::new(Semaphore::new(limits.io_bytes as usize)),
+            limits,
+            shared: Arc::new(Shared {
+                gate: Mutex::new(Gate {
+                    closed: false,
+                    active: 0,
+                }),
+                changed: watch::channel(0).0,
+            }),
+        })
+    }
+
+    fn enter(&self) -> Result<Entered, ObjectError> {
+        let mut gate = self.shared.gate.lock().map_err(|_| ObjectError::Closed)?;
+        if gate.closed {
+            return Err(ObjectError::Closed);
+        }
+        gate.active += 1;
+        Ok(Entered(self.shared.clone()))
+    }
+
+    fn path(&self, key: &ObjectKey) -> Result<object_store_client::path::Path, ObjectError> {
+        let key = if self.prefix.is_empty() {
+            key.as_str().to_owned()
+        } else {
+            format!("{}/{}", self.prefix, key.as_str())
+        };
+        object_store_client::path::Path::parse(key)
+            .map_err(|e| ObjectError::InvalidInput(e.to_string()))
+    }
+
+    fn token(
+        &self,
+        etag: Option<String>,
+        version: Option<String>,
+    ) -> Result<ObjectVersion, ObjectError> {
+        let etag = etag
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ObjectError::Unsupported("missing ETag condition token".into()))?;
+        serde_json::to_string(&Token {
+            scope: self.scope.clone(),
+            etag,
+            version,
+        })
+        .map(ObjectVersion)
+        .map_err(|e| ObjectError::Corruption(e.to_string()))
+    }
+
+    fn decode_token(&self, version: &ObjectVersion) -> Result<Token, ObjectError> {
+        let token: Token = serde_json::from_str(&version.0)
+            .map_err(|_| ObjectError::InvalidInput("invalid version token".into()))?;
+        if token.scope != self.scope || token.etag.is_empty() {
+            return Err(ObjectError::InvalidInput("foreign version token".into()));
+        }
+        Ok(token)
+    }
+
+    fn size(&self, size: usize) -> Result<u32, ObjectError> {
+        if size > self.limits.max_object_bytes {
+            return Err(ObjectError::ResourceExhausted);
+        }
+        u32::try_from(size.max(1)).map_err(|_| ObjectError::ResourceExhausted)
+    }
+
+    async fn acquire(&self, size: usize) -> Result<RequestLease, ObjectError> {
+        let entered = self.enter()?;
+        let size = self.size(size)?;
+        let slot = self
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ObjectError::Closed)?;
+        let bytes = self
+            .bytes
+            .clone()
+            .acquire_many_owned(size)
+            .await
+            .map_err(|_| ObjectError::Closed)?;
+        Ok(RequestLease {
+            _entered: entered,
+            _slot: slot,
+            _bytes: bytes,
+        })
+    }
+
+    pub async fn read(&self, target: ReadTarget, limit: usize) -> Result<Object, ObjectError> {
+        let lease = self.acquire(limit).await?;
+        tokio::time::timeout(self.limits.timeout, self.read_inner(target, limit, lease))
+            .await
+            .map_err(|_| ObjectError::Transient("read deadline".into()))?
+    }
+
+    async fn read_inner(
+        &self,
+        target: ReadTarget,
+        limit: usize,
+        lease: RequestLease,
+    ) -> Result<Object, ObjectError> {
+        let key = target.key().clone();
+        let mut options = GetOptions::default();
+        if let ReadTarget::Pinned(ref pin) = target {
+            if pin.length > limit as u64 {
+                return Err(ObjectError::ResourceExhausted);
+            }
+            let token = self.decode_token(&pin.version)?;
+            options.if_match = Some(token.etag);
+            options.version = token.version;
+        }
+        let result = self
+            .backend
+            .get_opts(&self.path(&key)?, options)
+            .await
+            .map_err(|e| classify(e, false))?;
+        if result.meta.size > limit as u64 {
+            return Err(ObjectError::ResourceExhausted);
+        }
+        let length = result.meta.size;
+        let version = self.token(result.meta.e_tag.clone(), result.meta.version.clone())?;
+        let mut body = Vec::new();
+        let mut stream = result.into_stream();
+        while let Some(chunk) = stream.try_next().await.map_err(|e| classify(e, false))? {
+            if chunk.len() > limit.saturating_sub(body.len()) {
+                return Err(ObjectError::ResourceExhausted);
+            }
+            body.try_reserve(chunk.len())
+                .map_err(|_| ObjectError::ResourceExhausted)?;
+            body.extend_from_slice(&chunk);
+        }
+        if body.len() as u64 != length {
+            return Err(ObjectError::Corruption("response length".into()));
+        }
+        let body = ObjectBytes::new(body, limit)?;
+        let (sha256, _lease) = hash_bytes(body.clone(), lease).await?;
+        let identity = ObjectIdentity {
+            key,
+            version,
+            length,
+            sha256,
+        };
+        if let ReadTarget::Pinned(pin) = target
+            && pin != identity
+        {
+            return Err(ObjectError::Corruption(
+                "pinned object identity mismatch".into(),
+            ));
+        }
+        Ok(Object {
+            identity,
+            bytes: body,
+        })
+    }
+
+    pub async fn put(
+        &self,
+        key: ObjectKey,
+        body: ObjectBytes,
+        condition: WriteCondition,
+    ) -> Result<ObjectIdentity, ObjectError> {
+        let lease = self.acquire(body.len()).await?;
+        self.put_inner(key, body, condition, lease, None).await
+    }
+
+    async fn put_inner(
+        &self,
+        key: ObjectKey,
+        body: ObjectBytes,
+        condition: WriteCondition,
+        lease: RequestLease,
+        expected_digest: Option<[u8; 32]>,
+    ) -> Result<ObjectIdentity, ObjectError> {
+        let mode = match condition {
+            WriteCondition::IfAbsent => PutMode::Create,
+            WriteCondition::IfVersion(v) => {
+                let t = self.decode_token(&v)?;
+                PutMode::Update(UpdateVersion {
+                    e_tag: Some(t.etag),
+                    version: t.version,
+                })
+            }
+        };
+        let path = self.path(&key)?;
+        let length = body.len() as u64;
+        let (sha256, _lease) = hash_bytes(body.clone(), lease).await?;
+        if expected_digest.is_some_and(|expected| expected != sha256) {
+            return Err(ObjectError::Corruption(
+                "upload source identity changed".into(),
+            ));
+        }
+        // Bytes owns the immutable source; it stays alive through actual send completion.
+        let payload = Bytes::from_owner(body.0.clone()).into();
+        let result = tokio::time::timeout(
+            self.limits.timeout,
+            self.backend.put_opts(&path, payload, mode.into()),
+        )
+        .await
+        .map_err(|_| ObjectError::OutcomeUnknown("write deadline".into()))?
+        .map_err(|e| classify(e, true))?;
+        let version = self
+            .token(result.e_tag, result.version)
+            .map_err(|e| ObjectError::OutcomeUnknown(e.to_string()))?;
+        Ok(ObjectIdentity {
+            key,
+            version,
+            length,
+            sha256,
+        })
+    }
+
+    /// Reopen a caller-owned immutable file and verify exact bytes before upload.
+    /// At most max_object_bytes is buffered, under the same I/O budget. No
+    /// multipart publication or unbounded read-all is used. The caller retains
+    /// the artifact and must use the same length/digest for every logical retry.
+    pub async fn put_file(
+        &self,
+        key: ObjectKey,
+        path: &Path,
+        length: usize,
+        sha256: [u8; 32],
+    ) -> Result<ObjectIdentity, ObjectError> {
+        let lease = self.acquire(length).await?;
+        let path = path.to_owned();
+        let (body, lease) = tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            let mut file =
+                std::fs::File::open(path).map_err(|e| ObjectError::InvalidInput(e.to_string()))?;
+            let metadata = file
+                .metadata()
+                .map_err(|e| ObjectError::InvalidInput(e.to_string()))?;
+            if !metadata.is_file() || metadata.len() != length as u64 {
+                return Err(ObjectError::Corruption(
+                    "upload source length or file type".into(),
+                ));
+            }
+            let mut body = Vec::new();
+            body.try_reserve_exact(length)
+                .map_err(|_| ObjectError::ResourceExhausted)?;
+            let mut chunk = [0_u8; 16 * 1024];
+            loop {
+                let n = file
+                    .read(&mut chunk)
+                    .map_err(|e| ObjectError::InvalidInput(e.to_string()))?;
+                if n == 0 {
+                    break;
+                }
+                if n > length.saturating_sub(body.len()) {
+                    return Err(ObjectError::Corruption("upload source grew".into()));
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+            if body.len() != length {
+                return Err(ObjectError::Corruption(
+                    "upload source identity changed".into(),
+                ));
+            }
+            Ok::<_, ObjectError>((ObjectBytes::new(body, length)?, lease))
+        })
+        .await
+        .map_err(|e| ObjectError::InvalidInput(format!("file worker failed: {e}")))??;
+        self.put_inner(key, body, WriteCondition::IfAbsent, lease, Some(sha256))
+            .await
+    }
+
+    /// Seal new entry and join all entered calls, including queued I/O budgets.
+    pub async fn close(&self) {
+        let mut changed = self.shared.changed.subscribe();
+        {
+            self.shared
+                .gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .closed = true;
+        }
+        loop {
+            if self
+                .shared
+                .gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active
+                == 0
+            {
+                return;
+            }
+            if changed.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+fn classify(error: object_store_client::Error, writing: bool) -> ObjectError {
+    use object_store_client::Error as E;
+    let message = error.to_string();
+    match error {
+        E::NotFound { source, .. } => {
+            // An absent bucket is configuration failure, not an absent object.
+            if source.to_string().contains("NoSuchBucket") || writing {
+                ObjectError::Configuration(message)
+            } else {
+                ObjectError::NotFound
+            }
+        }
+        E::Precondition { .. } | E::AlreadyExists { .. } => ObjectError::PreconditionFailed,
+        E::PermissionDenied { .. } | E::Unauthenticated { .. } => {
+            ObjectError::Authorization(message)
+        }
+        E::NotSupported { .. } | E::NotImplemented { .. } => ObjectError::Unsupported(message),
+        E::InvalidPath { .. } => ObjectError::InvalidInput(message),
+        _ if writing => ObjectError::OutcomeUnknown(message),
+        _ => ObjectError::Transient(message),
+    }
+}

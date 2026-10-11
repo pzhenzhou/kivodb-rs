@@ -330,18 +330,18 @@ fn lifecycle_identity_exclusion_and_reserved_operations() {
     ] {
         store.create_history(id, definition(1)).unwrap();
     }
-    assert!(matches!(store.purge(), Err(WalError::Unsupported { .. })));
-    assert!(matches!(
-        store.retire_history(identity()),
-        Err(WalError::Unsupported { .. })
-    ));
+    assert!(store.purge().is_ok());
     let token = baseline(0).checkpoint;
-    assert!(matches!(
-        store.reclaim(ReclaimBoundary {
-            safe_through: token
-        }),
-        Err(WalError::Unsupported { .. })
-    ));
+    assert_eq!(
+        store
+            .reclaim(ReclaimBoundary {
+                safe_through: token
+            })
+            .unwrap()
+            .reclaimed_through
+            .revision,
+        0
+    );
     store.close().unwrap();
     store.close().unwrap();
     assert!(matches!(
@@ -946,5 +946,227 @@ fn history_mappings_remain_distinct_after_restart() {
             })
             .unwrap();
     }
+    store.close().unwrap();
+}
+
+#[test]
+fn independent_stores_recover_their_own_original_results_on_one_caller_thread() {
+    // Equal-sized records at matching physical positions must still belong to
+    // their own database. Runtime blocking threads can be reused across opens.
+    for marker in [17u8, 29u8] {
+        let directory = tempfile::tempdir().unwrap();
+        let cfg = config(&directory);
+        let store = WalStore::initialize(cfg.clone(), "db".into()).unwrap();
+        store.create_history(identity(), definition(1)).unwrap();
+        let mut record = result_only(1, 1);
+        if let RecordBody::Data { request_digest, .. } = &mut record.body {
+            *request_digest = [marker; 32];
+        }
+        append(&store, vec![record.clone()]).unwrap();
+        store.close().unwrap();
+        let reopened = WalStore::open(cfg, "db".into()).unwrap();
+        let mut reader = reopened.recover(baseline(0)).unwrap();
+        assert_eq!(reader.next().unwrap(), Some(record));
+        assert!(reader.next().unwrap().is_none());
+        reopened.finish_recovery(reader).unwrap();
+        reopened.close().unwrap();
+    }
+}
+
+#[test]
+fn reclaimed_prefix_is_durable_empty_and_shared_history_safe() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = config(&dir);
+    let store = WalStore::initialize(c.clone(), "db".into()).unwrap();
+    let other = LogIdentity {
+        table_id: "other".into(),
+        history_epoch: "epoch".into(),
+    };
+    store.create_history(identity(), definition(1)).unwrap();
+    store.create_history(other.clone(), definition(1)).unwrap();
+    append(&store, fixtures()).unwrap();
+    store
+        .append_group(AppendGroup {
+            identity: other.clone(),
+            records: vec![fixtures()[0].clone()],
+        })
+        .unwrap();
+    let through = baseline(3).checkpoint;
+    assert!(
+        store
+            .reclaim(ReclaimBoundary {
+                safe_through: baseline(4).checkpoint
+            })
+            .is_err()
+    );
+    store
+        .reclaim(ReclaimBoundary {
+            safe_through: through.clone(),
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .reclaim(ReclaimBoundary {
+                safe_through: baseline(1).checkpoint
+            })
+            .unwrap()
+            .reclaimed_through,
+        through
+    );
+    store.purge().unwrap();
+    store.close().unwrap();
+    let store = WalStore::open(c.clone(), "db".into()).unwrap();
+    assert!(store.recover(baseline(2)).is_err());
+    let mut reader = store.recover(baseline(3)).unwrap();
+    assert!(reader.next().unwrap().is_none());
+    assert!(
+        store
+            .reclaim(ReclaimBoundary {
+                safe_through: through
+            })
+            .is_err()
+    );
+    assert!(append(&store, vec![result_only(4, 2)]).is_err());
+    // A crash/abandoned Engine replay after EOF has no append authorization.
+    drop(reader);
+    let mut reader = store.recover(baseline(3)).unwrap();
+    assert!(reader.next().unwrap().is_none());
+    store.finish_recovery(reader).unwrap();
+    append(&store, vec![result_only(4, 2)]).unwrap();
+    let mut b = baseline(0);
+    b.checkpoint.identity = other;
+    let mut reader = store.recover(b).unwrap();
+    assert_eq!(reader.next().unwrap(), Some(fixtures()[0].clone()));
+    assert!(reader.next().unwrap().is_none());
+    store.finish_recovery(reader).unwrap();
+    store.close().unwrap();
+    let store = WalStore::open(c, "db".into()).unwrap();
+    let mut reader = store.recover(baseline(3)).unwrap();
+    assert_eq!(reader.next().unwrap(), Some(result_only(4, 2)));
+    assert!(reader.next().unwrap().is_none());
+    store.finish_recovery(reader).unwrap();
+    store.close().unwrap();
+}
+
+#[test]
+fn reclaim_lost_completion_recovers_atomic_metadata_without_republication() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = config(&dir);
+    let store = WalStore::initialize(c.clone(), "db".into()).unwrap();
+    store.create_history(identity(), definition(1)).unwrap();
+    append(&store, fixtures()).unwrap();
+    store.fail_next_write();
+    assert!(
+        store
+            .reclaim(ReclaimBoundary {
+                safe_through: baseline(3).checkpoint
+            })
+            .is_err()
+    );
+    assert!(append(&store, vec![result_only(4, 2)]).is_err());
+    store.close().unwrap();
+    let store = WalStore::open(c, "db".into()).unwrap();
+    assert_eq!(store.histories().unwrap()[0].reclaimed_through, 3);
+    let mut reader = store.recover(baseline(3)).unwrap();
+    assert!(reader.next().unwrap().is_none());
+    store.finish_recovery(reader).unwrap();
+    assert_eq!(
+        store
+            .reclaim(ReclaimBoundary {
+                safe_through: baseline(3).checkpoint
+            })
+            .unwrap()
+            .reclaimed_through
+            .revision,
+        3
+    );
+    store.close().unwrap();
+}
+
+#[test]
+fn physical_purge_rewrites_other_history_entries_and_control_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config(&dir);
+    c.segment_bytes = 1 << 20;
+    c.max_record_bytes = 512 << 10;
+    c.max_group_bytes = 512 << 10;
+    let store = WalStore::initialize(c.clone(), "db".into()).unwrap();
+    store.create_history(identity(), definition(1)).unwrap();
+    let other = LogIdentity {
+        table_id: "other".into(),
+        history_epoch: "epoch".into(),
+    };
+    store.create_history(other.clone(), definition(1)).unwrap();
+    store
+        .append_group(AppendGroup {
+            identity: other.clone(),
+            records: vec![fixtures()[0].clone()],
+        })
+        .unwrap();
+    for revision in 1..=16 {
+        let mut record = fixtures().remove(0);
+        record.revision = revision;
+        if let RecordBody::Data {
+            operation_id,
+            result,
+            payload,
+            ..
+        } = &mut record.body
+        {
+            *operation_id = format!("large-{revision}");
+            result.revision = revision;
+            *payload = Some(
+                RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8, false)])),
+                    vec![Arc::new(StringArray::from(vec![
+                        "x".repeat(128 << 10),
+                        "y".repeat(128 << 10),
+                    ]))],
+                )
+                .unwrap(),
+            );
+        }
+        append(&store, vec![record]).unwrap();
+    }
+    store
+        .reclaim(ReclaimBoundary {
+            safe_through: baseline(16).checkpoint,
+        })
+        .unwrap();
+    let report = store.purge().unwrap();
+    assert!(
+        report.observed_bytes_after < report.observed_bytes_before,
+        "{report:?}"
+    );
+    store.close().unwrap();
+    let store = WalStore::open(c, "db".into()).unwrap();
+    let mut b = baseline(0);
+    b.checkpoint.identity = other;
+    let mut reader = store.recover(b).unwrap();
+    assert_eq!(reader.next().unwrap(), Some(fixtures()[0].clone()));
+    assert!(reader.next().unwrap().is_none());
+    store.finish_recovery(reader).unwrap();
+    let mut reader = store.recover(baseline(16)).unwrap();
+    assert!(reader.next().unwrap().is_none());
+    store.finish_recovery(reader).unwrap();
+    store.close().unwrap();
+}
+
+#[test]
+fn retirement_is_durable_and_prevents_identity_reuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    let store = WalStore::initialize(cfg.clone(), "db".into()).unwrap();
+    store.create_history(identity(), definition(1)).unwrap();
+    append(&store, vec![result_only(1, 1)]).unwrap();
+    store.retire_history(identity()).unwrap();
+    store.retire_history(identity()).unwrap();
+    assert!(append(&store, vec![result_only(2, 1)]).is_err());
+    store.purge().unwrap();
+    store.close().unwrap();
+    let store = WalStore::open(cfg, "db".into()).unwrap();
+    assert!(store.histories().unwrap()[0].retired);
+    assert!(store.create_history(identity(), definition(1)).is_err());
+    assert!(store.recover(baseline(1)).is_err());
     store.close().unwrap();
 }

@@ -1,0 +1,958 @@
+//! Service-owned Put-to-I execution and independent immutable Q publication.
+mod backlog;
+mod checkpointing;
+pub use backlog::BacklogSample;
+mod maintenance;
+pub use maintenance::{MaintenanceSample, WalRetention};
+mod publication;
+pub use publication::PublicationTicket;
+mod indexing;
+pub use checkpointing::{CheckpointSample, CheckpointTicket};
+mod input;
+pub use indexing::{IndexSample, ReadView};
+mod runs;
+mod worker;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use runs::RunStore;
+pub use runs::{RawRecord, RunPin};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
+
+use crate::admission::PutAdmission;
+use crate::api::*;
+use crate::common::config::KivoConfig;
+use crate::common::schema::TableDef;
+use crate::wal::{WalExecutor, WalStore};
+
+/// Phase totals for the last successful group. Backend contains write and sync.
+#[derive(Clone, Debug, Default)]
+pub struct WriteSample {
+    pub preparation_queue: Duration,
+    pub validation_digest: Duration,
+    pub ipc: Duration,
+    pub finalize_queue: Duration,
+    pub finalization: Duration,
+    pub group_wait: Duration,
+    pub batch_wait: Duration,
+    pub ingestion: Duration,
+    pub wal: crate::wal::AppendTimings,
+    pub requests: usize,
+    pub rows: u64,
+    pub encoded_bytes: u64,
+}
+#[cfg(not(test))]
+type WriteClock = governor::clock::MonotonicClock;
+#[cfg(test)]
+type WriteClock = governor::clock::FakeRelativeClock;
+
+pub(crate) struct WriteService {
+    config: KivoConfig,
+    admission: PutAdmission<WriteClock>,
+    #[cfg(test)]
+    clock: WriteClock,
+    checkpoint_space: Arc<Semaphore>,
+    checkpoint_cpu: Arc<Semaphore>,
+    resident_space: Arc<Semaphore>,
+    slots: Arc<Semaphore>,
+    cpu: Arc<Semaphore>,
+    finalizers: Arc<Semaphore>,
+    bytes: Mutex<u64>,
+    failed: AtomicBool,
+    scheduler: Arc<indexing::Scheduler>,
+    health_changed: watch::Sender<u64>,
+    store: Arc<WalStore>,
+    pub(crate) wal: WalExecutor,
+}
+impl WriteService {
+    pub(crate) fn mark_failed(&self) {
+        self.failed.store(true, Ordering::Release);
+        self.health_changed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    pub(crate) fn new(store: Arc<WalStore>, config: &KivoConfig) -> Result<Arc<Self>, EngineError> {
+        crate::common::config::MaintenanceLimits::derive(
+            &config.write,
+            &config.checkpoint,
+            &config.dynamic,
+        )
+        .map_err(input::invalid)?;
+        if config.write.max_group_records > config.wal.max_group_records
+            || config.write.max_group_encoded_bytes > config.wal.max_group_bytes
+        {
+            return Err(input::invalid("write group exceeds WAL limits"));
+        }
+        let clock = WriteClock::default();
+        Ok(Arc::new(Self {
+            config: config.clone(),
+            admission: PutAdmission::with_clock(&config.write, clock.clone())
+                .map_err(input::invalid)?,
+            #[cfg(test)]
+            clock,
+            checkpoint_space: Arc::new(Semaphore::new(config.checkpoint.workers)),
+            checkpoint_cpu: Arc::new(Semaphore::new(config.checkpoint.workers)),
+            resident_space: Arc::new(Semaphore::new(config.checkpoint.resident_bytes as usize)),
+            slots: Arc::new(Semaphore::new(config.write.queue_capacity)),
+            cpu: Arc::new(Semaphore::new(config.write.prepare_workers)),
+            finalizers: Arc::new(Semaphore::new(config.write.commit_workers)),
+            bytes: Mutex::new(0),
+            failed: AtomicBool::new(false),
+            scheduler: Arc::new(indexing::Scheduler::default()),
+            health_changed: indexing::channel(),
+            store: store.clone(),
+            wal: WalExecutor::new(store, &config.write).map_err(wal_rejected)?,
+        }))
+    }
+}
+struct Gate {
+    active: bool,
+    closed: bool,
+    dropped: bool,
+    drop_pending: Option<String>,
+    sender: Option<mpsc::Sender<worker::Prepared>>,
+    pending: HashMap<OperationId, watch::Sender<Option<Result<CommitResult, EngineError>>>>,
+    accepted: usize,
+    pending_bytes: u64,
+}
+struct Table {
+    definition: Arc<TableDef>,
+    backlog: Mutex<backlog::State>,
+    readers: Arc<std::sync::atomic::AtomicUsize>,
+    service: Arc<WriteService>,
+    gate: Mutex<Gate>,
+    publication: Mutex<(RunStore, WriteSample, indexing::State)>,
+    checkpoint: Mutex<checkpointing::State>,
+    checkpoint_idle: watch::Sender<bool>,
+    maintenance: Mutex<maintenance::State>,
+    maintenance_scheduled: AtomicBool,
+    maintenance_idle: watch::Sender<bool>,
+    timer_done: watch::Sender<bool>,
+    index_scheduled: AtomicBool,
+    index_stopped: AtomicBool,
+    index_idle: watch::Sender<bool>,
+    index_changed: watch::Sender<u64>,
+    index_notifications: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    checkpoint_hooks: checkpoint_tests::Hooks,
+    #[cfg(test)]
+    publication_hooks: publication_tests::Hooks,
+    #[cfg(test)]
+    index_hooks: index_tests::Hooks,
+    drained: Notify,
+    worker_done: watch::Sender<bool>,
+    close_done: watch::Sender<Option<CloseReport>>,
+    closing: AtomicBool,
+    #[cfg(test)]
+    hooks: tests::Hooks,
+}
+/// Immutable history handle. Preparation completion order determines commit order.
+#[derive(Clone)]
+pub struct WriteTable {
+    inner: Arc<Table>,
+}
+impl WriteTable {
+    pub(crate) fn prepared(definition: Arc<TableDef>, service: Arc<WriteService>) -> Self {
+        let (sender, receiver) = mpsc::channel(service.config.write.pending_capacity);
+        let runs = RunStore::default();
+        let pin = runs
+            .pin(definition.identity().clone(), 0, 0)
+            .expect("empty private pin");
+        let indexes = indexing::State::new(definition.clone(), pin);
+        let inner = Arc::new(Table {
+            backlog: Mutex::new(backlog::State::default()),
+            readers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            definition,
+            service,
+            gate: Mutex::new(Gate {
+                active: false,
+                closed: false,
+                dropped: false,
+                drop_pending: None,
+                sender: Some(sender),
+                pending: HashMap::new(),
+                accepted: 0,
+                pending_bytes: 0,
+            }),
+            publication: Mutex::new((runs, WriteSample::default(), indexes)),
+            checkpoint: Mutex::new(checkpointing::State::default()),
+            checkpoint_idle: watch::channel(true).0,
+            maintenance: Mutex::new(maintenance::State::default()),
+            maintenance_scheduled: AtomicBool::new(false),
+            maintenance_idle: watch::channel(true).0,
+            timer_done: watch::channel(true).0,
+            index_scheduled: AtomicBool::new(false),
+            index_stopped: AtomicBool::new(false),
+            index_idle: watch::channel(true).0,
+            index_changed: indexing::channel(),
+            index_notifications: indexing::counter(),
+            #[cfg(test)]
+            checkpoint_hooks: checkpoint_tests::Hooks::default(),
+            #[cfg(test)]
+            publication_hooks: publication_tests::Hooks::default(),
+            #[cfg(test)]
+            index_hooks: index_tests::Hooks::default(),
+            drained: Notify::new(),
+            worker_done: watch::channel(false).0,
+            close_done: watch::channel(None).0,
+            closing: AtomicBool::new(false),
+            #[cfg(test)]
+            hooks: tests::Hooks::default(),
+        });
+        let owner = inner.clone();
+        tokio::spawn(async move {
+            let child = owner.clone();
+            if tokio::spawn(worker::run(child, receiver)).await.is_err() {
+                owner.service.mark_failed();
+            }
+            owner.worker_done.send_replace(true);
+        });
+        Self { inner }
+    }
+
+    pub(crate) fn activate(&self) -> Result<(), EngineError> {
+        let mut gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.closed {
+            return Err(EngineError::Closed);
+        }
+        let first = !gate.active;
+        gate.active = true;
+        drop(gate);
+        self.inner.service.scheduler.request(&self.inner);
+        if first {
+            maintenance::start_timer(&self.inner);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bind_base(&self, base: crate::object_store::ObjectIdentity) {
+        let mut p = self
+            .inner
+            .publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut view = (*p.2.view).clone();
+        view.base = Some(base);
+        view.epoch += 1;
+        p.2.view = Arc::new(view);
+    }
+
+    pub(crate) fn seal(&self) {
+        self.inner.index_stopped.store(true, Ordering::Release);
+        self.inner
+            .index_changed
+            .send_modify(|n| *n = n.wrapping_add(1));
+        self.inner
+            .gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed = true;
+    }
+
+    /// Exact immutable table/history identity; names cannot rebind this handle.
+    pub fn identity(&self) -> &LogIdentity {
+        self.inner.definition.identity()
+    }
+
+    /// Capture an ingestion interval. This does not expose a query capability.
+    pub fn pin_ingested(&self, after: u64, through: u64) -> Result<RunPin, EngineError> {
+        let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.dropped {
+            return Err(EngineError::Dropped);
+        }
+        if gate.closed {
+            return Err(EngineError::Closed);
+        }
+        if let Some(operation) = &gate.drop_pending {
+            return Err(EngineError::DropPending {
+                operation: operation.clone(),
+            });
+        }
+        let mut pin = self
+            .inner
+            .publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .pin(self.identity().clone(), after, through)?;
+        pin.reader = Some(Arc::new(runs::ReaderLease::new(self.inner.readers.clone())));
+        Ok(pin)
+    }
+
+    /// Pin the complete relation at Q. This does not execute a query.
+    pub fn read_view(&self) -> Result<Arc<ReadView>, EngineError> {
+        let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.dropped {
+            return Err(EngineError::Dropped);
+        }
+        if let Some(operation) = &gate.drop_pending {
+            return Err(EngineError::DropPending {
+                operation: operation.clone(),
+            });
+        }
+        if !gate.active {
+            return Err(EngineError::NotFound);
+        }
+        if gate.closed {
+            return Err(EngineError::Closed);
+        }
+        let p = self
+            .inner
+            .publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut view = (*p.2.view).clone();
+        let lease = Arc::new(runs::ReaderLease::new(self.inner.readers.clone()));
+        view.tail.reader = Some(lease.clone());
+        view.reader = Some(lease);
+        Ok(Arc::new(view))
+    }
+
+    /// Cumulative index work plus current unindexed debt, enumerated outside locks.
+    pub fn index_sample(&self) -> IndexSample {
+        let (mut sample, pin) = {
+            let p = self
+                .inner
+                .publication
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (
+                p.2.sample.clone(),
+                p.0.pin(self.identity().clone(), p.2.view.queryable, p.0.ingested)
+                    .expect("publication bounds"),
+            )
+        };
+        sample.notifications = self.inner.index_notifications.load(Ordering::Relaxed);
+        for raw in pin.records() {
+            sample.backlog_bytes = sample.backlog_bytes.saturating_add(raw.logical_bytes());
+            sample.oldest_unindexed_age =
+                sample.oldest_unindexed_age.max(raw.ingested_at.elapsed());
+        }
+        sample
+    }
+
+    /// Diagnostics for the most recent successful group, captured with I.
+    pub fn last_write_sample(&self) -> WriteSample {
+        self.inner
+            .publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .clone()
+    }
+
+    pub(crate) fn recovered_reclaim(&self, through: u64) {
+        maintenance::recovered(&self.inner, through);
+    }
+
+    pub(crate) fn replay(&self, record: crate::wal::DecidedRecord) -> Result<(), EngineError> {
+        // Called only on a private, inactive table during blocking recovery.
+        if let crate::wal::RecordBody::Data {
+            payload: Some(batch),
+            mutations,
+            request_digest,
+            ..
+        } = &record.body
+        {
+            let (_, checked, digest) = input::prepare(
+                &self.inner.definition,
+                batch.clone(),
+                &self.inner.service.config.dynamic,
+            )?;
+            if checked != *mutations || digest != *request_digest {
+                return Err(EngineError::Corruption {
+                    reason: "recovered payload/key mismatch".into(),
+                });
+            }
+        }
+        if record.schema_version != self.inner.definition.schema_version() {
+            return Err(EngineError::Unsupported {
+                operation: "schema evolution replay",
+            });
+        }
+        if let crate::wal::RecordBody::Schema { definition } = &record.body
+            && serde_json::to_value(self.inner.definition.as_ref()).map_err(input::invalid)?
+                != definition.definition
+        {
+            return Err(EngineError::Corruption {
+                reason: "recovered schema mismatch".into(),
+            });
+        }
+        self.inner
+            .publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .append(
+                self.identity(),
+                record,
+                self.inner.service.config.write.retained_bytes,
+            )
+    }
+
+    fn available(&self) -> Result<(), EngineError> {
+        let g = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+        check_available(&self.inner, &g)
+    }
+}
+fn check_available(table: &Table, gate: &Gate) -> Result<(), EngineError> {
+    if gate.dropped {
+        return Err(EngineError::Dropped);
+    }
+    if let Some(operation) = &gate.drop_pending {
+        return Err(EngineError::DropPending {
+            operation: operation.clone(),
+        });
+    }
+    if gate.closed {
+        return Err(EngineError::Closed);
+    }
+    if !gate.active {
+        return Err(EngineError::NotFound);
+    }
+    if table.service.failed.load(Ordering::Acquire) {
+        return Err(failed());
+    }
+    if let Some(error) = &table
+        .publication
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .2
+        .failure
+    {
+        return Err(error.clone());
+    }
+    if let Some(error) = table
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .capacity_failure()
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+fn failed() -> EngineError {
+    EngineError::ComponentFailed {
+        component: "write",
+        reason: "service requires recovery".into(),
+    }
+}
+fn wal_rejected(e: crate::wal::WalError) -> EngineError {
+    match e {
+        crate::wal::WalError::ResourceExhausted { .. } => EngineError::ResourceExhausted {
+            resource: "WAL preparation/dispatch",
+        },
+        crate::wal::WalError::Closed => EngineError::Closed,
+        crate::wal::WalError::InvalidInput { reason } => input::invalid(reason),
+        e => EngineError::ComponentFailed {
+            component: "WAL",
+            reason: e.to_string(),
+        },
+    }
+}
+struct Accepted {
+    table: Arc<Table>,
+    operation: OperationId,
+    completion: watch::Sender<Option<Result<CommitResult, EngineError>>>,
+    _slot: OwnedSemaphorePermit,
+    bytes: u64,
+    accepted: Instant,
+    wal_started: AtomicBool,
+}
+impl Accepted {
+    fn finish(&self, result: Result<CommitResult, EngineError>) {
+        self.completion.send_replace(Some(result));
+    }
+}
+impl Drop for Accepted {
+    fn drop(&mut self) {
+        if self.completion.borrow().is_none() {
+            self.table.service.mark_failed();
+            let error = if self.wal_started.load(Ordering::Acquire) {
+                EngineError::OutcomeUnknown {
+                    identity: self.table.definition.identity().clone(),
+                    operation: self.operation.clone(),
+                    cause: UnknownCause::CompletionLost,
+                }
+            } else {
+                failed()
+            };
+            self.completion.send_replace(Some(Err(error)));
+        }
+        let mut gate = self.table.gate.lock().unwrap_or_else(|e| e.into_inner());
+        gate.pending.remove(&self.operation);
+        gate.accepted -= 1;
+        gate.pending_bytes -= self.bytes;
+        drop(gate);
+        *self
+            .table
+            .service
+            .bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) -= self.bytes;
+        self.table.drained.notify_one();
+    }
+}
+impl Writer for WriteTable {
+    fn submit_put(&self, input: Put) -> Result<PutTicket, EngineError> {
+        let mut gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+        check_available(&self.inner, &gate)?;
+        if input.records.num_rows() == 0 {
+            return Err(input::invalid("empty Put batch"));
+        }
+        self.inner.service.admission.check()?;
+        let slot = self
+            .inner
+            .service
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| EngineError::ResourceExhausted {
+                resource: "accepted requests",
+            })?;
+        let bytes = input::input_bytes(&input.records)
+            .saturating_mul(2)
+            .saturating_add(self.inner.service.config.dynamic.max_output_bytes as u64)
+            .saturating_add(
+                self.inner
+                    .service
+                    .config
+                    .wal
+                    .max_record_bytes
+                    .saturating_mul(2),
+            );
+        let bytes = bytes
+            .saturating_add((input.records.num_rows() as u64).saturating_mul(128))
+            .saturating_add(1024);
+        backlog::admit(self, &gate, bytes)?;
+        let mut reserved = self
+            .inner
+            .service
+            .bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if reserved.saturating_add(bytes) > self.inner.service.config.write.accepted_bytes {
+            return Err(EngineError::ResourceExhausted {
+                resource: "accepted bytes",
+            });
+        }
+        let operation =
+            OperationId::new(crate::common::identity::fresh_id()).map_err(input::invalid)?;
+        let (completion, receiver) = watch::channel(None);
+        *reserved += bytes;
+        drop(reserved);
+        gate.accepted += 1;
+        gate.pending_bytes += bytes;
+        gate.pending.insert(operation.clone(), completion.clone());
+        let accepted = Arc::new(Accepted {
+            table: self.inner.clone(),
+            operation: operation.clone(),
+            completion,
+            _slot: slot,
+            bytes,
+            accepted: Instant::now(),
+            wal_started: AtomicBool::new(false),
+        });
+        drop(gate);
+        worker::prepare(accepted, input.records);
+        Ok(PutTicket {
+            identity: self.identity().clone(),
+            operation,
+            completion: receiver,
+        })
+    }
+
+    async fn exec(&self, _sql: String) -> Result<CommitResult, EngineError> {
+        self.available()?;
+        Err(EngineError::Unsupported {
+            operation: "SQL write",
+        })
+    }
+}
+impl OperationTracker for WriteTable {
+    async fn resolve_operation(&self, id: OperationId) -> Result<OperationResolution, EngineError> {
+        // Accepted membership and publication are observed in this lock order.
+        let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let publication = self
+            .inner
+            .publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if gate.dropped {
+            return Err(EngineError::Dropped);
+        }
+        let runs = &publication.0;
+        let state = if let Some(result) = runs.results.get(&id) {
+            OperationState::Committed(result.clone())
+        } else if self.inner.service.failed.load(Ordering::Acquire) {
+            return Err(failed());
+        } else if gate.pending.contains_key(&id) {
+            OperationState::Pending
+        } else {
+            if !gate.active {
+                return Err(EngineError::NotFound);
+            }
+            OperationState::NotCommitted
+        };
+        Ok(OperationResolution {
+            identity: self.identity().clone(),
+            operation: id,
+            retained_from: if runs.ingested == 0 { 0 } else { 1 },
+            retained_through: runs.ingested,
+            state,
+        })
+    }
+}
+impl QueryableTracker for WriteTable {
+    fn progress(&self) -> Result<Progress, EngineError> {
+        let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.dropped {
+            return Err(EngineError::Dropped);
+        }
+        let p = self
+            .inner
+            .publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let checkpoint = self
+            .inner
+            .checkpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Progress::new(
+            self.identity().clone(),
+            p.0.ingested,
+            p.2.view.queryable,
+            p.2.view.checkpoint(),
+            HealthSnapshot {
+                write: self
+                    .inner
+                    .service
+                    .failed
+                    .load(Ordering::Acquire)
+                    .then(failed),
+                index: p.2.failure.clone(),
+                checkpoint: checkpoint
+                    .failure()
+                    .or_else(|| maintenance::failure(&self.inner)),
+            },
+            checkpoint.phase(),
+        )
+    }
+
+    async fn await_queryable(&self, target: RevisionToken) -> Result<RevisionToken, EngineError> {
+        if self
+            .inner
+            .gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dropped
+        {
+            return Err(EngineError::Dropped);
+        }
+        if target.identity != *self.identity() {
+            return Err(input::invalid("cross-history barrier"));
+        }
+        let mut changed = self.inner.index_changed.subscribe();
+        let mut health = self.inner.service.health_changed.subscribe();
+        loop {
+            {
+                let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+                if gate.dropped {
+                    return Err(EngineError::Dropped);
+                }
+                let p = self
+                    .inner
+                    .publication
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if p.2.view.queryable >= target.revision {
+                    return Ok(target);
+                }
+                if let Some(error) = &self
+                    .inner
+                    .checkpoint
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .blocked
+                {
+                    return Err(error.clone());
+                }
+                if let Some(error) = &p.2.failure {
+                    return Err(error.clone());
+                }
+                if self.inner.index_stopped.load(Ordering::Acquire) {
+                    return Err(EngineError::Closed);
+                }
+                if self.inner.service.failed.load(Ordering::Acquire) {
+                    return Err(failed());
+                }
+            }
+            tokio::select! {
+                r = changed.changed() => r.map_err(|_| failed())?,
+                r = health.changed() => r.map_err(|_| failed())?,
+            }
+        }
+    }
+}
+impl CheckpointTracker for WriteTable {
+    async fn await_checkpoint(&self, target: RevisionToken) -> Result<RevisionToken, EngineError> {
+        if self
+            .inner
+            .gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dropped
+        {
+            return Err(EngineError::Dropped);
+        }
+        if target.identity != *self.identity() {
+            return Err(input::invalid("cross-history barrier"));
+        }
+        let mut changed = self.inner.index_changed.subscribe();
+        let mut health = self.inner.service.health_changed.subscribe();
+        loop {
+            {
+                let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+                if gate.dropped {
+                    return Err(EngineError::Dropped);
+                }
+                let p = self
+                    .inner
+                    .publication
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if p.2.view.checkpoint() >= target.revision {
+                    return Ok(target);
+                }
+                let s = self
+                    .inner
+                    .checkpoint
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(e) = s
+                    .blocked
+                    .clone()
+                    .or_else(|| s.failure())
+                    .or_else(|| maintenance::failure(&self.inner))
+                {
+                    return Err(e);
+                }
+                if self.inner.service.failed.load(Ordering::Acquire) {
+                    return Err(failed());
+                }
+                if target.revision > p.2.view.queryable
+                    && let Some(e) = &p.2.failure
+                {
+                    return Err(e.clone());
+                }
+                if self.inner.index_stopped.load(Ordering::Acquire) {
+                    return Err(EngineError::Closed);
+                }
+            }
+            tokio::select! {
+                r = changed.changed() => r.map_err(|_| failed())?,
+                r = health.changed() => r.map_err(|_| failed())?,
+            }
+        }
+    }
+}
+impl Reader for WriteTable {
+    type Output = ();
+
+    async fn query(&self, _sql: String) -> Result<(), EngineError> {
+        self.available()?;
+        Err(EngineError::Unsupported { operation: "query" })
+    }
+}
+impl TableHandle for WriteTable {
+    fn identity(&self) -> &LogIdentity {
+        self.identity()
+    }
+}
+impl ServiceLifecycle for WriteTable {
+    async fn close(&self) -> Result<CloseReport, EngineError> {
+        self.seal();
+        self.inner.service.scheduler.stop_checkpoint(&self.inner);
+        if !self.inner.closing.swap(true, Ordering::AcqRel) {
+            let table = self.inner.clone();
+            tokio::spawn(async move {
+                loop {
+                    let wait = table.drained.notified();
+                    if table
+                        .gate
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .accepted
+                        == 0
+                    {
+                        break;
+                    }
+                    wait.await;
+                }
+                table
+                    .gate
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sender
+                    .take();
+                let mut done = table.worker_done.subscribe();
+                while !*done.borrow_and_update() {
+                    if done.changed().await.is_err() {
+                        break;
+                    }
+                }
+                let mut index_done = table.index_idle.subscribe();
+                while !*index_done.borrow_and_update() {
+                    if index_done.changed().await.is_err() {
+                        break;
+                    }
+                }
+                let mut checkpoint_done = table.checkpoint_idle.subscribe();
+                while !*checkpoint_done.borrow_and_update() {
+                    if checkpoint_done.changed().await.is_err() {
+                        break;
+                    }
+                }
+                for mut done in [
+                    table.timer_done.subscribe(),
+                    table.maintenance_idle.subscribe(),
+                ] {
+                    while !*done.borrow_and_update() {
+                        if done.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                let cleanup_failure = checkpointing::cleanup(&table).await.err();
+                let checkpoint_failure = table
+                    .checkpoint
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .failure();
+                let maintenance_failure = maintenance::failure(&table);
+                let index_failure = table
+                    .publication
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .2
+                    .failure
+                    .clone();
+                let report = CloseReport {
+                    failures: if table.service.failed.load(Ordering::Acquire) {
+                        std::iter::once(failed())
+                            .chain(index_failure)
+                            .chain(checkpoint_failure)
+                            .chain(cleanup_failure)
+                            .chain(maintenance_failure)
+                            .collect()
+                    } else {
+                        index_failure
+                            .into_iter()
+                            .chain(checkpoint_failure)
+                            .chain(cleanup_failure)
+                            .chain(maintenance_failure)
+                            .collect()
+                    },
+                    ..CloseReport::default()
+                };
+                table.close_done.send_replace(Some(report));
+            });
+        }
+        let mut done = self.inner.close_done.subscribe();
+        loop {
+            if let Some(report) = done.borrow_and_update().clone() {
+                return Ok(report);
+            }
+            done.changed().await.map_err(|_| failed())?;
+        }
+    }
+}
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod index_tests;
+
+#[cfg(test)]
+mod checkpoint_tests;
+
+#[cfg(test)]
+mod publication_tests;
+
+#[cfg(test)]
+mod maintenance_tests;
+
+#[cfg(test)]
+mod recovery_tests;
+#[cfg(test)]
+pub(crate) fn recovery_crashpoint(point: &str) {
+    if std::env::var("KIVO_RECOVERY_CRASH").as_deref() == Ok(point) {
+        std::process::exit(86);
+    }
+}
+
+impl WriteTable {
+    pub(crate) fn begin_drop(&self, operation: String) -> Result<(), EngineError> {
+        let mut g = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if g.closed {
+            return Err(EngineError::Closed);
+        }
+        if g.dropped {
+            return Err(EngineError::Dropped);
+        }
+        if g.drop_pending.as_ref().is_some_and(|id| id != &operation) {
+            return Err(input::invalid("another DROP owns barrier"));
+        }
+        g.drop_pending = Some(operation);
+        Ok(())
+    }
+
+    pub(crate) fn abort_drop(&self, operation: &str) {
+        let mut g = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.closed && !g.dropped && g.drop_pending.as_deref() == Some(operation) {
+            g.drop_pending = None;
+        }
+    }
+
+    pub(crate) fn commit_drop(&self) {
+        self.inner
+            .gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dropped = true;
+        self.seal();
+    }
+
+    pub(crate) fn retirement_ready(&self) -> bool {
+        self.inner.readers.load(Ordering::Acquire) == 0 && maintenance::consumers_empty(&self.inner)
+    }
+
+    pub(crate) async fn detach_retired(&self) {
+        let old = {
+            let mut p = self
+                .inner
+                .publication
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let runs = RunStore::default();
+            let pin = runs
+                .pin(self.identity().clone(), 0, 0)
+                .expect("empty detached state");
+            std::mem::replace(
+                &mut *p,
+                (
+                    runs,
+                    WriteSample::default(),
+                    indexing::State::new(self.inner.definition.clone(), pin),
+                ),
+            )
+        };
+        let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests;

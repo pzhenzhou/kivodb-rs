@@ -39,6 +39,8 @@ struct HistoryMetadata {
     initial_schema: SchemaDefinition,
     last_revision: u64,
     reclaimed_through: u64,
+    #[serde(default)]
+    retired: bool,
 }
 enum HistoryState {
     NeedsRecovery,
@@ -60,7 +62,8 @@ struct History {
 }
 
 struct Resources {
-    backend: Backend,
+    backend: Arc<Backend>,
+    reader: backend::ReadLane,
     directory_lock: File,
     metadata: StoreMetadata,
     histories: HashMap<LogIdentity, History>,
@@ -93,12 +96,15 @@ struct Gate {
     state: State,
     // Entered append calls retain backend lifetime while encoding without a lease.
     active_appends: usize,
+    executor_claimed: bool,
     failed: bool,
     // None while an admitted call exclusively owns the resources.
     resources: Option<Resources>,
     close_error: Option<Arc<io::Error>>,
 }
 struct Shared {
+    #[cfg(test)]
+    sync_fault: Arc<super::filesystem::SyncFault>,
     config: WalConfig,
     gate: Mutex<Gate>,
     changed: Condvar,
@@ -136,11 +142,11 @@ struct Operation<'a> {
 
 /// An entered call may obtain its write lease while Close drains the store.
 /// Prepared bytes alone carry no such admission right.
-struct EnteredAppend<'a> {
-    shared: &'a Shared,
+pub(super) struct EnteredAppend {
+    shared: Arc<Shared>,
 }
 
-impl EnteredAppend<'_> {
+impl EnteredAppend {
     fn lease(&self) -> Result<Operation<'_>, WalError> {
         let mut gate = self.shared.gate.lock().unwrap_or_else(|p| p.into_inner());
         loop {
@@ -152,7 +158,7 @@ impl EnteredAppend<'_> {
                     return Err(WalError::Failed);
                 }
                 return Ok(Operation {
-                    shared: self.shared,
+                    shared: &self.shared,
                     resources: gate.resources.take(),
                 });
             }
@@ -165,7 +171,7 @@ impl EnteredAppend<'_> {
     }
 }
 
-impl Drop for EnteredAppend<'_> {
+impl Drop for EnteredAppend {
     fn drop(&mut self) {
         let mut gate = self.shared.gate.lock().unwrap_or_else(|p| p.into_inner());
         gate.active_appends -= 1;
@@ -190,12 +196,13 @@ impl Drop for Operation<'_> {
                 resources.failed = true;
             }
         }
+        gate.failed |= self.resources.as_ref().is_some_and(|r| r.failed);
         gate.resources = self.resources.take();
         self.shared.changed.notify_all();
     }
 }
 impl Shared {
-    fn enter_append(&self) -> Result<EnteredAppend<'_>, WalError> {
+    fn enter_append(self: &Arc<Self>) -> Result<EnteredAppend, WalError> {
         let mut gate = self.gate.lock().unwrap_or_else(|p| p.into_inner());
         if gate.state != State::Open {
             return Err(WalError::Closed);
@@ -207,7 +214,9 @@ impl Shared {
             .active_appends
             .checked_add(1)
             .ok_or_else(|| invalid("active append count overflow"))?;
-        Ok(EnteredAppend { shared: self })
+        Ok(EnteredAppend {
+            shared: self.clone(),
+        })
     }
 
     fn enter(&self) -> Result<Operation<'_>, WalError> {
@@ -285,12 +294,22 @@ fn get<T: serde::de::DeserializeOwned>(
     codec::parse_json(&bytes, config)
 }
 fn check_indexes(engine: &Backend, history: &History) -> Result<(), WalError> {
-    let last = history.metadata.last_revision;
-    if history.metadata.reclaimed_through != 0 {
-        return Err(corrupt("unsupported reclaimed history"));
+    if history.metadata.retired
+        && history.metadata.reclaimed_through != history.metadata.last_revision
+    {
+        return Err(corrupt("retired history coverage"));
     }
-    let expected_last = if last == 0 { None } else { Some(last) };
-    let expected_first = if last == 0 { None } else { Some(1) };
+    let last = history.metadata.last_revision;
+    let reclaimed = history.metadata.reclaimed_through;
+    if reclaimed > last {
+        return Err(corrupt("reclaimed prefix exceeds durable end"));
+    }
+    let expected_last = if last == reclaimed { None } else { Some(last) };
+    let expected_first = if last == reclaimed {
+        None
+    } else {
+        Some(reclaimed + 1)
+    };
     if engine.last_index(history.group) != expected_last
         || engine.first_index(history.group) != expected_first
     {
@@ -300,19 +319,133 @@ fn check_indexes(engine: &Backend, history: &History) -> Result<(), WalError> {
 }
 
 /// State-dependent checks retained after the original rows have been encoded.
-struct RecordBinding {
-    revision: u64,
-    schema_version: u64,
-    definition: Option<SchemaDefinition>,
+pub(super) struct RecordBinding {
+    pub(super) revision: u64,
+    pub(super) schema_version: u64,
+    pub(super) definition: Option<SchemaDefinition>,
 }
 
 /// Checked envelopes retain schema bindings, but do not retain raw input rows.
 /// Construction depends only on immutable input and the store's fixed limits.
-struct PreparedAppend {
+pub(super) struct PreparedAppend {
+    pub(super) identity: LogIdentity,
+    pub(super) bindings: Vec<RecordBinding>,
+    pub(super) entries: Vec<KivoWalEntry>,
+    pub(super) encoded_bytes: u64,
+}
+
+enum PendingEncoding {
+    Data(codec::PreparedData, OperationResult),
+    Schema(DecidedRecord),
+}
+/// Payload preparation and decision finalization have independent CPU capacity.
+pub(super) struct PreparedGroup {
     identity: LogIdentity,
-    bindings: Vec<RecordBinding>,
-    entries: Vec<KivoWalEntry>,
-    encoded_bytes: u64,
+    records: Vec<(RecordBinding, PendingEncoding)>,
+    config: WalConfig,
+}
+impl PreparedGroup {
+    pub(super) fn new(input: AppendGroup, config: &WalConfig) -> Result<Self, WalError> {
+        codec::identity(&input.identity)?;
+        if input.records.is_empty() {
+            return Err(invalid("empty append group"));
+        }
+        limit(
+            "group records",
+            input.records.len() as u64,
+            config.max_group_records as u64,
+        )?;
+        let mut records = Vec::with_capacity(input.records.len());
+        let mut ipc_bytes = 0_u64;
+        for record in input.records {
+            let binding = RecordBinding {
+                revision: record.revision,
+                schema_version: record.schema_version,
+                definition: match &record.body {
+                    RecordBody::Schema { definition } => Some(definition.clone()),
+                    _ => None,
+                },
+            };
+            let body = match record.body {
+                RecordBody::Data {
+                    operation_id,
+                    request_digest,
+                    result,
+                    mutations,
+                    payload,
+                } => {
+                    if result.revision != record.revision {
+                        return Err(invalid("record/result revision mismatch"));
+                    }
+                    PendingEncoding::Data(
+                        codec::PreparedData::new(
+                            codec::DataInput {
+                                identity: input.identity.clone(),
+                                schema_version: record.schema_version,
+                                operation_id,
+                                request_digest,
+                                mutations,
+                                payload,
+                            },
+                            config,
+                        )?,
+                        result,
+                    )
+                }
+                body => PendingEncoding::Schema(DecidedRecord { body, ..record }),
+            };
+            if let PendingEncoding::Data(data, _) = &body {
+                ipc_bytes = ipc_bytes.saturating_add(data.ipc_bytes() as u64);
+                limit(
+                    "prepared group IPC bytes",
+                    ipc_bytes,
+                    config.max_group_bytes,
+                )?;
+            }
+            records.push((binding, body));
+        }
+        Ok(Self {
+            identity: input.identity,
+            records,
+            config: config.clone(),
+        })
+    }
+
+    pub(super) fn finalize(self) -> Result<PreparedAppend, WalError> {
+        let config = &self.config;
+        let mut encoded_bytes = 0u64;
+        let mut wrapped_bytes = 0u64;
+        let mut entries = Vec::with_capacity(self.records.len());
+        let mut bindings = Vec::with_capacity(self.records.len());
+        for (binding, body) in self.records {
+            let bytes = match body {
+                PendingEncoding::Data(data, result) => data.finalize(result)?,
+                PendingEncoding::Schema(record) => {
+                    codec::encode_owned(self.identity.clone(), record, config)?
+                }
+            };
+            encoded_bytes = encoded_bytes
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| invalid("group byte overflow"))?;
+            limit("group bytes", encoded_bytes, config.max_group_bytes)?;
+            // Protobuf adds at most 16 bytes per entry (tag, index, length).
+            wrapped_bytes = wrapped_bytes
+                .checked_add(bytes.len() as u64 + 16)
+                .ok_or_else(|| invalid("backend byte overflow"))?;
+            limit("backend entry bytes", wrapped_bytes, i32::MAX as u64)?;
+            let mut entry = KivoWalEntry::new();
+            entry.index = binding.revision;
+            entry.record = bytes;
+            entries.push(entry);
+            bindings.push(binding);
+        }
+        Ok(PreparedAppend {
+            identity: self.identity,
+            bindings,
+            entries,
+            encoded_bytes,
+        })
+    }
 }
 
 impl PreparedAppend {
@@ -365,6 +498,12 @@ impl PreparedAppend {
 }
 
 impl WalStore {
+    /// Observe shared backend file usage. It includes other histories and backend overhead.
+    pub fn observed_bytes(&self) -> Result<u64, WalError> {
+        let mut operation = self.shared.enter()?;
+        Ok(operation.resources().backend.get_used_size() as u64)
+    }
+
     fn start(config: WalConfig, database_id: String, initialize: bool) -> Result<Self, WalError> {
         config.validate().map_err(|e| invalid(e.to_string()))?;
         if database_id.is_empty() {
@@ -444,12 +583,9 @@ impl WalStore {
         let backend_config = Config {
             dir: config.dir.clone(),
             target_file_size: ReadableSize(config.segment_bytes),
-            // The backend validates this relation even though purge is never called.
-            purge_threshold: ReadableSize(
-                config
-                    .segment_bytes
-                    .max(Config::default().purge_threshold.0),
-            ),
+            // Purge is shared across histories; a small segment configuration
+            // must not inherit the backend's unrelated default 10 GiB threshold.
+            purge_threshold: ReadableSize(config.segment_bytes * 2),
             recovery_mode: RecoveryMode::TolerateTailCorruption,
             recovery_threads: 1,
             batch_compression_threshold: ReadableSize(0),
@@ -457,7 +593,11 @@ impl WalStore {
             prefill_for_recycle: false,
             ..Config::default()
         };
-        let engine = Backend::open(backend_config).map_err(|e| backend::error("open", e))?;
+        let filesystem = Arc::new(super::filesystem::MeasuredFs::default());
+        #[cfg(test)]
+        let sync_fault = filesystem.fault.clone();
+        let engine = Backend::open_with_file_system(backend_config, filesystem)
+            .map_err(|e| backend::error("open", e))?;
         let metadata: StoreMetadata;
         let mut histories = HashMap::new();
         if initialize {
@@ -493,11 +633,7 @@ impl WalStore {
                 });
             }
             let groups = engine.raft_groups();
-            limit(
-                "histories",
-                groups.iter().filter(|g| **g != 0).count() as u64,
-                config.max_open_logs as u64,
-            )?;
+
             let mut expected_keys = HashSet::new();
             for group in groups.into_iter().filter(|g| *g != 0) {
                 if group >= metadata.next_group_id {
@@ -526,6 +662,11 @@ impl WalStore {
                 check_indexes(&engine, &history)?;
                 histories.insert(history.metadata.identity.clone(), history);
             }
+            limit(
+                "active histories",
+                histories.values().filter(|h| !h.metadata.retired).count() as u64,
+                config.max_open_logs as u64,
+            )?;
             // Control metadata only: no second scan of business records.
             let mut mapping_error = false;
             engine
@@ -544,15 +685,21 @@ impl WalStore {
                 return Err(corrupt("inconsistent control mappings"));
             }
         }
+        let engine = Arc::new(engine);
+        let reader = backend::ReadLane::new(engine.clone())?;
         Ok(Self {
             shared: Arc::new(Shared {
+                #[cfg(test)]
+                sync_fault,
                 config,
                 gate: Mutex::new(Gate {
                     state: State::Open,
                     active_appends: 0,
+                    executor_claimed: false,
                     failed: false,
                     resources: Some(Resources {
                         backend: engine,
+                        reader,
                         directory_lock,
                         metadata,
                         histories,
@@ -569,15 +716,67 @@ impl WalStore {
 }
 
 impl WalStore {
-    fn append_prepared(
+    pub(super) fn execution_config(&self) -> WalConfig {
+        self.shared.config.clone()
+    }
+
+    pub(crate) fn is_failed(&self) -> bool {
+        self.shared
+            .gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .failed
+    }
+
+    pub(super) fn fail_executor(&self) {
+        self.shared
+            .gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .failed = true;
+        self.shared.changed.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_write(&self) {
+        self.shared.enter().unwrap().resources().fail_after_write = true;
+    }
+
+    pub(super) fn claim_executor(&self) -> Result<WalConfig, WalError> {
+        let mut gate = self.shared.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.state != State::Open {
+            return Err(WalError::Closed);
+        }
+        if gate.executor_claimed {
+            return Err(WalError::Conflict {
+                reason: "WAL executor already claimed".into(),
+            });
+        }
+        gate.executor_claimed = true;
+        Ok(self.shared.config.clone())
+    }
+
+    pub(super) fn admit_append(&self) -> Result<EnteredAppend, WalError> {
+        self.shared.enter_append()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sync_fault(&self) -> Arc<super::filesystem::SyncFault> {
+        self.shared.sync_fault.clone()
+    }
+
+    pub(super) fn append_prepared(
         &self,
-        entered: &EnteredAppend<'_>,
+        entered: &EnteredAppend,
         prepared: PreparedAppend,
     ) -> Result<DurableReceipt, AppendError> {
         let rejected = |source| AppendError::Rejected {
             source: Box::new(source),
         };
+        let wait = std::time::Instant::now();
         let mut operation = entered.lease().map_err(rejected)?;
+        super::measure::update(|m| m.lease_wait = wait.elapsed());
+        let framing = std::time::Instant::now();
         let r = operation.resources();
         let config = &self.shared.config;
         let prepared = (|| {
@@ -587,6 +786,11 @@ impl WalStore {
                     .ok_or_else(|| WalError::HistoryNotFound {
                         identity: prepared.identity.clone(),
                     })?;
+            if history.metadata.retired {
+                return Err(WalError::Conflict {
+                    reason: "retired history".into(),
+                });
+            }
             match history.state {
                 HistoryState::Ready => {}
                 HistoryState::RecoveryFailed => {
@@ -627,6 +831,18 @@ impl WalStore {
                 .add_entries::<Entries>(history.group, &prepared.entries)
                 .map_err(|e| backend::error("encode entries", e))?;
             put(&mut batch, history.group, HISTORY, &metadata, config)?;
+            // The public upstream bound includes control metadata and footer.
+            // Reject before write; never infer backend size from envelopes alone.
+            limit(
+                "backend framed bytes",
+                batch.approximate_size() as u64,
+                i32::MAX as u64,
+            )?;
+            super::measure::update(|m| {
+                m.framing = framing.elapsed();
+                m.entry_copy_bytes = prepared.encoded_bytes;
+                m.framed_bytes = batch.approximate_size() as u64;
+            });
             let receipt = DurableReceipt {
                 identity: prepared.identity.clone(),
                 first_revision: prepared.bindings[0].revision,
@@ -637,7 +853,10 @@ impl WalStore {
             Ok((batch, metadata, schemas, receipt))
         })();
         let (mut batch, metadata, schemas, receipt) = prepared.map_err(rejected)?;
-        if let Err(source) = r.write(&mut batch) {
+        let backend_start = std::time::Instant::now();
+        let result = r.write(&mut batch);
+        super::measure::update(|m| m.backend = backend_start.elapsed());
+        if let Err(source) = result {
             r.failed = true;
             return Err(AppendError::OutcomeUnknown {
                 identity: receipt.identity,
@@ -653,6 +872,26 @@ impl WalStore {
         history.metadata = metadata;
         history.schemas = schemas;
         Ok(receipt)
+    }
+}
+
+impl WalStore {
+    /// Snapshot known mappings without creating a missing history. Ordinary
+    /// startup uses this only after the backend has validated local metadata.
+    pub fn histories(&self) -> Result<Vec<WalHistory>, WalError> {
+        let mut operation = self.shared.enter()?;
+        Ok(operation
+            .resources()
+            .histories
+            .values()
+            .map(|h| WalHistory {
+                identity: h.metadata.identity.clone(),
+                initial_schema: h.metadata.initial_schema.clone(),
+                last_revision: h.metadata.last_revision,
+                reclaimed_through: h.metadata.reclaimed_through,
+                retired: h.metadata.retired,
+            })
+            .collect())
     }
 }
 
@@ -677,6 +916,11 @@ impl WalStorage for WalStore {
         codec::identity(&identity)?;
         codec::schema(&initial_schema)?;
         if let Some(history) = r.histories.get(&identity) {
+            if history.metadata.retired {
+                return Err(WalError::Conflict {
+                    reason: "history identity is retired forever".into(),
+                });
+            }
             if history.metadata.initial_schema != initial_schema {
                 return Err(WalError::Conflict {
                     reason: "different initial schema".into(),
@@ -687,7 +931,7 @@ impl WalStorage for WalStore {
         let config = &self.shared.config;
         limit(
             "histories",
-            r.histories.len() as u64 + 1,
+            r.histories.values().filter(|h| !h.metadata.retired).count() as u64 + 1,
             config.max_open_logs as u64,
         )?;
         let group = r.metadata.next_group_id;
@@ -701,6 +945,7 @@ impl WalStorage for WalStore {
             initial_schema: initial_schema.clone(),
             last_revision: 0,
             reclaimed_through: 0,
+            retired: false,
         };
         let mut batch = LogBatch::default();
         put(
@@ -752,6 +997,11 @@ impl WalStorage for WalStore {
             .ok_or_else(|| WalError::HistoryNotFound {
                 identity: id.clone(),
             })?;
+        if history.metadata.retired {
+            return Err(WalError::Conflict {
+                reason: "retired history".into(),
+            });
+        }
         match history.state {
             HistoryState::NeedsRecovery => {}
             HistoryState::RecoveryFailed => return Err(WalError::RecoveryFailed { identity: id }),
@@ -764,6 +1014,9 @@ impl WalStorage for WalStore {
         check_indexes(&r.backend, history)?;
         let end = history.metadata.last_revision;
         let checkpoint = baseline.checkpoint.revision;
+        if checkpoint < history.metadata.reclaimed_through {
+            return Err(corrupt("checkpoint does not cover reclaimed WAL"));
+        }
         if checkpoint > end {
             return Err(WalError::RevisionMismatch {
                 identity: id,
@@ -846,6 +1099,119 @@ impl WalStorage for WalStore {
         Ok(summary)
     }
 
+    fn reclaim(&self, boundary: ReclaimBoundary) -> Result<ReclaimReport, WalError> {
+        let mut operation = self.shared.enter()?;
+        let r = operation.resources();
+        let token = boundary.safe_through;
+        let h = r
+            .histories
+            .get(&token.identity)
+            .ok_or_else(|| WalError::HistoryNotFound {
+                identity: token.identity.clone(),
+            })?;
+        if !matches!(h.state, HistoryState::Ready) {
+            return Err(WalError::Conflict {
+                reason: "reclaim requires finished recovery".into(),
+            });
+        }
+        if token.revision > h.metadata.last_revision {
+            return Err(invalid("reclaim exceeds durable coverage"));
+        }
+        if token.revision <= h.metadata.reclaimed_through {
+            return Ok(ReclaimReport {
+                reclaimed_through: RevisionToken {
+                    identity: token.identity,
+                    revision: h.metadata.reclaimed_through,
+                },
+            });
+        }
+        let index = token
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| invalid("reclaim boundary overflow"))?;
+        let mut metadata = h.metadata.clone();
+        metadata.reclaimed_through = token.revision;
+        let mut batch = LogBatch::default();
+        batch.add_command(h.group, raft_engine::Command::Compact { index });
+        put(&mut batch, h.group, HISTORY, &metadata, &self.shared.config)?;
+        #[cfg(test)]
+        crate::write::recovery_crashpoint("before_reclaim");
+        if let Err(e) = r.write(&mut batch) {
+            // A returned write error can follow application. Reopen validates the
+            // atomic command/metadata pair; never retry with stale in-memory state.
+            r.failed = true;
+            return Err(e);
+        }
+        #[cfg(test)]
+        crate::write::recovery_crashpoint("after_reclaim");
+        r.histories
+            .get_mut(&token.identity)
+            .expect("leased history")
+            .metadata = metadata;
+        Ok(ReclaimReport {
+            reclaimed_through: token,
+        })
+    }
+
+    fn retire_history(&self, identity: LogIdentity) -> Result<(), WalError> {
+        let mut operation = self.shared.enter()?;
+        let r = operation.resources();
+        let h = r
+            .histories
+            .get(&identity)
+            .ok_or_else(|| WalError::HistoryNotFound {
+                identity: identity.clone(),
+            })?;
+        if h.metadata.retired {
+            return Ok(());
+        }
+        if matches!(h.state, HistoryState::Recovering(_)) {
+            return Err(WalError::Conflict {
+                reason: "retirement conflicts with recovery".into(),
+            });
+        }
+        let mut metadata = h.metadata.clone();
+        metadata.retired = true;
+        metadata.reclaimed_through = metadata.last_revision;
+        let mut batch = LogBatch::default();
+        if metadata.last_revision > 0 {
+            batch.add_command(
+                h.group,
+                raft_engine::Command::Compact {
+                    index: metadata
+                        .last_revision
+                        .checked_add(1)
+                        .ok_or_else(|| invalid("retirement revision overflow"))?,
+                },
+            );
+        }
+        put(&mut batch, h.group, HISTORY, &metadata, &self.shared.config)?;
+        if let Err(e) = r.write(&mut batch) {
+            r.failed = true;
+            return Err(e);
+        }
+        r.histories
+            .get_mut(&identity)
+            .expect("leased history")
+            .metadata = metadata;
+        Ok(())
+    }
+
+    fn purge(&self) -> Result<PurgeReport, WalError> {
+        let mut operation = self.shared.enter()?;
+        let r = operation.resources();
+        let before = r.backend.get_used_size() as u64;
+        // Backend rewrites live entries and control metadata across ALL groups.
+        // Suggested compaction group IDs are not caller authorization.
+        r.backend
+            .purge_expired_files()
+            .map_err(|e| backend::error("purge", e))?;
+        Ok(PurgeReport {
+            observed_bytes_before: before,
+            observed_bytes_after: r.backend.get_used_size() as u64,
+        })
+    }
+
     fn close(&self) -> Result<(), WalError> {
         let mut gate = self.shared.gate.lock().unwrap_or_else(|p| p.into_inner());
         if gate.state != State::Open {
@@ -871,10 +1237,12 @@ impl WalStorage for WalStore {
         drop(gate);
         let Resources {
             backend,
+            reader,
             directory_lock,
             histories,
             ..
         } = resources;
+        drop(reader);
         drop(backend);
         drop(histories);
         // Backend destruction has no fallible API. Its close errors are
@@ -932,15 +1300,14 @@ impl RecoveryReader for WalRecoveryReader {
         }
         let revision = self.delivered + 1; // delivered < end, so this cannot overflow.
         let outcome = (|| {
-            let entry = r
-                .backend
-                .get_entry::<Entries>(history.group, revision)
-                .map_err(|e| backend::error("read entry", e))?
-                .ok_or_else(|| WalError::Corruption {
-                    identity: Some(self.identity.clone()),
-                    revision: Some(revision),
-                    reason: "missing revision in recovery range".into(),
-                })?;
+            let entry =
+                r.reader
+                    .read(history.group, revision)?
+                    .ok_or_else(|| WalError::Corruption {
+                        identity: Some(self.identity.clone()),
+                        revision: Some(revision),
+                        reason: "missing revision in recovery range".into(),
+                    })?;
             if entry.index != revision {
                 return Err(WalError::RevisionMismatch {
                     identity: self.identity.clone(),
@@ -1075,6 +1442,47 @@ mod tests {
                 WalError::RevisionMismatch { expected: 2, actual: 1, .. })));
         drop(entered);
         append(&store, vec![result_only(2, 1)]).unwrap();
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn prepared_group_rechecks_retirement_and_unknown_retirement_reopens_sealed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(&dir);
+        let store = WalStore::initialize(cfg.clone(), "db".into()).unwrap();
+        store.create_history(identity(), definition(1)).unwrap();
+        let entered = store.shared.enter_append().unwrap();
+        let prepared = PreparedAppend::new(
+            AppendGroup {
+                identity: identity(),
+                records: vec![ordered_record(1, false)],
+            },
+            &store.shared.config,
+        )
+        .unwrap();
+        store.retire_history(identity()).unwrap();
+        assert!(
+            matches!(store.append_prepared(&entered, prepared), Err(AppendError::Rejected { source }) if matches!(*source, WalError::Conflict { .. }))
+        );
+        drop(entered);
+        store.close().unwrap();
+        let store = WalStore::open(cfg, "db".into()).unwrap();
+        assert!(store.histories().unwrap()[0].retired);
+        store.close().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let cfg = config(&second);
+        let store = WalStore::initialize(cfg.clone(), "db".into()).unwrap();
+        store.create_history(identity(), definition(1)).unwrap();
+        append(&store, vec![result_only(1, 1)]).unwrap();
+        store.fail_next_write();
+        assert!(store.retire_history(identity()).is_err());
+        store.close().unwrap();
+        let store = WalStore::open(cfg, "db".into()).unwrap();
+        let h = &store.histories().unwrap()[0];
+        assert!(h.retired);
+        assert_eq!(h.reclaimed_through, 1);
+        store.retire_history(identity()).unwrap();
+        assert!(store.recover(baseline(1)).is_err());
         store.close().unwrap();
     }
 
@@ -1449,5 +1857,39 @@ mod tests {
         closer.join().unwrap().unwrap();
         let reopened = WalStore::open(config, "db".into()).unwrap();
         reopened.close().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod prepared_equivalence {
+    use super::*;
+    #[test]
+    fn phased_and_synchronous_envelopes_share_bytes_and_limits() {
+        let config = WalConfig::default();
+        let mut records = super::super::tests::fixtures();
+        records[0] = super::super::ordered_tests::ordered_record(1, true);
+        let group = AppendGroup {
+            identity: super::super::tests::identity(),
+            records,
+        };
+        let direct = PreparedAppend::new(group.clone(), &config).unwrap();
+        let phased = PreparedGroup::new(group.clone(), &config)
+            .unwrap()
+            .finalize()
+            .unwrap();
+        assert_eq!(direct.entries, phased.entries);
+        assert_eq!(direct.encoded_bytes, phased.encoded_bytes);
+        let tight = WalConfig {
+            max_group_bytes: direct.encoded_bytes - 1,
+            ..config
+        };
+        assert!(matches!(
+            PreparedAppend::new(group.clone(), &tight),
+            Err(WalError::ResourceExhausted { .. })
+        ));
+        assert!(matches!(
+            PreparedGroup::new(group, &tight).and_then(PreparedGroup::finalize),
+            Err(WalError::ResourceExhausted { .. })
+        ));
     }
 }

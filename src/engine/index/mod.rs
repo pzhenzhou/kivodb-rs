@@ -8,3 +8,6 @@ pub use postings::{PostingDirectory, PostingDomain, PostingError, PostingPage};
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) mod snapshot;
+pub use snapshot::{FieldRoot, IndexSnapshot, MemPageId, MemRef, OrderedRoot, TailVersion};

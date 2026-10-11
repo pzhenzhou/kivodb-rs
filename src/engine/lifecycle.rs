@@ -1,0 +1,498 @@
+//! Private table resources and activation barriers for Catalog authority.
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::api::ServiceLifecycle;
+use crate::catalog::persistence::Limits;
+use crate::catalog::{ActivationProof, CatalogError, MetadataObjects, RejectedDdl, TableLifecycle};
+use crate::common::config::KivoConfig;
+use crate::common::identity::LogIdentity;
+use crate::common::schema::TableDef;
+use crate::wal::{
+    RecoveryBaseline, RecoveryReader, RevisionToken, SchemaDefinition, WalStorage, WalStore,
+};
+use crate::write::{WriteService, WriteTable};
+
+const PREPARED: u8 = 0;
+const ACTIVE: u8 = 1;
+const ABORTED: u8 = 2;
+const CLOSED: u8 = 3;
+const DROPPED: u8 = 4;
+#[path = "retirement.rs"]
+mod retirement;
+/// Prepared table ownership is opaque and tied to one lifecycle instance and DDL.
+pub struct PreparedTable {
+    runtime: Arc<TableRuntime>,
+}
+struct TableRuntime {
+    definition: Arc<TableDef>,
+    operation: String,
+    state: AtomicU8,
+    _history_slot: OwnedSemaphorePermit,
+    writer: WriteTable,
+}
+/// Fenced authority and private base/tail replay. Admission opens only at activation.
+pub struct EngineLifecycle<O: MetadataObjects> {
+    objects: Arc<O>,
+    wal: Arc<WalStore>,
+    limits: Limits,
+    writers: Arc<WriteService>,
+    slots: Arc<Semaphore>,
+    tables: Arc<Mutex<HashMap<LogIdentity, Arc<TableRuntime>>>>,
+    retirement: Arc<retirement::Owner>,
+    closed: AtomicBool,
+}
+impl<O: MetadataObjects> EngineLifecycle<O> {
+    pub(crate) fn new(
+        objects: Arc<O>,
+        wal: Arc<WalStore>,
+        config: &KivoConfig,
+        limits: Limits,
+    ) -> Result<Self, CatalogError> {
+        let writers = WriteService::new(wal.clone(), config)
+            .map_err(|e| CatalogError::Lifecycle(e.to_string()))?;
+        let tables = Arc::new(Mutex::new(HashMap::new()));
+        let retirement = retirement::Owner::start(wal.clone(), tables.clone(), writers.clone());
+        Ok(Self {
+            retirement,
+            objects,
+            wal,
+            limits,
+            writers,
+            slots: Arc::new(Semaphore::new(config.wal.max_open_logs)),
+            tables,
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn seal_writes(&self) {
+        let tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
+        for runtime in tables.values() {
+            if runtime.state.load(Ordering::Acquire) == ACTIVE {
+                runtime.writer.seal();
+            }
+        }
+    }
+
+    pub fn writer(&self, identity: &LogIdentity) -> Result<WriteTable, crate::api::EngineError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(crate::api::EngineError::Closed);
+        }
+        let tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
+        let runtime = tables
+            .get(identity)
+            .ok_or(crate::api::EngineError::NotFound)?;
+        if runtime.state.load(Ordering::Acquire) != ACTIVE {
+            return Err(crate::api::EngineError::NotFound);
+        }
+        Ok(runtime.writer.clone())
+    }
+
+    /// Observe the activation barrier.
+    pub fn is_active(&self, identity: &LogIdentity) -> bool {
+        !self.closed.load(Ordering::Acquire)
+            && self
+                .tables
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(identity)
+                .is_some_and(|r| r.state.load(Ordering::Acquire) == ACTIVE)
+    }
+
+    fn reserve(
+        &self,
+        definition: Arc<TableDef>,
+        operation: String,
+    ) -> Result<PreparedTable, CatalogError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(CatalogError::Closed);
+        }
+        let slot = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| CatalogError::ResourceExhausted)?;
+        let mut tables = self.tables.lock().map_err(|_| CatalogError::Closed)?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(CatalogError::Closed);
+        }
+        if tables.contains_key(definition.identity()) {
+            return Err(CatalogError::Conflict("history already prepared".into()));
+        }
+        let writer = WriteTable::prepared(definition.clone(), self.writers.clone());
+        let runtime = Arc::new(TableRuntime {
+            definition,
+            operation,
+            state: AtomicU8::new(PREPARED),
+            _history_slot: slot,
+            writer,
+        });
+        tables.insert(runtime.definition.identity().clone(), runtime.clone());
+        Ok(PreparedTable { runtime })
+    }
+
+    async fn discard(&self, token: &PreparedTable) {
+        token.runtime.state.store(ABORTED, Ordering::Release);
+        token.runtime.writer.seal();
+        let _ = token.runtime.writer.close().await;
+        let removed = self
+            .tables
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(token.runtime.definition.identity());
+        drop(removed);
+    }
+
+    fn owns(&self, token: &PreparedTable) -> bool {
+        self.tables
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(token.runtime.definition.identity())
+            .is_some_and(|r| Arc::ptr_eq(r, &token.runtime))
+    }
+}
+fn schema(definition: &TableDef) -> Result<SchemaDefinition, CatalogError> {
+    Ok(SchemaDefinition {
+        format_version: 1,
+        definition: serde_json::to_value(definition)
+            .map_err(|e| CatalogError::InvalidInput(e.to_string()))?,
+    })
+}
+fn wal_error(error: crate::wal::WalError) -> CatalogError {
+    CatalogError::LocalStorage(Arc::new(error))
+}
+impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
+    type Prepared = PreparedTable;
+
+    async fn prepare(
+        &self,
+        definition: Arc<TableDef>,
+        operation: String,
+    ) -> Result<PreparedTable, CatalogError> {
+        let initial = schema(&definition)?;
+        let token = self.reserve(definition.clone(), operation)?;
+        let wal = self.wal.clone();
+        let id = definition.identity().clone();
+        let result = async {
+            tokio::task::spawn_blocking(move || wal.create_history(id, initial))
+                .await
+                .map_err(|e| CatalogError::Lifecycle(e.to_string()))?
+                .map_err(wal_error)?;
+            let base =
+                super::authority::initialize(self.objects.as_ref(), &definition, &self.limits)
+                    .await?;
+            token
+                .runtime
+                .writer
+                .bind_base(base.current.manifest.clone());
+            token
+                .runtime
+                .writer
+                .bind_remote(self.objects.clone(), self.limits.clone(), base);
+            Ok::<(), CatalogError>(())
+        }
+        .await;
+        if let Err(error) = result {
+            self.discard(&token).await;
+            return Err(error);
+        }
+        Ok(token)
+    }
+
+    async fn restore(
+        &self,
+        definition: Arc<TableDef>,
+        operation: String,
+    ) -> Result<PreparedTable, CatalogError> {
+        let token = self.reserve(definition.clone(), operation)?;
+        let result = async {
+            let base =
+                super::authority::restore(self.objects.as_ref(), &definition, &self.limits).await?;
+            token
+                .runtime
+                .writer
+                .bind_base(base.current.manifest.clone());
+            token
+                .runtime
+                .writer
+                .bind_remote(self.objects.clone(), self.limits.clone(), base);
+            let recovered_base = token
+                .runtime
+                .writer
+                .recover_base()
+                .await
+                .map_err(|e| CatalogError::RecoveryRequired(e.to_string()))?;
+            let wal = self.wal.clone();
+            let id = definition.identity().clone();
+            let initial = schema(&definition)?;
+            let writer = token.runtime.writer.clone();
+            tokio::task::spawn_blocking(move || {
+                // Recover existing history only. Never call create_history here.
+                let known = wal
+                    .histories()
+                    .map_err(wal_error)?
+                    .into_iter()
+                    .find(|h| h.identity == id)
+                    .ok_or_else(|| {
+                        wal_error(crate::wal::WalError::HistoryNotFound {
+                            identity: id.clone(),
+                        })
+                    })?;
+                if known.initial_schema != initial {
+                    return Err(CatalogError::Corruption(
+                        "active WAL schema identity".into(),
+                    ));
+                }
+                let checkpoint = recovered_base.as_ref().map_or(0, |b| b.manifest.target);
+                let generation = recovered_base.as_ref().map_or(1, |b| b.manifest.generation);
+                if let Some(base) = recovered_base {
+                    writer
+                        .restore_checkpoint(base)
+                        .map_err(|e| CatalogError::Corruption(e.to_string()))?;
+                }
+                let mut reader = wal
+                    .recover(RecoveryBaseline {
+                        checkpoint: RevisionToken {
+                            identity: id,
+                            revision: checkpoint,
+                        },
+                        manifest_generation: generation,
+                        schemas: vec![crate::wal::SchemaSnapshot {
+                            version: definition.schema_version(),
+                            definition: initial,
+                        }],
+                    })
+                    .map_err(wal_error)?;
+                while let Some(record) = reader.next().map_err(wal_error)? {
+                    writer.replay(record).map_err(|e| match e {
+                        crate::api::EngineError::Unsupported { operation } => {
+                            CatalogError::Unsupported(operation.into())
+                        }
+                        crate::api::EngineError::ResourceExhausted { .. } => {
+                            CatalogError::ResourceExhausted
+                        }
+                        e => CatalogError::Corruption(e.to_string()),
+                    })?;
+                }
+                #[cfg(test)]
+                crate::write::recovery_crashpoint("before_finish");
+                wal.finish_recovery(reader).map_err(wal_error)?;
+                #[cfg(test)]
+                crate::write::recovery_crashpoint("after_finish");
+                writer.recovered_reclaim(known.reclaimed_through);
+                Ok(())
+            })
+            .await
+            .map_err(|e| CatalogError::Lifecycle(e.to_string()))?
+        }
+        .await;
+        if let Err(error) = result {
+            self.discard(&token).await;
+            return Err(error);
+        }
+        Ok(token)
+    }
+
+    async fn activate(
+        &self,
+        token: &PreparedTable,
+        proof: ActivationProof,
+    ) -> Result<(), CatalogError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(CatalogError::Closed);
+        }
+        if !self.owns(token)
+            || token.runtime.operation != proof.operation()
+            || token.runtime.definition.identity() != proof.identity()
+            || proof.generation() == 0
+            || proof.publication().is_empty()
+        {
+            return Err(CatalogError::Conflict("activation proof mismatch".into()));
+        }
+        match token.runtime.state.compare_exchange(
+            PREPARED,
+            ACTIVE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) | Err(ACTIVE) => token
+                .runtime
+                .writer
+                .activate()
+                .map_err(|e| CatalogError::Lifecycle(e.to_string())),
+            _ => Err(CatalogError::Closed),
+        }
+    }
+
+    async fn abort(&self, token: &PreparedTable, proof: RejectedDdl) -> Result<(), CatalogError> {
+        if token.runtime.operation != proof.operation()
+            || token.runtime.definition.identity() != proof.identity()
+        {
+            return Err(CatalogError::Conflict("rejection proof mismatch".into()));
+        }
+        if token.runtime.state.load(Ordering::Acquire) == ABORTED {
+            return Ok(());
+        }
+        if !self.owns(token) || token.runtime.state.load(Ordering::Acquire) != PREPARED {
+            return Err(CatalogError::Conflict(
+                "cannot abort committed table".into(),
+            ));
+        }
+        self.discard(token).await;
+        Ok(())
+    }
+
+    async fn begin_drop(
+        &self,
+        identity: LogIdentity,
+        operation: String,
+    ) -> Result<(), CatalogError> {
+        let tables = self.tables.lock().map_err(|_| CatalogError::Closed)?;
+        let runtime = tables.get(&identity).ok_or(CatalogError::NotFound)?;
+        runtime
+            .writer
+            .begin_drop(operation)
+            .map_err(|e| CatalogError::Lifecycle(e.to_string()))
+    }
+
+    async fn abort_drop(
+        &self,
+        identity: LogIdentity,
+        operation: String,
+    ) -> Result<(), CatalogError> {
+        if let Some(runtime) = self
+            .tables
+            .lock()
+            .map_err(|_| CatalogError::Closed)?
+            .get(&identity)
+        {
+            runtime.writer.abort_drop(&operation);
+        }
+        Ok(())
+    }
+
+    async fn commit_drop(
+        &self,
+        retired: crate::catalog::RetiredHistory,
+    ) -> Result<(), CatalogError> {
+        let def = TableDef::new(retired.definition.clone(), &self.limits.schema)
+            .map_err(|e| CatalogError::Corruption(e.to_string()))?;
+        let runtime = self
+            .tables
+            .lock()
+            .map_err(|_| CatalogError::Closed)?
+            .get(def.identity())
+            .cloned()
+            .ok_or(CatalogError::NotFound)?;
+        runtime.state.store(DROPPED, Ordering::Release);
+        runtime.writer.commit_drop();
+        self.retirement.enqueue(
+            def.identity().clone(),
+            retired.retire_after_ms,
+            Some(runtime),
+        );
+        Ok(())
+    }
+
+    async fn restore_retired(
+        &self,
+        retired: Vec<crate::catalog::RetiredHistory>,
+    ) -> Result<(), CatalogError> {
+        let wal = self.wal.clone();
+        let histories = tokio::task::spawn_blocking(move || wal.histories())
+            .await
+            .map_err(|e| CatalogError::Lifecycle(e.to_string()))?
+            .map_err(wal_error)?;
+        for record in retired {
+            let definition = TableDef::new(record.definition, &self.limits.schema)
+                .map_err(|e| CatalogError::Corruption(e.to_string()))?;
+            let history = histories
+                .iter()
+                .find(|h| &h.identity == definition.identity())
+                .ok_or_else(|| CatalogError::Corruption("missing tombstoned WAL history".into()))?;
+            if history.retired {
+                self.retirement.remember(history.identity.clone());
+                continue;
+            }
+            // Fence any old checkpoint writer even though DROP no longer needs its data.
+            super::authority::restore(self.objects.as_ref(), &definition, &self.limits).await?;
+            self.retirement
+                .enqueue(definition.identity().clone(), record.retire_after_ms, None);
+        }
+        Ok(())
+    }
+
+    async fn check_histories(&self, active: Vec<LogIdentity>) -> Result<(), CatalogError> {
+        let wal = self.wal.clone();
+        let schema_limits = self.limits.schema.clone();
+        let self_retired = self.retirement.identities();
+        tokio::task::spawn_blocking(move || {
+            let histories = wal.histories().map_err(wal_error)?;
+            for identity in &active {
+                if !histories.iter().any(|h| &h.identity == identity) {
+                    return Err(wal_error(crate::wal::WalError::HistoryNotFound {
+                        identity: identity.clone(),
+                    }));
+                }
+            }
+            for history in histories {
+                if !active.contains(&history.identity) && !self_retired.contains(&history.identity)
+                {
+                    if history.retired
+                        || history.last_revision != 0
+                        || history.reclaimed_through != 0
+                    {
+                        return Err(CatalogError::Corruption(
+                            "nonempty orphan WAL history".into(),
+                        ));
+                    }
+                    let bytes = serde_json::to_vec(&history.initial_schema.definition)
+                        .map_err(|e| CatalogError::Corruption(e.to_string()))?;
+                    let def = TableDef::decode(&bytes, &schema_limits)
+                        .map_err(|e| CatalogError::Corruption(e.to_string()))?;
+                    if def.identity() != &history.identity {
+                        return Err(CatalogError::Corruption(
+                            "orphan WAL schema identity".into(),
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| CatalogError::Lifecycle(e.to_string()))?
+    }
+
+    async fn close(&self) -> Result<(), CatalogError> {
+        self.closed.store(true, Ordering::Release);
+        self.retirement.stop();
+        let tables = std::mem::take(&mut *self.tables.lock().map_err(|_| CatalogError::Closed)?);
+        for runtime in tables.values() {
+            runtime.state.store(CLOSED, Ordering::Release);
+            runtime.writer.seal();
+        }
+        let mut failures = Vec::new();
+        for runtime in tables.values() {
+            let report = runtime
+                .writer
+                .close()
+                .await
+                .map_err(|e| CatalogError::Lifecycle(e.to_string()))?;
+            failures.extend(report.failures.into_iter().map(|e| e.to_string()));
+        }
+        drop(tables);
+        failures.extend(self.retirement.join().await);
+        self.writers
+            .wal
+            .close()
+            .await
+            .map_err(|e| CatalogError::LocalStorage(e))?;
+        if !failures.is_empty() {
+            return Err(CatalogError::RecoveryRequired(failures.join("; ")));
+        }
+        Ok(())
+    }
+}

@@ -150,6 +150,10 @@ pub(crate) struct Definition {
 pub struct TableDef(Definition);
 
 impl TableDef {
+    pub(crate) fn definition(&self) -> Definition {
+        self.0.clone()
+    }
+
     pub(crate) fn new(definition: Definition, limits: &SchemaLimits) -> Result<Self, SchemaError> {
         limits.json_depth().map_err(|e| invalid(e.to_string()))?;
         let table = Self(definition);

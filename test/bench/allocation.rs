@@ -1,0 +1,103 @@
+//! Opt-in thread-local allocation counters for this measurement executable only.
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Counts {
+    pub calls: u64,
+    pub bytes: u64,
+    pub reallocations: u64,
+    pub moved_bytes: u64,
+}
+thread_local! {
+    static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static COUNTS: Cell<Counts> = const { Cell::new(Counts { calls: 0, bytes: 0, reallocations: 0, moved_bytes: 0 }) };
+}
+pub struct CountingAllocator;
+fn add(size: usize, realloc: bool, moved: usize) {
+    if PROCESS_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        PROCESS_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PROCESS_BYTES.fetch_add(size as u64, std::sync::atomic::Ordering::Relaxed);
+        PROCESS_MOVED.fetch_add(moved as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    let _ = ACTIVE.try_with(|active| {
+        if active.get() {
+            let _ = COUNTS.try_with(|counts| {
+                let mut c = counts.get();
+                c.calls += 1;
+                c.bytes += size as u64;
+                c.reallocations += u64::from(realloc);
+                c.moved_bytes += moved as u64;
+                counts.set(c);
+            });
+        }
+    });
+}
+// SAFETY: Every operation forwards the exact pointer/layout contract to System.
+// Counters use const-initialized TLS cells and perform no allocations. Teardown
+// failures are ignored. Returned pointers are never dereferenced by the counter.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let p = unsafe { System.alloc(layout) };
+        if !p.is_null() {
+            add(layout.size(), false, 0);
+        }
+        p
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let p = unsafe { System.alloc_zeroed(layout) };
+        if !p.is_null() {
+            add(layout.size(), false, 0);
+        }
+        p
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        let p = unsafe { System.realloc(ptr, layout, size) };
+        if !p.is_null() {
+            add(
+                size,
+                true,
+                if p != ptr { layout.size().min(size) } else { 0 },
+            );
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+pub fn start() {
+    COUNTS.with(|s| s.set(Counts::default()));
+    ACTIVE.with(|s| s.set(true));
+}
+pub fn stop() -> Counts {
+    ACTIVE.with(|s| s.set(false));
+    COUNTS.with(Cell::get)
+}
+
+// Opt-in process counters include async and blocking workers. Use one isolated
+// profile per process; unlike the thread-local counters these include runtime work.
+static PROCESS_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PROCESS_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PROCESS_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PROCESS_MOVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[allow(dead_code)]
+pub fn process_start() {
+    use std::sync::atomic::Ordering::Relaxed;
+    PROCESS_CALLS.store(0, Relaxed);
+    PROCESS_BYTES.store(0, Relaxed);
+    PROCESS_MOVED.store(0, Relaxed);
+    PROCESS_ACTIVE.store(true, Relaxed);
+}
+#[allow(dead_code)]
+pub fn process_stop() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    PROCESS_ACTIVE.store(false, Relaxed);
+    (
+        PROCESS_CALLS.load(Relaxed),
+        PROCESS_BYTES.load(Relaxed),
+        PROCESS_MOVED.load(Relaxed),
+    )
+}

@@ -9,3 +9,11 @@ pub mod index;
 pub mod object_store;
 pub mod storage;
 pub mod wal;
+
+mod authority;
+pub mod database;
+pub mod lifecycle;
+
+pub mod write;
+
+pub mod checkpoint;

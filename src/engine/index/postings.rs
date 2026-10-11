@@ -41,6 +41,30 @@ pub struct PostingPage {
 }
 
 impl PostingPage {
+    pub(crate) fn empty_for(rows: u64, page: u64) -> Result<Self, PostingError> {
+        let start = page.checked_mul(65_536).ok_or(PostingError::InvalidInput)?;
+        let remaining = rows
+            .checked_sub(start)
+            .filter(|n| *n > 0)
+            .ok_or(PostingError::InvalidInput)?;
+        Ok(Self {
+            span: remaining.min(65_536) as u32,
+            bitmap: RoaringBitmap::new(),
+        })
+    }
+
+    pub(crate) fn set_member(&mut self, offset: u64, present: bool) -> Result<(), PostingError> {
+        if offset >= u64::from(self.span) {
+            return Err(PostingError::InvalidInput);
+        }
+        if present {
+            self.bitmap.insert(offset as u32);
+        } else {
+            self.bitmap.remove(offset as u32);
+        }
+        Ok(())
+    }
+
     /// Decode the standard portable Roaring format with an external descriptor.
     /// Check allocation-driving container counts before invoking the library.
     pub fn decode(
@@ -247,5 +271,12 @@ mod tests {
             Err(PostingError::Corruption(_))
         ));
         assert!(old.with_member(65_540, true).is_err());
+        let large = PostingDirectory::new(old.domain().clone(), (1_u64 << 32) + 4)
+            .unwrap()
+            .with_member((1_u64 << 32) + 3, true)
+            .unwrap();
+        assert!(large.page(65_536).unwrap().contains(3));
+        assert_eq!(large.page(65_536).unwrap().span(), 4);
+        assert!(PostingPage::empty_for(u64::MAX, u64::MAX).is_err());
     }
 }

@@ -12,6 +12,22 @@ use crate::wal::WalError;
 /// deliberately no blanket conversion from WalError to rejection or uncertainty.
 #[derive(Clone, Debug, Error)]
 pub enum EngineError {
+    #[error("table history was dropped")]
+    Dropped,
+    #[error("DROP {operation} is pending")]
+    DropPending { operation: String },
+    #[error("backlog admission paused: {reason}")]
+    Backlog { reason: &'static str },
+    /// Object I/O classification is preserved across checkpoint boundaries.
+    #[error("checkpoint object error: {0}")]
+    Object(#[from] crate::object_store::ObjectError),
+    /// Fixed checkpoint input cannot fit; new table admission is blocked.
+    #[error("checkpoint capacity blocked: {resource} requires {required}, limit {limit}")]
+    CheckpointCapacity {
+        resource: &'static str,
+        required: u64,
+        limit: u64,
+    },
     /// Request validation failed without a business decision.
     #[error("invalid engine input: {reason}")]
     InvalidInput { reason: String },

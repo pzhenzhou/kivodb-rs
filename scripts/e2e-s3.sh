@@ -1,6 +1,12 @@
 #!/bin/sh
 set -eu
 
+mode=${1:-infrastructure}
+case "$mode" in
+  infrastructure|rust) ;;
+  *) printf 'Usage: %s [infrastructure|rust]\n' "$0" >&2; exit 2 ;;
+esac
+
 cd "$(dirname "$0")/.."
 mkdir -p tmp
 run_dir=$(mktemp -d "$PWD/tmp/s3-e2e-XXXXXXXX")
@@ -28,3 +34,17 @@ trap 'exit 143' HUP TERM
 
 compose up -d seaweedfs
 compose run --build --rm --no-deps s3-check
+
+if [ "$mode" = rust ]; then
+  KIVODB_E2E_S3_ADDR=$(compose port seaweedfs 8333)
+  export KIVODB_E2E_S3_ADDR
+  # Keep loopback fixture traffic inside the deterministic fault proxy. An
+  # inherited corporate/system proxy can otherwise inject unrelated failures.
+  if ! NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost,::1" \
+    no_proxy="${no_proxy:+$no_proxy,}127.0.0.1,localhost,::1" \
+    cargo test --locked --test s3_catalog -- --ignored --test-threads=1 > "$run_dir/rust-tests.log" 2>&1; then
+    cat "$run_dir/rust-tests.log"
+    exit 1
+  fi
+  cat "$run_dir/rust-tests.log"
+fi

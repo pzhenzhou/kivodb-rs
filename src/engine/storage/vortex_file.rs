@@ -73,6 +73,19 @@ impl VortexCodec {
         })
     }
 
+    /// Narrow known codec buffers to the checkpoint worker's remaining lease.
+    /// The session and its execution owner remain shared.
+    pub(crate) fn with_output_limit(&self, bytes: usize) -> Self {
+        let mut limits = self.limits.clone();
+        limits.max_file_bytes = limits.max_file_bytes.min(bytes);
+        limits.max_schema_bytes = limits.max_schema_bytes.min(bytes);
+        limits.max_input_bytes = limits.max_input_bytes.min(bytes);
+        Self {
+            session: self.session.clone(),
+            limits,
+        }
+    }
+
     /// Encode an already normalized physical batch in its supplied row order.
     /// The checkpoint owner chooses winners and final file ordinals beforehand.
     /// Dynamic columns must use unshredded Variant; this is not Put conversion.
@@ -89,6 +102,9 @@ impl VortexCodec {
         let result = self
             .session
             .write_options()
+            // Nested Variant has no min/max builder in Vortex 0.88. Business
+            // index ranges are validated separately by the checkpoint owner.
+            .with_file_statistics(Vec::new())
             .with_metadata_segment(SCHEMA_KEY, ByteBuffer::from(metadata))
             .write(&mut sink, array.to_array_stream())
             .await;
@@ -245,13 +261,14 @@ fn validate_field(
         | DataType::Int16
         | DataType::Int32
         | DataType::Int64
+        | DataType::UInt32
         | DataType::UInt64
         | DataType::Float32
         | DataType::Float64
         | DataType::Utf8
         | DataType::Binary => Ok(()),
         DataType::Decimal128(precision, scale)
-            if matches!(precision, 9 | 18 | 38) && *scale >= 0 && *scale as u8 <= *precision =>
+            if (1..=38).contains(precision) && *scale >= 0 && *scale as u8 <= *precision =>
         {
             Ok(())
         }

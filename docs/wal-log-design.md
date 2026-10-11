@@ -1,10 +1,20 @@
 # KivoDB Rust WAL Design
 
-Status: The synchronous WAL implementation is available. See the development tasks for milestone acceptance and remaining verification.
+Status: WAL reclaim and physical purge now follow the
+[recovery and maintenance contract](recovery-maintenance.md). History retirement
+remains unsupported. The synchronous WAL implementation and its M1-M3 component verification are complete. See the development tasks for acceptance evidence and verification limits.
+
+The [write path design](write-path-design.md) adds ordered batch upsert with
+repeated PKs. New appends emit envelope v2. Recovery accepts v1 and v2 with their
+respective validation rules. Section 14 defines that format change. Section 15
+defines the preparation boundary. Checked IPC and envelope encoding now run
+outside the global lease. The optional [WAL executor](wal-execution.md) adds
+bounded CPU lanes and one fair physical slot. Historical M1-M3 evidence remains
+separate from these changes. Put and I publication remain outside this component.
 
 The types, errors, WalStorage trait, RecoveryReader trait, WalStore, and WalRecoveryReader are available in `kivodb::wal`. Record implementation progress in `tmp/wal-log-progress.md`. Do not update `rust-refactor-plan.md` after each successful build or test.
 
-This design follows [the development tasks](../wal-dev-tasks.md) and treats WAL as an independent synchronous component. It replaces the broader plan requirements for Inventory and an additional recovery protection protocol in this phase.
+This design follows [the development tasks](wal-dev-tasks.md) and treats WAL as an independent synchronous component. It replaces the broader plan requirements for Inventory and an additional recovery protection protocol in this phase.
 
 ## 1. Purpose and scope
 
@@ -24,7 +34,7 @@ Use `raft-engine = "=0.4.2"`. This component does not use Raft consensus, networ
 
 Do not implement Inventory in this phase. Recovery does not require an Inventory scan. Do not add a separate confirmation file, a second WAL, a Header/Seal/STATE protocol, or another full scan. Methods without an implementation must return `Unsupported`. They must not return success without performing the operation.
 
-The first release does not reclaim entries. Its log storage grows with writes. Deployments must manage local capacity with this limit in mind. The reclamation design below defines future interface behavior. It does not provide automatic space reclamation in the first release.
+The original component release did not reclaim entries. The current WalStore implements caller-authorized logical reclaim and shared physical purge. Engine installation and consumer retention authorize reclaim. Configured disk and buffer budgets remain reserved settings, not enforced quotas.
 
 ## 2. Authority and invariants
 
@@ -183,9 +193,9 @@ All storage methods block the calling thread. The caller selects the execution e
 | recover | Owns the caller-validated baseline and schema snapshots. | Requires an existing history in NeedsRecovery. Captures a fixed end and returns one reader. | HistoryNotFound, IdentityMismatch, InvalidInput, RevisionMismatch, or Corruption for an invalid baseline. Conflict for an active reader or a history already Ready. RecoveryFailed for an already failed history. Failed/Closed for store state. |
 | finish_recovery | Consumes the reader on success or failure. | Requires the same store instance, its active recovery session, and successful EOF. The caller confirms completed replay. Installs schema references, enters Ready, and returns read statistics without a persistent write. | Conflict for a foreign instance, inactive session, or missing EOF; RecoveryFailed for a failed reader; Failed/Closed for store state. Dropping a rejected reader abandons only its own active session. |
 | close | Borrows the store and controls shared lifecycle state. | Rejects new calls, waits for active synchronous calls, releases the backend and directory lock. | Report directory-lock release errors. Backend Drop logs truncation errors and panics on fsync failure. Never reopen admission after close. Close remains available after a returned store failure. |
-| reclaim | Owns ReclaimBoundary with one safe revision token. | Reserved contract: Engine authorizes a prefix covered by installed checkpoint and consumer permission. WAL validates local identity, coverage, and exclusion from recovery. | This release always returns Unsupported without changing storage. |
+| reclaim | Owns ReclaimBoundary with one safe revision token. | Engine authorizes installed coverage and consumer permission. WAL validates identity, coverage, and Ready state. One sync batch persists compaction and monotonic metadata. | InvalidInput, HistoryNotFound, Conflict, storage error, or failed/closed state. A possibly applied write error fails the store until reopen. |
 | retire_history | Owns the history identity. | Reserved contract: the caller owns DDL publication, retention, and retirement authorization. | This release always returns Unsupported without changing storage. |
-| purge | Borrows the store. | Reserved contract: reclaim physical files after logical reclamation permits it. | This release always returns Unsupported without changing storage. |
+| purge | Borrows the store. | The backend preserves live entries and metadata across all groups. Suggested compaction IDs do not authorize further logical reclaim. | Storage error or failed/closed state. Byte observations are not quota refunds. |
 
 A failed open or initialize must release resources acquired by that call. Do not remove partial data automatically. Initialization errors can require explicit inspection before a retry.
 
@@ -247,7 +257,13 @@ New histories start in Ready. Repeating create_history does not bypass recovery 
 
 WalStore uses one exclusive operation lease across histories. The lease covers revision checks, backend writes, and durable-position updates as one ordered operation. A short lifecycle mutex grants the lease. No mutex guard spans encoding, I/O, or backend destruction. It must also protect group allocation and lifecycle state. Concurrent callers do not receive an automatic revision reordering service. A caller that submits revisions out of order can receive RevisionMismatch.
 
-Close changes the store state before it waits for active synchronous calls. Calls that already entered an operation finish under the ordinary result contract. Calls that have not entered return Closed. Close does not wait for an idle reader object to be dropped. Reader handles must not retain the backend lock after close. Repeated close calls observe the same completion outcome. There are no queued requests to drain.
+Close changes the store state before it waits for active synchronous calls.
+Append enters before encoding and holds a counted guard until the call ends.
+An entered append can acquire the write lease while Closing, but must still
+reject a failed store or invalid history state. New calls return Closed.
+Close does not wait for an idle reader object to be dropped. Reader handles must
+not retain the backend lock after close. Repeated close calls observe the same
+completion outcome. WAL owns no detached request queue.
 
 ## 4. Group mapping and local metadata
 
@@ -261,7 +277,7 @@ Each history stores its format version, identity, initial schema, and `last_revi
 
 This metadata supports backend consistency and later revision assignment. It is not independent proof of confirmation. It cannot prove that an entire physical suffix has not disappeared with its metadata.
 
-The first release does not reclaim entries and uses `reclaimed_through=0`. Future compaction must retain control metadata even when it removes all entries. Do not interpret `last_index=None` as a new history. Store large Arrow payloads in entries, never in control key-value pairs.
+Compaction retains control metadata even when it removes all entries. Do not interpret `last_index=None` as a new history. Store large Arrow payloads in entries, never in control key-value pairs.
 
 Kivo uses `KIVO.LOCK` for directory exclusion before backend open. This empty lock file carries no persistent identity or confirmation state. It remains after close. Partial initialization must not be overwritten. raft-engine also holds its own directory lock.
 
@@ -296,6 +312,9 @@ message KivoWalEntry {
 The adapter implements `MessageExt::index` to return `entry.index`. Generated code must match the rust-protobuf 2.x interface required by the backend. Do not substitute prost types for `protobuf::Message`. Only the adapter exposes protobuf internally. The business payload remains Arrow IPC. See the [upstream entry interface](https://docs.rs/raft-engine/0.4.2/raft_engine/struct.LogBatch.html#method.add_entries).
 
 ### 5.2 Kivo envelope v1
+
+This subsection records the historical v1 format. The current writer emits v2
+with the same magic and field layout. Section 14 defines its changed semantics.
 
 Use little-endian encoding for all fixed-width integers. Measure lengths in bytes. Do not serialize the memory layout of a Rust structure directly.
 
@@ -332,7 +351,7 @@ A Data payload is an independent, uncompressed Arrow IPC stream. It contains the
 
 A record without data has `payload_len=0` and `payload_rows=0`. Do not write an empty IPC stream for that record.
 
-Each Put mutation must refer to a valid, distinct payload row. Each payload row must have exactly one reference. A Delete mutation has no payload row. Full primary keys must be distinct within each Data record.
+Each Put mutation must refer to a valid, distinct payload row. Each payload row must have exactly one reference. A Delete mutation has no payload row. Envelope v1 requires distinct full primary keys within each Data record. Envelope v2 permits repeated full primary keys in mutation order.
 
 A result-only Data record has no mutations or payload. It still has an operation identity, digest, original result, and its own revision.
 
@@ -361,11 +380,18 @@ The upstream `write(..., true)` synchronizes the log after writing. Do not retur
 
 ### 6.2 Ownership and limits
 
-WAL has no request acceptance queue, background worker, async API, or cancellation protocol. The caller owns admission, execution scheduling, backpressure, and business request completion.
+The current WalStore encodes checked IPC and envelopes before its global
+operation lease. The lease covers final mutable-state checks, backend framing,
+write, and synchronization. Recovery and control operations also use the lease.
+The optional [WalExecutor](wal-execution.md) owns bounded accepted groups,
+separate CPU lanes, and one FIFO physical turn among ready histories. It does
+not assign revisions or publish I. Direct synchronous callers own their own
+admission and scheduling; they must not bypass an executor's fairness policy.
 
-The append call owns the group until return. Release temporary encoding buffers when the call finishes. Record and group size checks reject excessive input before backend write. Recovery applies its decode limits to each read. These are component limits, not a process memory budget.
-
-Internal locking protects state and ordering. It does not assign revisions or schedule business requests. The backend can have its own internal threads. This component does not add a Kivo request executor.
+Close drains entered operations, including work that has not acquired the lease.
+Dropping an executor ticket does not cancel accepted work. These component
+bounds are not a process memory budget. Reserved concurrency settings do not
+provide concurrent backend append or cross-history physical group commit.
 
 Submitting a group in one backend LogBatch does not create a business transaction across its separate operations. Each Data record retains its original result.
 
@@ -375,7 +401,7 @@ An encoding or structural validation failure before backend write returns Reject
 
 A returned backend write error with uncertain persistence returns OutcomeUnknown. The store enters Failed and stops further writes. A concurrent call that has not started backend write receives a definite rejection. Do not retry a group automatically or continue advancing revisions.
 
-raft-engine 0.4.2 panics when a backend fsync fails. Kivo preserves this behavior. It does not catch the panic or turn it into OutcomeUnknown. Local durability is no longer trustworthy, so the process must stop serving requests and restart through recovery. This rule also applies to backend fsync during open or close. A panic is not a returned error or a failed business condition.
+raft-engine 0.4.2 panics when a backend fsync fails. Kivo preserves this behavior. It does not catch the panic or turn it into OutcomeUnknown. The executor supervises the blocking task failure, fails the shared service, and reports WorkerFailed. Local durability is no longer trustworthy, so the service must stop accepting requests and restart through recovery. This rule also applies to backend fsync during open or close. A panic is not a returned error or a failed business condition.
 
 A process can stop after synchronization but before its caller observes the receipt. Such a record can appear after restart. WAL does not implement ResolveOperation. The caller uses operation identities, digests, and original results when integrating business retries.
 
@@ -435,7 +461,7 @@ For `C=0`, recovery starts with the initial schema stored by create_history. A n
 | In the first release, C exceeds stored last_revision, or an active history/directory is absent | Fail startup because the baseline or directory is inconsistent. Do not create the history implicitly. |
 | An existing empty history is reopened with C=0 | Read successful empty EOF and confirm recovery. Start writes at revision 1. |
 
-Future recovery after reclamation must use last_revision, reclaimed_through, and C when `last_index=None`. Entry absence alone cannot establish a valid empty tail. That reclamation path is outside this implementation.
+Recovery after reclamation uses last_revision, reclaimed_through, and C when `last_index=None`. Entry absence alone cannot establish a valid empty tail.
 
 Engine starts with `Q=C` after recovery. It privately replays the tail through I. Background index work then advances Q. Engine owns these operations, not the WAL reader. A failure must not publish partial recovery state.
 
@@ -470,7 +496,7 @@ Engine computes a safe revision from the confirmed, locally installed checkpoint
 
 The caller guarantees checkpoint publication, local installation, and consumer permission. Every later recovery must have access to a valid checkpoint that covers the reclaimed prefix. WAL cannot verify S3 or Engine state from the token.
 
-A future reclamation implementation must validate the history identity and ensure the requested revision does not exceed local durable coverage. It must exclude conflicting recovery sessions. The persisted reclaimed prefix must never decrease. Repeating the same or an older authorized boundary is an idempotent no-op.
+Reclamation must validate the history identity and ensure the requested revision does not exceed local durable coverage. It must exclude conflicting recovery sessions. The persisted reclaimed prefix must never decrease. Repeating the same or an older authorized boundary is an idempotent no-op.
 
 For `R=safe_through.revision`, a raft-engine Compact command uses index `R+1`. This removes entries with indexes below `R+1`. Use checked addition to prevent overflow.
 
@@ -478,7 +504,7 @@ Write reclaimed_through and the Compact command in the same synchronized LogBatc
 
 Physical purge is separate from logical compaction. A physical file can contain live entries from other histories. The backend can require a rewrite before it removes that file. Do not delete shared files based on one table's checkpoint. Do not release physical disk budget immediately from the logical byte count removed by compaction. A purge failure does not roll back a confirmed checkpoint.
 
-All three maintenance methods return Unsupported in the first release. They do not compact, purge, or remove histories.
+The original component release returned Unsupported for maintenance. WalStore now implements reclaim and purge. History retirement still returns Unsupported.
 
 Future lifecycle integration can call retire_history only after active writes complete and the retired identity is durable. Retention and consumer conditions must also permit retirement. The old identity remains permanently unavailable for reuse. A DROP request alone does not authorize cleanup.
 
@@ -533,7 +559,7 @@ Keep the precedence `defaults < TOML < KIVODB_ environment variables`. Keep all 
 | max_group_bytes | 16 MiB | Maximum total envelope size per group. Also check backend encoding limits. |
 | max_group_records | 128 | Maximum records per group |
 | max_mutations | 65536 | Maximum mutations per Data record |
-| max_buffer_bytes | 64 MiB | Reserved for integration-level buffer accounting. No global budget is enforced by the component. |
+| max_buffer_bytes | 256 MiB | Conservative accepted-work charge limit in WalExecutor. The direct synchronous API does not enforce this aggregate budget. |
 | max_decode_bytes | 64 MiB | Per-record decode charge: envelope bytes plus eight bytes per IPC field-node element |
 | max_open_logs | 32 | Maximum registered histories. It does not define a request queue or physical file-handle count. |
 | sync_concurrency | 4 | Reserved for caller-side scheduling. WAL does not create synchronization workers. |
@@ -614,7 +640,7 @@ Unsupported does not mean that checkpoint publication failed. It also does not m
 
 ## 12. Implementation order and focused acceptance tests
 
-Follow [wal-dev-tasks.md](../wal-dev-tasks.md) in three stages:
+Follow [wal-dev-tasks.md](wal-dev-tasks.md) in three stages:
 
 1. M1 defines compilable core types, errors, WalStorage and RecoveryReader traits, ownership, and state transitions. It does not provide storage implementations.
 2. M2 implements codecs, store/history management, synchronous writes, recovery reads, close, and explicit Unsupported maintenance methods.
@@ -642,3 +668,197 @@ Acceptance excludes Inventory, S3 operations, Engine publication, request schedu
 - [Go dynamic-value-contract.md](/Users/pangzhenzhou/workspace/golang/src/kivodb/docs/dynamic-value-contract.md): independent Arrow IPC records and Dynamic value semantics.
 - [raft-engine 0.4.2 Engine](https://docs.rs/raft-engine/0.4.2/raft_engine/struct.Engine.html), [Config](https://docs.rs/raft-engine/0.4.2/raft_engine/struct.Config.html), and [LogBatch](https://docs.rs/raft-engine/0.4.2/raft_engine/struct.LogBatch.html): public backend interfaces. Kivo resource rules, state transitions, and formats are project requirements. They are not automatic backend guarantees.
 - [GreptimeDB entry definition](https://github.com/GreptimeTeam/greptimedb/blob/main/src/log-store/proto/logstore.proto): a reference for the minimal protobuf wrapper. Do not copy its commit or recovery protocol directly.
+
+## 14. Proposed ordered-mutation extension for Engine Put
+
+Status: The WAL codec and synchronous append support this extension. Engine Q
+and checkpoint winner selection remain pending. This section defines the
+[user-selected ordered Put](write-path-design.md#4-put-admission-and-preparation).
+Sections 3-7 describe the original component and v1 format. Its completed M1-M3
+checks are not evidence for v2. Keep the synchronous trait and durability/recovery gates.
+
+Use envelope version 2 for new appends. Keep the existing
+metadata field layout, CRC, independent IPC payload, and revision sequence.
+The semantic change is that a Data record's mutation vector is ordered and may
+contain repeated full PKs. Version 1 retains its distinct-PK rule. A v2 reader
+accepts both versions and applies each version's validation. New append emits
+v2 for Data and Schema records. An older reader
+must reject v2 as UnsupportedVersion, not misread it as v1.
+
+Each vector position defines `mutation_ordinal`, starting at zero. It is implicit
+in WAL bytes and must survive decoding without reordering. Within one history,
+Engine compares `(revision, mutation_ordinal)` for row winners. Revisions still
+identify whole operations, not individual rows. Never allocate a separate public
+revision for each mutation. Result-only and Schema records still advance the
+same continuous revision sequence without a row stamp.
+
+Keep these checks:
+
+- Every Put mutation references a valid distinct payload row.
+- Every payload row has exactly one Put reference.
+- Delete has no payload row. ConditionNotMet has no mutations or payload.
+- Every key is nonempty; Engine checks business key equality and types.
+- Original result revision equals the containing record revision.
+- Record, group, mutation-count, decode, and schema-reference limits still apply.
+
+Remove only PK uniqueness from v2 record validation. Repeated references to the
+same payload row remain invalid. Ordered records can express Put/Delete/Put for
+one PK without changing their relative order. Native Put emits only Put and uses
+input row order; no SQL or public Delete API is added by this extension.
+
+Engine binds schema and performs necessary constraints/conversion checks before
+append, integrated with key or value encoding where possible. WAL keeps all rows,
+including rows overwritten later in the batch. It does not select winners or
+perform an Arrow gather. `affected_rows` is supplied by Engine as the input Put
+mutation count. Recovery preserves it, even if the final relation has fewer PKs.
+
+Index builders apply ordered upserts privately and publish a complete revision
+prefix. A microbatch can include several whole revisions.
+Checkpoint chooses the greatest full stamp per PK and persists the winner's
+mutation ordinal with its revision. Old v1 records also have a defined vector
+ordinal; their unique PKs mean this does not change their visible semantics.
+WAL recovery yields the original vector and payload. It never collapses them.
+
+Required verification before this extension is usable:
+
+1. Round-trip repeated-PK Put and Put/Delete/Put records in real storage.
+2. Replay mixed v1/v2 histories in continuous revision order.
+3. Confirm that v1 duplicate PKs remain rejected and v2 duplicate payload-row
+   references remain rejected.
+4. Reject unknown envelope versions and malformed mutation/payload relationships.
+5. Preserve original results, ordered digests, one-batch atomicity, and unknown
+   append outcomes through restart.
+6. Verify Engine Q and checkpoint winner selection with equal revisions and
+   different mutation ordinals.
+
+These tasks belong to the new write path implementation sequence. They do not
+reopen or overwrite the historical component verification record.
+
+## 15. Proposed WAL preparation and serialization boundary
+
+Status: Synchronous append now uses private checked group preparation before
+the exclusive lease. Entered-call ownership makes Close drain preparation and
+append. The final lease rechecks mutable history, schema, and revision state.
+Private Data preparation now owns IPC before revision assignment. Finalization
+binds the original result and enforces the combined record/decode limits without
+encoding IPC again. WalExecutor now provides bounded CPU lanes, fair dispatch,
+and owned completion. See [execution contracts](wal-execution.md) for the
+implemented boundary and measurement limits. Put/I, retirement, and checkpoint
+integration remain later work.
+
+### Physical layout and private preparation
+
+Keep one raft-engine with one group per table/history. Keep one Engine physical
+write-dispatch slot initially. Independent table CPU work must not wait for that
+slot. Per-table prepared queues and one commit owner retain history ordering.
+Cross-history backend group commit is a later experiment, not a capability gained
+by adding workers or by assigning separate raft-engine groups.
+
+Use sealed preparation values inside the WAL codec/adapter boundary. Constructors
+are private. They bind codec version, validated limits, payload/schema identity,
+and content. Do not accept caller-supplied unchecked bytes as a prepared record.
+Interface sketches below describe ownership, not a replacement public trait:
+
+```rust
+struct PreparedWalPayload {
+    schema: SchemaIdentity,
+    ipc: Arc<[u8]>,
+    rows: u64,
+    // Private codec version and validation context.
+}
+struct EncodedAppendGroup {
+    identity: LogIdentity,
+    expected_last_revision: u64,
+    records: Vec<EncodedRecord>,
+    encoded_bytes: u64,
+    // Private schema transitions and exact original results.
+}
+```
+
+Preparation may encode IPC without a revision. Engine computes its logical input
+digest during the same bounded preparation stage. After the table owner decides
+revisions/results, a bounded CPU turn finalizes metadata/envelopes and validates
+exact group sizes. Preserve both ordered mutations and original results. Use
+checked envelope bytes once; sizing must not encode the payload twice.
+Backend framing can move outside the lease only if its mapping/schema assumptions
+are captured and rechecked. Metadata that depends on mutable WAL state remains
+inside the exclusive operation unless an equivalent checked snapshot is used.
+
+The current codec uses owned DataInput and sealed PreparedData values. DataInput
+has no revision or result. PreparedData retains the exact identity, schema version,
+ordered mutations, Arrow input, IPC bytes, format version, and fixed limits.
+Finalization consumes it and binds one original OperationResult. It adds the
+exact envelope size to the cached IPC decode-work bound. The prepared group keeps
+encoded entries and schema-transition bindings for the final exclusive check.
+It releases raw row references before fsync. Engine must separately retain the
+raw rows that it will publish at I; a WAL receipt alone does not own those rows.
+
+The existing synchronous append_group remains a checked path for ordinary callers.
+It can use the same internal prepare/finalize/append helpers. Engine integration
+may use a concrete sealed prepared path to avoid repeating IPC work. Both paths
+must have identical byte limits, rejection/unknown errors, and durability gates.
+No new general trait, runtime per request, or dependency-owned executor is needed.
+
+### State checks, Close, and failure ownership
+
+| Phase | Owner and execution | Required checks and result |
+| --- | --- | --- |
+| Prepare payload | Accepted task on bounded CPU capacity | Immutable schema/input checks; owns IPC and Arrow until handoff. No revision or backend mutation. |
+| Finalize group | Table commit owner delegates CPU work | Decide one tentative consecutive group, bind results, validate exact sizes, construct sealed bytes. No global WAL lease. |
+| Enter write turn | Managed blocking worker owns encoded group and permit | Recheck store Ready/open state, history identity/mapping, expected last revision, and all schema transitions under exclusive authority. Any failure here is Rejected. |
+| Append and synchronize | Same exclusive operation | Entries and history metadata share one synchronized backend batch. Returned write error means OutcomeUnknown; fsync panic fails service. |
+| Record receipt | Same owner before releasing lease | Update in-memory durable positions only after sync; release dispatch ownership before Engine I publication. |
+
+Moving encoding outside the lease introduces a Close race. A synchronous call
+that has entered before Close must own a counted active-call guard throughout
+encoding and append. Close seals new entry, then waits for all entered calls,
+including calls not yet holding the write lease. The guard retains required
+backend lifetime without holding a mutex over CPU or I/O. Already entered calls
+may finish while Closing, but must still reject a failed store. New calls fail
+Closed. Close and failure transitions must not deadlock with lease acquisition.
+
+An independently prepared value is only bytes, not an entered WAL operation or a
+promise to write. Submitting it after Close fails before backend access. At the
+Engine level, Close first joins accepted preparation/finalization and I work,
+then invokes WAL Close. Neither dropped CPU handles nor dropped tickets prove
+completion. Prepared data holds no state lock across its lifetime.
+
+Final validation cannot be omitted because earlier encoding succeeded. Reject
+stale schema/mapping, recovery state, retirement, and revision mismatches before
+write. If state changed during CPU work, discard the private output or return a
+matchable rejection; never repair its identity silently. A backend error after
+write starts remains unknown and fails the shared store exactly as today.
+
+### Allocation and format gates
+
+The current encoder borrows mutation metadata and streams hexadecimal text through
+serde into bounded JSON output. It does not build a second mutation vector or one
+temporary string per key. IPC output and the contiguous envelope still allocate,
+and the envelope copies IPC bytes. Measure remaining allocations and copies
+without changing the wire format. Reuse
+bounded buffers where ownership permits. The existing backend may still copy
+entries into its own framing; count that cost rather than assuming scatter/gather
+or zero-copy APIs. Do not retain an unbounded buffer pool across histories.
+
+Section 14's v2 changes ordered-PK semantics only. A compact binary mutation
+format is a separate envelope version if measurements justify it. Add explicit
+mixed-version recovery, decode limits, ordered mutation, and original-result
+fixtures before enabling that version. It must not be bundled silently with a
+scheduler change or rewrite historical v1 semantics.
+
+Required verification before enabling the prepared path:
+
+1. Block one fsync and observe another history's IPC/envelope work completing.
+2. Preserve same-history decision, durable, and I order with one pending group.
+3. Race preparation and lease acquisition with Close, store failure, recovery,
+   schema changes, and retirement. Join actual entered calls and preserve errors.
+4. Compare ordinary and sealed append paths for format bytes and limit boundaries.
+5. Measure encoding, allocation/copy volume, dispatch/lease wait, write/sync, and
+   group fill for mixed small/large tables, long PKs, and high-row-count batches.
+6. Re-run real-storage crash, post-write error, fsync panic, and recovery gates.
+
+Optimize physical parallelism or cross-history batching only after these results.
+A shared physical batch would need per-history receipts, atomic backend metadata,
+uncertainty fan-out to every included history, and exclusion of concurrent control
+operations. A separate-backend design would instead require globally bounded
+fsync concurrency and per-instance resource/lifecycle accounting.

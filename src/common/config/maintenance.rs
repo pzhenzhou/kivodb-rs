@@ -35,7 +35,10 @@ impl MaintenanceLimits {
             .memory_bytes
             .checked_mul(checkpoint.workers as u64)
             .ok_or_else(fail)?;
-        let total = indexes.checked_add(checkpoints).ok_or_else(fail)?;
+        let total = indexes
+            .checked_add(checkpoints)
+            .and_then(|n| n.checked_add(checkpoint.resident_bytes))
+            .ok_or_else(fail)?;
         if total > write.maintenance_bytes {
             return Err(fail());
         }
@@ -43,7 +46,7 @@ impl MaintenanceLimits {
             .temp_bytes
             .checked_mul(checkpoint.workers as u64)
             .ok_or_else(fail)?;
-        let max_file_bytes = usize::try_from(checkpoint.temp_bytes).map_err(|_| fail())?;
+        let max_file_bytes = checkpoint.max_object_bytes;
         let max_input_bytes = usize::try_from(checkpoint.memory_bytes).map_err(|_| fail())?;
         let artifact = StorageLimits {
             max_rows: checkpoint.rows_per_file,
@@ -76,7 +79,7 @@ mod tests {
         assert_eq!(limits.artifact.max_rows, checkpoint.rows_per_file);
         assert_eq!(
             limits.total_workspace_bytes,
-            write.index_workspace_bytes + checkpoint.memory_bytes
+            write.index_workspace_bytes + checkpoint.memory_bytes + checkpoint.resident_bytes
         );
         write.maintenance_bytes = write.index_workspace_bytes;
         assert!(MaintenanceLimits::derive(&write, &checkpoint, &dynamic).is_err());

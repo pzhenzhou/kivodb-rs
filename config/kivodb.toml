@@ -23,16 +23,25 @@ restore_concurrency = 4
 
 [checkpoint]
 publish = true
-base_bloom = true
+base_bloom = false
 interval = "1m"
 trigger_bytes = 67108864
+retry_interval = "1s"
+retry_attempts = 3
 workers = 1
 directory = "./data/checkpoints"
 memory_bytes = 16777216
+# Global ownership budget for installed/prepared bases and retained ReadViews.
+resident_bytes = 67108864
 temp_bytes = 33554432
 max_rows = 32768
 rows_per_file = 8192
 max_files = 4
+max_artifacts = 1024
+max_object_bytes = 8388608
+max_manifest_bytes = 4194304
+max_result_bytes = 8388608
+max_result_records = 65536
 
 [wal]
 dir = "./data/wal"
@@ -41,7 +50,8 @@ max_record_bytes = 8388608
 max_group_bytes = 16777216
 max_group_records = 128
 max_mutations = 65536
-max_buffer_bytes = 67108864
+# Conservative executor reservations for retained input and encoding/framing.
+max_buffer_bytes = 268435456
 max_decode_bytes = 67108864
 max_disk_bytes = 8589934592
 high_watermark_percent = 80
@@ -56,7 +66,27 @@ prepare_workers = 2
 commit_workers = 2
 wal_workers = 2
 index_workers = 1
-index_workspace_bytes = 65536
+index_workspace_bytes = 67108864
+index_max_revisions = 64
+index_max_input_bytes = 4194304
+index_cpu_budget = "5ms"
 queue_capacity = 1024
 pending_capacity = 128
+max_group_records = 64
+max_group_encoded_bytes = 16777216
+wait_for_batch_on_idle = false
+accepted_bytes = 268435456
+retained_bytes = 536870912
 group_delay = "200us"
+
+# Logical backlog hysteresis is independent of max_rps. Size it for the workload.
+# This is not an RSS limit or a hard WAL disk quota.
+[backlog]
+enabled = false
+high_bytes = 67108864
+low_bytes = 33554432
+pending_bytes = 268435456
+retained_high_bytes = 67108864
+retained_low_bytes = 33554432
+wal_high_bytes = 0
+wal_low_bytes = 0

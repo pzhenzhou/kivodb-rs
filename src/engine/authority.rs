@@ -1,0 +1,198 @@
+//! Engine-owned C=0 manifest authority. Catalog CURRENT is a separate protocol.
+use serde::{Deserialize, Serialize};
+
+use crate::catalog::persistence::{self as io, Limits};
+use crate::catalog::{CatalogError, MetadataObjects};
+use crate::common::identity::{LogIdentity, fresh_id};
+use crate::common::schema::{Definition, TableDef};
+use crate::object_store::*;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Current {
+    pub format: u32,
+    pub history: LogIdentity,
+    pub generation: u64,
+    pub checkpoint: u64,
+    pub publication: String,
+    pub fence: String,
+    pub manifest: ObjectIdentity,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InitialManifest {
+    format: u32,
+    history: LogIdentity,
+    generation: u64,
+    checkpoint: u64,
+    publication: String,
+    definition: Definition,
+    data: Vec<ObjectIdentity>,
+    indexes: Vec<ObjectIdentity>,
+    results_from: u64,
+    results_through: u64,
+}
+pub(crate) fn current_key(id: &LogIdentity) -> Result<ObjectKey, CatalogError> {
+    io::key(format!(
+        "rust-v1/tables/{}/{}/CURRENT.json",
+        id.table_id, id.history_epoch
+    ))
+}
+pub(crate) fn manifest_key(id: &LogIdentity, publication: &str) -> Result<ObjectKey, CatalogError> {
+    io::key(format!(
+        "rust-v1/tables/{}/{}/manifests/{publication}.json",
+        id.table_id, id.history_epoch
+    ))
+}
+pub(crate) async fn initialize<O: MetadataObjects>(
+    objects: &O,
+    def: &TableDef,
+    limits: &Limits,
+) -> Result<Head, CatalogError> {
+    let deadline = limits.deadline();
+    let publication = fresh_id();
+    let manifest = InitialManifest {
+        format: 1,
+        history: def.identity().clone(),
+        generation: 1,
+        checkpoint: 0,
+        publication: publication.clone(),
+        definition: def.definition(),
+        data: vec![],
+        indexes: vec![],
+        results_from: 0,
+        results_through: 0,
+    };
+    let descriptor = io::immutable(
+        objects,
+        manifest_key(def.identity(), &publication)?,
+        io::encode(&manifest, limits.max())?,
+        limits,
+        deadline,
+    )
+    .await?;
+    let current = Current {
+        format: 1,
+        history: def.identity().clone(),
+        generation: 1,
+        checkpoint: 0,
+        publication,
+        fence: fresh_id(),
+        manifest: descriptor.clone(),
+    };
+    // Initial table CURRENT is create-only. It cannot adopt some other history.
+    let identity = io::immutable(
+        objects,
+        current_key(def.identity())?,
+        io::encode(&current, 64 << 10)?,
+        limits,
+        deadline,
+    )
+    .await?;
+    Ok(Head {
+        current,
+        version: identity.version,
+    })
+}
+pub(crate) async fn restore<O: MetadataObjects>(
+    objects: &O,
+    def: &TableDef,
+    limits: &Limits,
+) -> Result<Head, CatalogError> {
+    let deadline = limits.deadline();
+    for _ in 0..limits.objects.resolution_attempts {
+        let object = io::read(
+            objects,
+            ReadTarget::Latest(current_key(def.identity())?),
+            64 << 10,
+            limits,
+            deadline,
+        )
+        .await
+        .map_err(io::required)?;
+        let mut current: Current = io::decode(object.bytes.as_slice(), 64 << 10)?;
+        if current.format != 1 {
+            return Err(CatalogError::Unsupported("table CURRENT format".into()));
+        }
+        if current.history != *def.identity()
+            || current.generation == 0
+            || current.publication.is_empty()
+            || current.fence.is_empty()
+            || current.manifest.key != manifest_key(def.identity(), &current.publication)?
+        {
+            return Err(CatalogError::Corruption("table CURRENT identity".into()));
+        }
+        // Fence before trusting the chosen manifest as stable authority.
+        current.fence = fresh_id();
+        let bytes = io::encode(&current, 64 << 10)?;
+        let confirmed = match io::put(
+            objects,
+            current_key(def.identity())?,
+            bytes.clone(),
+            WriteCondition::IfVersion(object.identity.version),
+            limits,
+            deadline,
+        )
+        .await
+        {
+            Ok(id) => Some(id.version),
+            Err(ObjectError::PreconditionFailed) => None,
+            Err(ObjectError::OutcomeUnknown(_)) => io::read(
+                objects,
+                ReadTarget::Latest(current_key(def.identity())?),
+                64 << 10,
+                limits,
+                deadline,
+            )
+            .await
+            .ok()
+            .filter(|observed| observed.bytes.as_slice() == bytes.as_slice())
+            .map(|o| o.identity.version),
+            Err(e) => return Err(e.into()),
+        };
+        let Some(version) = confirmed else {
+            continue;
+        };
+        if current.checkpoint != 0 {
+            return Ok(Head { current, version });
+        }
+        let object = io::read(
+            objects,
+            ReadTarget::Pinned(current.manifest.clone()),
+            limits.max(),
+            limits,
+            deadline,
+        )
+        .await
+        .map_err(io::required)?;
+        let manifest: InitialManifest = io::decode(object.bytes.as_slice(), limits.max())?;
+        if manifest.format != 1 {
+            return Err(CatalogError::Unsupported("manifest format".into()));
+        }
+        let stored = TableDef::new(manifest.definition, &limits.schema)
+            .map_err(|e| CatalogError::Corruption(e.to_string()))?;
+        if manifest.history != current.history
+            || manifest.generation != current.generation
+            || manifest.generation != 1
+            || manifest.checkpoint != 0
+            || manifest.publication != current.publication
+            || stored != *def
+            || !manifest.data.is_empty()
+            || !manifest.indexes.is_empty()
+            || manifest.results_from != 0
+            || manifest.results_through != 0
+        {
+            return Err(CatalogError::Corruption("C=0 manifest authority".into()));
+        }
+        return Ok(Head { current, version });
+    }
+    Err(CatalogError::OutcomeUnknown {
+        operation: "table startup fence".into(),
+    })
+}
+
+#[derive(Clone)]
+pub(crate) struct Head {
+    pub current: Current,
+    pub version: ObjectVersion,
+}

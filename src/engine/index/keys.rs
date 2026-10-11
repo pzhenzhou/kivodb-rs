@@ -19,6 +19,15 @@ use crate::common::schema::{Field, FieldPath, KeyId, LogicalType, SchemaError, T
 pub struct EncodedKey(Arc<[u8]>);
 
 impl EncodedKey {
+    pub(crate) fn from_record(bytes: &[u8]) -> Result<Self, crate::api::EngineError> {
+        if bytes.first() != Some(&1) {
+            return Err(crate::api::EngineError::Corruption {
+                reason: "invalid key encoding".into(),
+            });
+        }
+        Ok(Self(bytes.into()))
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
@@ -171,33 +180,72 @@ impl BoundKeys<'_> {
             .collect()
     }
 
+    /// Check declared access-path bounds before accepting a business write.
+    /// Temporary tuples are discarded; this builds no index or duplicate map.
+    pub(crate) fn check_secondary(&self) -> Result<(), KeyError> {
+        for row in 0..self.rows {
+            for tuple in self.keys.values().filter(|tuple| **tuple != self.primary) {
+                self.tuple(tuple, row)?;
+            }
+            self.tuple(&self.timeline, row)?;
+        }
+        Ok(())
+    }
+
     pub fn encode_row(&self, ordinal: u64) -> Result<RowKeys, KeyError> {
+        self.encode_row_bounded(ordinal, usize::MAX)
+    }
+
+    /// Bound aggregate row-key bytes before growing tuple buffers.
+    pub(crate) fn encode_row_bounded(
+        &self,
+        ordinal: u64,
+        mut remaining: usize,
+    ) -> Result<RowKeys, KeyError> {
         let row = usize::try_from(ordinal)
             .map_err(|_| KeyError::InvalidInput("row ordinal out of bounds"))?;
         if row >= self.rows {
             return Err(KeyError::InvalidInput("row ordinal out of bounds"));
         }
+        let mut encode = |slots: &[usize]| {
+            let key = self.tuple_limited(slots, row, self.max_bytes.min(remaining))?;
+            remaining -= key.as_bytes().len();
+            Ok::<_, KeyError>(key)
+        };
+        let primary = encode(&self.primary)?;
+        let named = self
+            .keys
+            .iter()
+            .map(|(id, slots)| Ok((*id, encode(slots)?)))
+            .collect::<Result<_, KeyError>>()?;
+        let fields = self
+            .bindings
+            .iter()
+            .enumerate()
+            .map(|(slot, (path, _))| Ok((path.clone(), encode(&[slot])?)))
+            .collect::<Result<_, KeyError>>()?;
+        let timeline = encode(&self.timeline)?;
         Ok(RowKeys {
-            primary: self.tuple(&self.primary, row)?,
-            named: self
-                .keys
-                .iter()
-                .map(|(id, tuple)| Ok((*id, self.tuple(tuple, row)?)))
-                .collect::<Result<_, KeyError>>()?,
-            fields: self
-                .bindings
-                .iter()
-                .enumerate()
-                .map(|(slot, (path, _))| Ok((path.clone(), self.tuple(&[slot], row)?)))
-                .collect::<Result<_, KeyError>>()?,
-            timeline: self.tuple(&self.timeline, row)?,
+            primary,
+            named,
+            fields,
+            timeline,
         })
     }
 
     fn tuple(&self, slots: &[usize], row: usize) -> Result<EncodedKey, KeyError> {
+        self.tuple_limited(slots, row, self.max_bytes)
+    }
+
+    fn tuple_limited(
+        &self,
+        slots: &[usize],
+        row: usize,
+        max: usize,
+    ) -> Result<EncodedKey, KeyError> {
         let mut out = KeyBytes {
             bytes: Vec::new(),
-            max: self.max_bytes,
+            max,
         };
         out.write(&[1])?;
         for slot in slots {

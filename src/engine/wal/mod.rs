@@ -2,7 +2,8 @@
 //!
 //! Records preserve decided operations, original results, and owned Arrow data.
 //! Receipts describe WAL durability. Recovery baselines identify the checkpoint
-//! prefix that replay must skip. Scheduling belongs to the caller.
+//! prefix that replay must skip. [`WalExecutor`] provides bounded CPU work and
+//! one physical write slot. The caller retains business commit and I ownership.
 //!
 //! Public fields carry decided values. Construction does not validate them.
 //! Append and recovery must check the documented invariants.
@@ -52,8 +53,13 @@
 mod backend;
 mod codec;
 mod error;
+mod executor;
+mod filesystem;
+mod measure;
 mod storage;
 mod store;
+pub use executor::{AppendTicket, ExecutionError, MeasuredReceipt, WalExecutor};
+pub use measure::AppendTimings;
 
 #[cfg(test)]
 mod ordered_tests;
@@ -270,3 +276,17 @@ pub struct PurgeReport {
     /// Observed physical byte count after purge. It is not a quota refund receipt.
     pub observed_bytes_after: u64,
 }
+
+/// Read-only durable mapping metadata for startup authority checks.
+#[derive(Clone, Debug)]
+pub struct WalHistory {
+    pub identity: LogIdentity,
+    pub initial_schema: SchemaDefinition,
+    pub last_revision: u64,
+    pub reclaimed_through: u64,
+    /// Permanent identity tombstone; new histories cannot reuse it.
+    pub retired: bool,
+}
+
+mod prepared;
+pub(crate) use prepared::{EncodedPut, PutPayload};

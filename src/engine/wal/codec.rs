@@ -469,6 +469,45 @@ pub(super) struct PreparedData {
 }
 
 impl PreparedData {
+    pub(super) fn size_hint(&self) -> Result<u64, WalError> {
+        struct Counter(u64);
+        impl Write for Counter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0 = self.0.saturating_add(bytes.len() as u64);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let input = &self.input;
+        let result = OperationResult {
+            status: OperationStatus::Succeeded,
+            revision: u64::MAX,
+            observed_checkpoint: 0,
+            affected_rows: input.mutations.len() as u64,
+        };
+        let metadata = DataMetadataRef {
+            table_id: &input.identity.table_id,
+            history_epoch: &input.identity.history_epoch,
+            revision: result.revision,
+            schema_version: input.schema_version,
+            operation_id: &input.operation_id,
+            request_digest: Hex(&input.request_digest),
+            result: &result,
+            mutations: MutationSequence(&input.mutations),
+            payload_rows: input.payload.as_ref().map_or(0, |b| b.num_rows() as u64),
+        };
+        let mut count = Counter(28 + self.ipc.len() as u64);
+        serde_json::to_writer(&mut count, &metadata).map_err(|_| invalid("metadata size hint"))?;
+        Ok(count.0)
+    }
+
+    pub(super) fn ipc_bytes(&self) -> usize {
+        self.ipc.len()
+    }
+
     pub(super) fn new(input: DataInput, config: &WalConfig) -> Result<Self, WalError> {
         Self::with_version(input, config, EnvelopeVersion::OrderedMutations)
     }
@@ -528,9 +567,9 @@ impl PreparedData {
         })
     }
 
-    /// Bind the original decision and finalize exactly once, without new IPC work.
-    pub(super) fn finalize(self, result: OperationResult) -> Result<Vec<u8>, WalError> {
-        let input = self.input;
+    /// Bind a decision without new IPC work. A deferred FIFO suffix can be rebound.
+    pub(super) fn finalize(&self, result: OperationResult) -> Result<Vec<u8>, WalError> {
+        let input = &self.input;
         validate_result(
             result.revision,
             &result,
@@ -552,26 +591,72 @@ impl PreparedData {
         let available = body_limit(&self.config)?
             .checked_sub(self.ipc.len() as u64)
             .ok_or_else(|| invalid("prepared IPC exceeds record limit"))?;
-        let metadata = json(&metadata, available).map_err(|error| match error {
-            WalError::ResourceExhausted {
-                resource: "record bytes",
-                requested,
-                ..
-            } => WalError::ResourceExhausted {
-                resource: "record bytes",
-                requested: requested.saturating_add(28 + self.ipc.len() as u64),
+        // Serialize directly into the final envelope. The wire bytes stay the
+        // same, but no temporary JSON Vec or metadata-to-envelope copy exists.
+        let mut output = Bounded::new(24 + available);
+        // Reserve from the known IPC and a conservative JSON size estimate.
+        // Exact byte/decode limits still apply; this is only an allocation hint.
+        let names = input
+            .identity
+            .table_id
+            .len()
+            .saturating_add(input.identity.history_epoch.len())
+            .saturating_add(input.operation_id.len()) as u64;
+        let reserve = input
+            .mutations
+            .iter()
+            .fold(
+                28_u64
+                    .saturating_add(self.ipc.len() as u64)
+                    .saturating_add(512)
+                    .saturating_add(names.saturating_mul(6)),
+                |size, mutation| {
+                    size.saturating_add(100)
+                        .saturating_add((mutation.primary_key.len() as u64).saturating_mul(2))
+                },
+            )
+            .min(self.config.max_record_bytes);
+        output
+            .bytes
+            .try_reserve_exact(reserve as usize)
+            .map_err(|_| WalError::ResourceExhausted {
+                resource: "envelope allocation",
+                requested: reserve,
                 limit: self.config.max_record_bytes,
-            },
-            other => other,
-        })?;
-        let total = 28u64 + metadata.len() as u64 + self.ipc.len() as u64;
+            })?;
+        output.bytes.resize(24, 0);
+        let encoded = serde_json::to_writer(&mut output, &metadata);
+        if output.exceeded {
+            return Err(WalError::ResourceExhausted {
+                resource: "record bytes",
+                requested: self.config.max_record_bytes.saturating_add(1),
+                limit: self.config.max_record_bytes,
+            });
+        }
+        encoded.map_err(|_| invalid("cannot encode record metadata"))?;
+        let metadata_len = output.bytes.len() - 24;
+
+        let total = 28u64 + metadata_len as u64 + self.ipc.len() as u64;
         if input.payload.is_some() {
             let decode_work = total
                 .checked_add(self.ipc_decode_work)
                 .ok_or_else(|| invalid("decode size overflow"))?;
             limit("decode bytes", decode_work, self.config.max_decode_bytes)?;
         }
-        envelope(self.version, 1, &metadata, &self.ipc, &self.config)
+        let total = u32::try_from(total).map_err(|_| invalid("envelope size overflow"))?;
+        let bytes = &mut output.bytes;
+        bytes[..8].copy_from_slice(b"KIVOWAL1");
+        bytes[8..10].copy_from_slice(&(self.version as u16).to_le_bytes());
+        bytes[10..12].copy_from_slice(&1_u16.to_le_bytes());
+        bytes[12..16].copy_from_slice(&total.to_le_bytes());
+        bytes[16..20].copy_from_slice(&(metadata_len as u32).to_le_bytes());
+        bytes[20..24].copy_from_slice(&(self.ipc.len() as u32).to_le_bytes());
+        bytes
+            .try_reserve_exact(self.ipc.len() + 4)
+            .map_err(|_| invalid("cannot reserve envelope memory"))?;
+        bytes.extend_from_slice(&self.ipc);
+        bytes.extend_from_slice(&crc32c::crc32c(bytes).to_le_bytes());
+        Ok(output.bytes)
     }
 }
 

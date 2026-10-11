@@ -10,3 +10,6 @@ pub use vortex_file::{StorageError, VortexCodec};
 
 #[cfg(test)]
 mod tests;
+
+mod ownership;
+pub(crate) use ownership::retain_reservation;

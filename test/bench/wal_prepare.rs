@@ -16,6 +16,33 @@ use sha2::{Digest, Sha256};
 #[path = "../../src/engine/wal/codec.rs"]
 mod codec;
 
+mod allocation;
+#[global_allocator]
+static ALLOCATOR: allocation::CountingAllocator = allocation::CountingAllocator;
+#[allow(
+    renamed_and_removed_lints,
+    unused_parens,
+    mismatched_lifetime_syntaxes,
+    clippy::all
+)]
+mod generated {
+    include!(concat!(env!("OUT_DIR"), "/mod.rs"));
+}
+struct Entries;
+impl raft_engine::MessageExt for Entries {
+    type Entry = generated::entry::KivoWalEntry;
+
+    fn index(entry: &Self::Entry) -> u64 {
+        entry.index
+    }
+}
+fn allocations(workload: Workload, phase: &str, c: allocation::Counts) {
+    println!(
+        "allocations,{},{phase},{},{},{},{}",
+        workload.name, c.calls, c.bytes, c.reallocations, c.moved_bytes
+    );
+}
+
 const WARMUP: usize = 8;
 const SAMPLES: usize = 64;
 
@@ -139,11 +166,15 @@ fn profile_codec(workload: Workload) -> Result<(), BenchError> {
     for sample in 0..WARMUP + SAMPLES {
         // Fixture allocation and cloning are outside the phase measurements.
         let (input, decision) = split(fixture.clone(), identity(workload))?;
+        allocation::start();
         let start = Instant::now();
         let prepared = codec::PreparedData::new(input, &config)?;
+        let prepare_alloc = allocation::stop();
+        allocation::start();
         let prepared_at = Instant::now();
         let encoded = prepared.finalize(decision)?;
         let done = Instant::now();
+        let finalize_alloc = allocation::stop();
         if sample >= WARMUP {
             prepare.push(prepared_at - start);
             finalize.push(done - prepared_at);
@@ -159,6 +190,31 @@ fn profile_codec(workload: Workload) -> Result<(), BenchError> {
                 encoded.len()
             );
             println!("sha256,{},{:x}", workload.name, Sha256::digest(&encoded));
+            allocations(workload, "prepare", prepare_alloc);
+            allocations(workload, "finalize", finalize_alloc);
+            let mut entry = generated::entry::KivoWalEntry::new();
+            entry.index = 1;
+            entry.record = encoded.clone();
+            allocation::start();
+            let start = Instant::now();
+            let mut batch = raft_engine::LogBatch::default();
+            batch.add_entries::<Entries>(1, &[entry])?;
+            let elapsed = start.elapsed();
+            let framing_alloc = allocation::stop();
+            allocations(workload, "entry_framing", framing_alloc);
+            println!(
+                "framing,{},{:.3},{}",
+                workload.name,
+                elapsed.as_secs_f64() * 1e6,
+                batch.approximate_size()
+            );
+            println!(
+                "copies,{},{},{},{}",
+                workload.name,
+                ipc as u64,
+                encoded.len(),
+                ipc as u64 + encoded.len() as u64
+            );
         }
         std::hint::black_box(encoded);
     }
@@ -261,5 +317,168 @@ fn main() -> Result<(), BenchError> {
     );
     profile_codec(SMALL)?;
     profile_codec(LARGE)?;
-    profile_store()
+    profile_store()?;
+    profile_executor()
+}
+
+fn profile_executor() -> Result<(), BenchError> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let directory = tempfile::tempdir()?;
+        let config = common::config::WalConfig {
+            dir: directory.path().join("wal").to_string_lossy().into_owned(),
+            max_buffer_bytes: 256 << 20,
+            ..Default::default()
+        };
+        let store = Arc::new(WalStore::initialize(config, "executor-profile".into())?);
+        for workload in [SMALL, LARGE] {
+            store.create_history(
+                identity(workload),
+                SchemaDefinition {
+                    format_version: 1,
+                    definition: serde_json::json!({"profile":workload.name}),
+                },
+            )?;
+        }
+        let executor = WalExecutor::new(store, &common::config::WriteConfig::default())?;
+        for workload in [SMALL, LARGE] {
+            executor_samples(executor.clone(), workload, 1, WARMUP, "warmup", None).await?;
+            executor_samples(
+                executor.clone(),
+                workload,
+                WARMUP as u64 + 1,
+                SAMPLES,
+                "serial",
+                None,
+            )
+            .await?;
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let small_executor = executor.clone();
+        let small_stop = stop.clone();
+        let small_barrier = barrier.clone();
+        let small = tokio::spawn(async move {
+            small_barrier.wait().await;
+            executor_samples(
+                small_executor,
+                SMALL,
+                (WARMUP + SAMPLES) as u64 + 1,
+                SAMPLES,
+                "mixed",
+                Some(small_stop),
+            )
+            .await
+        });
+        let large = tokio::spawn(async move {
+            barrier.wait().await;
+            let result = executor_samples(
+                executor.clone(),
+                LARGE,
+                (WARMUP + SAMPLES) as u64 + 1,
+                SAMPLES,
+                "mixed",
+                None,
+            )
+            .await;
+            stop.store(true, std::sync::atomic::Ordering::Release);
+            (executor, result)
+        });
+        small.await??;
+        let (executor, result) = large.await?;
+        result?;
+        executor
+            .close()
+            .await
+            .map_err(|e| -> BenchError { Box::new(std::io::Error::other(e.to_string())) })?;
+        Ok(())
+    })
+}
+async fn executor_samples(
+    executor: WalExecutor,
+    workload: Workload,
+    first: u64,
+    count: usize,
+    mode: &'static str,
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<(), BenchError> {
+    let mut reports = Vec::with_capacity(count);
+    let mut end_to_end = Vec::with_capacity(count);
+    let fixture = record(workload)?;
+    let window = Instant::now();
+    let mut revision = first;
+    while end_to_end.len() < count
+        || stop
+            .as_ref()
+            .is_some_and(|s| !s.load(std::sync::atomic::Ordering::Acquire))
+    {
+        if end_to_end.len() >= 65536 || window.elapsed() > Duration::from_secs(10) {
+            return Err("mixed measurement exceeded its bounded window".into());
+        }
+        let mut record = fixture.clone();
+        record.revision = revision;
+        if let RecordBody::Data {
+            operation_id,
+            result,
+            ..
+        } = &mut record.body
+        {
+            *operation_id = format!("profile-{revision}");
+            result.revision = revision;
+        }
+        let start = Instant::now();
+        let result = executor
+            .submit(AppendGroup {
+                identity: identity(workload),
+                records: vec![record],
+            })?
+            .wait()
+            .await?;
+        end_to_end.push(start.elapsed());
+        reports.push(result);
+        revision += 1;
+    }
+    let count = reports.len();
+    let elapsed = window.elapsed().as_secs_f64();
+    if mode == "warmup" {
+        return Ok(());
+    }
+    println!(
+        "window,{},{mode},requests={count},seconds={elapsed:.6},requests_per_second={:.1}",
+        workload.name,
+        count as f64 / elapsed
+    );
+    report(workload, &format!("executor_{mode}_total"), &mut end_to_end);
+    type Phase = (&'static str, fn(&AppendTimings) -> Duration);
+    let phases: [Phase; 10] = [
+        ("prepare_queue", |t| t.prepare_queue),
+        ("prepare", |t| t.prepare),
+        ("finalize_queue", |t| t.finalize_queue),
+        ("finalize", |t| t.finalize),
+        ("dispatch_queue", |t| t.dispatch_queue),
+        ("lease", |t| t.lease_wait),
+        ("framing", |t| t.framing),
+        ("backend", |t| t.backend),
+        ("file_write", |t| t.file_write),
+        ("sync", |t| t.sync),
+    ];
+    for (name, phase) in phases {
+        let mut samples = reports
+            .iter()
+            .map(|r| phase(&r.timings))
+            .collect::<Vec<_>>();
+        report(workload, &format!("executor_{mode}_{name}"), &mut samples);
+    }
+    let written: u64 = reports.iter().map(|r| r.timings.written_bytes).sum();
+    let logical: u64 = reports.iter().map(|r| r.receipt.encoded_bytes).sum();
+    let copies: u64 = reports.iter().map(|r| r.timings.entry_copy_bytes).sum();
+    let syncs: u64 = reports.iter().map(|r| r.timings.sync_calls).sum();
+    println!(
+        "executor_bytes,{},{mode},groups={count},records_per_group=1,logical={logical},entry_copies={copies},written={written},syncs={syncs}",
+        workload.name
+    );
+    Ok(())
 }
