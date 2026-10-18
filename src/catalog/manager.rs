@@ -718,7 +718,10 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
             .await;
             match result {
                 Ok(id) => return self.install(id.version).await,
-                Err(ObjectError::OutcomeUnknown(_)) => {
+                Err(
+                    ObjectError::OutcomeUnknown(_)
+                    | ObjectError::Unclassified { writing: true, .. },
+                ) => {
                     if let Some(p) = &mut self.pending {
                         p.uncertain = true;
                     }
@@ -843,9 +846,9 @@ fn rejected(receipt: &DdlReceipt) -> RejectedDdl {
 fn before_publication(error: CatalogError) -> CatalogError {
     match error {
         CatalogError::OutcomeUnknown { .. }
-        | CatalogError::Object(ObjectError::OutcomeUnknown(_)) => {
-            CatalogError::PreparationUncertain(error.to_string())
-        }
+        | CatalogError::Object(
+            ObjectError::OutcomeUnknown(_) | ObjectError::Unclassified { writing: true, .. },
+        ) => CatalogError::PreparationUncertain(error.to_string()),
         other => other,
     }
 }

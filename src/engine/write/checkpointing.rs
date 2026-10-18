@@ -14,6 +14,11 @@ use crate::checkpoint::{self, LocalReady, Utilization};
 #[derive(Clone, Debug)]
 pub struct CheckpointSample {
     pub phase: CheckpointPhase,
+    pub last_remote_error: Option<EngineError>,
+    pub builds: u64,
+    pub local_read_bytes: u64,
+    pub cleaned_bytes: u64,
+    pub upload_attempt_bytes: u64,
     pub build_queue: std::time::Duration,
     pub upload_cpu_queue: std::time::Duration,
     pub prepare_install_cpu_queue: std::time::Duration,
@@ -49,11 +54,22 @@ impl CheckpointTicket {
     }
 }
 pub(super) struct State {
+    pub(super) last_remote_error: Option<EngineError>,
+    pub(super) builds: u64,
+    pub(super) local_read_bytes: u64,
+    pub(super) cleaned_bytes: u64,
+    pub(super) upload_attempt_bytes: u64,
+    pub(super) round_deadline: Option<tokio::time::Instant>,
     pub(super) queued_at: Option<std::time::Instant>,
     pub(super) build_queue: std::time::Duration,
     pub(super) upload_cpu_queue: std::time::Duration,
     pub(super) prepare_install_cpu_queue: std::time::Duration,
     pub(super) used: bool,
+    pub(super) upload_diagnostic: Option<super::publication::OrphanDiagnostic>,
+    pub(super) last_orphan: Option<super::publication::OrphanDiagnostic>,
+    pub(super) orphan_rounds: u64,
+    pub(super) possible_orphan_bytes: u64,
+    pub(super) cas_may_have_started: bool,
     pub(super) paused_at: Option<std::time::Instant>,
     pub(super) started: Option<std::time::Instant>,
     pub(super) attempts: u64,
@@ -77,11 +93,22 @@ pub(super) struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            last_remote_error: None,
+            builds: 0,
+            local_read_bytes: 0,
+            cleaned_bytes: 0,
+            upload_attempt_bytes: 0,
+            round_deadline: None,
             queued_at: None,
             build_queue: std::time::Duration::ZERO,
             upload_cpu_queue: std::time::Duration::ZERO,
             prepare_install_cpu_queue: std::time::Duration::ZERO,
             used: false,
+            upload_diagnostic: None,
+            last_orphan: None,
+            orphan_rounds: 0,
+            possible_orphan_bytes: 0,
+            cas_may_have_started: false,
             started: None,
             paused_at: None,
             attempts: 0,
@@ -198,6 +225,9 @@ impl WriteTable {
             })));
             return Ok(ticket);
         }
+        state.round_deadline = Some(
+            tokio::time::Instant::now() + self.inner.service.config.checkpoint.retry_round_timeout,
+        );
         state.queued_at = Some(std::time::Instant::now());
         state.phase = CheckpointPhase::Build;
         state.input = Some(input);
@@ -215,6 +245,11 @@ impl WriteTable {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         CheckpointSample {
+            last_remote_error: state.last_remote_error.clone(),
+            builds: state.builds,
+            local_read_bytes: state.local_read_bytes,
+            cleaned_bytes: state.cleaned_bytes,
+            upload_attempt_bytes: state.upload_attempt_bytes,
             phase: state.phase,
             build_queue: state.build_queue,
             upload_cpu_queue: state.upload_cpu_queue,
@@ -244,6 +279,7 @@ impl WriteTable {
     /// Discard only a completed local proposal. A failed cleanup keeps its
     /// reservation and visible debt. This never permits WAL reclamation.
     pub async fn discard_local_checkpoint(&self) -> Result<(), EngineError> {
+        let mut idle = self.inner.checkpoint_idle.subscribe();
         let task = {
             let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
             if gate.dropped {
@@ -257,11 +293,36 @@ impl WriteTable {
             if gate.closed {
                 return Err(EngineError::Closed);
             }
-            let directory = begin_cleanup(&self.inner)?;
-            let owner = self.inner.clone();
-            tokio::spawn(async move { finish_cleanup(&owner, directory).await })
+            match begin_cleanup(&self.inner) {
+                Ok(directory) => {
+                    let owner = self.inner.clone();
+                    Some(tokio::spawn(async move {
+                        finish_cleanup(&owner, directory).await
+                    }))
+                }
+                Err(EngineError::ResourceExhausted {
+                    resource: "checkpoint cleanup in progress",
+                }) => None,
+                Err(e) => return Err(e),
+            }
         };
-        task.await.map_err(checkpoint::io)?
+        if let Some(task) = task {
+            return task.await.map_err(checkpoint::worker_error)?;
+        }
+        loop {
+            idle.borrow_and_update();
+            {
+                let s = self
+                    .inner
+                    .checkpoint
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !s.cleaning {
+                    return s.cleanup_failure.clone().map_or(Ok(()), Err);
+                }
+            }
+            idle.changed().await.map_err(checkpoint::worker_error)?;
+        }
     }
 }
 impl Scheduler {
@@ -338,6 +399,7 @@ async fn turn(table: &Arc<Table>, input: checkpoint::build::Input, permit: Owned
         .expect("checkpoint CPU pool open");
     {
         let mut state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+        state.builds += 1;
         if let Some(queued) = state.queued_at.take() {
             state.build_queue += queued.elapsed();
         }
@@ -369,7 +431,7 @@ async fn turn(table: &Arc<Table>, input: checkpoint::build::Input, permit: Owned
             state.completion.send_replace(Some(Err(failure.error)));
         }
         Err(e) => {
-            let error = checkpoint::io(format!("checkpoint worker lost: {e}"));
+            let error = checkpoint::worker_error(format!("checkpoint worker lost: {e}"));
             state.phase = CheckpointPhase::Idle;
             state.failure = Some(error.clone());
             state.completion.send_replace(Some(Err(error)));
@@ -390,7 +452,12 @@ fn begin_cleanup(table: &Table) -> Result<Option<checkpoint::build::Directory>, 
             publication_id: pending.id.clone(),
         });
     }
-    if state.active || state.input.is_some() || state.cleaning {
+    if state.cleaning {
+        return Err(EngineError::ResourceExhausted {
+            resource: "checkpoint cleanup in progress",
+        });
+    }
+    if state.active || state.input.is_some() {
         return Err(EngineError::ResourceExhausted {
             resource: "checkpoint work in progress",
         });
@@ -407,6 +474,7 @@ async fn finish_cleanup(
     table: &Arc<Table>,
     mut directory: Option<checkpoint::build::Directory>,
 ) -> Result<(), EngineError> {
+    let cleanup_bytes = directory.as_ref().map_or(0, |d| d.bytes);
     let result = tokio::task::spawn_blocking(move || {
         let outcome = directory.as_mut().map_or(Ok(()), |d| d.cleanup());
         (outcome, directory)
@@ -423,11 +491,12 @@ async fn finish_cleanup(
         }
         Err(e) => {
             table.service.mark_failed();
-            Err(checkpoint::io(e))
+            Err(checkpoint::worker_error(e))
         }
     };
     state.cleanup_failure = outcome.as_ref().err().cloned();
     if outcome.is_ok() {
+        state.cleaned_bytes = state.cleaned_bytes.saturating_add(cleanup_bytes);
         state.phase = CheckpointPhase::Idle;
         state.used = false;
         state.started = None;

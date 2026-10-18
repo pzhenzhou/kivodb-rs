@@ -193,7 +193,7 @@ async fn automatic_byte_and_interval_triggers_progress_and_manual_requests_coale
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn automatic_retry_budget_stops_and_explicit_request_can_resume() {
+async fn resident_quota_waits_and_release_recovers_without_manual_request() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = configured(&dir);
     c.checkpoint.retry_interval = Duration::from_millis(20);
@@ -208,7 +208,10 @@ async fn automatic_retry_budget_stops_and_explicit_request_can_resume() {
         .unwrap();
     let put = t.put(batch(vec![1])).await.unwrap();
     t.request_maintenance().unwrap();
-    until(|| t.maintenance_sample().retry_exhausted).await;
+    until(|| {
+        t.maintenance_sample().checkpoint_retry.class == Some(crate::api::RetryClass::Capacity)
+    })
+    .await;
     let before = t.checkpoint_sample().manifest.map(|m| m.publication);
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(
@@ -218,8 +221,8 @@ async fn automatic_retry_budget_stops_and_explicit_request_can_resume() {
     assert!(t.await_checkpoint(put.revision()).await.is_err());
     assert_eq!(t.progress().unwrap().ingested().revision, 1);
     drop(all);
-    checkpoint(t).await;
-    assert_eq!(t.progress().unwrap().checkpoint().revision, 1);
+    until(|| t.progress().unwrap().checkpoint().revision == 1).await;
+    assert!(t.maintenance_sample().checkpoint_retry.failure.is_none());
     close(&service, &tables).await;
 }
 
@@ -412,7 +415,7 @@ async fn unresolved_automatic_publication_releases_workers_and_keeps_original_ow
     .unwrap()
     .unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
-    assert_eq!(memory.attempts.lock().unwrap().len(), attempts);
+    assert!(memory.attempts.lock().unwrap().len() >= attempts);
     assert_eq!(
         tables[0].checkpoint_sample().publication_id.as_deref(),
         Some(id.as_str())
@@ -423,12 +426,7 @@ async fn unresolved_automatic_publication_releases_workers_and_keeps_original_ow
         Err(EngineError::PublicationUnknown { .. })
     ));
     memory.mode.store(0, Ordering::Release);
-    tables[0]
-        .resume_publication(&id)
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
+    until(|| tables[0].progress().unwrap().checkpoint().revision == 1).await;
     close(&service, &tables).await;
 }
 
@@ -536,4 +534,66 @@ async fn profile_admission_result_history() {
         drop(gate);
     }
     close(&service, &tables).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_rounds_recover_and_terminal_sources_stay_stopped() {
+    use crate::api::{RemotePhase, RetryClass};
+    use crate::object_store::ObjectError;
+    for terminal in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = configured(&dir);
+        c.checkpoint.retry_interval = Duration::from_millis(10);
+        c.checkpoint.retry_backoff_max = Duration::from_millis(50);
+        let (_, service, tables) = fixture(&c, &["rounds"]).await;
+        let t = &tables[0];
+        let memory = bind(t, &c).await;
+        *memory.upload_failure.lock().unwrap() = Some(if terminal {
+            ObjectError::Authorization("denied".into())
+        } else {
+            ObjectError::OutcomeUnknown("lost upload".into())
+        });
+        let put = t.put(batch(vec![1, 2, 3])).await.unwrap();
+        t.await_queryable(put.revision()).await.unwrap();
+        let old = t.read_view().unwrap();
+        t.request_maintenance().unwrap();
+        until(|| t.maintenance_sample().checkpoint_retry.rounds >= if terminal { 1 } else { 2 })
+            .await;
+        let sample = t.maintenance_sample();
+        assert_eq!(
+            sample.checkpoint_retry.class,
+            Some(if terminal {
+                RetryClass::Terminal
+            } else {
+                RetryClass::Transient
+            })
+        );
+        assert!(matches!(
+            sample.checkpoint_retry.failure,
+            Some(EngineError::RemotePublication {
+                phase: RemotePhase::Artifact,
+                cas_may_have_started: false,
+                ..
+            })
+        ));
+        assert!(memory.attempts.lock().unwrap().is_empty());
+        assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
+        let orphan = sample.last_orphan.unwrap();
+        assert_eq!(orphan.attempted_objects, 1);
+        assert!(orphan.possible_bytes > 0);
+        assert_eq!(orphan.outcome_unknown, !terminal);
+        *memory.upload_failure.lock().unwrap() = None;
+        if terminal {
+            // Even explicit request cannot clear authorization/integrity failures.
+            t.request_maintenance().unwrap();
+            let turns = t.maintenance_sample().turns;
+            until(|| t.maintenance_sample().turns >= turns + 4).await;
+            assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
+        } else {
+            until(|| t.progress().unwrap().checkpoint().revision == 1).await;
+            assert!(t.maintenance_sample().checkpoint_retry.failure.is_none());
+        }
+        assert_eq!(old.tail().records().count(), 1);
+        close(&service, &tables).await;
+    }
 }

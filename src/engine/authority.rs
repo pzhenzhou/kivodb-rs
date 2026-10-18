@@ -137,7 +137,9 @@ pub(crate) async fn restore<O: MetadataObjects>(
         {
             Ok(id) => Some(id.version),
             Err(ObjectError::PreconditionFailed) => None,
-            Err(ObjectError::OutcomeUnknown(_)) => io::read(
+            Err(
+                ObjectError::OutcomeUnknown(_) | ObjectError::Unclassified { writing: true, .. },
+            ) => io::read(
                 objects,
                 ReadTarget::Latest(current_key(def.identity())?),
                 64 << 10,

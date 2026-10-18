@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tokio::sync::watch;
 
 use super::{ReadView, Table, WriteTable};
-use crate::api::{CheckpointPhase, EngineError, RevisionToken};
+use crate::api::{CheckpointPhase, EngineError, RemotePhase, RevisionToken};
 use crate::authority::{Current, Head};
 use crate::catalog::persistence::{self as io, Limits};
 use crate::catalog::{CatalogError, MetadataObjects};
@@ -68,6 +68,17 @@ pub(super) struct RemoteManifest {
     proposal: Manifest,
     objects: Vec<ObjectIdentity>,
 }
+/// Bounded latest completed pre-CAS round; these objects are possible orphans.
+#[derive(Clone, Debug)]
+pub struct OrphanDiagnostic {
+    pub identity: crate::api::LogIdentity,
+    pub publication_id: String,
+    pub prefix: String,
+    pub attempted_objects: usize,
+    pub possible_bytes: u64,
+    pub last_key: String,
+    pub outcome_unknown: bool,
+}
 pub(super) struct Pending {
     pub id: String,
     original: Head,
@@ -75,6 +86,13 @@ pub(super) struct Pending {
     bytes: ObjectBytes,
     prepared: Arc<ReadView>,
     pause: String,
+    fence: std::sync::Mutex<Option<FenceAttempt>>,
+}
+#[derive(Clone)]
+struct FenceAttempt {
+    current: Current,
+    bytes: ObjectBytes,
+    version: ObjectVersion,
 }
 /// Dropping this observer cannot stop upload, resolution, or installation.
 #[derive(Clone)]
@@ -157,8 +175,16 @@ impl WriteTable {
         let manifest = bundle.manifest.clone();
         let path = bundle.directory.path.clone();
         let id = manifest.publication.clone();
+        if s.round_deadline
+            .is_some_and(|d| tokio::time::Instant::now() >= d)
+        {
+            let e = EngineError::MaintenanceDeadline { phase: "upload" };
+            s.failure = Some(e.clone());
+            return Err(e);
+        }
         s.active = true;
         s.used = true;
+        s.cas_may_have_started = false;
         s.started = Some(std::time::Instant::now());
         s.attempts = 0;
         s.phase = CheckpointPhase::Upload;
@@ -187,9 +213,11 @@ impl WriteTable {
         self.resume(publication_id, false)
     }
 
-    /// Fence the observed CURRENT before deciding this retained proposal. A
-    /// confirmed fence makes delayed original CAS attempts obsolete. This is a
-    /// recovery entry for this live history, not general nonempty-base startup.
+    /// Resolve the retained proposal, then conditionally fence only its exact
+    /// original parent. Automatic maintenance uses this same live-history owner.
+    /// Concurrent calls join the active round and cannot reset its budget.
+    /// A confirmed fence excludes delayed CAS attempts; it does not advance C.
+    /// This is not general nonempty-base startup or permission to retry Put.
     pub fn recover_publication(
         &self,
         publication_id: &str,
@@ -198,6 +226,14 @@ impl WriteTable {
     }
 
     fn resume(&self, id: &str, fence: bool) -> Result<PublicationTicket, EngineError> {
+        if self
+            .inner
+            .service
+            .failed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(super::failed());
+        }
         let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
         if gate.dropped {
             return Err(EngineError::Dropped);
@@ -228,7 +264,13 @@ impl WriteTable {
                 completion: s.published.subscribe(),
             });
         }
+        if let Some(e) = &s.blocked
+            && !matches!(e, EngineError::PublicationUnknown { .. })
+        {
+            return Err(e.clone());
+        }
         let remote = s.remote.clone().ok_or_else(super::failed)?;
+        s.attempts = 0;
         s.active = true;
         s.phase = CheckpointPhase::Resolve;
         s.published = watch::channel(None).0;
@@ -245,7 +287,16 @@ impl WriteTable {
                 if fence {
                     fenced(&table, &remote, pending).await
                 } else {
-                    resolve(&table, &remote, pending, true).await
+                    resolve(
+                        &table,
+                        &remote,
+                        pending,
+                        true,
+                        tokio::time::Instant::now()
+                            + table.service.config.checkpoint.retry_round_timeout,
+                        table.service.config.checkpoint.retry_attempts,
+                    )
+                    .await
                 }
             });
         Ok(ticket)
@@ -283,13 +334,50 @@ fn block(table: &Table, e: EngineError) {
 fn finish(table: &Arc<Table>, result: Result<RevisionToken, EngineError>) {
     let mut s = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
     s.active = false;
-    s.failure = result.as_ref().err().cloned();
+    let mut diagnostic = None;
+    if result.is_err() && !s.cas_may_have_started {
+        if let Some(mut orphan) = s.upload_diagnostic.take() {
+            orphan.outcome_unknown = matches!(
+                &result,
+                Err(EngineError::RemotePublication {
+                    source: ObjectError::OutcomeUnknown(_)
+                        | ObjectError::Unclassified { writing: true, .. },
+                    ..
+                })
+            );
+            s.orphan_rounds = s.orphan_rounds.saturating_add(1);
+            s.possible_orphan_bytes = s
+                .possible_orphan_bytes
+                .saturating_add(orphan.possible_bytes);
+            diagnostic = Some((orphan.clone(), s.last_orphan.is_some()));
+            s.last_orphan = Some(orphan);
+        }
+    } else {
+        s.upload_diagnostic = None;
+    }
+    let pending = s.pending.is_some();
+    let attempts = s.attempts as usize;
+    let failure = result.as_ref().err().cloned();
+    s.failure = if failure
+        .as_ref()
+        .is_some_and(|e| e.retry_class() == crate::api::RetryClass::Lifecycle)
+    {
+        s.pending.as_ref().map(|p| unknown(table, &p.id))
+    } else {
+        failure.clone()
+    };
     if s.pending.is_none() && result.is_err() {
         s.phase = CheckpointPhase::LocalReady;
     }
+    super::maintenance::publication_finished(table, pending, failure, attempts);
     s.published.send_replace(Some(result));
     table.checkpoint_idle.send_replace(true);
     drop(s);
+    if let Some((orphan, evicted)) = diagnostic {
+        use std::io::Write;
+        let logged = writeln!(std::io::stderr(), "checkpoint_orphan history={:?} publication={} prefix={} last_key={} objects={} possible_bytes={} unknown={}", orphan.identity, orphan.publication_id, orphan.prefix, orphan.last_key, orphan.attempted_objects, orphan.possible_bytes, orphan.outcome_unknown).is_ok();
+        crate::common::metrics::orphan_round(orphan.possible_bytes, evicted, logged);
+    }
     table.index_changed.send_modify(|n| *n = n.wrapping_add(1));
 }
 fn base_admission(table: &Table) -> Result<Arc<tokio::sync::OwnedSemaphorePermit>, EngineError> {
@@ -331,6 +419,15 @@ async fn start(
     }
     hook(table, CheckpointPhase::Upload).await;
     let c = table.service.config.checkpoint.clone();
+    let mut limits = remote.limits.clone();
+    limits.objects.resolution_attempts = 1;
+    let upload_deadline = table
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .round_deadline
+        .unwrap_or_else(|| tokio::time::Instant::now() + c.retry_round_timeout);
+    let mut remaining = c.retry_attempts;
     let admission = base_admission(table)?;
     // Reserve resident handoff before taking the Q pause. Old views retain their
     // own reservation; failure cannot revoke them to make space.
@@ -348,8 +445,21 @@ async fn start(
         "rust-v1/tables/{}/{}/artifacts/{}",
         manifest.history.table_id, manifest.history.history_epoch, manifest.publication
     );
+    table
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .upload_diagnostic = Some(OrphanDiagnostic {
+        identity: manifest.history.clone(),
+        publication_id: manifest.publication.clone(),
+        prefix: prefix.clone(),
+        attempted_objects: 0,
+        possible_bytes: 0,
+        last_key: String::new(),
+        outcome_unknown: false,
+    });
     let mut objects = Vec::with_capacity(manifest.artifacts.len());
-    let upload_deadline = remote.limits.deadline();
+
     for a in &manifest.artifacts {
         let permit = cpu(table).await?;
         let file = path.join(&a.name);
@@ -365,11 +475,25 @@ async fn start(
         })
         .await
         .map_err(error)??;
+        table
+            .checkpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .local_read_bytes += bytes.len() as u64;
         let key = ObjectKey::new(format!("{prefix}/{}", a.name)).map_err(error)?;
         objects.push(
-            io::immutable(remote, key, bytes, &remote.limits, upload_deadline)
-                .await
-                .map_err(remote_error)?,
+            upload(
+                table,
+                remote,
+                key,
+                bytes,
+                &limits,
+                upload_deadline,
+                &mut remaining,
+                RemotePhase::Artifact,
+                &manifest.publication,
+            )
+            .await?,
         );
     }
     let envelope = RemoteManifest {
@@ -392,15 +516,23 @@ async fn start(
     })
     .await
     .map_err(error)??;
-    let manifest_id = io::immutable(
+    let manifest_id = upload(
+        table,
         remote,
         crate::authority::manifest_key(&manifest.history, &manifest.publication).map_err(error)?,
         bytes,
-        &remote.limits,
+        &limits,
         upload_deadline,
+        &mut remaining,
+        RemotePhase::RemoteManifest,
+        &manifest.publication,
     )
-    .await
-    .map_err(remote_error)?;
+    .await?;
+    if tokio::time::Instant::now() >= upload_deadline {
+        return Err(EngineError::MaintenanceDeadline {
+            phase: "prepare install",
+        });
+    }
     phase(table, CheckpointPhase::PrepareInstall);
     let permit = cpu(table).await?;
     let config = c.clone();
@@ -471,6 +603,7 @@ async fn start(
         bytes,
         prepared,
         pause,
+        fence: std::sync::Mutex::new(None),
     });
     table
         .checkpoint
@@ -481,7 +614,7 @@ async fn start(
     hook(table, CheckpointPhase::Publish).await;
     #[cfg(test)]
     super::recovery_crashpoint("before_cas");
-    resolve(table, remote, pending, false).await
+    resolve(table, remote, pending, false, upload_deadline, remaining).await
 }
 async fn prepare(
     table: &Arc<Table>,
@@ -547,10 +680,13 @@ async fn resolve(
     remote: &Remote,
     pending: Arc<Pending>,
     mut uncertain: bool,
+    deadline: tokio::time::Instant,
+    attempts: usize,
 ) -> Result<RevisionToken, EngineError> {
-    let deadline = remote.limits.deadline();
+    let mut limits = remote.limits.clone();
+    limits.objects.resolution_attempts = 1;
     let key = crate::authority::current_key(&pending.current.history).map_err(error)?;
-    for _ in 0..remote.limits.objects.resolution_attempts {
+    for _ in 0..attempts {
         if tokio::time::Instant::now() >= deadline {
             break;
         }
@@ -559,16 +695,25 @@ async fn resolve(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .attempts += 1;
-        match io::put(
+        // Record before dispatch. A later phase or missing receipt cannot erase this fact.
+        table
+            .checkpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cas_may_have_started = true;
+        let outcome = io::put(
             remote,
             key.clone(),
             pending.bytes.clone(),
             WriteCondition::IfVersion(pending.original.version.clone()),
-            &remote.limits,
+            &limits,
             deadline,
         )
-        .await
-        {
+        .await;
+        if let Err(source) = &outcome {
+            remember_current_error(table, &pending, &key, source.clone());
+        }
+        match outcome {
             Ok(identity) => {
                 return install(
                     table,
@@ -584,6 +729,11 @@ async fn resolve(
                 uncertain = true;
                 phase(table, CheckpointPhase::Resolve);
                 block(table, unknown(table, &pending.id));
+            }
+            Err(e @ ObjectError::Unclassified { writing: true, .. }) => {
+                let e = EngineError::Object(e);
+                block(table, e.clone());
+                return Err(e);
             }
             Err(e) if !uncertain => {
                 let divergent = matches!(e, ObjectError::PreconditionFailed);
@@ -607,7 +757,7 @@ async fn resolve(
             remote,
             ReadTarget::Latest(key.clone()),
             64 << 10,
-            &remote.limits,
+            &limits,
             deadline,
         )
         .await
@@ -626,6 +776,26 @@ async fn resolve(
         // Old CURRENT and retry precondition failures prove nothing about the
         // original attempt. No new condition or proposal is constructed here.
     }
+    // Expiry before the first dispatch creates no uncertain remote effect.
+    // The retained flag also protects resumed rounds whose prior CAS is unknown.
+    let never_dispatched = !table
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .cas_may_have_started;
+    if !uncertain && never_dispatched {
+        let discarded = table
+            .checkpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .take();
+        unpause(table, &pending.pause);
+        drop(discarded);
+        return Err(EngineError::MaintenanceDeadline {
+            phase: "CURRENT CAS",
+        });
+    }
     let e = unknown(table, &pending.id);
     block(table, e.clone());
     phase(table, CheckpointPhase::Resolve);
@@ -636,76 +806,201 @@ async fn fenced(
     remote: &Remote,
     pending: Arc<Pending>,
 ) -> Result<RevisionToken, EngineError> {
-    let deadline = remote.limits.deadline();
+    let deadline =
+        tokio::time::Instant::now() + table.service.config.checkpoint.retry_round_timeout;
+    let mut limits = remote.limits.clone();
+    limits.objects.resolution_attempts = 1;
     let key = crate::authority::current_key(&pending.current.history).map_err(error)?;
-    for _ in 0..remote.limits.objects.resolution_attempts {
+    for _ in 0..table.service.config.checkpoint.retry_attempts {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        fence_owner(table, &pending)?;
+        table
+            .checkpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .attempts += 1;
+        // Non-fenced resolution is first, and uses the same round as the fence.
         let observed = match io::read(
             remote,
             ReadTarget::Latest(key.clone()),
             64 << 10,
-            &remote.limits,
+            &limits,
             deadline,
         )
         .await
         {
             Ok(o) => o,
-            Err(_) => continue,
+            Err(e) => {
+                let e = remote_error(e);
+                if !matches!(e.retry_class(), crate::api::RetryClass::Transient) {
+                    block(table, e.clone());
+                    return Err(e);
+                }
+                continue;
+            }
         };
-        let mut current: Current =
+        let current: Current =
             io::decode(observed.bytes.as_slice(), 64 << 10).map_err(remote_error)?;
-        let committed = same_pointer(&current, &pending.current);
-        if !committed && !same_pointer(&current, &pending.original.current) {
-            let e = error("divergent CURRENT requires database recovery");
+        if current.fence.is_empty() {
+            return Err(checkpoint::corrupt("empty CURRENT fence"));
+        }
+        if current == pending.current {
+            return install(
+                table,
+                &pending,
+                Head {
+                    current,
+                    version: observed.identity.version,
+                },
+            )
+            .await;
+        }
+        if !same_pointer(&current, &pending.original.current) {
+            let e = checkpoint::corrupt("divergent CURRENT requires database recovery");
             block(table, e.clone());
             return Err(e);
         }
-        current.fence = crate::common::identity::fresh_id();
-        let bytes = io::encode(&current, 64 << 10).map_err(remote_error)?;
-        let confirmed = match io::put(
+        let prior = pending
+            .fence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(attempt) = &prior
+            && observed.bytes.as_slice() == attempt.bytes.as_slice()
+        {
+            return excluded(
+                table,
+                &pending,
+                Head {
+                    current,
+                    version: observed.identity.version,
+                },
+            );
+        }
+        // The original parent is known and immutable. A different fence token
+        // that is not our retained attempt belongs to another authority owner.
+        if current != pending.original.current {
+            let e = checkpoint::corrupt("foreign fence requires database recovery");
+            block(table, e.clone());
+            return Err(e);
+        }
+        fence_owner(table, &pending)?;
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        let attempt = match prior {
+            Some(attempt) => attempt,
+            None => {
+                let mut current = current;
+                current.fence = crate::common::identity::fresh_id();
+                let attempt = FenceAttempt {
+                    bytes: io::encode(&current, 64 << 10).map_err(remote_error)?,
+                    current,
+                    version: observed.identity.version,
+                };
+                // Retain bytes and condition before dispatch, including lost responses.
+                *pending.fence.lock().unwrap_or_else(|e| e.into_inner()) = Some(attempt.clone());
+                attempt
+            }
+        };
+        match io::put(
             remote,
             key.clone(),
-            bytes.clone(),
-            WriteCondition::IfVersion(observed.identity.version),
-            &remote.limits,
+            attempt.bytes.clone(),
+            WriteCondition::IfVersion(attempt.version.clone()),
+            &limits,
             deadline,
         )
         .await
         {
-            Ok(id) => Some(id),
-            Err(ObjectError::OutcomeUnknown(_)) => io::read(
-                remote,
-                ReadTarget::Latest(key.clone()),
-                64 << 10,
-                &remote.limits,
-                deadline,
-            )
-            .await
-            .ok()
-            .filter(|o| o.bytes.as_slice() == bytes.as_slice())
-            .map(|o| o.identity),
-            Err(_) => None,
-        };
-        if let Some(id) = confirmed {
-            let head = Head {
-                current,
-                version: id.version,
-            };
-            if committed {
-                return install(table, &pending, head).await;
+            Ok(id) => {
+                return excluded(
+                    table,
+                    &pending,
+                    Head {
+                        current: attempt.current,
+                        version: id.version,
+                    },
+                );
             }
-            {
-                let mut s = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-                s.head = Some(head);
-                s.pending = None;
-                s.blocked = None;
+            Err(source @ (ObjectError::OutcomeUnknown(_) | ObjectError::PreconditionFailed)) => {
+                remember_current_error(table, &pending, &key, source);
             }
-            unpause(table, &pending.pause);
-            return Err(EngineError::Conflict {
-                reason: "fence confirmed original publication did not commit".into(),
-            });
+            Err(e) => {
+                let e = EngineError::Object(e);
+                block(table, e.clone());
+                return Err(e);
+            }
         }
     }
-    Err(unknown(table, &pending.id))
+    let e = unknown(table, &pending.id);
+    block(table, e.clone());
+    Err(e)
+}
+fn remember_current_error(table: &Table, pending: &Pending, key: &ObjectKey, source: ObjectError) {
+    table
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .last_remote_error = Some(EngineError::RemotePublication {
+        identity: Arc::new(pending.current.history.clone()),
+        publication_id: pending.id.clone(),
+        phase: RemotePhase::CurrentCas,
+        key: key.as_str().into(),
+        cas_may_have_started: true,
+        source,
+    });
+}
+fn fence_owner(table: &Table, pending: &Pending) -> Result<(), EngineError> {
+    if table
+        .service
+        .failed
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err(super::failed());
+    }
+    let gate = table.gate.lock().unwrap_or_else(|e| e.into_inner());
+    if gate.closed {
+        return Err(EngineError::Closed);
+    }
+    if gate.dropped {
+        return Err(EngineError::Dropped);
+    }
+    if let Some(operation) = &gate.drop_pending {
+        return Err(EngineError::DropPending {
+            operation: operation.clone(),
+        });
+    }
+    let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
+    if p.2.pause.as_ref() != Some(&pending.pause)
+        || p.2.view.base.as_ref() != Some(&pending.original.current.manifest)
+        || p.2.view.queryable != pending.prepared.queryable
+        || p.2.view.epoch.checked_add(1) != Some(pending.prepared.epoch)
+    {
+        return Err(checkpoint::corrupt(
+            "pending publication lost installation ownership",
+        ));
+    }
+    Ok(())
+}
+fn excluded(
+    table: &Arc<Table>,
+    pending: &Pending,
+    head: Head,
+) -> Result<RevisionToken, EngineError> {
+    fence_owner(table, pending)?;
+    {
+        let mut s = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+        s.head = Some(head);
+        s.pending = None;
+        s.blocked = None;
+    }
+    unpause(table, &pending.pause);
+    Err(EngineError::PublicationExcluded {
+        publication_id: pending.id.clone(),
+    })
 }
 fn same_pointer(a: &Current, b: &Current) -> bool {
     a.format == b.format
@@ -1003,6 +1298,13 @@ impl WriteTable {
 
 fn remote_error(e: CatalogError) -> EngineError {
     match e {
+        CatalogError::OutcomeUnknown { operation } => {
+            EngineError::Object(ObjectError::OutcomeUnknown(operation))
+        }
+        CatalogError::InvalidInput(reason) => EngineError::InvalidInput { reason },
+        CatalogError::Unsupported(_) => EngineError::Unsupported {
+            operation: "checkpoint remote metadata",
+        },
         CatalogError::Object(e) => EngineError::Object(e),
         CatalogError::Corruption(reason) => EngineError::Corruption { reason },
         CatalogError::Conflict(reason) => EngineError::Conflict { reason },
@@ -1053,4 +1355,78 @@ async fn cpu(table: &Table) -> Result<tokio::sync::OwnedSemaphorePermit, EngineE
         _ => {}
     }
     Ok(permit)
+}
+
+/// One owner shares a deadline and retry allowance across the immutable objects.
+#[allow(clippy::too_many_arguments)]
+async fn upload(
+    table: &Table,
+    remote: &Remote,
+    key: ObjectKey,
+    bytes: ObjectBytes,
+    limits: &Limits,
+    deadline: tokio::time::Instant,
+    remaining: &mut usize,
+    phase: RemotePhase,
+    publication: &str,
+) -> Result<ObjectIdentity, EngineError> {
+    if *remaining == 0 || tokio::time::Instant::now() >= deadline {
+        return Err(EngineError::MaintenanceDeadline {
+            phase: "immutable upload",
+        });
+    }
+    {
+        let mut s = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(d) = &mut s.upload_diagnostic {
+            d.attempted_objects += 1;
+            d.possible_bytes = d.possible_bytes.saturating_add(bytes.len() as u64);
+            d.last_key = key.as_str().into();
+        }
+    }
+    let mut last = CatalogError::OutcomeUnknown {
+        operation: key.as_str().into(),
+    };
+    while *remaining > 0 && tokio::time::Instant::now() < deadline {
+        table
+            .checkpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upload_attempt_bytes += bytes.len() as u64;
+        match io::immutable(remote, key.clone(), bytes.clone(), limits, deadline).await {
+            Ok(id) => return Ok(id),
+            Err(e) => {
+                table
+                    .checkpoint
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .attempts += 1;
+                *remaining -= 1;
+                let retryable = matches!(
+                    e,
+                    CatalogError::OutcomeUnknown { .. }
+                        | CatalogError::Object(ObjectError::Transient(_))
+                );
+                last = e;
+                if !retryable {
+                    break;
+                }
+            }
+        }
+    }
+    let source = match remote_error(last) {
+        EngineError::Object(source) => source,
+        error => return Err(error),
+    };
+    Err(EngineError::RemotePublication {
+        identity: Arc::new(table.definition.identity().clone()),
+        publication_id: publication.into(),
+        phase,
+        key: key.as_str().into(),
+        cas_may_have_started: table
+            .checkpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cas_may_have_started,
+        source,
+    })
 }

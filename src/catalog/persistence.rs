@@ -186,6 +186,7 @@ pub(crate) async fn immutable<O: MetadataObjects>(
         {
             Ok(id) => return Ok(id),
             Err(ObjectError::OutcomeUnknown(_)) => unknown = true,
+            Err(e @ ObjectError::Unclassified { .. }) => return Err(e.into()),
             Err(ObjectError::PreconditionFailed) => {}
             Err(e) if !unknown => return Err(e.into()),
             Err(_) => {}
@@ -370,7 +371,9 @@ pub(crate) async fn fence<O: MetadataObjects>(
                 return Ok(view);
             }
             Err(ObjectError::PreconditionFailed) => continue,
-            Err(ObjectError::OutcomeUnknown(_)) => {
+            Err(
+                ObjectError::OutcomeUnknown(_) | ObjectError::Unclassified { writing: true, .. },
+            ) => {
                 let current = read(
                     objects,
                     ReadTarget::Latest(key(CURRENT)?),
@@ -440,7 +443,7 @@ pub(crate) async fn initialize<O: MetadataObjects>(
     .await
     {
         Ok(_) => Ok(()),
-        Err(ObjectError::OutcomeUnknown(_)) => {
+        Err(ObjectError::OutcomeUnknown(_) | ObjectError::Unclassified { writing: true, .. }) => {
             if let Ok(current) = read(
                 objects,
                 ReadTarget::Latest(key(CURRENT)?),

@@ -1809,6 +1809,7 @@ dependencies = [
  "governor",
  "humantime-serde",
  "imbl",
+ "libc",
  "object_store",
  "parquet-variant",
  "protobuf",

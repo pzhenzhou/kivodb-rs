@@ -37,6 +37,7 @@ pub(super) struct Memory {
     pub(super) delay_ms: std::sync::atomic::AtomicU64,
     pub(super) objects: Mutex<HashMap<ObjectKey, Object>>,
     pub(super) mode: std::sync::atomic::AtomicU8,
+    pub(super) upload_failure: Mutex<Option<ObjectError>>,
     pub(super) attempts: Mutex<Vec<(ObjectBytes, WriteCondition)>>,
     previous: Mutex<Option<Object>>,
 }
@@ -75,6 +76,11 @@ impl Memory {
 }
 impl MetadataObjects for Memory {
     async fn read(&self, target: ReadTarget, limit: usize) -> Result<Object, ObjectError> {
+        if !target.key().as_str().ends_with("CURRENT.json")
+            && self.upload_failure.lock().unwrap().is_some()
+        {
+            return Err(ObjectError::Transient("confirmation unavailable".into()));
+        }
         if target.key().as_str().ends_with("CURRENT.json") {
             match self.mode.load(Ordering::Acquire) {
                 1 => return Err(ObjectError::Transient("hidden CURRENT".into())),
@@ -106,6 +112,11 @@ impl MetadataObjects for Memory {
         bytes: ObjectBytes,
         condition: WriteCondition,
     ) -> Result<ObjectIdentity, ObjectError> {
+        if !key.as_str().ends_with("CURRENT.json")
+            && let Some(e) = self.upload_failure.lock().unwrap().clone()
+        {
+            return Err(e);
+        }
         let delay = self.delay_ms.load(Ordering::Acquire);
         if delay > 0 {
             tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -121,6 +132,12 @@ impl MetadataObjects for Memory {
                 1 | 3 => {
                     self.write(key, bytes, condition)?;
                     return Err(ObjectError::OutcomeUnknown("response lost".into()));
+                }
+                5 => {
+                    return Err(ObjectError::Unclassified {
+                        writing: true,
+                        reason: "unknown transport".into(),
+                    });
                 }
                 4 => {
                     return Err(ObjectError::Authorization(
@@ -340,7 +357,7 @@ async fn old_current_and_retry_precondition_are_unknown_until_confirmed_fence() 
             .unwrap()
             .wait()
             .await,
-        Err(EngineError::Conflict { .. })
+        Err(EngineError::PublicationExcluded { .. })
     ));
     assert!(t.inner.publication.lock().unwrap().2.pause.is_none());
     let (bytes, condition) = memory.attempts.lock().unwrap()[0].clone();
@@ -641,5 +658,185 @@ async fn concurrent_first_bases_reserve_handoff_and_slices_keep_byte_leases() {
         .wait()
         .await
         .unwrap();
+    close(&service, &tables).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automatic_resolution_rejects_divergence_and_lost_install_owner() {
+    for lost_owner in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = configured(&dir);
+        c.checkpoint.retry_interval = Duration::from_millis(20);
+        let (_, service, tables) = fixture(&c, &["fence_guard"]).await;
+        let t = &tables[0];
+        let memory = bind(t, &c).await;
+        let put = t.put(batch(vec![1])).await.unwrap();
+        t.await_queryable(put.revision()).await.unwrap();
+        t.request_checkpoint().unwrap().wait().await.unwrap();
+        memory.mode.store(2, Ordering::Release);
+        assert!(matches!(
+            t.publish_checkpoint().unwrap().wait().await,
+            Err(EngineError::PublicationUnknown { .. })
+        ));
+        let attempts = memory.attempts.lock().unwrap().len();
+        if lost_owner {
+            t.inner.publication.lock().unwrap().2.pause = None;
+        } else {
+            let key = crate::authority::current_key(t.identity()).unwrap();
+            let object = memory.objects.lock().unwrap()[&key].clone();
+            let mut current: crate::authority::Current =
+                serde_json::from_slice(object.bytes.as_slice()).unwrap();
+            current.publication = "foreign".into();
+            memory
+                .write(
+                    key,
+                    crate::catalog::persistence::encode(&current, 65536).unwrap(),
+                    WriteCondition::IfVersion(object.identity.version),
+                )
+                .unwrap();
+        }
+        memory.mode.store(0, Ordering::Release);
+        until(|| {
+            t.maintenance_sample().checkpoint_retry.class == Some(crate::api::RetryClass::Terminal)
+        })
+        .await;
+        assert_eq!(
+            memory.attempts.lock().unwrap().len(),
+            attempts,
+            "invalid authority must not start a fence"
+        );
+        assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
+        let report = t.close().await.unwrap();
+        assert!(!report.failures.is_empty());
+        service.wal.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_and_automatic_resolution_share_active_round_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = configured(&dir);
+    c.checkpoint.retry_interval = Duration::from_millis(20);
+    c.checkpoint.retry_attempts = 128;
+    c.checkpoint.retry_round_timeout = Duration::from_millis(250);
+    let (_, service, tables) = fixture(&c, &["join_resolution"]).await;
+    let t = &tables[0];
+    let memory = bind(t, &c).await;
+    let put = t.put(batch(vec![1])).await.unwrap();
+    t.await_queryable(put.revision()).await.unwrap();
+    let local = t.request_checkpoint().unwrap().wait().await.unwrap();
+    memory.mode.store(2, Ordering::Release);
+    t.publish_checkpoint().unwrap().wait().await.unwrap_err();
+    memory.delay_ms.store(100, Ordering::Release);
+    let id = local.publication.unwrap();
+    let first = t.resume_publication(&id).unwrap();
+    let before = memory.attempts.lock().unwrap().len();
+    for _ in 0..20 {
+        let joined = t.recover_publication(&id).unwrap();
+        assert_eq!(first.publication_id, joined.publication_id);
+    }
+    first.wait().await.unwrap_err();
+    assert!(memory.attempts.lock().unwrap().len() - before <= 2);
+    assert!(
+        t.checkpoint_sample().attempts < c.checkpoint.retry_attempts as u64,
+        "absolute deadline ends the round before its count limit"
+    );
+    memory.delay_ms.store(0, Ordering::Release);
+    close(&service, &tables).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automatic_cleanup_failure_keeps_debt_and_stops_new_rounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = configured(&dir);
+    c.checkpoint.retry_interval = Duration::from_millis(10);
+    let (_, service, tables) = fixture(&c, &["cleanup_debt"]).await;
+    let t = &tables[0];
+    bind(t, &c).await;
+    let put = t.put(batch(vec![1])).await.unwrap();
+    t.await_queryable(put.revision()).await.unwrap();
+    t.request_checkpoint().unwrap().wait().await.unwrap();
+    let path = t.checkpoint_sample().local_directory.unwrap();
+    t.inner.publication_hooks.arm(CheckpointPhase::Install);
+    let ticket = t.publish_checkpoint().unwrap();
+    until(|| t.inner.publication_hooks.entered.load(Ordering::Acquire)).await;
+    let saved = path.with_extension("saved");
+    std::fs::rename(&path, &saved).unwrap();
+    std::fs::write(&path, b"cleanup obstruction").unwrap();
+    t.inner.publication_hooks.release.notify_one();
+    ticket.wait().await.unwrap();
+    until(|| {
+        t.maintenance_sample().checkpoint_retry.class == Some(crate::api::RetryClass::Terminal)
+    })
+    .await;
+    assert!(matches!(
+        t.checkpoint_sample().cleanup_failure,
+        Some(EngineError::LocalIo(_))
+    ));
+    assert!(t.checkpoint_sample().cleanup_debt_bytes > 0);
+    assert_eq!(t.checkpoint_sample().builds, 1);
+    assert_eq!(t.progress().unwrap().checkpoint().revision, 1);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::rename(saved, path).unwrap();
+    close(&service, &tables).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unclassified_cas_failure_retains_authority_obligation_without_auto_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = configured(&dir);
+    c.checkpoint.retry_interval = Duration::from_millis(10);
+    let (_, service, tables) = fixture(&c, &["unclassified"]).await;
+    let t = &tables[0];
+    let memory = bind(t, &c).await;
+    let put = t.put(batch(vec![1])).await.unwrap();
+    t.await_queryable(put.revision()).await.unwrap();
+    t.request_checkpoint().unwrap().wait().await.unwrap();
+    memory.mode.store(5, Ordering::Release);
+    assert!(matches!(
+        t.publish_checkpoint().unwrap().wait().await,
+        Err(EngineError::Object(ObjectError::Unclassified {
+            writing: true,
+            ..
+        }))
+    ));
+    assert!(t.inner.checkpoint.lock().unwrap().pending.is_some());
+    assert_eq!(
+        t.maintenance_sample().checkpoint_retry.class,
+        Some(crate::api::RetryClass::Terminal)
+    );
+    let turns = t.maintenance_sample().turns;
+    until(|| t.maintenance_sample().turns >= turns + 3).await;
+    assert_eq!(memory.attempts.lock().unwrap().len(), 1);
+    assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
+    assert!(!t.close().await.unwrap().failures.is_empty());
+    service.wal.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deadline_before_first_cas_does_not_create_unknown_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = configured(&dir);
+    c.checkpoint.retry_round_timeout = Duration::from_secs(2);
+    let (_, service, tables) = fixture(&c, &["before_cas_deadline"]).await;
+    let t = &tables[0];
+    let memory = bind(t, &c).await;
+    let put = t.put(batch(vec![1])).await.unwrap();
+    t.await_queryable(put.revision()).await.unwrap();
+    t.request_checkpoint().unwrap().wait().await.unwrap();
+    t.inner.publication_hooks.arm(CheckpointPhase::Publish);
+    let ticket = t.publish_checkpoint().unwrap();
+    until(|| t.inner.publication_hooks.entered.load(Ordering::Acquire)).await;
+    let deadline = t.inner.checkpoint.lock().unwrap().round_deadline.unwrap();
+    tokio::time::sleep_until(deadline).await;
+    t.inner.publication_hooks.release.notify_one();
+    assert!(matches!(
+        ticket.wait().await,
+        Err(EngineError::MaintenanceDeadline { .. })
+    ));
+    assert!(memory.attempts.lock().unwrap().is_empty());
+    assert!(t.inner.checkpoint.lock().unwrap().pending.is_none());
+    assert!(t.inner.publication.lock().unwrap().2.pause.is_none());
+    assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
     close(&service, &tables).await;
 }

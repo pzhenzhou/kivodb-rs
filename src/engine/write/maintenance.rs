@@ -5,8 +5,9 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use super::indexing::Scheduler;
+use super::retry::Retry;
 use super::{RawRecord, Table, WriteTable};
-use crate::api::{CheckpointPhase, EngineError, RevisionToken};
+use crate::api::{CheckpointPhase, EngineError, RetryClass, RevisionToken};
 use crate::wal::ReclaimBoundary;
 
 #[derive(Clone, Debug, Default)]
@@ -31,14 +32,19 @@ pub struct MaintenanceSample {
     pub turns: u64,
     pub retry_exhausted: bool,
     pub failure: Option<EngineError>,
+    pub last_orphan: Option<super::publication::OrphanDiagnostic>,
+    pub orphan_rounds: u64,
+    pub possible_orphan_bytes: u64,
+    pub checkpoint_retry: super::RetrySample,
+    pub reclaim_retry: super::RetrySample,
 }
 pub(super) struct State {
     #[cfg(test)]
     pub(super) fail_reclaims: usize,
     requested: u64,
     driving: bool,
-    attempts: usize,
-    retry_at: Instant,
+    checkpoint_retry: Retry,
+    reclaim_retry: Retry,
     last_checkpoint: Instant,
     authorized: u64,
     consumers: HashMap<u64, u64>,
@@ -57,8 +63,8 @@ impl Default for State {
             fail_reclaims: 0,
             requested: 0,
             driving: false,
-            attempts: 0,
-            retry_at: Instant::now(),
+            checkpoint_retry: Retry::default(),
+            reclaim_retry: Retry::default(),
             last_checkpoint: Instant::now(),
             authorized: 0,
             consumers: HashMap::new(),
@@ -136,9 +142,13 @@ impl WriteTable {
             .unwrap_or_else(|e| e.into_inner());
         m.requested = m.requested.max(token.revision);
         m.driving = true;
-        m.attempts = 0;
-        m.sample.retry_exhausted = false;
-        m.retry_at = Instant::now();
+        // Expedite only a completed recoverable round; never reset active work.
+        if !m.checkpoint_retry.stopped {
+            m.checkpoint_retry.next = Instant::now();
+        }
+        if !m.reclaim_retry.stopped {
+            m.reclaim_retry.next = Instant::now();
+        }
         drop(m);
         drop(p);
         self.inner
@@ -270,6 +280,29 @@ impl WriteTable {
                 drop(removed);
             }
         }
+        let m = self
+            .inner
+            .maintenance
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        sample.checkpoint_retry = m.checkpoint_retry.snapshot();
+        sample.reclaim_retry = m.reclaim_retry.snapshot();
+        sample.failure = sample
+            .checkpoint_retry
+            .failure
+            .clone()
+            .or_else(|| sample.reclaim_retry.failure.clone());
+        sample.retry_exhausted =
+            (m.checkpoint_retry.stopped || m.reclaim_retry.stopped) && sample.failure.is_some();
+        drop(m);
+        let s = self
+            .inner
+            .checkpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        sample.last_orphan = s.last_orphan.clone();
+        sample.orphan_rounds = s.orphan_rounds;
+        sample.possible_orphan_bytes = s.possible_orphan_bytes;
         sample
     }
 }
@@ -296,11 +329,8 @@ pub(super) fn installed(table: &Table, old: &super::ReadView, c: u64) {
             (Arc::downgrade(&base._lease), base.bytes, Instant::now()),
         );
     }
-    m.sample.failure = None;
     m.last_checkpoint = Instant::now();
-    m.attempts = 0;
-    m.retry_at = Instant::now();
-    m.sample.retry_exhausted = false;
+    m.checkpoint_retry.success();
     if m.requested <= c {
         m.driving = false;
     }
@@ -371,13 +401,7 @@ impl Scheduler {
                     }
                 }
                 // Barriers observe terminal maintenance failures through health.
-                if table
-                    .maintenance
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .sample
-                    .retry_exhausted
-                {
+                if failure(&table).is_some() {
                     table
                         .service
                         .health_changed
@@ -450,10 +474,7 @@ async fn observe(table: &Arc<Table>) {
     }
 }
 fn wal_error(e: crate::wal::WalError) -> EngineError {
-    EngineError::ComponentFailed {
-        component: "WAL maintenance",
-        reason: e.to_string(),
-    }
+    EngineError::WalMaintenance(Arc::new(e))
 }
 async fn turn(table: &Arc<Table>) {
     if table.service.failed.load(Ordering::Acquire) {
@@ -465,6 +486,24 @@ async fn turn(table: &Arc<Table>) {
     let writer = WriteTable {
         inner: table.clone(),
     };
+    // Pending authority resolution has priority over admission and reclaim debt.
+    let pending = {
+        let s = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+        s.pending.as_ref().map(|p| (p.id.clone(), s.active))
+    };
+    if let Some((id, active)) = pending {
+        if !active
+            && table
+                .maintenance
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .checkpoint_retry
+                .ready(Instant::now())
+        {
+            let _ = writer.recover_publication(&id);
+        }
+        return;
+    }
     // Release covered memory independently of physical WAL consumer retention.
     let removed = {
         let mut p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
@@ -488,18 +527,16 @@ async fn turn(table: &Arc<Table>) {
     };
     let boundary = {
         let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-        if Instant::now() < m.retry_at || m.sample.retry_exhausted {
-            return;
-        }
         let safe = m.consumers.values().copied().fold(c, u64::min);
         if m.sample.reclaim_pending.is_none() && safe > m.sample.reclaimed_through {
             m.authorized = m.authorized.max(safe);
             m.sample.reclaim_pending = Some(safe);
         }
-        m.sample.reclaim_pending
+        m.sample
+            .reclaim_pending
+            .filter(|_| m.reclaim_retry.ready(Instant::now()))
     };
     if let Some(boundary) = boundary {
-        drop(slot);
         let token = RevisionToken {
             identity: table.definition.identity().clone(),
             revision: boundary,
@@ -514,10 +551,11 @@ async fn turn(table: &Arc<Table>) {
         let result = async {
             #[cfg(test)]
             if fail {
-                return Err(EngineError::ComponentFailed {
-                    component: "reclaim",
-                    reason: "injected pre-write failure".into(),
-                });
+                return Err(EngineError::Object(
+                    crate::object_store::ObjectError::Transient(
+                        "injected safe pre-mutation failure".into(),
+                    ),
+                ));
             }
             let ticket = match table.service.wal.try_reclaim(ReclaimBoundary {
                 safe_through: token,
@@ -535,9 +573,6 @@ async fn turn(table: &Arc<Table>) {
             result.map(Some).map_err(wal_error)
         }
         .await;
-        if matches!(result, Ok(None)) {
-            return;
-        }
         if table.service.store.is_failed() {
             table.service.mark_failed();
         }
@@ -549,32 +584,30 @@ async fn turn(table: &Arc<Table>) {
                 m.sample.reclaim_pending = None;
                 m.sample.wal_bytes_before_purge = report.observed_bytes_before;
                 m.sample.wal_bytes_after_purge = report.observed_bytes_after;
-                m.sample.failure = None;
-                m.attempts = 0;
+                m.reclaim_retry.success();
             }
-            Ok(None) => unreachable!(),
+            Ok(None) => {
+                m.sample.reclaim_attempts -= 1;
+            }
             Err(error) => {
-                m.sample.failure = Some(error);
-                m.attempts += 1;
-                m.sample.retry_exhausted =
-                    m.attempts >= table.service.config.checkpoint.retry_attempts;
-                m.retry_at = Instant::now() + table.service.config.checkpoint.retry_interval;
-                return;
+                m.reclaim_retry
+                    .fail(error, 1, &table.service.config.checkpoint, Instant::now());
             }
         }
-        return;
     }
+
     let cfg = &table.service.config.checkpoint;
-    let (active, phase, pending, failure, used, bound, blocked) = {
+    let (active, phase, pending, failure, used, bound, blocked, attempts) = {
         let s = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
         (
             s.active || s.input.is_some() || s.cleaning,
             s.phase,
             s.pending.is_some(),
-            s.failure.clone(),
+            s.cleanup_failure.clone().or_else(|| s.failure.clone()),
             s.used,
             s.remote.is_some(),
             s.blocked.is_some(),
+            s.attempts as usize,
         )
     };
     if active || pending || blocked || !cfg.publish || !bound {
@@ -592,68 +625,106 @@ async fn turn(table: &Arc<Table>) {
         }
         m.driving
     };
-    if phase == CheckpointPhase::Install
-        || (driving
-            && failure.is_some()
-            && !matches!(failure, Some(EngineError::CheckpointCapacity { .. })))
     {
-        if let Some(error) = &failure {
+        let m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
+        if !m.checkpoint_retry.ready(Instant::now()) {
+            return;
+        }
+    }
+    if phase == CheckpointPhase::Install {
+        if let Err(e) = writer.discard_local_checkpoint().await {
             table
                 .maintenance
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .sample
-                .failure = Some(error.clone());
-        }
-        if let Err(e) = writer.discard_local_checkpoint().await {
-            let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-            m.sample.failure = Some(e);
-            m.attempts += 1;
-            m.sample.retry_exhausted = m.attempts >= cfg.retry_attempts;
-            m.retry_at = Instant::now() + cfg.retry_interval;
-        } else {
-            table
-                .checkpoint
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .failure = None;
+                .checkpoint_retry
+                .fail(e, 1, cfg, Instant::now());
         }
         return;
     }
     if !driving || c == q {
         return;
     }
-    if matches!(failure, Some(EngineError::CheckpointCapacity { .. })) {
-        return;
-    }
-    if phase == CheckpointPhase::LocalReady && !used {
-        if let Err(e) = writer.publish_checkpoint() {
-            table
-                .maintenance
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .sample
-                .failure = Some(e);
-        }
-    } else if phase == CheckpointPhase::Idle {
-        {
-            let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-            if m.attempts >= cfg.retry_attempts {
-                m.sample.retry_exhausted = true;
+    if let Some(error) = failure {
+        // These permits are known temporary competition, not a static capacity failure.
+        let quota = matches!(
+            error,
+            EngineError::ResourceExhausted {
+                resource: "checkpoint resident ownership" | "checkpoint resident base admission"
+            }
+        );
+        if quota {
+            let available = match &error {
+                EngineError::ResourceExhausted {
+                    resource: "checkpoint resident base admission",
+                } => table.service.resident_bases.available_permits() > 0,
+                _ => table.service.resident_space.available_permits() >= cfg.memory_bytes as usize,
+            };
+            if !available {
+                let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
+                m.checkpoint_retry.sample.failure = Some(error);
+                m.checkpoint_retry.sample.class = Some(RetryClass::Capacity);
+                m.checkpoint_retry
+                    .sample
+                    .failed_since
+                    .get_or_insert(Instant::now());
+                m.checkpoint_retry.next = Instant::now() + cfg.retry_interval;
                 return;
             }
-            m.attempts += 1;
-            m.retry_at = Instant::now() + cfg.retry_interval;
-        }
-        if let Err(e) = writer.request_checkpoint() {
+        } else if !matches!(error, EngineError::PublicationExcluded { .. })
+            && !matches!(error.retry_class(), RetryClass::Transient)
+        {
             table
                 .maintenance
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .sample
-                .failure = Some(e);
+                .checkpoint_retry
+                .fail(error, 1, cfg, Instant::now());
+            return;
         }
+        // The owner is idle. Cleanup completes before a replacement build is eligible.
+        let result = writer.discard_local_checkpoint().await;
+        match result {
+            Ok(()) => {
+                table
+                    .checkpoint
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .failure = None;
+                if !quota && !matches!(error, EngineError::PublicationExcluded { .. }) {
+                    table
+                        .maintenance
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .checkpoint_retry
+                        .fail(error, attempts.max(1), cfg, Instant::now());
+                }
+            }
+            Err(e) => table
+                .maintenance
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .checkpoint_retry
+                .fail(e, 1, cfg, Instant::now()),
+        }
+        return;
     }
+    let result = if phase == CheckpointPhase::LocalReady && !used {
+        writer.publish_checkpoint().map(|_| ())
+    } else if phase == CheckpointPhase::Idle {
+        writer.request_checkpoint().map(|_| ())
+    } else {
+        Ok(())
+    };
+    if let Err(e) = result {
+        table
+            .maintenance
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .checkpoint_retry
+            .fail(e, 1, cfg, Instant::now());
+    }
+    drop(slot);
 }
 
 pub(super) fn retained_debt(table: &Table, _covered: u64) -> u64 {
@@ -682,10 +753,11 @@ pub(super) fn admission_sample(table: &Table) -> MaintenanceSample {
 
 pub(super) fn failure(table: &Table) -> Option<EngineError> {
     let m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-    m.sample
-        .retry_exhausted
-        .then(|| m.sample.failure.clone())
-        .flatten()
+    m.checkpoint_retry
+        .sample
+        .failure
+        .clone()
+        .or_else(|| m.reclaim_retry.sample.failure.clone())
 }
 
 pub(super) fn consumers_empty(table: &Table) -> bool {
@@ -695,4 +767,28 @@ pub(super) fn consumers_empty(table: &Table) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .consumers
         .is_empty()
+}
+
+pub(super) fn publication_finished(
+    table: &Table,
+    pending: bool,
+    error: Option<EngineError>,
+    attempts: usize,
+) {
+    let Some(error) = error else {
+        return;
+    };
+    let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(error, EngineError::PublicationExcluded { .. }) {
+        m.driving = true;
+        m.checkpoint_retry.stopped = false;
+        m.checkpoint_retry.next = Instant::now() + table.service.config.checkpoint.retry_interval;
+    } else if pending {
+        m.checkpoint_retry.fail(
+            error,
+            attempts,
+            &table.service.config.checkpoint,
+            Instant::now(),
+        );
+    }
 }

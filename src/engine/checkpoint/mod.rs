@@ -26,9 +26,12 @@ pub(crate) fn bound(resource: &'static str, required: u64, limit: u64) -> Result
         Ok(())
     }
 }
-pub(crate) fn io(e: impl std::fmt::Display) -> EngineError {
+pub(crate) fn io(e: std::io::Error) -> EngineError {
+    EngineError::LocalIo(std::sync::Arc::new(e))
+}
+pub(crate) fn worker_error(e: impl std::fmt::Display) -> EngineError {
     EngineError::ComponentFailed {
-        component: "checkpoint local I/O",
+        component: "checkpoint worker",
         reason: e.to_string(),
     }
 }

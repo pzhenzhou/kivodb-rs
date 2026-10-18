@@ -345,10 +345,15 @@ pub struct CheckpointConfig {
     #[serde(with = "humantime_serde")]
     pub interval: Duration,
     pub trigger_bytes: u64,
-    /// Delay between maintenance retries; timers do not hold execution slots.
+    /// Minimum delay between completed retry rounds; no execution slot is held.
     #[serde(with = "humantime_serde")]
     pub retry_interval: Duration,
+    /// Maximum attempts in one round, not a lifetime failure limit.
     pub retry_attempts: usize,
+    #[serde(with = "humantime_serde")]
+    pub retry_round_timeout: Duration,
+    #[serde(with = "humantime_serde")]
+    pub retry_backoff_max: Duration,
     pub workers: usize,
     pub directory: String,
     pub memory_bytes: u64,
@@ -374,6 +379,8 @@ impl Default for CheckpointConfig {
             trigger_bytes: 64 << 20,
             retry_interval: Duration::from_secs(1),
             retry_attempts: 3,
+            retry_round_timeout: Duration::from_secs(30),
+            retry_backoff_max: Duration::from_secs(30),
             workers: 1,
             directory: "./data/checkpoints".into(),
             memory_bytes: 16 << 20,
@@ -392,6 +399,17 @@ impl Default for CheckpointConfig {
 }
 
 impl CheckpointConfig {
+    /// Positive jitter preserves the configured minimum; saturating math caps cost.
+    pub fn retry_delay(&self, failures: u64, entropy: u64) -> Duration {
+        let exponent = failures.saturating_sub(1).min(31) as u32;
+        let base = self
+            .retry_interval
+            .saturating_mul(1u32 << exponent)
+            .min(self.retry_backoff_max);
+        let jitter = base / 4 * (entropy % 101) as u32 / 100;
+        base.saturating_add(jitter).min(self.retry_backoff_max)
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         ensure(
             self.resident_bytes / 2 >= self.memory_bytes && self.resident_bytes <= u32::MAX as u64,
@@ -413,9 +431,23 @@ impl CheckpointConfig {
         )?;
         validate_duration(self.interval, true, "checkpoint.interval")?;
         validate_duration(self.retry_interval, false, "checkpoint.retry_interval")?;
+        validate_duration(
+            self.retry_round_timeout,
+            false,
+            "checkpoint.retry_round_timeout",
+        )?;
+        validate_duration(
+            self.retry_backoff_max,
+            false,
+            "checkpoint.retry_backoff_max",
+        )?;
+        ensure(
+            self.retry_interval <= self.retry_backoff_max,
+            "checkpoint retry_interval exceeds retry_backoff_max",
+        )?;
         ensure(
             (1..=128).contains(&self.retry_attempts),
-            "checkpoint.retry_attempts must be in 1..=128",
+            "checkpoint.retry_attempts per round must be in 1..=128",
         )?;
         ensure(
             !self.interval.is_zero() || self.trigger_bytes > 0,

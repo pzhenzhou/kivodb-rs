@@ -134,6 +134,10 @@ pub enum ObjectError {
     Transient(String),
     #[error("object write outcome unknown: {0}")]
     OutcomeUnknown(String),
+    /// An unrecognized transport failure. A dispatched write can have effects;
+    /// this is neither a retry whitelist entry nor a definite rejection.
+    #[error("unclassified object failure (writing={writing}): {reason}")]
+    Unclassified { writing: bool, reason: String },
     #[error("object adapter is closed")]
     Closed,
 }

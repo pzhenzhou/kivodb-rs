@@ -88,6 +88,7 @@ impl S3Store {
             .with_allow_http(config.endpoint.starts_with("http://"));
         let mut builder = AmazonS3Builder::from_env()
             .with_bucket_name(&config.bucket)
+            .with_http_connector(ClassifiedConnector)
             .with_virtual_hosted_style_request(!config.force_path_style)
             .with_client_options(client)
             .with_conditional_put(S3ConditionalPut::ETagMatch)
@@ -415,7 +416,23 @@ impl S3Store {
 }
 fn classify(error: object_store_client::Error, writing: bool) -> ObjectError {
     use object_store_client::Error as E;
+    use object_store_client::client::{HttpError, HttpErrorKind};
     let message = error.to_string();
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    let mut transient = false;
+    while let Some(e) = cause {
+        if let Some(http) = e.downcast_ref::<HttpError>() {
+            transient = matches!(
+                http.kind(),
+                HttpErrorKind::Connect
+                    | HttpErrorKind::Request
+                    | HttpErrorKind::Timeout
+                    | HttpErrorKind::Interrupted
+            );
+            break;
+        }
+        cause = e.source();
+    }
     match error {
         E::NotFound { source, .. } => {
             // An absent bucket is configuration failure, not an absent object.
@@ -431,7 +448,98 @@ fn classify(error: object_store_client::Error, writing: bool) -> ObjectError {
         }
         E::NotSupported { .. } | E::NotImplemented { .. } => ObjectError::Unsupported(message),
         E::InvalidPath { .. } => ObjectError::InvalidInput(message),
-        _ if writing => ObjectError::OutcomeUnknown(message),
-        _ => ObjectError::Transient(message),
+        _ if transient && writing => ObjectError::OutcomeUnknown(message),
+        _ if transient => ObjectError::Transient(message),
+        E::UnknownConfigurationKey { .. } => ObjectError::Configuration(message),
+        _ => ObjectError::Unclassified {
+            writing,
+            reason: message,
+        },
+    }
+}
+
+// The upstream status-bearing retry error is private. Classify retryable HTTP
+// statuses at its public connector boundary, before that type erases the status.
+#[derive(Debug)]
+struct ClassifiedConnector;
+impl object_store_client::client::HttpConnector for ClassifiedConnector {
+    fn connect(
+        &self,
+        options: &ClientOptions,
+    ) -> object_store_client::Result<object_store_client::client::HttpClient> {
+        use object_store_client::client::{HttpClient, ReqwestConnector};
+        Ok(HttpClient::new(ClassifiedHttp(
+            ReqwestConnector::default().connect(options)?,
+        )))
+    }
+}
+#[derive(Debug)]
+struct ClassifiedHttp(object_store_client::client::HttpClient);
+impl object_store_client::client::HttpService for ClassifiedHttp {
+    fn call<'life0, 'async_trait>(
+        &'life0 self,
+        request: object_store_client::client::HttpRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        object_store_client::client::HttpResponse,
+                        object_store_client::client::HttpError,
+                    >,
+                > + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            use object_store_client::client::{HttpError, HttpErrorKind};
+            let response = self.0.execute(request).await?;
+            if response.status().is_server_error() || response.status().as_u16() == 429 {
+                return Err(HttpError::new(
+                    HttpErrorKind::Request,
+                    std::io::Error::other(format!("S3 status {}", response.status())),
+                ));
+            }
+            Ok(response)
+        })
+    }
+}
+
+#[cfg(test)]
+mod classification_tests {
+    use object_store_client::client::{HttpError, HttpErrorKind};
+
+    use super::*;
+    #[test]
+    fn known_transport_kinds_and_unknown_effects_remain_distinct() {
+        for kind in [
+            HttpErrorKind::Connect,
+            HttpErrorKind::Request,
+            HttpErrorKind::Timeout,
+            HttpErrorKind::Interrupted,
+        ] {
+            for writing in [false, true] {
+                let e = object_store_client::Error::Generic {
+                    store: "S3",
+                    source: Box::new(HttpError::new(kind, std::io::Error::other("injected"))),
+                };
+                assert!(matches!(
+                    (writing, classify(e, writing)),
+                    (false, ObjectError::Transient(_)) | (true, ObjectError::OutcomeUnknown(_))
+                ));
+            }
+        }
+        for writing in [false, true] {
+            let e = object_store_client::Error::Generic {
+                store: "S3",
+                source: Box::new(std::io::Error::other("unrecognized")),
+            };
+            assert!(
+                matches!(classify(e, writing), ObjectError::Unclassified { writing: actual, .. } if actual == writing)
+            );
+        }
     }
 }

@@ -12,6 +12,26 @@ use crate::wal::WalError;
 /// deliberately no blanket conversion from WalError to rejection or uncertainty.
 #[derive(Clone, Debug, Error)]
 pub enum EngineError {
+    #[error("maintenance round deadline before {phase}")]
+    MaintenanceDeadline { phase: &'static str },
+    /// Source and authority-side-effect evidence retained by the publication owner.
+    #[error("{phase:?} failed for {identity:?}/{publication_id}, object {key}: {source}")]
+    RemotePublication {
+        identity: Arc<LogIdentity>,
+        publication_id: String,
+        phase: RemotePhase,
+        key: String,
+        cas_may_have_started: bool,
+        #[source]
+        source: crate::object_store::ObjectError,
+    },
+    #[error("checkpoint local I/O: {0}")]
+    LocalIo(#[source] Arc<std::io::Error>),
+    #[error("WAL maintenance: {0}")]
+    WalMaintenance(#[source] Arc<WalError>),
+    /// Confirmed exclusion is a recovery result, never an uncertain rejection.
+    #[error("publication {publication_id} excluded by confirmed fence")]
+    PublicationExcluded { publication_id: String },
     #[error("table history was dropped")]
     Dropped,
     #[error("DROP {operation} is pending")]
@@ -88,4 +108,52 @@ pub enum UnknownCause {
     /// A started WAL append could have reached durable storage.
     #[error("WAL completion is uncertain: {0}")]
     Wal(#[source] Arc<WalError>),
+}
+
+/// Remote operation phase, independent of the mutable scheduler phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemotePhase {
+    Artifact,
+    RemoteManifest,
+    CurrentCas,
+}
+
+/// Shared policy for Q and maintenance. Unknown sources stop automatic work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetryClass {
+    Transient,
+    PublicationUnknown,
+    Capacity,
+    Terminal,
+    Lifecycle,
+}
+
+impl EngineError {
+    pub fn retry_class(&self) -> RetryClass {
+        use RetryClass as R;
+
+        use crate::object_store::ObjectError as O;
+        match self {
+            Self::MaintenanceDeadline { .. } | Self::Object(O::Transient(_)) => R::Transient,
+            Self::RemotePublication {
+                source: O::OutcomeUnknown(_),
+                phase: RemotePhase::Artifact | RemotePhase::RemoteManifest,
+                cas_may_have_started: false,
+                ..
+            } => R::Transient,
+            Self::RemotePublication {
+                source: O::Transient(_),
+                cas_may_have_started: false,
+                ..
+            } => R::Transient,
+            Self::PublicationUnknown { .. } => R::PublicationUnknown,
+            Self::CheckpointCapacity { .. }
+            | Self::ResourceExhausted { .. }
+            | Self::Object(O::ResourceExhausted) => R::Capacity,
+            Self::Closed | Self::Dropped | Self::DropPending { .. } | Self::Object(O::Closed) => {
+                R::Lifecycle
+            }
+            _ => R::Terminal,
+        }
+    }
 }

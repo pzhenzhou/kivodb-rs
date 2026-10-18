@@ -704,3 +704,214 @@ fn durable_drop_lost_response_and_canceled_observer_survive_restart() {
         db.close().await.unwrap();
     });
 }
+
+async fn wait_for(mut predicate: impl FnMut() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while !predicate() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("condition deadline");
+}
+
+#[test]
+#[ignore = "requires isolated real S3 fixture"]
+fn maintenance_recovers_pre_cas_upload_windows() {
+    use std::time::Duration;
+
+    use kivodb::api::{EngineError, QueryableTracker, RemotePhase, Writer};
+    runtime().block_on(async {
+        for manifest in [false, true] {
+            for status in [Some(503), Some(429), None, Some(0)] {
+                if manifest && status == Some(0) { continue; }
+                let proxy = Proxy::start(upstream());
+                let dir = tempfile::tempdir().unwrap();
+                let prefix = format!("maintenance/{}/", uuid::Uuid::new_v4());
+                let mut cfg = config(&proxy.endpoint, &prefix, &dir);
+                cfg.checkpoint.retry_interval = Duration::from_millis(20);
+                cfg.checkpoint.retry_backoff_max = Duration::from_millis(100);
+                cfg.checkpoint.retry_round_timeout = Duration::from_secs(1);
+                cfg.catalog.io_timeout = Duration::from_millis(100);
+                let db = Database::initialize(store(&cfg), cfg.clone(), "rounds".into()).await.unwrap();
+                let created = db.catalog().create_table(spec("t"), options("create")).await.unwrap();
+                let writer = db.writer(&created.identity).unwrap();
+                let records = s2_records();
+                let put = writer.put(kivodb::api::Put { records }).await.unwrap();
+                writer.await_queryable(put.revision()).await.unwrap();
+                let old = writer.read_view().unwrap();
+                let path = format!("/{}/{prefix}rust-v1/tables/{}/{}/{}/", cfg.s3.bucket, created.identity.table_id, created.identity.history_epoch, if manifest {"manifests"} else {"artifacts"});
+                proxy.window(path, false, &["PUT", "GET", "HEAD"], status, Duration::from_secs(15));
+                let cpu_start = process_cpu_seconds();
+                let elapsed = std::time::Instant::now();
+                if status == Some(0) { proxy.pause_endpoint(true).await; }
+                writer.request_maintenance().unwrap();
+                wait_for(|| writer.maintenance_sample().checkpoint_retry.rounds >= 2).await;
+                let cpu_seconds = process_cpu_seconds() - cpu_start;
+                eprintln!("S2 two completed rounds process_cpu_seconds={cpu_seconds:.6} elapsed_seconds={:.6}", elapsed.elapsed().as_secs_f64());
+                let sample = writer.maintenance_sample();
+                assert!(matches!(sample.checkpoint_retry.failure, Some(EngineError::RemotePublication { phase, cas_may_have_started: false, source: ObjectError::OutcomeUnknown(_), .. }) if phase == if manifest {RemotePhase::RemoteManifest} else {RemotePhase::Artifact}));
+                assert_eq!(writer.progress().unwrap().checkpoint().revision, 0);
+                let (hits, gets, _) = proxy.counts();
+                if status != Some(0) { assert!(hits >= 4 && gets >= 2, "confirmation GET must hit the window"); }
+                else { assert_eq!((hits, gets), (0, 0)); }
+                let orphan = sample.last_orphan.unwrap();
+                assert!(orphan.outcome_unknown && orphan.possible_bytes > 0);
+                assert_eq!(orphan.attempted_objects, if manifest {writer.checkpoint_sample().utilization.artifact_count + 1} else {1});
+                let cost = writer.checkpoint_sample();
+                assert_eq!(cost.builds, 2);
+                eprintln!("S2 two-round costs builds={} upload_attempt_bytes={} local_read_bytes={} cleaned_bytes={} cleanup_debt={}", cost.builds, cost.upload_attempt_bytes, cost.local_read_bytes, cost.cleaned_bytes, cost.cleanup_debt_bytes);
+                let utilization = cost.utilization;
+                eprintln!("S2 round manifest={manifest} status={status:?} build_us={} workspace={} local_written={} attempted_unique_bytes={} requests={hits} confirmation_gets={gets}", utilization.build_time.as_micros(), utilization.workspace_bytes, utilization.artifact_bytes, orphan.possible_bytes);
+                let restored_at = std::time::Instant::now();
+                proxy.release();
+                if status == Some(0) { proxy.pause_endpoint(false).await; }
+                wait_for(|| writer.progress().unwrap().checkpoint().revision == 1).await;
+                eprintln!("S2 recovery_us={} manifest={manifest} status={status:?}", restored_at.elapsed().as_micros());
+                assert_eq!(old.tail().records().count(), 1);
+                assert!(writer.maintenance_sample().checkpoint_retry.failure.is_none());
+                if manifest && status == Some(503) {
+                    let inspect = store(&cfg);
+                    let current_key = format!("rust-v1/tables/{}/{}/CURRENT.json", created.identity.table_id, created.identity.history_epoch);
+                    let current = inspect.read(ReadTarget::Latest(key(&current_key)), 65536).await.unwrap();
+                    let pointer: serde_json::Value = serde_json::from_slice(current.bytes.as_slice()).unwrap();
+                    let old_manifest: ObjectIdentity = serde_json::from_value(pointer["manifest"].clone()).unwrap();
+                    let envelope = inspect.read(ReadTarget::Pinned(old_manifest.clone()), cfg.checkpoint.max_manifest_bytes).await.unwrap();
+                    let wire: serde_json::Value = serde_json::from_slice(envelope.bytes.as_slice()).unwrap();
+                    let old_bytes: u64 = wire["objects"].as_array().unwrap().iter().map(|o| o["length"].as_u64().unwrap()).sum::<u64>() + old_manifest.length;
+                    let next = writer.put(kivodb::api::Put { records: s2_records() }).await.unwrap();
+                    writer.await_queryable(next.revision()).await.unwrap();
+                    writer.request_maintenance().unwrap();
+                    wait_for(|| writer.progress().unwrap().checkpoint().revision == 2).await;
+                    inspect.read(ReadTarget::Pinned(old_manifest), cfg.checkpoint.max_manifest_bytes).await.unwrap();
+                    eprintln!("S2 retained_remote failed_round_artifact_bytes={} replaced_successful_generation_bytes={} ratio={:.4}", cost.local_read_bytes, old_bytes, cost.local_read_bytes as f64 / old_bytes as f64);
+                    inspect.close().await;
+                }
+                db.close().await.unwrap();
+            }
+        }
+    });
+}
+
+fn s2_records() -> arrow_array::RecordBatch {
+    arrow_array::RecordBatch::try_new(
+        Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int64, false),
+            arrow_schema::Field::new("value", arrow_schema::DataType::Utf8, false),
+        ])),
+        vec![
+            Arc::new(arrow_array::Int64Array::from(vec![1, 2, 3])),
+            Arc::new(arrow_array::StringArray::from(vec!["a", "b", "c"])),
+        ],
+    )
+    .unwrap()
+}
+
+fn process_cpu_seconds() -> f64 {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: t is writable and initialized; clock_gettime writes exactly one
+    // timespec. The process CPU clock does not accept any other pointer.
+    assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t) },
+        0
+    );
+    t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
+}
+
+#[test]
+#[ignore = "requires isolated real S3 fixture"]
+fn automatic_current_resolution_and_retained_fence_races() {
+    use std::time::Duration;
+
+    use kivodb::api::{EngineError, OperationState, OperationTracker, QueryableTracker, Writer};
+    runtime().block_on(async {
+        for scenario in ["original_first",
+            "original_wins_fence_race", "fence_first", "fence_response_lost", "divergent"] {
+            let proxy = Proxy::start(upstream());
+            let dir = tempfile::tempdir().unwrap();
+            let prefix = format!("current-race/{}/", uuid::Uuid::new_v4());
+            let mut cfg = config(&proxy.endpoint, &prefix, &dir);
+            cfg.checkpoint.retry_attempts = 1;
+            cfg.checkpoint.retry_interval = Duration::from_millis(100);
+            cfg.checkpoint.retry_backoff_max = Duration::from_millis(200);
+            cfg.checkpoint.retry_round_timeout = Duration::from_secs(3);
+            cfg.catalog.io_timeout = Duration::from_millis(100);
+            let s3 = store(&cfg);
+            let db = Database::initialize(s3.clone(), cfg.clone(), "current".into()).await.unwrap();
+            let created = db.catalog().create_table(spec("t"), options("create")).await.unwrap();
+            let writer = db.writer(&created.identity).unwrap();
+            let put = writer.put(kivodb::api::Put { records: s2_records() }).await.unwrap();
+            writer.await_queryable(put.revision()).await.unwrap();
+            let old = writer.read_view().unwrap();
+            let local = writer.request_checkpoint().unwrap().wait().await.unwrap();
+            let original = local.publication.unwrap();
+            let current_key = format!("rust-v1/tables/{}/{}/CURRENT.json", created.identity.table_id, created.identity.history_epoch);
+            let path = format!("/{}/{prefix}{current_key}", cfg.s3.bucket);
+            proxy.arm_table(Fault::HoldBeforePut);
+            let ticket = writer.publish_checkpoint().unwrap();
+            proxy.reached().await;
+            if scenario == "original_first" || scenario == "divergent" {
+                proxy.window(path, true, &["GET"], Some(503), Duration::from_secs(15));
+            } else if scenario == "fence_response_lost" {
+                proxy.arm_table(Fault::LoseNextPut);
+            }
+            assert!(matches!(ticket.wait().await, Err(EngineError::PublicationUnknown { publication_id, .. }) if publication_id == original));
+            assert_eq!(writer.progress().unwrap().checkpoint().revision, 0);
+            assert!(matches!(writer.put(kivodb::api::Put { records: s2_records() }).await, Err(EngineError::PublicationUnknown { .. })));
+            assert!(matches!(writer.resolve_operation(put.operation.clone()).await.unwrap().state, OperationState::Committed(r) if r.result.original == put.original));
+            if scenario == "original_wins_fence_race" {
+                proxy.arm_table(Fault::HoldBeforePut);
+                proxy.reached().await; // Fence has read the old version, but has not reached S3.
+                proxy.release_hold(); // Original CAS wins before that fence executes.
+                wait_for(|| proxy.writes() >= 1).await;
+                proxy.release_hold();
+            }
+            if scenario == "divergent" {
+                let mut direct_cfg = cfg.clone();
+                direct_cfg.s3.endpoint = format!("http://{}", upstream());
+                let direct = store(&direct_cfg);
+                let parent = direct.read(ReadTarget::Latest(key(&current_key)), 65536).await.unwrap();
+                let mut foreign: serde_json::Value = serde_json::from_slice(parent.bytes.as_slice()).unwrap();
+                foreign["publication"] = "foreign-writer".into();
+                direct.put(key(&current_key), bytes(&serde_json::to_vec(&foreign).unwrap()), WriteCondition::IfVersion(parent.identity.version)).await.unwrap();
+                proxy.end_window();
+                wait_for(|| writer.maintenance_sample().checkpoint_retry.class == Some(kivodb::api::RetryClass::Terminal)).await;
+                assert_eq!(proxy.writes(), 0, "divergent authority must not be fenced");
+                assert_eq!(writer.progress().unwrap().checkpoint().revision, 0);
+                proxy.release_hold();
+                wait_for(|| proxy.writes() == 1).await;
+                assert!(db.close().await.is_err());
+                direct.close().await;
+                continue;
+            }
+            if scenario == "original_first" {
+                wait_for(|| writer.maintenance_sample().checkpoint_retry.rounds >= 2).await;
+                proxy.release_hold();
+                wait_for(|| proxy.writes() >= 1).await;
+                proxy.end_window();
+            } else if scenario == "fence_response_lost" {
+                proxy.reached().await;
+                wait_for(|| writer.maintenance_sample().checkpoint_retry.rounds >= 2).await;
+            }
+            // No explicit resume/recover/request call after the fault.
+            wait_for(|| writer.progress().unwrap().checkpoint().revision == 1).await;
+            let before = s3.read(ReadTarget::Latest(key(&current_key)), 65536).await.unwrap();
+            let pointer: serde_json::Value = serde_json::from_slice(before.bytes.as_slice()).unwrap();
+            assert_eq!(pointer["checkpoint"], 1);
+            assert_eq!(pointer["publication"] == original, scenario.starts_with("original"));
+            if !scenario.starts_with("original") {
+                let writes = proxy.writes();
+                proxy.release_hold();
+                wait_for(|| proxy.writes() > writes).await;
+                let after = s3.read(ReadTarget::Latest(key(&current_key)), 65536).await.unwrap();
+                assert_eq!(before.identity, after.identity, "late CAS must not replace fenced authority");
+            }
+            assert_eq!(old.tail().records().count(), 1);
+            writer.put(kivodb::api::Put { records: s2_records() }).await.unwrap();
+            db.close().await.unwrap();
+        }
+    });
+}

@@ -5,7 +5,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
@@ -13,12 +13,26 @@ pub enum Fault {
     LoseNextPut,
     HideCommittedPut,
     HoldNextPut,
+    HoldBeforePut,
+}
+struct Window {
+    prefix: String,
+    exact: bool,
+    methods: Vec<String>,
+    status: Option<u16>,
+    until: Instant,
 }
 struct State {
+    window: Option<Window>,
+    hits: usize,
+    rejected_gets: usize,
+    forwarded: usize,
     fault: Fault,
     table: bool,
     reached: bool,
     released: bool,
+    hold_epoch: u64,
+    released_epoch: u64,
 }
 pub struct Proxy {
     pub endpoint: String,
@@ -26,6 +40,8 @@ pub struct Proxy {
     stopped: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     puts: Arc<AtomicUsize>,
+    paused: Arc<AtomicBool>,
+    pause_ack: Arc<AtomicBool>,
 }
 impl Proxy {
     pub fn start(upstream: String) -> Self {
@@ -34,10 +50,16 @@ impl Proxy {
         listener.set_nonblocking(true).unwrap();
         let state = Arc::new((
             Mutex::new(State {
+                window: None,
+                hits: 0,
+                rejected_gets: 0,
+                forwarded: 0,
                 fault: Fault::None,
                 table: false,
                 reached: false,
                 released: false,
+                hold_epoch: 0,
+                released_epoch: 0,
             }),
             Condvar::new(),
         ));
@@ -46,11 +68,40 @@ impl Proxy {
         let control = state.clone();
         let stop = stopped.clone();
         let count = puts.clone();
+        let paused = Arc::new(AtomicBool::new(false));
+        let pause_ack = Arc::new(AtomicBool::new(false));
+        let pause = paused.clone();
+        let ack = pause_ack.clone();
         let thread = std::thread::spawn(move || {
-            let mut workers = Vec::new();
+            let mut listener = Some(listener);
+            let mut workers: Vec<JoinHandle<()>> = Vec::new();
             while !stop.load(Ordering::Acquire) {
-                match listener.accept() {
+                let mut i = 0;
+                while i < workers.len() {
+                    if workers[i].is_finished() {
+                        workers.swap_remove(i).join().unwrap();
+                    } else {
+                        i += 1;
+                    }
+                }
+                if pause.load(Ordering::Acquire) {
+                    listener.take();
+                    ack.store(true, Ordering::Release);
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                if listener.is_none() {
+                    let l = TcpListener::bind(addr).unwrap();
+                    l.set_nonblocking(true).unwrap();
+                    listener = Some(l);
+                }
+                ack.store(false, Ordering::Release);
+                match listener.as_ref().unwrap().accept() {
                     Ok((stream, _)) => {
+                        if workers.len() >= 64 {
+                            drop(stream);
+                            continue;
+                        }
                         let upstream = upstream.clone();
                         let control = control.clone();
                         let count = count.clone();
@@ -76,15 +127,25 @@ impl Proxy {
             stopped,
             thread: Some(thread),
             puts,
+            paused,
+            pause_ack,
         }
     }
 
     pub fn arm(&self, fault: Fault) {
-        *self.state.0.lock().unwrap() = State {
+        let mut state = self.state.0.lock().unwrap();
+        let (hold_epoch, released_epoch) = (state.hold_epoch, state.released_epoch);
+        *state = State {
+            window: None,
+            hits: 0,
+            rejected_gets: 0,
+            forwarded: 0,
             fault,
             table: false,
             reached: false,
             released: false,
+            hold_epoch,
+            released_epoch,
         };
         self.puts.store(0, Ordering::Release);
     }
@@ -92,6 +153,45 @@ impl Proxy {
     pub fn arm_table(&self, fault: Fault) {
         self.arm(fault);
         self.state.0.lock().unwrap().table = true;
+    }
+
+    pub fn window(
+        &self,
+        prefix: String,
+        exact: bool,
+        methods: &[&str],
+        status: Option<u16>,
+        duration: Duration,
+    ) {
+        let mut s = self.state.0.lock().unwrap();
+        s.window = Some(Window {
+            prefix,
+            exact,
+            methods: methods.iter().map(|m| (*m).into()).collect(),
+            status,
+            until: Instant::now() + duration,
+        });
+        s.hits = 0;
+        s.rejected_gets = 0;
+        s.forwarded = 0;
+        s.reached = false;
+        s.released = false;
+    }
+
+    pub fn counts(&self) -> (usize, usize, usize) {
+        let s = self.state.0.lock().unwrap();
+        (s.hits, s.rejected_gets, s.forwarded)
+    }
+
+    pub async fn pause_endpoint(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.pause_ack.load(Ordering::Acquire) != paused {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     pub fn writes(&self) -> usize {
@@ -115,15 +215,29 @@ impl Proxy {
         .unwrap();
     }
 
-    pub fn release(&self) {
-        let mut state = self.state.0.lock().unwrap();
-        state.released = true;
+    pub fn release_hold(&self) {
+        let mut s = self.state.0.lock().unwrap();
+        s.released = true;
+        s.released_epoch = s.released_epoch.saturating_add(1).min(s.hold_epoch);
+        drop(s);
         self.state.1.notify_all();
+    }
+
+    pub fn end_window(&self) {
+        self.state.0.lock().unwrap().window = None;
+    }
+
+    pub fn release(&self) {
+        self.end_window();
+        self.release_hold();
     }
 }
 impl Drop for Proxy {
     fn drop(&mut self) {
+        self.state.0.lock().unwrap().released_epoch = u64::MAX;
         self.release();
+        self.state.0.lock().unwrap().released_epoch = u64::MAX;
+        self.state.1.notify_all();
         self.stopped.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
             thread.join().unwrap();
@@ -206,6 +320,37 @@ fn forward(
     } else {
         request_path.contains("/rust-v1/catalog/CURRENT.json")
     };
+    let parts: Vec<_> = request_path.split_whitespace().collect();
+    {
+        let mut lock = state.0.lock().unwrap();
+        if let Some(window) = &lock.window {
+            let matches = if window.exact {
+                parts[1] == window.prefix
+            } else {
+                parts[1].starts_with(&window.prefix)
+            };
+            if matches
+                && window.methods.iter().any(|m| m == parts[0])
+                && Instant::now() < window.until
+            {
+                let status = window.status;
+                lock.hits += 1;
+                lock.rejected_gets += usize::from(parts[0] == "GET");
+                lock.reached = true;
+                state.1.notify_all();
+                drop(lock);
+                if let Some(status) = status {
+                    write!(
+                        client,
+                        "HTTP/1.1 {status} Injected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )?;
+                } else {
+                    client.shutdown(Shutdown::Both)?;
+                }
+                return Ok(());
+            }
+        }
+    }
     let put = text.starts_with("PUT ") && current;
     let get = text.starts_with("GET ") && current;
     if get && state.0.lock().unwrap().fault == Fault::HideCommittedPut {
@@ -215,7 +360,25 @@ fn forward(
         return Ok(());
     }
     let request_body = body(&mut client, text)?;
+    if put {
+        let mut lock = state.0.lock().unwrap();
+        if lock.fault == Fault::HoldBeforePut {
+            lock.fault = Fault::None; // Only this original request is held; fence traffic passes.
+            lock.reached = true;
+            lock.hold_epoch += 1;
+            let epoch = lock.hold_epoch;
+            state.1.notify_all();
+            let (_lock, timeout) = state
+                .1
+                .wait_timeout_while(lock, Duration::from_secs(10), |s| s.released_epoch < epoch)
+                .unwrap();
+            if timeout.timed_out() {
+                return Err(std::io::Error::other("pre-dispatch hold expired"));
+            }
+        }
+    }
     let mut server = TcpStream::connect(upstream)?;
+    state.0.lock().unwrap().forwarded += 1;
     server.set_read_timeout(Some(Duration::from_secs(10)))?;
     server.write_all(&request)?;
     server.write_all(&request_body)?;
@@ -257,7 +420,7 @@ fn forward(
                 assert!(!timeout.timed_out(), "held response not released");
                 lock.fault = Fault::None;
             }
-            Fault::None => {}
+            Fault::None | Fault::HoldBeforePut => {}
         }
     }
     let mut lines = response_text
@@ -269,4 +432,49 @@ fn forward(
     client.write_all(lines.as_bytes())?;
     client.write_all(&response_body)?;
     Ok(())
+}
+
+#[test]
+fn fault_window_and_endpoint_pause_are_pre_forward() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let proxy = Proxy::start("127.0.0.1:1".into());
+        proxy.window(
+            "/selected".into(),
+            true,
+            &["PUT", "GET", "HEAD"],
+            Some(429),
+            Duration::from_secs(10),
+        );
+        let address = proxy.endpoint.trim_start_matches("http://").to_owned();
+        let request_address = address.clone();
+        tokio::task::spawn_blocking(move || {
+            for method in ["PUT", "GET", "HEAD"] {
+                let mut c = TcpStream::connect(&request_address).unwrap();
+                write!(
+                    c,
+                    "{method} /selected HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n"
+                )
+                .unwrap();
+                assert!(
+                    String::from_utf8(headers(&mut c).unwrap())
+                        .unwrap()
+                        .starts_with("HTTP/1.1 429")
+                );
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(proxy.counts(), (3, 1, 0));
+        proxy.pause_endpoint(true).await;
+        assert_eq!(
+            TcpStream::connect(&address).unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionRefused
+        );
+        proxy.pause_endpoint(false).await;
+        assert!(TcpStream::connect(&address).is_ok());
+    });
 }

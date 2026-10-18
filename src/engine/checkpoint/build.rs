@@ -41,7 +41,7 @@ impl Directory {
         match std::fs::remove_dir_all(&self.path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io(format!("cleanup {}: {e}", self.path.display()))),
+            Err(e) => return Err(io(e)),
         }
         self.bytes = 0;
         self.permit.take();
@@ -675,7 +675,7 @@ pub(crate) fn build(
         validate(&directory.path, &c, view.schema().limits())?;
         Ok(manifest)
     }))
-    .unwrap_or_else(|_| Err(io("checkpoint artifact worker panicked")));
+    .unwrap_or_else(|_| Err(super::worker_error("checkpoint artifact worker panicked")));
     usage.build_time = started.elapsed();
     match result {
         Ok(manifest) => {
