@@ -19,6 +19,7 @@ not Query latency. Code: commit `c9dc847` (fix) against `d8051e1` (S5 baseline).
 | 8 Structures fit access | O(n²) split search; linear page and replaced-page lookups | `Page::new` per candidate boundary; `Vec` find and contains | Prefix shapes; `HashMap`/`HashSet` keyed by `PageRef` | Part of the totals above |
 | 9 Fill budgets | 513 PUTs for 1,152 pages | Packs were cut at every level change in DFS post-order | Stable sort candidate pages by level | 513 → 19 PUTs (random 1K); 527 → 70 (random 32K) |
 | 10 Model first | Random 32K rewrote 99.9% of leaves | COW page rewrite: L·(1 − e^(−k/L)) predicted 888 of 4,126 leaves for k = 1,000; measured 888 | None in this fix (structural; owned by checkpoint cadence) | Upload 514 MiB → 513 MiB |
+| 11 Port the cost model | Every symptom in rows 1, 3 and 5 grew from one porting gap | The tree followed bbolt v1.4.3 rules but not its cost structure: bbolt materializes a page once per transaction (`Bucket.node` caches in `b.nodes`), mutates it in place (`node.put`), flags deletes (`node.del`), and runs `rebalance` then `spill` once at `Tx.Commit` with a one-pass `splitIndex` over actual `node.size()`. The port copied the path per mutation, split eagerly, and sized by format caps | Batch per touched node, one-pass split, actual-length shapes, borrowed reads | Node constructions per 32K hot batch 4,096 → 3,001 (per chunk); bbolt-equivalent is about one per touched node per transaction, so a gap remains |
 
 ## Regressions recorded with the fix
 
@@ -26,6 +27,13 @@ not Query latency. Code: commit `c9dc847` (fix) against `d8051e1` (S5 baseline).
 | --- | --- | --- |
 | Actual-length operation leaves | operation-random-1k PUTs 3,043 → 26; build 36.0 s → 2.3 s | Upload 32.9 MiB → 119.6 MiB: each random new ID rewrites a larger leaf |
 | Lazy page materialization | Scattered 32K lookups 2.77 s → 1.81 s | Hot/ordered 32K lookups 0.04 s → 0.10 s: a column view and one entry decode per lookup |
+
+## Remaining porting gap
+
+Kivo still copies a touched node once per scheduler chunk (32 keys by default),
+not once per transaction as bbolt does. A hot batch therefore constructs about
+one path per chunk. Reusing uniquely owned local nodes across chunks
+(`Arc::get_mut`) is a candidate next step; it is not implemented or measured.
 
 ## Remaining cost after the fix
 
@@ -35,6 +43,11 @@ block digest, pack digest, upload reread check) are design requirements. The
 dependency change that needs separate approval.
 
 ## Design references
+
+- bbolt v1.4.3, commit `68e6b96e6b74ebc396ac1aa7186c92e616960bd1`: `node.go`
+  (`put`, `del`, `size`, `split`, `splitTwo`, `splitIndex`, `spill`,
+  `rebalance`), `bucket.go` (`node`, `Put`, `DefaultFillPercent = 0.5`),
+  `tx.go` (`Commit` calls `rebalance` then `spill`). MIT license.
 
 - Müller, Benson, Leis, "B-Trees Are Back: Engineering Fast and Pageable Node
   Layouts", SIGMOD 2025 (variable-size records, node layouts).

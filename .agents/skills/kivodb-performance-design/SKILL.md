@@ -1,6 +1,6 @@
 ---
 name: kivodb-performance-design
-description: Performance design principles and measurement method for kivodb-rs (index tree, scheduler, pages and packs, WAL, checkpoint, object store, resource accounting). Use this skill whenever a kivodb-rs task designs, reviews, changes or measures a hot path, a byte or CPU budget, a resource ledger charge, a page/pack/IPC size bound, hashing or verification, retries and chunking, caching, or F3/benchmark results — and whenever someone asks why something is slow, how to make it faster, or whether a change regressed performance, even if they do not say "performance".
+description: Performance design principles and measurement method for kivodb-rs (index tree, scheduler, pages and packs, WAL, checkpoint, object store, resource accounting). Use this skill whenever a kivodb-rs task designs, reviews, changes or measures a hot path, ports or adapts an algorithm from a reference implementation or paper (bbolt, PostgreSQL, InnoDB), a byte or CPU budget, a resource ledger charge, a page/pack/IPC size bound, hashing or verification, retries and chunking, caching, or F3/benchmark results — and whenever someone asks why something is slow, how to make it faster, or whether a change regressed performance, even if they do not say "performance".
 ---
 
 # KivoDB performance design
@@ -128,7 +128,41 @@ parameter or architecture change. If it does not, the gap is implementation
 waste. Example model: uniform random updates touch L·(1 − e^(−k/L)) of L leaves
 for k updates. Write the model in the analysis before proposing a fix.
 
-### 11. Record every trade-off and regression
+### 11. Port the cost model with the algorithm
+
+Ask: when this code follows a reference implementation (bbolt, PostgreSQL,
+InnoDB, a paper), which reference mechanisms make each operation cheap, and
+does the port keep them?
+
+A reference teaches correctness rules and edge cases, but its speed often comes
+from structure around those rules: a per-transaction node cache, in-place
+mutation of private copies, work deferred to commit, sizes from actual bytes,
+zero-copy reads. Kivo adaptations (immutable published roots, async page
+loading with NeedPages replay, bounded workspaces, authenticated remote pages,
+proved IPC bounds) are often necessary, and each can silently change the cost
+per operation. The S5 directory tree followed bbolt's put, delete, split and
+rebalance rules, but replaced its per-transaction node cache and commit-time
+spill with per-mutation path copying and eager splits, which made one mutation
+cost tree height × page size.
+
+Before and after porting:
+
+1. Write a cost table: for each operation (lookup, put, delete, split, merge,
+   commit), give the reference cost and its source location, then the port's
+   cost. Name the amortizing mechanism, for example bbolt `Bucket.node()`
+   caching in `b.nodes`, `node.put` in place, `rebalance`/`spill` at
+   `Tx.Commit`, and one-pass `splitIndex` over `node.size()`.
+2. For each Kivo adaptation, state how it changes a row of the table and how
+   the port restores the amortization (for example, batch per touched node
+   instead of a mutable cache).
+3. Add tests that guard the cost invariants, not only correctness: node
+   materializations or constructions per batch ≤ touched nodes, one split pass
+   per node, no full-page copy on read-only paths.
+4. Measure the port against the reference's complexity on a hot workload (one
+   page, many updates) and a scattered workload before declaring the port done.
+   Record the remaining gap explicitly.
+
+### 12. Record every trade-off and regression
 
 Ask: what gets worse?
 
