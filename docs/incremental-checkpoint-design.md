@@ -1,5 +1,14 @@
 # Incremental checkpoint protocol
 
+Scope: This is a historical proposal. The
+[index refactor](../index-read-write-design.md) supersedes its version-run merge,
+v1 conversion, secondary-index, tombstone-removal, and GC pin protocols for the
+new format. Use the refactor's exact PK directory, prepared Q visibility,
+no-compatibility rule, retained tombstones, and atomic retirement protocol.
+Use [index persistence format](index-persistence-format.md) for new objects.
+The sections below remain as historical context, not implementation requirements
+for the new format. Shared I/Q/C and original-result invariants still apply.
+
 Status: Design for a separate implementation phase. The current engine still
 uses the v1 full checkpoint path. This document completes the SD1 protocol
 proposal; it does not claim incremental storage, compaction, or object collection

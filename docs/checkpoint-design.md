@@ -1,7 +1,13 @@
 # Rust Checkpoint Design
 
-The separate [incremental checkpoint protocol](incremental-checkpoint-design.md)
-defines SD1 and its later implementation stages. The full v1 path remains active.
+Scope: This document describes the full v1 checkpoint path, which remains active.
+The [index refactor](../index-read-write-design.md) and
+[persistence format](index-persistence-format.md) define its replacement.
+The [incremental checkpoint proposal](incremental-checkpoint-design.md) is
+historical. Its version-run merge and v1 conversion are not new-format requirements.
+New flushes persist prepared visibility; independent compaction does not advance C.
+The original publication identity, result coverage, confirmation, installation,
+and reader protection contracts remain required.
 
 Status: Detailed design. Explicit remote publication and installation are
 implemented within the [current publication boundary](checkpoint-publication.md).

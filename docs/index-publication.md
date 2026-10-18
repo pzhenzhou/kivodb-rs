@@ -1,5 +1,10 @@
 # Write-side index publication
 
+Scope: This document describes the current full-checkpoint implementation.
+For the new format, use the [protocol baseline](index-protocol-baseline.md)
+and [index refactor](../index-read-write-design.md). Existing behavior is not
+proof that the replacement format or its readers are implemented.
+
 The Engine publishes immutable indexes and ReadViews at Q. Native Put still
 completes after durable WAL and I. [Checkpoint installation](checkpoint-publication.md)
 advances C independently. This implementation

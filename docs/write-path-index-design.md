@@ -1,8 +1,16 @@
 # Rust Write Path Index Design
 
+Scope: This document describes the existing index model and its earlier design.
+For the new format, the [index refactor](../index-read-write-design.md) supersedes
+automatic secondary roots, resident base maps, and query-time version screening.
+The [persistence format](index-persistence-format.md) defines the new page
+contracts. The typed KeyCodec rules below remain applicable. These target
+changes do not claim that the current implementation has been replaced.
+
 Status: Typed KeyCodec, immutable memory index roots, and Q publication are
 implemented. See [index publication](index-publication.md) for the executable
-scope and limits. Persistent indexes and checkpoint installation remain pending. The [write design](write-path-design.md) defines Put, ownership,
+scope and limits. The current full checkpoint path persists indexes and installs confirmed bases.
+The new paged directories and prepared visibility remain unimplemented. The [write design](write-path-design.md) defines Put, ownership,
 and `C <= Q <= I`. The [checkpoint design](checkpoint-design.md) defines persistent
 authority. Indexes never replace the [WAL](wal-log-design.md) as decided history.
 

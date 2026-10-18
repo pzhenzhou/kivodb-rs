@@ -30,7 +30,7 @@ Use raft-engine 0.4.2 and the minimal protobuf entry wrapper. Keep Arrow payload
 
 Put implementation code under `src/engine/wal/`. Keep `src/` free of source files at its root. Keep configuration in `src/common/config/kivo_config.rs`.
 
-Record development progress and test evidence in `tmp/wal-log-progress.md`. Do not use `rust-refactor-plan.md` as a progress log. Mark a stage complete only after its acceptance criteria pass.
+Record development progress and test evidence in `tmp/wal-log-progress.md`. Do not use design documents as progress logs. Mark a stage complete only after its acceptance criteria pass.
 
 ## 2. Milestone overview
 

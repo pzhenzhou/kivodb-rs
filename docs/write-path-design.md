@@ -1,11 +1,21 @@
 # Rust Write Path Design
 
-Status: Detailed design with partial implementation. The synchronous WAL and
-C=0 Catalog/Engine composition exist. See [Catalog authority](catalog-authority.md)
-for the startup and DDL boundary. [Put ingestion](put-ingestion.md) now connects
-submission, durable WAL, complete I publication, and private C=0 recovery.
-[Index publication](index-publication.md) now publishes complete prefixes at Q.
-Nonempty checkpoint recovery and remote checkpoint publication remain future work.
+Status: The current write path implements WAL, Put/I, memory indexes/Q,
+full checkpoint publication/install, and recovery. SQL remains Unsupported.
+See [Put ingestion](put-ingestion.md), [index publication](index-publication.md),
+[checkpoint publication](checkpoint-publication.md), and
+[recovery](recovery-maintenance.md) for implemented boundaries.
+
+For the new format, the [index refactor](../index-read-write-design.md)
+supersedes secondary-root requirements, resident-base storage, and per-row
+query version screening. Q must publish a complete visible relation, including
+Tail live selections and base deletion overlays. The new format has no v1
+conversion. Compaction is independent of query correctness and flush.
+The [protocol baseline](index-protocol-baseline.md) separates retained contracts
+from replacements. WAL decisions, original results, Catalog authority, batch
+upsert, and C <= Q <= I remain required. Resource reservation and retry changes
+in the [review plan](../kivodb-rs-design-review-plan.md) override earlier resource
+and recovery proposals below; those changes are not declared implemented here.
 
 ## 1. Scope and authority
 
@@ -62,8 +72,8 @@ and `internal/catalog` establish actual behavior.
   This requires a versioned WAL extension, not foreground deduplication.
 - Go storage versions and native dependencies are not Rust format requirements.
   Rust directories and object prefixes are independent.
-- The root `rust-refactor-plan.md` is absent in this checkout. This document does
-  not infer additional migration acceptance from an unavailable file.
+- The latest index design, persistence format, task criteria, and review plan
+  define the target contract. The retired migration plan is not a prerequisite.
 
 ## 2. Shared identities and publication state
 

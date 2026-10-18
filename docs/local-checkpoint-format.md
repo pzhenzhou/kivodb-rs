@@ -1,5 +1,10 @@
 # Local checkpoint artifacts
 
+Scope: This document describes the current full-checkpoint implementation.
+For the new format, use the [protocol baseline](index-protocol-baseline.md)
+and [index refactor](../index-read-write-design.md). Existing behavior is not
+proof that the replacement format or its readers are implemented.
+
 This document specifies the implemented local proposal format. See
 [checkpoint-design.md](checkpoint-design.md) for the authority protocol and
 [write-path-index-design.md](write-path-index-design.md) for index semantics.

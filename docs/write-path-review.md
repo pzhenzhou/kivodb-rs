@@ -315,7 +315,7 @@ Other explicit boundaries remain:
 
 The review read the Rust implementation and current design documents. It also
 checked the Go write-path, index, catalog, and Dynamic contracts for business intent.
-The `rust-refactor-plan.md` referenced by AGENTS.md is absent in this checkout.
+The retired migration plan is not a current implementation prerequisite.
 Current Rust code takes precedence over historical skeleton descriptions.
 
 Four temporary probes passed by reproducing WP-R1 through WP-R4. They used the

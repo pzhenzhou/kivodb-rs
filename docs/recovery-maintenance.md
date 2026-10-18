@@ -1,5 +1,10 @@
 # Recovery and automatic maintenance
 
+Scope: This document describes the current full-checkpoint implementation.
+For the new format, use the [protocol baseline](index-protocol-baseline.md)
+and [index refactor](../index-read-write-design.md). Existing behavior is not
+proof that the replacement format or its readers are implemented.
+
 The Engine recovers a fenced remote checkpoint plus the ordered local WAL tail.
 The existing maintenance scheduler drives indexing, checkpoint construction,
 publication, logical WAL reclaim, and per-history physical purge. It does not execute
@@ -99,22 +104,33 @@ target without changing an active checkpoint's fixed T. `request_checkpoint`
 continues to expose local artifact construction for explicit callers.
 
 A completed install triggers covered-memory release, reclaim, purge, and local
-source cleanup. A failed reclaim retries the same boundary after
-`checkpoint.retry_interval`. Queue saturation is a distinct pre-admission outcome.
-It does not consume an execution retry or fail the service. Retirement retains
-its tombstone and receipt and retries after a capacity notification. Accepted
-uncertain execution and fatal worker failure still require recovery.
-Build or definite pre-CAS failure can clean up and
-start another bounded attempt. `checkpoint.retry_attempts` caps these attempts.
-Exhaustion remains observable until an explicit request resumes maintenance.
-Impossible capacity and corrupt/uncertain authority do not become governor rejects.
+source cleanup. Checkpoint and reclaim retain separate failures, round counts,
+and retry times. Queue saturation is a capacity wait, not a failed attempt.
+WAL errors retain their typed source and default to terminal. Only a proven safe
+pre-mutation transient failure can retry; store fail-stop remains authoritative.
 
-Unknown publication uses the existing bounded exact-publication resolution window.
-The automatic lane does not start another window after exhaustion. It retains the
-original objects, bytes, condition, Q pause, and admission block. Explicit exact-ID
-resume or fenced restart resolves that obligation. Other histories can use free
-workers and reservations. A retained proposal can still consume finite temporary
-capacity; worker availability does not imply unlimited memory or disk capacity.
+`checkpoint.retry_attempts` is the maximum attempts per round (default 3,
+range 1 through 128). `retry_round_timeout` bounds the round deadline. The
+`retry_interval` minimum and `retry_backoff_max` cap control exponential backoff
+with positive jitter. Defaults are correctness settings, not measured production
+recommendations. Explicit maintenance requests may expedite a completed transient
+round; they do not reset active budgets or clear terminal failures.
+
+A round starts at most one full build. After a transient pre-CAS failure, the
+owner joins local work and cleans its files before another round. It retains
+bounded orphan diagnostics and aggregate possible-byte counters; these neither
+authorize deletion nor gate progress. Temporary resident quota competition waits
+for available quota. Static capacity, corruption, unknown source, and configuration
+failures stop automatic retries. Failure remains visible until the failed work
+succeeds. Old waiter results never change.
+
+Pending CURRENT resolution runs before ordinary checkpoint and reclaim work.
+It retains the exact proposal, prepared state, and Q pause across rounds. It
+installs a confirmed proposal or conditionally fences only its original parent.
+The attempted fence bytes and version remain fixed after a lost response.
+Only installation or confirmed exclusion clears publication uncertainty. The
+same owner handles explicit recovery and automatic recovery. Other histories
+can use released workers; retained proposals still consume their reservations.
 
 Close seals admission, wakes timers, stops new turns, and joins started build,
 publication, reclaim, purge, and cleanup work. An observer cannot cancel ownership.
@@ -150,8 +166,8 @@ Project tests cover nonempty base/tail recovery, empty retained logs, result-onl
 recovery, repeated checkpoint construction after reclaim, consumer floors,
 reclaim retry, physical purge with another live history, and old-view ownership.
 An injected lost reclaim completion verifies the atomic durable metadata pair.
-Automatic byte and interval triggers, manual request coalescing, retry exhaustion,
-explicit resume, and unknown-owner fairness have scheduler tests.
+Automatic byte and interval triggers, manual request coalescing, bounded rounds,
+automatic recovery, and unknown-owner fairness have scheduler tests.
 
 Seven child-process exits bypass destructors before/after CAS, installation,
 reclaim, and finish_recovery. Reopen checks the authoritative C, continuous I, and

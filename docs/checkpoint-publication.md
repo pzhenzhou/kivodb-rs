@@ -1,5 +1,10 @@
 # Checkpoint publication and installation
 
+Scope: This document describes the current full-checkpoint implementation.
+For the new format, use the [protocol baseline](index-protocol-baseline.md)
+and [index refactor](../index-read-write-design.md). Existing behavior is not
+proof that the replacement format or its readers are implemented.
+
 The Engine can explicitly publish a LocalReady proposal and atomically install
 its confirmed base. The shared scheduler also drives
 [automatic maintenance and WAL reclaim](recovery-maintenance.md). Query execution remains out of scope. The [checkpoint design](checkpoint-design.md)
@@ -50,10 +55,11 @@ serialization order is not an identity: local format comparison uses structured
 values. Once encoded for remote publication, the bytes themselves are retained.
 
 Object I/O still belongs to the adapter. Catalog CURRENT and table CURRENT are
-separate protocols. Checkpoint resolution currently uses the configured
-`catalog.io_timeout`, `catalog.operation_timeout`, and
-`objects.resolution_attempts` policy. Each explicit resume starts one bounded
-window. There is no automatic retry timer after a window expires.
+separate protocols. Checkpoint rounds use `checkpoint.retry_attempts` and an absolute
+`checkpoint.retry_round_timeout`. Object calls also respect `catalog.io_timeout`.
+The owner shares the remaining retry allowance and deadline across phases.
+A started local worker retains its leases until it exits, even after the deadline.
+Timers schedule later rounds with capped backoff. Transport retries remain disabled.
 
 ## Prepare, resolve, and install
 
@@ -78,10 +84,19 @@ and checkpoint samples expose phase, failure, target, ID, attempts, publication
 age, and pause age.
 
 `resume_publication(id)` resolves only the exact retained ID. It does not build
-a new proposal. `recover_publication(id)` conditionally fences an observed
-original parent or exact committed proposal. Only confirmed fencing can exclude
-a delayed original CAS. Divergent authority requires database restart. Unknown
-fencing remains blocked. Neither entry replaces the original proposal bytes.
+a new proposal. Automatic maintenance and `recover_publication(id)` share one
+owner. They first read CURRENT and install an exact committed proposal. They may
+conditionally fence only the validated original parent, while installation
+ownership and lifecycle still permit recovery. Other authority requires database
+recovery. A single old read never establishes rejection.
+
+The fence preserves the authority pointer and changes only its fence token.
+Its original condition and bytes survive lost responses and later rounds.
+Resolve and fence share one round budget. Concurrent explicit calls join that
+round. Confirmed exclusion returns `PublicationExcluded`, releases the old pause,
+and schedules a new checkpoint; exclusion alone does not advance C. Unknown
+fencing keeps the original publication blocked. Successful installation still
+respects capacity, index health, Close, and DROP gates.
 
 Install checks expected base, frozen Q, epoch, and pause ownership. Under the
 publication lock it swaps the prepared ReadView and clears this publication's
