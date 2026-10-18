@@ -40,6 +40,30 @@ struct RequestLease {
     _bytes: Option<OwnedSemaphorePermit>,
 }
 
+/// Raw ETag and version-ID lengths that a token may carry. S3 documents
+/// version IDs of at most 1,024 bytes; ETags are quoted digests far below 128.
+const ETAG_MAX_BYTES: usize = 128;
+const VERSION_ID_MAX_BYTES: usize = 1024;
+
+/// Longest version token that `token` can produce for `scope`. JSON escaping
+/// at most doubles the printable ETag and version-ID characters.
+pub(crate) fn version_token_bound(scope: &str) -> usize {
+    serde_json::to_string(&Token {
+        scope: scope.into(),
+        etag: String::new(),
+        version: Some(String::new()),
+    })
+    .map_or(usize::MAX, |token| token.len())
+    .saturating_add(2 * (ETAG_MAX_BYTES + VERSION_ID_MAX_BYTES))
+}
+/// How a PUT obtains the body digest that its returned identity records.
+enum BodyDigest {
+    Compute,
+    /// Hash the body and require this digest (a reopened caller-owned file).
+    Expect([u8; 32]),
+    /// The digest of these exact immutable bytes, from `VerifiedBytes`.
+    Verified([u8; 32]),
+}
 // Blocking jobs retain the request and byte leases even if their observer drops.
 async fn hash_bytes(
     body: ObjectBytes,
@@ -164,13 +188,28 @@ impl S3Store {
         let etag = etag
             .filter(|s| !s.is_empty())
             .ok_or_else(|| ObjectError::Unsupported("missing ETag condition token".into()))?;
-        serde_json::to_string(&Token {
+        if etag.len() > ETAG_MAX_BYTES
+            || version
+                .as_ref()
+                .is_some_and(|v| v.len() > VERSION_ID_MAX_BYTES)
+        {
+            return Err(ObjectError::Unsupported(
+                "oversized ETag or version ID".into(),
+            ));
+        }
+        let token = serde_json::to_string(&Token {
             scope: self.scope.clone(),
             etag,
             version,
         })
-        .map(ObjectVersion)
-        .map_err(|e| ObjectError::Corruption(e.to_string()))
+        .map_err(|e| ObjectError::Corruption(e.to_string()))?;
+        // Directory pages are sized with `version_bytes`; never exceed it.
+        if token.len() > self.version_bytes() {
+            return Err(ObjectError::Unsupported(
+                "version token exceeds its bound".into(),
+            ));
+        }
+        Ok(ObjectVersion(token))
     }
 
     fn decode_token(&self, version: &ObjectVersion) -> Result<Token, ObjectError> {
@@ -278,6 +317,11 @@ impl S3Store {
         })
     }
 
+    /// Upper bound of every version token this store returns.
+    pub fn version_bytes(&self) -> usize {
+        version_token_bound(&self.scope)
+    }
+
     pub async fn put(
         &self,
         key: ObjectKey,
@@ -285,16 +329,20 @@ impl S3Store {
         condition: WriteCondition,
     ) -> Result<ObjectIdentity, ObjectError> {
         let lease = self.acquire(body.len()).await?;
-        self.put_inner(key, body, condition, lease, None).await
+        self.put_inner(key, body, condition, lease, BodyDigest::Compute)
+            .await
     }
 
     /// The storage owner supplies bytes that retain its independent upload lease.
+    /// Their digest was computed from these exact immutable bytes, so this call
+    /// does not hash them again.
     pub(crate) async fn put_reserved_data(
         &self,
         key: ObjectKey,
-        body: ObjectBytes,
-        expected: [u8; 32],
+        body: VerifiedBytes,
     ) -> Result<ObjectIdentity, ObjectError> {
+        let digest = body.sha256();
+        let body = body.bytes().clone();
         if body.is_empty() || body.len() as u64 > crate::common::config::ANALYTICS_DATA_MAX_BYTES {
             return Err(ObjectError::ResourceExhausted);
         }
@@ -310,8 +358,14 @@ impl S3Store {
             _slot: slot,
             _bytes: None,
         };
-        self.put_inner(key, body, WriteCondition::IfAbsent, lease, Some(expected))
-            .await
+        self.put_inner(
+            key,
+            body,
+            WriteCondition::IfAbsent,
+            lease,
+            BodyDigest::Verified(digest),
+        )
+        .await
     }
 
     /// Verify a create-only object's fixed identity without a second whole-object buffer.
@@ -367,7 +421,7 @@ impl S3Store {
         body: ObjectBytes,
         condition: WriteCondition,
         lease: RequestLease,
-        expected_digest: Option<[u8; 32]>,
+        digest: BodyDigest,
     ) -> Result<ObjectIdentity, ObjectError> {
         let mode = match condition {
             WriteCondition::IfAbsent => PutMode::Create,
@@ -381,12 +435,19 @@ impl S3Store {
         };
         let path = self.path(&key)?;
         let length = body.len() as u64;
-        let (sha256, _lease) = hash_bytes(body.clone(), lease).await?;
-        if expected_digest.is_some_and(|expected| expected != sha256) {
-            return Err(ObjectError::Corruption(
-                "upload source identity changed".into(),
-            ));
-        }
+        let (sha256, _lease) = match digest {
+            BodyDigest::Verified(sha256) => (sha256, lease),
+            BodyDigest::Compute => hash_bytes(body.clone(), lease).await?,
+            BodyDigest::Expect(expected) => {
+                let (sha256, lease) = hash_bytes(body.clone(), lease).await?;
+                if expected != sha256 {
+                    return Err(ObjectError::Corruption(
+                        "upload source identity changed".into(),
+                    ));
+                }
+                (sha256, lease)
+            }
+        };
         // Bytes owns the immutable source; it stays alive through actual send completion.
         let payload = body.0.clone().into();
         let result = tokio::time::timeout(
@@ -457,8 +518,14 @@ impl S3Store {
         })
         .await
         .map_err(|e| ObjectError::InvalidInput(format!("file worker failed: {e}")))??;
-        self.put_inner(key, body, WriteCondition::IfAbsent, lease, Some(sha256))
-            .await
+        self.put_inner(
+            key,
+            body,
+            WriteCondition::IfAbsent,
+            lease,
+            BodyDigest::Expect(sha256),
+        )
+        .await
     }
 
     /// Seal new entry and join all entered calls, including queued I/O budgets.
@@ -615,5 +682,24 @@ mod classification_tests {
                 matches!(classify(e, writing), ObjectError::Unclassified { writing: actual, .. } if actual == writing)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod version_token_tests {
+    use super::*;
+
+    /// Directory parents are sized with this bound before child packs upload.
+    #[test]
+    fn version_token_bound_covers_escaped_maximum_fields() {
+        let scope = "http://127.0.0.1:18334/bucket/prefix";
+        let token = serde_json::to_string(&Token {
+            scope: scope.into(),
+            etag: "\"".repeat(ETAG_MAX_BYTES),
+            version: Some("\"".repeat(VERSION_ID_MAX_BYTES)),
+        })
+        .unwrap();
+        assert!(token.len() <= version_token_bound(scope));
+        assert!(version_token_bound(scope) < crate::storage::analytics::OBJECT_STRING_CAP);
     }
 }

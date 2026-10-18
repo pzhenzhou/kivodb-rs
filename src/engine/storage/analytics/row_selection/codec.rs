@@ -124,6 +124,7 @@ impl SelectionPage {
             rows: 1,
             file_keys: 0,
             key_bytes: 0,
+            object_bytes: 0,
             selection_items: items,
         };
         let bounds = IpcBounds::for_schema(&schema, shape)?;
@@ -154,9 +155,9 @@ impl SelectionPage {
         let batch = RecordBatch::try_new(schema.clone(), arrays)
             .map_err(|_| FormatError::Corruption("selection batch"))?;
         let bytes = page::encode_batch(&batch)?;
-        preflight_page(
+        // The digest is computed once by the artifact writer, not here.
+        crate::storage::analytics::preflight::preflight_layout(
             &bytes,
-            &crate::object_store::digest(&bytes),
             &schema,
             shape,
             caps.encoded,
@@ -177,8 +178,22 @@ impl SelectionPage {
             return Err(FormatError::Corruption("selection page shape"));
         }
         let schema = selection_schema();
-        preflight_page(bytes, &digest, &schema, shape, caps.encoded, caps.decoded)?;
-        let batch = page::decode_batch(bytes, schema)?;
+        // The declared shape is an upper bound: observed lists may not exceed it.
+        let observed = preflight_page(
+            bytes,
+            &digest,
+            &schema,
+            PageExpectation {
+                rows: 1,
+                decoded_bytes: IpcBounds::for_schema(&schema, shape)?.decoded,
+            },
+            caps.encoded,
+            caps.decoded,
+        )?;
+        if observed.selection_items > shape.selection_items {
+            return Err(FormatError::Corruption("selection list capacity"));
+        }
+        let batch = page::decode_batch(bytes::Bytes::copy_from_slice(bytes), schema)?;
         let c = batch
             .columns()
             .iter()

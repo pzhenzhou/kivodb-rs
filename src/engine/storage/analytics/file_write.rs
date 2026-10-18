@@ -19,32 +19,18 @@ use crate::api::{EngineError, LogIdentity};
 use crate::catalog::MetadataObjects;
 use crate::common::config::{FileWriteConfig, FlatEncodingBound, FlatWriteLimits};
 use crate::object_store::{
-    ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ReadTarget, S3Store, WriteCondition,
+    ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ReadTarget, S3Store, VerifiedBytes,
+    WriteCondition,
 };
 use crate::resources::{Claim, Lease, Ledger};
 use crate::storage::flat_probe::FlatInput;
 
-/// A leased immutable upload buffer. Adapter clones retain its source file and quota.
-#[derive(Clone)]
-pub struct UploadBytes {
-    bytes: ObjectBytes,
-    digest: [u8; 32],
-}
-impl UploadBytes {
-    pub fn bytes(&self) -> &ObjectBytes {
-        &self.bytes
-    }
-
-    pub fn digest(&self) -> [u8; 32] {
-        self.digest
-    }
-}
 /// The storage consumer requires independent data PUT capacity and bounded verification.
 pub trait DataObjects: MetadataObjects {
     fn put_data(
         &self,
         key: ObjectKey,
-        bytes: UploadBytes,
+        bytes: VerifiedBytes,
     ) -> impl Future<Output = Result<ObjectIdentity, ObjectError>> + Send;
     fn verify_data(
         &self,
@@ -52,14 +38,19 @@ pub trait DataObjects: MetadataObjects {
         length: u64,
         digest: [u8; 32],
     ) -> impl Future<Output = Result<ObjectIdentity, ObjectError>> + Send;
+    /// Upper bound of the version tokens that uploads return. Directory
+    /// parents are sized with it before their child packs are uploaded.
+    fn version_bytes(&self) -> usize {
+        super::OBJECT_STRING_CAP
+    }
 }
 impl DataObjects for S3Store {
     async fn put_data(
         &self,
         key: ObjectKey,
-        bytes: UploadBytes,
+        bytes: VerifiedBytes,
     ) -> Result<ObjectIdentity, ObjectError> {
-        self.put_reserved_data(key, bytes.bytes, bytes.digest).await
+        self.put_reserved_data(key, bytes).await
     }
 
     async fn verify_data(
@@ -69,6 +60,10 @@ impl DataObjects for S3Store {
         digest: [u8; 32],
     ) -> Result<ObjectIdentity, ObjectError> {
         self.verify_data(key, length, digest).await
+    }
+
+    fn version_bytes(&self) -> usize {
+        S3Store::version_bytes(self)
     }
 }
 
@@ -114,10 +109,16 @@ impl Registry {
     }
 }
 
+/// Data files publish integrity blocks. Directory and selection artifacts are
+/// authenticated by their whole digest and per-page digests, so they hash once.
+enum FileDigests {
+    Data(DataDigests),
+    Artifact { length: u64, whole: [u8; 32] },
+}
 /// A completed local artifact. The last source or transport owner removes the file.
 pub struct EncodedFile {
     path: PathBuf,
-    digests: DataDigests,
+    digests: FileDigests,
     rows: u64,
     lease: Arc<Lease>,
     registry: Arc<Registry>,
@@ -128,7 +129,10 @@ impl EncodedFile {
     }
 
     pub fn length(&self) -> u64 {
-        self.digests.length()
+        match &self.digests {
+            FileDigests::Data(d) => d.length(),
+            FileDigests::Artifact { length, .. } => *length,
+        }
     }
 
     pub fn rows(&self) -> u64 {
@@ -136,7 +140,10 @@ impl EncodedFile {
     }
 
     pub fn digest(&self) -> [u8; 32] {
-        *self.digests.whole_digest()
+        match &self.digests {
+            FileDigests::Data(d) => *d.whole_digest(),
+            FileDigests::Artifact { whole, .. } => *whole,
+        }
     }
 }
 impl Drop for EncodedFile {
@@ -348,9 +355,17 @@ impl<S: DataObjects> FileWriter<S> {
                 };
                 file.write_all(&bytes).map_err(local)?;
                 file.sync_all().map_err(local)?;
-                let digests =
-                    hash_encoded_file(&mut std::io::Cursor::new(&bytes), bytes.len() as u64)
-                        .map_err(integrity_error)?;
+                if bytes.is_empty()
+                    || bytes.len() as u64 > crate::common::config::ANALYTICS_DATA_MAX_BYTES
+                {
+                    return Err(format_error(FormatError::ResourceExhausted(
+                        "encoded artifact length",
+                    )));
+                }
+                let digests = FileDigests::Artifact {
+                    length: bytes.len() as u64,
+                    whole: crate::object_store::digest(&bytes),
+                };
                 let artifact = Arc::new(EncodedFile {
                     path,
                     digests,
@@ -530,7 +545,9 @@ impl<S: DataObjects> FileWriter<S> {
                 sink.file.sync_all().map_err(local)?;
                 let length = sink.bytes;
                 sink.file.seek(SeekFrom::Start(0)).map_err(local)?;
-                let digests = hash_encoded_file(&mut sink.file, length).map_err(integrity_error)?;
+                let digests = FileDigests::Data(
+                    hash_encoded_file(&mut sink.file, length).map_err(integrity_error)?,
+                );
                 drop(sink);
                 // The completed owner now has the same path and lease; disarm the temporary guard.
                 let artifact = Arc::new(EncodedFile {
@@ -609,7 +626,7 @@ impl<S: DataObjects> FileWriter<S> {
                 std::fs::rename(source, &path).map_err(local)?;
                 Ok(Arc::new(EncodedFile {
                     path,
-                    digests,
+                    digests: FileDigests::Data(digests),
                     rows,
                     lease,
                     registry: owner.registry.clone(),
@@ -683,27 +700,29 @@ impl<S: DataObjects> FileWriter<S> {
                 let mut bytes = vec![0; source.length() as usize];
                 input.read_exact(&mut bytes).map_err(local)?;
                 let mut extra = [0];
-                if input.read(&mut extra).map_err(local)? != 0
-                    || crate::object_store::digest(&bytes) != source.digest()
-                {
-                    return Err(EngineError::Corruption {
-                        reason: "frozen upload source changed".into(),
-                    });
+                let changed = || EngineError::Corruption {
+                    reason: "frozen upload source changed".into(),
+                };
+                if input.read(&mut extra).map_err(local)? != 0 {
+                    return Err(changed());
                 }
-                let digest = source.digest();
+                let expected = source.digest();
                 let body = bytes::Bytes::from_owner(UploadOwner {
                     bytes,
                     _file: source,
                     _lease: lease,
                     _active: held,
                 });
-                Ok(UploadBytes {
-                    bytes: ObjectBytes::from_bytes(
-                        body,
-                        crate::common::config::ANALYTICS_DATA_MAX_BYTES as usize,
-                    )?,
-                    digest,
-                })
+                // The one hash of the reread bytes both detects a changed source
+                // file and supplies the digest that the adapter does not repeat.
+                let verified = VerifiedBytes::hash(ObjectBytes::from_bytes(
+                    body,
+                    crate::common::config::ANALYTICS_DATA_MAX_BYTES as usize,
+                )?);
+                if verified.sha256() != expected {
+                    return Err(changed());
+                }
+                Ok(verified)
             })
             .await
             .map_err(join_error)
@@ -722,7 +741,7 @@ impl<S: DataObjects> FileWriter<S> {
         &self,
         file: Arc<EncodedFile>,
         key: ObjectKey,
-        bytes: UploadBytes,
+        bytes: VerifiedBytes,
         kind: ObjectKind,
     ) -> Result<UploadedArtifact, EngineError> {
         let deadline = tokio::time::Instant::now() + self.config.retry_timeout;
@@ -777,7 +796,10 @@ impl<S: DataObjects> FileWriter<S> {
                 rows: file.rows,
             });
         }
-        let digests = file.digests.clone();
+        let FileDigests::Data(digests) = &file.digests else {
+            return Err(invalid("artifact uploaded as a data file"));
+        };
+        let digests = digests.clone();
         let table = self.identity.table_id.clone();
         let history = self.identity.history_epoch.clone();
         let reference = data.clone();
@@ -1018,7 +1040,7 @@ fn object_ref(identity: ObjectIdentity, kind: ObjectKind) -> Result<Arc<ObjectRe
 
 struct DescriptorOwner {
     bytes: bytes::Bytes,
-    _upload: UploadBytes,
+    _upload: VerifiedBytes,
 }
 impl AsRef<[u8]> for DescriptorOwner {
     fn as_ref(&self) -> &[u8] {
@@ -1054,7 +1076,7 @@ mod tests {
         async fn put_data(
             &self,
             _: ObjectKey,
-            _: UploadBytes,
+            _: VerifiedBytes,
         ) -> Result<ObjectIdentity, ObjectError> {
             Err(ObjectError::Unsupported("test adapter".into()))
         }

@@ -11,15 +11,22 @@ pub struct IpcBounds {
     pub decoded: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageShape {
     pub rows: u64,
     /// Total entries in the first-row PK file-key list, not per PK row.
     pub file_keys: u64,
     pub key_bytes: u64,
+    /// Longest object key or version string in the page. Sizing uses this
+    /// actual length; admission separately enforces the per-value format cap.
+    pub object_bytes: u64,
     /// Total selected local positions or ranges in a selection-page batch.
     pub selection_items: u64,
 }
+/// Typed decoding builds owned entries directly from Arrow columns. At most
+/// three copies are live at once: the IPC body, the Arrow buffers decoded from
+/// it, and the final owned values.
+pub(super) const DECODED_COPIES: u64 = 3;
 fn add(a: u64, b: u64) -> Result<u64, FormatError> {
     a.checked_add(b)
         .ok_or(FormatError::ResourceExhausted("IPC bound overflow"))
@@ -52,9 +59,10 @@ impl IpcBounds {
         let encoded = add(body, metadata)?;
         // Decoded arrays retain the body. Charge metadata verification/scratch
         // separately, plus allocation headers, arrays and buffer descriptors.
-        // Local typed decoding can retain the IPC body, Arrow buffers, temporary
-        // typed cells and final owned values at once. Reserve all four copies.
-        let decoded = add(add(mul(4, body)?, mul(4, metadata)?)?, mul(1024, nodes)?)?;
+        let decoded = add(
+            add(mul(DECODED_COPIES, body)?, mul(DECODED_COPIES, metadata)?)?,
+            mul(1024, nodes)?,
+        )?;
         Ok(Self { encoded, decoded })
     }
 
@@ -85,9 +93,9 @@ fn field_bound(
     }
     match field.data_type() {
         D::Binary | D::Utf8 => {
-            let cap = value_capacity(field, shape);
+            let width = value_width(field, shape);
             body = add(body, aligned(mul(add(rows, 1)?, 4)?)?)?;
-            add(body, aligned(mul(rows, cap)?)?)
+            add(body, aligned(mul(rows, width)?)?)
         }
         D::Struct(fields) => {
             for child in fields {
@@ -139,6 +147,8 @@ pub fn derive_schema_limits(limits: &AnalyticsFormatLimits) -> Result<SchemaLimi
                 } else {
                     0
                 },
+            // Key caps must hold for any adapter's references.
+            object_bytes: super::OBJECT_STRING_CAP as u64,
             selection_items: 0,
         };
         let base = IpcBounds::for_schema(&schema, shape)?;
@@ -156,9 +166,9 @@ pub fn derive_schema_limits(limits: &AnalyticsFormatLimits) -> Result<SchemaLimi
         let copies = (next.encoded - base.encoded) / 64;
         pages.push(crate::common::config::TuplePageBudget {
             fixed_encoded: base.encoded - copies,
-            fixed_decoded: base.decoded - copies * 4,
+            fixed_decoded: base.decoded - copies * DECODED_COPIES,
             key_copies: copies,
-            decoded_key_copies: copies * 4,
+            decoded_key_copies: copies * DECODED_COPIES,
         });
     }
     limits
@@ -166,13 +176,32 @@ pub fn derive_schema_limits(limits: &AnalyticsFormatLimits) -> Result<SchemaLimi
         .map_err(|_| FormatError::ResourceExhausted("minimum directory page"))
 }
 
-/// The same per-value limits govern sizing and untrusted buffer admission.
-pub(super) fn value_capacity(field: &Field, shape: PageShape) -> u64 {
-    match field.name().as_str() {
-        "key" if *field.data_type() == D::Utf8 => 4096,
-        "version" => 4096,
-        "table" | "history" | "file_id" | "operation_id" => 256,
-        "bitmap" => 131072,
-        _ => shape.key_bytes,
+/// Object key and version strings: sized by their actual maximum length,
+/// admitted up to the format cap (compare PostgreSQL `BTMaxItemSize` with
+/// free-space accounting by actual tuple size).
+pub(super) fn is_object_string(field: &Field) -> bool {
+    matches!(field.name().as_str(), "version")
+        || (field.name() == "key" && *field.data_type() == D::Utf8)
+}
+
+/// Per-value hard limit for untrusted admission. `None` means the page totals
+/// bound the value; semantic tuple caps are checked when the page is built.
+pub(super) fn value_limit(field: &Field) -> Option<u64> {
+    if is_object_string(field) {
+        return Some(super::OBJECT_STRING_CAP as u64);
     }
+    match field.name().as_str() {
+        "table" | "history" | "file_id" | "operation_id" => Some(256),
+        "bitmap" => Some(131072),
+        _ => None,
+    }
+}
+
+/// Per-value width that sizing charges. Object strings and tuples use the
+/// shape's actual maxima; small identity fields use their fixed limits.
+pub(super) fn value_width(field: &Field, shape: PageShape) -> u64 {
+    if is_object_string(field) {
+        return shape.object_bytes;
+    }
+    value_limit(field).unwrap_or(shape.key_bytes)
 }

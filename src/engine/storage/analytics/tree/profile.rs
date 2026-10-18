@@ -1,18 +1,19 @@
 //! Opt-in F3 experiment. Synthetic immutable input pages use the real IPC codec.
-//! Filters and the FIFO cache are experiment-only and do not change the format.
+//! The FIFO cache is experiment-only and does not change the format.
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use page::{FileKey, PrimaryValue};
+use page::{FileKey, PrimaryValue, VerifiedPage};
 use scheduler::{PageRequest, PageSource, Scheduler};
 
 use super::*;
 use crate::api::{EngineError, LogIdentity};
 use crate::common::config::{ArtifactCaps, FileWriteConfig, TreeBuildConfig};
-use crate::object_store::{ObjectError, ObjectIdentity, ObjectKey};
+use crate::object_store::{ObjectError, ObjectIdentity, ObjectKey, VerifiedBytes};
 use crate::resources::{Claim, Ledger};
-use crate::storage::analytics::file_write::{DataObjects, FileWriter, UploadBytes};
+use crate::storage::analytics::file_write::{DataObjects, FileWriter};
+use crate::storage::analytics::fixtures::StoredPages;
 use crate::storage::analytics::pack::PackProposal;
 use crate::storage::analytics::read::ReadCancellation;
 
@@ -24,13 +25,6 @@ pub(crate) fn key(n: u64, width: usize) -> Vec<u8> {
     bytes[..8].copy_from_slice(&n.to_be_bytes());
     bytes
 }
-fn numeric(bytes: &[u8]) -> u64 {
-    if bytes.len() == 79 {
-        u64::from_str_radix(std::str::from_utf8(&bytes[4..20]).unwrap(), 16).unwrap()
-    } else {
-        u64::from_be_bytes(bytes[..8].try_into().unwrap())
-    }
-}
 // SplitMix64 finalizer; provenance and MIT notice: test/bench/README.md.
 fn mix(mut x: u64) -> u64 {
     x ^= x >> 30;
@@ -39,59 +33,18 @@ fn mix(mut x: u64) -> u64 {
     x = x.wrapping_mul(0x94d049bb133111eb);
     x ^ (x >> 31)
 }
-#[derive(Clone)]
-struct Bloom(Vec<u64>);
-impl Bloom {
-    fn new(rows: usize) -> Self {
-        Self(vec![0; (rows * 10).div_ceil(64).max(1)])
-    }
-
-    fn positions(&self, n: u64) -> impl Iterator<Item = (usize, u64)> {
-        let bits = self.0.len() as u64 * 64;
-        let a = mix(n);
-        let b = mix(n ^ 0x123456789abcdef) | 1;
-        (0..7).map(move |i| {
-            let p = a.wrapping_add(b.wrapping_mul(i)) % bits;
-            ((p / 64) as usize, 1 << (p % 64))
-        })
-    }
-
-    fn insert(&mut self, n: u64) {
-        let positions = self.positions(n).collect::<Vec<_>>();
-        for (word, bit) in positions {
-            self.0[word] |= bit;
-        }
-    }
-
-    fn contains(&self, n: u64) -> bool {
-        self.positions(n).all(|(word, bit)| self.0[word] & bit != 0)
-    }
-
-    fn bytes(&self) -> u64 {
-        self.0.len() as u64 * 8
-    }
-}
-struct Stored {
-    reference: Arc<PageRef>,
-    bytes: Vec<u8>,
-    binding: PageSchema,
-    shape: PageShape,
-    filter: Option<Bloom>,
-}
 #[derive(Default, Clone, Copy)]
 struct Counts {
     gets: u64,
     bytes: u64,
     hits: u64,
-    hash_ns: u128,
-    decode_ns: u128,
-    filter_checks: u64,
-    filter_positives: u64,
+    /// Digest verification plus IPC decoding, measured together.
+    verify_decode_ns: u128,
 }
 #[derive(Default)]
 struct Cache {
-    pages: HashMap<String, Option<Arc<Page>>>,
-    order: VecDeque<String>,
+    pages: HashMap<Arc<PageRef>, Option<VerifiedPage>>,
+    order: VecDeque<Arc<PageRef>>,
     used: u64,
     peak: u64,
     limit: u64,
@@ -99,16 +52,8 @@ struct Cache {
     counts: Counts,
 }
 pub(crate) struct Source {
-    pages: HashMap<String, Stored>,
-    limits: AnalyticsFormatLimits,
-    key_cap: usize,
+    stored: StoredPages,
     cache: Mutex<Cache>,
-    global: Bloom,
-    leaf_filter_bytes: u64,
-    filter_build_ns: u128,
-    rows: u64,
-    per_leaf: u64,
-    leaf_ids: Vec<String>,
 }
 impl Source {
     pub(crate) fn report(&self) -> (u64, u64) {
@@ -128,110 +73,60 @@ impl Source {
         self.cache.lock().unwrap().counts = Counts::default();
     }
 
-    fn fetch(&self, r: &Arc<PageRef>) -> Page {
-        let id = r.pack().object().key();
+    /// Decoded hits share the verified page. Misses and encoded hits verify
+    /// and decode the stored block bytes once.
+    fn fetch(&self, r: &Arc<PageRef>) -> VerifiedPage {
         let mut cache = self.cache.lock().unwrap();
-        if let Some(page) = cache.pages.get(id).cloned() {
+        if let Some(page) = cache.pages.get(r).cloned() {
             cache.counts.hits += 1;
-            if cache.decoded {
-                return (*page.unwrap()).clone();
+            if let Some(page) = page {
+                return page;
             }
         } else {
             cache.counts.gets += 1;
             cache.counts.bytes += r.range().length();
         }
-        let stored = &self.pages[id];
-        let hash = Instant::now();
-        assert_eq!(digest(&stored.bytes), *r.digest());
-        cache.counts.hash_ns += hash.elapsed().as_nanos();
         let start = Instant::now();
-        let page = Page::decode(
-            &stored.bytes,
-            *r.digest(),
-            *r.schema(),
-            stored.binding.clone(),
-            stored.shape,
-            self.key_cap,
-            self.limits.directory_page,
-        )
-        .unwrap();
-        cache.counts.decode_ns += start.elapsed().as_nanos();
+        let page = self.stored.verified(r).unwrap();
+        cache.counts.verify_decode_ns += start.elapsed().as_nanos();
         let charge = if cache.decoded {
             r.decoded_bytes()
         } else {
             r.range().length()
         };
-        if charge <= cache.limit && !cache.pages.contains_key(id) {
+        if charge <= cache.limit && !cache.pages.contains_key(r) {
             while cache.used + charge > cache.limit {
                 let oldest = cache.order.pop_front().unwrap();
-                let old = &self.pages[&oldest].reference;
                 cache.used -= if cache.decoded {
-                    old.decoded_bytes()
+                    oldest.decoded_bytes()
                 } else {
-                    old.range().length()
+                    oldest.range().length()
                 };
                 cache.pages.remove(&oldest);
             }
-            let cached = cache.decoded.then(|| Arc::new(page.clone()));
-            cache.pages.insert(id.into(), cached);
-            cache.order.push_back(id.into());
+            let cached = cache.decoded.then(|| page.clone());
+            cache.pages.insert(r.clone(), cached);
+            cache.order.push_back(r.clone());
             cache.used += charge;
             cache.peak = cache.peak.max(cache.used);
         }
         page
-    }
-
-    pub(crate) fn lookup(&self, tree: &Tree, k: &[u8], filter: &str) -> Option<LeafValue> {
-        let n = numeric(k);
-        if filter == "global" {
-            let positive = self.global.contains(n);
-            let mut cache = self.cache.lock().unwrap();
-            cache.counts.filter_checks += 1;
-            cache.counts.filter_positives += u64::from(positive);
-            if !positive {
-                return None;
-            }
-        }
-        let mut pages = PageSet::default();
-        loop {
-            match tree.lookup(k, &pages) {
-                Ok(value) => return value,
-                Err(BuildError::NeedPages(needed)) => {
-                    for r in needed {
-                        let stored = &self.pages[r.pack().object().key()];
-                        // The experiment attaches each leaf summary to its parent.
-                        // The parent path has already been read before this decision.
-                        if filter == "internal"
-                            && let Some(f) = &stored.filter
-                        {
-                            let positive = f.contains(n);
-                            let mut cache = self.cache.lock().unwrap();
-                            cache.counts.filter_checks += 1;
-                            cache.counts.filter_positives += u64::from(positive);
-                            if !positive {
-                                return None;
-                            }
-                        }
-                        // fetch authenticates and decodes the fixed fixture identity.
-                        // Avoid a second encode in this read-only lookup experiment.
-                        pages.pages.push((r.clone(), Arc::new(self.fetch(&r))));
-                    }
-                }
-                Err(e) => panic!("lookup: {e}"),
-            }
-        }
     }
 }
 impl PageSource for Source {
     fn load(
         &self,
         request: PageRequest,
-    ) -> futures_util::future::BoxFuture<'_, Result<Vec<Page>, EngineError>> {
+    ) -> futures_util::future::BoxFuture<'_, Result<Vec<VerifiedPage>, EngineError>> {
         Box::pin(async move { Ok(request.references.iter().map(|r| self.fetch(r)).collect()) })
     }
 }
-fn digest(bytes: &[u8]) -> [u8; 32] {
-    crate::object_store::digest(bytes)
+/// Plan local references as an S3 adapter for a representative scope would.
+pub(crate) fn reference_bound() -> ReferenceBound {
+    ReferenceBound::new(crate::object_store::version_token_bound(
+        "http://127.0.0.1:18334/kivodb/f3",
+    ))
+    .unwrap()
 }
 fn value(n: u64, files: u64, revision: u64) -> LeafValue {
     if files == 0 {
@@ -259,52 +154,6 @@ fn value(n: u64, files: u64, revision: u64) -> LeafValue {
         ),
     })
 }
-fn save(source: &mut Source, page: Page, filter: Option<Bloom>) -> Arc<PageRef> {
-    let frozen = page.encode().unwrap();
-    assert!(frozen.bytes().len() as u64 <= page.bounds().encoded);
-    let length = frozen.bytes().len() as u64;
-    let object = Arc::new(
-        ObjectRef::new(
-            format!("rust-analytics-1/f3/{}", source.pages.len()),
-            "fixture-v1".into(),
-            length + 128,
-            [0; 32],
-            ObjectKind::DirectoryPack,
-        )
-        .unwrap(),
-    );
-    let pack = Arc::new(
-        PackRef::new(
-            object,
-            ByteRange::new(length + 8, 100, length + 128).unwrap(),
-            [0; 32],
-        )
-        .unwrap(),
-    );
-    let reference = Arc::new(
-        PageRef::new(
-            pack,
-            ByteRange::new(8, length, length + 128).unwrap(),
-            frozen.digest(),
-            frozen.schema(),
-            page.bounds().decoded,
-            page.shape().rows,
-            page.summary().clone(),
-        )
-        .unwrap(),
-    );
-    source.pages.insert(
-        reference.pack().object().key().into(),
-        Stored {
-            reference: reference.clone(),
-            bytes: frozen.bytes().to_vec(),
-            binding: page.binding().clone(),
-            shape: page.shape(),
-            filter,
-        },
-    );
-    reference
-}
 pub(crate) fn fixture(
     rows: u64,
     width: usize,
@@ -324,18 +173,7 @@ pub(crate) fn fixture(
         comparator: [3; 32],
     };
     let empty = Tree::empty(binding.clone(), limits.clone()).unwrap();
-    let mut source = Source {
-        pages: HashMap::new(),
-        limits: limits.clone(),
-        key_cap: empty.key_cap(),
-        cache: Mutex::new(Cache::default()),
-        global: Bloom::new(rows as usize),
-        leaf_filter_bytes: 0,
-        filter_build_ns: 0,
-        rows,
-        per_leaf: 0,
-        leaf_ids: Vec::new(),
-    };
+    let mut stored = StoredPages::new(empty.key_cap(), limits.directory_page);
     let make = |start: u64, count: u64| {
         Page::new(
             binding.clone(),
@@ -364,27 +202,13 @@ pub(crate) fn fixture(
         }
     }
     let per_leaf = lo;
-    source.per_leaf = per_leaf;
     let mut children = Vec::new();
     let mut encoded = 0;
     for first in (0..rows).step_by(per_leaf as usize) {
         let count = per_leaf.min(rows - first);
         let page = make(first, count).unwrap();
-        let timer = Instant::now();
-        let mut bloom = Bloom::new(count as usize);
-        for i in first..first + count {
-            bloom.insert(i * 2);
-            source.global.insert(i * 2);
-        }
-        for i in first..first + count {
-            assert!(bloom.contains(i * 2));
-            assert!(source.global.contains(i * 2));
-        }
-        source.filter_build_ns += timer.elapsed().as_nanos();
-        source.leaf_filter_bytes += bloom.bytes();
-        let r = save(&mut source, page, Some(bloom));
+        let r = stored.store(&page);
         encoded += r.range().length();
-        source.leaf_ids.push(r.pack().object().key().into());
         children.push(ChildEntry {
             lower: (first != 0).then(|| key(first * 2, width)),
             page: r,
@@ -413,7 +237,7 @@ pub(crate) fn fixture(
                     let lower = children[offset].lower.clone();
                     next.push(ChildEntry {
                         lower,
-                        page: save(&mut source, page, None),
+                        page: stored.store(&page),
                     });
                     break;
                 }
@@ -430,22 +254,24 @@ pub(crate) fn fixture(
     let mut binding = binding;
     binding.level = level;
     println!(
-        "F3_BASE rows={rows} key_bytes={width} files={files} page_cap={} fill={} right={} pack_cap={} leaves={leaves} rows_per_leaf={per_leaf} level={level} leaf_bytes={encoded} build_ms={} filters_bytes={} filter_build_ms={}",
+        "F3_BASE rows={rows} key_bytes={width} files={files} page_cap={} fill={} right={} pack_cap={} leaves={leaves} rows_per_leaf={per_leaf} level={level} leaf_bytes={encoded} build_ms={}",
         limits.directory_page.encoded,
         limits.ordinary_fill_bps,
         limits.right_edge_fill_bps,
         limits.pack_bytes,
         start.elapsed().as_millis(),
-        source.global.bytes() + source.leaf_filter_bytes,
-        source.filter_build_ns / 1_000_000
     );
     (
         Tree::reopen(binding, children.remove(0).page, limits).unwrap(),
-        Arc::new(source),
+        Arc::new(Source {
+            stored,
+            cache: Mutex::new(Cache::default()),
+        }),
     )
 }
+/// Counts uploaded packs and bytes. The writer supplies the verified digest.
 #[derive(Default)]
-struct Sink(Mutex<(u64, u64, u128)>);
+struct Sink(Mutex<(u64, u64)>);
 impl crate::catalog::MetadataObjects for Sink {
     async fn read(
         &self,
@@ -474,19 +300,16 @@ impl DataObjects for Sink {
     async fn put_data(
         &self,
         key: ObjectKey,
-        bytes: UploadBytes,
+        bytes: VerifiedBytes,
     ) -> Result<ObjectIdentity, ObjectError> {
-        let start = Instant::now();
-        let hash = digest(bytes.bytes().as_slice());
         let mut stats = self.0.lock().unwrap();
         stats.0 += 1;
         stats.1 += bytes.bytes().len() as u64;
-        stats.2 += start.elapsed().as_nanos();
         Ok(ObjectIdentity {
             key,
             version: crate::object_store::ObjectVersion("f3-upload".into()),
             length: bytes.bytes().len() as u64,
-            sha256: hash,
+            sha256: bytes.sha256(),
         })
     }
 
@@ -525,138 +348,6 @@ fn mutations(rows: u64, width: usize, files: u64, delta: u64, distribution: &str
     values.sort_by(|a, b| a.key.cmp(&b.key));
     values
 }
-fn bloom_bytes(filter: &Bloom) -> Vec<u8> {
-    filter
-        .0
-        .iter()
-        .flat_map(|word| word.to_le_bytes())
-        .collect()
-}
-fn filter_experiment(source: &Source, width: usize, files: u64) {
-    // Test-only schema extension. These batches never enter a production pack.
-    let start = Instant::now();
-    let mut before = 0u64;
-    let mut after = 0u64;
-    let mut over_cap = 0;
-    let mut parents = 0;
-    let mut max_page = 0;
-    for stored in source.pages.values().filter(|p| p.binding.level == 1) {
-        let batch =
-            page::decode_batch(&stored.bytes, page_schema(&stored.binding).unwrap()).unwrap();
-        let p = Page::decode(
-            &stored.bytes,
-            *stored.reference.digest(),
-            *stored.reference.schema(),
-            stored.binding.clone(),
-            stored.shape,
-            source.key_cap,
-            source.limits.directory_page,
-        )
-        .unwrap();
-        let Entries::Internal(children) = p.entries() else {
-            unreachable!()
-        };
-        let payloads = children
-            .iter()
-            .map(|child| {
-                bloom_bytes(
-                    source.pages[child.page.pack().object().key()]
-                        .filter
-                        .as_ref()
-                        .unwrap(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let column = arrow_array::BinaryArray::from_iter_values(payloads.iter().map(Vec::as_slice));
-        let mut fields = batch
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| f.as_ref().clone())
-            .collect::<Vec<_>>();
-        fields.push(arrow_schema::Field::new(
-            "experimental_child_bloom",
-            arrow_schema::DataType::Binary,
-            false,
-        ));
-        let mut columns = batch.columns().to_vec();
-        columns.push(Arc::new(column));
-        let batch =
-            arrow_array::RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)
-                .unwrap();
-        let bytes = page::encode_batch(&batch).unwrap();
-        before += stored.bytes.len() as u64;
-        after += bytes.len() as u64;
-        parents += 1;
-        max_page = max_page.max(bytes.len());
-        over_cap += usize::from(bytes.len() as u64 > source.limits.directory_page.encoded);
-    }
-    println!(
-        "F3_FILTER_PARENT rows={} parents={parents} baseline_bytes={before} experimental_bytes={after} max_page={max_page} over_cap={over_cap} encode_us={}",
-        source.rows,
-        start.elapsed().as_micros()
-    );
-    for delta in [1, 1000, 32000] {
-        let changes = mutations(source.rows, width, files, delta, "unique");
-        let start = Instant::now();
-        let mut global = source.global.clone();
-        for m in &changes {
-            global.insert(numeric(&m.key));
-        }
-        let update_us = start.elapsed().as_micros();
-        let start = Instant::now();
-        let bytes = bloom_bytes(&global);
-        let hash = digest(&bytes);
-        let freeze_us = start.elapsed().as_micros();
-        let start = Instant::now();
-        let restored = Bloom(
-            bytes
-                .chunks_exact(8)
-                .map(|v| u64::from_le_bytes(v.try_into().unwrap()))
-                .collect(),
-        );
-        assert_eq!(digest(&bloom_bytes(&restored)), hash);
-        for m in &changes {
-            assert!(restored.contains(numeric(&m.key)));
-        }
-        let restore_us = start.elapsed().as_micros();
-        let start = Instant::now();
-        let mut rebuilt = Bloom::new(source.rows as usize);
-        for n in 0..source.rows {
-            rebuilt.insert(n * 2);
-        }
-        for m in &changes {
-            rebuilt.insert(numeric(&m.key));
-        }
-        assert_eq!(rebuilt.0, global.0);
-        let rebuild_us = start.elapsed().as_micros();
-        let start = Instant::now();
-        let mut touched = std::collections::BTreeMap::new();
-        for m in &changes {
-            let n = numeric(&m.key);
-            let id = &source.leaf_ids[((n / 2) / source.per_leaf) as usize];
-            let filter = touched
-                .entry(id)
-                .or_insert_with(|| source.pages[id].filter.as_ref().unwrap().clone());
-            filter.insert(n);
-            assert!(filter.contains(n));
-        }
-        let mut internal_bytes = 0;
-        for filter in touched.values() {
-            let bytes = bloom_bytes(filter);
-            std::hint::black_box(digest(&bytes));
-            internal_bytes += bytes.len();
-        }
-        println!(
-            "F3_FILTER_MAINT rows={} delta={delta} global_bytes={} update_us={update_us} freeze_us={freeze_us} restore_us={restore_us} rebuild_us={rebuild_us} internal_leaves={} internal_payload_bytes={internal_bytes} internal_copy_update_hash_us={}",
-            source.rows,
-            bytes.len(),
-            touched.len(),
-            start.elapsed().as_micros()
-        );
-    }
-}
-
 fn usage() -> (u64, u64) {
     let mut value = std::mem::MaybeUninit::<libc::rusage>::uninit();
     // SAFETY: getrusage writes the entire rusage value on success. The pointer
@@ -707,11 +398,9 @@ async fn f3_directory_cost() {
         pack_bytes: pack,
         ..AnalyticsFormatLimits::correctness_profile()
     };
+    let node_charge =
+        crate::common::config::index_node_charge(limits.directory_page.decoded).unwrap();
     let (tree, source) = fixture(rows, width, files, limits);
-    if std::env::var("F3_FILTER_ONLY").is_ok() {
-        filter_experiment(&source, width, files);
-        return;
-    }
     let ledger = Arc::new(Ledger::default());
     let sink = Arc::new(Sink::default());
     let dir = tempfile::tempdir().unwrap();
@@ -753,45 +442,46 @@ async fn f3_directory_cost() {
                 continue;
             }
             let changes = mutations(rows, width, files, delta, distribution);
-            for filter in ["none", "internal", "global"] {
-                for decoded in [false, true] {
-                    if std::env::var("F3_LOOKUP").is_ok_and(|v| v == "skip") {
-                        continue;
-                    }
-                    if distribution != "unique" && (filter != "none" || !decoded) {
-                        continue;
-                    }
-                    let filter_bytes = match filter {
-                        "internal" => source.leaf_filter_bytes,
-                        "global" => source.global.bytes(),
-                        _ => 0,
-                    };
-                    let budget = (64u64 << 20)
-                        .checked_sub(filter_bytes)
-                        .expect("filter exceeds common cache budget");
-                    source.reset(budget, decoded);
-                    for temperature in ["cold", "warm"] {
-                        source.clear_counts();
-                        let start = Instant::now();
-                        for m in &changes {
-                            let result = source.lookup(&tree, &m.key, filter);
-                            let expected = matches!(distribution, "random" | "hot");
-                            assert_eq!(result.is_some(), expected);
-                        }
-                        let cache = source.cache.lock().unwrap();
-                        println!(
-                            "F3_LOOKUP variant={variant} rows={rows} distribution={distribution} delta={delta} filter={filter} decoded={decoded} temperature={temperature} elapsed_us={} gets={} bytes={} hits={} cache_peak={} filter_bytes={filter_bytes} filter_checks={} filter_positives={} hash_us={} decode_us={}",
-                            start.elapsed().as_micros(),
-                            cache.counts.gets,
-                            cache.counts.bytes,
-                            cache.counts.hits,
-                            cache.peak,
-                            cache.counts.filter_checks,
-                            cache.counts.filter_positives,
-                            cache.counts.hash_ns / 1000,
-                            cache.counts.decode_ns / 1000
-                        );
-                    }
+            for decoded in [false, true] {
+                if std::env::var("F3_LOOKUP").is_ok_and(|v| v == "skip") {
+                    continue;
+                }
+                if distribution != "unique" && !decoded {
+                    continue;
+                }
+                source.reset(64 << 20, decoded);
+                let scheduler = Scheduler::new(
+                    ledger.clone(),
+                    TreeBuildConfig::default(),
+                    source.clone(),
+                    reference_bound(),
+                )
+                .unwrap();
+                let keys = changes.iter().map(|m| m.key.clone()).collect::<Vec<_>>();
+                for temperature in ["cold", "warm"] {
+                    source.clear_counts();
+                    let start = Instant::now();
+                    let values = scheduler
+                        .lookup(
+                            &tree,
+                            &keys,
+                            tokio::time::Instant::now() + Duration::from_secs(1800),
+                            &ReadCancellation::default(),
+                        )
+                        .await
+                        .unwrap();
+                    let expected = matches!(distribution, "random" | "hot");
+                    assert!(values.iter().all(|v| v.is_some() == expected));
+                    let cache = source.cache.lock().unwrap();
+                    println!(
+                        "F3_LOOKUP variant={variant} rows={rows} distribution={distribution} delta={delta} decoded={decoded} temperature={temperature} elapsed_us={} gets={} bytes={} hits={} cache_peak={} verify_decode_us={}",
+                        start.elapsed().as_micros(),
+                        cache.counts.gets,
+                        cache.counts.bytes,
+                        cache.counts.hits,
+                        cache.peak,
+                        cache.counts.verify_decode_ns / 1000
+                    );
                 }
             }
             source.reset(64 << 20, true);
@@ -803,7 +493,8 @@ async fn f3_directory_cost() {
                 keys_per_chunk: chunk,
                 ..Default::default()
             };
-            let scheduler = Scheduler::new(ledger.clone(), config, source.clone()).unwrap();
+            let scheduler =
+                Scheduler::new(ledger.clone(), config, source.clone(), reference_bound()).unwrap();
             let lease = ledger
                 .reserve(
                     &mut ledger.lock(),
@@ -811,7 +502,7 @@ async fn f3_directory_cost() {
                     "F3 nodes",
                 )
                 .unwrap();
-            let reservation = NodeReservation::new(identity.clone(), 1 << 20, lease);
+            let reservation = NodeReservation::new(identity.clone(), node_charge, lease);
             let hash_capture = crate::object_store::hash_probe::Capture::start();
             let before = usage();
             let start = Instant::now();
@@ -832,7 +523,7 @@ async fn f3_directory_cost() {
             let old_leaves = candidate
                 .replaced
                 .iter()
-                .filter(|r| source.pages[r.pack().object().key()].binding.level == 0)
+                .filter(|r| source.stored.level(r) == 0)
                 .count();
             let pages = candidate.pages.len();
             let leaves = candidate.pages.iter().filter(|n| n.level() == 0).count();
@@ -851,7 +542,7 @@ async fn f3_directory_cost() {
                 Some(&SubtreeSummary::Count(expected))
             );
             assert_eq!(tree.summary(), Some(&SubtreeSummary::Count(rows)));
-            *sink.0.lock().unwrap() = (0, 0, 0);
+            *sink.0.lock().unwrap() = (0, 0);
             let mut proposal = PackProposal::new(candidate).unwrap();
             let start = Instant::now();
             let packed = proposal.finish(&writer).await.unwrap();
@@ -880,13 +571,12 @@ async fn f3_directory_cost() {
             let (hash_ns, hash_bytes, hash_calls) = hash_capture.totals();
             drop(hash_capture);
             println!(
-                "F3_BUILD variant={variant} rows={rows} chunk={chunk} distribution={distribution} delta={delta} build_us={build_us} pack_us={pack_us} cpu_us={cpu_us} hash_ns={hash_ns} hash_bytes={hash_bytes} hash_calls={hash_calls} process_peak_rss={process_peak_rss} gets={} read_bytes={} cache_hits={} pages={pages} leaves={leaves} leaf_splits={leaf_splits} leaf_encoded_bytes={leaf_encoded_bytes} max_leaf_bytes={max_leaf_bytes} metadata_retained={metadata_retained} old_leaves={old_leaves} allocated_nodes={allocated_nodes} replaced={replaced} final_chunk_workspace={workspace} retained={retained} puts={} upload_bytes={} sink_hash_us={} root_entries={}",
+                "F3_BUILD variant={variant} rows={rows} chunk={chunk} distribution={distribution} delta={delta} build_us={build_us} pack_us={pack_us} cpu_us={cpu_us} hash_ns={hash_ns} hash_bytes={hash_bytes} hash_calls={hash_calls} process_peak_rss={process_peak_rss} gets={} read_bytes={} cache_hits={} pages={pages} leaves={leaves} leaf_splits={leaf_splits} leaf_encoded_bytes={leaf_encoded_bytes} max_leaf_bytes={max_leaf_bytes} metadata_retained={metadata_retained} old_leaves={old_leaves} allocated_nodes={allocated_nodes} replaced={replaced} final_chunk_workspace={workspace} retained={retained} puts={} upload_bytes={} root_entries={}",
                 counts.gets,
                 counts.bytes,
                 counts.hits,
                 stats.0,
                 stats.1,
-                stats.2 / 1000,
                 packed.root.as_ref().unwrap().entries()
             );
             drop(packed);
@@ -897,62 +587,4 @@ async fn f3_directory_cost() {
     }
     writer.close().await.unwrap();
     assert_eq!(ledger.used("file temporary"), 0);
-}
-
-#[test]
-#[ignore = "opt-in F3 selection representation cost experiment"]
-fn f3_selection_cost() {
-    use crate::storage::analytics::row_selection::{
-        Domain, DomainKind, Membership, RowSelection, SelectionPage,
-    };
-    for rows in [1_000_000, 10_000_000] {
-        let base = (0..rows).step_by(100).collect::<roaring::RoaringTreemap>();
-        for delta in [1, 1000, 32000] {
-            let mut current = base.clone();
-            let mut touched = BTreeSet::new();
-            for i in 0..delta {
-                let row = (i * 104729 + 71) % rows;
-                current.insert(row);
-                touched.insert(row / 65536);
-            }
-            let start = Instant::now();
-            let mut whole = Vec::new();
-            current.serialize_into(&mut whole).unwrap();
-            let whole_us = start.elapsed().as_micros();
-            let cardinality = current.len();
-            let selection = RowSelection::new(
-                Domain::new(
-                    "f3".into(),
-                    "h".into(),
-                    DomainKind::File("file".into()),
-                    rows,
-                )
-                .unwrap(),
-                Membership::Bitmap(Arc::new(current)),
-            )
-            .unwrap();
-            let start = Instant::now();
-            let mut bytes = 0;
-            for number in &touched {
-                let page = SelectionPage::from_selection(
-                    &selection,
-                    *number,
-                    AnalyticsFormatLimits::correctness_profile().selection_page,
-                )
-                .unwrap()
-                .unwrap();
-                bytes += page
-                    .encode(AnalyticsFormatLimits::correctness_profile().selection_page)
-                    .unwrap()
-                    .0
-                    .len();
-            }
-            println!(
-                "F3_SELECTION rows={rows} delta={delta} cardinality={cardinality} touched_pages={} whole_roaring_payload_bytes={} whole_encode_us={whole_us} changed_ipc_page_bytes={bytes} paged_encode_us={}",
-                touched.len(),
-                whole.len(),
-                start.elapsed().as_micros()
-            );
-        }
-    }
 }

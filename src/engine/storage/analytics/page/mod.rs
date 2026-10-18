@@ -5,7 +5,7 @@ mod values;
 use std::sync::Arc;
 
 use arrays::Cell;
-use arrow_array::RecordBatch;
+use arrow_array::{Array, RecordBatch};
 use arrow_buffer::Buffer;
 use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions, write_message};
 
@@ -111,46 +111,37 @@ impl Page {
         caps: ArtifactCaps,
     ) -> Result<Self, FormatError> {
         let schema = page_schema(&binding)?;
-        let directory_key_cap = key_cap
-            .checked_add(if binding.directory == DirectoryKind::File {
-                IDENTITY_CAP
-            } else {
-                0
-            })
-            .ok_or(FormatError::ResourceExhausted("directory key cap"))?;
+        let directory_key_cap = directory_key_cap(&binding, key_cap)?;
         let mut key_bytes = 0usize;
-        let mut files: Vec<FileKey> = Vec::new();
+        let mut object_bytes = 0usize;
+        let mut file_keys = 0usize;
         let mut summaries = Vec::new();
         let rows = match &entries {
             Entries::Leaf(rows) => {
                 if binding.level != 0 || rows.is_empty() {
                     return Err(FormatError::Corruption("leaf level or empty page"));
                 }
+                let mut layout = LeafShape::default();
                 for (i, e) in rows.iter().enumerate() {
-                    if e.key.is_empty()
-                        || e.key.len() > directory_key_cap
-                        || (i > 0 && rows[i - 1].key >= e.key)
-                    {
+                    if i > 0 && rows[i - 1].key >= e.key {
                         return Err(FormatError::Corruption("leaf key order or size"));
                     }
-                    key_bytes = key_bytes.max(e.key.len());
-                    let file = match &e.value {
-                        LeafValue::File(state) => Some(state.data()),
-                        _ => None,
-                    };
-                    if file.is_some_and(|f| {
-                        f.cluster_bounds().0.len() > key_cap || f.cluster_bounds().1.len() > key_cap
-                    }) {
-                        return Err(FormatError::Corruption("file tuple cap"));
-                    }
-                    summaries.push(validate_value(&binding, e, &mut files, &mut key_bytes)?);
+                    check_entry(&binding, e, key_cap)?;
+                    layout.push(e);
+                    summaries.push(entry_summary(&binding, e)?);
                 }
+                key_bytes = layout.key_bytes;
+                object_bytes = layout.object_bytes;
+                file_keys = layout.files.len();
                 rows.len()
             }
             Entries::Internal(rows) => {
                 if binding.level == 0 || !(2..=128).contains(&rows.len()) {
                     return Err(FormatError::Corruption("internal level or fanout"));
                 }
+                let mut child = binding.clone();
+                child.level -= 1;
+                let child_schema = schema_identity(page_schema(&child)?.as_ref())?;
                 for (i, e) in rows.iter().enumerate() {
                     if let Some(k) = &e.lower {
                         if k.is_empty() || k.len() > directory_key_cap {
@@ -164,9 +155,8 @@ impl Page {
                     if rows[..i].iter().any(|p| p.page == e.page) {
                         return Err(FormatError::Corruption("repeated child"));
                     }
-                    let mut child = binding.clone();
-                    child.level -= 1;
-                    if e.page.schema() != &schema_identity(page_schema(&child)?.as_ref())? {
+                    object_bytes = object_bytes.max(e.page.pack().object().object_bytes());
+                    if e.page.schema() != &child_schema {
                         return Err(FormatError::Corruption("child schema binding"));
                     }
                     if let SubtreeSummary::Files {
@@ -188,8 +178,9 @@ impl Page {
         let summary = combine(binding.directory, &summaries)?;
         let shape = PageShape {
             rows: rows as u64,
-            file_keys: files.len() as u64,
+            file_keys: file_keys as u64,
             key_bytes: key_bytes as u64,
+            object_bytes: object_bytes as u64,
             selection_items: 0,
         };
         let bound = IpcBounds::for_schema(&schema, shape)?;
@@ -225,7 +216,9 @@ impl Page {
         self.shape
     }
 
-    pub fn encode(&self) -> Result<FrozenPage, FormatError> {
+    /// The pack writer appends this batch to an IPC file without a second
+    /// stream encoding of the same page.
+    pub(super) fn to_batch(&self) -> Result<RecordBatch, FormatError> {
         let schema = page_schema(&self.binding)?;
         let rows = self.cells()?;
         let columns = schema
@@ -234,24 +227,26 @@ impl Page {
             .enumerate()
             .map(|(i, f)| arrays::array(f, &rows.iter().map(|r| r[i].clone()).collect::<Vec<_>>()))
             .collect::<Result<_, _>>()?;
-        let batch = RecordBatch::try_new(schema.clone(), columns)
-            .map_err(|_| FormatError::Corruption("page batch"))?;
+        RecordBatch::try_new(schema, columns).map_err(|_| FormatError::Corruption("page batch"))
+    }
+
+    pub fn encode(&self) -> Result<FrozenPage, FormatError> {
+        let batch = self.to_batch()?;
         let bytes = encode_batch(&batch)?;
         if bytes.len() as u64 > self.bound.encoded {
             return Err(FormatError::Corruption("IPC bound violated"));
         }
         // This also checks every variable-width field against the sizing model.
-        preflight_page(
+        super::preflight::preflight_layout(
             &bytes,
-            &crate::object_store::digest(&bytes),
-            &schema,
+            batch.schema_ref(),
             self.shape,
             self.bound.encoded,
             self.bound.decoded,
         )?;
         Ok(FrozenPage {
             digest: crate::object_store::digest(&bytes),
-            schema: schema_identity(&schema)?,
+            schema: schema_identity(batch.schema_ref())?,
             bytes: bytes.into(),
             shape: self.shape,
             bound: self.bound,
@@ -265,34 +260,13 @@ impl Page {
         digest: [u8; 32],
         schema_id: [u8; 32],
         binding: PageSchema,
-        shape: PageShape,
+        expected: PageExpectation,
         key_cap: usize,
         caps: ArtifactCaps,
     ) -> Result<Self, FormatError> {
-        let schema = page_schema(&binding)?;
-        if schema_identity(&schema)? != schema_id {
-            return Err(FormatError::Corruption("page schema identity"));
-        }
-        preflight_page(bytes, &digest, &schema, shape, caps.encoded, caps.decoded)?;
-        let batch = decode_batch(bytes, schema)?;
-        let rows = (0..batch.num_rows())
-            .map(|r| {
-                batch
-                    .columns()
-                    .iter()
-                    .map(|c| arrays::cell(c.as_ref(), r))
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let entries = from_cells(&binding, &rows, key_cap)?;
-        let page = Self::new(binding, entries, key_cap, caps)?;
-        if page.shape.file_keys != shape.file_keys
-            || page.shape.key_bytes > shape.key_bytes
-            || shape.selection_items != 0
-        {
-            return Err(FormatError::Corruption("page shape mismatch"));
-        }
-        Ok(page)
+        let bytes = bytes::Bytes::copy_from_slice(bytes);
+        let (columns, observed) = admit(&bytes, digest, schema_id, &binding, expected, caps)?;
+        materialize(binding, &columns, observed, key_cap, caps)
     }
 
     fn cells(&self) -> Result<Vec<Vec<Cell>>, FormatError> {
@@ -414,6 +388,192 @@ impl FrozenPage {
         self.bound
     }
 }
+/// A decoded page bound to the authenticated reference it was decoded from.
+/// Only `decode` constructs it, so a holder never re-encodes to re-verify.
+/// Construction authenticates the bytes, admits the IPC layout and checks
+/// strict key order without allocating entries. Read-only routing reads single
+/// rows from the typed columns; `page` materializes and fully validates the
+/// owned page once, on first use.
+#[derive(Clone, Debug)]
+pub struct VerifiedPage {
+    reference: Arc<PageRef>,
+    inner: Arc<Decoded>,
+}
+#[derive(Debug)]
+struct Decoded {
+    binding: PageSchema,
+    columns: arrow_array::StructArray,
+    observed: PageShape,
+    key_cap: usize,
+    caps: ArtifactCaps,
+    /// Schema identity that every child reference of an internal page must carry.
+    child_schema: Option<[u8; 32]>,
+    page: std::sync::OnceLock<Result<Arc<Page>, FormatError>>,
+}
+impl VerifiedPage {
+    /// Authenticate `bytes` against `reference` and admit them. The Arrow
+    /// columns share the `bytes` allocation; no entry is materialized here.
+    pub fn decode(
+        reference: Arc<PageRef>,
+        bytes: bytes::Bytes,
+        binding: PageSchema,
+        key_cap: usize,
+        caps: ArtifactCaps,
+    ) -> Result<Self, FormatError> {
+        if bytes.len() as u64 != reference.range().length() {
+            return Err(FormatError::Corruption("page block length"));
+        }
+        let (columns, observed) = admit(
+            &bytes,
+            *reference.digest(),
+            *reference.schema(),
+            &binding,
+            PageExpectation {
+                rows: reference.entries(),
+                decoded_bytes: reference.decoded_bytes(),
+            },
+            caps,
+        )?;
+        let child_schema = if binding.level > 0 {
+            let mut child = binding.clone();
+            child.level -= 1;
+            Some(schema_identity(page_schema(&child)?.as_ref())?)
+        } else {
+            None
+        };
+        let inner = Decoded {
+            binding,
+            columns,
+            observed,
+            key_cap,
+            caps,
+            child_schema,
+            page: std::sync::OnceLock::new(),
+        };
+        inner.check_order()?;
+        Ok(Self {
+            reference,
+            inner: Arc::new(inner),
+        })
+    }
+
+    pub fn reference(&self) -> &Arc<PageRef> {
+        &self.reference
+    }
+
+    pub fn binding(&self) -> &PageSchema {
+        &self.inner.binding
+    }
+
+    /// The owned page, materialized and validated once. Validation compares
+    /// the page with every value that the parent reference records.
+    pub fn page(&self) -> Result<Arc<Page>, FormatError> {
+        self.inner
+            .page
+            .get_or_init(|| {
+                let d = &self.inner;
+                let page =
+                    materialize(d.binding.clone(), &d.columns, d.observed, d.key_cap, d.caps)?;
+                if self.reference.summary() != page.summary()
+                    || self.reference.entries() != page.shape().rows
+                    || self.reference.decoded_bytes() < page.bounds().decoded
+                {
+                    return Err(FormatError::Corruption("verified page reference"));
+                }
+                Ok(Arc::new(page))
+            })
+            .clone()
+    }
+
+    pub fn rows(&self) -> usize {
+        self.inner.columns.len()
+    }
+
+    /// Leaf key at `row`, read in place.
+    pub fn key(&self, row: usize) -> Option<&[u8]> {
+        let keys = self.inner.first_column()?;
+        (self.inner.binding.level == 0 && row < keys.len()).then(|| keys.value(row))
+    }
+
+    /// Internal lower bound at `row`, read in place. The first bound may be absent.
+    pub fn lower(&self, row: usize) -> Option<&[u8]> {
+        let lower = self.inner.first_column()?;
+        (self.inner.binding.level > 0 && row < lower.len() && !lower.is_null(row))
+            .then(|| lower.value(row))
+    }
+
+    /// Child reference at `row` of an internal page. Only this row is decoded.
+    pub fn child(&self, row: usize) -> Result<Arc<PageRef>, FormatError> {
+        let d = &self.inner;
+        let Columns::Internal { children, .. } = Columns::new(&d.binding, &d.columns)? else {
+            return Err(FormatError::Corruption("child of a leaf page"));
+        };
+        if row >= d.columns.len() {
+            return Err(FormatError::Corruption("child index"));
+        }
+        let child = children.get(row)?;
+        if Some(*child.schema()) != d.child_schema {
+            return Err(FormatError::Corruption("child schema binding"));
+        }
+        Ok(child)
+    }
+
+    /// Binary search the leaf keys in place; decode and validate only the match.
+    pub fn find(&self, key: &[u8]) -> Result<Option<LeafValue>, FormatError> {
+        let d = &self.inner;
+        let keys = d
+            .first_column()
+            .ok_or(FormatError::Corruption("typed page field"))?;
+        let (mut lo, mut hi) = (0, keys.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match keys.value(mid).cmp(key) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    let entry =
+                        Columns::new(&d.binding, &d.columns)?.entry(mid, d.key_cap, None)?;
+                    check_entry(&d.binding, &entry, d.key_cap)?;
+                    return Ok(Some(entry.value));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+impl Decoded {
+    fn first_column(&self) -> Option<&arrow_array::BinaryArray> {
+        self.columns
+            .columns()
+            .first()?
+            .as_any()
+            .downcast_ref::<arrow_array::BinaryArray>()
+    }
+
+    /// Strict key order without allocation. Leaf keys and internal separators
+    /// after the first must be present and strictly increasing.
+    fn check_order(&self) -> Result<(), FormatError> {
+        let keys = self
+            .first_column()
+            .ok_or(FormatError::Corruption("typed page field"))?;
+        let n = keys.len();
+        if self.binding.level == 0 {
+            if n == 0
+                || keys.null_count() != 0
+                || (1..n).any(|i| keys.value(i - 1) >= keys.value(i))
+            {
+                return Err(FormatError::Corruption("leaf key order or size"));
+            }
+        } else if !(2..=128).contains(&n)
+            || (1..n).any(|i| {
+                keys.is_null(i) || (!keys.is_null(i - 1) && keys.value(i - 1) >= keys.value(i))
+            })
+        {
+            return Err(FormatError::Corruption("separator order"));
+        }
+        Ok(())
+    }
+}
 pub(super) fn encode_batch(batch: &RecordBatch) -> Result<Vec<u8>, FormatError> {
     let options = IpcWriteOptions::default();
     let (dicts, data) = IpcDataGenerator::default()
@@ -432,8 +592,9 @@ pub(super) fn encode_batch(batch: &RecordBatch) -> Result<Vec<u8>, FormatError> 
         .map_err(|_| FormatError::Corruption("IPC framing"))?;
     Ok(bytes)
 }
+/// The returned arrays share `bytes`; nothing is copied.
 pub(super) fn decode_batch(
-    bytes: &[u8],
+    bytes: bytes::Bytes,
     schema: arrow_schema::SchemaRef,
 ) -> Result<RecordBatch, FormatError> {
     let meta = i32::from_le_bytes(
@@ -452,24 +613,47 @@ fn numeric(key: &[u8]) -> Result<u64, FormatError> {
         FormatError::Corruption("numeric directory key")
     })?))
 }
-fn validate_value(
+/// Leaf tuples may exceed the PK key cap only by a File directory identity.
+fn directory_key_cap(binding: &PageSchema, key_cap: usize) -> Result<usize, FormatError> {
+    key_cap
+        .checked_add(if binding.directory == DirectoryKind::File {
+            IDENTITY_CAP
+        } else {
+            0
+        })
+        .ok_or(FormatError::ResourceExhausted("directory key cap"))
+}
+/// Validate one leaf entry independently of its neighbors. A builder checks
+/// each new entry once; existing entries were checked when their page was built.
+pub(crate) fn check_entry(
     binding: &PageSchema,
     e: &LeafEntry,
-    files: &mut Vec<FileKey>,
-    key_bytes: &mut usize,
-) -> Result<SubtreeSummary, FormatError> {
+    key_cap: usize,
+) -> Result<(), FormatError> {
+    let directory_key_cap = directory_key_cap(binding, key_cap)?;
+    if e.key.is_empty() || e.key.len() > directory_key_cap {
+        return Err(FormatError::Corruption("leaf key order or size"));
+    }
+    if let LeafValue::File(state) = &e.value {
+        let (lo, hi) = state.data().cluster_bounds();
+        if lo.len() > key_cap || hi.len() > key_cap {
+            return Err(FormatError::Corruption("file tuple cap"));
+        }
+    }
+    if value_key_bytes(e) > directory_key_cap {
+        return Err(FormatError::Corruption("page tuple cap"));
+    }
+    validate_value(binding, e)?;
+    entry_summary(binding, e).map(|_| ())
+}
+fn validate_value(binding: &PageSchema, e: &LeafEntry) -> Result<(), FormatError> {
     let bad = || FormatError::Corruption("directory value binding");
     match (&binding.directory, &e.value) {
         (DirectoryKind::Primary, LeafValue::Primary(v)) => {
             if v.revision == 0 {
                 return Err(bad());
             }
-            let (f, _) = &v.location;
-            if !files.contains(f) {
-                files.push(f.clone());
-            }
-            *key_bytes = (*key_bytes).max(f.cluster_min.len());
-            Ok(SubtreeSummary::Count(1))
+            Ok(())
         }
         (DirectoryKind::File, LeafValue::File(v)) => {
             FileState::new(
@@ -478,16 +662,10 @@ fn validate_value(
                 v.data().clone(),
                 v.deleted().clone(),
             )?;
-            let (lo, hi) = v.data().cluster_bounds();
             if e.key != file_key(v.data()) {
                 return Err(FormatError::Corruption("file directory key"));
             }
-            *key_bytes = (*key_bytes).max(lo.len()).max(hi.len());
-            Ok(SubtreeSummary::Files {
-                count: 1,
-                cluster_min: lo.to_vec(),
-                cluster_max: hi.to_vec(),
-            })
+            Ok(())
         }
         (
             DirectoryKind::Operation,
@@ -502,20 +680,13 @@ fn validate_value(
             {
                 return Err(bad());
             }
-            Ok(SubtreeSummary::Count(1))
+            Ok(())
         }
-        (DirectoryKind::Revision, LeafValue::Revision { segment, kind, .. }) => {
+        (DirectoryKind::Revision, LeafValue::Revision { segment, .. }) => {
             if segment.kind() != ObjectKind::Results {
                 return Err(bad());
             }
-            let revision = numeric(&e.key)?;
-            Ok(SubtreeSummary::Revisions(Coverage::new(
-                revision,
-                revision,
-                1,
-                u64::from(*kind == ResultKind::Data),
-                u64::from(*kind == ResultKind::Schema),
-            )?))
+            Ok(())
         }
         (
             DirectoryKind::Selection,
@@ -536,9 +707,113 @@ fn validate_value(
             {
                 return Err(bad());
             }
-            Ok(SubtreeSummary::Count(*cardinality))
+            Ok(())
         }
         _ => Err(bad()),
+    }
+}
+/// The subtree summary that one leaf entry contributes.
+fn entry_summary(binding: &PageSchema, e: &LeafEntry) -> Result<SubtreeSummary, FormatError> {
+    match (&binding.directory, &e.value) {
+        (DirectoryKind::Primary, LeafValue::Primary(_))
+        | (DirectoryKind::Operation, LeafValue::Operation { .. }) => Ok(SubtreeSummary::Count(1)),
+        (DirectoryKind::File, LeafValue::File(v)) => {
+            let (lo, hi) = v.data().cluster_bounds();
+            Ok(SubtreeSummary::Files {
+                count: 1,
+                cluster_min: lo.to_vec(),
+                cluster_max: hi.to_vec(),
+            })
+        }
+        (DirectoryKind::Revision, LeafValue::Revision { kind, .. }) => {
+            let revision = numeric(&e.key)?;
+            Ok(SubtreeSummary::Revisions(Coverage::new(
+                revision,
+                revision,
+                1,
+                u64::from(*kind == ResultKind::Data),
+                u64::from(*kind == ResultKind::Schema),
+            )?))
+        }
+        (DirectoryKind::Selection, LeafValue::Selection { cardinality, .. }) => {
+            Ok(SubtreeSummary::Count(*cardinality))
+        }
+        _ => Err(FormatError::Corruption("directory value binding")),
+    }
+}
+/// Summary of leaf entries in key order, without per-entry validation.
+pub(crate) fn leaf_summary(
+    binding: &PageSchema,
+    rows: &[LeafEntry],
+) -> Result<SubtreeSummary, FormatError> {
+    combine(
+        binding.directory,
+        &rows
+            .iter()
+            .map(|e| entry_summary(binding, e))
+            .collect::<Result<Vec<_>, _>>()?,
+    )
+}
+/// Variable-width tuple bytes that a value adds to its page shape.
+fn value_key_bytes(e: &LeafEntry) -> usize {
+    match &e.value {
+        LeafValue::Primary(v) => v.location.0.cluster_min.len(),
+        LeafValue::File(v) => {
+            let (lo, hi) = v.data().cluster_bounds();
+            lo.len().max(hi.len())
+        }
+        _ => 0,
+    }
+}
+/// Longest object string that a value encodes (see `PageShape::object_bytes`).
+fn value_object_bytes(e: &LeafEntry) -> usize {
+    match &e.value {
+        LeafValue::Primary(_) => 0,
+        LeafValue::File(v) => {
+            let data = v.data();
+            let pages = match v.deleted().mode() {
+                SelectionMode::Paged(p) => p.pack().object().object_bytes(),
+                SelectionMode::All | SelectionMode::None => 0,
+            };
+            data.data()
+                .object_bytes()
+                .max(data.integrity().object_bytes())
+                .max(data.metadata().object_bytes())
+                .max(pages)
+        }
+        LeafValue::Operation { segment, .. } | LeafValue::Revision { segment, .. } => {
+            segment.object_bytes()
+        }
+        LeafValue::Selection { page, .. } => page.object_bytes(),
+    }
+}
+/// Incremental leaf shape in key order. Split planning extends one prefix at
+/// a time instead of rebuilding and revalidating a page per boundary.
+#[derive(Clone, Default)]
+pub(crate) struct LeafShape<'a> {
+    rows: u64,
+    key_bytes: usize,
+    object_bytes: usize,
+    files: std::collections::BTreeSet<&'a FileKey>,
+}
+impl<'a> LeafShape<'a> {
+    pub(crate) fn push(&mut self, e: &'a LeafEntry) {
+        self.rows += 1;
+        self.key_bytes = self.key_bytes.max(e.key.len()).max(value_key_bytes(e));
+        self.object_bytes = self.object_bytes.max(value_object_bytes(e));
+        if let LeafValue::Primary(v) = &e.value {
+            self.files.insert(&v.location.0);
+        }
+    }
+
+    pub(crate) fn shape(&self) -> PageShape {
+        PageShape {
+            rows: self.rows,
+            file_keys: self.files.len() as u64,
+            key_bytes: self.key_bytes as u64,
+            object_bytes: self.object_bytes as u64,
+            selection_items: 0,
+        }
     }
 }
 /// Compose summaries in key order. Revision adjacency is not operation ordering.
@@ -591,111 +866,260 @@ pub fn combine(
     }
     Ok(out)
 }
-fn from_cells(
+/// Authenticate and admit one IPC block, then decode its Arrow columns
+/// without copying the bytes. No entry is materialized here.
+fn admit(
+    bytes: &bytes::Bytes,
+    digest: [u8; 32],
+    schema_id: [u8; 32],
     binding: &PageSchema,
-    rows: &[Vec<Cell>],
+    expected: PageExpectation,
+    caps: ArtifactCaps,
+) -> Result<(arrow_array::StructArray, PageShape), FormatError> {
+    let schema = page_schema(binding)?;
+    if schema_identity(&schema)? != schema_id {
+        return Err(FormatError::Corruption("page schema identity"));
+    }
+    let observed = preflight_page(
+        bytes,
+        &digest,
+        &schema,
+        expected,
+        caps.encoded,
+        caps.decoded,
+    )?;
+    let batch = decode_batch(bytes.clone(), schema)?;
+    Ok((arrow_array::StructArray::from(batch), observed))
+}
+/// Materialize all entries and validate the complete page.
+fn materialize(
+    binding: PageSchema,
+    columns: &arrow_array::StructArray,
+    observed: PageShape,
     key_cap: usize,
-) -> Result<Entries, FormatError> {
-    if binding.level > 0 {
-        return Ok(Entries::Internal(
-            rows.iter()
+    caps: ArtifactCaps,
+) -> Result<Page, FormatError> {
+    let entries = Columns::new(&binding, columns)?.entries(key_cap)?;
+    let page = Page::new(binding, entries, key_cap, caps)?;
+    if page.shape.file_keys != observed.file_keys
+        || page.shape.key_bytes > observed.key_bytes
+        || page.shape.object_bytes > observed.object_bytes
+        || observed.selection_items != 0
+    {
+        return Err(FormatError::Corruption("page shape mismatch"));
+    }
+    Ok(page)
+}
+/// Typed columns of one decoded page. `entry` and `child` decode a single
+/// row; full materialization uses the same row decoders.
+// Short-lived borrowed views built per read; boxing would allocate per lookup.
+#[allow(clippy::large_enum_variant)]
+enum Columns<'a> {
+    Internal {
+        lower: &'a arrow_array::BinaryArray,
+        children: values::PageRefs<'a>,
+    },
+    Leaf {
+        binding: &'a PageSchema,
+        keys: &'a arrow_array::BinaryArray,
+        values: LeafColumns<'a>,
+    },
+}
+#[allow(clippy::large_enum_variant)]
+enum LeafColumns<'a> {
+    Primary(values::Primaries<'a>),
+    File {
+        data: values::DataFiles<'a>,
+        deleted: values::Selections<'a>,
+    },
+    Operation {
+        segment: values::Objects<'a>,
+        record: &'a arrow_array::UInt64Array,
+        revision: &'a arrow_array::UInt64Array,
+    },
+    Revision {
+        segment: values::Objects<'a>,
+        record: &'a arrow_array::UInt64Array,
+        kind: &'a arrow_array::UInt8Array,
+        schema: &'a arrow_array::FixedSizeBinaryArray,
+    },
+    Selection {
+        page: values::Objects<'a>,
+        start: &'a arrow_array::UInt64Array,
+        end: &'a arrow_array::UInt64Array,
+        cardinality: &'a arrow_array::UInt64Array,
+    },
+}
+impl<'a> Columns<'a> {
+    fn new(binding: &'a PageSchema, s: &'a arrow_array::StructArray) -> Result<Self, FormatError> {
+        use values::{column, structure};
+        let nested = |i: usize| -> Result<&'a arrow_array::StructArray, FormatError> {
+            structure(
+                s.columns()
+                    .get(i)
+                    .ok_or(FormatError::Corruption("typed page field"))?
+                    .as_ref(),
+                true,
+            )
+        };
+        if binding.level > 0 {
+            return Ok(Self::Internal {
+                lower: column(s, 0, false)?,
+                children: values::PageRefs::new(nested(1)?)?,
+            });
+        }
+        let values = match binding.directory {
+            DirectoryKind::Primary => LeafColumns::Primary(values::Primaries::new(
+                nested(1)?,
+                nested(2)?,
+                column(s, 3, false)?,
+            )?),
+            DirectoryKind::File => LeafColumns::File {
+                data: values::DataFiles::new(nested(1)?)?,
+                deleted: values::Selections::new(nested(2)?)?,
+            },
+            DirectoryKind::Operation => LeafColumns::Operation {
+                segment: values::Objects::new(nested(1)?)?,
+                record: column(s, 2, true)?,
+                revision: column(s, 3, true)?,
+            },
+            DirectoryKind::Revision => LeafColumns::Revision {
+                segment: values::Objects::new(nested(1)?)?,
+                record: column(s, 2, true)?,
+                kind: column(s, 3, true)?,
+                schema: column(s, 4, true)?,
+            },
+            DirectoryKind::Selection => LeafColumns::Selection {
+                page: values::Objects::new(nested(1)?)?,
+                start: column(s, 2, true)?,
+                end: column(s, 3, true)?,
+                cardinality: column(s, 4, true)?,
+            },
+        };
+        Ok(Self::Leaf {
+            binding,
+            keys: column(s, 0, true)?,
+            values,
+        })
+    }
+
+    /// Decode every row. Primary leaves parse and check their file-key table
+    /// once and require every table entry to be used.
+    fn entries(&self, key_cap: usize) -> Result<Entries, FormatError> {
+        match self {
+            Self::Internal { lower, children } => (0..lower.len())
                 .map(|r| {
                     Ok(ChildEntry {
-                        lower: if matches!(r[0], Cell::Null) {
-                            None
-                        } else {
-                            Some(r[0].bytes()?.to_vec())
-                        },
-                        page: values::read_page(&r[1])?,
+                        lower: (!lower.is_null(r)).then(|| lower.value(r).to_vec()),
+                        page: children.get(r)?,
                     })
                 })
-                .collect::<Result<_, FormatError>>()?,
-        ));
-    }
-    let files = if binding.directory == DirectoryKind::Primary {
-        let first = rows
-            .first()
-            .ok_or(FormatError::Corruption("empty PK page"))?;
-        let fs = first[3]
-            .list()?
-            .iter()
-            .map(|c| {
-                let fields = c.fields()?;
-                FileKey::new(fields[0].bytes()?.to_vec(), fields[1].text()?.into())
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        for (i, f) in fs.iter().enumerate() {
-            if fs[..i].iter().any(|p| p == f) {
-                return Err(FormatError::Corruption("duplicate file reference"));
+                .collect::<Result<_, FormatError>>()
+                .map(Entries::Internal),
+            Self::Leaf { keys, values, .. } => {
+                let files = match values {
+                    LeafColumns::Primary(p) => Some(p.table()?),
+                    _ => None,
+                };
+                let mut used = vec![false; files.as_ref().map_or(0, Vec::len)];
+                let entries = (0..keys.len())
+                    .map(|r| {
+                        if let LeafColumns::Primary(p) = values
+                            && let Some(slot) = used.get_mut(p.location(r).0 as usize)
+                        {
+                            *slot = true;
+                        }
+                        self.entry(r, key_cap, files.as_deref())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if used.contains(&false) {
+                    return Err(FormatError::Corruption("unused file reference"));
+                }
+                Ok(Entries::Leaf(entries))
             }
         }
-        fs
-    } else {
-        vec![]
-    };
-    let mut used = vec![false; files.len()];
-    let entries = rows
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let value = match binding.directory {
-                DirectoryKind::Primary => {
-                    if i > 0 && !matches!(r[3], Cell::Null) {
-                        return Err(FormatError::Corruption("file table placement"));
-                    }
-                    let stamp = r[1].fields()?;
-                    let l = r[2].fields()?;
-                    let index = usize::try_from(l[0].u()?)
-                        .map_err(|_| FormatError::Corruption("file index"))?;
-                    let f = files
-                        .get(index)
-                        .ok_or(FormatError::Corruption("file index"))?;
-                    used[index] = true;
-                    let location = (f.clone(), l[1].u()?);
-                    LeafValue::Primary(PrimaryValue {
-                        revision: stamp[0].u()?,
-                        mutation_ordinal: stamp[1].u()?,
-                        location,
-                    })
-                }
-                DirectoryKind::File => LeafValue::File(FileState::new(
-                    &binding.table,
-                    &binding.history,
-                    values::read_file(&r[1], key_cap)?,
-                    values::read_selection(&r[2])?,
-                )?),
-                DirectoryKind::Operation => LeafValue::Operation {
-                    segment: values::read_object(&r[1])?,
-                    record_index: r[2].u()?,
-                    revision: r[3].u()?,
-                },
-                DirectoryKind::Revision => LeafValue::Revision {
-                    segment: values::read_object(&r[1])?,
-                    record_index: r[2].u()?,
-                    kind: match r[3].u()? {
-                        1 => ResultKind::Schema,
-                        2 => ResultKind::Data,
-                        _ => return Err(FormatError::Corruption("result kind")),
-                    },
-                    schema: values::read_hash(&r[4])?,
-                },
-                DirectoryKind::Selection => LeafValue::Selection {
-                    page: values::read_object(&r[1])?,
-                    span_start: r[2].u()?,
-                    span_end: r[3].u()?,
-                    cardinality: r[4].u()?,
-                },
-            };
-            Ok(LeafEntry {
-                key: r[0].bytes()?.to_vec(),
-                value,
-            })
-        })
-        .collect::<Result<_, FormatError>>()?;
-    if used.contains(&false) {
-        return Err(FormatError::Corruption("unused file reference"));
     }
-    Ok(Entries::Leaf(entries))
+
+    /// Decode one leaf row. `files` is the parsed PK file-key table when the
+    /// whole page is materialized; a single-row read resolves only its key.
+    fn entry(
+        &self,
+        r: usize,
+        key_cap: usize,
+        files: Option<&[FileKey]>,
+    ) -> Result<LeafEntry, FormatError> {
+        let Self::Leaf {
+            binding,
+            keys,
+            values,
+        } = self
+        else {
+            return Err(FormatError::Corruption("entry of an internal page"));
+        };
+        let value = match values {
+            LeafColumns::Primary(p) => {
+                let (revision, mutation_ordinal) = p.stamp(r);
+                let (index, ordinal) = p.location(r);
+                let file = match files {
+                    Some(files) => files
+                        .get(index as usize)
+                        .cloned()
+                        .ok_or(FormatError::Corruption("file index"))?,
+                    None => p.file(index as usize)?,
+                };
+                LeafValue::Primary(PrimaryValue {
+                    revision,
+                    mutation_ordinal,
+                    location: (file, ordinal),
+                })
+            }
+            LeafColumns::File { data, deleted } => LeafValue::File(FileState::new(
+                &binding.table,
+                &binding.history,
+                data.get(r, key_cap)?,
+                deleted.get(r)?,
+            )?),
+            LeafColumns::Operation {
+                segment,
+                record,
+                revision,
+            } => LeafValue::Operation {
+                segment: segment.get(r)?,
+                record_index: record.value(r),
+                revision: revision.value(r),
+            },
+            LeafColumns::Revision {
+                segment,
+                record,
+                kind,
+                schema,
+            } => LeafValue::Revision {
+                segment: segment.get(r)?,
+                record_index: record.value(r),
+                kind: match kind.value(r) {
+                    1 => ResultKind::Schema,
+                    2 => ResultKind::Data,
+                    _ => return Err(FormatError::Corruption("result kind")),
+                },
+                schema: values::hash_at(schema, r)?,
+            },
+            LeafColumns::Selection {
+                page,
+                start,
+                end,
+                cardinality,
+            } => LeafValue::Selection {
+                page: page.get(r)?,
+                span_start: start.value(r),
+                span_end: end.value(r),
+                cardinality: cardinality.value(r),
+            },
+        };
+        Ok(LeafEntry {
+            key: keys.value(r).to_vec(),
+            value,
+        })
+    }
 }
 #[cfg(test)]
 mod tests;

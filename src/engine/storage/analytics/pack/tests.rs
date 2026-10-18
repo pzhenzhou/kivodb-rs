@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::super::file_write::UploadBytes;
 use super::*;
 use crate::catalog::MetadataObjects;
 use crate::object_store::*;
@@ -57,7 +56,7 @@ impl DataObjects for Store {
     async fn put_data(
         &self,
         key: ObjectKey,
-        bytes: UploadBytes,
+        bytes: VerifiedBytes,
     ) -> Result<ObjectIdentity, ObjectError> {
         self.put(key, bytes.bytes().clone(), WriteCondition::IfAbsent)
             .await
@@ -97,16 +96,17 @@ async fn pack_unknown_reuses_bytes_and_identity_and_freezes_children_first() {
     )
     .unwrap();
     let segment = Arc::new(
+        // A worst-case version string keeps leaves small enough for depth.
         ObjectRef::new(
             "rust-analytics-1/result".into(),
-            "v".into(),
+            "v".repeat(4096),
             64,
             [0; 32],
             ObjectKind::Results,
         )
         .unwrap(),
     );
-    let changes = (0..80)
+    let changes = (0..1500)
         .map(|i| Mutation {
             key: format!("{i:04}").into_bytes(),
             value: Some(LeafValue::Operation {
@@ -185,20 +185,18 @@ async fn pack_unknown_reuses_bytes_and_identity_and_freezes_children_first() {
                 .unwrap();
             let object = &values[&ObjectKey::new(reference.pack().object().key()).unwrap()];
             let range = reference.range();
-            let decoded = Page::decode(
-                &object.bytes.as_slice()[range.offset() as usize..range.end() as usize],
-                *reference.digest(),
-                *reference.schema(),
+            let decoded = super::super::page::VerifiedPage::decode(
+                reference.clone(),
+                bytes::Bytes::copy_from_slice(
+                    &object.bytes.as_slice()[range.offset() as usize..range.end() as usize],
+                ),
                 expected.binding().clone(),
-                expected.shape(),
                 proposal.candidate.tree.key_cap(),
                 proposal.candidate.tree.limits().directory_page,
             )
             .unwrap();
-            cold_pages
-                .insert(reference.clone(), decoded.clone())
-                .unwrap();
-            decoded_pages.push(decoded);
+            decoded_pages.push(decoded.page().unwrap().as_ref().clone());
+            cold_pages.insert(decoded);
         }
         let cold = Tree::reopen(
             proposal.candidate.tree.binding().clone(),
@@ -206,7 +204,25 @@ async fn pack_unknown_reuses_bytes_and_identity_and_freezes_children_first() {
             proposal.candidate.tree.limits().clone(),
         )
         .unwrap();
-        assert_eq!(cold.scan(None, None, &cold_pages, 100).unwrap().len(), 80);
+        assert_eq!(
+            cold.scan(None, None, &cold_pages, 2000).unwrap().len(),
+            1500
+        );
+        // Pages group by level: each level fits one pack budget here, so the
+        // candidate uploads exactly one pack per level.
+        let levels = proposal
+            .candidate
+            .pages
+            .iter()
+            .map(|n| n.level())
+            .collect::<std::collections::BTreeSet<_>>();
+        let packs = packed
+            .new_pages
+            .iter()
+            .map(|p| p.pack().object().key().to_owned())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(levels.len() >= 3);
+        assert_eq!(packs.len(), levels.len());
         // Internal and leaf pages cannot share an IPC file schema.
         assert!(
             encode_pack(
@@ -252,8 +268,8 @@ async fn pack_unknown_reuses_bytes_and_identity_and_freezes_children_first() {
         .unwrap();
     assert_eq!(selection_ref.digest(), &digest(&expected));
     writer.close().await.unwrap();
-    // A shuffled dependency list cannot freeze a parent before its child.
+    // A parent cannot freeze when its local child is missing from the list.
     let mut bad = tree.apply(&changes, &PageSet::default(), 1 << 30).unwrap();
-    bad.pages.reverse();
+    bad.pages.retain(|n| n.level() != 0);
     assert!(PackProposal::new(bad).is_err());
 }

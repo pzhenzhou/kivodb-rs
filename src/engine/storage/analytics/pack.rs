@@ -68,6 +68,12 @@ impl PackProposal {
             reachable(root, &mut live);
         }
         candidate.pages.retain(|node| live.contains(&node.id()));
+        // Group pages by level, children first. A pack holds one level, so the
+        // reachable DFS order would cut a pack at every level change. Children
+        // are always one level lower, so this order preserves dependencies.
+        // Larger packs keep dead pages alive longer; GC reclaims a pack only
+        // after all of its pages are unreachable.
+        candidate.pages.sort_by_key(|node| node.level());
         let mut seen = BTreeMap::new();
         for node in &candidate.pages {
             if seen.insert(node.id(), node.level()).is_some() {
@@ -104,16 +110,32 @@ impl PackProposal {
         writer: &Arc<FileWriter<S>>,
     ) -> Result<PackedCandidate, EngineError> {
         if self.metadata_lease.is_none() {
-            let count = self
+            // Each retained reference holds its object strings, its summary
+            // tuples and fixed fields. New pages use the planned pack key and
+            // version bounds; replaced pages use their actual strings.
+            let summary_bytes = |summary: &SubtreeSummary| match summary {
+                SubtreeSummary::Files {
+                    cluster_min,
+                    cluster_max,
+                    ..
+                } => cluster_min.len() + cluster_max.len(),
+                _ => 0,
+            };
+            let reference = self.candidate.tree.reference_bound();
+            let planned = PACK_KEY_BYTES + reference.version_bytes() + 2048;
+            let new = self
                 .candidate
                 .pages
-                .len()
-                .saturating_add(self.candidate.replaced.len())
-                .saturating_add(1) as u64;
-            let per_page =
-                (2 * OBJECT_STRING_CAP + 2 * self.candidate.tree.key_cap() + 2048) as u64;
-            let bytes = count
-                .checked_mul(per_page)
+                .iter()
+                .map(|n| planned + summary_bytes(n.summary()));
+            let old = self.candidate.replaced.iter().map(|r| {
+                let object = r.pack().object();
+                object.key().len() + object.version().len() + summary_bytes(r.summary()) + 2048
+            });
+            let bytes = new
+                .chain(old)
+                .chain(std::iter::once(planned))
+                .try_fold(0u64, |sum, n| sum.checked_add(n as u64))
                 .ok_or_else(|| format("dependency metadata overflow"))?;
             self.metadata_lease = Some(writer.reserve_artifact_metadata(bytes)?);
         }
@@ -151,10 +173,12 @@ impl PackProposal {
                 binding.level = level;
                 let key_cap = self.candidate.tree.key_cap();
                 let refs = self.references.clone();
-                let key = ObjectKey::new(format!(
-                    "rust-analytics-1/pack/{}",
-                    crate::common::identity::fresh_id()
-                ))?;
+                let key = format!("{PACK_KEY_PREFIX}{}", crate::common::identity::fresh_id());
+                // Local parents were sized with this key length.
+                if key.len() != PACK_KEY_BYTES {
+                    return Err(format("pack key length"));
+                }
+                let key = ObjectKey::new(key)?;
                 let encoding = writer.encode_artifact(budget.bytes(), scratch, move || {
                     let pages = nodes
                         .iter()
@@ -287,10 +311,9 @@ fn encode_pack(
         if page_schema(page.binding()).map_err(format_error)? != schema {
             return Err(format("mixed pack schema"));
         }
-        let frozen = page.encode().map_err(format_error)?;
-        let batch =
-            super::page::decode_batch(frozen.bytes(), schema.clone()).map_err(format_error)?;
-        writer.write(&batch).map_err(format)?;
+        writer
+            .write(&page.to_batch().map_err(format_error)?)
+            .map_err(format)?;
     }
     writer.finish().map_err(format)?;
     drop(writer);
@@ -316,6 +339,8 @@ fn encode_pack(
     if records.len() != pages.len() {
         return Err(format("pack page count"));
     }
+    // A pack holds one schema, so its identity is computed once.
+    let schema_id = schema_identity(&schema).map_err(format_error)?;
     let mut blocks = Vec::new();
     for (i, page) in pages.iter().enumerate() {
         let block = records.get(i);
@@ -332,12 +357,21 @@ fn encode_pack(
         if i == 0 && start as u64 > limits.pack_header_bytes {
             return Err(format("pack header cap"));
         }
+        // Check each block against the sizing model, then hash it exactly once.
+        super::preflight::preflight_layout(
+            &bytes[start..end],
+            &schema,
+            page.shape(),
+            page.bounds().encoded,
+            page.bounds().decoded,
+        )
+        .map_err(format_error)?;
         blocks.push(Block {
             id: nodes[i].id(),
             offset: start as u64,
             length: length as u64,
             digest: crate::object_store::digest(&bytes[start..end]),
-            schema: schema_identity(&schema).map_err(format_error)?,
+            schema: schema_id,
             decoded: page.bounds().decoded,
             entries: page.shape().rows,
             summary: page.summary().clone(),

@@ -12,8 +12,9 @@ use crate::resources::{Claim, Ledger};
 use crate::storage::analytics::file_write::Registry;
 use crate::storage::analytics::read::ReadCancellation;
 
-/// A source must authenticate the footer and every requested block. It cannot
-/// replace a missing referenced page with absence. The supplied lease follows
+/// A source must authenticate the footer and decode every requested block with
+/// `VerifiedPage::decode`, in request order. It cannot replace a missing
+/// referenced page with absence. The supplied lease follows
 /// actual I/O and any escaped decoded allocation, including observer cancellation.
 #[derive(Clone)]
 pub struct PageRequest {
@@ -25,11 +26,11 @@ pub struct PageRequest {
     pub lease: Arc<dyn Send + Sync>,
 }
 pub trait PageSource: Send + Sync {
-    fn load(&self, request: PageRequest) -> BoxFuture<'_, Result<Vec<Page>, EngineError>>;
+    fn load(&self, request: PageRequest) -> BoxFuture<'_, Result<Vec<VerifiedPage>, EngineError>>;
 }
 pub struct UnavailablePageSource;
 impl PageSource for UnavailablePageSource {
-    fn load(&self, _: PageRequest) -> BoxFuture<'_, Result<Vec<Page>, EngineError>> {
+    fn load(&self, _: PageRequest) -> BoxFuture<'_, Result<Vec<VerifiedPage>, EngineError>> {
         Box::pin(async {
             Err(EngineError::Unsupported {
                 operation: "analytics page source",
@@ -69,12 +70,15 @@ pub struct Scheduler {
     config: TreeBuildConfig,
     source: Arc<dyn PageSource>,
     registry: Arc<Registry>,
+    /// Planned reference lengths of the adapter that will upload the packs.
+    reference: ReferenceBound,
 }
 impl Scheduler {
     pub(crate) fn new(
         ledger: Arc<Ledger>,
         config: TreeBuildConfig,
         source: Arc<dyn PageSource>,
+        reference: ReferenceBound,
     ) -> Result<Arc<Self>, EngineError> {
         config.validate().map_err(|e| EngineError::InvalidInput {
             reason: e.to_string(),
@@ -85,6 +89,7 @@ impl Scheduler {
             config,
             source,
             registry: Arc::new(Registry::default()),
+            reference,
         }))
     }
 
@@ -93,8 +98,9 @@ impl Scheduler {
         config: TreeBuildConfig,
         source: Arc<dyn PageSource>,
         workspace: Arc<crate::resources::ReservedPool>,
+        reference: ReferenceBound,
     ) -> Result<Arc<Self>, EngineError> {
-        let mut owner = Self::new(ledger, config, source)?;
+        let mut owner = Self::new(ledger, config, source, reference)?;
         Arc::get_mut(&mut owner).expect("new scheduler").workspace = Some(workspace);
         Ok(owner)
     }
@@ -146,17 +152,9 @@ impl Scheduler {
         Ok(())
     }
 
-    async fn run(
-        &self,
-        mut tree: Tree,
-        mutations: Vec<Mutation>,
-        mut reservation: NodeReservation,
-        deadline: Instant,
-        cancellation: ReadCancellation,
-    ) -> Result<Candidate, ScheduleError> {
+    async fn workspace(&self) -> Result<Arc<dyn Send + Sync>, ScheduleError> {
         let config = &self.config;
-        self.check(deadline, &cancellation)?;
-        let workspace: Arc<dyn Send + Sync> = match &self.workspace {
+        Ok(match &self.workspace {
             Some(pool) => Arc::new(pool.borrow(config.workspace_bytes).await?),
             None => Arc::new(self.ledger.reserve(
                 &mut self.ledger.lock(),
@@ -167,19 +165,103 @@ impl Scheduler {
                 )],
                 "directory workspace",
             )?),
-        };
+        })
+    }
+
+    /// Look up key-ordered keys at the fixed root of `tree`. Keys are processed
+    /// in chunks that share path pages under the same workspace bound and
+    /// adaptive chunk length as `build`. Missing pages are errors, never absence.
+    /// Dropping the future stops new work; the source's request lease covers
+    /// I/O that it has already accepted.
+    pub async fn lookup(
+        &self,
+        tree: &Tree,
+        keys: &[Vec<u8>],
+        deadline: Instant,
+        cancellation: &ReadCancellation,
+    ) -> Result<Vec<Option<LeafValue>>, ScheduleError> {
+        if keys.windows(2).any(|w| w[0] > w[1]) {
+            return Err(FormatError::Corruption("lookup order").into());
+        }
+        let _active = self.registry.enter()?;
+        self.check(deadline, cancellation)?;
+        let workspace = self.workspace().await?;
+        let mut out = Vec::with_capacity(keys.len());
+        let mut chunk_len = self.config.keys_per_chunk;
+        let mut start = 0;
+        while start < keys.len() {
+            let mut end = (start + chunk_len).min(keys.len());
+            let mut pages = PageSet::default();
+            let mut decoded = 0u64;
+            let values = loop {
+                self.check(deadline, cancellation)?;
+                let needed = match tree.lookup_batch(&keys[start..end], &pages) {
+                    Ok(values) => break values,
+                    Err(BuildError::NeedPages(needed)) => needed,
+                    Err(error) => return Err(error.into()),
+                };
+                if let Err(error) = self
+                    .load(
+                        tree,
+                        needed,
+                        &mut pages,
+                        &mut decoded,
+                        workspace.clone(),
+                        deadline,
+                        cancellation,
+                    )
+                    .await
+                {
+                    if end - start > 1 && workspace_limit(&error) {
+                        end = start + (end - start).div_ceil(2);
+                        shrink(
+                            tree,
+                            lookup_keys(&keys[start..end]),
+                            &mut pages,
+                            &mut decoded,
+                        )?;
+                    } else {
+                        return Err(error);
+                    }
+                }
+            };
+            out.extend(values);
+            chunk_len = (end - start)
+                .saturating_mul(2)
+                .min(self.config.keys_per_chunk);
+            start = end;
+        }
+        Ok(out)
+    }
+
+    async fn run(
+        &self,
+        mut tree: Tree,
+        mutations: Vec<Mutation>,
+        mut reservation: NodeReservation,
+        deadline: Instant,
+        cancellation: ReadCancellation,
+    ) -> Result<Candidate, ScheduleError> {
+        let config = &self.config;
+        self.check(deadline, &cancellation)?;
+        tree = tree.with_reference_bound(self.reference);
+        let workspace = self.workspace().await?;
         let mut replaced = Vec::new();
+        let mut replaced_set = std::collections::HashSet::new();
         let mut final_candidate;
+        // A workspace failure halves the chunk and keeps its verified pages; a
+        // success doubles the length back toward the configured maximum.
+        let mut chunk_len = config.keys_per_chunk;
         // Even an empty mutation list returns a complete candidate.
         let mut start = 0;
         loop {
-            let mut end = (start + config.keys_per_chunk).min(mutations.len());
+            let mut end = (start + chunk_len).min(mutations.len());
             let mut pages = PageSet::default();
             let mut decoded = 0u64;
             loop {
                 self.check(deadline, &cancellation)?;
                 let chunk = &mutations[start..end];
-                let needed = path_requests(&tree, chunk, &pages)?;
+                let needed = path_pages(&tree, mutation_keys(chunk), &pages)?.needed;
                 if !needed.is_empty() {
                     if let Err(error) = self
                         .load(
@@ -195,8 +277,12 @@ impl Scheduler {
                     {
                         if end - start > 1 && workspace_limit(&error) {
                             end = start + (end - start).div_ceil(2);
-                            pages = PageSet::default();
-                            decoded = 0;
+                            shrink(
+                                &tree,
+                                mutation_keys(&mutations[start..end]),
+                                &mut pages,
+                                &mut decoded,
+                            )?;
                         } else {
                             return Err(error);
                         }
@@ -233,7 +319,7 @@ impl Scheduler {
                 match result {
                     Ok(mut candidate) => {
                         for page in candidate.replaced.drain(..) {
-                            if !replaced.contains(&page) {
+                            if replaced_set.insert(page.clone()) {
                                 replaced.push(page);
                             }
                         }
@@ -262,12 +348,17 @@ impl Scheduler {
                         if end - start > 1 =>
                     {
                         end = start + (end - start).div_ceil(2);
-                        pages = PageSet::default();
-                        decoded = 0;
+                        shrink(
+                            &tree,
+                            mutation_keys(&mutations[start..end]),
+                            &mut pages,
+                            &mut decoded,
+                        )?;
                     }
                     Err(error) => return Err(error.into()),
                 }
             }
+            chunk_len = (end - start).saturating_mul(2).min(config.keys_per_chunk);
             start = end;
             if start >= mutations.len() {
                 break;
@@ -310,96 +401,115 @@ impl Scheduler {
                     lease: lease.clone(),
                 })
                 .await?;
-            if result.len() != batch.len() {
-                return Err(FormatError::Corruption("page source result count").into());
+            if result.len() != batch.len()
+                || result
+                    .iter()
+                    .zip(batch)
+                    .any(|(page, r)| page.reference() != r)
+            {
+                return Err(FormatError::Corruption("page source result identity").into());
             }
-            let cpu = self.ledger.reserve(
-                &mut self.ledger.lock(),
-                vec![Claim::global("directory CPU", 1, self.config.workers)],
-                "directory CPU",
-            )?;
-            let references = batch.to_vec();
-            let mut verified = std::mem::take(pages);
-            let owner = lease.clone();
-            *pages = tokio::task::spawn_blocking(move || {
-                let _cpu = cpu;
-                let _owner = owner;
-                for (reference, page) in references.into_iter().zip(result) {
-                    verified.insert(reference, page)?;
-                }
-                Ok::<_, FormatError>(verified)
-            })
-            .await
-            .map_err(|e| EngineError::ComponentFailed {
-                component: "directory page validation",
-                reason: e.to_string(),
-            })??;
+            // Each page was decoded against its reference; no re-encoding check.
+            for page in result {
+                pages.insert(page);
+            }
         }
         Ok(())
     }
 }
-/// Walk known paths by level. Shared paths and immediate rebalance siblings are
-/// deduplicated before I/O. Deeper rebalance dependencies use NeedPages replay.
-fn path_requests(
+/// Path keys of a lookup chunk.
+fn lookup_keys(keys: &[Vec<u8>]) -> Vec<(&[u8], bool)> {
+    keys.iter().map(|k| (k.as_slice(), false)).collect()
+}
+/// Path keys of a mutation chunk. Deletes also need immediate rebalance siblings.
+pub(super) fn mutation_keys(mutations: &[Mutation]) -> Vec<(&[u8], bool)> {
+    mutations
+        .iter()
+        .map(|m| (m.key.as_slice(), m.value.is_none()))
+        .collect()
+}
+/// Pages on the paths of a chunk: missing ones to load, present ones to keep.
+pub(super) struct PathPages {
+    pub(super) needed: Vec<Arc<PageRef>>,
+    pub(super) present: std::collections::HashSet<Arc<PageRef>>,
+}
+/// Walk known paths by level without copying entries. Returns the missing
+/// pages, deduplicated before I/O, and the present pages that the paths use.
+/// Deeper rebalance dependencies use NeedPages replay.
+pub(super) fn path_pages(
     tree: &Tree,
-    mutations: &[Mutation],
+    keys: Vec<(&[u8], bool)>,
     pages: &PageSet,
-) -> Result<Vec<Arc<PageRef>>, BuildError> {
+) -> Result<PathPages, BuildError> {
     let mut needed = Vec::new();
-    for mutation in mutations {
+    let mut missing = std::collections::HashSet::new();
+    let mut present = std::collections::HashSet::new();
+    let mut note = |r: &Arc<PageRef>| {
+        if pages.contains(r) {
+            present.insert(r.clone());
+        } else if missing.insert(r.clone()) {
+            needed.push(r.clone());
+        }
+    };
+    for (key, delete) in keys {
         let Some(mut link) = tree.root.clone() else {
             continue;
         };
         let mut level = tree.binding.level;
-        let mut lower = None;
-        let mut upper = None;
+        let mut lower: Option<Vec<u8>> = None;
+        let mut upper: Option<Vec<u8>> = None;
         loop {
-            let contents = match load(
+            if let Link::Remote(r) = &link {
+                note(r);
+                if !pages.contains(r) {
+                    break;
+                }
+            }
+            let (next_lower, next_upper, next) = match view(
                 &link,
                 level,
                 &tree.binding,
                 pages,
                 lower.as_deref(),
                 upper.as_deref(),
-            ) {
-                Ok((_, contents)) => contents,
-                Err(BuildError::NeedPages(refs)) => {
-                    for p in refs {
-                        if !needed.contains(&p) {
-                            needed.push(p);
-                        }
-                    }
-                    break;
-                }
-                Err(e) => return Err(e),
-            };
-            match contents {
-                Contents::Leaf(_) => break,
-                Contents::Internal(branches) => {
-                    let i = route(&branches, &mutation.key);
-                    if mutation.value.is_none() {
-                        for sibling in branches
-                            .iter()
-                            .take((i + 2).min(branches.len()))
-                            .skip(i.saturating_sub(1))
-                        {
-                            if let Link::Remote(p) = &sibling.link
-                                && !pages.pages.iter().any(|(r, _)| r == p)
-                                && !needed.contains(p)
-                            {
-                                needed.push(p.clone());
+            )? {
+                View::Leaf(_) | View::RemoteLeaf(_) => break,
+                View::Internal(children) => {
+                    let i = children.route(key);
+                    if delete {
+                        for j in i.saturating_sub(1)..(i + 2).min(children.len()) {
+                            if let Link::Remote(p) = children.link(j)? {
+                                note(&p);
                             }
                         }
                     }
-                    lower = branches[i].lower.clone();
-                    upper = branches.get(i + 1).and_then(|b| b.lower.clone()).or(upper);
-                    link = branches[i].link.clone();
-                    level -= 1;
+                    (
+                        children.lower(i).map(<[u8]>::to_vec),
+                        children.lower(i + 1).map(<[u8]>::to_vec),
+                        children.link(i)?,
+                    )
                 }
-            }
+            };
+            lower = next_lower;
+            upper = next_upper.or(upper);
+            link = next;
+            level -= 1;
         }
     }
-    Ok(needed)
+    Ok(PathPages { needed, present })
+}
+/// After a chunk shrinks, keep only the verified pages its paths still use and
+/// recount their decoded charge.
+pub(super) fn shrink(
+    tree: &Tree,
+    keys: Vec<(&[u8], bool)>,
+    pages: &mut PageSet,
+    decoded: &mut u64,
+) -> Result<(), ScheduleError> {
+    let present = path_pages(tree, keys, pages)?.present;
+    pages.retain(|r| present.contains(r));
+    *decoded = pages.decoded_bytes()?;
+    Ok(())
 }
 
 fn workspace_limit(error: &ScheduleError) -> bool {

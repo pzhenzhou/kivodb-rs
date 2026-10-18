@@ -5,6 +5,40 @@ use super::{FormatError, checked_sum};
 pub const OBJECT_STRING_CAP: usize = 4096;
 pub const IDENTITY_CAP: usize = 256;
 pub const ANALYTICS_PREFIX: &str = "rust-analytics-1/";
+/// Directory pack keys are this prefix plus a 32-hex-digit fresh identity.
+pub const PACK_KEY_PREFIX: &str = "rust-analytics-1/pack/";
+pub const PACK_KEY_BYTES: usize = PACK_KEY_PREFIX.len() + 32;
+
+/// Planned string lengths of a child reference that has no remote identity
+/// yet. The pack key length is fixed by its format; the version token length
+/// is declared by the object-store adapter that will upload the pack. Freeze
+/// rejects a page whose actual references exceed the planned bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReferenceBound {
+    version_bytes: usize,
+}
+impl ReferenceBound {
+    /// Conservative bound for any adapter: the format cap.
+    pub const CAP: Self = Self {
+        version_bytes: OBJECT_STRING_CAP,
+    };
+
+    pub fn new(version_bytes: usize) -> Result<Self, FormatError> {
+        if version_bytes == 0 || version_bytes > OBJECT_STRING_CAP {
+            return Err(FormatError::ResourceExhausted("reference version bound"));
+        }
+        Ok(Self { version_bytes })
+    }
+
+    /// The longest object string of a planned local child reference.
+    pub fn object_bytes(self) -> usize {
+        PACK_KEY_BYTES.max(self.version_bytes)
+    }
+
+    pub fn version_bytes(self) -> usize {
+        self.version_bytes
+    }
+}
 
 /// Discriminants are part of the IPC wire contract, not Rust enum ordinals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +115,11 @@ impl ObjectRef {
 
     pub fn kind(&self) -> ObjectKind {
         self.kind
+    }
+
+    /// The longest of the variable-width strings sized by `PageShape::object_bytes`.
+    pub fn object_bytes(&self) -> usize {
+        self.key.len().max(self.version.len())
     }
 }
 
@@ -234,6 +273,14 @@ impl PageRef {
 
     pub fn entries(&self) -> u64 {
         self.entries
+    }
+}
+/// Hashes a subset of the fields that `Eq` compares, so equal references hash
+/// equally. The block digest and offset distinguish pages cheaply.
+impl std::hash::Hash for PageRef {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.sha256.hash(state);
+        self.range.offset().hash(state);
     }
 }
 

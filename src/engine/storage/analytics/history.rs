@@ -108,6 +108,7 @@ impl HistoryFormat {
                 rows: 1,
                 file_keys: 0,
                 key_bytes: 0,
+                object_bytes: super::OBJECT_STRING_CAP as u64,
                 selection_items: 0,
             },
         )?;

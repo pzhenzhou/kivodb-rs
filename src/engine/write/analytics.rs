@@ -3,9 +3,12 @@ use super::*;
 
 impl WriteTable {
     /// Create a directory builder on the service ledger. Table Close drains it.
+    /// `reference` comes from the adapter that will upload the directory packs
+    /// (`DataObjects::version_bytes`).
     pub fn tree_scheduler(
         &self,
         source: Arc<dyn crate::storage::analytics::tree::scheduler::PageSource>,
+        reference: crate::storage::analytics::ReferenceBound,
     ) -> Result<Arc<crate::storage::analytics::tree::scheduler::Scheduler>, EngineError> {
         let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
         check_available(&self.inner, &gate)?;
@@ -14,6 +17,7 @@ impl WriteTable {
             self.inner.service.config.analytics_tree.clone(),
             source,
             self.inner.service.q_workspace.clone(),
+            reference,
         )?;
         let mut owners = self
             .inner

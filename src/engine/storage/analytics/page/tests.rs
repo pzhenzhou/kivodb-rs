@@ -39,15 +39,31 @@ fn file() -> Arc<DataFileRef> {
         .unwrap(),
     )
 }
+/// What a parent reference records about this frozen page.
+fn expect(f: &FrozenPage) -> PageExpectation {
+    PageExpectation {
+        rows: f.shape().rows,
+        decoded_bytes: f.bounds().decoded,
+    }
+}
 fn roundtrip(page: &Page, key_cap: usize) {
     let frozen = page.encode().unwrap();
     assert!(frozen.bytes().len() as u64 <= page.bounds().encoded);
+    // A reader observes exactly the shape that the writer sized.
+    assert_eq!(
+        super::super::preflight::observe_shape(
+            frozen.bytes(),
+            &page_schema(page.binding()).unwrap()
+        )
+        .unwrap(),
+        page.shape()
+    );
     let decoded = Page::decode(
         frozen.bytes(),
         frozen.digest(),
         frozen.schema(),
         page.binding().clone(),
-        frozen.shape(),
+        expect(&frozen),
         key_cap,
         AnalyticsFormatLimits::correctness_profile().directory_page,
     )
@@ -160,6 +176,34 @@ fn typed_directories_roundtrip_and_pk_table_is_deduplicated() {
         let page = Page::new(binding(kind, 0), Entries::Leaf(rows), 256, caps).unwrap();
         if kind == DirectoryKind::Primary {
             assert_eq!(page.shape().file_keys, 1);
+        }
+        // Object strings are sized by their actual length (4,096 here).
+        let objects = if kind == DirectoryKind::Primary {
+            0
+        } else {
+            4096
+        };
+        assert_eq!(page.shape().object_bytes, objects);
+        // Builders size and summarize prefixes incrementally; each prefix must
+        // match a page constructed and validated from the same entries.
+        let Entries::Leaf(entries) = page.entries() else {
+            unreachable!()
+        };
+        let mut layout = LeafShape::default();
+        for (i, e) in entries.iter().enumerate() {
+            layout.push(e);
+            let prefix = Page::new(
+                binding(kind, 0),
+                Entries::Leaf(entries[..=i].to_vec()),
+                256,
+                caps,
+            )
+            .unwrap();
+            assert_eq!(layout.shape(), prefix.shape());
+            assert_eq!(
+                &leaf_summary(&binding(kind, 0), &entries[..=i]).unwrap(),
+                prefix.summary()
+            );
         }
         roundtrip(&page, 256);
     }
@@ -296,7 +340,7 @@ fn malformed_semantics_identity_and_limits_fail() {
             [0; 32],
             f.schema(),
             bind.clone(),
-            f.shape(),
+            expect(&f),
             256,
             caps
         )
@@ -310,7 +354,7 @@ fn malformed_semantics_identity_and_limits_fail() {
             f.digest(),
             f.schema(),
             wrong,
-            f.shape(),
+            expect(&f),
             256,
             caps
         )
@@ -322,7 +366,7 @@ fn malformed_semantics_identity_and_limits_fail() {
             f.digest(),
             f.schema(),
             bind,
-            f.shape(),
+            expect(&f),
             256,
             ArtifactCaps {
                 encoded: caps.encoded,
@@ -435,7 +479,10 @@ fn pk_wire_rejects_duplicate_keys_bad_indices_null_locations_and_legacy_kind() {
                 crate::object_store::digest(&bytes),
                 schema_identity(&schema).unwrap(),
                 bind.clone(),
-                shape,
+                PageExpectation {
+                    rows: shape.rows,
+                    decoded_bytes: u64::MAX,
+                },
                 256,
                 caps
             )
@@ -443,4 +490,97 @@ fn pk_wire_rejects_duplicate_keys_bad_indices_null_locations_and_legacy_kind() {
             "case {case}"
         );
     }
+}
+#[test]
+fn verified_pages_check_order_eagerly_and_entries_lazily() {
+    let caps = AnalyticsFormatLimits::correctness_profile().directory_page;
+    let bind = binding(DirectoryKind::Primary, 0);
+    let row = |key: u8| LeafEntry {
+        key: vec![key],
+        value: LeafValue::Primary(PrimaryValue {
+            revision: 1,
+            mutation_ordinal: 0,
+            location: (FileKey::from_file(&file()), u64::from(key)),
+        }),
+    };
+    let page = Page::new(
+        bind.clone(),
+        Entries::Leaf(vec![row(1), row(2), row(3)]),
+        256,
+        caps,
+    )
+    .unwrap();
+    let schema = page_schema(&bind).unwrap();
+    // Re-encode altered rows; the reference authenticates the altered bytes.
+    let encode = |rows: &[Vec<Cell>]| {
+        let columns = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                arrays::array(f, &rows.iter().map(|r| r[i].clone()).collect::<Vec<_>>()).unwrap()
+            })
+            .collect();
+        bytes::Bytes::from(
+            encode_batch(&RecordBatch::try_new(schema.clone(), columns).unwrap()).unwrap(),
+        )
+    };
+    let verify = |bytes: bytes::Bytes| {
+        let length = bytes.len() as u64;
+        let object = Arc::new(
+            ObjectRef::new(
+                "rust-analytics-1/lazy".into(),
+                "v".into(),
+                length + 128,
+                [0; 32],
+                ObjectKind::DirectoryPack,
+            )
+            .unwrap(),
+        );
+        let pack = Arc::new(
+            PackRef::new(
+                object,
+                ByteRange::new(length + 8, 100, length + 128).unwrap(),
+                [0; 32],
+            )
+            .unwrap(),
+        );
+        let reference = Arc::new(
+            PageRef::new(
+                pack,
+                ByteRange::new(8, length, length + 128).unwrap(),
+                crate::object_store::digest(&bytes),
+                schema_identity(&schema).unwrap(),
+                page.bounds().decoded,
+                3,
+                SubtreeSummary::Count(3),
+            )
+            .unwrap(),
+        );
+        VerifiedPage::decode(reference, bytes, bind.clone(), 256, caps)
+    };
+    // Unordered keys fail at construction, before any entry is materialized.
+    let mut rows = page.cells().unwrap();
+    let (a, b) = (rows[0][0].clone(), rows[1][0].clone());
+    rows[0][0] = b;
+    rows[1][0] = a;
+    assert_eq!(
+        verify(encode(&rows)).unwrap_err(),
+        FormatError::Corruption("leaf key order or size")
+    );
+    // A semantically invalid entry is an error wherever it is read: a lookup
+    // that hits it and full materialization. Other rows stay readable.
+    let mut rows = page.cells().unwrap();
+    rows[1][1] = Cell::Fields(vec![Cell::U(0), Cell::U(0)]);
+    let lazy = verify(encode(&rows)).unwrap();
+    assert_eq!(lazy.find(&[1]).unwrap(), Some(row(1).value));
+    assert_eq!(lazy.find(&[4]).unwrap(), None);
+    assert!(lazy.find(&[2]).is_err());
+    assert!(lazy.page().is_err());
+    // An intact page reads the same through columns and materialization.
+    let intact = verify(encode(&page.cells().unwrap())).unwrap();
+    for key in 1..=3 {
+        assert_eq!(intact.find(&[key]).unwrap(), Some(row(key).value));
+    }
+    assert_eq!(intact.page().unwrap().entries(), page.entries());
 }

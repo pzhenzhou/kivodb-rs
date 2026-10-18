@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use super::super::fixtures::StoredPages;
 use super::super::page::FileKey;
 use super::*;
 fn tree() -> Tree {
@@ -27,9 +28,11 @@ fn mutation(key: u64, rev: u64) -> Mutation {
         key: format!("{key:06}").into_bytes(),
         value: Some(LeafValue::Operation {
             segment: Arc::new(
+                // Worst-case version strings keep these pages small, so the
+                // fixtures exercise multi-level trees.
                 ObjectRef::new(
                     "rust-analytics-1/results".into(),
-                    "version".into(),
+                    "v".repeat(4096),
                     100,
                     [1; 32],
                     ObjectKind::Results,
@@ -48,10 +51,14 @@ fn entries(tree: &Tree, pages: &PageSet) -> BTreeMap<Vec<u8>, LeafValue> {
         .map(|e| (e.key, e.value))
         .collect()
 }
-/// Local receipt fixture only. Re-decode exact IPC bytes to test cold roots.
-fn freeze(candidate: &Candidate) -> (Tree, PageSet) {
+/// Freeze a candidate child first into fixture packs and reopen it cold.
+/// The returned page set holds every page decoded from its exact IPC bytes.
+fn freeze(candidate: &Candidate) -> (Tree, PageSet, StoredPages) {
     let mut refs = BTreeMap::new();
-    let mut pages = PageSet::default();
+    let mut stored = StoredPages::new(
+        candidate.tree.key_cap(),
+        candidate.tree.limits().directory_page,
+    );
     let mut seen = std::collections::BTreeSet::new();
     for node in &candidate.pages {
         if let Contents::Internal(children) = node.contents() {
@@ -74,54 +81,12 @@ fn freeze(candidate: &Candidate) -> (Tree, PageSet) {
                 },
             )
             .unwrap();
-        let f = page.encode().unwrap();
-        assert!(f.bytes().len() as u64 <= node.bounds.encoded);
         assert!(node.bounds.fits(
             candidate.tree.limits.directory_page.encoded,
             candidate.tree.limits.directory_page.decoded
         ));
-        let length = f.bytes().len() as u64;
-        let object = Arc::new(
-            ObjectRef::new(
-                format!("rust-analytics-1/page-{}", node.id.0),
-                "confirmed-version".into(),
-                length + 128,
-                [0; 32],
-                ObjectKind::DirectoryPack,
-            )
-            .unwrap(),
-        );
-        let pack = Arc::new(
-            PackRef::new(
-                object,
-                ByteRange::new(length + 8, 100, length + 128).unwrap(),
-                [0; 32],
-            )
-            .unwrap(),
-        );
-        let reference = Arc::new(
-            PageRef::new(
-                pack,
-                ByteRange::new(8, length, length + 128).unwrap(),
-                f.digest(),
-                f.schema(),
-                page.bounds().decoded,
-                page.shape().rows,
-                page.summary().clone(),
-            )
-            .unwrap(),
-        );
-        let decoded = Page::decode(
-            f.bytes(),
-            f.digest(),
-            f.schema(),
-            page.binding().clone(),
-            f.shape(),
-            candidate.tree.key_cap(),
-            candidate.tree.limits.directory_page,
-        )
-        .unwrap();
-        pages.insert(reference.clone(), decoded).unwrap();
+        let reference = stored.store(&page);
+        assert!(reference.range().length() <= node.bounds.encoded);
         refs.insert(node.id, reference);
     }
     let root = match candidate.tree.root().unwrap() {
@@ -135,8 +100,25 @@ fn freeze(candidate: &Candidate) -> (Tree, PageSet) {
             candidate.tree.limits.clone(),
         )
         .unwrap(),
-        pages,
+        stored.page_set(),
+        stored,
     )
+}
+/// Decode each requested page from the fixture store, in request order.
+fn verified(
+    stored: &StoredPages,
+    references: &[Arc<PageRef>],
+) -> Result<Vec<VerifiedPage>, crate::api::EngineError> {
+    references
+        .iter()
+        .map(|r| {
+            stored
+                .verified(r)
+                .map_err(|e| crate::api::EngineError::Corruption {
+                    reason: e.to_string(),
+                })
+        })
+        .collect()
 }
 #[test]
 fn model_updates_splits_old_roots_and_cold_reopen() {
@@ -170,13 +152,34 @@ fn model_updates_splits_old_roots_and_cold_reopen() {
         let candidate = tree.apply(&changes, &pages, 512 << 20).unwrap();
         assert_eq!(entries(&old, &pages), before);
         assert_eq!(entries(&candidate.tree, &pages), model);
-        let (cold, loaded) = freeze(&candidate);
+        let (cold, loaded, _) = freeze(&candidate);
         assert_eq!(entries(&cold, &loaded), model);
         for (k, v) in &model {
             assert_eq!(cold.lookup(k, &loaded).unwrap().as_ref(), Some(v));
         }
         tree = candidate.tree;
     }
+    // A put-only batch with repeated keys copies each touched node once: every
+    // constructed node is reachable, and no superseded intermediate exists.
+    let mut changes = (0..60)
+        .map(|i| mutation((i * 7) % 40, 100 + i))
+        .collect::<Vec<_>>();
+    changes.sort_by(|a, b| a.key.cmp(&b.key));
+    for m in &changes {
+        model.insert(m.key.clone(), m.value.clone().unwrap());
+    }
+    let candidate = tree.apply(&changes, &pages, 512 << 20).unwrap();
+    assert_eq!(entries(&candidate.tree, &pages), model);
+    let created = candidate.tree.next_id - tree.next_id;
+    assert_eq!(
+        created as usize,
+        candidate
+            .pages
+            .iter()
+            .filter(|n| n.id().0 >= tree.next_id)
+            .count()
+    );
+    tree = candidate.tree;
     assert!(tree.binding.level >= 2);
     let keys = model.keys().cloned().collect::<Vec<_>>();
     for key in keys {
@@ -197,6 +200,50 @@ fn model_updates_splits_old_roots_and_cold_reopen() {
     assert!(tree.root().is_none());
 }
 #[test]
+fn local_references_must_fit_the_planned_bound() {
+    // Parents are planned for short pack versions before children upload.
+    let planned = tree().with_reference_bound(ReferenceBound::new(1).unwrap());
+    let candidate = planned
+        .apply(
+            &(0..300).map(|i| mutation(i, 1)).collect::<Vec<_>>(),
+            &PageSet::default(),
+            1 << 30,
+        )
+        .unwrap();
+    assert!(candidate.tree.binding.level > 0);
+    let mut stored = StoredPages::new(
+        candidate.tree.key_cap(),
+        candidate.tree.limits().directory_page,
+    );
+    let mut refs = BTreeMap::new();
+    for node in &candidate.pages {
+        let frozen = node.freeze(
+            candidate.tree.binding(),
+            candidate.tree.key_cap(),
+            candidate.tree.limits(),
+            |id| {
+                refs.get(&id)
+                    .cloned()
+                    .ok_or(FormatError::Corruption("parent before child"))
+            },
+        );
+        if node.level() == 0 {
+            // Children upload with longer versions than the parent planned.
+            refs.insert(
+                node.id(),
+                stored.store_with_version(&frozen.unwrap(), "v".repeat(200)),
+            );
+        } else {
+            assert_eq!(
+                frozen.unwrap_err(),
+                FormatError::Corruption("resolved page exceeds logical bound")
+            );
+            return;
+        }
+    }
+    panic!("no parent page");
+}
+#[test]
 fn missing_pages_retry_and_workspace_failure_are_atomic() {
     let base = tree()
         .apply(
@@ -205,7 +252,7 @@ fn missing_pages_retry_and_workspace_failure_are_atomic() {
             1 << 30,
         )
         .unwrap();
-    let (cold, full) = freeze(&base);
+    let (cold, full, stored) = freeze(&base);
     let original = entries(&cold, &full);
     let deletes: Vec<_> = (0..119)
         .map(|i| Mutation {
@@ -236,15 +283,7 @@ fn missing_pages_retry_and_workspace_failure_are_atomic() {
             Ok(result) => break result,
             Err(BuildError::NeedPages(refs)) => {
                 for r in refs {
-                    let p = full
-                        .pages
-                        .iter()
-                        .find(|(id, _)| id == &r)
-                        .unwrap()
-                        .1
-                        .as_ref()
-                        .clone();
-                    partial.insert(r, p).unwrap();
+                    partial.insert(stored.verified(&r).unwrap());
                 }
             }
             Err(e) => panic!("{e:?}"),
@@ -253,7 +292,7 @@ fn missing_pages_retry_and_workspace_failure_are_atomic() {
     assert_eq!(entries(&retried.tree, &full), entries(&once.tree, &full));
     assert_eq!(entries(&cold, &full), original);
     assert!(once.pages.len() < base.pages.len());
-    assert!(once.replaced.len() < full.pages.len());
+    assert!(once.replaced.len() < full.len());
     let scanned = cold
         .scan(Some(b"000020"), Some(b"000030"), &full, 10)
         .unwrap();
@@ -319,7 +358,7 @@ fn maximum_primary_keys_split_without_changing_retained_locations() {
         .collect();
     let base = tree.apply(&changes, &PageSet::default(), 1 << 30).unwrap();
     let old = entries(&base.tree, &PageSet::default());
-    let (cold, pages) = freeze(&base);
+    let (cold, pages, _) = freeze(&base);
     let updated = cold
         .apply(
             &[Mutation {
@@ -378,7 +417,9 @@ fn reserved_nodes_share_charges_and_failed_build_preserves_old_root() {
         )
         .unwrap();
     drop(budget);
-    assert_eq!(ledger.used("Q retained"), charge);
+    // A node is charged its own bound, not a whole page-cap unit.
+    let one = ledger.used("Q retained");
+    assert!(one > 0 && one < charge);
     let pin = first.tree.clone();
     let mut empty = reserve(0);
     assert!(matches!(
@@ -408,11 +449,12 @@ fn reserved_nodes_share_charges_and_failed_build_preserves_old_root() {
         )
         .unwrap();
     drop(budget);
-    assert_eq!(ledger.used("Q retained"), charge * 2);
+    let both = ledger.used("Q retained");
+    assert!(both > one && both < one + charge);
     drop(first);
-    assert_eq!(ledger.used("Q retained"), charge * 2);
+    assert_eq!(ledger.used("Q retained"), both);
     drop(pin);
-    assert_eq!(ledger.used("Q retained"), charge);
+    assert_eq!(ledger.used("Q retained"), both - one);
     drop(next);
     assert_eq!(ledger.used("Q retained"), 0);
 }
@@ -428,34 +470,21 @@ async fn scheduler_batches_shared_paths_preserves_model_and_returns_failed_reser
     use crate::resources::{Claim, Ledger};
     use crate::storage::analytics::read::ReadCancellation;
     struct Source {
-        pages: PageSet,
+        stored: StoredPages,
         requests: Mutex<Vec<Vec<Arc<PageRef>>>>,
     }
     impl PageSource for Source {
         fn load(
             &self,
             request: PageRequest,
-        ) -> futures_util::future::BoxFuture<'_, Result<Vec<Page>, EngineError>> {
+        ) -> futures_util::future::BoxFuture<'_, Result<Vec<VerifiedPage>, EngineError>> {
             Box::pin(async move {
                 assert!(request.references.len() <= 16);
                 self.requests
                     .lock()
                     .unwrap()
                     .push(request.references.clone());
-                request
-                    .references
-                    .iter()
-                    .map(|r| {
-                        self.pages
-                            .pages
-                            .iter()
-                            .find(|(id, _)| id == r)
-                            .map(|(_, page)| page.as_ref().clone())
-                            .ok_or_else(|| EngineError::Corruption {
-                                reason: "missing fixture page".into(),
-                            })
-                    })
-                    .collect()
+                verified(&self.stored, &request.references)
             })
         }
     }
@@ -466,9 +495,9 @@ async fn scheduler_batches_shared_paths_preserves_model_and_returns_failed_reser
             1 << 30,
         )
         .unwrap();
-    let (cold, pages) = freeze(&base);
+    let (cold, pages, stored) = freeze(&base);
     let source = Arc::new(Source {
-        pages,
+        stored,
         requests: Mutex::new(Vec::new()),
     });
     let ledger = Arc::new(Ledger::default());
@@ -494,12 +523,11 @@ async fn scheduler_batches_shared_paths_preserves_model_and_returns_failed_reser
     let mut reserved = reserve();
     let before = reserved.remaining_bytes();
     let mut partial = PageSet::default();
-    for (reference, page) in &source.pages.pages {
-        if !matches!(page.entries(), Entries::Leaf(entries) if entries.iter().any(|e| e.key == mutation(79, 1).key))
+    for reference in source.stored.references() {
+        let page = source.stored.verified(reference).unwrap();
+        if !matches!(page.page().unwrap().entries(), Entries::Leaf(entries) if entries.iter().any(|e| e.key == mutation(79, 1).key))
         {
-            partial
-                .insert(reference.clone(), page.as_ref().clone())
-                .unwrap();
+            partial.insert(page);
         }
     }
     let failed = cold.apply_reserved(
@@ -511,8 +539,13 @@ async fn scheduler_batches_shared_paths_preserves_model_and_returns_failed_reser
     assert!(matches!(failed, Err(BuildError::NeedPages(_))));
     assert_eq!(reserved.remaining_bytes(), before);
     drop(reserved);
-    let scheduler =
-        Scheduler::new(ledger.clone(), TreeBuildConfig::default(), source.clone()).unwrap();
+    let scheduler = Scheduler::new(
+        ledger.clone(),
+        TreeBuildConfig::default(),
+        source.clone(),
+        ReferenceBound::CAP,
+    )
+    .unwrap();
     let changes = (0..8)
         .map(|i| {
             if i % 2 == 0 {
@@ -525,11 +558,11 @@ async fn scheduler_batches_shared_paths_preserves_model_and_returns_failed_reser
             }
         })
         .collect::<Vec<_>>();
-    let expected = cold.apply(&changes, &source.pages, 1 << 30).unwrap();
+    let expected = cold.apply(&changes, &pages, 1 << 30).unwrap();
     let result = scheduler
         .build(
             cold.clone(),
-            changes,
+            changes.clone(),
             reserve(),
             tokio::time::Instant::now() + std::time::Duration::from_secs(30),
             ReadCancellation::default(),
@@ -539,10 +572,10 @@ async fn scheduler_batches_shared_paths_preserves_model_and_returns_failed_reser
         .await
         .unwrap();
     assert_eq!(
-        entries(&result.tree, &source.pages),
-        entries(&expected.tree, &source.pages)
+        entries(&result.tree, &pages),
+        entries(&expected.tree, &pages)
     );
-    assert_eq!(entries(&cold, &source.pages).len(), 80);
+    assert_eq!(entries(&cold, &pages).len(), 80);
     let requested = source
         .requests
         .lock()
@@ -558,10 +591,117 @@ async fn scheduler_batches_shared_paths_preserves_model_and_returns_failed_reser
     assert_eq!(ledger.used("directory CPU"), 0);
     drop(result);
     assert_eq!(ledger.used("Q retained"), 0);
+    let deadline = || tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    // Batched lookup equals per-key lookup, through the scheduler and directly.
+    let mut keys = (0..90).map(|i| mutation(i, 1).key).collect::<Vec<_>>();
+    keys.sort();
+    let direct = keys
+        .iter()
+        .map(|k| cold.lookup(k, &pages).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(cold.lookup_batch(&keys, &pages).unwrap(), direct);
+    let found = scheduler
+        .lookup(&cold, &keys, deadline(), &ReadCancellation::default())
+        .await
+        .unwrap();
+    assert_eq!(found, direct);
+    // Without pages, a batch reports the shared root once.
+    assert!(matches!(
+        cold.lookup_batch(&keys, &PageSet::default()),
+        Err(BuildError::NeedPages(refs)) if refs.len() == 1
+    ));
+    // Shrinking keeps exactly the present path pages of the reduced chunk.
+    let mut retained = source.stored.page_set();
+    let mut decoded = 0;
+    shrink(
+        &cold,
+        mutation_keys(&changes[..2]),
+        &mut retained,
+        &mut decoded,
+    )
+    .unwrap();
+    let present = path_pages(&cold, mutation_keys(&changes[..2]), &pages)
+        .unwrap()
+        .present;
+    assert_eq!(retained.len(), present.len());
+    assert!(retained.len() < pages.len());
+    assert_eq!(
+        decoded,
+        present.iter().map(|r| r.decoded_bytes()).sum::<u64>()
+    );
+    assert!(
+        path_pages(&cold, mutation_keys(&changes[..2]), &retained)
+            .unwrap()
+            .needed
+            .is_empty()
+    );
+    // A workspace that fits single mutations makes progress on a chunk that
+    // spans several leaves by halving it, and still produces the model result.
+    let spread = (0..8).map(|i| mutation(i * 10, 3)).collect::<Vec<_>>();
+    let spread_expected = cold.apply(&spread, &pages, 1 << 30).unwrap();
+    let largest = source
+        .stored
+        .references()
+        .map(|r| r.decoded_bytes())
+        .max()
+        .unwrap();
+    let step = largest.div_ceil(16);
+    let mut fitted = None;
+    for units in 1..=1024u64 {
+        let config = TreeBuildConfig {
+            workspace_bytes: units * step,
+            keys_per_chunk: 1,
+            ..TreeBuildConfig::default()
+        };
+        let one =
+            Scheduler::new(ledger.clone(), config, source.clone(), ReferenceBound::CAP).unwrap();
+        let built = one
+            .build(
+                cold.clone(),
+                spread.clone(),
+                reserve(),
+                deadline(),
+                ReadCancellation::default(),
+            )
+            .unwrap()
+            .wait()
+            .await;
+        if built.is_ok() {
+            fitted = Some(units * step);
+            break;
+        }
+    }
+    let config = TreeBuildConfig {
+        workspace_bytes: fitted.unwrap(),
+        keys_per_chunk: 8,
+        ..TreeBuildConfig::default()
+    };
+    let chunked =
+        Scheduler::new(ledger.clone(), config, source.clone(), ReferenceBound::CAP).unwrap();
+    let result = chunked
+        .build(
+            cold.clone(),
+            spread.clone(),
+            reserve(),
+            deadline(),
+            ReadCancellation::default(),
+        )
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(
+        entries(&result.tree, &pages),
+        entries(&spread_expected.tree, &pages)
+    );
+    drop(result);
+    assert_eq!(ledger.used("Q workspace"), 0);
+    assert_eq!(ledger.used("Q retained"), 0);
     let unavailable = Scheduler::new(
         ledger.clone(),
         TreeBuildConfig::default(),
         Arc::new(UnavailablePageSource),
+        ReferenceBound::CAP,
     )
     .unwrap();
     let result = unavailable
@@ -592,7 +732,7 @@ async fn scheduler_cancelled_observer_keeps_io_lease_until_close_joins() {
     use crate::resources::{Claim, Ledger};
     use crate::storage::analytics::read::ReadCancellation;
     struct Paused {
-        pages: PageSet,
+        stored: StoredPages,
         entered: tokio::sync::Semaphore,
         release: tokio::sync::Semaphore,
     }
@@ -600,41 +740,33 @@ async fn scheduler_cancelled_observer_keeps_io_lease_until_close_joins() {
         fn load(
             &self,
             request: PageRequest,
-        ) -> futures_util::future::BoxFuture<'_, Result<Vec<Page>, EngineError>> {
+        ) -> futures_util::future::BoxFuture<'_, Result<Vec<VerifiedPage>, EngineError>> {
             Box::pin(async move {
                 self.entered.add_permits(1);
                 self.release.acquire().await.unwrap().forget();
-                let pages = request
-                    .references
-                    .iter()
-                    .map(|r| {
-                        self.pages
-                            .pages
-                            .iter()
-                            .find(|(p, _)| p == r)
-                            .unwrap()
-                            .1
-                            .as_ref()
-                            .clone()
-                    })
-                    .collect();
+                let pages = verified(&self.stored, &request.references);
                 drop(request);
-                Ok(pages)
+                pages
             })
         }
     }
     let candidate = tree()
         .apply(&[mutation(1, 1)], &PageSet::default(), 64 << 20)
         .unwrap();
-    let (cold, pages) = freeze(&candidate);
+    let (cold, _, stored) = freeze(&candidate);
     let source = Arc::new(Paused {
-        pages,
+        stored,
         entered: tokio::sync::Semaphore::new(0),
         release: tokio::sync::Semaphore::new(0),
     });
     let ledger = Arc::new(Ledger::default());
-    let scheduler =
-        Scheduler::new(ledger.clone(), TreeBuildConfig::default(), source.clone()).unwrap();
+    let scheduler = Scheduler::new(
+        ledger.clone(),
+        TreeBuildConfig::default(),
+        source.clone(),
+        ReferenceBound::CAP,
+    )
+    .unwrap();
     let bytes = index_node_charge(cold.limits.directory_page.decoded).unwrap() * 8;
     let reservation = NodeReservation::new(
         LogIdentity {

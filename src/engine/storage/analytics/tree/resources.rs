@@ -42,11 +42,18 @@ impl NodeReservation {
             .amount("Q retained")
     }
 
+    /// Charge one node its own decoded bound plus fixed node overhead, in
+    /// 4 KiB units. `node_bytes` is the largest charge a single node may take.
     pub(super) fn allocate(&mut self, decoded: u64) -> Result<Arc<NodeCharge>, EngineError> {
         let required = decoded
             .saturating_add(4096)
-            .div_ceil(self.node_bytes)
-            .saturating_mul(self.node_bytes);
+            .div_ceil(4096)
+            .saturating_mul(4096);
+        if required > self.node_bytes {
+            return Err(EngineError::Corruption {
+                reason: "index node exceeds the configured node charge".into(),
+            });
+        }
         let mut lease = self.lease.lock().unwrap_or_else(|e| e.into_inner());
         let available = lease.amount("Q retained");
         if required > available {

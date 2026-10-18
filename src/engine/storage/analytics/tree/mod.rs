@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use super::page::{self, ChildEntry, Entries, LeafEntry, LeafValue, Page};
+use super::page::{self, ChildEntry, Entries, LeafEntry, LeafValue, Page, VerifiedPage};
 use super::*;
 use crate::common::config::AnalyticsFormatLimits;
 
@@ -104,33 +104,48 @@ pub struct Tree {
     next_id: u64,
     limits: AnalyticsFormatLimits,
     key_cap: usize,
+    /// Planned reference lengths for local children; see `ReferenceBound`.
+    reference: ReferenceBound,
 }
-/// Caller-owned immutable pages. Insertion checks all PageRef bindings against
-/// an already decoded local page; it does not perform remote authentication.
+/// Caller-owned immutable pages keyed by reference. Insertion accepts only
+/// pages decoded against their own reference; it performs no remote reads.
 #[derive(Default, Debug)]
 pub struct PageSet {
-    pages: Vec<(Arc<PageRef>, Arc<Page>)>,
+    pages: std::collections::HashMap<Arc<PageRef>, VerifiedPage>,
 }
 impl PageSet {
-    pub fn insert(&mut self, reference: Arc<PageRef>, page: Page) -> Result<(), FormatError> {
-        let frozen = page.encode()?;
-        if reference.schema() != &frozen.schema()
-            || reference.digest() != &frozen.digest()
-            || reference.range().length() != frozen.bytes().len() as u64
-            || reference.summary() != page.summary()
-            || reference.entries() != page.shape().rows
-            || reference.decoded_bytes() < page.bounds().decoded
-        {
-            return Err(FormatError::Corruption("verified page reference"));
-        }
-        if let Some((_, old)) = self.pages.iter().find(|(r, _)| r == &reference) {
-            if old.entries() != page.entries() {
-                return Err(FormatError::Corruption("conflicting page identity"));
-            }
-            return Ok(());
-        }
-        self.pages.push((reference, Arc::new(page)));
-        Ok(())
+    /// A repeated reference keeps the first page; both were verified against
+    /// the same digest.
+    pub fn insert(&mut self, page: VerifiedPage) {
+        self.pages.entry(page.reference().clone()).or_insert(page);
+    }
+
+    pub fn get(&self, reference: &PageRef) -> Option<&VerifiedPage> {
+        self.pages.get(reference)
+    }
+
+    pub fn contains(&self, reference: &PageRef) -> bool {
+        self.pages.contains_key(reference)
+    }
+
+    pub fn len(&self) -> usize {
+        self.pages.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&Arc<PageRef>) -> bool) {
+        self.pages.retain(|r, _| keep(r));
+    }
+
+    /// Sum of the decoded bounds recorded in the references.
+    pub fn decoded_bytes(&self) -> Result<u64, FormatError> {
+        self.pages.keys().try_fold(0u64, |sum, r| {
+            sum.checked_add(r.decoded_bytes())
+                .ok_or(FormatError::ResourceExhausted("page decode sum"))
+        })
     }
 }
 #[derive(Debug, thiserror::Error)]
@@ -169,6 +184,7 @@ impl Tree {
             next_id: 0,
             limits,
             key_cap,
+            reference: ReferenceBound::CAP,
         })
     }
 
@@ -186,6 +202,16 @@ impl Tree {
         tree.root = Some(Link::Remote(root));
         tree.binding.level = binding.level;
         Ok(tree)
+    }
+
+    /// Plan local child references with the uploading adapter's bound.
+    pub fn with_reference_bound(mut self, reference: ReferenceBound) -> Self {
+        self.reference = reference;
+        self
+    }
+
+    pub fn reference_bound(&self) -> ReferenceBound {
+        self.reference
     }
 
     pub fn root(&self) -> Option<&Link> {
@@ -213,32 +239,69 @@ impl Tree {
             return Ok(None);
         };
         let mut level = self.binding.level;
-        let mut lower = None;
-        let mut upper = None;
+        let mut lower: Option<Vec<u8>> = None;
+        let mut upper: Option<Vec<u8>> = None;
         loop {
-            let (_, contents) = load(
+            // Read-only routing borrows each node; it copies no entries.
+            let (next_lower, next_upper, next) = match view(
                 &link,
                 level,
                 &self.binding,
                 pages,
                 lower.as_deref(),
                 upper.as_deref(),
-            )?;
-            match contents {
-                Contents::Leaf(v) => {
+            )? {
+                View::Leaf(v) => {
                     return Ok(v
                         .binary_search_by(|e| e.key.as_slice().cmp(key))
                         .ok()
                         .map(|i| v[i].value.clone()));
                 }
-                Contents::Internal(v) => {
-                    let i = route(&v, key);
-                    lower = v[i].lower.clone();
-                    upper = v.get(i + 1).and_then(|b| b.lower.clone()).or(upper);
-                    link = v[i].link.clone();
-                    level -= 1;
+                View::RemoteLeaf(p) => return Ok(p.find(key)?),
+                View::Internal(children) => {
+                    let i = children.route(key);
+                    (
+                        children.lower(i).map(<[u8]>::to_vec),
+                        children.lower(i + 1).map(<[u8]>::to_vec),
+                        children.link(i)?,
+                    )
                 }
+            };
+            lower = next_lower;
+            upper = next_upper.or(upper);
+            link = next;
+            level -= 1;
+        }
+    }
+
+    /// Look up key-ordered keys against one page set. All missing pages that
+    /// the set can reveal are returned together, so a caller loads them in one
+    /// round per tree level instead of one round per key.
+    pub fn lookup_batch(
+        &self,
+        keys: &[Vec<u8>],
+        pages: &PageSet,
+    ) -> Result<Vec<Option<LeafValue>>, BuildError> {
+        let mut out = Vec::with_capacity(keys.len());
+        let mut missing = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for key in keys {
+            match self.lookup(key, pages) {
+                Ok(value) => out.push(value),
+                Err(BuildError::NeedPages(refs)) => {
+                    for r in refs {
+                        if seen.insert(r.clone()) {
+                            missing.push(r);
+                        }
+                    }
+                }
+                Err(error) => return Err(error),
             }
+        }
+        if missing.is_empty() {
+            Ok(out)
+        } else {
+            Err(BuildError::NeedPages(missing))
         }
     }
 
@@ -303,14 +366,8 @@ impl Tree {
         if mutations.windows(2).any(|w| w[0].key > w[1].key) {
             return Err(FormatError::Corruption("mutation order").into());
         }
-        let mut build = Builder {
-            reservation,
-            tree: self.clone(),
-            pages,
-            remaining: workspace,
-            used: 0,
-            replaced: vec![],
-        };
+        let mut leaf = self.binding.clone();
+        leaf.level = 0;
         for mutation in mutations {
             if mutation.key.is_empty()
                 || mutation.key.len()
@@ -323,59 +380,60 @@ impl Tree {
             {
                 return Err(FormatError::ResourceExhausted("mutation key").into());
             }
-            let links = match build.tree.root.clone() {
-                Some(root) => {
-                    build.update(&root, build.tree.binding.level, None, None, mutation, true)?
-                }
-                None => {
-                    if let Some(value) = &mutation.value {
-                        build.reserve(leaf_charge(
-                            &build.tree,
-                            &[LeafEntry {
-                                key: mutation.key.clone(),
-                                value: value.clone(),
-                            }],
-                        )?)?;
-                        vec![build.make(
-                            0,
-                            Contents::Leaf(vec![LeafEntry {
-                                key: mutation.key.clone(),
-                                value: value.clone(),
-                            }]),
-                        )?]
-                    } else {
-                        vec![]
-                    }
-                }
-            };
-            let level = build.tree.binding.level;
-            build.tree.root = match links.len() {
-                0 => {
-                    build.tree.binding.level = 0;
-                    None
-                }
-                1 => Some(links[0].clone()),
-                _ => {
-                    build.tree.binding.level = level
-                        .checked_add(1)
-                        .filter(|l| *l < 32)
-                        .ok_or(FormatError::ResourceExhausted("tree depth"))?;
-                    let branches = build.branches(links, None)?;
-                    Some(build.make(level + 1, Contents::Internal(branches))?)
-                }
-            };
-            // Unary private roots collapse. A root interval always starts at -infinity.
-            while let Some(Link::Local(root)) = build.tree.root.clone() {
-                if let Contents::Internal(v) = &root.contents
-                    && v.len() == 1
-                {
-                    let child = v[0].link.clone();
-                    build.tree.binding.level -= 1;
-                    build.tree.root = Some(child);
-                    continue;
-                }
-                break;
+            // New values are validated once here; sizing does not revalidate.
+            if let Some(value) = &mutation.value {
+                page::check_entry(
+                    &leaf,
+                    &LeafEntry {
+                        key: mutation.key.clone(),
+                        value: value.clone(),
+                    },
+                    self.key_cap,
+                )?;
             }
+        }
+        let mut build = Builder {
+            reservation,
+            tree: self.clone(),
+            pages,
+            remaining: workspace,
+            used: 0,
+            replaced: vec![],
+            schemas: vec![],
+        };
+        let mut level = build.tree.binding.level;
+        let mut links = match build.tree.root.clone() {
+            Some(root) => build.update(&root, level, None, None, mutations, true)?,
+            None => {
+                level = 0;
+                match merge_leaf(Vec::new(), mutations) {
+                    Some(entries) => build.split(0, Contents::Leaf(entries), true)?,
+                    None => vec![],
+                }
+            }
+        };
+        // A root that splits gains levels until one node remains.
+        while links.len() > 1 {
+            level = level
+                .checked_add(1)
+                .filter(|l| *l < 32)
+                .ok_or(FormatError::ResourceExhausted("tree depth"))?;
+            let branches = build.branches(links, None)?;
+            links = build.split(level, Contents::Internal(branches), false)?;
+        }
+        build.tree.root = links.pop();
+        build.tree.binding.level = if build.tree.root.is_some() { level } else { 0 };
+        // Unary private roots collapse. A root interval always starts at -infinity.
+        while let Some(Link::Local(root)) = build.tree.root.clone() {
+            if let Contents::Internal(v) = &root.contents
+                && v.len() == 1
+            {
+                let child = v[0].link.clone();
+                build.tree.binding.level -= 1;
+                build.tree.root = Some(child);
+                continue;
+            }
+            break;
         }
         let mut output = Vec::new();
         if let Some(root) = &build.tree.root {
@@ -400,10 +458,6 @@ fn link_summary(link: &Link) -> &SubtreeSummary {
         Link::Remote(p) => p.summary(),
         Link::Local(n) => &n.summary,
     }
-}
-fn route(v: &[Branch], key: &[u8]) -> usize {
-    v.partition_point(|b| b.lower.as_deref().is_none_or(|lo| lo <= key))
-        .saturating_sub(1)
 }
 fn reachable(
     link: &Link,
@@ -434,6 +488,126 @@ fn reachable(
     }
     Ok(())
 }
+/// Children of a borrowed internal node, local or decoded remote.
+pub(super) enum Children<'a> {
+    Local(&'a [Branch]),
+    /// A decoded remote page; rows are read in place from its columns.
+    Remote(&'a VerifiedPage),
+}
+impl Children<'_> {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Local(v) => v.len(),
+            Self::Remote(p) => p.rows(),
+        }
+    }
+
+    pub(super) fn lower(&self, i: usize) -> Option<&[u8]> {
+        match self {
+            Self::Local(v) => v.get(i).and_then(|b| b.lower.as_deref()),
+            Self::Remote(p) => p.lower(i),
+        }
+    }
+
+    pub(super) fn link(&self, i: usize) -> Result<Link, FormatError> {
+        match self {
+            Self::Local(v) => Ok(v[i].link.clone()),
+            Self::Remote(p) => Ok(Link::Remote(p.child(i)?)),
+        }
+    }
+
+    /// Index of the last child whose lower bound is absent or at most `key`.
+    pub(super) fn route(&self, key: &[u8]) -> usize {
+        let (mut lo, mut hi) = (0, self.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.lower(mid).is_none_or(|l| l <= key) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo.saturating_sub(1)
+    }
+}
+pub(super) enum View<'a> {
+    Leaf(&'a [LeafEntry]),
+    /// A decoded remote leaf; lookups search its key column in place.
+    RemoteLeaf(&'a VerifiedPage),
+    Internal(Children<'a>),
+}
+/// Borrow a node and check its level and key interval. Entries are sorted
+/// (`Page::new` and the builder both enforce it), so the endpoints decide the
+/// interval check in constant time.
+pub(super) fn view<'a>(
+    link: &'a Link,
+    level: u8,
+    binding: &PageSchema,
+    pages: &'a PageSet,
+    lower: Option<&[u8]>,
+    upper: Option<&[u8]>,
+) -> Result<View<'a>, BuildError> {
+    let (actual, view) = match link {
+        Link::Local(n) => (
+            n.level,
+            match &n.contents {
+                Contents::Leaf(v) => View::Leaf(v),
+                Contents::Internal(v) => View::Internal(Children::Local(v)),
+            },
+        ),
+        Link::Remote(r) => {
+            let p = pages
+                .get(r)
+                .ok_or_else(|| BuildError::NeedPages(vec![r.clone()]))?;
+            let mut expected = binding.clone();
+            expected.level = level;
+            if p.binding() != &expected {
+                return Err(FormatError::Corruption("loaded page binding").into());
+            }
+            (
+                p.binding().level,
+                if p.binding().level == 0 {
+                    View::RemoteLeaf(p)
+                } else {
+                    View::Internal(Children::Remote(p))
+                },
+            )
+        }
+    };
+    if actual != level {
+        return Err(FormatError::Corruption("child level").into());
+    }
+    match &view {
+        View::Leaf(_) | View::RemoteLeaf(_) => {
+            let (first, last) = match &view {
+                View::Leaf(v) => (
+                    v.first().map(|e| e.key.as_slice()),
+                    v.last().map(|e| e.key.as_slice()),
+                ),
+                View::RemoteLeaf(p) => (p.key(0), p.key(p.rows().saturating_sub(1))),
+                View::Internal(_) => unreachable!(),
+            };
+            if first.is_some_and(|k| lower.is_some_and(|lo| k < lo))
+                || last.is_some_and(|k| upper.is_some_and(|hi| k >= hi))
+            {
+                return Err(FormatError::Corruption("leaf interval").into());
+            }
+        }
+        View::Internal(c) => {
+            let n = c.len();
+            let outside = |i: usize| {
+                c.lower(i).is_none_or(|k| {
+                    lower.is_some_and(|lo| k <= lo) || upper.is_some_and(|hi| k >= hi)
+                })
+            };
+            if n == 0 || c.lower(0) != lower || (n > 1 && (outside(1) || outside(n - 1))) {
+                return Err(FormatError::Corruption("internal interval").into());
+            }
+        }
+    }
+    Ok(view)
+}
+/// An owned copy of a node for the builder, which rewrites it.
 fn load(
     link: &Link,
     level: u8,
@@ -442,62 +616,23 @@ fn load(
     lower: Option<&[u8]>,
     upper: Option<&[u8]>,
 ) -> Result<(u8, Contents), BuildError> {
-    let (actual, contents) = match link {
-        Link::Local(n) => (n.level, n.contents.clone()),
-        Link::Remote(r) => {
-            let p = pages
-                .pages
-                .iter()
-                .find(|(id, _)| id == r)
-                .ok_or_else(|| BuildError::NeedPages(vec![r.clone()]))?
-                .1
-                .as_ref();
-            let mut expected = binding.clone();
-            expected.level = level;
-            if p.binding() != &expected {
-                return Err(FormatError::Corruption("loaded page binding").into());
-            }
-            (
-                p.binding().level,
-                match p.entries() {
-                    Entries::Leaf(v) => Contents::Leaf(v.clone()),
-                    Entries::Internal(v) => Contents::Internal(
-                        v.iter()
-                            .map(|e| Branch {
-                                lower: e.lower.clone(),
-                                link: Link::Remote(e.page.clone()),
-                            })
-                            .collect(),
-                    ),
-                },
-            )
-        }
-    };
-    if actual != level {
-        return Err(FormatError::Corruption("child level").into());
-    }
-    match &contents {
-        Contents::Leaf(v) => {
-            if v.iter().any(|e| {
-                lower.is_some_and(|lo| e.key.as_slice() < lo)
-                    || upper.is_some_and(|hi| e.key.as_slice() >= hi)
-            }) {
-                return Err(FormatError::Corruption("leaf interval").into());
-            }
-        }
-        Contents::Internal(v) => {
-            if v.first().and_then(|c| c.lower.as_deref()) != lower
-                || v.iter().skip(1).any(|e| {
-                    e.lower.as_deref().is_none_or(|k| {
-                        lower.is_some_and(|lo| k <= lo) || upper.is_some_and(|hi| k >= hi)
+    let contents = match view(link, level, binding, pages, lower, upper)? {
+        View::Leaf(v) => Contents::Leaf(v.to_vec()),
+        View::Internal(Children::Local(v)) => Contents::Internal(v.to_vec()),
+        // The builder rewrites this node, so it needs the validated owned page.
+        View::RemoteLeaf(p) | View::Internal(Children::Remote(p)) => match p.page()?.entries() {
+            Entries::Leaf(v) => Contents::Leaf(v.clone()),
+            Entries::Internal(v) => Contents::Internal(
+                v.iter()
+                    .map(|e| Branch {
+                        lower: e.lower.clone(),
+                        link: Link::Remote(e.page.clone()),
                     })
-                })
-            {
-                return Err(FormatError::Corruption("internal interval").into());
-            }
-        }
-    }
-    Ok((actual, contents))
+                    .collect(),
+            ),
+        },
+    };
+    Ok((level, contents))
 }
 #[allow(clippy::too_many_arguments)]
 fn scan(
@@ -559,22 +694,71 @@ struct Builder<'a> {
     remaining: u64,
     used: u64,
     replaced: Vec<Arc<PageRef>>,
+    schemas: Vec<Option<arrow_schema::SchemaRef>>,
 }
-fn leaf_charge(tree: &Tree, rows: &[LeafEntry]) -> Result<u64, FormatError> {
-    Ok(Page::new(
-        PageSchema {
-            level: 0,
-            ..tree.binding.clone()
-        },
-        Entries::Leaf(rows.to_vec()),
-        tree.key_cap,
-        crate::common::config::ArtifactCaps {
-            encoded: i32::MAX as u64,
-            decoded: i32::MAX as u64,
-        },
-    )?
-    .bounds()
-    .decoded)
+/// Apply key-ordered mutations to key-ordered entries in one pass. Equal keys
+/// apply in input order, so the last mutation of a key decides its final state.
+/// Returns `None` when no entry changes.
+fn merge_leaf(entries: Vec<LeafEntry>, mutations: &[Mutation]) -> Option<Vec<LeafEntry>> {
+    let mut out = Vec::with_capacity(entries.len() + mutations.len());
+    let mut changed = false;
+    let mut existing = entries.into_iter().peekable();
+    let mut i = 0;
+    while i < mutations.len() {
+        let key = &mutations[i].key;
+        let mut last = i;
+        while last + 1 < mutations.len() && mutations[last + 1].key == *key {
+            last += 1;
+        }
+        while let Some(e) = existing.next_if(|e| e.key < *key) {
+            out.push(e);
+        }
+        match (&mutations[last].value, existing.next_if(|e| e.key == *key)) {
+            (None, None) => {}
+            (None, Some(_)) => changed = true,
+            (Some(value), Some(e)) if e.value == *value => out.push(e),
+            (Some(value), _) => {
+                changed = true;
+                out.push(LeafEntry {
+                    key: key.clone(),
+                    value: value.clone(),
+                });
+            }
+        }
+        i = last + 1;
+    }
+    out.extend(existing);
+    changed.then_some(out)
+}
+fn branch_key_bytes(e: &Branch) -> usize {
+    e.lower
+        .as_ref()
+        .map_or(0, Vec::len)
+        .max(match link_summary(&e.link) {
+            SubtreeSummary::Files {
+                cluster_min,
+                cluster_max,
+                ..
+            } => cluster_min.len().max(cluster_max.len()),
+            _ => 0,
+        })
+}
+/// Longest object string of a child reference: actual for a remote child,
+/// planned for a local child that has no pack identity yet.
+fn branch_object_bytes(e: &Branch, reference: ReferenceBound) -> usize {
+    match &e.link {
+        Link::Remote(r) => r.pack().object().object_bytes(),
+        Link::Local(_) => reference.object_bytes(),
+    }
+}
+fn internal_shape(rows: usize, key_bytes: usize, object_bytes: usize) -> PageShape {
+    PageShape {
+        rows: rows as u64,
+        file_keys: 0,
+        key_bytes: key_bytes as u64,
+        object_bytes: object_bytes as u64,
+        selection_items: 0,
+    }
 }
 impl Builder<'_> {
     fn reserve(&mut self, bytes: u64) -> Result<(), BuildError> {
@@ -594,8 +778,26 @@ impl Builder<'_> {
         }
     }
 
-    fn bounds(&self, level: u8, c: &Contents) -> Result<IpcBounds, FormatError> {
-        match c {
+    /// Page schemas are fixed per level; sizing reuses them across boundaries.
+    fn schema(&mut self, level: u8) -> Result<arrow_schema::SchemaRef, FormatError> {
+        let i = usize::from(level);
+        if self.schemas.len() <= i {
+            self.schemas.resize(i + 1, None);
+        }
+        if let Some(schema) = &self.schemas[i] {
+            return Ok(schema.clone());
+        }
+        let mut binding = self.tree.binding.clone();
+        binding.level = level;
+        let schema = page_schema(&binding)?;
+        self.schemas[i] = Some(schema.clone());
+        Ok(schema)
+    }
+
+    /// Bounds from the shape alone. Entries were validated when they entered
+    /// the tree, so sizing does not copy or revalidate them.
+    fn bounds(&mut self, level: u8, c: &Contents) -> Result<IpcBounds, FormatError> {
+        let shape = match c {
             Contents::Leaf(v) => {
                 if v.is_empty() {
                     return Ok(IpcBounds {
@@ -603,71 +805,29 @@ impl Builder<'_> {
                         decoded: 0,
                     });
                 }
-                let mut b = self.tree.binding.clone();
-                b.level = 0;
-                Ok(Page::new(
-                    b,
-                    Entries::Leaf(v.clone()),
-                    self.tree.key_cap,
-                    crate::common::config::ArtifactCaps {
-                        encoded: i32::MAX as u64,
-                        decoded: i32::MAX as u64,
-                    },
-                )?
-                .bounds())
+                let mut layout = page::LeafShape::default();
+                for e in v {
+                    layout.push(e);
+                }
+                layout.shape()
             }
-            Contents::Internal(v) => {
-                let mut b = self.tree.binding.clone();
-                b.level = level;
-                let keys = v
-                    .iter()
-                    .map(|e| {
-                        e.lower
-                            .as_ref()
-                            .map_or(0, Vec::len)
-                            .max(match link_summary(&e.link) {
-                                SubtreeSummary::Files {
-                                    cluster_min,
-                                    cluster_max,
-                                    ..
-                                } => cluster_min.len().max(cluster_max.len()),
-                                _ => 0,
-                            })
-                    })
+            Contents::Internal(v) => internal_shape(
+                v.len(),
+                v.iter().map(branch_key_bytes).max().unwrap_or(0),
+                v.iter()
+                    .map(|e| branch_object_bytes(e, self.tree.reference))
                     .max()
-                    .unwrap_or(0);
-                IpcBounds::for_schema(
-                    page_schema(&b)?.as_ref(),
-                    PageShape {
-                        rows: v.len() as u64,
-                        file_keys: 0,
-                        key_bytes: keys as u64,
-                        selection_items: 0,
-                    },
-                )
-            }
-        }
+                    .unwrap_or(0),
+            ),
+        };
+        IpcBounds::for_schema(self.schema(level)?.as_ref(), shape)
     }
 
     fn make(&mut self, level: u8, contents: Contents) -> Result<Link, BuildError> {
         let bounds = self.bounds(level, &contents)?;
         self.reserve(bounds.decoded)?;
         let summary = match &contents {
-            Contents::Leaf(v) => {
-                let mut b = self.tree.binding.clone();
-                b.level = 0;
-                Page::new(
-                    b,
-                    Entries::Leaf(v.clone()),
-                    self.tree.key_cap,
-                    crate::common::config::ArtifactCaps {
-                        encoded: i32::MAX as u64,
-                        decoded: i32::MAX as u64,
-                    },
-                )?
-                .summary()
-                .clone()
-            }
+            Contents::Leaf(v) => page::leaf_summary(&self.tree.binding, v)?,
             Contents::Internal(v) => page::combine(
                 self.tree.binding.directory,
                 &v.iter()
@@ -716,21 +876,16 @@ impl Builder<'_> {
             Link::Remote(r) => {
                 let p = self
                     .pages
-                    .pages
-                    .iter()
-                    .find(|(id, _)| id == r)
-                    .ok_or_else(|| BuildError::NeedPages(vec![r.clone()]))?
-                    .1
-                    .as_ref();
-                match p.entries() {
-                    Entries::Leaf(v) => Ok(v[0].key.clone()),
-                    Entries::Internal(v) => {
-                        if let Some(k) = &v[0].lower {
-                            Ok(k.clone())
-                        } else {
-                            self.minimum(&Link::Remote(v[0].page.clone()), level - 1)
-                        }
-                    }
+                    .get(r)
+                    .ok_or_else(|| BuildError::NeedPages(vec![r.clone()]))?;
+                if p.binding().level == 0 {
+                    p.key(0)
+                        .map(<[u8]>::to_vec)
+                        .ok_or_else(|| FormatError::Corruption("empty child").into())
+                } else if let Some(k) = p.lower(0) {
+                    Ok(k.to_vec())
+                } else {
+                    self.minimum(&Link::Remote(p.child(0)?), level - 1)
                 }
             }
         }
@@ -761,6 +916,9 @@ impl Builder<'_> {
             .collect()
     }
 
+    /// Split by bytes. Prefix shapes grow monotonically, so one pass over the
+    /// entries evaluates every boundary and the first prefix that does not fit
+    /// ends the search (compare PostgreSQL `_bt_findsplitloc`).
     fn split(
         &mut self,
         level: u8,
@@ -774,14 +932,9 @@ impl Builder<'_> {
         if count == 0 {
             return Ok(vec![]);
         }
-        let bounds = self.bounds(level, &contents)?;
-        let fits = |b: IpcBounds| {
-            b.fits(
-                self.tree.limits.directory_page.encoded,
-                self.tree.limits.directory_page.decoded,
-            )
-        };
-        if fits(bounds) && (level == 0 || count <= 128) {
+        let caps = self.tree.limits.directory_page;
+        let fits = |b: IpcBounds| b.fits(caps.encoded, caps.decoded);
+        if fits(self.bounds(level, &contents)?) && (level == 0 || count <= 128) {
             return Ok(vec![self.make(level, contents)?]);
         }
         let min = if level == 0 { 1 } else { 2 };
@@ -793,52 +946,146 @@ impl Builder<'_> {
             .limits
             .fill_target_bytes(right_edge)
             .map_err(|_| FormatError::ResourceExhausted("fill target"))?;
-        let slice = |lo: usize, hi: usize| match &contents {
-            Contents::Leaf(v) => Contents::Leaf(v[lo..hi].to_vec()),
-            Contents::Internal(v) => Contents::Internal(v[lo..hi].to_vec()),
-        };
-        let mut best = None;
-        for i in min..=count - min {
-            if level > 0 && i > 128 {
-                break;
+        let schema = self.schema(level)?;
+        let mut best: Option<(usize, u64)> = None;
+        let mut consider = |rows: usize, shape: PageShape| -> Result<bool, FormatError> {
+            let left = IpcBounds::for_schema(schema.as_ref(), shape)?;
+            if !fits(left) {
+                return Ok(false);
             }
-            let left = self.bounds(level, &slice(0, i))?;
-            if fits(left) {
-                let score = left.encoded.abs_diff(target);
-                if best.is_none_or(|(_, s)| score < s) {
-                    best = Some((i, score));
+            let score = left.encoded.abs_diff(target);
+            if best.is_none_or(|(_, s)| score < s) {
+                best = Some((rows, score));
+            }
+            Ok(true)
+        };
+        match &contents {
+            Contents::Leaf(v) => {
+                let mut layout = page::LeafShape::default();
+                for (i, e) in v[..count - min].iter().enumerate() {
+                    layout.push(e);
+                    if i + 1 >= min && !consider(i + 1, layout.shape())? {
+                        break;
+                    }
+                }
+            }
+            Contents::Internal(v) => {
+                let reference = self.tree.reference;
+                let (mut keys, mut objects) = (0, 0);
+                for (i, e) in v[..count - min].iter().enumerate() {
+                    keys = keys.max(branch_key_bytes(e));
+                    objects = objects.max(branch_object_bytes(e, reference));
+                    if i + 1 > 128 {
+                        break;
+                    }
+                    if i + 1 >= min && !consider(i + 1, internal_shape(i + 1, keys, objects))? {
+                        break;
+                    }
                 }
             }
         }
         let i = best
             .ok_or(FormatError::ResourceExhausted("split boundary"))?
             .0;
-        let left = self.make(level, slice(0, i))?;
-        let mut output = vec![left];
-        output.extend(self.split(level, slice(i, count), right_edge)?);
+        let (left, right) = match contents {
+            Contents::Leaf(mut v) => {
+                let right = v.split_off(i);
+                (Contents::Leaf(v), Contents::Leaf(right))
+            }
+            Contents::Internal(mut v) => {
+                let right = v.split_off(i);
+                (Contents::Internal(v), Contents::Internal(right))
+            }
+        };
+        let mut output = vec![self.make(level, left)?];
+        output.extend(self.split(level, right, right_edge)?);
         Ok(output)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn deficient(&self, branch: &Branch) -> Result<bool, FormatError> {
+        let Link::Local(n) = &branch.link else {
+            return Ok(false);
+        };
+        let half = self
+            .tree
+            .limits
+            .fill_target_bytes(false)
+            .map_err(|_| FormatError::ResourceExhausted("fill target"))?
+            / 2;
+        Ok(match &n.contents {
+            Contents::Internal(c) => c.len() < 2 || n.bounds.encoded < half,
+            Contents::Leaf(_) => n.bounds.encoded < half,
+        })
+    }
+
+    /// Merge the deficient child at `at` with a sibling, then split by bytes.
+    fn merge(
+        &mut self,
+        v: &mut Vec<Branch>,
+        at: usize,
+        level: u8,
+        upper: Option<Vec<u8>>,
+    ) -> Result<(), BuildError> {
+        let left = at.saturating_sub(1);
+        let right = left + 1;
+        let right_hi = v.get(right + 1).and_then(|b| b.lower.clone()).or(upper);
+        let mut parts = Vec::new();
+        for j in [left, right] {
+            let hi = if j == left {
+                v[right].lower.clone()
+            } else {
+                right_hi.clone()
+            };
+            // One private copy per merged node; see `update`.
+            self.reserve(match &v[j].link {
+                Link::Local(n) => n.bounds.decoded,
+                Link::Remote(p) => p.decoded_bytes(),
+            })?;
+            parts.push(
+                load(
+                    &v[j].link,
+                    level - 1,
+                    &self.tree.binding,
+                    self.pages,
+                    v[j].lower.as_deref(),
+                    hi.as_deref(),
+                )?
+                .1,
+            );
+            self.replaced(&v[j].link.clone());
+        }
+        let right_contents = parts.pop().ok_or(FormatError::Corruption("merge right"))?;
+        let mut combined = parts.pop().ok_or(FormatError::Corruption("merge left"))?;
+        match (&mut combined, right_contents) {
+            (Contents::Leaf(a), Contents::Leaf(b)) => a.extend(b),
+            (Contents::Internal(a), Contents::Internal(b)) => a.extend(b),
+            _ => return Err(FormatError::Corruption("merge levels").into()),
+        };
+        let split = self.split(level - 1, combined, false)?;
+        let branches = self.branches(split, v[left].lower.clone())?;
+        v.splice(left..=right, branches);
+        Ok(())
+    }
+
+    /// Apply one key-ordered batch to the subtree at `link`. Each touched node
+    /// is copied and rebuilt once per batch, not once per mutation.
     fn update(
         &mut self,
         link: &Link,
         level: u8,
         lower: Option<Vec<u8>>,
         upper: Option<Vec<u8>>,
-        mutation: &Mutation,
+        mutations: &[Mutation],
         right_path: bool,
     ) -> Result<Vec<Link>, BuildError> {
-        // Reserve a conservative copy and scratch envelope before loading a node.
-        let bytes = match link {
+        // One private copy of this node serves the whole batch. The decoded
+        // bound already covers the IPC body, Arrow buffers, temporary cells and
+        // owned values, so it also covers this copy and its merge scratch.
+        // `make` charges each output node separately.
+        self.reserve(match link {
             Link::Local(n) => n.bounds.decoded,
             Link::Remote(r) => r.decoded_bytes(),
-        };
-        self.reserve(
-            bytes
-                .checked_mul(4)
-                .ok_or(FormatError::ResourceExhausted("workspace overflow"))?,
-        )?;
+        })?;
         let (_, contents) = load(
             link,
             level,
@@ -848,120 +1095,76 @@ impl Builder<'_> {
             upper.as_deref(),
         )?;
         let output = match contents {
-            Contents::Leaf(mut v) => {
-                let pos = v.binary_search_by(|e| e.key.cmp(&mutation.key));
-                let append = right_path && pos == Err(v.len());
-                match (&mutation.value, pos) {
-                    (None, Err(_)) => return Ok(vec![link.clone()]),
-                    (None, Ok(i)) => {
-                        v.remove(i);
-                    }
-                    (Some(value), Ok(i)) => {
-                        if v[i].value == *value {
-                            return Ok(vec![link.clone()]);
-                        }
-                        v[i].value = value.clone();
-                    }
-                    (Some(value), Err(i)) => v.insert(
-                        i,
-                        LeafEntry {
-                            key: mutation.key.clone(),
-                            value: value.clone(),
-                        },
-                    ),
-                }
-                self.split(0, Contents::Leaf(v), append)?
+            Contents::Leaf(v) => {
+                // Right-edge fill applies when the batch ends past the old maximum.
+                let append = right_path
+                    && mutations.last().is_some_and(|m| {
+                        m.value.is_some() && v.last().is_none_or(|e| m.key > e.key)
+                    });
+                let Some(merged) = merge_leaf(v, mutations) else {
+                    return Ok(vec![link.clone()]);
+                };
+                self.split(0, Contents::Leaf(merged), append)?
             }
-            Contents::Internal(mut v) => {
-                let i = route(&v, &mutation.key);
-                let hi = v.get(i + 1).and_then(|b| b.lower.clone()).or(upper.clone());
-                let old = v[i].link.clone();
-                let next = self.update(
-                    &old,
-                    level - 1,
-                    v[i].lower.clone(),
-                    hi,
-                    mutation,
-                    right_path && i + 1 == v.len(),
-                )?;
-                if next.len() == 1 && same_link(&old, &next[0]) {
+            Contents::Internal(v) => {
+                let mut next_v = Vec::with_capacity(v.len());
+                let mut deletes = Vec::new();
+                let mut changed = false;
+                let mut start = 0;
+                for (i, branch) in v.iter().enumerate() {
+                    let next_lower = v.get(i + 1).and_then(|b| b.lower.clone());
+                    let end = match &next_lower {
+                        Some(hi) => start + mutations[start..].partition_point(|m| m.key < *hi),
+                        None => mutations.len(),
+                    };
+                    if start == end {
+                        next_v.push(branch.clone());
+                        continue;
+                    }
+                    let batch = &mutations[start..end];
+                    start = end;
+                    let next = self.update(
+                        &branch.link,
+                        level - 1,
+                        branch.lower.clone(),
+                        next_lower.or(upper.clone()),
+                        batch,
+                        right_path && i + 1 == v.len(),
+                    )?;
+                    if next.len() == 1 && same_link(&branch.link, &next[0]) {
+                        next_v.push(branch.clone());
+                        continue;
+                    }
+                    changed = true;
+                    if batch.iter().any(|m| m.value.is_none())
+                        && let Some(Link::Local(n)) = next.first()
+                    {
+                        deletes.push(n.id);
+                    }
+                    next_v.extend(self.branches(next, branch.lower.clone())?);
+                }
+                if !changed {
                     return Ok(vec![link.clone()]);
                 }
-                let first = v[i].lower.clone();
-                let branches = self.branches(next, first)?;
-                v.splice(i..=i, branches);
-                if !v.is_empty() {
-                    v[0].lower = lower.clone();
+                if !next_v.is_empty() {
+                    next_v[0].lower = lower.clone();
                 }
-                // A deficient changed child merges with a sibling, then splits by bytes.
-                if v.len() > 1 {
-                    let at = i.min(v.len() - 1);
-                    let deficient = match &v[at].link {
-                        Link::Local(n) => match &n.contents {
-                            Contents::Internal(c) => {
-                                c.len() < 2
-                                    || n.bounds.encoded
-                                        < self.tree.limits.fill_target_bytes(false).map_err(
-                                            |_| FormatError::ResourceExhausted("fill target"),
-                                        )? / 2
-                            }
-                            Contents::Leaf(_) => {
-                                n.bounds.encoded
-                                    < self.tree.limits.fill_target_bytes(false).map_err(|_| {
-                                        FormatError::ResourceExhausted("fill target")
-                                    })? / 2
-                            }
-                        },
-                        _ => false,
+                // A deficient child changed by deletes merges with a sibling.
+                for id in deletes {
+                    if next_v.len() < 2 {
+                        break;
+                    }
+                    let Some(at) = next_v
+                        .iter()
+                        .position(|b| matches!(&b.link, Link::Local(n) if n.id == id))
+                    else {
+                        continue;
                     };
-                    if mutation.value.is_none() && deficient {
-                        let left = at.saturating_sub(1);
-                        let right = left + 1;
-                        let right_hi = v.get(right + 1).and_then(|b| b.lower.clone()).or(upper);
-                        let mut parts = Vec::new();
-                        for j in [left, right] {
-                            let hi = if j == left {
-                                v[right].lower.clone()
-                            } else {
-                                right_hi.clone()
-                            };
-                            let charge = match &v[j].link {
-                                Link::Local(n) => n.bounds.decoded,
-                                Link::Remote(p) => p.decoded_bytes(),
-                            };
-                            self.reserve(
-                                charge
-                                    .checked_mul(4)
-                                    .ok_or(FormatError::ResourceExhausted("merge workspace"))?,
-                            )?;
-                            parts.push(
-                                load(
-                                    &v[j].link,
-                                    level - 1,
-                                    &self.tree.binding,
-                                    self.pages,
-                                    v[j].lower.as_deref(),
-                                    hi.as_deref(),
-                                )?
-                                .1,
-                            );
-                            self.replaced(&v[j].link);
-                        }
-                        let right_contents =
-                            parts.pop().ok_or(FormatError::Corruption("merge right"))?;
-                        let mut combined =
-                            parts.pop().ok_or(FormatError::Corruption("merge left"))?;
-                        match (&mut combined, right_contents) {
-                            (Contents::Leaf(a), Contents::Leaf(b)) => a.extend(b),
-                            (Contents::Internal(a), Contents::Internal(b)) => a.extend(b),
-                            _ => return Err(FormatError::Corruption("merge levels").into()),
-                        };
-                        let split = self.split(level - 1, combined, false)?;
-                        let branches = self.branches(split, v[left].lower.clone())?;
-                        v.splice(left..=right, branches);
+                    if self.deficient(&next_v[at])? {
+                        self.merge(&mut next_v, at, level, upper.clone())?;
                     }
                 }
-                self.split(level, Contents::Internal(v), false)?
+                self.split(level, Contents::Internal(next_v), false)?
             }
         };
         self.replaced(link);

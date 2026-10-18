@@ -44,7 +44,7 @@ pub use format_gate::{
 };
 
 mod preflight;
-pub use preflight::preflight_page;
+pub use preflight::{PageExpectation, preflight_page};
 
 mod records;
 pub use records::{OriginalResult, ResultKind, RevisionRecord, status_from_tag, status_tag};

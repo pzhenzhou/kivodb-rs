@@ -13,6 +13,123 @@ use arrow_schema::{DataType as D, Field, SchemaRef};
 
 use super::*;
 
+struct StoredPage {
+    bytes: bytes::Bytes,
+    binding: PageSchema,
+}
+/// Pages stored as single-block fixture packs: exact IPC block bytes behind
+/// controlled references. Every read decodes and verifies the bytes again,
+/// as a remote source would. This is not a pack writer or an S3 reader.
+pub(crate) struct StoredPages {
+    pages: std::collections::HashMap<Arc<PageRef>, StoredPage>,
+    key_cap: usize,
+    caps: crate::common::config::ArtifactCaps,
+}
+impl StoredPages {
+    pub(crate) fn new(key_cap: usize, caps: crate::common::config::ArtifactCaps) -> Self {
+        Self {
+            pages: Default::default(),
+            key_cap,
+            caps,
+        }
+    }
+
+    /// Encode `page` and return the reference that its parent records.
+    pub(crate) fn store(&mut self, page: &page::Page) -> Arc<PageRef> {
+        self.store_with_version(page, "fixture-v1".into())
+    }
+
+    /// As `store`, with a chosen pack version token.
+    pub(crate) fn store_with_version(
+        &mut self,
+        page: &page::Page,
+        version: String,
+    ) -> Arc<PageRef> {
+        let frozen = page.encode().unwrap();
+        let length = frozen.bytes().len() as u64;
+        let object = Arc::new(
+            ObjectRef::new(
+                format!("rust-analytics-1/fixture/{}", self.pages.len()),
+                version,
+                length + 128,
+                [0; 32],
+                ObjectKind::DirectoryPack,
+            )
+            .unwrap(),
+        );
+        let pack = Arc::new(
+            PackRef::new(
+                object,
+                ByteRange::new(length + 8, 100, length + 128).unwrap(),
+                [0; 32],
+            )
+            .unwrap(),
+        );
+        let reference = Arc::new(
+            PageRef::new(
+                pack,
+                ByteRange::new(8, length, length + 128).unwrap(),
+                frozen.digest(),
+                frozen.schema(),
+                page.bounds().decoded,
+                page.shape().rows,
+                page.summary().clone(),
+            )
+            .unwrap(),
+        );
+        self.pages.insert(
+            reference.clone(),
+            StoredPage {
+                bytes: frozen.bytes().clone(),
+                binding: page.binding().clone(),
+            },
+        );
+        reference
+    }
+
+    pub(crate) fn verified(
+        &self,
+        reference: &Arc<PageRef>,
+    ) -> Result<page::VerifiedPage, FormatError> {
+        let stored = self
+            .pages
+            .get(reference)
+            .ok_or(FormatError::Corruption("missing fixture page"))?;
+        page::VerifiedPage::decode(
+            reference.clone(),
+            stored.bytes.clone(),
+            stored.binding.clone(),
+            self.key_cap,
+            self.caps,
+        )
+    }
+
+    pub(crate) fn level(&self, reference: &PageRef) -> u8 {
+        self.pages[reference].binding.level
+    }
+
+    pub(crate) fn references(&self) -> impl Iterator<Item = &Arc<PageRef>> {
+        self.pages.keys()
+    }
+
+    /// Every stored page, decoded and verified, for in-memory traversals.
+    pub(crate) fn page_set(&self) -> tree::PageSet {
+        let mut set = tree::PageSet::default();
+        for reference in self.pages.keys() {
+            set.insert(self.verified(reference).unwrap());
+        }
+        set
+    }
+}
+
+/// Admit exactly `shape.rows` rows with no reference-recorded decoded limit.
+fn expect(shape: PageShape) -> PageExpectation {
+    PageExpectation {
+        rows: shape.rows,
+        decoded_bytes: u64::MAX,
+    }
+}
+
 fn maximum(field: &Field, rows: usize, shape: PageShape) -> ArrayRef {
     match field.data_type() {
         D::UInt8 => Arc::new(UInt8Array::from(vec![1; rows])),
@@ -24,7 +141,7 @@ fn maximum(field: &Field, rows: usize, shape: PageShape) -> ArrayRef {
         }
         D::Utf8 => {
             let cap = match field.name().as_str() {
-                "key" | "version" => 4096,
+                "key" | "version" => shape.object_bytes as usize,
                 _ => 256,
             };
             let value = "x".repeat(cap);
@@ -113,6 +230,7 @@ fn maximum_references_and_four_children_fit_derived_tuple_limit() {
                 rows,
                 file_keys: refs,
                 key_bytes: derived.max_key_bytes as u64,
+                object_bytes: 4096,
                 selection_items: 0,
             };
             let bound = IpcBounds::for_schema(&schema, shape).unwrap();
@@ -125,15 +243,40 @@ fn maximum_references_and_four_children_fit_derived_tuple_limit() {
             let actual = block.metaDataLength() as u64 + block.bodyLength() as u64;
             let start = block.offset() as usize;
             let page = &bytes[start..start + actual as usize];
-            preflight_page(
+            let observed = preflight_page(
                 page,
                 &crate::object_store::digest(page),
                 &schema,
-                shape,
+                expect(shape),
                 limits.directory_page.encoded,
                 limits.directory_page.decoded,
             )
             .unwrap();
+            // The declared shape is an upper bound for every schema; lists and
+            // object strings that a schema lacks are observed as zero.
+            assert_eq!(
+                (observed.rows, observed.key_bytes),
+                (shape.rows, shape.key_bytes)
+            );
+            assert!(
+                observed.file_keys <= shape.file_keys
+                    && observed.object_bytes <= shape.object_bytes
+            );
+            // The decoded bound that the parent recorded caps admission.
+            assert_eq!(
+                preflight_page(
+                    page,
+                    &crate::object_store::digest(page),
+                    &schema,
+                    PageExpectation {
+                        rows: shape.rows,
+                        decoded_bytes: bound.decoded - 1,
+                    },
+                    limits.directory_page.encoded,
+                    limits.directory_page.decoded,
+                ),
+                Err(FormatError::Corruption("page decoded bound"))
+            );
             assert!(
                 actual <= bound.encoded,
                 "{directory:?}/{level}: {actual} > {}",
@@ -159,6 +302,7 @@ fn frozen_pack_authenticates_footer_and_single_page_without_reading_others() {
             rows: 2,
             file_keys: 0,
             key_bytes: 256,
+            object_bytes: 4096,
             selection_items: 0,
         },
     );
@@ -204,6 +348,7 @@ fn frozen_pack_authenticates_footer_and_single_page_without_reading_others() {
             rows: 1,
             file_keys: 0,
             key_bytes: 256,
+            object_bytes: 4096,
             selection_items: 0,
         },
     );
@@ -218,6 +363,7 @@ fn ipc_alignment_and_bound_overflow_are_checked() {
             rows: 1,
             file_keys: 1,
             key_bytes: width,
+            object_bytes: 4096,
             selection_items: 0,
         };
         let input = batch(schema.clone(), shape);
@@ -238,6 +384,7 @@ fn ipc_alignment_and_bound_overflow_are_checked() {
                 rows: u64::MAX,
                 file_keys: 0,
                 key_bytes: 1,
+                object_bytes: 4096,
                 selection_items: 0
             }
         )
@@ -252,6 +399,7 @@ fn valid_digest_does_not_authorize_malformed_offsets_or_allocations() {
         rows: 1,
         file_keys: 1,
         key_bytes: 17,
+        object_bytes: 4096,
         selection_items: 0,
     };
     let bytes = pack(&[batch(schema.clone(), shape)]).unwrap();
@@ -264,9 +412,9 @@ fn valid_digest_does_not_authorize_malformed_offsets_or_allocations() {
         [start..start + block.metaDataLength() as usize + block.bodyLength() as usize]
         .to_vec();
     let digest = crate::object_store::digest(&page);
-    preflight_page(&page, &digest, &schema, shape, 256 << 10, 1 << 20).unwrap();
+    preflight_page(&page, &digest, &schema, expect(shape), 256 << 10, 1 << 20).unwrap();
     assert!(matches!(
-        preflight_page(&page, &digest, &schema, shape, 256 << 10, 1),
+        preflight_page(&page, &digest, &schema, expect(shape), 256 << 10, 1),
         Err(FormatError::ResourceExhausted(_))
     ));
     assert!(matches!(
@@ -274,7 +422,7 @@ fn valid_digest_does_not_authorize_malformed_offsets_or_allocations() {
             &page,
             &digest,
             &schema,
-            PageShape { rows: 2, ..shape },
+            expect(PageShape { rows: 2, ..shape }),
             256 << 10,
             1 << 20
         ),
@@ -292,7 +440,7 @@ fn valid_digest_does_not_authorize_malformed_offsets_or_allocations() {
     page[8 + metadata + offsets..12 + metadata + offsets].copy_from_slice(&(-1i32).to_le_bytes());
     let digest = crate::object_store::digest(&page);
     assert!(matches!(
-        preflight_page(&page, &digest, &schema, shape, 256 << 10, 1 << 20),
+        preflight_page(&page, &digest, &schema, expect(shape), 256 << 10, 1 << 20),
         Err(FormatError::Corruption("IPC offsets"))
     ));
 }
@@ -322,13 +470,14 @@ fn valid_utf8_buffer_cannot_hide_invalid_element_boundaries() {
         rows: 2,
         file_keys: 0,
         key_bytes: 0,
+        object_bytes: 4096,
         selection_items: 0,
     };
     preflight_page(
         &page,
         &crate::object_store::digest(&page),
         &schema,
-        shape,
+        expect(shape),
         256 << 10,
         1 << 20,
     )
@@ -348,11 +497,35 @@ fn valid_utf8_buffer_cannot_hide_invalid_element_boundaries() {
             &page,
             &crate::object_store::digest(&page),
             &schema,
-            shape,
+            expect(shape),
             256 << 10,
             1 << 20
         ),
         Err(FormatError::Corruption("IPC UTF8 boundary"))
+    );
+    // Sizing uses actual lengths, but each object string keeps its format cap.
+    let input = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(StringArray::from(vec!["x".repeat(4097)]))],
+    )
+    .unwrap();
+    let bytes = pack(&[input]).unwrap();
+    let end = bytes.len() - 10;
+    let footer_len = u32::from_le_bytes(bytes[end..end + 4].try_into().unwrap()) as usize;
+    let footer = arrow_ipc::root_as_footer(&bytes[end - footer_len..end]).unwrap();
+    let block = footer.recordBatches().unwrap().get(0);
+    let start = block.offset() as usize;
+    let page = &bytes[start..start + block.metaDataLength() as usize + block.bodyLength() as usize];
+    assert_eq!(
+        preflight_page(
+            page,
+            &crate::object_store::digest(page),
+            &schema,
+            expect(PageShape { rows: 1, ..shape }),
+            256 << 10,
+            1 << 20
+        ),
+        Err(FormatError::Corruption("IPC value capacity"))
     );
 }
 
@@ -364,6 +537,7 @@ fn actual_pack_sections_fit_independently_reserved_caps() {
         rows: 4,
         file_keys: 0,
         key_bytes: 64,
+        object_bytes: 4096,
         selection_items: 0,
     };
     let bound = IpcBounds::for_schema(&schema, shape).unwrap();
@@ -751,6 +925,7 @@ fn parent_ipc_freezes_final_child_pack_identity_and_child_minimum_separators() {
             rows: 1,
             file_keys: 0,
             key_bytes: 1,
+            object_bytes: 4096,
             selection_items: 0,
         };
         let mut columns = batch(leaf_schema.clone(), shape).columns().to_vec();
@@ -840,6 +1015,7 @@ fn primary_leaf_ipc_shares_one_file_key_table_and_has_nonnull_locations() {
         rows: 3,
         file_keys: 1,
         key_bytes: 8,
+        object_bytes: 4096,
         selection_items: 0,
     };
     let mut columns = batch(schema.clone(), shape).columns().to_vec();

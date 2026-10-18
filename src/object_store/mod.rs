@@ -5,6 +5,8 @@ mod s3;
 #[cfg(test)]
 pub(crate) mod hash_probe;
 
+#[cfg(test)]
+pub(crate) use s3::version_token_bound;
 pub use s3::{S3Credentials, S3Store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -108,6 +110,28 @@ impl ObjectBytes {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+}
+/// Immutable bytes and the SHA-256 of exactly those bytes. Only `hash`
+/// constructs this value, so a consumer uses the digest without rehashing.
+#[derive(Clone, Debug)]
+pub struct VerifiedBytes {
+    bytes: ObjectBytes,
+    sha256: [u8; 32],
+}
+impl VerifiedBytes {
+    /// CPU-bound for large bodies; callers run it off async workers.
+    pub fn hash(bytes: ObjectBytes) -> Self {
+        let sha256 = digest(bytes.as_slice());
+        Self { bytes, sha256 }
+    }
+
+    pub fn bytes(&self) -> &ObjectBytes {
+        &self.bytes
+    }
+
+    pub fn sha256(&self) -> [u8; 32] {
+        self.sha256
     }
 }
 #[derive(Clone, Debug)]
