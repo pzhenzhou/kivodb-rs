@@ -48,7 +48,7 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch) {
             let payload = PutPayload::new(
                 owner.table.definition.identity().clone(),
                 owner.table.definition.schema_version(),
-                owner.operation.as_str().into(),
+                owner.operation().as_str().into(),
                 digest,
                 mutations.clone(),
                 batch.clone(),
@@ -168,14 +168,14 @@ fn decide(
         }
         let result = CommitResult {
             identity: table.definition.identity().clone(),
-            operation: p.accepted.operation.clone(),
+            operation: p.accepted.operation().clone(),
             original: original.clone(),
         };
         let record = DecidedRecord {
             revision,
             schema_version: table.definition.schema_version(),
             body: RecordBody::Data {
-                operation_id: p.accepted.operation.as_str().into(),
+                operation_id: p.accepted.operation().as_str().into(),
                 request_digest: p.digest,
                 result: original,
                 mutations: p.mutations.clone(),
@@ -361,7 +361,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Prepared
                         table.service.mark_failed();
                         EngineError::OutcomeUnknown {
                             identity: table.definition.identity().clone(),
-                            operation: decision.selected[0].accepted.operation.clone(),
+                            operation: decision.selected[0].accepted.operation().clone(),
                             cause: UnknownCause::Wal(Arc::from(source)),
                         }
                     }
@@ -369,7 +369,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Prepared
                         table.service.mark_failed();
                         EngineError::OutcomeUnknown {
                             identity: table.definition.identity().clone(),
-                            operation: decision.selected[0].accepted.operation.clone(),
+                            operation: decision.selected[0].accepted.operation().clone(),
                             cause: UnknownCause::CompletionLost,
                         }
                     }
@@ -383,7 +383,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Prepared
                             identity, cause, ..
                         } => EngineError::OutcomeUnknown {
                             identity: identity.clone(),
-                            operation: p.accepted.operation.clone(),
+                            operation: p.accepted.operation().clone(),
                             cause: cause.clone(),
                         },
                         e => e.clone(),

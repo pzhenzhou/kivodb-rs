@@ -7,7 +7,7 @@ use arrow_schema::{DataType, Field as ArrowField, TimeUnit};
 use sha2::{Digest, Sha256};
 
 use crate::api::EngineError;
-use crate::common::config::{DynamicLimits, SchemaLimits};
+use crate::common::config::DynamicLimits;
 use crate::common::schema::{Field, LogicalType, TableDef, ValueMode};
 use crate::index::KeyCodec;
 use crate::wal::{Mutation, MutationKind};
@@ -110,10 +110,10 @@ pub(super) fn prepare(
             node.hash(row, &mut hash)?;
         }
     }
-    let codec = KeyCodec::new(&SchemaLimits::default());
-    let bound = codec.bind(def, &batch).map_err(invalid)?;
-    bound.check_secondary().map_err(invalid)?;
-    let keys = bound.encode_primary().map_err(invalid)?;
+    let codec = KeyCodec::new(def.limits());
+    let bound = codec.bind(def, &batch).map_err(key_error)?;
+    bound.check_secondary().map_err(key_error)?;
+    let keys = bound.encode_primary().map_err(key_error)?;
     let mutations = keys
         .into_iter()
         .map(|r| Mutation {
@@ -123,6 +123,15 @@ pub(super) fn prepare(
         })
         .collect();
     Ok((batch, mutations, hash.finalize().into()))
+}
+
+fn key_error(error: crate::index::KeyError) -> EngineError {
+    match error {
+        crate::index::KeyError::ResourceExhausted { .. } => EngineError::ResourceExhausted {
+            resource: "encoded key bytes",
+        },
+        error => invalid(error),
+    }
 }
 
 struct Node<'a> {

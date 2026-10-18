@@ -1,7 +1,8 @@
 //! Table declarations and catalog publication responsibilities.
 
+mod layout;
 mod spec;
-
+pub use layout::PhysicalLayoutSpec;
 pub use spec::{ColumnSpec, TableSpec, ValueSpec};
 
 mod contracts;

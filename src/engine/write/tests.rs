@@ -96,13 +96,25 @@ pub(super) async fn fixture(
     c: &KivoConfig,
     names: &[&str],
 ) -> (Arc<WalStore>, Arc<WriteService>, Vec<WriteTable>) {
+    fixture_with_ids(
+        c,
+        names,
+        Arc::new(operation_id::TimeOrderedIds::new().unwrap()),
+    )
+    .await
+}
+async fn fixture_with_ids(
+    c: &KivoConfig,
+    names: &[&str],
+    ids: Arc<dyn operation_id::OperationIds>,
+) -> (Arc<WalStore>, Arc<WriteService>, Vec<WriteTable>) {
     let config = c.wal.clone();
     let store = Arc::new(
         tokio::task::spawn_blocking(move || WalStore::initialize(config, "test".into()).unwrap())
             .await
             .unwrap(),
     );
-    let service = WriteService::new(store.clone(), c).unwrap();
+    let service = WriteService::new_with_ids(store.clone(), c, ids).unwrap();
     let mut tables = Vec::new();
     for name in names {
         let def = definition(name);
@@ -154,6 +166,7 @@ async fn put_i_order_duplicates_pending_and_retention() {
         })
     ));
     let b = t.submit_put(batch(vec![-1, -1, -1])).unwrap();
+    assert!(a.operation_id().as_str() < b.operation_id().as_str());
     let b_result = b.wait().await.unwrap();
     assert_eq!(b_result.original.revision, 1);
     assert_eq!(b_result.original.affected_rows, 3);
@@ -1001,4 +1014,146 @@ async fn schema_and_result_only_replay_keep_original_coverage() {
         3
     );
     close(&service, &[table]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compiled_key_limit_rejects_before_durable_revision() {
+    use crate::common::config::SchemaLimits;
+    let dir = tempfile::tempdir().unwrap();
+    let c = config(&dir);
+    let (_store, service, tables) = fixture(&c, &[]).await;
+    let spec: crate::catalog::TableSpec = serde_json::from_value(serde_json::json!({
+        "name":"bounded", "columns":{"id":{"type":"utf8"}},
+        "keys":{"pk":["id"]}, "primary_key":"pk", "value":{"nullable":true}
+    }))
+    .unwrap();
+    let identity = LogIdentity {
+        table_id: "bounded".into(),
+        history_epoch: "bounded-history".into(),
+    };
+    let limits = SchemaLimits {
+        max_key_bytes: 16,
+        ..SchemaLimits::default()
+    };
+    let def = Arc::new(spec.clone().compile(identity.clone(), &limits).unwrap());
+    // The smallest string tuple needs a version, a type tag and a terminator.
+    assert!(
+        spec.compile(
+            identity,
+            &SchemaLimits {
+                max_key_bytes: 3,
+                ..limits.clone()
+            }
+        )
+        .is_err()
+    );
+    let restored = TableDef::decode(&def.encode(&limits).unwrap(), &limits).unwrap();
+    assert_eq!(restored.limits(), &limits);
+    service
+        .wal
+        .create_history(
+            def.identity().clone(),
+            SchemaDefinition {
+                format_version: 1,
+                definition: serde_json::to_value(def.as_ref()).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    let table = WriteTable::prepared(def, service.clone());
+    table.activate().unwrap();
+    let put = |key: &str| Put {
+        records: RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Utf8, false),
+                Field::new("value", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec![key])),
+                Arc::new(StringArray::from(vec![Some("value")])),
+            ],
+        )
+        .unwrap(),
+    };
+    // Zero bytes expand during tuple escaping: raw input length is insufficient.
+    assert!(matches!(
+        table.put(put("\0\0\0\0\0\0\0")).await,
+        Err(EngineError::ResourceExhausted {
+            resource: "encoded key bytes"
+        })
+    ));
+    assert_eq!(table.progress().unwrap().ingested().revision, 0);
+    let accepted = table.put(put("abcd")).await.unwrap();
+    assert_eq!(accepted.original.revision, 1);
+    table.await_queryable(accepted.revision()).await.unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    let manifest = table.checkpoint_sample().manifest.unwrap();
+    let restored = manifest.validate(&c.checkpoint, &limits).unwrap();
+    assert_eq!(restored.limits(), &limits);
+    assert!(
+        manifest
+            .validate(
+                &c.checkpoint,
+                &SchemaLimits {
+                    max_key_bytes: 3,
+                    ..limits.clone()
+                }
+            )
+            .is_err()
+    );
+    table.close().await.unwrap();
+    close(&service, &tables).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operation_id_failure_completes_accepted_without_leaking_admission() {
+    struct FailOnce {
+        calls: AtomicUsize,
+        ids: operation_id::TimeOrderedIds,
+    }
+    impl operation_id::OperationIds for FailOnce {
+        fn generate(&self) -> Result<OperationId, EngineError> {
+            if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err(EngineError::ResourceExhausted {
+                    resource: "injected ID sequence",
+                });
+            }
+            self.ids.generate()
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let c = config(&dir);
+    let ids = Arc::new(FailOnce {
+        calls: AtomicUsize::new(0),
+        ids: operation_id::TimeOrderedIds::new().unwrap(),
+    });
+    let (_store, service, tables) = fixture_with_ids(&c, &["one"], ids).await;
+    let table = &tables[0];
+    assert!(matches!(
+        table.submit_put(batch(vec![1])),
+        Err(EngineError::ResourceExhausted {
+            resource: "injected ID sequence"
+        })
+    ));
+    assert_eq!(*service.bytes.lock().unwrap(), 0);
+    assert_eq!(service.slots.available_permits(), c.write.queue_capacity);
+    assert!(!service.failed.load(Ordering::Acquire));
+    {
+        let gate = table.inner.gate.lock().unwrap();
+        assert_eq!(gate.accepted, 0);
+        assert_eq!(gate.pending_bytes, 0);
+        assert!(gate.pending.is_empty());
+    }
+    assert_eq!(table.progress().unwrap().ingested().revision, 0);
+    let result = table.put(batch(vec![2])).await.unwrap();
+    assert_eq!(result.original.revision, 1);
+    assert!(result.operation.as_str().starts_with("op1_"));
+    let resolved = table
+        .resolve_operation(result.operation.clone())
+        .await
+        .unwrap();
+    assert!(
+        matches!(resolved.state, OperationState::Committed(ref original) if original.result.original == result.original)
+    );
+    close(&service, &tables).await;
 }

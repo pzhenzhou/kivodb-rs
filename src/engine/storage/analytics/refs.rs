@@ -1,0 +1,616 @@
+use std::sync::Arc;
+
+use super::{FormatError, checked_sum};
+
+pub const OBJECT_STRING_CAP: usize = 4096;
+pub const IDENTITY_CAP: usize = 256;
+pub const ANALYTICS_PREFIX: &str = "rust-analytics-1/";
+
+/// Discriminants are part of the IPC wire contract, not Rust enum ordinals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ObjectKind {
+    Data = 1,
+    DirectoryPack = 2,
+    Integrity = 3,
+    FileMetadata = 4,
+    Selection = 5,
+    Results = 6,
+    Schema = 7,
+    Bloom = 8,
+    Sparse = 9,
+}
+
+/// Exact immutable object identity. Native pointers and local proposal IDs
+/// cannot be substituted for a confirmed remote version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectRef {
+    key: String,
+    version: String,
+    length: u64,
+    sha256: [u8; 32],
+    kind: ObjectKind,
+}
+impl ObjectRef {
+    pub fn new(
+        key: String,
+        version: String,
+        length: u64,
+        sha256: [u8; 32],
+        kind: ObjectKind,
+    ) -> Result<Self, FormatError> {
+        if key.is_empty()
+            || version.is_empty()
+            || length == 0
+            || !key.starts_with(ANALYTICS_PREFIX)
+            || key.contains('\\')
+            || key.chars().any(char::is_control)
+            || key
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            return Err(FormatError::Corruption("object identity"));
+        }
+        if key.len() > OBJECT_STRING_CAP || version.len() > OBJECT_STRING_CAP {
+            return Err(FormatError::Unsupported("object key or version capacity"));
+        }
+        Ok(Self {
+            key,
+            version,
+            length,
+            sha256,
+            kind,
+        })
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    pub fn length(&self) -> u64 {
+        self.length
+    }
+
+    pub fn digest(&self) -> &[u8; 32] {
+        &self.sha256
+    }
+
+    pub fn kind(&self) -> ObjectKind {
+        self.kind
+    }
+}
+
+/// Half-open byte range. Construction rejects overflow and empty ranges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ByteRange {
+    offset: u64,
+    length: u64,
+}
+impl ByteRange {
+    pub fn new(offset: u64, length: u64, object_length: u64) -> Result<Self, FormatError> {
+        if length == 0 || checked_sum(offset, length)? > object_length {
+            return Err(FormatError::Corruption("object byte range"));
+        }
+        Ok(Self { offset, length })
+    }
+
+    pub fn offset(self) -> u64 {
+        self.offset
+    }
+
+    pub fn length(self) -> u64 {
+        self.length
+    }
+
+    pub fn end(self) -> u64 {
+        self.offset + self.length
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackRef {
+    object: Arc<ObjectRef>,
+    footer: ByteRange,
+    footer_digest: [u8; 32],
+}
+impl PackRef {
+    pub fn new(
+        object: Arc<ObjectRef>,
+        footer: ByteRange,
+        footer_digest: [u8; 32],
+    ) -> Result<Self, FormatError> {
+        if object.kind != ObjectKind::DirectoryPack || footer.end() > object.length {
+            return Err(FormatError::Corruption("pack footer"));
+        }
+        Ok(Self {
+            object,
+            footer,
+            footer_digest,
+        })
+    }
+
+    pub fn object(&self) -> &Arc<ObjectRef> {
+        &self.object
+    }
+
+    pub fn footer(&self) -> ByteRange {
+        self.footer
+    }
+
+    pub fn footer_digest(&self) -> &[u8; 32] {
+        &self.footer_digest
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubtreeSummary {
+    Count(u64),
+    Revisions(super::Coverage),
+    Files {
+        count: u64,
+        cluster_min: Vec<u8>,
+        cluster_max: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageRef {
+    pack: Arc<PackRef>,
+    range: ByteRange,
+    sha256: [u8; 32],
+    schema: [u8; 32],
+    decoded_bytes: u64,
+    entries: u64,
+    summary: SubtreeSummary,
+}
+impl PageRef {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        pack: Arc<PackRef>,
+        range: ByteRange,
+        sha256: [u8; 32],
+        schema: [u8; 32],
+        decoded_bytes: u64,
+        entries: u64,
+        summary: SubtreeSummary,
+    ) -> Result<Self, FormatError> {
+        if range.end() > pack.footer.offset || entries == 0 || decoded_bytes == 0 {
+            return Err(FormatError::Corruption("page range or allocation"));
+        }
+        match &summary {
+            SubtreeSummary::Count(count) if *count < entries => {
+                return Err(FormatError::Corruption("page subtree count"));
+            }
+            SubtreeSummary::Revisions(coverage) if coverage.fields()[2] < entries => {
+                return Err(FormatError::Corruption("page revision coverage"));
+            }
+            SubtreeSummary::Files {
+                count,
+                cluster_min,
+                cluster_max,
+            } if *count < entries || cluster_min.is_empty() || cluster_min > cluster_max => {
+                return Err(FormatError::Corruption("page file summary"));
+            }
+            _ => {}
+        }
+        Ok(Self {
+            pack,
+            range,
+            sha256,
+            schema,
+            decoded_bytes,
+            entries,
+            summary,
+        })
+    }
+
+    pub fn pack(&self) -> &Arc<PackRef> {
+        &self.pack
+    }
+
+    pub fn range(&self) -> ByteRange {
+        self.range
+    }
+
+    pub fn digest(&self) -> &[u8; 32] {
+        &self.sha256
+    }
+
+    pub fn schema(&self) -> &[u8; 32] {
+        &self.schema
+    }
+
+    pub fn decoded_bytes(&self) -> u64 {
+        self.decoded_bytes
+    }
+
+    pub fn summary(&self) -> &SubtreeSummary {
+        &self.summary
+    }
+
+    pub fn entries(&self) -> u64 {
+        self.entries
+    }
+}
+
+/// Stable data identity. Deletion state belongs to FileState, not this value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DataFileRef {
+    file_id: String,
+    data: Arc<ObjectRef>,
+    rows: u64,
+    schema: [u8; 32],
+    layout_version: u64,
+    comparator: [u8; 32],
+    cluster_min: Vec<u8>,
+    cluster_max: Vec<u8>,
+    integrity: Arc<ObjectRef>,
+    metadata: Arc<ObjectRef>,
+}
+impl DataFileRef {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        file_id: String,
+        data: Arc<ObjectRef>,
+        rows: u64,
+        schema: [u8; 32],
+        layout_version: u64,
+        comparator: [u8; 32],
+        cluster_min: Vec<u8>,
+        cluster_max: Vec<u8>,
+        integrity: Arc<ObjectRef>,
+        metadata: Arc<ObjectRef>,
+        key_cap: usize,
+    ) -> Result<Self, FormatError> {
+        if file_id.is_empty()
+            || file_id.len() > IDENTITY_CAP
+            || rows == 0
+            || layout_version != 1
+            || data.kind != ObjectKind::Data
+            || integrity.kind != ObjectKind::Integrity
+            || metadata.kind != ObjectKind::FileMetadata
+            || cluster_min.is_empty()
+            || cluster_min > cluster_max
+            || cluster_max.len() > key_cap
+            || cluster_min.len() > key_cap
+        {
+            return Err(FormatError::Corruption("data file descriptor"));
+        }
+        Ok(Self {
+            file_id,
+            data,
+            rows,
+            schema,
+            layout_version,
+            comparator,
+            cluster_min,
+            cluster_max,
+            integrity,
+            metadata,
+        })
+    }
+
+    pub fn file_id(&self) -> &str {
+        &self.file_id
+    }
+
+    pub fn row_count(&self) -> u64 {
+        self.rows
+    }
+
+    pub fn data(&self) -> &Arc<ObjectRef> {
+        &self.data
+    }
+
+    /// Check the confirmed descriptor edge before a writer freezes this file
+    /// reference into a directory page. Remote readers validate the same binding.
+    pub fn validate_integrity(
+        &self,
+        confirmed: &super::integrity::IntegrityRef,
+    ) -> Result<(), FormatError> {
+        if self.data != *confirmed.data() || self.integrity != *confirmed.descriptor() {
+            return Err(FormatError::Corruption("file integrity reference mismatch"));
+        }
+        Ok(())
+    }
+
+    pub fn schema(&self) -> &[u8; 32] {
+        &self.schema
+    }
+
+    pub fn layout_version(&self) -> u64 {
+        self.layout_version
+    }
+
+    pub fn comparator(&self) -> &[u8; 32] {
+        &self.comparator
+    }
+
+    pub fn integrity(&self) -> &Arc<ObjectRef> {
+        &self.integrity
+    }
+
+    pub fn metadata(&self) -> &Arc<ObjectRef> {
+        &self.metadata
+    }
+
+    pub fn cluster_bounds(&self) -> (&[u8], &[u8]) {
+        (&self.cluster_min, &self.cluster_max)
+    }
+}
+
+/// A selection root binds a fixed physical row domain, not a memory RunID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectionRoot {
+    table: String,
+    history: String,
+    file: String,
+    rows: u64,
+    cardinality: u64,
+    mode: SelectionMode,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SelectionMode {
+    All,
+    None,
+    Paged(Arc<PageRef>),
+}
+impl SelectionRoot {
+    pub fn new(
+        table: String,
+        history: String,
+        file: String,
+        rows: u64,
+        cardinality: u64,
+        mode: SelectionMode,
+    ) -> Result<Self, FormatError> {
+        if [&table, &history, &file]
+            .iter()
+            .any(|s| s.is_empty() || s.len() > IDENTITY_CAP)
+            || rows == 0
+            || cardinality > rows
+            || match &mode {
+                SelectionMode::All => cardinality != rows,
+                SelectionMode::None => cardinality != 0,
+                SelectionMode::Paged(_) => cardinality == 0 || cardinality == rows,
+            }
+        {
+            return Err(FormatError::Corruption("selection domain or cardinality"));
+        }
+        Ok(Self {
+            table,
+            history,
+            file,
+            rows,
+            cardinality,
+            mode,
+        })
+    }
+
+    pub fn domain(&self) -> (&str, &str, &str, u64) {
+        (&self.table, &self.history, &self.file, self.rows)
+    }
+
+    pub fn mode(&self) -> &SelectionMode {
+        &self.mode
+    }
+
+    pub fn cardinality(&self) -> u64 {
+        self.cardinality
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileState {
+    data: Arc<DataFileRef>,
+    deleted: Arc<SelectionRoot>,
+}
+impl FileState {
+    pub fn new(
+        table: &str,
+        history: &str,
+        data: Arc<DataFileRef>,
+        deleted: Arc<SelectionRoot>,
+    ) -> Result<Self, FormatError> {
+        if deleted.table != table
+            || deleted.history != history
+            || data.file_id != deleted.file
+            || data.rows != deleted.rows
+        {
+            return Err(FormatError::Corruption("file deletion domain"));
+        }
+        Ok(Self { data, deleted })
+    }
+
+    pub fn data(&self) -> &Arc<DataFileRef> {
+        &self.data
+    }
+
+    pub fn deleted(&self) -> &Arc<SelectionRoot> {
+        &self.deleted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn references_domains_and_dependency_identity_are_checked() {
+        let object = Arc::new(
+            ObjectRef::new(
+                "rust-analytics-1/pack".into(),
+                "confirmed-child-version".into(),
+                4096,
+                [1; 32],
+                ObjectKind::DirectoryPack,
+            )
+            .unwrap(),
+        );
+        let footer = ByteRange::new(3072, 1014, 4096).unwrap();
+        let pack = Arc::new(PackRef::new(object, footer, [2; 32]).unwrap());
+        let page = PageRef::new(
+            pack.clone(),
+            ByteRange::new(64, 1024, 4096).unwrap(),
+            [3; 32],
+            [4; 32],
+            4096,
+            4,
+            SubtreeSummary::Count(4),
+        )
+        .unwrap();
+        assert_eq!(page.pack().object().version(), "confirmed-child-version");
+        assert!(
+            ObjectRef::new(
+                "rust-analytics-1/pack".into(),
+                String::new(),
+                4096,
+                [0; 32],
+                ObjectKind::DirectoryPack
+            )
+            .is_err()
+        );
+        assert!(
+            ObjectRef::new(
+                "rust-v1/pack".into(),
+                "v".into(),
+                4096,
+                [0; 32],
+                ObjectKind::DirectoryPack
+            )
+            .is_err()
+        );
+        assert!(ByteRange::new(u64::MAX, 1, u64::MAX).is_err());
+        assert!(
+            PageRef::new(
+                pack,
+                ByteRange::new(2048, 2048, 4096).unwrap(),
+                [0; 32],
+                [0; 32],
+                1,
+                1,
+                SubtreeSummary::Count(1)
+            )
+            .is_err()
+        );
+        assert!(
+            SelectionRoot::new(
+                "t".into(),
+                "h".into(),
+                "f".into(),
+                100,
+                99,
+                SelectionMode::All
+            )
+            .is_err()
+        );
+        assert!(
+            SelectionRoot::new(
+                "t".into(),
+                "h".into(),
+                "f".into(),
+                100,
+                0,
+                SelectionMode::Paged(Arc::new(page))
+            )
+            .is_err()
+        );
+        assert!(
+            SelectionRoot::new(
+                "t".into(),
+                "h".into(),
+                "f".into(),
+                100,
+                0,
+                SelectionMode::None
+            )
+            .is_ok()
+        );
+    }
+}
+
+#[cfg(test)]
+mod domain_tests {
+    use super::*;
+    fn object(kind: ObjectKind) -> Arc<ObjectRef> {
+        Arc::new(
+            ObjectRef::new(
+                "rust-analytics-1/object".into(),
+                "v".into(),
+                4096,
+                [1; 32],
+                kind,
+            )
+            .unwrap(),
+        )
+    }
+    #[test]
+    fn file_state_rejects_another_history_with_same_file_and_row_count() {
+        let file = Arc::new(
+            DataFileRef::new(
+                "f".into(),
+                object(ObjectKind::Data),
+                10,
+                [2; 32],
+                1,
+                [3; 32],
+                vec![1],
+                vec![2],
+                object(ObjectKind::Integrity),
+                object(ObjectKind::FileMetadata),
+                64,
+            )
+            .unwrap(),
+        );
+        let selection = Arc::new(
+            SelectionRoot::new(
+                "t".into(),
+                "h".into(),
+                "f".into(),
+                10,
+                0,
+                SelectionMode::None,
+            )
+            .unwrap(),
+        );
+        assert!(FileState::new("t", "h", file.clone(), selection.clone()).is_ok());
+        assert!(FileState::new("t", "new-history", file.clone(), selection.clone()).is_err());
+        assert!(FileState::new("other", "h", file, selection).is_err());
+    }
+    #[test]
+    fn nonempty_page_cannot_claim_empty_subtree() {
+        let pack = Arc::new(
+            PackRef::new(
+                object(ObjectKind::DirectoryPack),
+                ByteRange::new(3072, 1014, 4096).unwrap(),
+                [2; 32],
+            )
+            .unwrap(),
+        );
+        for summary in [
+            SubtreeSummary::Count(0),
+            SubtreeSummary::Revisions(super::super::Coverage::default()),
+            SubtreeSummary::Files {
+                count: 4,
+                cluster_min: vec![2],
+                cluster_max: vec![1],
+            },
+        ] {
+            assert!(
+                PageRef::new(
+                    pack.clone(),
+                    ByteRange::new(64, 1024, 4096).unwrap(),
+                    [3; 32],
+                    [4; 32],
+                    4096,
+                    4,
+                    summary
+                )
+                .is_err()
+            );
+        }
+    }
+}

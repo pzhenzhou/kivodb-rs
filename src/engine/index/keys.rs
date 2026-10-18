@@ -12,7 +12,9 @@ use arrow_schema::{DataType, TimeUnit};
 use thiserror::Error;
 
 use crate::common::config::SchemaLimits;
-use crate::common::schema::{Field, FieldPath, KeyId, LogicalType, SchemaError, TableDef};
+use crate::common::schema::{
+    Field, FieldPath, KeyId, LogicalType, PhysicalLayout, SchemaError, TableDef,
+};
 
 /// Bytes compare lexically only within the same schema and key definition.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -72,6 +74,62 @@ impl KeyCodec {
         Self {
             max_bytes: limits.max_key_bytes,
         }
+    }
+
+    /// Encode the complete physical PK permutation without changing WAL keys.
+    /// Every row is retained, including repeated PKs and its input ordinal.
+    /// Point lookup, deletion and background consumers must use this same mapping.
+    pub fn encode_layout_primary(
+        &self,
+        definition: &TableDef,
+        batch: &RecordBatch,
+        layout: &PhysicalLayout,
+    ) -> Result<Vec<PrimaryRow>, KeyError> {
+        self.encode_layout_fields(definition, batch, layout, layout.primary_fields())
+    }
+
+    /// Encode the complete cluster tuple, including non-PK sort fields and PK
+    /// tie breakers. Preparation uses this to reject unrepresentable rows.
+    pub fn encode_layout_cluster(
+        &self,
+        definition: &TableDef,
+        batch: &RecordBatch,
+        layout: &PhysicalLayout,
+    ) -> Result<Vec<PrimaryRow>, KeyError> {
+        self.encode_layout_fields(definition, batch, layout, layout.cluster_fields())
+    }
+
+    fn encode_layout_fields(
+        &self,
+        definition: &TableDef,
+        batch: &RecordBatch,
+        layout: &PhysicalLayout,
+        fields: &[FieldPath],
+    ) -> Result<Vec<PrimaryRow>, KeyError> {
+        if !layout.matches(definition) {
+            return Err(KeyError::InvalidInput(
+                "physical layout schema/history mismatch",
+            ));
+        }
+        let bound = self.bind(definition, batch)?;
+        let slots = fields
+            .iter()
+            .map(|path| {
+                bound
+                    .bindings
+                    .iter()
+                    .position(|(p, _)| p == path)
+                    .ok_or(KeyError::InvalidInput("missing physical key binding"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        (0..batch.num_rows())
+            .map(|row| {
+                Ok(PrimaryRow {
+                    key: bound.tuple(&slots, row)?,
+                    input_ordinal: row as u64,
+                })
+            })
+            .collect()
     }
 
     /// Bind declared key fields by name and stable path. Value-column validation

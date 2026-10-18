@@ -109,12 +109,20 @@ pub struct ResultSegment {
     pub records: Vec<ResultRecord>,
 }
 impl Manifest {
-    pub fn encode(&self, config: &CheckpointConfig) -> Result<Vec<u8>, EngineError> {
-        self.validate(config)?;
+    pub fn encode(
+        &self,
+        config: &CheckpointConfig,
+        schema_limits: &SchemaLimits,
+    ) -> Result<Vec<u8>, EngineError> {
+        self.validate(config, schema_limits)?;
         encode(self, config.max_manifest_bytes, "manifest bytes")
     }
 
-    pub fn decode(bytes: &[u8], config: &CheckpointConfig) -> Result<Self, EngineError> {
+    pub fn decode(
+        bytes: &[u8],
+        config: &CheckpointConfig,
+        schema_limits: &SchemaLimits,
+    ) -> Result<Self, EngineError> {
         bound(
             "manifest bytes",
             bytes.len() as u64,
@@ -126,11 +134,15 @@ impl Manifest {
             config.memory_bytes,
         )?;
         let manifest: Self = serde_json::from_slice(bytes).map_err(corrupt)?;
-        manifest.validate(config)?;
+        manifest.validate(config, schema_limits)?;
         Ok(manifest)
     }
 
-    pub fn validate(&self, config: &CheckpointConfig) -> Result<TableDef, EngineError> {
+    pub fn validate(
+        &self,
+        config: &CheckpointConfig,
+        schema_limits: &SchemaLimits,
+    ) -> Result<TableDef, EngineError> {
         if self.format != 1
             || self.index_format != 1
             || self.key_codec != 1
@@ -143,10 +155,10 @@ impl Manifest {
         let def = TableDef::decode(
             &encode(
                 &self.definition,
-                SchemaLimits::default().max_definition_bytes,
+                schema_limits.max_definition_bytes,
                 "schema bytes",
             )?,
-            &SchemaLimits::default(),
+            schema_limits,
         )
         .map_err(corrupt)?;
         if self.history != *def.identity()
@@ -260,6 +272,7 @@ impl ResultSegment {
         &self,
         manifest: &Manifest,
         config: &CheckpointConfig,
+        schema_limits: &SchemaLimits,
     ) -> Result<(), EngineError> {
         if self.format != 1 {
             return Err(EngineError::Unsupported {
@@ -277,7 +290,7 @@ impl ResultSegment {
             self.records.len() as u64,
             config.max_result_records as u64,
         )?;
-        let def = manifest.validate(config)?;
+        let def = manifest.validate(config, schema_limits)?;
         let mut ids = HashSet::new();
         for (n, r) in self.records.iter().enumerate() {
             if r.revision() != n as u64 + 1 {
@@ -310,10 +323,10 @@ impl ResultSegment {
                     let d = TableDef::decode(
                         &encode(
                             definition,
-                            SchemaLimits::default().max_definition_bytes,
+                            schema_limits.max_definition_bytes,
                             "schema bytes",
                         )?,
-                        &SchemaLimits::default(),
+                        schema_limits,
                     )
                     .map_err(corrupt)?;
                     if d.identity() != &self.history

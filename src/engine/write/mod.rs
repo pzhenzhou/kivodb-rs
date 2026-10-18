@@ -9,12 +9,13 @@ pub use publication::PublicationTicket;
 mod indexing;
 pub use checkpointing::{CheckpointSample, CheckpointTicket};
 mod input;
+pub(crate) mod operation_id;
 pub use indexing::{IndexSample, ReadView};
 mod runs;
 mod worker;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use runs::RunStore;
@@ -49,6 +50,7 @@ type WriteClock = governor::clock::MonotonicClock;
 type WriteClock = governor::clock::FakeRelativeClock;
 
 pub(crate) struct WriteService {
+    operation_ids: Arc<dyn operation_id::OperationIds>,
     config: KivoConfig,
     admission: PutAdmission<WriteClock>,
     #[cfg(test)]
@@ -75,7 +77,20 @@ impl WriteService {
         self.health_changed.send_modify(|n| *n = n.wrapping_add(1));
     }
 
+    #[cfg(test)]
     pub(crate) fn new(store: Arc<WalStore>, config: &KivoConfig) -> Result<Arc<Self>, EngineError> {
+        Self::new_with_ids(
+            store,
+            config,
+            Arc::new(operation_id::TimeOrderedIds::new()?),
+        )
+    }
+
+    pub(crate) fn new_with_ids(
+        store: Arc<WalStore>,
+        config: &KivoConfig,
+        operation_ids: Arc<dyn operation_id::OperationIds>,
+    ) -> Result<Arc<Self>, EngineError> {
         crate::common::config::MaintenanceLimits::derive(
             &config.write,
             &config.checkpoint,
@@ -89,6 +104,7 @@ impl WriteService {
         }
         let clock = WriteClock::default();
         Ok(Arc::new(Self {
+            operation_ids,
             config: config.clone(),
             admission: PutAdmission::with_clock(&config.write, clock.clone())
                 .map_err(input::invalid)?,
@@ -462,7 +478,7 @@ fn wal_rejected(e: crate::wal::WalError) -> EngineError {
 }
 struct Accepted {
     table: Arc<Table>,
-    operation: OperationId,
+    operation: OnceLock<OperationId>,
     completion: watch::Sender<Option<Result<CommitResult, EngineError>>>,
     _slot: OwnedSemaphorePermit,
     bytes: u64,
@@ -470,6 +486,13 @@ struct Accepted {
     wal_started: AtomicBool,
 }
 impl Accepted {
+    fn operation(&self) -> &OperationId {
+        // Only the admission owner can dispatch work, after installing the ID.
+        self.operation
+            .get()
+            .expect("Accepted ID initialized before dispatch")
+    }
+
     fn finish(&self, result: Result<CommitResult, EngineError>) {
         self.completion.send_replace(Some(result));
     }
@@ -481,7 +504,7 @@ impl Drop for Accepted {
             let error = if self.wal_started.load(Ordering::Acquire) {
                 EngineError::OutcomeUnknown {
                     identity: self.table.definition.identity().clone(),
-                    operation: self.operation.clone(),
+                    operation: self.operation().clone(),
                     cause: UnknownCause::CompletionLost,
                 }
             } else {
@@ -490,7 +513,9 @@ impl Drop for Accepted {
             self.completion.send_replace(Some(Err(error)));
         }
         let mut gate = self.table.gate.lock().unwrap_or_else(|e| e.into_inner());
-        gate.pending.remove(&self.operation);
+        if let Some(operation) = self.operation.get() {
+            gate.pending.remove(operation);
+        }
         gate.accepted -= 1;
         gate.pending_bytes -= self.bytes;
         drop(gate);
@@ -546,23 +571,45 @@ impl Writer for WriteTable {
                 resource: "accepted bytes",
             });
         }
-        let operation =
-            OperationId::new(crate::common::identity::fresh_id()).map_err(input::invalid)?;
         let (completion, receiver) = watch::channel(None);
         *reserved += bytes;
         drop(reserved);
         gate.accepted += 1;
         gate.pending_bytes += bytes;
-        gate.pending.insert(operation.clone(), completion.clone());
         let accepted = Arc::new(Accepted {
             table: self.inner.clone(),
-            operation: operation.clone(),
+            operation: OnceLock::new(),
             completion,
             _slot: slot,
             bytes,
             accepted: Instant::now(),
             wal_started: AtomicBool::new(false),
         });
+        drop(gate);
+        let operation = match self.inner.service.operation_ids.generate() {
+            Ok(operation) => operation,
+            Err(error) => {
+                accepted.finish(Err(error.clone()));
+                return Err(error);
+            }
+        };
+        let mut gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.pending.contains_key(&operation) {
+            let error = EngineError::Conflict {
+                reason: "operation ID collision".into(),
+            };
+            drop(gate);
+            accepted.finish(Err(error.clone()));
+            return Err(error);
+        }
+        if accepted.operation.set(operation.clone()).is_err() {
+            let error = failed();
+            drop(gate);
+            accepted.finish(Err(error.clone()));
+            return Err(error);
+        }
+        gate.pending
+            .insert(operation.clone(), accepted.completion.clone());
         drop(gate);
         worker::prepare(accepted, input.records);
         Ok(PutTicket {

@@ -1,7 +1,7 @@
 //! Limits for schema compilation and typed key encoding.
 
 /// Internal format and input limits. They do not impose a tail-memory quota.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaLimits {
     pub max_definition_bytes: usize,
     pub max_depth: usize,

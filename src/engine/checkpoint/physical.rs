@@ -10,7 +10,7 @@ use arrow_select::take::take;
 
 use super::{ArtifactKind, bound, corrupt};
 use crate::api::EngineError;
-use crate::common::config::{CheckpointConfig, PostingLimits, SchemaLimits};
+use crate::common::config::{CheckpointConfig, PostingLimits};
 use crate::common::schema::{FieldPath, TableDef};
 use crate::index::{EncodedKey, KeyCodec, PostingPage};
 
@@ -156,7 +156,7 @@ pub(crate) fn indexes(
     mut emit: impl FnMut(ArtifactKind, RecordBatch, u64) -> Result<(), EngineError>,
 ) -> Result<(), EngineError> {
     let rows = rows(data, row_schema)?;
-    let codec = KeyCodec::new(&SchemaLimits::default());
+    let codec = KeyCodec::new(def.limits());
     let binding = codec.bind(def, &rows).map_err(corrupt)?;
     let mut keys = Vec::new();
     let mut key_bytes = 0u64;

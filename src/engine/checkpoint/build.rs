@@ -302,7 +302,8 @@ pub(crate) fn build(
         )?;
         let definition_bytes = format::encode(
             view.schema().as_ref(),
-            SchemaLimits::default()
+            view.schema()
+                .limits()
                 .max_definition_bytes
                 .min(c.memory_bytes as usize / 16),
             "schema workspace",
@@ -359,7 +360,7 @@ pub(crate) fn build(
             let extra = match &record.body {
                 RecordBody::Schema { definition } => format::encode(
                     &definition.definition,
-                    SchemaLimits::default().max_definition_bytes,
+                    view.schema().limits().max_definition_bytes,
                     "schema bytes",
                 )?
                 .len() as u64,
@@ -480,7 +481,7 @@ pub(crate) fn build(
             usage.result_bytes.saturating_mul(16),
             c.memory_bytes,
         )?;
-        let key_codec = KeyCodec::new(&SchemaLimits::default());
+        let key_codec = KeyCodec::new(view.schema().limits());
         let bindings = batches
             .iter()
             .map(|batch| key_codec.bind(view.schema(), batch).map_err(corrupt))
@@ -653,8 +654,8 @@ pub(crate) fn build(
             results_from: 1,
             results_through: view.queryable(),
         };
-        results.validate(&manifest, &c)?;
-        let bytes = manifest.encode(&c)?;
+        results.validate(&manifest, &c, view.schema().limits())?;
+        let bytes = manifest.encode(&c, view.schema().limits())?;
         sink.bytes("manifest.json", &bytes)?;
         std::fs::File::open(&sink.directory.path)
             .map_err(io)?
@@ -671,7 +672,7 @@ pub(crate) fn build(
         drop(dictionaries);
         drop(results);
         drop(definition_bytes);
-        validate(&directory.path, &c)?;
+        validate(&directory.path, &c, view.schema().limits())?;
         Ok(manifest)
     }))
     .unwrap_or_else(|_| Err(io("checkpoint artifact worker panicked")));
@@ -719,15 +720,20 @@ pub(crate) fn read(path: &Path, limit: u64) -> Result<Vec<u8>, EngineError> {
 }
 /// Validate a complete local proposal independently of its producing runtime.
 /// Call on a bounded blocking worker. This does not install a checkpoint.
-pub fn validate(path: &Path, c: &CheckpointConfig) -> Result<Manifest, EngineError> {
+pub fn validate(
+    path: &Path,
+    c: &CheckpointConfig,
+    schema_limits: &SchemaLimits,
+) -> Result<Manifest, EngineError> {
     c.validate().map_err(|e| EngineError::InvalidInput {
         reason: e.to_string(),
     })?;
     let manifest = Manifest::decode(
         &read(&path.join("manifest.json"), c.max_manifest_bytes as u64)?,
         c,
+        schema_limits,
     )?;
-    let def = manifest.validate(c)?;
+    let def = manifest.validate(c, schema_limits)?;
     let codec = codec(c)?;
     let runtime = tokio::runtime::Handle::current();
     let load = |a: &Artifact| -> Result<Vec<u8>, EngineError> {
@@ -767,8 +773,8 @@ pub fn validate(path: &Path, c: &CheckpointConfig) -> Result<Manifest, EngineErr
         c.memory_bytes,
     )?;
     let results: ResultSegment = serde_json::from_slice(&bytes).map_err(corrupt)?;
-    results.validate(&manifest, c)?;
-    let key_codec = KeyCodec::new(&SchemaLimits::default());
+    results.validate(&manifest, c, schema_limits)?;
+    let key_codec = KeyCodec::new(def.limits());
     let mut dictionaries = physical::Dictionaries::new();
     for a in &manifest.artifacts {
         if let ArtifactKind::Data { row_schema, .. } = &a.kind {
@@ -816,7 +822,7 @@ pub fn validate(path: &Path, c: &CheckpointConfig) -> Result<Manifest, EngineErr
             if expected.schema() != data.schema() {
                 return Err(corrupt("data physical schema"));
             }
-            let key_codec = KeyCodec::new(&SchemaLimits::default());
+            let key_codec = KeyCodec::new(def.limits());
             let binding = key_codec.bind(&def, &rows).map_err(corrupt)?;
             let lower = binding
                 .encode_row_bounded(0, c.memory_bytes as usize / 16)

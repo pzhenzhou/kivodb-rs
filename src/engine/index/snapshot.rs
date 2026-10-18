@@ -7,7 +7,7 @@ use imbl::OrdMap;
 
 use super::{EncodedKey, KeyCodec, PostingPage, RowKeys};
 use crate::api::EngineError;
-use crate::common::config::{SchemaLimits, WriteConfig};
+use crate::common::config::WriteConfig;
 use crate::common::identity::VersionStamp;
 use crate::common::schema::{FieldPath, KeyId, TableDef};
 use crate::wal::{MutationKind, RecordBody};
@@ -244,7 +244,7 @@ fn build_mode(
         work: previous.estimated_bytes,
         limit: config.index_workspace_bytes,
     };
-    let codec = KeyCodec::new(&SchemaLimits::default());
+    let codec = KeyCodec::new(def.limits());
     let mut through = pin.interval().0;
     let mut revisions = 0;
     let mut rows = 0;

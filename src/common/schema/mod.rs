@@ -1,7 +1,9 @@
 //! Immutable business schema values. This module owns no catalog or runtime state.
 
+mod layout;
 use std::collections::HashSet;
 
+pub use layout::{Comparator, PhysicalLayout};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -147,7 +149,7 @@ pub(crate) struct Definition {
 /// Share it through Arc in runtime state; no method mutates a published definition.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
-pub struct TableDef(Definition);
+pub struct TableDef(Definition, #[serde(skip)] SchemaLimits);
 
 impl TableDef {
     pub(crate) fn definition(&self) -> Definition {
@@ -156,7 +158,7 @@ impl TableDef {
 
     pub(crate) fn new(definition: Definition, limits: &SchemaLimits) -> Result<Self, SchemaError> {
         limits.json_depth().map_err(|e| invalid(e.to_string()))?;
-        let table = Self(definition);
+        let table = Self(definition, limits.clone());
         table.validate(limits)?;
         table.encode(limits)?;
         Ok(table)
@@ -173,6 +175,11 @@ impl TableDef {
     pub fn decode(bytes: &[u8], limits: &SchemaLimits) -> Result<Self, SchemaError> {
         limit("definition bytes", bytes.len(), limits.max_definition_bytes)?;
         Self::new(decode_json(bytes, limits)?, limits)
+    }
+
+    /// Validated compilation limits shared by preparation, indexes and storage.
+    pub fn limits(&self) -> &SchemaLimits {
+        &self.1
     }
 
     pub fn identity(&self) -> &LogIdentity {
@@ -302,6 +309,26 @@ impl TableDef {
                     ));
                 }
             }
+        }
+        // Even an empty variable-width key has framing and type tags. Reject
+        // schemas whose smallest legal complete key can never fit the codec.
+        for key in &def.keys {
+            let mut minimum = 1usize;
+            for path in &key.fields {
+                let (field, _) = self.resolve(path)?;
+                let width = match field.logical_type {
+                    LogicalType::Bool => 2,
+                    LogicalType::Int32 => 5,
+                    LogicalType::Int64 | LogicalType::Uint64 | LogicalType::Timestamp => 9,
+                    LogicalType::Decimal { .. } => 17,
+                    LogicalType::Utf8 | LogicalType::Binary => 3,
+                    _ => return Err(invalid("unsupported key type")),
+                };
+                minimum = minimum
+                    .checked_add(width)
+                    .ok_or_else(|| invalid("key size overflow"))?;
+            }
+            limit("minimum key bytes", minimum, limits.max_key_bytes)?;
         }
         let primary = self
             .key(def.primary_key)

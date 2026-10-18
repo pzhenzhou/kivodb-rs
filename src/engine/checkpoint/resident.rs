@@ -37,15 +37,16 @@ pub(crate) fn load_resident(
     manifest: Manifest,
     objects: Vec<ObjectIdentity>,
     c: &CheckpointConfig,
+    schema_limits: &SchemaLimits,
     lease: Arc<OwnedSemaphorePermit>,
 ) -> Result<BaseState, EngineError> {
-    let verified = super::validate(path, c)?;
+    let verified = super::validate(path, c, schema_limits)?;
     if serde_json::to_value(&verified).map_err(corrupt)?
         != serde_json::to_value(&manifest).map_err(corrupt)?
     {
         return Err(corrupt("local proposal changed before preparation"));
     }
-    let def = manifest.validate(c)?;
+    let def = manifest.validate(c, schema_limits)?;
     let codec = super::build::codec(c)?;
     let result = manifest
         .artifacts
@@ -56,11 +57,11 @@ pub(crate) fn load_resident(
     let result_charge = result_bytes.len() as u64 * 16;
     bound("resident results", result_charge, c.memory_bytes)?;
     let results: super::ResultSegment = serde_json::from_slice(&result_bytes).map_err(corrupt)?;
-    results.validate(&manifest, c)?;
+    results.validate(&manifest, c, schema_limits)?;
     drop(result_bytes);
     let mut base = BaseState {
         results,
-        bytes: manifest.encode(c)?.len() as u64 * 4 + result_charge,
+        bytes: manifest.encode(c, schema_limits)?.len() as u64 * 4 + result_charge,
         manifest,
         objects,
         primary: BTreeMap::new(),
@@ -102,7 +103,7 @@ pub(crate) fn load_resident(
             base.bytes = base
                 .bytes
                 .saturating_add(data.get_array_memory_size() as u64);
-            let keys = KeyCodec::new(&SchemaLimits::default());
+            let keys = KeyCodec::new(def.limits());
             let binding = keys.bind(&def, &rows).map_err(corrupt)?;
             for row in 0..rows.num_rows() {
                 let primary = binding

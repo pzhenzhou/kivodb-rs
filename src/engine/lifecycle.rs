@@ -52,7 +52,11 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
         config: &KivoConfig,
         limits: Limits,
     ) -> Result<Self, CatalogError> {
-        let writers = WriteService::new(wal.clone(), config)
+        let operation_ids = Arc::new(
+            crate::write::operation_id::TimeOrderedIds::new()
+                .map_err(|e| CatalogError::Lifecycle(e.to_string()))?,
+        );
+        let writers = WriteService::new_with_ids(wal.clone(), config, operation_ids)
             .map_err(|e| CatalogError::Lifecycle(e.to_string()))?;
         let tables = Arc::new(Mutex::new(HashMap::new()));
         let retirement = retirement::Owner::start(wal.clone(), tables.clone(), writers.clone());

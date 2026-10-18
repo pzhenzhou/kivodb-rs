@@ -404,9 +404,11 @@ async fn start(
     phase(table, CheckpointPhase::PrepareInstall);
     let permit = cpu(table).await?;
     let config = c.clone();
+    let schema_limits = table.definition.limits().clone();
     let base = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let mut base = checkpoint::load_resident(&path, manifest, objects, &config, lease)?;
+        let mut base =
+            checkpoint::load_resident(&path, manifest, objects, &config, &schema_limits, lease)?;
         base._admission = Some(admission);
         Ok::<_, EngineError>(base)
     })
@@ -830,7 +832,7 @@ impl WriteTable {
         let envelope: RemoteManifest =
             io::decode(object.bytes.as_slice(), c.max_manifest_bytes).map_err(remote_error)?;
         let m = &envelope.proposal;
-        if m.validate(&c)? != *self.inner.definition {
+        if m.validate(&c, self.inner.definition.limits())? != *self.inner.definition {
             return Err(checkpoint::corrupt("checkpoint Catalog schema mismatch"));
         }
         if envelope.format != 1
@@ -888,7 +890,11 @@ impl WriteTable {
             self.save_recovery_file(path.join(&a.name), object.bytes, c.temp_bytes)
                 .await?;
         }
-        let bytes = ObjectBytes::new(m.encode(&c)?, c.max_manifest_bytes).map_err(error)?;
+        let bytes = ObjectBytes::new(
+            m.encode(&c, self.inner.definition.limits())?,
+            c.max_manifest_bytes,
+        )
+        .map_err(error)?;
         self.save_recovery_file(path.join("manifest.json"), bytes, c.temp_bytes)
             .await?;
         let permit = self
@@ -899,10 +905,17 @@ impl WriteTable {
             .acquire_owned()
             .await
             .map_err(error)?;
+        let schema_limits = self.inner.definition.limits().clone();
         let base = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let mut base =
-                checkpoint::load_resident(&path, envelope.proposal, envelope.objects, &c, lease)?;
+            let mut base = checkpoint::load_resident(
+                &path,
+                envelope.proposal,
+                envelope.objects,
+                &c,
+                &schema_limits,
+                lease,
+            )?;
             base._admission = Some(admission);
             Ok::<_, EngineError>(base)
         })

@@ -38,6 +38,7 @@ async fn local_checkpoint_winners_results_and_fixed_capture() {
     let m = Manifest::decode(
         &std::fs::read(directory.join("manifest.json")).unwrap(),
         &c.checkpoint,
+        t.inner.definition.limits(),
     )
     .unwrap();
     let data_descriptors = m
@@ -364,7 +365,8 @@ async fn result_only_and_schema_positions_are_complete() {
     assert_eq!(m.artifacts.len(), 1);
     let path = t.checkpoint_sample().local_directory.unwrap();
     let c2 = c.checkpoint.clone();
-    tokio::task::spawn_blocking(move || crate::checkpoint::validate(&path, &c2))
+    let schema_limits = t.inner.definition.limits().clone();
+    tokio::task::spawn_blocking(move || crate::checkpoint::validate(&path, &c2, &schema_limits))
         .await
         .unwrap()
         .unwrap();
@@ -486,8 +488,10 @@ async fn local_artifact_corruption_and_late_capacity_failure() {
         .unwrap();
     let original = std::fs::read(path.join(&manifest.artifacts[index].name)).unwrap();
     std::fs::write(path.join(&manifest.artifacts[index].name), b"truncated").unwrap();
+    let schema_limits = t.inner.definition.limits().clone();
     let check = |path: std::path::PathBuf, c: crate::common::config::CheckpointConfig| {
-        tokio::task::spawn_blocking(move || crate::checkpoint::validate(&path, &c))
+        let schema_limits = schema_limits.clone();
+        tokio::task::spawn_blocking(move || crate::checkpoint::validate(&path, &c, &schema_limits))
     };
     assert!(matches!(
         check(path.clone(), c.checkpoint.clone()).await.unwrap(),
@@ -497,7 +501,9 @@ async fn local_artifact_corruption_and_late_capacity_failure() {
     manifest.artifacts[index].record_start = 1;
     std::fs::write(
         path.join("manifest.json"),
-        manifest.encode(&c.checkpoint).unwrap(),
+        manifest
+            .encode(&c.checkpoint, t.inner.definition.limits())
+            .unwrap(),
     )
     .unwrap();
     assert!(matches!(
@@ -507,7 +513,11 @@ async fn local_artifact_corruption_and_late_capacity_failure() {
     let mut unknown = manifest.clone();
     unknown.format = 2;
     assert!(matches!(
-        Manifest::decode(&serde_json::to_vec(&unknown).unwrap(), &c.checkpoint),
+        Manifest::decode(
+            &serde_json::to_vec(&unknown).unwrap(),
+            &c.checkpoint,
+            t.inner.definition.limits()
+        ),
         Err(EngineError::Unsupported { .. })
     ));
     close(&service, &tables).await;

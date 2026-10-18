@@ -1,6 +1,7 @@
 //! Dynamic input conversion and checkpoint data encoding. Manifest authority and remote publication belong
 //! to the checkpoint owner; this module only constructs and restores artifacts.
 
+pub mod analytics;
 mod dynamic;
 mod variant;
 mod vortex_file;
@@ -13,3 +14,6 @@ mod tests;
 
 mod ownership;
 pub(crate) use ownership::{Retention, retain_reservation};
+
+#[cfg(test)]
+mod flat_probe;
