@@ -14,9 +14,9 @@ analysis, review and document, in English and in Chinese. This file adds only
 Claude Code working practice and repository facts. Where this file and
 AGENTS.md seem to conflict, follow AGENTS.md and report the conflict.
 
-`/Users/pangzhenzhou/workspace/rust/CLAUDE.md` (the parent directory) describes
-the unrelated Leibrix Worker project. Ignore its architecture, crate names and
-commands here.
+Claude Code also loads CLAUDE.md files from parent directories of the checkout.
+Such a file can describe an unrelated project. Apply only this repository's
+architecture, crate names and commands here.
 
 ## How to run a task
 

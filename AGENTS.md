@@ -23,7 +23,7 @@ These are writing principles. Do not claim full STE compliance unless the comple
 - Read the relevant code and design before changing behavior. Batch independent reads and checks; serialize edits and dependent operations.
 - Finish when the relevant completion conditions and checks pass. Report changes, checks actually performed, and remaining blockers. Do not describe planned capabilities as implemented.
 
-## Project scope and reference implementation
+## Project scope
 
 KivoDB is a schema-first analytical record store for structured records and events. Typed schemas define primary, partition, and sort keys and declared access paths. The main workload is filtering, grouping, and aggregation over user-declared keys and partition keys. A partition key can contain multiple user-selected fields. Recommend a time dimension where it fits the workload, but do not require one or infer time semantics from a field name.
 
@@ -31,11 +31,9 @@ Analysis with time-range filters is a priority workload. Queries without time fi
 
 Writes retain ordered batch upsert semantics and batch atomicity. An analytical workload, including an insert-heavy event stream, does not imply append-only semantics or permission to omit duplicate-PK handling. Support performance claims with measured workloads; this positioning does not establish an unmeasured latency or throughput guarantee.
 
-This repository is the Rust implementation. The Go reference repository is `/Users/pangzhenzhou/workspace/golang/src/kivodb`. Consult its code and logical tests for existing behavior; do not modify it unless requested.
-
 The Rust repository is past the skeleton stage. The write path is implemented: Put admission, the per-history WAL on raft-engine, the I/Q/C watermarks, the in-memory index, full checkpoint publication to S3 through a CURRENT CAS, recovery, Catalog DDL, and DROP retirement. Unit tests, S3 e2e tests, and benchmarks cover it. These parts are not implemented: SQL reads (`Query` and `Exec` return `Unsupported`), the CLI binary (`main` is empty), and the new index format in `index-read-write-design.md`. Treat the code and tests as the source of truth for current behavior.
 
-Use the latest applicable designs and task acceptance criteria. For the index refactor, read [index-read-write-design.md](index-read-write-design.md), [index-read-write-tasks.md](index-read-write-tasks.md), [index-persistence-format.md](docs/index-persistence-format.md), and [kivodb-rs-design-review-plan.md](kivodb-rs-design-review-plan.md). Current code and tests establish implementation status. The retired migration plan is not a reference or prerequisite. Go Query/Exec declarations do not establish implemented SQL behavior. Rust uses independent data directories and object prefixes and does not need byte compatibility with Go storage formats. The Go native module and C ABI are outside the Rust migration scope.
+Use the latest applicable designs and task acceptance criteria. For the index refactor, read [index-read-write-design.md](index-read-write-design.md), [index-read-write-tasks.md](index-read-write-tasks.md), [index-persistence-format.md](docs/index-persistence-format.md), and [kivodb-rs-design-review-plan.md](kivodb-rs-design-review-plan.md). Current code and tests establish implementation status. The retired migration plan is not a reference or prerequisite.
 
 Keep the single-crate source layout below. Do not introduce a multi-crate workspace to match historical designs.
 
@@ -89,7 +87,7 @@ Prefer existing implementations of basic data structures. Reuse a crate when its
 - Use bounded queues and explicit byte budgets where needed; queue slots are not memory limits. Accepted tasks retain their buffers, permits, and completion responsibility until actual completion. Dropping a Future or aborting a blocking task handle is not proof that work stopped.
 - Explicit async close drains and joins owned work. Drop cannot perform an awaited shutdown. Arrow slices, child arrays, and shared buffers retain their resource leases until the last consumer releases them; avoid duplicate accounting of shared buffers.
 - Add dependencies only for current, explained use. Follow the plan's selection criteria, then verify actual compatibility. Prefer upstream public APIs and minimal features; avoid incompatible Arrow/object-store types crossing boundaries.
-- Commit `Cargo.lock`. After dependency changes, review its diff and use `cargo tree -d` and feature inspection when relevant. Do not copy Go dependencies, Go native version pins, or entire upstream dependency lists mechanically.
+- Commit `Cargo.lock`. After dependency changes, review its diff and use `cargo tree -d` and feature inspection when relevant. Do not copy entire upstream dependency lists mechanically.
 
 ## Performance decisions
 
@@ -105,9 +103,9 @@ Apply these rules to affected paths; they do not require a performance project f
 
 - For every code change, verify `cargo build --locked` and `cargo fmt --check`. Do not add trivial placeholder tests.
 - For code changes, run focused tests for affected behavior and the relevant build checks. Use `cargo test --locked` and `cargo clippy --locked --all-targets -- -D warnings` when the scope warrants them. Select feature combinations appropriate to the change rather than assuming all features should be enabled.
-- Add meaningful tests for changed behavior, ownership boundaries, failure paths, and contracts. Use logical Go fixtures as references, not old-format golden bytes. Use deterministic clocks and fault injection for timing and persistence protocols where appropriate.
+- Add meaningful tests for changed behavior, ownership boundaries, failure paths, and contracts. Use deterministic clocks and fault injection for timing and persistence protocols where appropriate.
 - Verify cancellation, accepted-work completion, snapshot retention, crash recovery, and unknown publication outcomes when those paths change. Rust ownership is not proof of protocol correctness; use Miri or model checking only where the affected unsafe or concurrent code warrants it.
-- The Go repository's Make targets, build tags, race detector, and verification skill do not apply to this repository. Do not reference nonexistent Rust tooling as an available check.
+- Do not reference tooling that this repository does not provide as an available check.
 - For prose-only changes, check references, terminology, and contract consistency. Run code checks only when executable examples or affected contracts require them. Report only checks actually run; fix relevant failures rather than masking them with retries or skips.
 
 ## Design references and documentation
@@ -116,7 +114,7 @@ All files under `docs/` must use English. This includes headings, tables, diagra
 
 Write these documents under the [primary ASD-STE100 principle](#primary-principle-asd-ste100).
 
-Consult the Go reference repository's `docs/write-path-design.md`, `docs/write-path-index-design.md`, `docs/catalog.md`, and `docs/dynamic-value-contract.md` for the corresponding business contracts. Its engineering skeleton includes historical descriptions and is not an implementation inventory. Current code and tests establish existing behavior; the latest applicable designs and task criteria establish the target contract. Surface conflicts rather than silently combining incompatible assumptions.
+Current code and tests establish existing behavior; the latest applicable designs and task criteria establish the target contract. Surface conflicts rather than silently combining incompatible assumptions.
 
 Keep durable Rust designs in `docs/`, task notes and verification reports in root `tmp/`, and reusable agent workflows in `.agents/skills/` when needed. Keep AGENTS.md focused on durable shared rules. Write clear conclusions with supporting evidence, distinguish proposals from measured results, and explain the trigger and consequence of correctness findings.
 
