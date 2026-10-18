@@ -68,7 +68,7 @@ fn typed_directories_roundtrip_and_pk_table_is_deduplicated() {
                     value: LeafValue::Primary(PrimaryValue {
                         revision: 1,
                         mutation_ordinal: 0,
-                        location: Some((f.clone(), 0)),
+                        location: (FileKey::from_file(&f.clone()), 0),
                     }),
                 },
                 LeafEntry {
@@ -76,7 +76,7 @@ fn typed_directories_roundtrip_and_pk_table_is_deduplicated() {
                     value: LeafValue::Primary(PrimaryValue {
                         revision: 2,
                         mutation_ordinal: 1,
-                        location: Some((f.clone(), 99)),
+                        location: (FileKey::from_file(&f.clone()), 99),
                     }),
                 },
                 LeafEntry {
@@ -84,7 +84,7 @@ fn typed_directories_roundtrip_and_pk_table_is_deduplicated() {
                     value: LeafValue::Primary(PrimaryValue {
                         revision: 3,
                         mutation_ordinal: 0,
-                        location: None,
+                        location: (FileKey::from_file(&file()), 0),
                     }),
                 },
             ],
@@ -159,7 +159,7 @@ fn typed_directories_roundtrip_and_pk_table_is_deduplicated() {
     for (kind, rows) in cases {
         let page = Page::new(binding(kind, 0), Entries::Leaf(rows), 256, caps).unwrap();
         if kind == DirectoryKind::Primary {
-            assert_eq!(page.shape().file_refs, 1);
+            assert_eq!(page.shape().file_keys, 1);
         }
         roundtrip(&page, 256);
     }
@@ -214,7 +214,7 @@ fn key_alignment_maximum_and_four_child_pages() {
                 value: LeafValue::Primary(PrimaryValue {
                     revision: u64::MAX,
                     mutation_ordinal: u64::MAX,
-                    location: Some((file(), 99)),
+                    location: (FileKey::from_file(&file()), 99),
                 }),
             }]),
             cap,
@@ -275,7 +275,7 @@ fn malformed_semantics_identity_and_limits_fail() {
         value: LeafValue::Primary(PrimaryValue {
             revision: 1,
             mutation_ordinal: 0,
-            location: None,
+            location: (FileKey::from_file(&file()), 0),
         }),
     };
     let bind = binding(DirectoryKind::Primary, 0);
@@ -354,7 +354,7 @@ fn malformed_semantics_identity_and_limits_fail() {
         value: LeafValue::Primary(PrimaryValue {
             revision: 1,
             mutation_ordinal: 0,
-            location: Some((file(), 100)),
+            location: (FileKey::new(vec![1; 257], "f".into()).unwrap(), 100),
         }),
     };
     assert!(
@@ -366,4 +366,81 @@ fn malformed_semantics_identity_and_limits_fail() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn pk_wire_rejects_duplicate_keys_bad_indices_null_locations_and_legacy_kind() {
+    use arrow_schema::{DataType, Field, Schema};
+    let caps = AnalyticsFormatLimits::correctness_profile().directory_page;
+    let bind = binding(DirectoryKind::Primary, 0);
+    let page = Page::new(
+        bind.clone(),
+        Entries::Leaf(vec![LeafEntry {
+            key: vec![1],
+            value: LeafValue::Primary(PrimaryValue {
+                revision: 1,
+                mutation_ordinal: 0,
+                location: (FileKey::from_file(&file()), u64::MAX),
+            }),
+        }]),
+        256,
+        caps,
+    )
+    .unwrap();
+    // Ordinal validation requires FileState and belongs to the same-manifest reader.
+    roundtrip(&page, 256);
+    let schema = page_schema(&bind).unwrap();
+    assert_eq!(schema.fields().len(), 4);
+    assert_eq!(schema.field(3).name(), "file_keys");
+    assert!(!schema.field(2).is_nullable());
+    for case in 0..4 {
+        let mut rows = page.cells().unwrap();
+        let mut shape = page.shape();
+        let mut wire_schema = schema.clone();
+        match case {
+            0 => {
+                let Cell::List(keys) = &mut rows[0][3] else {
+                    panic!()
+                };
+                keys.push(keys[0].clone());
+                shape.file_keys += 1;
+            }
+            1 => rows[0][2] = Cell::Fields(vec![Cell::U(1), Cell::U(0)]),
+            2 => {
+                rows[0][2] = Cell::Null;
+                let mut fields = schema.fields().to_vec();
+                fields[2] = Arc::new(fields[2].as_ref().clone().with_nullable(true));
+                wire_schema =
+                    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
+            }
+            3 => {
+                rows[0].insert(2, Cell::U(1));
+                let mut fields = schema.fields().to_vec();
+                fields.insert(2, Arc::new(Field::new("kind", DataType::UInt8, false)));
+                wire_schema =
+                    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
+            }
+            _ => unreachable!(),
+        }
+        let columns = wire_schema
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(i, f)| arrays::array(f, &[rows[0][i].clone()]).unwrap())
+            .collect();
+        let bytes = encode_batch(&RecordBatch::try_new(wire_schema, columns).unwrap()).unwrap();
+        assert!(
+            Page::decode(
+                &bytes,
+                crate::object_store::digest(&bytes),
+                schema_identity(&schema).unwrap(),
+                bind.clone(),
+                shape,
+                256,
+                caps
+            )
+            .is_err(),
+            "case {case}"
+        );
+    }
 }

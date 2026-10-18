@@ -4,7 +4,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use arrow_array::{RecordBatch, UInt64Array};
-use tokio::sync::OwnedSemaphorePermit;
 
 use super::{ArtifactKind, Manifest, bound, corrupt};
 use crate::api::EngineError;
@@ -29,7 +28,7 @@ pub struct BaseState {
     pub data: BTreeMap<String, RecordBatch>,
     pub(crate) results: super::ResultSegment,
     pub(crate) bytes: u64,
-    pub(crate) _admission: Option<Arc<OwnedSemaphorePermit>>,
+    pub(crate) _admission: Option<Arc<crate::resources::Lease>>,
     pub(crate) _lease: Arc<crate::storage::Retention>,
 }
 pub(crate) fn load_resident(
@@ -38,7 +37,7 @@ pub(crate) fn load_resident(
     objects: Vec<ObjectIdentity>,
     c: &CheckpointConfig,
     schema_limits: &SchemaLimits,
-    lease: Arc<OwnedSemaphorePermit>,
+    lease: Arc<crate::resources::Lease>,
 ) -> Result<BaseState, EngineError> {
     let verified = super::validate(path, c, schema_limits)?;
     if serde_json::to_value(&verified).map_err(corrupt)?
@@ -66,7 +65,7 @@ pub(crate) fn load_resident(
         objects,
         primary: BTreeMap::new(),
         data: BTreeMap::new(),
-        _lease: Arc::new(crate::storage::Retention::new(Some(lease))),
+        _lease: Arc::new(crate::storage::Retention::leased(lease)),
         _admission: None,
     };
     bound("resident metadata/results", base.bytes, c.memory_bytes)?;

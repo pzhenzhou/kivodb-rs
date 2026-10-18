@@ -2,6 +2,14 @@
 pub const ANALYTICS_DATA_MAX_BYTES: u64 = 256 << 20;
 pub const INTEGRITY_BLOCK_BYTES: u64 = 256 << 10;
 
+/// One directory node's owned decoded content plus Arc, bounds and root metadata.
+pub fn index_node_charge(decoded_page_cap: u64) -> Result<u64, ConfigError> {
+    decoded_page_cap
+        .checked_add(4096)
+        .filter(|_| decoded_page_cap > 0)
+        .ok_or_else(|| ConfigError::Message("invalid index node charge".into()))
+}
+
 use super::ConfigError;
 
 /// Independent file/transport capacities. Composition must reserve these in

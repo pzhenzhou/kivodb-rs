@@ -106,7 +106,7 @@ impl HistoryFormat {
             &super::result_schema(),
             super::PageShape {
                 rows: 1,
-                file_refs: 0,
+                file_keys: 0,
                 key_bytes: 0,
                 selection_items: 0,
             },
@@ -277,6 +277,55 @@ impl HistoryFormat {
             return Err(FormatError::Corruption("history comparator identity"));
         }
         Self::new(table, layout, wire.payload.limits)
+    }
+}
+
+// TableDef owns the immutable control value; the analytics format owns its codec
+// and byte-bound validation. Neither operation constructs a runtime or backend.
+impl TableDef {
+    pub(crate) fn validate_analytics_format(
+        &self,
+    ) -> Result<(), crate::common::schema::SchemaError> {
+        HistoryFormat::from_definition(self)
+            .map(|_| ())
+            .map_err(|e| crate::common::schema::invalid(e.to_string()))
+    }
+
+    pub(crate) fn analytics_schema_limits(
+        limits: &AnalyticsFormatLimits,
+    ) -> Result<SchemaLimits, crate::common::schema::SchemaError> {
+        derive_schema_limits(limits).map_err(|e| crate::common::schema::invalid(e.to_string()))
+    }
+
+    pub(crate) fn bind_analytics_format(
+        self,
+        layout: PhysicalLayout,
+        limits: AnalyticsFormatLimits,
+    ) -> Result<Self, crate::common::schema::SchemaError> {
+        let format = HistoryFormat::new(&self, layout, limits)
+            .map_err(|e| crate::common::schema::invalid(e.to_string()))?;
+        let bytes = format
+            .encode(&self)
+            .map_err(|e| crate::common::schema::invalid(e.to_string()))?;
+        self.with_history_control(serde_json::from_slice(&bytes)?)
+    }
+}
+impl HistoryFormat {
+    pub fn from_definition(table: &TableDef) -> Result<Option<Self>, FormatError> {
+        let Some(control) = table.history_format_control() else {
+            return Ok(None);
+        };
+        let limits: AnalyticsFormatLimits = serde_json::from_value(
+            control
+                .get("payload")
+                .and_then(|p| p.get("limits"))
+                .cloned()
+                .ok_or(FormatError::Corruption("history limits"))?,
+        )
+        .map_err(|_| FormatError::Corruption("history limits"))?;
+        let bytes =
+            serde_json::to_vec(control).map_err(|_| FormatError::Corruption("history control"))?;
+        Self::decode(&bytes, table, &limits).map(Some)
     }
 }
 

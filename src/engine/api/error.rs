@@ -12,6 +12,9 @@ use crate::wal::WalError;
 /// deliberately no blanket conversion from WalError to rejection or uncertainty.
 #[derive(Clone, Debug, Error)]
 pub enum EngineError {
+    /// Atomic resource admission failed before ownership was published.
+    #[error("resource reservation rejected: {0:?}")]
+    ReservationRejected(Arc<ResourceRejection>),
     #[error("maintenance round deadline before {phase}")]
     MaintenanceDeadline { phase: &'static str },
     /// Source and authority-side-effect evidence retained by the publication owner.
@@ -149,6 +152,7 @@ impl EngineError {
             Self::PublicationUnknown { .. } => R::PublicationUnknown,
             Self::CheckpointCapacity { .. }
             | Self::ResourceExhausted { .. }
+            | Self::ReservationRejected(_)
             | Self::Object(O::ResourceExhausted) => R::Capacity,
             Self::Closed | Self::Dropped | Self::DropPending { .. } | Self::Object(O::Closed) => {
                 R::Lifecycle
@@ -156,4 +160,15 @@ impl EngineError {
             _ => R::Terminal,
         }
     }
+}
+
+/// A structured capacity refusal. `history = None` denotes instance scope.
+#[derive(Clone, Debug)]
+pub struct ResourceRejection {
+    pub dimension: &'static str,
+    pub history: Option<LogIdentity>,
+    pub required: u64,
+    pub available: u64,
+    pub limit: u64,
+    pub phase: &'static str,
 }

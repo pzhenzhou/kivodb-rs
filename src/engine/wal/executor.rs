@@ -63,12 +63,14 @@ impl From<WalError> for MaintenanceAdmission {
 struct Admission {
     sender: Option<mpsc::Sender<Command>>,
     histories: HashSet<LogIdentity>,
-    bytes: u64,
     maintenance: HashSet<LogIdentity>,
 }
 struct Control {
     gate: Mutex<Admission>,
     maintenance_changed: watch::Sender<u64>,
+    capacity_changed: watch::Sender<u64>,
+    // FIFO admission turn; it does not hold bytes or a physical worker.
+    encoded_waiters: tokio::sync::Mutex<()>,
     #[cfg(test)]
     maintenance_busy: AtomicU64,
     failed: AtomicBool,
@@ -82,17 +84,22 @@ pub struct WalExecutor {
     store: Arc<WalStore>,
     config: WalConfig,
     limits: WalExecutionLimits,
+    resources: Arc<crate::resources::Ledger>,
 }
 struct Reservation {
     control: Arc<Control>,
     identity: LogIdentity,
-    bytes: u64,
+    lease: Option<crate::resources::Lease>,
 }
 impl Drop for Reservation {
     fn drop(&mut self) {
         let mut gate = self.control.gate.lock().unwrap_or_else(|e| e.into_inner());
         gate.histories.remove(&self.identity);
-        gate.bytes -= self.bytes;
+        drop(gate);
+        drop(self.lease.take());
+        self.control
+            .capacity_changed
+            .send_modify(|n| *n = n.wrapping_add(1));
     }
 }
 struct AcceptedWork {
@@ -158,6 +165,14 @@ impl WalExecutor {
     /// Construct once on a running Tokio runtime, after startup recovery. This
     /// executor owns explicit WAL close. Do not bypass its runtime write queue.
     pub fn new(store: Arc<WalStore>, write: &WriteConfig) -> Result<Self, WalError> {
+        Self::with_resources(store, write, Arc::new(crate::resources::Ledger::default()))
+    }
+
+    pub(crate) fn with_resources(
+        store: Arc<WalStore>,
+        write: &WriteConfig,
+        resources: Arc<crate::resources::Ledger>,
+    ) -> Result<Self, WalError> {
         tokio::runtime::Handle::try_current().map_err(|e| super::codec::invalid(e.to_string()))?;
         // Validate before permanently claiming the store's single executor.
         let config = store.execution_config();
@@ -169,10 +184,11 @@ impl WalExecutor {
             gate: Mutex::new(Admission {
                 sender: Some(sender),
                 histories: HashSet::new(),
-                bytes: 0,
                 maintenance: HashSet::new(),
             }),
             maintenance_changed: watch::channel(0).0,
+            capacity_changed: watch::channel(0).0,
+            encoded_waiters: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             maintenance_busy: AtomicU64::new(0),
             failed: AtomicBool::new(false),
@@ -185,6 +201,7 @@ impl WalExecutor {
             store: store.clone(),
             config: config.clone(),
             limits: limits.clone(),
+            resources,
         };
         tokio::spawn(async move {
             let owner = tokio::spawn(run(
@@ -218,25 +235,59 @@ impl WalExecutor {
     /// same history is rejected before acceptance. No automatic logical retries.
     pub fn submit(&self, group: AppendGroup) -> Result<AppendTicket, WalError> {
         let bytes = charge(&group, &self.config)?;
-        self.enqueue(group.identity.clone(), Some(group), None, bytes)
+        self.enqueue(
+            group.identity.clone(),
+            &mut Some(group),
+            &mut None,
+            bytes,
+            &[],
+        )
     }
 
-    pub(crate) fn submit_encoded(
+    /// Engine owns all waiters through its bounded Accepted slots and bytes.
+    /// FIFO admission keeps later small groups behind the current large group.
+    pub(crate) async fn submit_encoded(
         &self,
         records: Vec<super::EncodedPut>,
+        started: &[Arc<AtomicBool>],
     ) -> Result<AppendTicket, WalError> {
         let encoded = super::prepared::group(records, &self.config)?;
-        let bytes = self.config.max_group_bytes.saturating_mul(6);
-        self.enqueue(encoded.identity.clone(), None, Some(encoded), bytes)
+        let identity = encoded.identity.clone();
+        let bytes = crate::common::config::encoded_wal_bytes(
+            encoded.encoded_bytes,
+            encoded.entries.len(),
+            (identity.table_id.len() + identity.history_epoch.len()) as u64,
+        );
+        if bytes > self.limits.buffer_bytes {
+            return Err(capacity("executor bytes", bytes, self.limits.buffer_bytes));
+        }
+        let mut encoded = Some(encoded);
+        let _turn = self.control.encoded_waiters.lock().await;
+        let mut changed = self.control.capacity_changed.subscribe();
+        loop {
+            changed.borrow_and_update();
+            match self.enqueue(identity.clone(), &mut None, &mut encoded, bytes, started) {
+                Ok(ticket) => return Ok(ticket),
+                Err(WalError::ResourceExhausted {
+                    resource: "WAL bytes" | "WAL groups",
+                    ..
+                }) => {
+                    changed.changed().await.map_err(|_| WalError::Closed)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     fn enqueue(
         &self,
         identity: LogIdentity,
-        group: Option<AppendGroup>,
-        encoded: Option<PreparedAppend>,
+        group: &mut Option<AppendGroup>,
+        encoded: &mut Option<PreparedAppend>,
         bytes: u64,
+        started: &[Arc<AtomicBool>],
     ) -> Result<AppendTicket, WalError> {
+        let mut resources = self.resources.lock();
         let mut gate = self.control.gate.lock().map_err(|_| WalError::Failed)?;
         if gate.sender.is_none() {
             return Err(WalError::Closed);
@@ -249,47 +300,62 @@ impl WalExecutor {
                 reason: "history already has a decided group".into(),
             });
         }
-        if gate.histories.len() >= self.limits.queued_groups {
-            return Err(capacity(
-                "executor groups",
-                gate.histories.len() as u64 + 1,
-                self.limits.queued_groups as u64,
-            ));
-        }
-        let total = gate
-            .bytes
-            .checked_add(bytes)
-            .ok_or_else(|| super::codec::invalid("execution byte overflow"))?;
-        if total > self.limits.buffer_bytes {
-            return Err(capacity("executor bytes", total, self.limits.buffer_bytes));
-        }
+        let lease = self
+            .resources
+            .reserve(
+                &mut resources,
+                vec![
+                    crate::resources::Claim::global(
+                        "WAL groups",
+                        1,
+                        self.limits.queued_groups as u64,
+                    ),
+                    crate::resources::Claim::global("WAL bytes", bytes, self.limits.buffer_bytes),
+                ],
+                "WAL admission",
+            )
+            .map_err(|error| match error {
+                crate::api::EngineError::ReservationRejected(rejected) => {
+                    capacity(rejected.dimension, rejected.required, rejected.limit)
+                }
+                _ => WalError::Failed,
+            })?;
+        gate.histories.insert(identity.clone());
+        let sender = gate.sender.as_ref().expect("admission checked").clone();
+        let reservation = Reservation {
+            control: self.control.clone(),
+            identity: identity.clone(),
+            lease: Some(lease),
+        };
+        // Store admission can fail. Its rollback must run outside both locks.
+        drop(gate);
+        drop(resources);
         let entered = self.store.admit_append(&identity)?;
         let (reply, wait) = oneshot::channel();
-        gate.bytes = total;
-        gate.histories.insert(identity.clone());
         let now = Instant::now();
         let job = Job {
             work: Arc::new(AcceptedWork {
                 entered,
-                reservation: Reservation {
-                    control: self.control.clone(),
-                    identity: identity.clone(),
-                    bytes,
-                },
+                reservation,
             }),
-            group,
-            encoded,
+            group: group.take(),
+            encoded: encoded.take(),
             reply,
             accepted: now,
             ready: now,
             timings: AppendTimings::default(),
         };
-        let sender = gate.sender.as_ref().expect("admission checked").clone();
-        // Release the gate before a rejected send can drop its reservation.
-        drop(gate);
-        sender
-            .try_send(Command::Append(Box::new(job)))
-            .map_err(|_| WalError::Closed)?;
+        // No await separates the outcome boundary from dispatch. The caller
+        // still owns Accepted until the returned ticket has completed.
+        for flag in started {
+            flag.store(true, Ordering::Release);
+        }
+        if sender.try_send(Command::Append(Box::new(job))).is_err() {
+            for flag in started {
+                flag.store(false, Ordering::Release);
+            }
+            return Err(WalError::Closed);
+        }
         Ok(AppendTicket { wait })
     }
 
@@ -429,6 +495,9 @@ impl WalExecutor {
             .unwrap_or_else(|e| e.into_inner())
             .sender
             .take();
+        self.control
+            .capacity_changed
+            .send_modify(|n| *n = n.wrapping_add(1));
         let mut done = self.control.done.subscribe();
         loop {
             if let Some(result) = done.borrow_and_update().clone() {

@@ -7,6 +7,10 @@ use super::page::{self, ChildEntry, Entries, LeafEntry, LeafValue, Page};
 use super::*;
 use crate::common::config::AnalyticsFormatLimits;
 
+mod resources;
+pub mod scheduler;
+pub use resources::NodeReservation;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LocalRef(pub u64);
 #[derive(Clone, Debug)]
@@ -24,8 +28,9 @@ pub enum Contents {
     Leaf(Vec<LeafEntry>),
     Internal(Vec<Branch>),
 }
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Node {
+    _charge: Option<Arc<resources::NodeCharge>>,
     id: LocalRef,
     level: u8,
     contents: Contents,
@@ -129,6 +134,8 @@ impl PageSet {
 }
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
+    #[error(transparent)]
+    Resource(#[from] crate::api::EngineError),
     #[error("missing verified pages")]
     NeedPages(Vec<Arc<PageRef>>),
     #[error(transparent)]
@@ -265,11 +272,38 @@ impl Tree {
         pages: &PageSet,
         workspace: u64,
     ) -> Result<Candidate, BuildError> {
+        self.apply_inner(mutations, pages, workspace, None)
+    }
+
+    /// Use capacity acquired by the write service before constructing nodes.
+    pub fn apply_reserved(
+        &self,
+        mutations: &[Mutation],
+        pages: &PageSet,
+        workspace: u64,
+        reservation: &mut NodeReservation,
+    ) -> Result<Candidate, BuildError> {
+        if reservation.identity.table_id != self.binding.table
+            || reservation.identity.history_epoch != self.binding.history
+        {
+            return Err(FormatError::Conflict("node reservation history").into());
+        }
+        self.apply_inner(mutations, pages, workspace, Some(reservation))
+    }
+
+    fn apply_inner(
+        &self,
+        mutations: &[Mutation],
+        pages: &PageSet,
+        workspace: u64,
+        reservation: Option<&mut NodeReservation>,
+    ) -> Result<Candidate, BuildError> {
         // Input ordering is stable for equal keys: ordered batch semantics are kept.
         if mutations.windows(2).any(|w| w[0].key > w[1].key) {
             return Err(FormatError::Corruption("mutation order").into());
         }
         let mut build = Builder {
+            reservation,
             tree: self.clone(),
             pages,
             remaining: workspace,
@@ -506,6 +540,7 @@ fn scan(
     Ok(())
 }
 struct Builder<'a> {
+    reservation: Option<&'a mut NodeReservation>,
     tree: Tree,
     pages: &'a PageSet,
     remaining: u64,
@@ -592,7 +627,7 @@ impl Builder<'_> {
                     page_schema(&b)?.as_ref(),
                     PageShape {
                         rows: v.len() as u64,
-                        file_refs: 0,
+                        file_keys: 0,
                         key_bytes: keys as u64,
                         selection_items: 0,
                     },
@@ -634,6 +669,11 @@ impl Builder<'_> {
             .checked_add(1)
             .ok_or(FormatError::ResourceExhausted("local page identity"))?;
         Ok(Link::Local(Arc::new(Node {
+            _charge: self
+                .reservation
+                .as_mut()
+                .map(|r| r.allocate(bounds.decoded))
+                .transpose()?,
             id,
             level,
             contents,

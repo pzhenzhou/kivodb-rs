@@ -1,7 +1,6 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use bytes::Bytes;
 use futures_util::TryStreamExt;
 use object_store_client::aws::{AmazonS3, AmazonS3Builder, S3ConditionalPut};
 use object_store_client::{
@@ -38,7 +37,7 @@ struct Entered(Arc<Shared>);
 struct RequestLease {
     _entered: Entered,
     _slot: OwnedSemaphorePermit,
-    _bytes: OwnedSemaphorePermit,
+    _bytes: Option<OwnedSemaphorePermit>,
 }
 
 // Blocking jobs retain the request and byte leases even if their observer drops.
@@ -67,6 +66,7 @@ pub struct S3Store {
     scope: String,
     limits: ObjectLimits,
     slots: Arc<Semaphore>,
+    data_slots: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
     shared: Arc<Shared>,
 }
@@ -124,6 +124,7 @@ impl S3Store {
             prefix,
             scope,
             slots: Arc::new(Semaphore::new(limits.concurrent_requests)),
+            data_slots: Arc::new(Semaphore::new(1)),
             bytes: Arc::new(Semaphore::new(limits.io_bytes as usize)),
             limits,
             shared: Arc::new(Shared {
@@ -206,7 +207,7 @@ impl S3Store {
         Ok(RequestLease {
             _entered: entered,
             _slot: slot,
-            _bytes: bytes,
+            _bytes: Some(bytes),
         })
     }
 
@@ -287,6 +288,79 @@ impl S3Store {
         self.put_inner(key, body, condition, lease, None).await
     }
 
+    /// The storage owner supplies bytes that retain its independent upload lease.
+    pub(crate) async fn put_reserved_data(
+        &self,
+        key: ObjectKey,
+        body: ObjectBytes,
+        expected: [u8; 32],
+    ) -> Result<ObjectIdentity, ObjectError> {
+        if body.is_empty() || body.len() as u64 > crate::common::config::ANALYTICS_DATA_MAX_BYTES {
+            return Err(ObjectError::ResourceExhausted);
+        }
+        let entered = self.enter()?;
+        let slot = self
+            .data_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ObjectError::Closed)?;
+        let lease = RequestLease {
+            _entered: entered,
+            _slot: slot,
+            _bytes: None,
+        };
+        self.put_inner(key, body, WriteCondition::IfAbsent, lease, Some(expected))
+            .await
+    }
+
+    /// Verify a create-only object's fixed identity without a second whole-object buffer.
+    pub(crate) async fn verify_data(
+        &self,
+        key: ObjectKey,
+        length: u64,
+        expected: [u8; 32],
+    ) -> Result<ObjectIdentity, ObjectError> {
+        if length == 0 || length > crate::common::config::ANALYTICS_DATA_MAX_BYTES {
+            return Err(ObjectError::ResourceExhausted);
+        }
+        let mut lease = self.acquire(64 << 10).await?;
+        let result = self
+            .backend
+            .get_opts(&self.path(&key)?, GetOptions::default())
+            .await
+            .map_err(|e| classify(e, false))?;
+        if result.meta.size != length {
+            return Err(ObjectError::Conflict("immutable object length".into()));
+        }
+        let version = self.token(result.meta.e_tag.clone(), result.meta.version.clone())?;
+        let mut stream = result.into_stream();
+        let mut hash = Sha256::new();
+        let mut received = 0_u64;
+        while let Some(chunk) = stream.try_next().await.map_err(|e| classify(e, false))? {
+            received = received.saturating_add(chunk.len() as u64);
+            if received > length {
+                return Err(ObjectError::Corruption("data response grew".into()));
+            }
+            (hash, lease) = tokio::task::spawn_blocking(move || {
+                hash.update(&chunk);
+                (hash, lease)
+            })
+            .await
+            .map_err(|e| ObjectError::Corruption(format!("data verification worker: {e}")))?;
+        }
+        let sha256: [u8; 32] = hash.finalize().into();
+        if received != length || sha256 != expected {
+            return Err(ObjectError::Conflict("immutable object digest".into()));
+        }
+        Ok(ObjectIdentity {
+            key,
+            version,
+            length,
+            sha256,
+        })
+    }
+
     async fn put_inner(
         &self,
         key: ObjectKey,
@@ -314,7 +388,7 @@ impl S3Store {
             ));
         }
         // Bytes owns the immutable source; it stays alive through actual send completion.
-        let payload = Bytes::from_owner(body.0.clone()).into();
+        let payload = body.0.clone().into();
         let result = tokio::time::timeout(
             self.limits.timeout,
             self.backend.put_opts(&path, payload, mode.into()),

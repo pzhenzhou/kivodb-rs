@@ -12,6 +12,7 @@ pub struct FlatWriteLimits {
 }
 
 impl FlatWriteLimits {
+    #[cfg(test)]
     pub fn correctness_profile() -> Self {
         Self {
             file_bytes: 256 << 20,

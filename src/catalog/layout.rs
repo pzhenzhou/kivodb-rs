@@ -313,6 +313,12 @@ mod tests {
         // Every PK component affects identity. A non-PK sort change does not.
         for i in 0..5 {
             assert_eq!(physical[i].input_ordinal, i as u64);
+            assert_eq!(
+                codec
+                    .physical_primary(&table, &layout, &logical[i].key)
+                    .unwrap(),
+                physical[i].key
+            );
             for j in 0..5 {
                 assert_eq!(
                     physical[i].key == physical[j].key,

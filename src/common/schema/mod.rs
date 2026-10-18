@@ -143,6 +143,8 @@ pub(crate) struct Definition {
     pub sort_key: KeyId,
     pub value_mode: ValueMode,
     pub fingerprint: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_format: Option<serde_json::Value>,
 }
 
 /// A validated immutable table definition. Clones own their field trees.
@@ -158,8 +160,22 @@ impl TableDef {
 
     pub(crate) fn new(definition: Definition, limits: &SchemaLimits) -> Result<Self, SchemaError> {
         limits.json_depth().map_err(|e| invalid(e.to_string()))?;
-        let table = Self(definition, limits.clone());
+        let mut effective = limits.clone();
+        if let Some(control) = &definition.history_format {
+            let format_limits: crate::common::config::AnalyticsFormatLimits =
+                serde_json::from_value(
+                    control
+                        .get("payload")
+                        .and_then(|p| p.get("limits"))
+                        .cloned()
+                        .ok_or_else(|| invalid("missing history limits"))?,
+                )?;
+            let derived = Self::analytics_schema_limits(&format_limits)?;
+            effective.max_key_bytes = effective.max_key_bytes.min(derived.max_key_bytes);
+        }
+        let table = Self(definition, effective);
         table.validate(limits)?;
+        table.validate_analytics_format()?;
         table.encode(limits)?;
         Ok(table)
     }
@@ -178,6 +194,20 @@ impl TableDef {
     }
 
     /// Validated compilation limits shared by preparation, indexes and storage.
+    /// Immutable control metadata published with this definition by Catalog.
+    pub fn history_format_control(&self) -> Option<&serde_json::Value> {
+        self.0.history_format.as_ref()
+    }
+
+    pub(crate) fn with_history_control(
+        mut self,
+        control: serde_json::Value,
+    ) -> Result<Self, SchemaError> {
+        self.0.history_format = Some(control);
+        self.encode(&self.1)?;
+        Ok(self)
+    }
+
     pub fn limits(&self) -> &SchemaLimits {
         &self.1
     }

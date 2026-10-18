@@ -76,6 +76,90 @@ impl KeyCodec {
         }
     }
 
+    /// Permute an already validated WAL PK tuple into the history's physical
+    /// order. This is also the delete path; it does not require a payload row.
+    pub fn physical_primary(
+        &self,
+        definition: &TableDef,
+        layout: &PhysicalLayout,
+        logical: &EncodedKey,
+    ) -> Result<EncodedKey, KeyError> {
+        if !layout.matches(definition) {
+            return Err(KeyError::InvalidInput("physical PK history"));
+        }
+        let fields = &definition
+            .key(definition.primary_key())
+            .ok_or(KeyError::InvalidInput("primary definition"))?
+            .fields;
+        let bytes = logical.as_bytes();
+        if bytes.len() > self.max_bytes || bytes.first() != Some(&1) {
+            return Err(KeyError::InvalidInput("PK tuple framing"));
+        }
+        let mut cursor = 1usize;
+        let mut parts = BTreeMap::new();
+        for path in fields {
+            let start = cursor;
+            let ty = &definition.resolve(path)?.0.logical_type;
+            let (tag, width) = match ty {
+                LogicalType::Bool => (1, 1),
+                LogicalType::Int32 => (2, 4),
+                LogicalType::Int64 => (3, 8),
+                LogicalType::Uint64 => (4, 8),
+                LogicalType::Utf8 => (5, 0),
+                LogicalType::Binary => (6, 0),
+                LogicalType::Timestamp => (7, 8),
+                LogicalType::Decimal { .. } => (8, 16),
+                _ => return Err(KeyError::InvalidInput("non-scalar PK")),
+            };
+            if bytes.get(cursor) != Some(&tag) {
+                return Err(KeyError::InvalidInput("PK type tag"));
+            }
+            cursor += 1;
+            if width != 0 {
+                cursor = cursor
+                    .checked_add(width)
+                    .filter(|n| *n <= bytes.len())
+                    .ok_or(KeyError::InvalidInput("short PK scalar"))?;
+                if tag == 1 && bytes[cursor - 1] > 1 {
+                    return Err(KeyError::InvalidInput("PK boolean"));
+                }
+            } else {
+                loop {
+                    let byte = *bytes
+                        .get(cursor)
+                        .ok_or(KeyError::InvalidInput("unterminated PK scalar"))?;
+                    cursor += 1;
+                    if byte == 0 {
+                        match bytes.get(cursor) {
+                            Some(0) => {
+                                cursor += 1;
+                                break;
+                            }
+                            Some(255) => cursor += 1,
+                            _ => return Err(KeyError::InvalidInput("PK escape")),
+                        }
+                    }
+                }
+            }
+            parts.insert(path, &bytes[start..cursor]);
+        }
+        if cursor != bytes.len() {
+            return Err(KeyError::InvalidInput("trailing PK fields"));
+        }
+        let mut out = KeyBytes {
+            bytes: vec![1],
+            max: self.max_bytes,
+        };
+        for path in layout.primary_fields() {
+            out.write(
+                parts
+                    .get(path)
+                    .ok_or(KeyError::InvalidInput("PK field permutation"))?,
+            )?;
+        }
+        Ok(EncodedKey(out.bytes.into()))
+    }
+
     /// Encode the complete physical PK permutation without changing WAL keys.
     /// Every row is retained, including repeated PKs and its input ordinal.
     /// Point lookup, deletion and background consumers must use this same mapping.

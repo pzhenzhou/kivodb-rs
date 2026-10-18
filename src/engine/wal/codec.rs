@@ -469,6 +469,20 @@ pub(super) struct PreparedData {
 }
 
 impl PreparedData {
+    pub(super) fn retained_bytes(&self) -> u64 {
+        self.ipc.capacity() as u64
+            + self
+                .input
+                .mutations
+                .iter()
+                .map(|m| m.primary_key.capacity() as u64 + 128)
+                .sum::<u64>()
+            + (self.input.identity.table_id.capacity()
+                + self.input.identity.history_epoch.capacity()
+                + self.input.operation_id.capacity()) as u64
+            + 1024
+    }
+
     pub(super) fn size_hint(&self) -> Result<u64, WalError> {
         struct Counter(u64);
         impl Write for Counter {

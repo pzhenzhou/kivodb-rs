@@ -34,7 +34,7 @@ enum Command {
         reply: oneshot::Sender<Result<DropReceipt, CatalogError>>,
     },
     Create {
-        spec: TableSpec,
+        spec: Box<TableSpec>,
         options: CreateOptions,
         reply: oneshot::Sender<Result<DdlReceipt, CatalogError>>,
     },
@@ -166,7 +166,7 @@ impl Catalog {
         let (reply, wait) = oneshot::channel();
         let operation = options.operation_id.clone();
         self.send(Command::Create {
-            spec,
+            spec: Box::new(spec),
             options,
             reply,
         })?;
@@ -281,7 +281,7 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
                     options,
                     reply,
                 } => {
-                    let _ = reply.send(self.create(spec, options).await);
+                    let _ = reply.send(self.create(*spec, options).await);
                 }
                 Command::Open { name, reply } => {
                     let _ = reply.send(if self.stopped {

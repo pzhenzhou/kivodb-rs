@@ -38,6 +38,13 @@ impl MaintenanceLimits {
         let total = indexes
             .checked_add(checkpoints)
             .and_then(|n| n.checked_add(checkpoint.resident_bytes))
+            .and_then(|n| {
+                n.checked_add(
+                    write
+                        .index_workspace_bytes
+                        .checked_mul(checkpoint.workers as u64)?,
+                )
+            })
             .ok_or_else(fail)?;
         if total > write.maintenance_bytes {
             return Err(fail());
@@ -79,7 +86,7 @@ mod tests {
         assert_eq!(limits.artifact.max_rows, checkpoint.rows_per_file);
         assert_eq!(
             limits.total_workspace_bytes,
-            write.index_workspace_bytes + checkpoint.memory_bytes + checkpoint.resident_bytes
+            write.index_workspace_bytes * 2 + checkpoint.memory_bytes + checkpoint.resident_bytes
         );
         let mut no_handoff = checkpoint.clone();
         no_handoff.resident_bytes = no_handoff.memory_bytes;

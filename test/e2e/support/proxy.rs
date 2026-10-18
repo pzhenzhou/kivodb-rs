@@ -29,6 +29,7 @@ struct State {
     forwarded: usize,
     fault: Fault,
     table: bool,
+    object: Option<String>,
     reached: bool,
     released: bool,
     hold_epoch: u64,
@@ -56,6 +57,7 @@ impl Proxy {
                 forwarded: 0,
                 fault: Fault::None,
                 table: false,
+                object: None,
                 reached: false,
                 released: false,
                 hold_epoch: 0,
@@ -142,6 +144,7 @@ impl Proxy {
             forwarded: 0,
             fault,
             table: false,
+            object: None,
             reached: false,
             released: false,
             hold_epoch,
@@ -153,6 +156,11 @@ impl Proxy {
     pub fn arm_table(&self, fault: Fault) {
         self.arm(fault);
         self.state.0.lock().unwrap().table = true;
+    }
+
+    pub fn arm_object(&self, suffix: &str, fault: Fault) {
+        self.arm(fault);
+        self.state.0.lock().unwrap().object = Some(suffix.into());
     }
 
     pub fn window(
@@ -315,7 +323,13 @@ fn forward(
     let request = headers(&mut client)?;
     let text = std::str::from_utf8(&request).unwrap();
     let request_path = text.lines().next().unwrap();
-    let current = if state.0.lock().unwrap().table {
+    let target = state.0.lock().unwrap().object.clone();
+    let current = if let Some(suffix) = target {
+        request_path
+            .split_whitespace()
+            .nth(1)
+            .is_some_and(|path| path.ends_with(&suffix))
+    } else if state.0.lock().unwrap().table {
         request_path.contains("/rust-v1/tables/") && request_path.contains("/CURRENT.json")
     } else {
         request_path.contains("/rust-v1/catalog/CURRENT.json")

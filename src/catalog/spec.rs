@@ -40,6 +40,9 @@ pub struct ValueSpec {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TableSpec {
+    /// Explicit analytics history selection. None retains the current format.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analytics: Option<AnalyticsSpec>,
     pub name: String,
     #[serde(deserialize_with = "unique_map")]
     pub columns: BTreeMap<String, ColumnSpec>,
@@ -49,6 +52,14 @@ pub struct TableSpec {
     pub partition_key: Option<String>,
     pub sort_key: Option<String>,
     pub value: ValueSpec,
+}
+
+/// Physical choices are immutable for the lifetime of a history.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnalyticsSpec {
+    pub layout: super::PhysicalLayoutSpec,
+    pub limits: crate::common::config::AnalyticsFormatLimits,
 }
 
 fn unique_map<'de, D, V>(deserializer: D) -> Result<BTreeMap<String, V>, D::Error>
@@ -111,6 +122,13 @@ impl TableSpec {
         identity: LogIdentity,
         limits: &SchemaLimits,
     ) -> Result<TableDef, SchemaError> {
+        let mut effective = limits.clone();
+        if let Some(analytics) = &self.analytics {
+            effective.max_key_bytes = effective
+                .max_key_bytes
+                .min(TableDef::analytics_schema_limits(&analytics.limits)?.max_key_bytes);
+        }
+        let limits = &effective;
         limits.json_depth().map_err(|e| invalid(e.to_string()))?;
         self.name = name(&self.name)?;
         self.primary_key = name(&self.primary_key)?;
@@ -227,7 +245,7 @@ impl TableSpec {
         let primary_key = key_id(&self.primary_key)?;
         let partition_key = self.partition_key.as_deref().map(key_id).transpose()?;
         let sort_key = key_id(self.sort_key.as_deref().unwrap_or(&self.primary_key))?;
-        TableDef::new(
+        let table = TableDef::new(
             Definition {
                 format_version: 1,
                 identity,
@@ -241,9 +259,16 @@ impl TableSpec {
                 sort_key,
                 value_mode: self.value.mode,
                 fingerprint,
+                history_format: None,
             },
             limits,
-        )
+        )?;
+        if let Some(analytics) = self.analytics {
+            let layout = analytics.layout.compile(&table)?;
+            table.bind_analytics_format(layout, analytics.limits)
+        } else {
+            Ok(table)
+        }
     }
 }
 

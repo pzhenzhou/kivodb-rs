@@ -195,3 +195,77 @@ fn metadata_capacity_and_object_configuration_fail_before_publication() {
     config.catalog.max_snapshot_bytes = 1 << 20;
     config.validate().unwrap();
 }
+
+#[tokio::test]
+async fn analytics_history_control_is_catalog_authority_and_survives_reopen() {
+    let objects = Arc::new(Objects::default());
+    let lifecycle = Arc::new(Lifecycle::default());
+    let limits = Limits {
+        catalog: Default::default(),
+        objects: Default::default(),
+        schema: Default::default(),
+    };
+    disk::initialize(objects.as_ref(), "analytics", &limits)
+        .await
+        .unwrap();
+    let catalog = Catalog::start(
+        objects.clone(),
+        lifecycle.clone(),
+        "analytics",
+        limits.clone(),
+    )
+    .await
+    .unwrap();
+    let mut spec: TableSpec = serde_json::from_value(serde_json::json!({"name":"events", "columns":{"id":{"type":"int64"}}, "keys":{"pk":["id"]}, "primary_key":"pk"})).unwrap();
+    spec.analytics = Some(AnalyticsSpec {
+        layout: PhysicalLayoutSpec::default(),
+        limits: crate::common::config::AnalyticsFormatLimits::correctness_profile(),
+    });
+    catalog
+        .create_table(
+            spec.clone(),
+            CreateOptions {
+                operation_id: "analytics-create".into(),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap();
+    let before = catalog.open_table("events").await.unwrap();
+    let format = crate::storage::analytics::HistoryFormat::from_definition(&before)
+        .unwrap()
+        .unwrap();
+    assert!(format.layout().matches(&before));
+    catalog.close().await.unwrap();
+    let reopened = Catalog::start(objects.clone(), lifecycle, "analytics", limits.clone())
+        .await
+        .unwrap();
+    let after = reopened.open_table("events").await.unwrap();
+    assert_eq!(
+        before.history_format_control(),
+        after.history_format_control()
+    );
+    assert_eq!(before.limits(), after.limits());
+    // A DDL ID cannot silently switch the physical history choices.
+    spec.analytics.as_mut().unwrap().limits.ordinary_fill_bps -= 1;
+    assert!(matches!(
+        reopened
+            .create_table(
+                spec,
+                CreateOptions {
+                    operation_id: "analytics-create".into(),
+                    if_not_exists: false
+                }
+            )
+            .await,
+        Err(CatalogError::Conflict(_))
+    ));
+    let mut snapshot = disk::load(objects.as_ref(), "analytics", &limits, limits.deadline())
+        .await
+        .unwrap()
+        .snapshot;
+    snapshot.tables[0].history_format.as_mut().unwrap()["history"] =
+        serde_json::json!("another-history");
+    assert!(disk::definitions(&snapshot, &limits).is_err());
+    reopened.close().await.unwrap();
+}

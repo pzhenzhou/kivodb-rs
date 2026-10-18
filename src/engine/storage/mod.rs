@@ -15,5 +15,4 @@ mod tests;
 mod ownership;
 pub(crate) use ownership::{Retention, retain_reservation};
 
-#[cfg(test)]
 mod flat_probe;

@@ -2,6 +2,7 @@
 //! IPC producers and readers must share the schemas and limits in this module.
 
 mod coverage;
+pub mod file_write;
 pub mod integrity;
 pub mod read;
 mod refs;
@@ -10,8 +11,8 @@ mod schema;
 pub use coverage::Coverage;
 pub use refs::*;
 pub use schema::{
-    DirectoryKind, PageSchema, PrimaryKind, page_schema, result_schema, schema_identity,
-    schema_nodes, selection_schema,
+    DirectoryKind, PageSchema, page_schema, result_schema, schema_identity, schema_nodes,
+    selection_schema,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -59,3 +60,5 @@ pub mod page;
 pub mod tree;
 
 pub mod row_selection;
+
+pub mod pack;

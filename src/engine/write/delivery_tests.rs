@@ -564,11 +564,11 @@ async fn backlog_reserves_pending_completion_before_assigning_another_id() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = configured(&dir);
     c.backlog.enabled = true;
-    c.backlog.pending_bytes = input::input_bytes(&batch(vec![-1]).records) * 2
-        + c.dynamic.max_output_bytes as u64
-        + c.wal.max_record_bytes * 2
-        + 128
-        + 1024;
+    c.backlog.pending_bytes = input::shape(&batch(vec![-1]).records).unwrap().reservation(
+        true,
+        1,
+        c.wal.max_record_bytes,
+    );
     let db = Database::initialize(Arc::new(Memory::default()), c, "db".into())
         .await
         .unwrap();
@@ -909,9 +909,7 @@ async fn resident_base_admission_preserves_handoff_and_recovery_capacity() {
         let objects = memory.objects.lock().unwrap().len();
         assert!(matches!(
             extra.publish_checkpoint().unwrap().wait().await,
-            Err(EngineError::ResourceExhausted {
-                resource: "checkpoint resident base admission"
-            })
+            Err(EngineError::ReservationRejected(e)) if e.dimension == "resident histories"
         ));
         assert_eq!(memory.objects.lock().unwrap().len(), objects);
         extra.discard_local_checkpoint().await.unwrap();

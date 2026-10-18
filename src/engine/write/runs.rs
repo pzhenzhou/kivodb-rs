@@ -11,6 +11,8 @@ use crate::wal::DecidedRecord;
 #[derive(Debug)]
 pub struct RawRecord {
     pub record: DecidedRecord,
+    pub(crate) q_workspace: u64,
+    pub(crate) q_lease: Option<Arc<crate::resources::Lease>>,
     /// Fresh memory domain, including when this record is reconstructed from WAL.
     pub run: crate::common::identity::RunId,
     logical_bytes: u64,
@@ -70,6 +72,7 @@ pub(super) struct RunStore {
     pub covered: u64,
     pub runs: OrdMap<u64, Arc<RawRecord>>,
     pub results: HashMap<OperationId, RetainedResult>,
+    result_leases: HashMap<OperationId, Arc<crate::resources::Lease>>,
     pub bytes: u64,
     pub result_bytes: u64,
     pub(super) total_raw_bytes: u64,
@@ -80,6 +83,7 @@ impl RunStore {
         &mut self,
         base: &crate::checkpoint::BaseState,
         budget: u64,
+        ledger: &Arc<crate::resources::Ledger>,
     ) -> Result<(), EngineError> {
         for record in &base.results.records {
             if let crate::checkpoint::ResultRecord::Data {
@@ -90,6 +94,17 @@ impl RunStore {
             } = record
             {
                 let id = OperationId::new(operation.clone()).map_err(crate::checkpoint::corrupt)?;
+                let lease = ledger.reserve(
+                    &mut ledger.lock(),
+                    vec![crate::resources::Claim::history(
+                        "raw retained",
+                        &base.manifest.history,
+                        operation.len() as u64 + 512,
+                        budget,
+                    )],
+                    "restore original results",
+                )?;
+                self.result_leases.insert(id.clone(), Arc::new(lease));
                 self.results.insert(
                     id.clone(),
                     RetainedResult {
@@ -151,11 +166,22 @@ impl RunStore {
         })
     }
 
+    #[cfg(test)]
     pub fn append(
+        &mut self,
+        identity: &LogIdentity,
+        record: DecidedRecord,
+        budget: u64,
+    ) -> Result<(), EngineError> {
+        self.append_reserved(identity, record, budget, RevisionReservation::default())
+    }
+
+    pub(super) fn append_reserved(
         &mut self,
         identity: &LogIdentity,
         mut record: DecidedRecord,
         budget: u64,
+        mut reservation: RevisionReservation,
     ) -> Result<(), EngineError> {
         if self.ingested.checked_add(1) != Some(record.revision) {
             return Err(EngineError::Corruption {
@@ -179,6 +205,10 @@ impl RunStore {
                 return Err(EngineError::Corruption {
                     reason: "duplicate operation identity".into(),
                 });
+            }
+            if let Some(raw) = &mut reservation.raw {
+                self.result_leases
+                    .insert(id.clone(), Arc::new(raw.split_amount("raw retained", 512)));
             }
             charge = charge.saturating_add(
                 payload
@@ -223,7 +253,10 @@ impl RunStore {
                 .ok_or(EngineError::ResourceExhausted {
                     resource: "history logical byte counter",
                 })?;
-        let retention = Arc::new(crate::storage::Retention::new(None));
+        let retention = Arc::new(match reservation.raw {
+            Some(raw) => crate::storage::Retention::leased(Arc::new(raw)),
+            None => crate::storage::Retention::new(None),
+        });
         if let crate::wal::RecordBody::Data {
             payload: Some(payload),
             ..
@@ -237,6 +270,8 @@ impl RunStore {
             record.revision,
             Arc::new(RawRecord {
                 record,
+                q_lease: reservation.q,
+                q_workspace: reservation.workspace,
                 logical_bytes: charge,
                 cumulative_bytes: self.total_raw_bytes,
                 retention,
@@ -246,6 +281,13 @@ impl RunStore {
         );
         Ok(())
     }
+}
+
+#[derive(Default)]
+pub(super) struct RevisionReservation {
+    pub raw: Option<crate::resources::Lease>,
+    pub q: Option<Arc<crate::resources::Lease>>,
+    pub workspace: u64,
 }
 
 impl RawRecord {

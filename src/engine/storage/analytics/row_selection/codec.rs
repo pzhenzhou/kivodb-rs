@@ -122,7 +122,7 @@ impl SelectionPage {
         let schema = selection_schema();
         let shape = PageShape {
             rows: 1,
-            file_refs: 0,
+            file_keys: 0,
             key_bytes: 0,
             selection_items: items,
         };
@@ -173,7 +173,7 @@ impl SelectionPage {
         number: u64,
         caps: ArtifactCaps,
     ) -> Result<Self, FormatError> {
-        if shape.rows != 1 || shape.file_refs != 0 {
+        if shape.rows != 1 || shape.file_keys != 0 {
             return Err(FormatError::Corruption("selection page shape"));
         }
         let schema = selection_schema();

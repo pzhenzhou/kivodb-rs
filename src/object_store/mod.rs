@@ -1,7 +1,6 @@
 //! Bounded object values and concrete adapters. Publication policy belongs to
 //! Catalog or the checkpoint owner, never to this module.
 mod s3;
-use std::sync::Arc;
 
 pub use s3::{S3Credentials, S3Store};
 use serde::{Deserialize, Serialize};
@@ -79,8 +78,16 @@ pub enum WriteCondition {
 
 /// Immutable bounded bytes. Clones share the original allocation.
 #[derive(Clone, Debug)]
-pub struct ObjectBytes(Arc<[u8]>);
+pub struct ObjectBytes(bytes::Bytes);
 impl ObjectBytes {
+    /// Preserve an existing immutable allocation and its resource owner.
+    pub fn from_bytes(bytes: bytes::Bytes, limit: usize) -> Result<Self, ObjectError> {
+        if bytes.len() > limit {
+            return Err(ObjectError::ResourceExhausted);
+        }
+        Ok(Self(bytes))
+    }
+
     pub fn new(bytes: Vec<u8>, limit: usize) -> Result<Self, ObjectError> {
         if bytes.len() > limit {
             return Err(ObjectError::ResourceExhausted);

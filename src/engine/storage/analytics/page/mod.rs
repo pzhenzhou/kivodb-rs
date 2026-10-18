@@ -12,12 +12,50 @@ use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions, wr
 use super::*;
 use crate::common::config::ArtifactCaps;
 
-/// Exact PK state. A tombstone has no location and remains a directory entry.
+/// File-directory identity without an object descriptor or deletion state.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FileKey {
+    cluster_min: Vec<u8>,
+    file_id: String,
+}
+impl FileKey {
+    pub fn new(cluster_min: Vec<u8>, file_id: String) -> Result<Self, FormatError> {
+        if cluster_min.is_empty() || file_id.is_empty() || file_id.len() > IDENTITY_CAP {
+            return Err(FormatError::Corruption("file key"));
+        }
+        Ok(Self {
+            cluster_min,
+            file_id,
+        })
+    }
+
+    pub fn from_file(file: &DataFileRef) -> Self {
+        Self {
+            cluster_min: file.cluster_bounds().0.to_vec(),
+            file_id: file.file_id().into(),
+        }
+    }
+
+    pub fn cluster_min(&self) -> &[u8] {
+        &self.cluster_min
+    }
+
+    pub fn file_id(&self) -> &str {
+        &self.file_id
+    }
+
+    pub fn encoded(&self) -> Vec<u8> {
+        let mut key = self.cluster_min.clone();
+        key.extend_from_slice(self.file_id.as_bytes());
+        key
+    }
+}
+/// Persisted PK leaves contain live entries only. Delete removes the key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrimaryValue {
     pub revision: u64,
     pub mutation_ordinal: u64,
-    pub location: Option<(Arc<DataFileRef>, u64)>,
+    pub location: (FileKey, u64),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LeafValue {
@@ -81,7 +119,7 @@ impl Page {
             })
             .ok_or(FormatError::ResourceExhausted("directory key cap"))?;
         let mut key_bytes = 0usize;
-        let mut files: Vec<Arc<DataFileRef>> = Vec::new();
+        let mut files: Vec<FileKey> = Vec::new();
         let mut summaries = Vec::new();
         let rows = match &entries {
             Entries::Leaf(rows) => {
@@ -97,10 +135,6 @@ impl Page {
                     }
                     key_bytes = key_bytes.max(e.key.len());
                     let file = match &e.value {
-                        LeafValue::Primary(PrimaryValue {
-                            location: Some((file, _)),
-                            ..
-                        }) => Some(file),
                         LeafValue::File(state) => Some(state.data()),
                         _ => None,
                     };
@@ -154,7 +188,7 @@ impl Page {
         let summary = combine(binding.directory, &summaries)?;
         let shape = PageShape {
             rows: rows as u64,
-            file_refs: files.len() as u64,
+            file_keys: files.len() as u64,
             key_bytes: key_bytes as u64,
             selection_items: 0,
         };
@@ -252,7 +286,7 @@ impl Page {
             .collect::<Result<Vec<_>, _>>()?;
         let entries = from_cells(&binding, &rows, key_cap)?;
         let page = Self::new(binding, entries, key_cap, caps)?;
-        if page.shape.file_refs != shape.file_refs
+        if page.shape.file_keys != shape.file_keys
             || page.shape.key_bytes > shape.key_bytes
             || shape.selection_items != 0
         {
@@ -274,11 +308,10 @@ impl Page {
                 })
                 .collect()),
             Entries::Leaf(rows) => {
-                let mut files: Vec<Arc<DataFileRef>> = Vec::new();
+                let mut files: Vec<FileKey> = Vec::new();
                 for row in rows {
                     if let LeafValue::Primary(PrimaryValue {
-                        location: Some((f, _)),
-                        ..
+                        location: (f, _), ..
                     }) = &row.value
                         && !files.contains(f)
                     {
@@ -292,18 +325,24 @@ impl Page {
                         row.extend(match &e.value {
                             LeafValue::Primary(v) => vec![
                                 F(vec![U(v.revision), U(v.mutation_ordinal)]),
-                                U(if v.location.is_some() { 1 } else { 2 }),
-                                match &v.location {
-                                    Some((f, n)) => F(vec![
-                                        U(files.iter().position(|x| x == f).ok_or(
-                                            FormatError::Corruption("file reference table"),
-                                        )? as u64),
-                                        U(*n),
-                                    ]),
-                                    None => Cell::Null,
-                                },
+                                F(vec![
+                                    U(files
+                                        .iter()
+                                        .position(|x| x == &v.location.0)
+                                        .ok_or(FormatError::Corruption("file key table"))?
+                                        as u64),
+                                    U(v.location.1),
+                                ]),
                                 if i == 0 {
-                                    L(files.iter().map(|f| values::file(f)).collect())
+                                    L(files
+                                        .iter()
+                                        .map(|f| {
+                                            F(vec![
+                                                B(f.cluster_min.clone()),
+                                                Cell::Text(f.file_id.clone()),
+                                            ])
+                                        })
+                                        .collect())
                                 } else {
                                     Cell::Null
                                 },
@@ -416,7 +455,7 @@ fn numeric(key: &[u8]) -> Result<u64, FormatError> {
 fn validate_value(
     binding: &PageSchema,
     e: &LeafEntry,
-    files: &mut Vec<Arc<DataFileRef>>,
+    files: &mut Vec<FileKey>,
     key_bytes: &mut usize,
 ) -> Result<SubtreeSummary, FormatError> {
     let bad = || FormatError::Corruption("directory value binding");
@@ -425,19 +464,11 @@ fn validate_value(
             if v.revision == 0 {
                 return Err(bad());
             }
-            if let Some((f, n)) = &v.location {
-                if *n >= f.row_count() {
-                    return Err(bad());
-                }
-                if files.iter().any(|x| x.file_id() == f.file_id() && x != f) {
-                    return Err(bad());
-                }
-                if !files.contains(f) {
-                    files.push(f.clone());
-                }
-                let (lo, hi) = f.cluster_bounds();
-                *key_bytes = (*key_bytes).max(lo.len()).max(hi.len());
+            let (f, _) = &v.location;
+            if !files.contains(f) {
+                files.push(f.clone());
             }
+            *key_bytes = (*key_bytes).max(f.cluster_min.len());
             Ok(SubtreeSummary::Count(1))
         }
         (DirectoryKind::File, LeafValue::File(v)) => {
@@ -585,13 +616,16 @@ fn from_cells(
         let first = rows
             .first()
             .ok_or(FormatError::Corruption("empty PK page"))?;
-        let fs = first[4]
+        let fs = first[3]
             .list()?
             .iter()
-            .map(|c| values::read_file(c, key_cap))
+            .map(|c| {
+                let fields = c.fields()?;
+                FileKey::new(fields[0].bytes()?.to_vec(), fields[1].text()?.into())
+            })
             .collect::<Result<Vec<_>, _>>()?;
         for (i, f) in fs.iter().enumerate() {
-            if fs[..i].iter().any(|p| p.file_id() == f.file_id()) {
+            if fs[..i].iter().any(|p| p == f) {
                 return Err(FormatError::Corruption("duplicate file reference"));
             }
         }
@@ -606,24 +640,18 @@ fn from_cells(
         .map(|(i, r)| {
             let value = match binding.directory {
                 DirectoryKind::Primary => {
-                    if i > 0 && !matches!(r[4], Cell::Null) {
+                    if i > 0 && !matches!(r[3], Cell::Null) {
                         return Err(FormatError::Corruption("file table placement"));
                     }
                     let stamp = r[1].fields()?;
-                    let location = match r[2].u()? {
-                        1 => {
-                            let l = r[3].fields()?;
-                            let index = usize::try_from(l[0].u()?)
-                                .map_err(|_| FormatError::Corruption("file index"))?;
-                            let f = files
-                                .get(index)
-                                .ok_or(FormatError::Corruption("file index"))?;
-                            used[index] = true;
-                            Some((f.clone(), l[1].u()?))
-                        }
-                        2 if matches!(r[3], Cell::Null) => None,
-                        _ => return Err(FormatError::Corruption("PK kind or location")),
-                    };
+                    let l = r[2].fields()?;
+                    let index = usize::try_from(l[0].u()?)
+                        .map_err(|_| FormatError::Corruption("file index"))?;
+                    let f = files
+                        .get(index)
+                        .ok_or(FormatError::Corruption("file index"))?;
+                    used[index] = true;
+                    let location = (f.clone(), l[1].u()?);
                     LeafValue::Primary(PrimaryValue {
                         revision: stamp[0].u()?,
                         mutation_ordinal: stamp[1].u()?,

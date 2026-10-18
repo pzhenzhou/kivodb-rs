@@ -1,5 +1,5 @@
 //! Private ordered upserts and immutable, complete index generations.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,7 +9,7 @@ use super::{EncodedKey, KeyCodec, PostingPage, RowKeys};
 use crate::api::EngineError;
 use crate::common::config::WriteConfig;
 use crate::common::identity::VersionStamp;
-use crate::common::schema::{FieldPath, KeyId, TableDef};
+use crate::common::schema::TableDef;
 use crate::wal::{MutationKind, RecordBody};
 use crate::write::RunPin;
 
@@ -36,78 +36,118 @@ pub struct TailVersion {
     rows: u64,
     cost: u64,
 }
-pub type OrderedRoot = OrdMap<(EncodedKey, EncodedKey), Arc<TailVersion>>;
-pub type FieldRoot = OrdMap<EncodedKey, OrdMap<MemPageId, Arc<PostingPage>>>;
+/// Sparse file-domain deletion pages added after C. Each page owns its buffers;
+/// the containing generation retains the accepted revision's resource lease.
+#[derive(Clone)]
+pub struct FileOverlay {
+    pub domain: crate::storage::analytics::row_selection::Domain,
+    pub pages: OrdMap<u64, Arc<crate::storage::analytics::row_selection::RowSelection>>,
+}
 
 /// Immutable roots. All access paths describe the same complete revision prefix.
 #[derive(Clone, Default)]
 pub struct IndexSnapshot {
+    charges: imbl::Vector<Arc<crate::resources::Lease>>,
+    pub(crate) handoff: Option<Arc<crate::resources::Lease>>,
     pub(crate) primary: OrdMap<EncodedKey, Arc<TailVersion>>,
-    ordered: OrdMap<KeyId, OrderedRoot>,
-    aliases: BTreeMap<KeyId, KeyId>,
-    fields: OrdMap<FieldPath, FieldRoot>,
+    live: OrdMap<MemPageId, Arc<PostingPage>>,
+    pub(crate) overlay: OrdMap<crate::storage::analytics::page::FileKey, FileOverlay>,
     pub(crate) estimated_bytes: u64,
 }
 impl IndexSnapshot {
-    pub(crate) fn empty(def: &TableDef) -> Self {
-        let mut physical = BTreeMap::new();
-        let mut aliases = BTreeMap::new();
-        for key in def.keys() {
-            let id = *physical.entry(key.fields.clone()).or_insert(key.id);
-            aliases.insert(key.id, id);
-        }
-        // encode_row's timeline includes the full PK. Compare that exact tuple.
-        let mut timeline = Vec::new();
-        if let Some(id) = def.partition_key() {
-            timeline.extend(
-                def.keys()
-                    .iter()
-                    .find(|k| k.id == id)
-                    .unwrap()
-                    .fields
-                    .clone(),
-            );
-        }
-        for id in [def.sort_key(), def.primary_key()] {
-            timeline.extend(
-                def.keys()
-                    .iter()
-                    .find(|k| k.id == id)
-                    .unwrap()
-                    .fields
-                    .clone(),
-            );
-        }
-        aliases.insert(0, *physical.get(&timeline).unwrap_or(&0));
-        let ordered = aliases.values().map(|id| (*id, OrdMap::new())).collect();
-        Self {
-            aliases,
-            ordered,
-            ..Self::default()
-        }
+    pub(crate) fn empty(_def: &TableDef) -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn adopt_handoff(
+        &mut self,
+        mut lease: crate::resources::Lease,
+    ) -> Result<(), EngineError> {
+        let retained = self.charges.iter().fold(64_u64 << 10, |sum, charge| {
+            sum.saturating_add(charge.amount("Q retained"))
+        });
+        lease.resize("index handoff", retained, "prepared survivor roots")?;
+        self.charges.clear();
+        self.handoff = Some(Arc::new(lease));
+        Ok(())
     }
 
     pub fn primary(&self) -> &OrdMap<EncodedKey, Arc<TailVersion>> {
         &self.primary
     }
 
-    pub fn ordered(&self, key: KeyId) -> Option<&OrderedRoot> {
-        self.aliases.get(&key).and_then(|id| self.ordered.get(id))
+    pub fn base_overlay(&self) -> &OrdMap<crate::storage::analytics::page::FileKey, FileOverlay> {
+        &self.overlay
     }
 
-    pub fn physical_path(&self, key: KeyId) -> Option<KeyId> {
-        self.aliases.get(&key).copied()
+    pub(crate) fn hide_base(
+        &mut self,
+        schema: &TableDef,
+        location: &super::base::BaseLocation,
+    ) -> Result<(), EngineError> {
+        use crate::storage::analytics::row_selection::{
+            Domain, DomainKind, Membership, RowSelection,
+        };
+        let file = location.state.data();
+        if location.file_key != crate::storage::analytics::page::FileKey::from_file(file)
+            || location.ordinal >= file.row_count()
+            || location.stamp.revision == 0
+        {
+            return Err(corrupt("base PK file key or ordinal"));
+        }
+        crate::storage::analytics::FileState::new(
+            &schema.identity().table_id,
+            &schema.identity().history_epoch,
+            file.clone(),
+            location.state.deleted().clone(),
+        )
+        .map_err(index_error)?;
+        let domain = Domain::new(
+            schema.identity().table_id.clone(),
+            schema.identity().history_epoch.clone(),
+            DomainKind::File(file.file_id().into()),
+            file.row_count(),
+        )
+        .map_err(index_error)?;
+        let mut overlay = self
+            .overlay
+            .get(&location.file_key)
+            .cloned()
+            .unwrap_or(FileOverlay {
+                domain: domain.clone(),
+                pages: OrdMap::new(),
+            });
+        if overlay.domain != domain {
+            return Err(corrupt("base overlay domain changed"));
+        }
+        let number = location.ordinal / 65536;
+        let empty = RowSelection::new(domain, Membership::None)
+            .map_err(index_error)?
+            .page(number)
+            .map_err(index_error)?;
+        let page = overlay.pages.get(&number).map_or(&empty, |p| p.as_ref());
+        let mut bits = match page.membership() {
+            Membership::Bitmap(bits) => bits.as_ref().clone(),
+            Membership::None => roaring::RoaringTreemap::new(),
+            _ => return Err(corrupt("overlay page encoding")),
+        };
+        bits.insert(location.ordinal % 65536);
+        let next = RowSelection::new(page.domain().clone(), Membership::Bitmap(Arc::new(bits)))
+            .map_err(index_error)?;
+        overlay.pages.insert(number, Arc::new(next));
+        self.overlay.insert(location.file_key.clone(), overlay);
+        Ok(())
     }
 
-    pub fn field(&self, path: &FieldPath) -> Option<&FieldRoot> {
-        self.fields.get(path)
+    /// Live raw-run positions at this complete Q prefix. No predicate postings.
+    pub fn live(&self) -> &OrdMap<MemPageId, Arc<PostingPage>> {
+        &self.live
     }
 }
 
-type DirtyId = (FieldPath, EncodedKey, MemPageId);
 struct Builder {
     roots: IndexSnapshot,
-    dirty: HashMap<DirtyId, PostingPage>,
+    dirty: HashMap<MemPageId, PostingPage>,
     work: u64,
     limit: u64,
 }
@@ -123,80 +163,40 @@ impl Builder {
     }
 
     fn memberships(&mut self, version: &Arc<TailVersion>, insert: bool) -> Result<(), EngineError> {
-        let Some(keys) = &version.keys else {
+        let Some(location) = version.location else {
             return Ok(());
         };
-        let location = version
-            .location
-            .ok_or_else(|| corrupt("missing memory location"))?;
-        for (id, tuple) in keys
-            .named
-            .iter()
-            .chain(std::iter::once(&(0, keys.timeline.clone())))
-        {
-            let physical = self.roots.aliases[id];
-            // Aliases reuse the canonical tuple's physical root.
-            if physical != *id {
-                continue;
-            }
-            let root = self.roots.ordered.entry(physical).or_default();
-            let key = (tuple.clone(), keys.primary.clone());
-            if insert {
-                root.insert(key, version.clone());
-            } else {
-                root.remove(&key);
-            }
-        }
-        for (path, value) in &keys.fields {
-            let page_id = MemPageId {
-                run: location.run,
-                revision: location.revision,
-                page: location.row / 65_536,
+        let id = MemPageId {
+            run: location.run,
+            revision: location.revision,
+            page: location.row / 65536,
+        };
+        if !self.dirty.contains_key(&id) {
+            let old = self.roots.live.get(&id).cloned();
+            self.charge(
+                old.as_ref()
+                    .map_or(256, |p| (p.cardinality() * 4 + 256).min(16640)),
+            )?;
+            let page = match old {
+                Some(p) => p.as_ref().clone(),
+                None => PostingPage::empty_for(version.rows, id.page).map_err(index_error)?,
             };
-            let id = (path.clone(), value.clone(), page_id);
-            if !self.dirty.contains_key(&id) {
-                // One page copy per turn, including repeated replacements.
-                let previous = self
-                    .roots
-                    .fields
-                    .get(path)
-                    .and_then(|f| f.get(value))
-                    .and_then(|p| p.get(&page_id))
-                    .cloned();
-                self.charge(previous.as_ref().map_or(256, |p| {
-                    (p.cardinality().saturating_mul(4) + 256).min(16_640)
-                }))?;
-                let page = match previous {
-                    Some(page) => page.as_ref().clone(),
-                    None => {
-                        PostingPage::empty_for(version.rows, page_id.page).map_err(index_error)?
-                    }
-                };
-                self.dirty.insert(id.clone(), page);
-            }
-            self.dirty
-                .get_mut(&id)
-                .unwrap()
-                .set_member(location.row % 65_536, insert)
-                .map_err(index_error)?;
+            self.dirty.insert(id, page);
         }
+        self.dirty
+            .get_mut(&id)
+            .unwrap()
+            .set_member(location.row % 65536, insert)
+            .map_err(index_error)?;
         Ok(())
     }
 
     fn finish(mut self) -> IndexSnapshot {
-        for ((path, value, page_id), page) in self.dirty {
-            let field = self.roots.fields.entry(path.clone()).or_default();
-            let pages = field.entry(value.clone()).or_default();
+        for (id, page) in self.dirty {
             if page.cardinality() == 0 {
-                pages.remove(&page_id);
+                self.roots.live.remove(&id);
             } else {
-                pages.insert(page_id, Arc::new(page));
-            }
-            if pages.is_empty() {
-                field.remove(&value);
-            }
-            if field.is_empty() {
-                self.roots.fields.remove(&path);
+                self.roots.live.insert(id, Arc::new(page));
             }
         }
         self.roots
@@ -241,7 +241,7 @@ fn build_mode(
     let mut builder = Builder {
         roots: previous.clone(),
         dirty: HashMap::new(),
-        work: previous.estimated_bytes,
+        work: 0,
         limit: config.index_workspace_bytes,
     };
     let codec = KeyCodec::new(def.limits());
@@ -249,12 +249,18 @@ fn build_mode(
     let mut revisions = 0;
     let mut rows = 0;
     let mut bytes: u64 = 0;
+    let mut reserved_workspace = 0_u64;
     for raw in pin.records() {
         let record = &raw.record;
         if record.revision != through + 1 || record.schema_version != def.schema_version() {
             return Err(corrupt("index input revision/schema gap"));
         }
         let size = raw.logical_bytes();
+        if raw.q_workspace > config.index_workspace_bytes {
+            return Err(EngineError::ResourceExhausted {
+                resource: "single revision Q workspace",
+            });
+        }
         if revisions > 0
             && (revisions >= config.index_max_revisions
                 || bytes.saturating_add(size) > config.index_max_input_bytes
@@ -262,6 +268,12 @@ fn build_mode(
         {
             break;
         }
+        if revisions > 0
+            && reserved_workspace.saturating_add(raw.q_workspace) > config.index_workspace_bytes
+        {
+            break;
+        }
+        reserved_workspace = reserved_workspace.saturating_add(raw.q_workspace);
         builder.charge(size)?;
         if stopped() {
             return Err(EngineError::Closed);
@@ -341,7 +353,9 @@ fn build_mode(
                                     .map(|(_, k)| k.as_bytes().len() as u64 * 8 + 256)
                                     .sum::<u64>()
                         });
-                    builder.charge(cost)?;
+                    // Persistent path allocations consume the revision lease.
+                    // Temporary key and posting buffers remain in workspace.
+                    builder.charge(mutation.primary_key.len() as u64)?;
                     if let Some(old) = builder.roots.primary.get(&primary).cloned() {
                         if stamp <= old.stamp {
                             return Err(corrupt("non-increasing mutation stamp"));
@@ -368,6 +382,9 @@ fn build_mode(
                     builder.roots.primary.insert(primary, version);
                 }
             }
+        }
+        if let Some(lease) = &raw.q_lease {
+            builder.roots.charges.push_back(lease.clone());
         }
         through = record.revision;
         revisions += 1;

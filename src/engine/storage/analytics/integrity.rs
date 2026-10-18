@@ -116,6 +116,7 @@ impl IntegrityBuilder {
 
 /// Empty input has zero blocks and the standard empty SHA-256. It cannot be
 /// published as a data file. Exact block multiples have no extra empty block.
+#[derive(Clone)]
 pub struct DataDigests {
     length: u64,
     whole: [u8; 32],

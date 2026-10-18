@@ -188,12 +188,12 @@ impl<'a> Cursor<'a> {
             }
             D::List(child) => {
                 let offsets = self.buffer()?;
-                let count = if field.name() == "file_refs" {
-                    shape.file_refs
+                let count = if field.name() == "file_keys" {
+                    shape.file_keys
                 } else {
                     shape.selection_items
                 };
-                let actual = if field.name() == "file_refs" {
+                let actual = if field.name() == "file_keys" {
                     count
                 } else {
                     let last = offsets

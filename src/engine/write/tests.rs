@@ -1135,8 +1135,8 @@ async fn operation_id_failure_completes_accepted_without_leaking_admission() {
             resource: "injected ID sequence"
         })
     ));
-    assert_eq!(*service.bytes.lock().unwrap(), 0);
-    assert_eq!(service.slots.available_permits(), c.write.queue_capacity);
+    assert_eq!(service.resources.used("accepted bytes"), 0);
+    assert_eq!(service.resources.used("accepted requests"), 0);
     assert!(!service.failed.load(Ordering::Acquire));
     {
         let gate = table.inner.gate.lock().unwrap();

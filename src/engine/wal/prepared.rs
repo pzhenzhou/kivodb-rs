@@ -48,6 +48,10 @@ impl PutPayload {
         })
     }
 
+    pub(crate) fn retained_bytes(&self) -> u64 {
+        self.data.retained_bytes()
+    }
+
     pub(crate) fn size_hint(&self) -> Result<u64, WalError> {
         self.data.size_hint()
     }

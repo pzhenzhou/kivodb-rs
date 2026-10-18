@@ -14,8 +14,8 @@ pub struct IpcBounds {
 #[derive(Clone, Copy, Debug)]
 pub struct PageShape {
     pub rows: u64,
-    /// Total entries in the first-row PK file-reference list, not per PK row.
-    pub file_refs: u64,
+    /// Total entries in the first-row PK file-key list, not per PK row.
+    pub file_keys: u64,
     pub key_bytes: u64,
     /// Total selected local positions or ranges in a selection-page batch.
     pub selection_items: u64,
@@ -35,7 +35,7 @@ fn aligned(n: u64) -> Result<u64, FormatError> {
 impl IpcBounds {
     pub fn for_schema(schema: &Schema, shape: PageShape) -> Result<Self, FormatError> {
         if shape.rows > i32::MAX as u64
-            || shape.file_refs > i32::MAX as u64
+            || shape.file_keys > i32::MAX as u64
             || shape.selection_items > 65536
         {
             return Err(FormatError::ResourceExhausted("IPC row or list count"));
@@ -97,8 +97,8 @@ fn field_bound(
         }
         D::List(child) => {
             body = add(body, aligned(mul(add(rows, 1)?, 4)?)?)?;
-            let count = if field.name() == "file_refs" {
-                shape.file_refs
+            let count = if field.name() == "file_keys" {
+                shape.file_keys
             } else {
                 shape.selection_items
             };
@@ -108,7 +108,7 @@ fn field_bound(
     }
 }
 
-/// Derive one tuple cap that fits a PK leaf with a full FileRef, a file leaf,
+/// Derive one tuple cap that fits a PK leaf with a file key, a file leaf,
 /// and a four-child internal page. This also covers a two-child root. Complete
 /// cluster tuples and logical PKs both use this limit; no overflow keys exist.
 pub fn derive_schema_limits(limits: &AnalyticsFormatLimits) -> Result<SchemaLimits, FormatError> {
@@ -132,7 +132,7 @@ pub fn derive_schema_limits(limits: &AnalyticsFormatLimits) -> Result<SchemaLimi
         let schema = page_schema(&binding)?;
         let shape = PageShape {
             rows,
-            file_refs: refs,
+            file_keys: refs,
             key_bytes: 64
                 + if directory == DirectoryKind::File {
                     super::IDENTITY_CAP as u64

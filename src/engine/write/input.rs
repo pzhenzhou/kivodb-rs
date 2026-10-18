@@ -30,6 +30,41 @@ pub(super) fn input_bytes(batch: &RecordBatch) -> u64 {
     )
 }
 
+pub(super) fn index_cost(
+    def: &TableDef,
+    batch: &RecordBatch,
+    retained: u64,
+) -> Result<(u64, u64), EngineError> {
+    let codec = KeyCodec::new(def.limits());
+    let bound = codec.bind(def, batch).map_err(invalid)?;
+    let mut bytes = 0_u64;
+    for ordinal in 0..batch.num_rows() {
+        let keys = bound.encode_row(ordinal as u64).map_err(invalid)?;
+        bytes = bytes
+            .saturating_add(keys.primary.as_bytes().len() as u64)
+            .saturating_add(keys.timeline.as_bytes().len() as u64);
+        for (_, key) in &keys.named {
+            bytes = bytes.saturating_add(key.as_bytes().len() as u64);
+        }
+        for (_, key) in &keys.fields {
+            bytes = bytes.saturating_add(key.as_bytes().len() as u64);
+        }
+    }
+    let fields = def
+        .keys()
+        .iter()
+        .flat_map(|k| k.fields.iter())
+        .collect::<std::collections::BTreeSet<_>>();
+    Ok(crate::common::config::index_revision_cost(
+        batch.num_rows() as u64,
+        bytes,
+        fields.len() as u64,
+        def.keys().len() as u64,
+        fields.iter().map(|p| p.0.len() as u64).max().unwrap_or(1),
+        retained,
+    ))
+}
+
 pub(super) fn prepare(
     def: &TableDef,
     batch: RecordBatch,
@@ -432,4 +467,55 @@ fn variant(value: parquet_variant::Variant<'_, '_>, hash: &mut Sha256) -> Result
         }
     }
     Ok(())
+}
+
+/// Count physical structure before obtaining Accepted. This does not encode or
+/// copy data. Whole backing buffers are charged even for a small Arrow slice.
+pub(super) fn shape(batch: &RecordBatch) -> Result<crate::common::config::WriteShape, EngineError> {
+    fn walk(data: &arrow_data::ArrayData, depth: usize) -> Result<(u64, u64, u64), EngineError> {
+        if depth > 64 {
+            return Err(invalid("input nesting exceeds 64"));
+        }
+        let mut bytes = data
+            .buffers()
+            .iter()
+            .fold(0_u64, |n, b| n.saturating_add(b.len() as u64));
+        let mut cells = data.len() as u64;
+        let mut names = 0_u64;
+        if let DataType::Struct(fields) = data.data_type() {
+            names = fields
+                .iter()
+                .fold(0_u64, |n, f| n.saturating_add(f.name().len() as u64 + 8))
+                .saturating_mul(data.len() as u64);
+        }
+        for child in data.child_data() {
+            let (b, c, n) = walk(child, depth + 1)?;
+            let repeats = if matches!(data.data_type(), DataType::Dictionary(..)) {
+                data.len() as u64
+            } else {
+                1
+            };
+            bytes = bytes.saturating_add(b.saturating_mul(repeats));
+            cells = cells.saturating_add(c.saturating_mul(repeats));
+            names = names.saturating_add(n.saturating_mul(repeats));
+        }
+        Ok((bytes, cells, names))
+    }
+    let mut shape = crate::common::config::WriteShape {
+        retained: input_bytes(batch),
+        schema: batch.schema_ref().fields().size() as u64,
+        ..Default::default()
+    };
+    for (k, v) in batch.schema_ref().metadata() {
+        shape.schema = shape
+            .schema
+            .saturating_add((k.capacity() + v.capacity() + 64) as u64);
+    }
+    for array in batch.columns() {
+        let (b, c, n) = walk(&array.to_data(), 0)?;
+        shape.expanded = shape.expanded.saturating_add(b);
+        shape.cells = shape.cells.saturating_add(c);
+        shape.names = shape.names.saturating_add(n);
+    }
+    Ok(shape)
 }

@@ -69,7 +69,7 @@ impl RevisionRecord {
             &result_schema(),
             PageShape {
                 rows: 1,
-                file_refs: 0,
+                file_keys: 0,
                 key_bytes: 0,
                 selection_items: 0,
             },

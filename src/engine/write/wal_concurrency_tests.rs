@@ -20,12 +20,6 @@ async fn independent_history_sync_reaches_i_and_close_drains_canceled_observers(
     })
     .await;
     let overflow = tables[0].submit_put(batch(vec![99])).unwrap();
-    assert!(matches!(
-        overflow.wait().await,
-        Err(EngineError::ResourceExhausted {
-            resource: "table prepared queue"
-        })
-    ));
     drop(later);
     let other_result = tokio::time::timeout(Duration::from_secs(5), other.wait())
         .await
@@ -42,10 +36,11 @@ async fn independent_history_sync_reaches_i_and_close_drains_canceled_observers(
     waiter.abort();
     fault.release();
     assert_eq!(first.wait().await.unwrap().original.revision, 1);
+    assert_eq!(overflow.wait().await.unwrap().original.revision, 3);
     close(&service, &tables).await;
-    assert_eq!(tables[0].progress().unwrap().ingested().revision, 2);
+    assert_eq!(tables[0].progress().unwrap().ingested().revision, 3);
     assert_eq!(tables[1].progress().unwrap().ingested().revision, 1);
-    assert_eq!(*service.bytes.lock().unwrap(), 0);
+    assert_eq!(service.resources.used("accepted bytes"), 0);
     eprintln!(
         "Put-to-I overlap: native backend sync held; same-history later IPC and other-history Put-to-I completed; canceled observers drained"
     );
@@ -145,4 +140,64 @@ async fn profile_parallel_wal_with_maintenance() {
             }
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_histories_wait_for_wal_capacity_and_close_drains_waiter() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config(&dir);
+    c.wal.max_buffer_bytes = 256 << 20;
+    let (store, service, tables) = fixture(&c, &["one", "two", "three"]).await;
+    let mut faults = Vec::new();
+    let mut tickets = Vec::new();
+    for table in &tables[..2] {
+        let fault = store.sync_fault(table.identity());
+        fault.arm(false);
+        tickets.push(table.submit_put(batch(vec![1])).unwrap());
+        let hold = fault.clone();
+        tokio::task::spawn_blocking(move || hold.wait())
+            .await
+            .unwrap();
+        faults.push(fault);
+    }
+    let occupied = service.resources.used("WAL bytes");
+    let pressure = service
+        .resources
+        .reserve(
+            &mut service.resources.lock(),
+            vec![crate::resources::Claim::global(
+                "WAL bytes",
+                c.wal.max_buffer_bytes - occupied,
+                c.wal.max_buffer_bytes,
+            )],
+            "test pressure",
+        )
+        .unwrap();
+    let third = tables[2].submit_put(batch(vec![3])).unwrap();
+    until(|| tables[2].inner.hooks.prepared.load(Ordering::Acquire) == 1).await;
+    assert_eq!(service.resources.used("WAL bytes"), c.wal.max_buffer_bytes);
+    assert_eq!(tables[2].progress().unwrap().ingested().revision, 0);
+    let table = tables[2].clone();
+    let closing = tokio::spawn(async move { table.close().await });
+    until(|| tables[2].inner.closing.load(Ordering::Acquire)).await;
+    assert!(!closing.is_finished());
+    assert!(!service.failed.load(Ordering::Acquire));
+    drop(third);
+    drop(pressure);
+    faults[0].release();
+    tokio::time::timeout(Duration::from_secs(5), closing)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(tables[2].progress().unwrap().ingested().revision, 1);
+    assert!(!service.failed.load(Ordering::Acquire));
+    faults[1].release();
+    for ticket in tickets {
+        ticket.wait().await.unwrap();
+    }
+    tables[0].put(batch(vec![2])).await.unwrap();
+    close(&service, &tables).await;
+    assert_eq!(service.resources.used("WAL bytes"), 0);
+    assert_eq!(service.resources.used("accepted bytes"), 0);
 }

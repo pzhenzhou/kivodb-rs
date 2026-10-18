@@ -17,14 +17,6 @@ pub enum DirectoryKind {
     Selection = 5,
 }
 
-/// PK wire tags are separate from WAL mutation enum representation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum PrimaryKind {
-    Live = 1,
-    Tombstone = 2,
-}
-
 /// Every pack shares these exact identity/role/level bindings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PageSchema {
@@ -136,15 +128,21 @@ pub fn page_schema(binding: &PageSchema) -> Result<SchemaRef, FormatError> {
         fields.extend(match binding.directory {
             DirectoryKind::Primary => vec![
                 f("stamp", stamp(), false),
-                f("kind", D::UInt8, false),
                 f(
                     "location",
-                    structure(vec![f("file_ref", D::UInt32, false), u("ordinal")]),
-                    true,
+                    structure(vec![f("file_key", D::UInt32, false), u("ordinal")]),
+                    false,
                 ),
                 // Exactly the first row holds the complete page-local table;
                 // subsequent rows are null. This is not an IPC dictionary.
-                f("file_refs", list(data_file()), true),
+                f(
+                    "file_keys",
+                    list(structure(vec![
+                        f("cluster_min", D::Binary, false),
+                        f("file_id", D::Utf8, false),
+                    ])),
+                    true,
+                ),
             ],
             DirectoryKind::File => vec![
                 f("data_file", data_file(), false),

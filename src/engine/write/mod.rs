@@ -1,4 +1,5 @@
 //! Service-owned Put-to-I execution and independent immutable Q publication.
+mod analytics;
 mod backlog;
 mod checkpointing;
 pub use backlog::BacklogSample;
@@ -16,13 +17,13 @@ pub use indexing::{IndexSample, ReadView};
 mod runs;
 mod worker;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use runs::RunStore;
 pub use runs::{RawRecord, RunPin};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
 
 use crate::admission::PutAdmission;
 use crate::api::*;
@@ -59,14 +60,15 @@ pub(crate) struct WriteService {
     clock: WriteClock,
     checkpoint_space: Arc<Semaphore>,
     checkpoint_cpu: Arc<Semaphore>,
-    resident_space: Arc<Semaphore>,
-    resident_bases: Arc<Semaphore>,
+    resident_space: Arc<crate::resources::Pool>,
+    resident_bases: Arc<crate::resources::Pool>,
     maintenance_cpu: Arc<Semaphore>,
     observation_slots: Arc<Semaphore>,
-    slots: Arc<Semaphore>,
+    resources: Arc<crate::resources::Ledger>,
+    _completion: crate::resources::Lease,
+    q_workspace: Arc<crate::resources::ReservedPool>,
     cpu: Arc<Semaphore>,
     finalizers: Arc<Semaphore>,
-    bytes: Mutex<u64>,
     failed: AtomicBool,
     scheduler: Arc<indexing::Scheduler>,
     health_changed: watch::Sender<u64>,
@@ -93,7 +95,7 @@ impl WriteService {
         config: &KivoConfig,
         operation_ids: Arc<dyn operation_id::OperationIds>,
     ) -> Result<Arc<Self>, EngineError> {
-        crate::common::config::MaintenanceLimits::derive(
+        let maintenance = crate::common::config::MaintenanceLimits::derive(
             &config.write,
             &config.checkpoint,
             &config.dynamic,
@@ -105,7 +107,56 @@ impl WriteService {
             return Err(input::invalid("write group exceeds WAL limits"));
         }
         let clock = WriteClock::default();
+        let handoff_floor = config
+            .write
+            .index_retained_global_bytes
+            .checked_add(config.write.index_handoff_bytes)
+            .and_then(|v| v.checked_add((config.wal.max_open_logs as u64).checked_mul(64 << 10)?))
+            .ok_or_else(|| input::invalid("handoff capacity overflow"))?;
+        if config.write.index_handoff_pool_bytes < handoff_floor {
+            return Err(input::invalid(
+                "handoff pool must cover retained generations, roots and one install",
+            ));
+        }
+        let resources = Arc::new(crate::resources::Ledger::default());
+        let q_workspace = config
+            .write
+            .index_workspace_bytes
+            .checked_mul(config.write.index_workers as u64)
+            .ok_or_else(|| input::invalid("Q workspace overflow"))?;
+        let handoff_workspace = config
+            .write
+            .index_workspace_bytes
+            .checked_mul(config.checkpoint.workers as u64)
+            .ok_or_else(|| input::invalid("handoff workspace overflow"))?;
+        let mut completion = resources.reserve(
+            &mut resources.lock(),
+            vec![
+                crate::resources::Claim::global("Q workspace", q_workspace, q_workspace),
+                crate::resources::Claim::global(
+                    "checkpoint workspace",
+                    maintenance.checkpoint_workspace_bytes * config.checkpoint.workers as u64,
+                    maintenance.checkpoint_workspace_bytes * config.checkpoint.workers as u64,
+                ),
+                crate::resources::Claim::global(
+                    "checkpoint temporary files",
+                    maintenance.total_temp_bytes,
+                    maintenance.total_temp_bytes,
+                ),
+                crate::resources::Claim::global(
+                    "handoff workspace",
+                    handoff_workspace,
+                    handoff_workspace,
+                ),
+            ],
+            "service completion capacity",
+        )?;
         Ok(Arc::new(Self {
+            q_workspace: crate::resources::ReservedPool::new(
+                completion.take("Q workspace"),
+                "Q workspace",
+            ),
+            _completion: completion,
             operation_ids,
             config: config.clone(),
             admission: PutAdmission::with_clock(&config.write, clock.clone())
@@ -114,21 +165,27 @@ impl WriteService {
             clock,
             checkpoint_space: Arc::new(Semaphore::new(config.checkpoint.workers)),
             checkpoint_cpu: Arc::new(Semaphore::new(config.checkpoint.workers)),
-            resident_bases: Arc::new(Semaphore::new(
-                (config.checkpoint.resident_bytes / config.checkpoint.memory_bytes - 1) as usize,
+            resident_bases: Arc::new(crate::resources::Pool::new(
+                resources.clone(),
+                "resident histories",
+                config.checkpoint.resident_bytes / config.checkpoint.memory_bytes - 1,
             )),
             maintenance_cpu: Arc::new(Semaphore::new(config.checkpoint.workers)),
             observation_slots: Arc::new(Semaphore::new(config.checkpoint.workers)),
-            resident_space: Arc::new(Semaphore::new(config.checkpoint.resident_bytes as usize)),
-            slots: Arc::new(Semaphore::new(config.write.queue_capacity)),
+            resident_space: Arc::new(crate::resources::Pool::new(
+                resources.clone(),
+                "resident base",
+                config.checkpoint.resident_bytes,
+            )),
+            resources: resources.clone(),
             cpu: Arc::new(Semaphore::new(config.write.prepare_workers)),
             finalizers: Arc::new(Semaphore::new(config.write.commit_workers)),
-            bytes: Mutex::new(0),
             failed: AtomicBool::new(false),
             scheduler: Arc::new(indexing::Scheduler::default()),
             health_changed: indexing::channel(),
             store: store.clone(),
-            wal: WalExecutor::new(store, &config.write).map_err(wal_rejected)?,
+            wal: WalExecutor::with_resources(store, &config.write, resources)
+                .map_err(wal_rejected)?,
         }))
     }
 }
@@ -143,6 +200,7 @@ struct Gate {
     pending_bytes: u64,
 }
 struct Table {
+    file_writers: Mutex<Vec<Arc<crate::storage::analytics::file_write::Registry>>>,
     definition: Arc<TableDef>,
     backlog: Mutex<backlog::State>,
     readers: Arc<std::sync::atomic::AtomicUsize>,
@@ -157,6 +215,7 @@ struct Table {
     timer_done: watch::Sender<bool>,
     index_scheduled: AtomicBool,
     index_stopped: AtomicBool,
+    pk_source: Mutex<Arc<dyn crate::index::base::PkSnapshot>>,
     index_idle: watch::Sender<bool>,
     index_changed: watch::Sender<u64>,
     index_notifications: std::sync::atomic::AtomicU64,
@@ -185,8 +244,12 @@ impl WriteTable {
         let pin = runs
             .pin(definition.identity().clone(), 0, 0)
             .expect("empty private pin");
-        let indexes = indexing::State::new(definition.clone(), pin);
+        let history_format = crate::storage::analytics::HistoryFormat::from_definition(&definition)
+            .expect("TableDef construction validates immutable history control")
+            .map(Arc::new);
+        let indexes = indexing::State::new(definition.clone(), pin, history_format);
         let inner = Arc::new(Table {
+            file_writers: Mutex::new(Vec::new()),
             backlog: Mutex::new(backlog::State::default()),
             readers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             definition,
@@ -210,6 +273,7 @@ impl WriteTable {
             timer_done: watch::channel(true).0,
             index_scheduled: AtomicBool::new(false),
             index_stopped: AtomicBool::new(false),
+            pk_source: Mutex::new(Arc::new(crate::index::base::UnavailablePkSnapshot)),
             index_idle: watch::channel(true).0,
             index_changed: indexing::channel(),
             index_notifications: indexing::counter(),
@@ -274,6 +338,15 @@ impl WriteTable {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .closed = true;
+        for owner in self
+            .inner
+            .file_writers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            owner.seal();
+        }
     }
 
     /// Exact immutable table/history identity; names cannot rebind this handle.
@@ -344,7 +417,11 @@ impl WriteTable {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             (
-                p.2.sample.clone(),
+                {
+                    let mut sample = p.2.sample.clone();
+                    sample.retry = p.2.retry.snapshot();
+                    sample
+                },
                 p.0.pin(self.identity().clone(), p.2.view.queryable, p.0.ingested)
                     .expect("publication bounds"),
             )
@@ -405,15 +482,80 @@ impl WriteTable {
                 reason: "recovered schema mismatch".into(),
             });
         }
+        let config = &self.inner.service.config;
+        if record.revision > config.checkpoint.max_result_records as u64 {
+            return Err(EngineError::CheckpointCapacity {
+                resource: "result records",
+                required: record.revision,
+                limit: config.checkpoint.max_result_records as u64,
+            });
+        }
+        let (raw, state, workspace) = match &record.body {
+            crate::wal::RecordBody::Data {
+                payload: Some(batch),
+                mutations,
+                ..
+            } => {
+                let raw = input::input_bytes(batch)
+                    .saturating_add(2048)
+                    .saturating_add(
+                        mutations
+                            .iter()
+                            .map(|m| m.primary_key.capacity() as u64 + 128)
+                            .sum::<u64>(),
+                    );
+                let (state, scratch) = input::index_cost(
+                    &self.inner.definition,
+                    batch,
+                    config.write.index_retained_bytes,
+                )?;
+                (raw, state, scratch.saturating_add(raw))
+            }
+            _ => (2048, 4096, 4096),
+        };
+        if workspace > config.write.index_workspace_bytes {
+            return Err(EngineError::ResourceExhausted {
+                resource: "replay Q workspace",
+            });
+        }
+        let mut lease = self.inner.service.resources.reserve(
+            &mut self.inner.service.resources.lock(),
+            vec![
+                crate::resources::Claim::history(
+                    "raw retained",
+                    self.identity(),
+                    raw,
+                    config.write.retained_bytes,
+                ),
+                crate::resources::Claim::history(
+                    "Q retained",
+                    self.identity(),
+                    state,
+                    config.write.index_retained_bytes,
+                ),
+                crate::resources::Claim::global(
+                    "Q retained",
+                    state,
+                    config.write.index_retained_global_bytes,
+                ),
+            ],
+            "replay",
+        )?;
+        let reservation = runs::RevisionReservation {
+            raw: Some(lease.take("raw retained")),
+            q: Some(Arc::new(lease.take("Q retained"))),
+            workspace,
+        };
         self.inner
             .publication
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .0
-            .append(
+            .append_reserved(
                 self.identity(),
                 record,
                 self.inner.service.config.write.retained_bytes,
+                reservation,
             )
     }
 
@@ -482,10 +624,11 @@ struct Accepted {
     table: Arc<Table>,
     operation: OnceLock<OperationId>,
     completion: watch::Sender<Option<Result<CommitResult, EngineError>>>,
-    _slot: OwnedSemaphorePermit,
-    bytes: u64,
+    lease: Mutex<crate::resources::Lease>,
+    bytes: AtomicU64,
+    q_workspace: AtomicU64,
     accepted: Instant,
-    wal_started: AtomicBool,
+    wal_started: Arc<AtomicBool>,
 }
 impl Accepted {
     fn operation(&self) -> &OperationId {
@@ -493,6 +636,33 @@ impl Accepted {
         self.operation
             .get()
             .expect("Accepted ID initialized before dispatch")
+    }
+
+    fn tighten(&self, bytes: u64) -> Result<(), EngineError> {
+        let old = self.bytes.load(Ordering::Acquire);
+        if bytes > old {
+            return Err(EngineError::ReservationRejected(Arc::new(
+                ResourceRejection {
+                    dimension: "prepare model bound",
+                    history: Some(self.table.definition.identity().clone()),
+                    required: bytes,
+                    available: old,
+                    limit: old,
+                    phase: "prepare",
+                },
+            )));
+        }
+        self.lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resize("accepted bytes", bytes, "prepare")?;
+        self.bytes.store(bytes, Ordering::Release);
+        self.table
+            .gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_bytes -= old - bytes;
+        Ok(())
     }
 
     fn finish(&self, result: Result<CommitResult, EngineError>) {
@@ -519,75 +689,130 @@ impl Drop for Accepted {
             gate.pending.remove(operation);
         }
         gate.accepted -= 1;
-        gate.pending_bytes -= self.bytes;
+        gate.pending_bytes -= self.bytes.load(Ordering::Acquire);
         drop(gate);
-        *self
-            .table
-            .service
-            .bytes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) -= self.bytes;
         self.table.drained.notify_one();
     }
 }
 impl Writer for WriteTable {
     fn submit_put(&self, input: Put) -> Result<PutTicket, EngineError> {
+        let shape = input::shape(&input.records)?;
+        let key_fields = self
+            .inner
+            .definition
+            .keys()
+            .iter()
+            .map(|k| k.fields.len() as u64)
+            .sum::<u64>();
+        let bytes = shape.reservation(
+            self.inner.definition.value_mode() == crate::common::schema::ValueMode::Dynamic,
+            key_fields,
+            self.inner.service.config.wal.max_record_bytes,
+        );
+        let fields = self
+            .inner
+            .definition
+            .keys()
+            .iter()
+            .flat_map(|k| k.fields.iter())
+            .collect::<std::collections::BTreeSet<_>>();
+        let path_depth = fields.iter().map(|p| p.0.len() as u64).max().unwrap_or(1);
+        let key_bound = shape
+            .expanded
+            .saturating_mul(key_fields + 3)
+            .saturating_mul(2)
+            .saturating_add(
+                (input.records.num_rows() as u64)
+                    .saturating_mul(key_fields + 3)
+                    .saturating_mul(128),
+            );
+        let (q_state, q_work) = crate::common::config::index_revision_cost(
+            input.records.num_rows() as u64,
+            key_bound,
+            fields.len() as u64,
+            self.inner.definition.keys().len() as u64,
+            path_depth,
+            self.inner.service.config.write.index_retained_bytes,
+        );
+        let q_work = q_work.saturating_add(bytes);
+        if q_work > self.inner.service.config.write.index_workspace_bytes {
+            return Err(EngineError::ReservationRejected(Arc::new(
+                ResourceRejection {
+                    dimension: "Q workspace",
+                    history: Some(self.identity().clone()),
+                    required: q_work,
+                    available: self.inner.service.config.write.index_workspace_bytes,
+                    limit: self.inner.service.config.write.index_workspace_bytes,
+                    phase: "submit",
+                },
+            )));
+        }
+        let mut resources = self.inner.service.resources.lock();
         let mut gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
         check_available(&self.inner, &gate)?;
         if input.records.num_rows() == 0 {
             return Err(input::invalid("empty Put batch"));
         }
         self.inner.service.admission.check()?;
-        let slot = self
-            .inner
-            .service
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| EngineError::ResourceExhausted {
-                resource: "accepted requests",
-            })?;
-        let bytes = input::input_bytes(&input.records)
-            .saturating_mul(2)
-            .saturating_add(self.inner.service.config.dynamic.max_output_bytes as u64)
-            .saturating_add(
-                self.inner
-                    .service
-                    .config
-                    .wal
-                    .max_record_bytes
-                    .saturating_mul(2),
-            );
-        let bytes = bytes
-            .saturating_add((input.records.num_rows() as u64).saturating_mul(128))
-            .saturating_add(1024);
         backlog::admit(self, &gate, bytes)?;
-        let mut reserved = self
+        let ingested = self
             .inner
-            .service
-            .bytes
+            .publication
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if reserved.saturating_add(bytes) > self.inner.service.config.write.accepted_bytes {
-            return Err(EngineError::ResourceExhausted {
-                resource: "accepted bytes",
-            });
-        }
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .ingested;
+        let coverage = (self.inner.service.config.checkpoint.max_result_records as u64)
+            .saturating_sub(ingested);
+        let lease = self.inner.service.resources.reserve(
+            &mut resources,
+            vec![
+                crate::resources::Claim::global(
+                    "accepted requests",
+                    1,
+                    self.inner.service.config.write.queue_capacity as u64,
+                ),
+                crate::resources::Claim::global(
+                    "accepted bytes",
+                    bytes,
+                    self.inner.service.config.write.accepted_bytes,
+                ),
+                crate::resources::Claim::history("revision coverage", self.identity(), 1, coverage),
+                crate::resources::Claim::history(
+                    "raw retained",
+                    self.identity(),
+                    bytes,
+                    self.inner.service.config.write.retained_bytes,
+                ),
+                crate::resources::Claim::global(
+                    "Q retained",
+                    q_state,
+                    self.inner.service.config.write.index_retained_global_bytes,
+                ),
+                crate::resources::Claim::history(
+                    "Q retained",
+                    self.identity(),
+                    q_state,
+                    self.inner.service.config.write.index_retained_bytes,
+                ),
+            ],
+            "submit",
+        )?;
         let (completion, receiver) = watch::channel(None);
-        *reserved += bytes;
-        drop(reserved);
         gate.accepted += 1;
         gate.pending_bytes += bytes;
         let accepted = Arc::new(Accepted {
             table: self.inner.clone(),
             operation: OnceLock::new(),
             completion,
-            _slot: slot,
-            bytes,
+            lease: Mutex::new(lease),
+            bytes: AtomicU64::new(bytes),
+            q_workspace: AtomicU64::new(q_work),
             accepted: Instant::now(),
-            wal_started: AtomicBool::new(false),
+            wal_started: Arc::new(AtomicBool::new(false)),
         });
         drop(gate);
+        drop(resources);
         let operation = match self.inner.service.operation_ids.generate() {
             Ok(operation) => operation,
             Err(error) => {
@@ -883,6 +1108,17 @@ impl ServiceLifecycle for WriteTable {
                         }
                     }
                 }
+                let owners: Vec<_> = table
+                    .file_writers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let mut file_failures = Vec::new();
+                for owner in owners {
+                    if let Err(error) = owner.close().await {
+                        file_failures.push(error);
+                    }
+                }
                 let cleanup_failure = checkpointing::cleanup(&table).await.err();
                 let checkpoint_failure = table
                     .checkpoint
@@ -904,6 +1140,7 @@ impl ServiceLifecycle for WriteTable {
                             .chain(checkpoint_failure)
                             .chain(cleanup_failure)
                             .chain(maintenance_failure)
+                            .chain(file_failures)
                             .collect()
                     } else {
                         index_failure
@@ -911,6 +1148,7 @@ impl ServiceLifecycle for WriteTable {
                             .chain(checkpoint_failure)
                             .chain(cleanup_failure)
                             .chain(maintenance_failure)
+                            .chain(file_failures)
                             .collect()
                     },
                     ..CloseReport::default()
@@ -932,6 +1170,8 @@ mod tests;
 
 #[cfg(test)]
 mod index_tests;
+#[cfg(test)]
+mod resource_tests;
 
 #[cfg(test)]
 mod checkpoint_tests;
@@ -998,12 +1238,13 @@ impl WriteTable {
             let pin = runs
                 .pin(self.identity().clone(), 0, 0)
                 .expect("empty detached state");
+            let history_format = p.2.view.history_format.clone();
             std::mem::replace(
                 &mut *p,
                 (
                     runs,
                     WriteSample::default(),
-                    indexing::State::new(self.inner.definition.clone(), pin),
+                    indexing::State::new(self.inner.definition.clone(), pin, history_format),
                 ),
             )
         };
@@ -1016,3 +1257,6 @@ mod delivery_tests;
 
 #[cfg(test)]
 mod wal_concurrency_tests;
+
+#[cfg(test)]
+mod analytics_tests;

@@ -56,6 +56,45 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch) {
             )
             .map_err(wal_rejected)?;
             let size_hint = payload.size_hint().map_err(wal_rejected)?;
+            let cost = input::input_bytes(&batch)
+                .saturating_mul(2)
+                .saturating_add(payload.retained_bytes())
+                .saturating_add(
+                    mutations
+                        .iter()
+                        .map(|m| m.primary_key.capacity() as u64 + 128)
+                        .sum::<u64>(),
+                )
+                .saturating_add(size_hint.saturating_add(20).saturating_mul(3))
+                .saturating_add(4096);
+            owner.tighten(cost)?;
+            let raw_cost = input::input_bytes(&batch)
+                .saturating_add(
+                    mutations
+                        .iter()
+                        .map(|m| m.primary_key.capacity() as u64 + 128)
+                        .sum::<u64>(),
+                )
+                .saturating_add(2048);
+            let (state, scratch) = input::index_cost(
+                &owner.table.definition,
+                &batch,
+                owner.table.service.config.write.index_retained_bytes,
+            )?;
+            let scratch = scratch.saturating_add(raw_cost);
+            let mut lease = owner.lease.lock().unwrap_or_else(|e| e.into_inner());
+            if raw_cost > lease.amount("raw retained") {
+                return Err(input::invalid("raw reservation model bound exceeded"));
+            }
+            lease.resize("raw retained", raw_cost, "prepare")?;
+            if state > lease.amount("Q retained")
+                || scratch > owner.q_workspace.load(Ordering::Acquire)
+            {
+                return Err(input::invalid("Q reservation model bound exceeded"));
+            }
+            lease.resize("Q retained", state, "encoded keys")?;
+            owner.q_workspace.store(scratch, Ordering::Release);
+            drop(lease);
             sample.ipc = now.elapsed();
             Ok::<_, EngineError>(Prepared {
                 accepted: owner,
@@ -80,10 +119,12 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch) {
                     .clone();
                 match sender {
                     Some(sender) => {
-                        if sender.try_send(prepared).is_err() {
-                            accepted.finish(Err(EngineError::ResourceExhausted {
-                                resource: "table prepared queue",
-                            }));
+                        // The service owns this wait. Accepted keeps both the
+                        // slot and byte reservation; the CPU permit was released
+                        // by the completed blocking task. Close drains Accepted
+                        // before closing this sender.
+                        if sender.send(prepared).await.is_err() {
+                            accepted.finish(Err(EngineError::Closed));
                         }
                     }
                     None => accepted.finish(Err(EngineError::Closed)),
@@ -185,12 +226,26 @@ fn decide(
         // Persistent roots are staged privately. No fallible construction remains
         // on the successful WAL-to-I publication path.
         let mut next = publication.clone();
-        if let Err(e) = next.append(table.definition.identity(), record, retained_budget) {
+        let reservation = {
+            let mut lease = p.accepted.lease.lock().unwrap_or_else(|e| e.into_inner());
+            super::runs::RevisionReservation {
+                raw: Some(lease.take("raw retained")),
+                q: Some(Arc::new(lease.take("Q retained"))),
+                workspace: p.accepted.q_workspace.load(Ordering::Acquire),
+            }
+        };
+        if let Err(e) = next.append_reserved(
+            table.definition.identity(),
+            record,
+            retained_budget,
+            reservation,
+        ) {
             p.accepted.finish(Err(e));
             continue;
         }
         if table.service.config.backlog.enabled
-            && next.bytes.saturating_sub(publication.bytes) > p.accepted.bytes
+            && next.bytes.saturating_sub(publication.bytes)
+                > p.accepted.bytes.load(Ordering::Acquire)
         {
             p.accepted.finish(Err(EngineError::Backlog {
                 reason: "prepared record exceeds reserved completion headroom",
@@ -314,10 +369,17 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Prepared
         }
         let first = decision.results[0].original.revision;
         let last = decision.publication.ingested;
-        for p in &decision.selected {
-            p.accepted.wal_started.store(true, Ordering::Release);
-        }
-        let outcome = match table.service.wal.submit_encoded(decision.encoded) {
+        let started: Vec<_> = decision
+            .selected
+            .iter()
+            .map(|p| p.accepted.wal_started.clone())
+            .collect();
+        let outcome = match table
+            .service
+            .wal
+            .submit_encoded(decision.encoded, &started)
+            .await
+        {
             Ok(ticket) => ticket.wait().await,
             Err(e) => Err(ExecutionError::Append(AppendError::Rejected {
                 source: Box::new(e),

@@ -11,7 +11,7 @@ use std::future::Future;
 
 use arrow_array::RecordBatch;
 
-pub use self::error::{EngineError, RemotePhase, RetryClass, UnknownCause};
+pub use self::error::{EngineError, RemotePhase, ResourceRejection, RetryClass, UnknownCause};
 pub use self::ticket::PutTicket;
 pub use self::tracking::{
     CheckpointPhase, CheckpointTracker, CloseReport, HealthSnapshot, OperationResolution,

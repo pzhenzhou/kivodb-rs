@@ -45,8 +45,8 @@ fn maximum(field: &Field, rows: usize, shape: PageShape) -> ArrayRef {
             None,
         )),
         D::List(child) => {
-            let count = if field.name() == "file_refs" {
-                shape.file_refs
+            let count = if field.name() == "file_keys" {
+                shape.file_keys
             } else {
                 shape.selection_items
             } as usize;
@@ -111,7 +111,7 @@ fn maximum_references_and_four_children_fit_derived_tuple_limit() {
             let schema = page_schema(&binding(directory, level)).unwrap();
             let shape = PageShape {
                 rows,
-                file_refs: refs,
+                file_keys: refs,
                 key_bytes: derived.max_key_bytes as u64,
                 selection_items: 0,
             };
@@ -157,7 +157,7 @@ fn frozen_pack_authenticates_footer_and_single_page_without_reading_others() {
         schema.clone(),
         PageShape {
             rows: 2,
-            file_refs: 0,
+            file_keys: 0,
             key_bytes: 256,
             selection_items: 0,
         },
@@ -202,7 +202,7 @@ fn frozen_pack_authenticates_footer_and_single_page_without_reading_others() {
         page_schema(&binding(DirectoryKind::Revision, 0)).unwrap(),
         PageShape {
             rows: 1,
-            file_refs: 0,
+            file_keys: 0,
             key_bytes: 256,
             selection_items: 0,
         },
@@ -216,7 +216,7 @@ fn ipc_alignment_and_bound_overflow_are_checked() {
         let schema = page_schema(&binding(DirectoryKind::Primary, 0)).unwrap();
         let shape = PageShape {
             rows: 1,
-            file_refs: 1,
+            file_keys: 1,
             key_bytes: width,
             selection_items: 0,
         };
@@ -236,7 +236,7 @@ fn ipc_alignment_and_bound_overflow_are_checked() {
             &result_schema(),
             PageShape {
                 rows: u64::MAX,
-                file_refs: 0,
+                file_keys: 0,
                 key_bytes: 1,
                 selection_items: 0
             }
@@ -250,7 +250,7 @@ fn valid_digest_does_not_authorize_malformed_offsets_or_allocations() {
     let schema = page_schema(&binding(DirectoryKind::Primary, 0)).unwrap();
     let shape = PageShape {
         rows: 1,
-        file_refs: 1,
+        file_keys: 1,
         key_bytes: 17,
         selection_items: 0,
     };
@@ -320,7 +320,7 @@ fn valid_utf8_buffer_cannot_hide_invalid_element_boundaries() {
         .to_vec();
     let shape = PageShape {
         rows: 2,
-        file_refs: 0,
+        file_keys: 0,
         key_bytes: 0,
         selection_items: 0,
     };
@@ -362,7 +362,7 @@ fn actual_pack_sections_fit_independently_reserved_caps() {
     let schema = page_schema(&binding(DirectoryKind::Primary, 1)).unwrap();
     let shape = PageShape {
         rows: 4,
-        file_refs: 0,
+        file_keys: 0,
         key_bytes: 64,
         selection_items: 0,
     };
@@ -749,7 +749,7 @@ fn parent_ipc_freezes_final_child_pack_identity_and_child_minimum_separators() {
         let key = vec![i];
         let shape = PageShape {
             rows: 1,
-            file_refs: 0,
+            file_keys: 0,
             key_bytes: 1,
             selection_items: 0,
         };
@@ -832,37 +832,32 @@ fn parent_ipc_freezes_final_child_pack_identity_and_child_minimum_separators() {
 }
 
 #[test]
-fn primary_leaf_ipc_shares_one_file_table_and_keeps_tombstone_location_null() {
+fn primary_leaf_ipc_shares_one_file_key_table_and_has_nonnull_locations() {
     use arrow_array::Array;
     use arrow_buffer::NullBuffer;
     let schema = page_schema(&binding(DirectoryKind::Primary, 0)).unwrap();
     let shape = PageShape {
         rows: 3,
-        file_refs: 1,
+        file_keys: 1,
         key_bytes: 8,
         selection_items: 0,
     };
     let mut columns = batch(schema.clone(), shape).columns().to_vec();
     columns[0] = Arc::new(BinaryArray::from_iter_values([b"a", b"b", b"c"]));
-    columns[2] = Arc::new(UInt8Array::from(vec![
-        PrimaryKind::Live as u8,
-        PrimaryKind::Live as u8,
-        PrimaryKind::Tombstone as u8,
-    ]));
-    let D::Struct(location) = schema.field(3).data_type() else {
+    let D::Struct(location) = schema.field(2).data_type() else {
         panic!()
     };
-    columns[3] = Arc::new(StructArray::new(
+    columns[2] = Arc::new(StructArray::new(
         location.clone(),
         vec![
             Arc::new(UInt32Array::from(vec![0, 0, 0])),
             Arc::new(UInt64Array::from(vec![0, 1, 0])),
         ],
-        Some(NullBuffer::from(vec![true, true, false])),
+        None,
     ));
-    let table = columns[4].as_any().downcast_ref::<ListArray>().unwrap();
-    columns[4] = Arc::new(ListArray::new(
-        match schema.field(4).data_type() {
+    let table = columns[3].as_any().downcast_ref::<ListArray>().unwrap();
+    columns[3] = Arc::new(ListArray::new(
+        match schema.field(3).data_type() {
             D::List(child) => child.clone(),
             _ => panic!(),
         },
@@ -879,14 +874,14 @@ fn primary_leaf_ipc_shares_one_file_table_and_keeps_tombstone_location_null() {
         .unwrap();
     assert_eq!(input, output);
     let table = output
-        .column(4)
+        .column(3)
         .as_any()
         .downcast_ref::<ListArray>()
         .unwrap();
     assert_eq!(table.value_length(0), 1);
     assert!(table.is_null(1) && table.is_null(2));
     let locations = output
-        .column(3)
+        .column(2)
         .as_any()
         .downcast_ref::<StructArray>()
         .unwrap();
@@ -902,7 +897,7 @@ fn primary_leaf_ipc_shares_one_file_table_and_keeps_tombstone_location_null() {
         .unwrap();
     assert_eq!((refs.value(0), refs.value(1)), (0, 0));
     assert_eq!((ordinals.value(0), ordinals.value(1)), (0, 1));
-    assert!(locations.is_null(2));
+    assert_eq!(locations.null_count(), 0);
     // The descriptor uses the separate maximum-allocation fixture. This case
     // verifies table placement and locations, not remote descriptor existence.
 }

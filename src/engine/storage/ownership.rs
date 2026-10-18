@@ -13,13 +13,23 @@ use tokio::sync::OwnedSemaphorePermit;
 /// A single debt charge follows every shared buffer owner. Retirement is idempotent.
 #[derive(Debug)]
 pub(crate) struct Retention {
+    _lease: Option<Arc<crate::resources::Lease>>,
     _permit: Option<Arc<OwnedSemaphorePermit>>,
     debt: Mutex<Option<(Arc<AtomicU64>, u64)>>,
 }
 impl Retention {
     pub(crate) fn new(permit: Option<Arc<OwnedSemaphorePermit>>) -> Self {
         Self {
+            _lease: None,
             _permit: permit,
+            debt: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn leased(lease: Arc<crate::resources::Lease>) -> Self {
+        Self {
+            _lease: Some(lease),
+            _permit: None,
             debt: Mutex::new(None),
         }
     }

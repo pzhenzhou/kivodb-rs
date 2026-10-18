@@ -380,7 +380,7 @@ fn finish(table: &Arc<Table>, result: Result<RevisionToken, EngineError>) {
     }
     table.index_changed.send_modify(|n| *n = n.wrapping_add(1));
 }
-fn base_admission(table: &Table) -> Result<Arc<tokio::sync::OwnedSemaphorePermit>, EngineError> {
+fn base_admission(table: &Table) -> Result<Arc<crate::resources::Lease>, EngineError> {
     let current = table
         .publication
         .lock()
@@ -398,9 +398,6 @@ fn base_admission(table: &Table) -> Result<Arc<tokio::sync::OwnedSemaphorePermit
         .clone()
         .try_acquire_owned()
         .map(Arc::new)
-        .map_err(|_| EngineError::ResourceExhausted {
-            resource: "checkpoint resident base admission",
-        })
 }
 
 async fn start(
@@ -436,10 +433,7 @@ async fn start(
             .service
             .resident_space
             .clone()
-            .try_acquire_many_owned(c.memory_bytes as u32)
-            .map_err(|_| EngineError::ResourceExhausted {
-                resource: "checkpoint resident ownership",
-            })?,
+            .try_acquire_many_owned(c.memory_bytes as u32)?,
     );
     let prefix = format!(
         "rust-v1/tables/{}/{}/artifacts/{}",
@@ -546,6 +540,15 @@ async fn start(
     })
     .await
     .map_err(error)??;
+    let handoff = table.service.resources.reserve(
+        &mut table.service.resources.lock(),
+        vec![crate::resources::Claim::global(
+            "index handoff",
+            table.service.config.write.index_handoff_bytes,
+            table.service.config.write.index_handoff_pool_bytes,
+        )],
+        "before Q pause",
+    )?;
     let pause = crate::common::identity::fresh_id();
     let (previous, old) = {
         let mut p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
@@ -566,7 +569,15 @@ async fn start(
         .unwrap_or_else(|e| e.into_inner())
         .paused_at = Some(std::time::Instant::now());
     hook(table, CheckpointPhase::PrepareInstall).await;
-    let result = prepare(table, previous, Arc::new(base), manifest_id, &pause).await;
+    let result = prepare(
+        table,
+        previous,
+        Arc::new(base),
+        manifest_id,
+        &pause,
+        handoff,
+    )
+    .await;
     let prepared = match result {
         Ok(view) => view,
         Err(e) => {
@@ -622,6 +633,7 @@ async fn prepare(
     base: Arc<checkpoint::BaseState>,
     manifest: ObjectIdentity,
     pause: &str,
+    handoff: crate::resources::Lease,
 ) -> Result<Arc<ReadView>, EngineError> {
     let mut idle = table.index_idle.subscribe();
     while !*idle.borrow_and_update() {
@@ -639,13 +651,7 @@ async fn prepare(
         )?
     };
     let permit = cpu(table).await?;
-    let mut config = table.service.config.write.clone();
-    config.index_workspace_bytes = table
-        .service
-        .config
-        .checkpoint
-        .memory_bytes
-        .saturating_sub(base.bytes);
+    let config = table.service.config.write.clone();
     let definition = table.definition.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -661,7 +667,10 @@ async fn prepare(
             through = built.through;
             roots = built.roots;
         }
+        roots.adopt_handoff(handoff)?;
         Ok(Arc::new(ReadView {
+            history_format: previous.history_format.clone(),
+            directories: previous.directories.clone(),
             reader: None,
             schema: previous.schema.clone(),
             base: Some(manifest),
@@ -1102,10 +1111,7 @@ impl WriteTable {
                 .service
                 .resident_space
                 .clone()
-                .try_acquire_many_owned(c.memory_bytes as u32)
-                .map_err(|_| EngineError::ResourceExhausted {
-                    resource: "checkpoint recovery resident ownership",
-                })?,
+                .try_acquire_many_owned(c.memory_bytes as u32)?,
         );
         let space = self
             .inner
@@ -1264,6 +1270,14 @@ impl WriteTable {
         &self,
         base: Arc<checkpoint::BaseState>,
     ) -> Result<(), EngineError> {
+        // Startup owns this inactive history. Construct charged results outside
+        // the publication lock, then install the complete private store.
+        let mut restored = super::RunStore::default();
+        restored.restore_results(
+            &base,
+            self.inner.service.config.write.retained_bytes,
+            &self.inner.service.resources,
+        )?;
         let mut p = self
             .inner
             .publication
@@ -1274,8 +1288,10 @@ impl WriteTable {
                 "baseline must precede private WAL replay",
             ));
         }
-        p.0.restore_results(&base, self.inner.service.config.write.retained_bytes)?;
+        p.0 = restored;
         let view = Arc::new(ReadView {
+            history_format: p.2.view.history_format.clone(),
+            directories: p.2.view.directories.clone(),
             reader: None,
             schema: self.inner.definition.clone(),
             base: p.2.view.base.clone(),

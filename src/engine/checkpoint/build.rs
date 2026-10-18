@@ -283,6 +283,11 @@ pub(crate) fn build(
         permit: Some(permit),
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if view.history_format().is_some() {
+            return Err(EngineError::Unsupported {
+                operation: "analytics incremental checkpoint",
+            });
+        }
         if c.base_bloom {
             return Err(EngineError::Unsupported {
                 operation: "checkpoint Bloom",

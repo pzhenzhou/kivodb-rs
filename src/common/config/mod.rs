@@ -7,13 +7,15 @@ mod analytics;
 mod analytics_io;
 pub use analytics::{AnalyticsFormatLimits, ArtifactCaps, MAX_ANALYTICS_DATA_DEPTH};
 pub use analytics_io::{
-    ANALYTICS_DATA_MAX_BYTES, AnalyticsIoLimits, INTEGRITY_BLOCK_BYTES, validate_analytics_handoff,
+    ANALYTICS_DATA_MAX_BYTES, AnalyticsIoLimits, INTEGRITY_BLOCK_BYTES, index_node_charge,
+    validate_analytics_handoff,
 };
 
 mod objects;
 mod wal_execution;
 pub use objects::ObjectLimits;
 pub use wal_execution::WalExecutionLimits;
+pub(crate) use wal_execution::encoded_wal_bytes;
 mod dynamic;
 mod kivo_config;
 mod maintenance;
@@ -37,12 +39,18 @@ pub use backlog::BacklogConfig;
 mod tuple_budget;
 pub use tuple_budget::TuplePageBudget;
 
-#[cfg(test)]
 mod flat_encoding;
-#[cfg(test)]
 pub(crate) use flat_encoding::{FlatEncodingBound, FlatWriteLimits};
+mod file_write;
+pub use file_write::FileWriteConfig;
 
 mod pack_budget;
 pub use pack_budget::PackBudget;
 
 mod decimal;
+
+mod write_reservation;
+pub(crate) use write_reservation::{WriteShape, index_revision_cost};
+
+mod tree_build;
+pub use tree_build::TreeBuildConfig;

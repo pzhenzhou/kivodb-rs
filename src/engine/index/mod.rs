@@ -10,4 +10,6 @@ pub use postings::{PostingDirectory, PostingDomain, PostingError, PostingPage};
 mod tests;
 
 pub(crate) mod snapshot;
-pub use snapshot::{FieldRoot, IndexSnapshot, MemPageId, MemRef, OrderedRoot, TailVersion};
+pub use snapshot::{IndexSnapshot, MemPageId, MemRef, TailVersion};
+
+pub mod base;

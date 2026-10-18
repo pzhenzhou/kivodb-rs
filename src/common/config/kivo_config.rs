@@ -28,6 +28,8 @@ pub struct KivoConfig {
     pub write: WriteConfig,
     pub dynamic: super::DynamicLimits,
     pub backlog: super::BacklogConfig,
+    pub analytics_write: super::FileWriteConfig,
+    pub analytics_tree: super::TreeBuildConfig,
 }
 
 impl Default for KivoConfig {
@@ -43,6 +45,8 @@ impl Default for KivoConfig {
             write: WriteConfig::default(),
             dynamic: super::DynamicLimits::default(),
             backlog: super::BacklogConfig::default(),
+            analytics_write: super::FileWriteConfig::default(),
+            analytics_tree: super::TreeBuildConfig::default(),
         }
     }
 }
@@ -139,6 +143,8 @@ impl KivoConfig {
         self.wal.validate()?;
         self.write.validate()?;
         self.backlog.validate()?;
+        self.analytics_write.validate()?;
+        self.analytics_tree.validate()?;
         self.dynamic.validate()?;
         super::WalExecutionLimits::derive(&self.wal, &self.write)?;
         ensure(
@@ -585,6 +591,12 @@ pub struct WriteConfig {
     pub wal_workers: usize,
     pub index_workers: usize,
     pub index_workspace_bytes: u64,
+    /// Per-history retained nodes, including accepted work and old views.
+    pub index_retained_bytes: u64,
+    pub index_retained_global_bytes: u64,
+    /// Independent survivor state and root reserve. Old pins retain this lease.
+    pub index_handoff_bytes: u64,
+    pub index_handoff_pool_bytes: u64,
     pub index_max_revisions: usize,
     pub index_max_input_bytes: u64,
     #[serde(with = "humantime_serde")]
@@ -610,6 +622,10 @@ impl Default for WriteConfig {
             wal_workers: 2,
             index_workers: 1,
             index_workspace_bytes: 64 << 20,
+            index_retained_bytes: 1 << 30,
+            index_retained_global_bytes: 2 << 30,
+            index_handoff_bytes: (1 << 30) + (64 << 10),
+            index_handoff_pool_bytes: (4 << 30) + (128 << 10),
             index_max_revisions: 64,
             index_max_input_bytes: 4 << 20,
             index_cpu_budget: Duration::from_millis(5),
@@ -638,6 +654,19 @@ impl WriteConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        super::validate_analytics_handoff(
+            self.index_retained_bytes,
+            64 << 10,
+            self.index_handoff_bytes,
+        )?;
+        ensure(
+            self.index_retained_global_bytes >= self.index_retained_bytes
+                && self
+                    .index_retained_global_bytes
+                    .checked_add(self.index_handoff_bytes)
+                    .is_some_and(|required| self.index_handoff_pool_bytes >= required),
+            "index retained and handoff pools must cover one history",
+        )?;
         self.batch_rate()?;
         for (name, workers) in [
             ("prepare_workers", self.prepare_workers),

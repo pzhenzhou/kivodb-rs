@@ -139,28 +139,15 @@ async fn impossible_result_history_blocks_only_new_work() {
         .into_owned();
     let (_, service, tables) = fixture(&c, &["one"]).await;
     let t = &tables[0];
-    t.put(batch(vec![1])).await.unwrap();
-    let second = t.put(batch(vec![1])).await.unwrap();
-    t.await_queryable(second.revision()).await.unwrap();
-    let accepted = t.submit_put(batch(vec![2])).unwrap();
+    let first = t.put(batch(vec![1])).await.unwrap();
+    t.await_queryable(first.revision()).await.unwrap();
     assert!(matches!(
-        t.request_checkpoint().unwrap().wait().await,
-        Err(EngineError::CheckpointCapacity {
-            resource: "result records",
-            ..
-        })
+        t.submit_put(batch(vec![2])),
+        Err(EngineError::ReservationRejected(e)) if e.dimension == "revision coverage"
     ));
-    let third = accepted.wait().await.unwrap();
-    assert_eq!(third.original.revision, 3);
-    assert!(matches!(
-        t.submit_put(batch(vec![3])),
-        Err(EngineError::CheckpointCapacity { .. })
-    ));
-    assert!(matches!(
-        t.request_checkpoint(),
-        Err(EngineError::CheckpointCapacity { .. })
-    ));
-    assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
+    let ready = t.request_checkpoint().unwrap().wait().await.unwrap();
+    assert_eq!(ready.target.revision, 1);
+    assert_eq!(t.progress().unwrap().ingested().revision, 1);
     close(&service, &tables).await;
 }
 
@@ -615,6 +602,13 @@ async fn checkpoint_splits_bounded_objects_before_assigning_final_positions() {
     c.checkpoint.max_rows = 2048;
     c.checkpoint.rows_per_file = 2048;
     c.checkpoint.max_files = 32;
+    // This codec splitting fixture deliberately uses a 2K-row revision.
+    c.write.index_workspace_bytes = 128 << 20;
+    c.write.maintenance_bytes = 512 << 20;
+    c.write.index_retained_bytes = 4 << 30;
+    c.write.index_retained_global_bytes = 8 << 30;
+    c.write.index_handoff_bytes = (4 << 30) + (64 << 10);
+    c.write.index_handoff_pool_bytes = (16 << 30) + (128 << 10);
     let (_, service, tables) = fixture(&c, &["index_split"]).await;
     let t = &tables[0];
     let ids = (0u64..2048)

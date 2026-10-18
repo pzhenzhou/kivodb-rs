@@ -458,9 +458,7 @@ async fn pre_cas_resident_failure_never_publishes_and_stale_install_blocks() {
         .unwrap();
     assert!(matches!(
         t.publish_checkpoint().unwrap().wait().await,
-        Err(EngineError::ResourceExhausted {
-            resource: "checkpoint resident ownership"
-        })
+        Err(EngineError::ReservationRejected(e)) if e.dimension == "resident base"
     ));
     assert!(memory.attempts.lock().unwrap().is_empty());
     assert_eq!(memory.objects.lock().unwrap().len(), object_count);
@@ -556,7 +554,8 @@ async fn concurrent_first_bases_reserve_handoff_and_slices_keep_byte_leases() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = configured(&dir);
     c.checkpoint.workers = 4;
-    c.write.maintenance_bytes = 256 << 20;
+    c.write.index_handoff_pool_bytes = c.write.index_handoff_bytes * 4;
+    c.write.maintenance_bytes = 512 << 20;
     let (_, service, tables) = fixture(&c, &["a", "b", "c", "d"]).await;
     let mut memories = Vec::new();
     for t in &tables {
@@ -586,9 +585,7 @@ async fn concurrent_first_bases_reserve_handoff_and_slices_keep_byte_leases() {
     let before = memories[3].objects.lock().unwrap().len();
     assert!(matches!(
         tables[3].publish_checkpoint().unwrap().wait().await,
-        Err(EngineError::ResourceExhausted {
-            resource: "checkpoint resident base admission"
-        })
+        Err(EngineError::ReservationRejected(e)) if e.dimension == "resident histories"
     ));
     assert_eq!(memories[3].objects.lock().unwrap().len(), before);
     for t in &tables[..3] {
@@ -638,9 +635,7 @@ async fn concurrent_first_bases_reserve_handoff_and_slices_keep_byte_leases() {
     let before = memories[1].objects.lock().unwrap().len();
     assert!(matches!(
         tables[1].publish_checkpoint().unwrap().wait().await,
-        Err(EngineError::ResourceExhausted {
-            resource: "checkpoint resident ownership"
-        })
+        Err(EngineError::ReservationRejected(e)) if e.dimension == "resident base"
     ));
     assert_eq!(memories[1].objects.lock().unwrap().len(), before);
     assert_eq!(slice.len(), 1);

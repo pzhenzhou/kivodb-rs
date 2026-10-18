@@ -6,6 +6,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Hooks {
     pub fail: AtomicBool,
+    pub error: Mutex<Option<EngineError>>,
     state: Mutex<(bool, usize)>,
     changed: std::sync::Condvar,
     entered: AtomicUsize,
@@ -136,10 +137,7 @@ async fn index_failure_keeps_successful_i_and_close_joins_actual_build() {
     a.inner.index_hooks.release();
     assert!(matches!(
         a.await_queryable(result.revision()).await,
-        Err(EngineError::ComponentFailed {
-            component: "index",
-            ..
-        })
+        Err(EngineError::Corruption { .. })
     ));
     assert_eq!(a.progress().unwrap().ingested().revision, 2);
     assert_eq!(a.progress().unwrap().queryable().revision, 0);
@@ -149,10 +147,7 @@ async fn index_failure_keeps_successful_i_and_close_joins_actual_build() {
     ));
     assert!(matches!(
         a.submit_put(batch(vec![3])),
-        Err(EngineError::ComponentFailed {
-            component: "index",
-            ..
-        })
+        Err(EngineError::Corruption { .. })
     ));
     let b = &tables[1];
     b.inner.index_hooks.hold();
@@ -207,38 +202,24 @@ fn roots_equal(a: &crate::index::IndexSnapshot, b: &crate::index::IndexSnapshot,
             .collect::<Vec<_>>()
     };
     assert_eq!(versions(a), versions(b));
-    for key in def.keys() {
-        let entries = |root: &crate::index::IndexSnapshot| {
-            root.ordered(key.id)
-                .into_iter()
-                .flat_map(|m| m.iter())
-                .map(|(k, v)| (k.clone(), v.stamp, v.location))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(entries(a), entries(b));
-        for field in &key.fields {
-            let pages = |root: &crate::index::IndexSnapshot| {
-                root.field(field)
-                    .into_iter()
-                    .flat_map(|f| f.iter())
-                    .flat_map(|(k, p)| {
-                        p.iter().map(move |(id, page)| {
-                            (
-                                k.clone(),
-                                *id,
-                                page.encode(&crate::common::config::PostingLimits::default())
-                                    .unwrap(),
-                            )
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(pages(a), pages(b));
-        }
-    }
+    let _ = def;
+    let live = |root: &crate::index::IndexSnapshot| {
+        root.live()
+            .iter()
+            .map(|(id, page)| {
+                (
+                    *id,
+                    page.encode(&crate::common::config::PostingLimits::default())
+                        .unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(live(a), live(b));
 }
+
 #[test]
-fn complete_revision_budgets_aliases_postings_and_tombstones() {
+fn complete_revision_budgets_live_selections_and_tombstones() {
     use arrow_array::{Int64Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
 
@@ -302,26 +283,9 @@ fn complete_revision_budgets_aliases_postings_and_tombstones() {
             .mutation_ordinal,
         2
     );
-    let path = def.keys().iter().find(|k| k.name == "path").unwrap().id;
-    let alias = def.keys().iter().find(|k| k.name == "alias").unwrap().id;
-    assert_eq!(
-        built.roots.physical_path(path),
-        built.roots.physical_path(alias)
-    );
-    assert_eq!(built.roots.ordered(path).unwrap().len(), 2);
-    assert_eq!(built.roots.ordered(0).unwrap().len(), 2);
-    let part_path = def.keys().iter().find(|k| k.name == "part").unwrap().fields[0].clone();
-    let dict = built.roots.field(&part_path).unwrap();
-    assert_eq!(dict.len(), 2);
-    let old_value = &keys
-        .fields
-        .iter()
-        .find(|(path, _)| *path == part_path)
-        .unwrap()
-        .1;
-    let retained_page = dict
-        .get(old_value)
-        .unwrap()
+    let retained_page = built
+        .roots
+        .live()
         .get(&crate::index::MemPageId {
             run: raw.runs.get(&1).unwrap().run,
             revision: 1,
@@ -332,8 +296,10 @@ fn complete_revision_budgets_aliases_postings_and_tombstones() {
     assert!(!retained_page.contains(0));
     assert!(retained_page.contains(1));
     assert_eq!(
-        dict.values()
-            .flat_map(|p| p.values())
+        built
+            .roots
+            .live()
+            .values()
             .map(|p| p.cardinality())
             .sum::<u64>(),
         2
@@ -398,7 +364,15 @@ fn complete_revision_budgets_aliases_postings_and_tombstones() {
         deleted.roots.primary().get(&keys.primary).unwrap().kind,
         crate::wal::MutationKind::Delete
     );
-    assert_eq!(deleted.roots.ordered(path).unwrap().len(), 1);
+    assert_eq!(
+        deleted
+            .roots
+            .live()
+            .values()
+            .map(|p| p.cardinality())
+            .sum::<u64>(),
+        1
+    );
     let reduced =
         crate::index::snapshot::build_reduced(&sequential.roots, &def, &pin, &cfg2).unwrap();
     roots_equal(&deleted.roots, &reduced.roots, &def);

@@ -176,6 +176,11 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
         definition: Arc<TableDef>,
         operation: String,
     ) -> Result<PreparedTable, CatalogError> {
+        if definition.history_format_control().is_some() {
+            return Err(CatalogError::Unsupported(
+                "analytics checkpoint initialization is not installed".into(),
+            ));
+        }
         let initial = schema(&definition)?;
         let token = self.reserve(definition.clone(), operation)?;
         let id = definition.identity().clone();

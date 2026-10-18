@@ -136,3 +136,108 @@ fn returned_unknown_write_keeps_original_result_for_recovery() {
         store.close().unwrap();
     });
 }
+
+fn encoded(name: &str, payload_bytes: usize, config: &WalConfig) -> EncodedPut {
+    let value = vec![7_u8; payload_bytes];
+    let batch = arrow_array::RecordBatch::try_from_iter([(
+        "value",
+        Arc::new(arrow_array::BinaryArray::from(vec![value.as_slice()])) as arrow_array::ArrayRef,
+    )])
+    .unwrap();
+    PutPayload::new(
+        id(name),
+        1,
+        "operation".into(),
+        [9; 32],
+        vec![Mutation {
+            primary_key: vec![1],
+            kind: MutationKind::Put,
+            payload_row: Some(0),
+        }],
+        batch,
+        config,
+    )
+    .unwrap()
+    .finalize(OperationResult {
+        status: OperationStatus::Succeeded,
+        revision: 1,
+        observed_checkpoint: 0,
+        affected_rows: 1,
+    })
+    .unwrap()
+}
+
+#[test]
+fn encoded_fifo_does_not_let_small_groups_pass_waiting_large_group() {
+    runtime().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, config) = setup(&dir);
+        for number in 0..8 {
+            store
+                .create_history(id(&format!("small-{number}")), definition(1))
+                .unwrap();
+        }
+        let executor = WalExecutor::new(store.clone(), &WriteConfig::default()).unwrap();
+        let pressure = executor
+            .resources
+            .reserve(
+                &mut executor.resources.lock(),
+                vec![crate::resources::Claim::global(
+                    "WAL bytes",
+                    config.max_buffer_bytes - 32_768,
+                    config.max_buffer_bytes,
+                )],
+                "test pressure",
+            )
+            .unwrap();
+        let big_started = Arc::new(AtomicBool::new(false));
+        let big = {
+            let e = executor.clone();
+            let started = big_started.clone();
+            let record = encoded("a", 65_536, &config);
+            tokio::spawn(async move {
+                e.submit_encoded(vec![record], &[started])
+                    .await
+                    .unwrap()
+                    .wait()
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while executor.control.encoded_waiters.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut small = Vec::new();
+        let mut flags = Vec::new();
+        for number in 0..8 {
+            let name = format!("small-{number}");
+            let e = executor.clone();
+            let before = big_started.clone();
+            let flag = Arc::new(AtomicBool::new(false));
+            flags.push(flag.clone());
+            let record = encoded(&name, 8, &config);
+            small.push(tokio::spawn(async move {
+                let ticket = e.submit_encoded(vec![record], &[flag]).await.unwrap();
+                assert!(before.load(Ordering::Acquire));
+                ticket.wait().await.unwrap();
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!big_started.load(Ordering::Acquire));
+        assert!(flags.iter().all(|f| !f.load(Ordering::Acquire)));
+        drop(pressure);
+        executor
+            .control
+            .capacity_changed
+            .send_modify(|n| *n = n.wrapping_add(1));
+        big.await.unwrap().unwrap();
+        for task in small {
+            task.await.unwrap();
+        }
+        executor.close().await.unwrap();
+        assert_eq!(executor.resources.used("WAL bytes"), 0);
+    });
+}

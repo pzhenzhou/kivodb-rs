@@ -436,6 +436,9 @@ pub(super) fn start_timer(table: &Arc<Table>) {
             } else {
                 c.retry_interval.min(c.interval)
             };
+            if super::indexing::retry_due(&t) {
+                t.service.scheduler.request(&t);
+            }
             observe(&t).await;
             t.service.scheduler.request_maintenance(&t);
             drop(t);
@@ -647,17 +650,22 @@ async fn turn(table: &Arc<Table>) {
     }
     if let Some(error) = failure {
         // These permits are known temporary competition, not a static capacity failure.
-        let quota = matches!(
-            error,
-            EngineError::ResourceExhausted {
-                resource: "checkpoint resident ownership" | "checkpoint resident base admission"
-            }
-        );
+        let quota = matches!(&error, EngineError::ReservationRejected(e)
+            if matches!(e.dimension, "resident base" | "resident histories" | "index handoff"));
         if quota {
             let available = match &error {
-                EngineError::ResourceExhausted {
-                    resource: "checkpoint resident base admission",
-                } => table.service.resident_bases.available_permits() > 0,
+                EngineError::ReservationRejected(e) if e.dimension == "resident histories" => {
+                    table.service.resident_bases.available_permits() > 0
+                }
+                EngineError::ReservationRejected(e) if e.dimension == "index handoff" => {
+                    let pool = crate::resources::Pool::new(
+                        table.service.resources.clone(),
+                        "index handoff",
+                        table.service.config.write.index_handoff_pool_bytes,
+                    );
+                    pool.available_permits() as u64
+                        >= table.service.config.write.index_handoff_bytes
+                }
                 _ => table.service.resident_space.available_permits() >= cfg.memory_bytes as usize,
             };
             if !available {

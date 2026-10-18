@@ -3,7 +3,7 @@
 mod layout;
 mod spec;
 pub use layout::PhysicalLayoutSpec;
-pub use spec::{ColumnSpec, TableSpec, ValueSpec};
+pub use spec::{AnalyticsSpec, ColumnSpec, TableSpec, ValueSpec};
 
 mod contracts;
 mod manager;

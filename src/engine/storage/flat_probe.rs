@@ -144,6 +144,7 @@ impl FlatInput {
     }
 }
 
+#[cfg(test)]
 pub(super) async fn encode(
     session: &VortexSession,
     batch: RecordBatch,
@@ -153,6 +154,7 @@ pub(super) async fn encode(
     Ok((output, summary.row_count()))
 }
 
+#[cfg(test)]
 pub(super) async fn encode_into<W: vortex::io::VortexWrite>(
     session: &VortexSession,
     batch: RecordBatch,

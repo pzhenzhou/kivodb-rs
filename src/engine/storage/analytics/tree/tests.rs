@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use super::super::page::FileKey;
 use super::*;
 fn tree() -> Tree {
     let limits = AnalyticsFormatLimits {
@@ -295,7 +296,7 @@ fn maximum_primary_keys_split_without_changing_retained_locations() {
                 value: Some(LeafValue::Primary(page::PrimaryValue {
                     revision: 1,
                     mutation_ordinal: i,
-                    location: Some((file.clone(), i)),
+                    location: (FileKey::from_file(&file.clone()), i),
                 })),
             }
         })
@@ -320,9 +321,339 @@ fn maximum_primary_keys_split_without_changing_retained_locations() {
         .lookup(&changes[41].key, &PageSet::default())
         .unwrap()
     {
-        assert!(Arc::ptr_eq(&v.location.unwrap().0, &file));
+        assert_eq!(v.location.0, FileKey::from_file(&file));
     } else {
         panic!("missing primary")
     }
     assert!(updated.pages.len() < base.pages.len());
+}
+
+#[test]
+fn reserved_nodes_share_charges_and_failed_build_preserves_old_root() {
+    use crate::resources::{Claim, Ledger};
+    let ledger = Arc::new(Ledger::default());
+    let tree = tree();
+    let charge =
+        crate::common::config::index_node_charge(tree.limits.directory_page.decoded).unwrap();
+    let reserve = |count| {
+        let lease = ledger
+            .reserve(
+                &mut ledger.lock(),
+                vec![Claim::global("Q retained", charge * count, charge * 4)],
+                "test",
+            )
+            .unwrap();
+        NodeReservation::new(
+            crate::api::LogIdentity {
+                table_id: "t".into(),
+                history_epoch: "h".into(),
+            },
+            charge,
+            lease,
+        )
+    };
+    let mut budget = reserve(1);
+    let first = tree
+        .apply_reserved(
+            &[mutation(1, 1)],
+            &PageSet::default(),
+            16 << 20,
+            &mut budget,
+        )
+        .unwrap();
+    drop(budget);
+    assert_eq!(ledger.used("Q retained"), charge);
+    let pin = first.tree.clone();
+    let mut empty = reserve(0);
+    assert!(matches!(
+        first
+            .tree
+            .apply_reserved(&[mutation(2, 2)], &PageSet::default(), 16 << 20, &mut empty),
+        Err(BuildError::Resource(_))
+    ));
+    assert!(
+        pin.lookup(b"000001", &PageSet::default())
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        pin.lookup(b"000002", &PageSet::default())
+            .unwrap()
+            .is_none()
+    );
+    let mut budget = reserve(1);
+    let next = first
+        .tree
+        .apply_reserved(
+            &[mutation(2, 2)],
+            &PageSet::default(),
+            16 << 20,
+            &mut budget,
+        )
+        .unwrap();
+    drop(budget);
+    assert_eq!(ledger.used("Q retained"), charge * 2);
+    drop(first);
+    assert_eq!(ledger.used("Q retained"), charge * 2);
+    drop(pin);
+    assert_eq!(ledger.used("Q retained"), charge);
+    drop(next);
+    assert_eq!(ledger.used("Q retained"), 0);
+}
+
+#[tokio::test]
+async fn scheduler_batches_shared_paths_preserves_model_and_returns_failed_reservations() {
+    use std::sync::Mutex;
+
+    use scheduler::*;
+
+    use crate::api::{EngineError, LogIdentity};
+    use crate::common::config::{TreeBuildConfig, index_node_charge};
+    use crate::resources::{Claim, Ledger};
+    use crate::storage::analytics::read::ReadCancellation;
+    struct Source {
+        pages: PageSet,
+        requests: Mutex<Vec<Vec<Arc<PageRef>>>>,
+    }
+    impl PageSource for Source {
+        fn load(
+            &self,
+            request: PageRequest,
+        ) -> futures_util::future::BoxFuture<'_, Result<Vec<Page>, EngineError>> {
+            Box::pin(async move {
+                assert!(request.references.len() <= 16);
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push(request.references.clone());
+                request
+                    .references
+                    .iter()
+                    .map(|r| {
+                        self.pages
+                            .pages
+                            .iter()
+                            .find(|(id, _)| id == r)
+                            .map(|(_, page)| page.as_ref().clone())
+                            .ok_or_else(|| EngineError::Corruption {
+                                reason: "missing fixture page".into(),
+                            })
+                    })
+                    .collect()
+            })
+        }
+    }
+    let base = tree()
+        .apply(
+            &(0..80).map(|i| mutation(i, 1)).collect::<Vec<_>>(),
+            &PageSet::default(),
+            1 << 30,
+        )
+        .unwrap();
+    let (cold, pages) = freeze(&base);
+    let source = Arc::new(Source {
+        pages,
+        requests: Mutex::new(Vec::new()),
+    });
+    let ledger = Arc::new(Ledger::default());
+    let bytes = index_node_charge(cold.limits.directory_page.decoded).unwrap();
+    let reserve = || {
+        NodeReservation::new(
+            LogIdentity {
+                table_id: "t".into(),
+                history_epoch: "h".into(),
+            },
+            bytes,
+            ledger
+                .reserve(
+                    &mut ledger.lock(),
+                    vec![Claim::global("Q retained", bytes * 256, bytes * 512)],
+                    "fixture",
+                )
+                .unwrap(),
+        )
+    };
+    // An early mutation allocates nodes, then a later cold path requires a page.
+    // The failed attempt must restore all precharged capacity for replay.
+    let mut reserved = reserve();
+    let before = reserved.remaining_bytes();
+    let mut partial = PageSet::default();
+    for (reference, page) in &source.pages.pages {
+        if !matches!(page.entries(), Entries::Leaf(entries) if entries.iter().any(|e| e.key == mutation(79, 1).key))
+        {
+            partial
+                .insert(reference.clone(), page.as_ref().clone())
+                .unwrap();
+        }
+    }
+    let failed = cold.apply_reserved(
+        &[mutation(0, 2), mutation(79, 2)],
+        &partial,
+        64 << 20,
+        &mut reserved,
+    );
+    assert!(matches!(failed, Err(BuildError::NeedPages(_))));
+    assert_eq!(reserved.remaining_bytes(), before);
+    drop(reserved);
+    let scheduler =
+        Scheduler::new(ledger.clone(), TreeBuildConfig::default(), source.clone()).unwrap();
+    let changes = (0..8)
+        .map(|i| {
+            if i % 2 == 0 {
+                Mutation {
+                    key: mutation(i, 2).key,
+                    value: None,
+                }
+            } else {
+                mutation(i, 2)
+            }
+        })
+        .collect::<Vec<_>>();
+    let expected = cold.apply(&changes, &source.pages, 1 << 30).unwrap();
+    let result = scheduler
+        .build(
+            cold.clone(),
+            changes,
+            reserve(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+            ReadCancellation::default(),
+        )
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(
+        entries(&result.tree, &source.pages),
+        entries(&expected.tree, &source.pages)
+    );
+    assert_eq!(entries(&cold, &source.pages).len(), 80);
+    let requested = source
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .flatten()
+        .cloned()
+        .collect::<Vec<_>>();
+    for (i, r) in requested.iter().enumerate() {
+        assert!(!requested[..i].contains(r));
+    }
+    assert_eq!(ledger.used("Q workspace"), 0);
+    assert_eq!(ledger.used("directory CPU"), 0);
+    drop(result);
+    assert_eq!(ledger.used("Q retained"), 0);
+    let unavailable = Scheduler::new(
+        ledger.clone(),
+        TreeBuildConfig::default(),
+        Arc::new(UnavailablePageSource),
+    )
+    .unwrap();
+    let result = unavailable
+        .build(
+            cold,
+            vec![mutation(0, 3)],
+            reserve(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+            ReadCancellation::default(),
+        )
+        .unwrap()
+        .wait()
+        .await;
+    assert!(matches!(
+        result,
+        Err(ScheduleError::Engine(EngineError::Unsupported { .. }))
+    ));
+    assert_eq!(ledger.used("Q workspace"), 0);
+    assert_eq!(ledger.used("Q retained"), 0);
+}
+
+#[tokio::test]
+async fn scheduler_cancelled_observer_keeps_io_lease_until_close_joins() {
+    use scheduler::*;
+
+    use crate::api::{EngineError, LogIdentity};
+    use crate::common::config::{TreeBuildConfig, index_node_charge};
+    use crate::resources::{Claim, Ledger};
+    use crate::storage::analytics::read::ReadCancellation;
+    struct Paused {
+        pages: PageSet,
+        entered: tokio::sync::Semaphore,
+        release: tokio::sync::Semaphore,
+    }
+    impl PageSource for Paused {
+        fn load(
+            &self,
+            request: PageRequest,
+        ) -> futures_util::future::BoxFuture<'_, Result<Vec<Page>, EngineError>> {
+            Box::pin(async move {
+                self.entered.add_permits(1);
+                self.release.acquire().await.unwrap().forget();
+                let pages = request
+                    .references
+                    .iter()
+                    .map(|r| {
+                        self.pages
+                            .pages
+                            .iter()
+                            .find(|(p, _)| p == r)
+                            .unwrap()
+                            .1
+                            .as_ref()
+                            .clone()
+                    })
+                    .collect();
+                drop(request);
+                Ok(pages)
+            })
+        }
+    }
+    let candidate = tree()
+        .apply(&[mutation(1, 1)], &PageSet::default(), 64 << 20)
+        .unwrap();
+    let (cold, pages) = freeze(&candidate);
+    let source = Arc::new(Paused {
+        pages,
+        entered: tokio::sync::Semaphore::new(0),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let ledger = Arc::new(Ledger::default());
+    let scheduler =
+        Scheduler::new(ledger.clone(), TreeBuildConfig::default(), source.clone()).unwrap();
+    let bytes = index_node_charge(cold.limits.directory_page.decoded).unwrap() * 8;
+    let reservation = NodeReservation::new(
+        LogIdentity {
+            table_id: "t".into(),
+            history_epoch: "h".into(),
+        },
+        bytes / 8,
+        ledger
+            .reserve(
+                &mut ledger.lock(),
+                vec![Claim::global("Q retained", bytes, bytes)],
+                "fixture",
+            )
+            .unwrap(),
+    );
+    let ticket = scheduler
+        .build(
+            cold,
+            vec![mutation(1, 2)],
+            reservation,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+            ReadCancellation::default(),
+        )
+        .unwrap();
+    source.entered.acquire().await.unwrap().forget();
+    drop(ticket);
+    assert!(ledger.used("Q workspace") > 0);
+    assert_eq!(ledger.used("directory CPU"), 0);
+    let registry = scheduler.registry();
+    registry.seal();
+    let close = tokio::spawn(async move { registry.close().await });
+    tokio::task::yield_now().await;
+    assert!(!close.is_finished());
+    source.release.add_permits(1);
+    close.await.unwrap().unwrap();
+    assert_eq!(ledger.used("Q workspace"), 0);
+    assert_eq!(ledger.used("Q retained"), 0);
 }
