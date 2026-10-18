@@ -448,3 +448,113 @@ async fn descriptor_fixture_retains_capture_and_batch_lease_and_skeleton_fails()
     table.close().await.unwrap();
     service.wal.close().await.unwrap();
 }
+
+/// Measures the production Q owner with a controlled numeric-to-physical-key
+/// adapter. This is not a Query or remote-reader benchmark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "opt-in F3 Q cost experiment"]
+async fn f3_q_cost() {
+    use crate::storage::analytics::tree::profile;
+    struct NumericSource {
+        tree: crate::storage::analytics::tree::Tree,
+        pages: Arc<profile::Source>,
+        filter: &'static str,
+    }
+    impl PkSnapshot for NumericSource {
+        fn lookup_batch(
+            &self,
+            request: PkRequest,
+        ) -> futures_util::future::BoxFuture<'_, Result<PkResults, EngineError>> {
+            Box::pin(async move {
+                let mut out = Vec::new();
+                for key in request.keys {
+                    let bytes = key.as_bytes();
+                    let n = u64::from_be_bytes(bytes[bytes.len() - 8..].try_into().unwrap())
+                        ^ (1 << 63);
+                    let value = self
+                        .pages
+                        .lookup(&self.tree, &profile::key(n, 16), self.filter);
+                    // This experiment inserts absent odd keys. A live result
+                    // would require a same-manifest FileState, not fake absence.
+                    assert!(value.is_none());
+                    out.push((key, None));
+                }
+                Ok(out)
+            })
+        }
+    }
+    let rows = std::env::var("F3_ROWS")
+        .unwrap_or_else(|_| "10000000".into())
+        .parse::<u64>()
+        .unwrap();
+    let (tree, pages) = profile::fixture(
+        rows,
+        16,
+        1,
+        crate::common::config::AnalyticsFormatLimits::correctness_profile(),
+    );
+    for filter in ["none", "internal", "global"] {
+        for delta in [1, 1000, 32000] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut c = config(&dir);
+            c.dynamic.max_input_bytes = 8 << 20;
+            c.dynamic.max_output_bytes = 8 << 20;
+            c.write.index_workspace_bytes = 2 << 30;
+            c.write.maintenance_bytes = 8 << 30;
+            c.write.index_retained_bytes = 16 << 30;
+            c.write.index_retained_global_bytes = 32 << 30;
+            c.write.index_handoff_bytes = 17 << 30;
+            c.write.index_handoff_pool_bytes = 64 << 30;
+            let (service, table, _) = fixture(&c).await;
+            let first = table.put(batch(vec![0])).await.unwrap();
+            table.await_queryable(first.revision()).await.unwrap();
+            // A controlled fixed C=1 capture. This does not publish a checkpoint.
+            {
+                let mut p = table.inner.publication.lock().unwrap();
+                let mut view = (*p.2.view).clone();
+                let mut dirs = (**view.directories.as_ref().unwrap()).clone();
+                dirs.checkpoint = 1;
+                dirs.generation = 1;
+                dirs.manifest = Some(object(ObjectKind::FileMetadata));
+                view.directories = Some(Arc::new(dirs));
+                view.roots = Arc::new(crate::index::IndexSnapshot::empty(&view.schema));
+                view.tail = p.0.pin(table.identity().clone(), 1, 1).unwrap();
+                view.epoch += 1;
+                p.0.covered = 1;
+                p.2.view = Arc::new(view);
+            }
+            pages.reset(48 << 20, true);
+            *table.inner.pk_source.lock().unwrap() = Arc::new(NumericSource {
+                tree: tree.clone(),
+                pages: pages.clone(),
+                filter,
+            });
+            let ids = (0..delta)
+                .map(|i| (((i * 104729 + 71) % rows) * 2 + 1) as i64)
+                .collect();
+            let input = batch(ids);
+            let begin = std::time::Instant::now();
+            let result = table.put(input).await.unwrap();
+            let returned = std::time::Instant::now();
+            table.await_queryable(result.revision()).await.unwrap();
+            let return_to_observation_us = returned.elapsed().as_micros();
+            let view = table.read_view().unwrap();
+            let raw = view
+                .tail()
+                .records()
+                .find(|raw| raw.record.revision == result.revision().revision)
+                .unwrap();
+            let ingestion_to_observation_us = raw.ingested_at.elapsed().as_micros();
+            let upper_us = begin.elapsed().as_micros();
+            let (gets, bytes) = pages.report();
+            println!(
+                "F3_Q rows={rows} delta={delta} filter={filter} put_return_to_observation_us={return_to_observation_us} put_to_observation_us={upper_us} ingestion_to_observation_us={ingestion_to_observation_us} gets={gets} bytes={bytes} c={} q={} i={}",
+                table.read_view().unwrap().checkpoint(),
+                table.read_view().unwrap().queryable(),
+                table.progress().unwrap().ingested().revision
+            );
+            table.close().await.unwrap();
+            service.wal.close().await.unwrap();
+        }
+    }
+}

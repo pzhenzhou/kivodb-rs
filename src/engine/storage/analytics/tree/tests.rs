@@ -52,7 +52,16 @@ fn entries(tree: &Tree, pages: &PageSet) -> BTreeMap<Vec<u8>, LeafValue> {
 fn freeze(candidate: &Candidate) -> (Tree, PageSet) {
     let mut refs = BTreeMap::new();
     let mut pages = PageSet::default();
+    let mut seen = std::collections::BTreeSet::new();
     for node in &candidate.pages {
+        if let Contents::Internal(children) = node.contents() {
+            for child in children {
+                if let Link::Local(child) = &child.link {
+                    assert!(seen.contains(&child.id()));
+                }
+            }
+        }
+        assert!(seen.insert(node.id()));
         let page = node
             .freeze(
                 candidate.tree.binding(),
@@ -214,6 +223,13 @@ fn missing_pages_retry_and_workspace_failure_are_atomic() {
         Err(BuildError::Format(FormatError::ResourceExhausted(_)))
     ));
     let once = cold.apply(&changes, &full, 64 << 20).unwrap();
+    assert!(matches!(
+        cold.apply(&changes, &full, once.workspace_charged - 1),
+        Err(BuildError::Format(FormatError::ResourceExhausted(
+            "candidate page cursor"
+        )))
+    ));
+    assert_eq!(entries(&cold, &full), original);
     let mut partial = PageSet::default();
     let retried = loop {
         match cold.apply(&changes, &partial, 64 << 20) {

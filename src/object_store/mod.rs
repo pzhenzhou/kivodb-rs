@@ -2,6 +2,9 @@
 //! Catalog or the checkpoint owner, never to this module.
 mod s3;
 
+#[cfg(test)]
+pub(crate) mod hash_probe;
+
 pub use s3::{S3Credentials, S3Store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -114,6 +117,8 @@ pub struct Object {
 }
 
 pub fn digest(bytes: &[u8]) -> [u8; 32] {
+    #[cfg(test)]
+    let _span = hash_probe::measure(bytes.len() as u64);
     Sha256::digest(bytes).into()
 }
 

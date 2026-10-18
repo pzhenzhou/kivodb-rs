@@ -1,6 +1,7 @@
 //! Synchronous path-copying B+tree. See docs/index-tree-contract.md for the
 //! bbolt algorithm reference and Kivo's ownership and byte-split adaptations.
 //! This module performs no I/O and has no publication or reclamation authority.
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::page::{self, ChildEntry, Entries, LeafEntry, LeafValue, Page};
@@ -378,7 +379,13 @@ impl Tree {
         }
         let mut output = Vec::new();
         if let Some(root) = &build.tree.root {
-            reachable(root, &mut output, &mut build.remaining, &mut build.used)?;
+            reachable(
+                root,
+                &mut output,
+                &mut BTreeSet::new(),
+                &mut build.remaining,
+                &mut build.used,
+            )?;
         }
         Ok(Candidate {
             tree: build.tree,
@@ -401,22 +408,28 @@ fn route(v: &[Branch], key: &[u8]) -> usize {
 fn reachable(
     link: &Link,
     out: &mut Vec<Arc<Node>>,
+    seen: &mut BTreeSet<LocalRef>,
     remaining: &mut u64,
     used: &mut u64,
 ) -> Result<(), BuildError> {
     if let Link::Local(n) = link {
-        if out.iter().any(|p| p.id == n.id) {
+        if seen.contains(&n.id) {
             return Ok(());
         }
+        // A 512-byte cursor charge covers an output Arc, its spare capacity,
+        // and a conservative BTreeSet node allocation per visited identity.
+        // Reserve before either collection can allocate. Child-first output
+        // remains stable, without scanning every prior output for each node.
+        *remaining = remaining
+            .checked_sub(512)
+            .ok_or(FormatError::ResourceExhausted("candidate page cursor"))?;
+        *used += 512;
+        seen.insert(n.id);
         if let Contents::Internal(v) = &n.contents {
             for b in v {
-                reachable(&b.link, out, remaining, used)?;
+                reachable(&b.link, out, seen, remaining, used)?;
             }
         }
-        *remaining = remaining
-            .checked_sub(64)
-            .ok_or(FormatError::ResourceExhausted("candidate page cursor"))?;
-        *used += 64;
         out.push(n.clone());
     }
     Ok(())
@@ -964,3 +977,6 @@ fn same_link(a: &Link, b: &Link) -> bool {
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) mod profile;

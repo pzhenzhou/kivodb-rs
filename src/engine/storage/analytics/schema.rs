@@ -246,6 +246,8 @@ pub fn schema_identity(schema: &Schema) -> Result<[u8; 32], FormatError> {
         .finish()
         .map_err(|_| FormatError::Corruption("schema encoding"))?;
     drop(writer);
+    #[cfg(test)]
+    let _span = crate::object_store::hash_probe::measure(bytes.len() as u64);
     Ok(Sha256::digest(bytes).into())
 }
 

@@ -84,6 +84,8 @@ impl IntegrityBuilder {
             .checked_add(bytes.len() as u64)
             .filter(|n| *n <= ANALYTICS_DATA_MAX_BYTES)
             .ok_or(FormatError::ResourceExhausted("data integrity length"))?;
+        #[cfg(test)]
+        let _span = crate::object_store::hash_probe::measure(bytes.len() as u64 * 2);
         self.whole.update(bytes);
         self.length = length;
         while !bytes.is_empty() {
@@ -103,6 +105,8 @@ impl IntegrityBuilder {
     }
 
     pub fn finish(mut self) -> DataDigests {
+        #[cfg(test)]
+        let _span = crate::object_store::hash_probe::measure(0);
         if self.pending != 0 {
             self.hashes.push(self.block.finalize().into());
         }
