@@ -1,4 +1,5 @@
 //! Local, bounded checkpoint artifacts. LocalReady is not durable table authority.
+pub(crate) mod analytics;
 pub(crate) mod build;
 mod format;
 mod physical;

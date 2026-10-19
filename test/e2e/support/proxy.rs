@@ -18,6 +18,7 @@ pub enum Fault {
 struct Window {
     prefix: String,
     exact: bool,
+    suffix: Option<String>,
     methods: Vec<String>,
     status: Option<u16>,
     until: Instant,
@@ -175,6 +176,7 @@ impl Proxy {
         s.window = Some(Window {
             prefix,
             exact,
+            suffix: None,
             methods: methods.iter().map(|m| (*m).into()).collect(),
             status,
             until: Instant::now() + duration,
@@ -184,6 +186,20 @@ impl Proxy {
         s.forwarded = 0;
         s.reached = false;
         s.released = false;
+    }
+
+    /// Match a publication-independent prefix and one artifact role suffix.
+    #[allow(dead_code)] // Shared fixture users select different fault scenarios.
+    pub fn window_suffix(
+        &self,
+        prefix: String,
+        suffix: &str,
+        methods: &[&str],
+        status: Option<u16>,
+        duration: Duration,
+    ) {
+        self.window(prefix, false, methods, status, duration);
+        self.state.0.lock().unwrap().window.as_mut().unwrap().suffix = Some(suffix.into());
     }
 
     pub fn counts(&self) -> (usize, usize, usize) {
@@ -344,6 +360,10 @@ fn forward(
                 parts[1].starts_with(&window.prefix)
             };
             if matches
+                && window
+                    .suffix
+                    .as_ref()
+                    .is_none_or(|suffix| parts[1].ends_with(suffix))
                 && window.methods.iter().any(|m| m == parts[0])
                 && Instant::now() < window.until
             {

@@ -12,7 +12,7 @@ use arrow_array::{
 use super::super::*;
 use super::FileKey;
 use super::arrays::Cell;
-pub(super) fn object(v: &ObjectRef) -> Cell {
+pub(crate) fn object(v: &ObjectRef) -> Cell {
     F(vec![
         T(v.key().into()),
         T(v.version().into()),
@@ -151,6 +151,7 @@ impl<'a> Objects<'a> {
             7 => ObjectKind::Schema,
             8 => ObjectKind::Bloom,
             9 => ObjectKind::Sparse,
+            10 => ObjectKind::Manifest,
             _ => return Err(FormatError::Corruption("object kind")),
         };
         Ok(Arc::new(ObjectRef::new(

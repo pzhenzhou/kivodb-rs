@@ -2,7 +2,7 @@ use super::{FormatError, checked_sum};
 
 /// Consecutive complete revisions. Counts authenticate coverage, not the
 /// operation-to-result bijection, which the publication owner proves separately.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Coverage {
     first: u64,
     last: u64,

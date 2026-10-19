@@ -5,6 +5,9 @@
 
 mod analytics;
 mod analytics_io;
+pub(crate) use analytics::{
+    ANALYTICS_BLOOM_BITS_PER_ROW, ANALYTICS_BLOOM_HASHES, ANALYTICS_SPARSE_ROWS,
+};
 pub use analytics::{AnalyticsFormatLimits, ArtifactCaps, MAX_ANALYTICS_DATA_DEPTH};
 pub use analytics_io::{
     ANALYTICS_DATA_MAX_BYTES, AnalyticsIoLimits, INTEGRITY_BLOCK_BYTES, index_node_charge,

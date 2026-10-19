@@ -4,6 +4,11 @@ use serde::{Deserialize, Serialize};
 
 /// Maximum physical depth verified with the pinned Vortex flat strategy.
 pub const MAX_ANALYTICS_DATA_DEPTH: u16 = 16;
+/// Fixed logical file-boundary spacing; it does not describe Vortex blocks.
+pub const ANALYTICS_SPARSE_ROWS: usize = 8192;
+/// Correctness defaults. The binary filter records its actual size and hash count.
+pub const ANALYTICS_BLOOM_BITS_PER_ROW: u64 = 10;
+pub const ANALYTICS_BLOOM_HASHES: u32 = 7;
 
 use super::ConfigError;
 

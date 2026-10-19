@@ -41,7 +41,7 @@ impl ReferenceBound {
 }
 
 /// Discriminants are part of the IPC wire contract, not Rust enum ordinals.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[repr(u8)]
 pub enum ObjectKind {
     Data = 1,
@@ -53,11 +53,12 @@ pub enum ObjectKind {
     Schema = 7,
     Bloom = 8,
     Sparse = 9,
+    Manifest = 10,
 }
 
 /// Exact immutable object identity. Native pointers and local proposal IDs
 /// cannot be substituted for a confirmed remote version.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ObjectRef {
     key: String,
     version: String,
@@ -124,7 +125,7 @@ impl ObjectRef {
 }
 
 /// Half-open byte range. Construction rejects overflow and empty ranges.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ByteRange {
     offset: u64,
     length: u64,
@@ -150,7 +151,7 @@ impl ByteRange {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct PackRef {
     object: Arc<ObjectRef>,
     footer: ByteRange,
@@ -185,7 +186,7 @@ impl PackRef {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum SubtreeSummary {
     Count(u64),
     Revisions(super::Coverage),
@@ -196,7 +197,7 @@ pub enum SubtreeSummary {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct PageRef {
     pack: Arc<PackRef>,
     range: ByteRange,

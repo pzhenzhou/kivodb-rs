@@ -232,6 +232,14 @@ struct UploadedArtifact {
     rows: u64,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct UploadStats {
+    pub objects: usize,
+    pub bytes: u64,
+    pub read_bytes: u64,
+    pub attempt_bytes: u64,
+    pub last_key: String,
+}
 pub struct FileWriter<S: DataObjects> {
     objects: Arc<S>,
     ledger: Arc<Ledger>,
@@ -239,6 +247,7 @@ pub struct FileWriter<S: DataObjects> {
     directory: PathBuf,
     identity: LogIdentity,
     registry: Arc<Registry>,
+    stats: Mutex<UploadStats>,
 }
 impl<S: DataObjects> FileWriter<S> {
     pub(crate) fn new(
@@ -256,7 +265,16 @@ impl<S: DataObjects> FileWriter<S> {
             directory,
             identity,
             registry: Arc::new(Registry::default()),
+            stats: Mutex::new(UploadStats::default()),
         }))
+    }
+
+    pub(crate) fn upload_stats(&self) -> UploadStats {
+        self.stats.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn reset_upload_stats(&self) {
+        *self.stats.lock().unwrap_or_else(|e| e.into_inner()) = UploadStats::default();
     }
 
     fn reserve(&self, claims: Vec<Claim>, phase: &'static str) -> Result<Lease, EngineError> {
@@ -366,14 +384,25 @@ impl<S: DataObjects> FileWriter<S> {
                     length: bytes.len() as u64,
                     whole: crate::object_store::digest(&bytes),
                 };
+                guard.armed = false;
+                drop(guard);
+                // No observer can hold this private artifact yet. Shrinking
+                // succeeds without acquiring capacity; failed writes retain
+                // the original bound through their armed cleanup guard.
+                let mut completed = Arc::try_unwrap(temporary)
+                    .map_err(|_| invalid("escaped artifact reservation"))?;
+                completed.resize(
+                    "file temporary",
+                    bytes.len() as u64,
+                    "completed artifact bytes",
+                )?;
                 let artifact = Arc::new(EncodedFile {
                     path,
                     digests,
                     rows: 0,
-                    lease: temporary,
+                    lease: Arc::new(completed),
                     registry: owner.registry.clone(),
                 });
-                guard.armed = false;
                 Ok((artifact, metadata))
             })
             .await
@@ -428,7 +457,10 @@ impl<S: DataObjects> FileWriter<S> {
                 ),
                 Claim::global(
                     "file temporary",
-                    c.temporary_bytes,
+                    bound
+                        .file_bytes
+                        .saturating_mul(c.max_files as u64)
+                        .min(c.temporary_bytes),
                     c.temporary_bytes * c.jobs as u64,
                 ),
                 Claim::global(
@@ -468,7 +500,7 @@ impl<S: DataObjects> FileWriter<S> {
             .block_on(async { VortexSession::default().with_handle(TokioRuntime::current()) });
         let mut output = Vec::new();
         let mut offset = 0;
-        let mut remaining = self.config.temporary_bytes;
+        let mut remaining = temporary.amount("file temporary");
         while offset < batch.num_rows() {
             if output.len() == self.config.max_files {
                 return Err(EngineError::ResourceExhausted {
@@ -564,6 +596,33 @@ impl<S: DataObjects> FileWriter<S> {
                 break;
             }
         }
+        // The result is still private. Transfer every file to the completed
+        // group's actual charge without a release/reacquire gap. Failed paths
+        // retain the original upper bound through their TempPath cleanup debt.
+        let empty = Arc::new(self.reserve(Vec::new(), "completed file handoff")?);
+        for file in &mut output {
+            Arc::get_mut(file)
+                .ok_or_else(|| invalid("escaped private file"))?
+                .lease = empty.clone();
+        }
+        let mut completed =
+            Arc::try_unwrap(temporary).map_err(|_| invalid("escaped temporary reservation"))?;
+        completed.resize(
+            "file temporary",
+            output.iter().map(|f| f.length()).sum(),
+            "completed file bytes",
+        )?;
+        completed.resize(
+            "file metadata",
+            output.len() as u64 * (64 << 10),
+            "completed file metadata",
+        )?;
+        let completed = Arc::new(completed);
+        for file in &mut output {
+            Arc::get_mut(file)
+                .ok_or_else(|| invalid("escaped private file"))?
+                .lease = completed.clone();
+        }
         Ok(output)
     }
 
@@ -645,7 +704,7 @@ impl<S: DataObjects> FileWriter<S> {
         key: ObjectKey,
     ) -> Result<FileTicket<UploadedFile>, EngineError> {
         Ok(self
-            .upload_as(file, key, ObjectKind::Data)?
+            .upload_as(file, key, ObjectKind::Data, None)?
             .map(|artifact| {
                 Ok(UploadedFile {
                     data: artifact.object,
@@ -665,12 +724,59 @@ impl<S: DataObjects> FileWriter<S> {
         key: ObjectKey,
         kind: ObjectKind,
     ) -> Result<FileTicket<Arc<ObjectRef>>, EngineError> {
-        if !matches!(kind, ObjectKind::DirectoryPack | ObjectKind::Selection) {
+        if !matches!(
+            kind,
+            ObjectKind::DirectoryPack
+                | ObjectKind::Selection
+                | ObjectKind::Results
+                | ObjectKind::Schema
+                | ObjectKind::FileMetadata
+                | ObjectKind::Bloom
+                | ObjectKind::Sparse
+        ) {
             return Err(invalid("unsupported directory artifact kind"));
         }
         Ok(self
-            .upload_as(file, key, kind)?
+            .upload_as(file, key, kind, None)?
             .map(|artifact| Ok(artifact.object)))
+    }
+
+    /// Keep the publication owner's absolute deadline across child artifacts.
+    pub(crate) fn upload_before(
+        self: &Arc<Self>,
+        file: Arc<EncodedFile>,
+        key: ObjectKey,
+        deadline: tokio::time::Instant,
+    ) -> Result<FileTicket<UploadedFile>, EngineError> {
+        Ok(self
+            .upload_as(file, key, ObjectKind::Data, Some(deadline))?
+            .map(|a| {
+                Ok(UploadedFile {
+                    data: a.object,
+                    rows: a.rows,
+                    integrity: a
+                        .integrity
+                        .ok_or_else(|| invalid("missing data integrity"))?,
+                })
+            }))
+    }
+
+    pub(crate) fn upload_object_before(
+        self: &Arc<Self>,
+        file: Arc<EncodedFile>,
+        key: ObjectKey,
+        kind: ObjectKind,
+        deadline: tokio::time::Instant,
+    ) -> Result<FileTicket<Arc<ObjectRef>>, EngineError> {
+        if matches!(
+            kind,
+            ObjectKind::Data | ObjectKind::Integrity | ObjectKind::Manifest
+        ) {
+            return Err(invalid("unsupported binary artifact kind"));
+        }
+        Ok(self
+            .upload_as(file, key, kind, Some(deadline))?
+            .map(|a| Ok(a.object)))
     }
 
     fn upload_as(
@@ -678,7 +784,15 @@ impl<S: DataObjects> FileWriter<S> {
         file: Arc<EncodedFile>,
         key: ObjectKey,
         kind: ObjectKind,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<FileTicket<UploadedArtifact>, EngineError> {
+        {
+            let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            stats.objects += 1;
+            stats.bytes = stats.bytes.saturating_add(file.length());
+            stats.read_bytes = stats.read_bytes.saturating_add(file.length());
+            stats.last_key = key.as_str().into();
+        }
         if !key.as_str().starts_with(super::ANALYTICS_PREFIX) {
             return Err(invalid("analytics object prefix"));
         }
@@ -728,7 +842,7 @@ impl<S: DataObjects> FileWriter<S> {
             .map_err(join_error)
             .and_then(|r| r);
             let result = match read {
-                Ok(bytes) => owner.upload_inner(file, key, bytes, kind).await,
+                Ok(bytes) => owner.upload_inner(file, key, bytes, kind, deadline).await,
                 Err(error) => Err(error),
             };
             let _ = reply.send(result);
@@ -743,14 +857,20 @@ impl<S: DataObjects> FileWriter<S> {
         key: ObjectKey,
         bytes: VerifiedBytes,
         kind: ObjectKind,
+        absolute: Option<tokio::time::Instant>,
     ) -> Result<UploadedArtifact, EngineError> {
-        let deadline = tokio::time::Instant::now() + self.config.retry_timeout;
+        let local = tokio::time::Instant::now() + self.config.retry_timeout;
+        let deadline = absolute.map_or(local, |d| d.min(local));
         let mut last = ObjectError::OutcomeUnknown("data upload deadline".into());
         let mut confirmed = None;
         for _ in 0..self.config.retry_attempts {
             if tokio::time::Instant::now() >= deadline {
                 break;
             }
+            self.stats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .attempt_bytes += bytes.bytes().len() as u64;
             match self.objects.put_data(key.clone(), bytes.clone()).await {
                 Ok(identity) => {
                     confirmed = Some(identity);
@@ -816,11 +936,21 @@ impl<S: DataObjects> FileWriter<S> {
             }),
             1 << 20,
         )?;
+        {
+            let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            stats.objects += 1;
+            stats.bytes += body.len() as u64;
+            stats.last_key = descriptor_key.as_str().into();
+        }
         let mut receipt = None;
         for _ in 0..self.config.retry_attempts {
             if tokio::time::Instant::now() >= deadline {
                 break;
             }
+            self.stats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .attempt_bytes += body.len() as u64;
             match self
                 .objects
                 .put(
@@ -1112,6 +1242,41 @@ mod tests {
         )
         .unwrap()
     }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retained_outputs_charge_actual_bytes_and_allow_next_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::default());
+        let writer = writer(
+            dir.path().join("files"),
+            FileWriteConfig::default(),
+            ledger.clone(),
+        );
+        let first = writer.encode(batch(1, 64)).unwrap().wait().await.unwrap();
+        let first_bytes = first.iter().map(|f| f.length()).sum::<u64>();
+        assert_eq!(ledger.used("file temporary"), first_bytes);
+        let second = writer.encode(batch(1, 64)).unwrap().wait().await.unwrap();
+        let second_bytes = second.iter().map(|f| f.length()).sum::<u64>();
+        let (metadata, ()) = writer
+            .encode_artifact(4096, 4096, || Ok((vec![1; 128], ())))
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(
+            ledger.used("file temporary"),
+            first_bytes + second_bytes + 128
+        );
+        let retained = first[0].clone();
+        drop(first);
+        assert_eq!(
+            ledger.used("file temporary"),
+            first_bytes + second_bytes + 128
+        );
+        drop((retained, second, metadata));
+        assert_eq!(ledger.used("file temporary"), 0);
+        writer.close().await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn failed_local_cleanup_retains_quota_until_retry_succeeds() {
         let dir = tempfile::tempdir().unwrap();

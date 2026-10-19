@@ -110,6 +110,89 @@ impl RevisionRecord {
     }
 }
 
+/// Encode complete original records with the shared binary schema.
+/// Segment order is strict and consecutive, including result-only revisions.
+pub(crate) fn batch(
+    records: &[RevisionRecord],
+    caps: ArtifactCaps,
+) -> Result<arrow_array::RecordBatch, FormatError> {
+    use Cell::{Bytes, Null, Text, U};
+
+    use super::page::arrays::{self, Cell};
+    if records.is_empty()
+        || records
+            .windows(2)
+            .any(|r| r[0].revision.checked_add(1) != Some(r[1].revision))
+    {
+        return Err(FormatError::Corruption("result segment coverage"));
+    }
+    let schema = result_schema();
+    let object_bytes = records
+        .iter()
+        .map(|record| match record.body() {
+            OriginalResult::Schema { definition } => {
+                definition.key().len().max(definition.version().len())
+            }
+            OriginalResult::Data { operation_id, .. } => operation_id.len(),
+        })
+        .max()
+        .unwrap_or(0) as u64;
+    let shape = PageShape {
+        rows: records.len() as u64,
+        file_keys: 0,
+        key_bytes: 0,
+        object_bytes,
+        selection_items: 0,
+    };
+    if !IpcBounds::for_schema(&schema, shape)?.fits(caps.encoded, caps.decoded) {
+        return Err(FormatError::ResourceExhausted("result segment preflight"));
+    }
+    let mut columns = vec![Vec::with_capacity(records.len()); schema.fields().len()];
+    for record in records {
+        let mut row = vec![
+            U(record.revision),
+            Bytes(record.schema.to_vec()),
+            U(record.kind() as u64),
+        ];
+        match &record.body {
+            OriginalResult::Schema { definition } => {
+                row.push(super::page::values::object(definition));
+                row.extend(vec![Null; 6]);
+            }
+            OriginalResult::Data {
+                operation_id,
+                request_digest,
+                outcome,
+            } => {
+                row.extend([
+                    Null,
+                    Text(operation_id.clone()),
+                    Bytes(request_digest.to_vec()),
+                    U(status_tag(outcome.status) as u64),
+                    U(outcome.affected_rows),
+                    U(outcome.revision),
+                    U(outcome.observed_checkpoint),
+                ]);
+            }
+        }
+        for (column, value) in columns.iter_mut().zip(row) {
+            column.push(value);
+        }
+    }
+    let arrays = schema
+        .fields()
+        .iter()
+        .zip(&columns)
+        .map(|(field, cells)| arrays::array(field, cells))
+        .collect::<Result<Vec<_>, _>>()?;
+    let batch = arrow_array::RecordBatch::try_new(schema, arrays)
+        .map_err(|_| FormatError::Corruption("result arrays"))?;
+    if batch.get_array_memory_size() as u64 > caps.decoded {
+        return Err(FormatError::ResourceExhausted("result segment decoded"));
+    }
+    Ok(batch)
+}
+
 /// Binary status tags preserve the existing WAL business meaning.
 pub fn status_tag(status: OperationStatus) -> u8 {
     match status {

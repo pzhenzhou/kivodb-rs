@@ -1,7 +1,7 @@
 //! Local, immutable directory pages and their authenticated IPC message codec.
 //! Pack ownership and remote reads are deliberately outside this module.
 pub(super) mod arrays;
-mod values;
+pub(super) mod values;
 use std::sync::Arc;
 
 use arrays::Cell;

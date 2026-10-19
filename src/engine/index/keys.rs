@@ -70,6 +70,31 @@ pub struct KeyCodec {
 }
 
 impl KeyCodec {
+    /// Compose the persisted cluster order from already validated row keys.
+    /// Each field tuple has one codec prefix; the composed tuple has one prefix.
+    pub(crate) fn cluster_from_keys(
+        &self,
+        layout: &PhysicalLayout,
+        keys: &RowKeys,
+    ) -> Result<EncodedKey, KeyError> {
+        let mut out = KeyBytes {
+            bytes: vec![1],
+            max: self.max_bytes,
+        };
+        for path in layout.cluster_fields() {
+            let key = keys
+                .fields
+                .iter()
+                .find(|(field, _)| field == path)
+                .ok_or(KeyError::InvalidInput("missing cluster field"))?;
+            if key.1.as_bytes().first() != Some(&1) {
+                return Err(KeyError::InvalidInput("cluster field codec"));
+            }
+            out.write(&key.1.as_bytes()[1..])?;
+        }
+        Ok(EncodedKey(out.bytes.into()))
+    }
+
     pub fn new(limits: &SchemaLimits) -> Self {
         Self {
             max_bytes: limits.max_key_bytes,
@@ -614,6 +639,23 @@ impl<'a> Scalar<'a> {
 struct KeyBytes {
     bytes: Vec<u8>,
     max: usize,
+}
+
+/// Encode one non-null scalar with the same typed ordering as index tuples.
+/// Pruning callers retain NULL counts separately and must treat unsupported
+/// or oversized extrema as unavailable, never as an empty value.
+pub(crate) fn scalar_value(
+    array: &dyn Array,
+    logical: &LogicalType,
+    row: usize,
+    max_bytes: usize,
+) -> Result<Vec<u8>, KeyError> {
+    let mut output = KeyBytes {
+        bytes: Vec::new(),
+        max: max_bytes,
+    };
+    Scalar::bind(array, logical)?.encode(row, &mut output)?;
+    Ok(output.bytes)
 }
 impl KeyBytes {
     fn check(&self, additional: usize) -> Result<(), KeyError> {

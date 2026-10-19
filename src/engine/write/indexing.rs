@@ -144,6 +144,7 @@ impl State {
                         operations: None,
                         revisions: None,
                         format: format.clone(),
+                        lease: None,
                     })
                 }),
                 history_format,
@@ -363,7 +364,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
         }
     }
 }
-async fn resolve_base(
+pub(super) async fn resolve_base(
     table: &Arc<Table>,
     previous: &ReadView,
     snapshot: Arc<crate::index::base::DirectorySnapshot>,

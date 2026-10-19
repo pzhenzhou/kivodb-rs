@@ -3,6 +3,7 @@
 mod keys;
 mod postings;
 
+pub(crate) use keys::scalar_value;
 pub use keys::{BoundKeys, EncodedKey, KeyCodec, KeyError, PrimaryRow, RowKeys};
 pub use postings::{PostingDirectory, PostingDomain, PostingError, PostingPage};
 

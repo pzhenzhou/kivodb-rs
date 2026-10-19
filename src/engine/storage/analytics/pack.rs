@@ -109,6 +109,14 @@ impl PackProposal {
         &mut self,
         writer: &Arc<FileWriter<S>>,
     ) -> Result<PackedCandidate, EngineError> {
+        self.finish_before(writer, None).await
+    }
+
+    pub(crate) async fn finish_before<S: DataObjects + 'static>(
+        &mut self,
+        writer: &Arc<FileWriter<S>>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<PackedCandidate, EngineError> {
         if self.metadata_lease.is_none() {
             // Each retained reference holds its object strings, its summary
             // tuples and fixed fields. New pages use the planned pack key and
@@ -218,11 +226,20 @@ impl PackProposal {
                     .encoded
                     .as_ref()
                     .ok_or_else(|| format("missing encoded pack"))?;
-                pending.upload = Some(writer.upload_object(
-                    file.clone(),
-                    pending.key.clone(),
-                    ObjectKind::DirectoryPack,
-                )?);
+                pending.upload = Some(if let Some(deadline) = deadline {
+                    writer.upload_object_before(
+                        file.clone(),
+                        pending.key.clone(),
+                        ObjectKind::DirectoryPack,
+                        deadline,
+                    )?
+                } else {
+                    writer.upload_object(
+                        file.clone(),
+                        pending.key.clone(),
+                        ObjectKind::DirectoryPack,
+                    )?
+                });
             }
             let result = pending.upload.as_mut().unwrap().wait_mut().await;
             pending.upload = None;

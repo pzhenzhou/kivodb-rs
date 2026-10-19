@@ -8,7 +8,7 @@ use crate::storage::analytics::page::FileKey;
 use crate::storage::analytics::*;
 use crate::wal::WalStorage;
 
-struct Source {
+pub(super) struct Source {
     values: Mutex<BTreeMap<crate::index::EncodedKey, BaseLocation>>,
     requests: Mutex<Vec<Vec<crate::index::EncodedKey>>>,
     error: Mutex<Option<EngineError>>,
@@ -57,11 +57,22 @@ impl PkSnapshot for Source {
         })
     }
 }
-async fn fixture(c: &KivoConfig) -> (Arc<WriteService>, WriteTable, Arc<Source>) {
+pub(super) async fn fixture(c: &KivoConfig) -> (Arc<WriteService>, WriteTable, Arc<Source>) {
+    fixture_with_limits(
+        c,
+        crate::common::config::AnalyticsFormatLimits::correctness_profile(),
+    )
+    .await
+}
+
+pub(super) async fn fixture_with_limits(
+    c: &KivoConfig,
+    limits: crate::common::config::AnalyticsFormatLimits,
+) -> (Arc<WriteService>, WriteTable, Arc<Source>) {
     let mut spec: crate::catalog::TableSpec = serde_json::from_value(serde_json::json!({"name":"analytics", "columns":{"id":{"type":"int64"}}, "keys":{"pk":["id"]}, "primary_key":"pk", "value":{"nullable":true}})).unwrap();
     spec.analytics = Some(crate::catalog::AnalyticsSpec {
         layout: crate::catalog::PhysicalLayoutSpec::default(),
-        limits: crate::common::config::AnalyticsFormatLimits::correctness_profile(),
+        limits,
     });
     let definition = Arc::new(
         spec.compile(
@@ -107,6 +118,26 @@ async fn fixture(c: &KivoConfig) -> (Arc<WriteService>, WriteTable, Arc<Source>)
     *table.inner.pk_source.lock().unwrap() = source.clone();
     table.activate().unwrap();
     (service, table, source)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_unrepresentable_row_is_rejected_before_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config(&dir);
+    c.analytics_write.target_bytes = 1;
+    c.analytics_write.file_bytes = 1;
+    let (service, table, _) = fixture(&c).await;
+    let before = table.progress().unwrap().ingested();
+    assert!(matches!(
+        table.put(batch(vec![7])).await,
+        Err(EngineError::ResourceExhausted {
+            resource: "analytics single-row representation"
+        })
+    ));
+    assert_eq!(table.progress().unwrap().ingested(), before);
+    assert_eq!(service.resources.used("accepted requests"), 0);
+    assert_eq!(service.resources.used("accepted bytes"), 0);
+    table.close().await.unwrap();
 }
 fn object(kind: ObjectKind) -> Arc<ObjectRef> {
     Arc::new(

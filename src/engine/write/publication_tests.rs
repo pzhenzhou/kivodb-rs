@@ -48,6 +48,8 @@ impl Memory {
         bytes: ObjectBytes,
         condition: WriteCondition,
     ) -> Result<ObjectIdentity, ObjectError> {
+        // The remote fixture owns a copy, not the caller's upload-buffer lease.
+        let bytes = ObjectBytes::new(bytes.as_slice().to_vec(), usize::MAX)?;
         let mut objects = self.objects.lock().unwrap();
         let valid = match &condition {
             WriteCondition::IfAbsent => !objects.contains_key(&key),

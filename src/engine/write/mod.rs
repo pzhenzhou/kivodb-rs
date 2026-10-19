@@ -199,9 +199,10 @@ struct Gate {
     accepted: usize,
     pending_bytes: u64,
 }
-struct Table {
+pub(crate) struct Table {
     file_writers: Mutex<Vec<Arc<crate::storage::analytics::file_write::Registry>>>,
     definition: Arc<TableDef>,
+    history_format: Option<Arc<crate::storage::analytics::HistoryFormat>>,
     backlog: Mutex<backlog::State>,
     readers: Arc<std::sync::atomic::AtomicUsize>,
     service: Arc<WriteService>,
@@ -216,6 +217,7 @@ struct Table {
     index_scheduled: AtomicBool,
     index_stopped: AtomicBool,
     pk_source: Mutex<Arc<dyn crate::index::base::PkSnapshot>>,
+    operation_source: Mutex<Option<Arc<dyn crate::index::base::OperationSource>>>,
     index_idle: watch::Sender<bool>,
     index_changed: watch::Sender<u64>,
     index_notifications: std::sync::atomic::AtomicU64,
@@ -235,7 +237,7 @@ struct Table {
 /// Immutable history handle. Preparation completion order determines commit order.
 #[derive(Clone)]
 pub struct WriteTable {
-    inner: Arc<Table>,
+    pub(crate) inner: Arc<Table>,
 }
 impl WriteTable {
     pub(crate) fn prepared(definition: Arc<TableDef>, service: Arc<WriteService>) -> Self {
@@ -247,8 +249,9 @@ impl WriteTable {
         let history_format = crate::storage::analytics::HistoryFormat::from_definition(&definition)
             .expect("TableDef construction validates immutable history control")
             .map(Arc::new);
-        let indexes = indexing::State::new(definition.clone(), pin, history_format);
+        let indexes = indexing::State::new(definition.clone(), pin, history_format.clone());
         let inner = Arc::new(Table {
+            history_format,
             file_writers: Mutex::new(Vec::new()),
             backlog: Mutex::new(backlog::State::default()),
             readers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -274,6 +277,7 @@ impl WriteTable {
             index_scheduled: AtomicBool::new(false),
             index_stopped: AtomicBool::new(false),
             pk_source: Mutex::new(Arc::new(crate::index::base::UnavailablePkSnapshot)),
+            operation_source: Mutex::new(None),
             index_idle: watch::channel(true).0,
             index_changed: indexing::channel(),
             index_notifications: indexing::counter(),
@@ -855,34 +859,114 @@ impl Writer for WriteTable {
 }
 impl OperationTracker for WriteTable {
     async fn resolve_operation(&self, id: OperationId) -> Result<OperationResolution, EngineError> {
-        // Accepted membership and publication are observed in this lock order.
-        let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
-        let publication = self
-            .inner
-            .publication
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if gate.dropped {
-            return Err(EngineError::Dropped);
-        }
-        let runs = &publication.0;
-        let state = if let Some(result) = runs.results.get(&id) {
-            OperationState::Committed(result.clone())
-        } else if self.inner.service.failed.load(Ordering::Acquire) {
-            return Err(failed());
-        } else if gate.pending.contains_key(&id) {
-            OperationState::Pending
-        } else {
-            if !gate.active {
-                return Err(EngineError::NotFound);
+        // Capture the installed result root under the same lock as in-memory
+        // results. Cleanup can remove covered results only after this handoff.
+        let (snapshot, source, ingested) = {
+            let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+            let publication = self
+                .inner
+                .publication
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if gate.dropped {
+                return Err(EngineError::Dropped);
             }
+            let runs = &publication.0;
+            let state = if let Some(result) = runs.results.get(&id) {
+                Some(OperationState::Committed(result.clone()))
+            } else if self.inner.service.failed.load(Ordering::Acquire) {
+                return Err(failed());
+            } else if gate.pending.contains_key(&id) {
+                Some(OperationState::Pending)
+            } else {
+                if !gate.active {
+                    return Err(EngineError::NotFound);
+                }
+                None
+            };
+            let snapshot = publication
+                .2
+                .view
+                .directories
+                .clone()
+                .filter(|d| d.checkpoint > 0);
+            if state.is_some() || snapshot.is_none() {
+                return Ok(OperationResolution {
+                    identity: self.identity().clone(),
+                    operation: id,
+                    retained_from: u64::from(runs.ingested > 0),
+                    retained_through: runs.ingested,
+                    state: state.unwrap_or(OperationState::NotCommitted),
+                });
+            }
+            let source = self
+                .inner
+                .operation_source
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .ok_or(EngineError::Unsupported {
+                    operation: "analytics original result reader",
+                })?;
+            (snapshot.ok_or_else(failed)?, source, runs.ingested)
+        };
+        let bytes = snapshot.format.limits().result_segment.decoded;
+        let lease = self.inner.service.resources.reserve(
+            &mut self.inner.service.resources.lock(),
+            vec![crate::resources::Claim::global(
+                "result lookup",
+                bytes,
+                self.inner.service.config.write.index_workspace_bytes,
+            )],
+            "original operation lookup",
+        )?;
+        let record = source
+            .lookup(crate::index::base::OperationRequest {
+                snapshot: snapshot.clone(),
+                operation: id.as_str().into(),
+                output_bytes: bytes,
+                deadline: tokio::time::Instant::now()
+                    + self.inner.service.config.checkpoint.retry_round_timeout,
+                lease: Arc::new(lease),
+            })
+            .await?;
+        let state = if let Some(record) = record {
+            if record.revision() > snapshot.checkpoint {
+                return Err(EngineError::Corruption {
+                    reason: "original result beyond capture".into(),
+                });
+            }
+            let crate::storage::analytics::OriginalResult::Data {
+                operation_id,
+                request_digest,
+                outcome,
+            } = record.body()
+            else {
+                return Err(EngineError::Corruption {
+                    reason: "operation points to schema result".into(),
+                });
+            };
+            if operation_id != id.as_str() {
+                return Err(EngineError::Corruption {
+                    reason: "operation result identity".into(),
+                });
+            }
+            OperationState::Committed(RetainedResult {
+                result: CommitResult {
+                    operation: id.clone(),
+                    identity: self.identity().clone(),
+                    original: outcome.clone(),
+                },
+                request_digest: *request_digest,
+            })
+        } else {
             OperationState::NotCommitted
         };
         Ok(OperationResolution {
             identity: self.identity().clone(),
             operation: id,
-            retained_from: if runs.ingested == 0 { 0 } else { 1 },
-            retained_through: runs.ingested,
+            retained_from: 1,
+            retained_through: ingested,
             state,
         })
     }
@@ -1260,3 +1344,6 @@ mod wal_concurrency_tests;
 
 #[cfg(test)]
 mod analytics_tests;
+
+#[cfg(test)]
+mod analytics_checkpoint_tests;

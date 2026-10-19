@@ -43,6 +43,15 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch) {
                 batch,
                 &owner.table.service.config.dynamic,
             )?;
+            if let Some(format) = &owner.table.history_format {
+                crate::checkpoint::analytics::data::admit_rows(
+                    &owner.table.definition,
+                    &batch,
+                    format,
+                    &owner.table.service.config.analytics_write,
+                    &owner.table.service.config.checkpoint,
+                )?;
+            }
             sample.validation_digest = now.elapsed();
             let now = Instant::now();
             let payload = PutPayload::new(

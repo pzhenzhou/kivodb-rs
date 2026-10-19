@@ -513,7 +513,12 @@ async fn turn(table: &Arc<Table>) {
         let c = p.2.view.checkpoint();
         let removed = p.0.trim(c);
         remember(table, &removed);
-        removed
+        let results = if p.2.view.directories.is_some() {
+            p.0.trim_results(c)
+        } else {
+            Vec::new()
+        };
+        (removed, results)
     };
     drop(removed);
     let diagnostic = writer.clone();

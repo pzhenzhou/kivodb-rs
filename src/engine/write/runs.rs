@@ -31,6 +31,13 @@ pub struct RunPin {
     root: OrdMap<u64, Arc<RawRecord>>,
 }
 impl RunPin {
+    pub(crate) fn record(&self, revision: u64) -> Option<&Arc<RawRecord>> {
+        if revision <= self.after || revision > self.through {
+            return None;
+        }
+        self.root.get(&revision)
+    }
+
     pub(crate) fn subinterval(&self, after: u64, through: u64) -> Result<Self, EngineError> {
         if after < self.after || through > self.through || after > through {
             return Err(EngineError::InvalidInput {
@@ -144,6 +151,30 @@ impl RunStore {
         }
         self.covered = self.covered.max(covered);
         removed
+    }
+
+    /// The caller has already installed complete operation/revision roots.
+    /// Return leases so bulk release happens outside the publication lock.
+    pub fn trim_results(
+        &mut self,
+        covered: u64,
+    ) -> Vec<(RetainedResult, Option<Arc<crate::resources::Lease>>)> {
+        let keys: Vec<_> = self
+            .results
+            .iter()
+            .filter(|(_, r)| r.result.original.revision <= covered)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut retired = Vec::with_capacity(keys.len());
+        for id in keys {
+            if let Some(result) = self.results.remove(&id) {
+                let bytes = id.as_str().len() as u64 + 256;
+                self.result_bytes = self.result_bytes.saturating_sub(bytes);
+                self.bytes = self.bytes.saturating_sub(bytes);
+                retired.push((result, self.result_leases.remove(&id)));
+            }
+        }
+        retired
     }
 
     pub fn pin(

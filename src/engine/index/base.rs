@@ -22,6 +22,8 @@ pub struct DirectorySnapshot {
     pub operations: Option<Arc<PageRef>>,
     pub revisions: Option<Arc<PageRef>>,
     pub format: Arc<HistoryFormat>,
+    /// The snapshot retains its root-reference allocation charge.
+    pub lease: Option<Arc<dyn Send + Sync>>,
 }
 impl DirectorySnapshot {
     pub fn validate(&self, schema: &TableDef) -> Result<(), EngineError> {
@@ -110,6 +112,79 @@ impl DescriptorSource for UnavailableDescriptorSource {
         Box::pin(async {
             Err(EngineError::Unsupported {
                 operation: "analytics descriptor stream",
+            })
+        })
+    }
+}
+
+/// One authenticated deletion page at a fixed file-directory capture. The
+/// returned selection uses the full file domain and contains only this page.
+pub struct DeletionRequest {
+    pub snapshot: Arc<DirectorySnapshot>,
+    pub file: FileState,
+    pub number: u64,
+    pub output_bytes: u64,
+    pub deadline: tokio::time::Instant,
+    pub lease: Arc<dyn Send + Sync>,
+}
+pub trait DeletionSource: Send + Sync {
+    fn available(&self) -> bool {
+        true
+    }
+    fn page(
+        &self,
+        request: DeletionRequest,
+    ) -> BoxFuture<'_, Result<crate::storage::analytics::row_selection::RowSelection, EngineError>>;
+}
+pub struct UnavailableDeletionSource;
+impl DeletionSource for UnavailableDeletionSource {
+    fn available(&self) -> bool {
+        false
+    }
+
+    fn page(
+        &self,
+        _: DeletionRequest,
+    ) -> BoxFuture<'_, Result<crate::storage::analytics::row_selection::RowSelection, EngineError>>
+    {
+        Box::pin(async {
+            Err(EngineError::Unsupported {
+                operation: "analytics deletion reader",
+            })
+        })
+    }
+}
+/// Exact operation lookup includes the original result segment. Implementations
+/// verify its revision-directory association before returning a Data record.
+pub struct OperationRequest {
+    pub snapshot: Arc<DirectorySnapshot>,
+    pub operation: String,
+    pub output_bytes: u64,
+    pub deadline: tokio::time::Instant,
+    pub lease: Arc<dyn Send + Sync>,
+}
+pub trait OperationSource: Send + Sync {
+    fn available(&self) -> bool {
+        true
+    }
+    fn lookup(
+        &self,
+        request: OperationRequest,
+    ) -> BoxFuture<'_, Result<Option<crate::storage::analytics::RevisionRecord>, EngineError>>;
+}
+pub struct UnavailableOperationSource;
+impl OperationSource for UnavailableOperationSource {
+    fn available(&self) -> bool {
+        false
+    }
+
+    fn lookup(
+        &self,
+        _: OperationRequest,
+    ) -> BoxFuture<'_, Result<Option<crate::storage::analytics::RevisionRecord>, EngineError>> {
+        Box::pin(async {
+            Err(EngineError::Unsupported {
+                operation: "analytics operation reader",
             })
         })
     }

@@ -405,6 +405,12 @@ impl Default for CheckpointConfig {
 }
 
 impl CheckpointConfig {
+    /// Two decoded merge inputs, output, sorting and IPC scratch share the
+    /// existing checkpoint workspace. Each run batch uses at most one eighth.
+    pub(crate) fn analytics_sort_chunk_bytes(&self) -> u64 {
+        self.memory_bytes.saturating_sub(32 << 10) / 8
+    }
+
     /// Positive jitter preserves the configured minimum; saturating math caps cost.
     pub fn retry_delay(&self, failures: u64, entropy: u64) -> Duration {
         let exponent = failures.saturating_sub(1).min(31) as u32;

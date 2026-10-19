@@ -13,7 +13,7 @@ use super::StorageError;
 /// Structural input bounds for the single-chunk strategy. This tracks byte
 /// components separately; it is not a quota or a process RSS estimate.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct FlatInput {
+pub(crate) struct FlatInput {
     pub retained_input: u64,
     pub array_nodes: u64,
     pub array_elements: u64,

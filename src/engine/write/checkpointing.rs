@@ -85,6 +85,8 @@ pub(super) struct State {
     pub(super) target: Option<RevisionToken>,
     pub(super) completion: watch::Sender<Option<Result<LocalReady, EngineError>>>,
     pub(super) bundle: Option<checkpoint::Bundle>,
+    pub(super) analytics_backend: Option<Arc<dyn checkpoint::analytics::Backend>>,
+    pub(super) analytics_bundle: Option<checkpoint::analytics::Bundle>,
     pub(super) debt: Option<checkpoint::build::Directory>,
     pub(super) failure: Option<EngineError>,
     pub(super) cleanup_failure: Option<EngineError>,
@@ -124,6 +126,8 @@ impl Default for State {
             target: None,
             completion: watch::channel(None).0,
             bundle: None,
+            analytics_backend: None,
+            analytics_bundle: None,
             debt: None,
             failure: None,
             cleanup_failure: None,
@@ -257,7 +261,13 @@ impl WriteTable {
             publication_id: state
                 .bundle
                 .as_ref()
-                .map(|b| b.manifest.publication.clone()),
+                .map(|b| b.manifest.publication.clone())
+                .or_else(|| {
+                    state
+                        .analytics_bundle
+                        .as_ref()
+                        .and_then(|b| b.report.publication.clone())
+                }),
             publication_age: state.started.map(|s| s.elapsed()),
             pause_age: state.paused_at.map(|s| s.elapsed()),
             attempts: state.attempts,
@@ -269,6 +279,12 @@ impl WriteTable {
                 .bundle
                 .as_ref()
                 .map(|b| b.directory.path.clone())
+                .or_else(|| {
+                    state
+                        .analytics_bundle
+                        .as_ref()
+                        .map(|b| b.directory.path.clone())
+                })
                 .or_else(|| state.debt.as_ref().map(|d| d.path.clone())),
             manifest: state.bundle.as_ref().map(|b| b.manifest.clone()),
             cleanup_failure: state.cleanup_failure.clone(),
@@ -404,6 +420,52 @@ async fn turn(table: &Arc<Table>, input: checkpoint::build::Input, permit: Owned
             state.build_queue += queued.elapsed();
         }
     }
+    if input.view.history_format().is_some() {
+        let backend = table
+            .checkpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .analytics_backend
+            .clone();
+        let directory = checkpoint::build::Directory::reserved(
+            std::path::PathBuf::from(&config.directory).join(crate::common::identity::fresh_id()),
+            permit,
+        );
+        let built = if let Some(backend) = backend {
+            backend.build(input, directory, config).await
+        } else {
+            Err(checkpoint::build::Failure {
+                error: EngineError::Unsupported {
+                    operation: "analytics checkpoint dependencies",
+                },
+                debt: None,
+                cleanup_failure: None,
+                utilization: Utilization::default(),
+            })
+        };
+        drop(cpu);
+        let mut state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+        state.active = false;
+        match built {
+            Ok(bundle) => {
+                state.phase = CheckpointPhase::LocalReady;
+                state.utilization = bundle.report.utilization.clone();
+                state
+                    .completion
+                    .send_replace(Some(Ok(bundle.report.clone())));
+                state.analytics_bundle = Some(bundle);
+            }
+            Err(failure) => {
+                state.phase = CheckpointPhase::Idle;
+                state.failure = Some(failure.error.clone());
+                state.debt = failure.debt;
+                state.cleanup_failure = failure.cleanup_failure;
+                state.completion.send_replace(Some(Err(failure.error)));
+            }
+        }
+        table.checkpoint_idle.send_replace(true);
+        return;
+    }
     let built = tokio::task::spawn_blocking(move || {
         let _cpu = cpu;
         #[cfg(test)]
@@ -444,7 +506,11 @@ pub(super) async fn cleanup(table: &Arc<Table>) -> Result<(), EngineError> {
     let directory = begin_cleanup(table)?;
     finish_cleanup(table, directory).await
 }
-fn begin_cleanup(table: &Table) -> Result<Option<checkpoint::build::Directory>, EngineError> {
+struct Cleanup {
+    directory: Option<checkpoint::build::Directory>,
+    proposal: Option<Arc<dyn checkpoint::analytics::Proposal>>,
+}
+fn begin_cleanup(table: &Table) -> Result<Cleanup, EngineError> {
     let mut state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(pending) = &state.pending {
         return Err(EngineError::PublicationUnknown {
@@ -464,18 +530,28 @@ fn begin_cleanup(table: &Table) -> Result<Option<checkpoint::build::Directory>, 
     }
     state.cleaning = true;
     table.checkpoint_idle.send_replace(false);
-    Ok(state
-        .bundle
-        .take()
-        .map(|b| b.directory)
-        .or_else(|| state.debt.take()))
+    let analytics = state.analytics_bundle.take();
+    let (analytics_directory, proposal) =
+        analytics.map_or((None, None), |b| (Some(b.directory), Some(b.proposal)));
+    Ok(Cleanup {
+        directory: state
+            .bundle
+            .take()
+            .map(|b| b.directory)
+            .or(analytics_directory)
+            .or_else(|| state.debt.take()),
+        proposal,
+    })
 }
-async fn finish_cleanup(
-    table: &Arc<Table>,
-    mut directory: Option<checkpoint::build::Directory>,
-) -> Result<(), EngineError> {
+
+async fn finish_cleanup(table: &Arc<Table>, cleanup: Cleanup) -> Result<(), EngineError> {
+    let Cleanup {
+        mut directory,
+        proposal,
+    } = cleanup;
     let cleanup_bytes = directory.as_ref().map_or(0, |d| d.bytes);
     let result = tokio::task::spawn_blocking(move || {
+        drop(proposal);
         let outcome = directory.as_mut().map_or(Ok(()), |d| d.cleanup());
         (outcome, directory)
     })
