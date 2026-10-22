@@ -280,10 +280,6 @@ pub(crate) async fn encode<S: crate::storage::analytics::file_write::DataObjects
     })
     .await
     .map_err(super::super::worker_error)??;
-    let format = view
-        .history_format()
-        .ok_or_else(|| super::super::corrupt("analytics format"))?
-        .clone();
     let mut files = Vec::new();
     loop {
         let rows_per_file = config.rows_per_file;
@@ -308,90 +304,110 @@ pub(crate) async fn encode<S: crate::storage::analytics::file_write::DataObjects
         let Some((rows, batch, physical)) = next? else {
             break;
         };
-        let encoded = writer.encode(physical)?.wait().await?;
-        let mut offset = 0_usize;
-        for data in encoded {
-            super::super::bound(
-                "incremental data files",
-                files.len() as u64 + 1,
-                config.max_files as u64,
-            )?;
-            let length = data.rows() as usize;
-            let end = offset
-                .checked_add(length)
-                .filter(|n| *n <= rows.len())
-                .ok_or_else(|| super::super::corrupt("file split row coverage"))?;
-            if length == 0 {
-                return Err(super::super::corrupt("empty split data file"));
-            }
-            let file_rows = rows[offset..end].to_vec();
+        encode_block(&view, &writer, &config, &mut files, rows, batch, physical).await?;
+    }
+    Ok(LocalData { files, sorted })
+}
+
+/// Encode one bounded, ordered batch and retain final split-file metadata.
+pub(crate) async fn encode_block<
+    S: crate::storage::analytics::file_write::DataObjects + 'static,
+>(
+    view: &Arc<crate::write::ReadView>,
+    writer: &Arc<crate::storage::analytics::file_write::FileWriter<S>>,
+    config: &crate::common::config::CheckpointConfig,
+    files: &mut Vec<LocalFile>,
+    rows: Vec<super::sort::Row>,
+    batch: RecordBatch,
+    physical: RecordBatch,
+) -> Result<(), EngineError> {
+    let format = view
+        .history_format()
+        .ok_or_else(|| super::super::corrupt("analytics format"))?;
+    let encoded = writer.encode(physical)?.wait().await?;
+    let mut offset = 0_usize;
+    for data in encoded {
+        super::super::bound(
+            "incremental data files",
+            files.len() as u64 + 1,
+            config.max_files as u64,
+        )?;
+        let length = data.rows() as usize;
+        let end = offset
+            .checked_add(length)
+            .filter(|n| *n <= rows.len())
+            .ok_or_else(|| super::super::corrupt("file split row coverage"))?;
+        if length == 0 {
+            return Err(super::super::corrupt("empty split data file"));
+        }
+        let file_rows = rows[offset..end].to_vec();
+        let logical = batch.slice(offset, length);
+        let definition = view.schema().clone();
+        let caps = format.limits().file_descriptor;
+        let statistics = writer
+            .encode_artifact(caps.encoded, caps.decoded, move || {
+                let stats = super::metadata::statistics(&definition, &logical, caps)?;
+                Ok((super::metadata::ipc(&stats, caps)?, ()))
+            })?
+            .wait()
+            .await?
+            .0;
+        let sparse_rows = file_rows.clone();
+        let sparse = writer
+            .encode_artifact(caps.encoded, caps.decoded, move || {
+                Ok((
+                    super::metadata::ipc(&super::metadata::sparse(&sparse_rows)?, caps)?,
+                    (),
+                ))
+            })?
+            .wait()
+            .await?
+            .0;
+        let mut blooms = Vec::new();
+        for key_id in format.layout().bloom_keys() {
             let logical = batch.slice(offset, length);
             let definition = view.schema().clone();
-            let caps = format.limits().file_descriptor;
-            let statistics = writer
+            let key_id = *key_id;
+            let bloom = writer
                 .encode_artifact(caps.encoded, caps.decoded, move || {
-                    let stats = super::metadata::statistics(&definition, &logical, caps)?;
-                    Ok((super::metadata::ipc(&stats, caps)?, ()))
-                })?
-                .wait()
-                .await?
-                .0;
-            let sparse_rows = file_rows.clone();
-            let sparse = writer
-                .encode_artifact(caps.encoded, caps.decoded, move || {
+                    let codec = KeyCodec::new(definition.limits());
+                    let bound = codec
+                        .bind(&definition, &logical)
+                        .map_err(super::super::key_error)?;
+                    let keys = (0..logical.num_rows()).map(|row| {
+                        bound
+                            .encode_row(row as u64)
+                            .map_err(super::super::key_error)?
+                            .named
+                            .into_iter()
+                            .find(|(id, _)| *id == key_id)
+                            .map(|(_, key)| key.as_bytes().to_vec())
+                            .ok_or_else(|| super::super::corrupt("missing declared Bloom key"))
+                    });
                     Ok((
-                        super::metadata::ipc(&super::metadata::sparse(&sparse_rows)?, caps)?,
+                        super::metadata::bloom(logical.num_rows() as u64, keys, caps.encoded)?,
                         (),
                     ))
                 })?
                 .wait()
                 .await?
                 .0;
-            let mut blooms = Vec::new();
-            for key_id in format.layout().bloom_keys() {
-                let logical = batch.slice(offset, length);
-                let definition = view.schema().clone();
-                let key_id = *key_id;
-                let bloom = writer
-                    .encode_artifact(caps.encoded, caps.decoded, move || {
-                        let codec = KeyCodec::new(definition.limits());
-                        let bound = codec
-                            .bind(&definition, &logical)
-                            .map_err(super::super::key_error)?;
-                        let keys = (0..logical.num_rows()).map(|row| {
-                            bound
-                                .encode_row(row as u64)
-                                .map_err(super::super::key_error)?
-                                .named
-                                .into_iter()
-                                .find(|(id, _)| *id == key_id)
-                                .map(|(_, key)| key.as_bytes().to_vec())
-                                .ok_or_else(|| super::super::corrupt("missing declared Bloom key"))
-                        });
-                        Ok((
-                            super::metadata::bloom(logical.num_rows() as u64, keys, caps.encoded)?,
-                            (),
-                        ))
-                    })?
-                    .wait()
-                    .await?
-                    .0;
-                blooms.push((key_id, bloom));
-            }
-            files.push(LocalFile {
-                id: crate::common::identity::fresh_id(),
-                data,
-                statistics,
-                sparse,
-                blooms,
-                cluster_min: file_rows[0].cluster.clone(),
-                cluster_max: file_rows[length - 1].cluster.clone(),
-            });
-            offset = end;
+            blooms.push((key_id, bloom));
         }
-        if offset != rows.len() {
-            return Err(super::super::corrupt("incomplete encoded winner rows"));
-        }
+        files.push(LocalFile {
+            id: crate::common::identity::fresh_id(),
+            data,
+            statistics,
+            sparse,
+            blooms,
+            cluster_min: file_rows[0].cluster.clone(),
+            cluster_max: file_rows[length - 1].cluster.clone(),
+        });
+        offset = end;
     }
-    Ok(LocalData { files, sorted })
+    if offset != rows.len() {
+        return Err(super::super::corrupt("incomplete encoded winner rows"));
+    }
+
+    Ok(())
 }

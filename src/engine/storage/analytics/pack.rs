@@ -117,6 +117,15 @@ impl PackProposal {
         writer: &Arc<FileWriter<S>>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<PackedCandidate, EngineError> {
+        self.finish_protected(writer, deadline, None).await
+    }
+
+    pub(crate) async fn finish_protected<S: DataObjects + 'static>(
+        &mut self,
+        writer: &Arc<FileWriter<S>>,
+        deadline: Option<tokio::time::Instant>,
+        protection: Option<&Arc<crate::gc::Output>>,
+    ) -> Result<PackedCandidate, EngineError> {
         if self.metadata_lease.is_none() {
             // Each retained reference holds its object strings, its summary
             // tuples and fixed fields. New pages use the planned pack key and
@@ -187,6 +196,9 @@ impl PackProposal {
                     return Err(format("pack key length"));
                 }
                 let key = ObjectKey::new(key)?;
+                if let Some(protection) = protection {
+                    protection.key(&key)?;
+                }
                 let encoding = writer.encode_artifact(budget.bytes(), scratch, move || {
                     let pages = nodes
                         .iter()

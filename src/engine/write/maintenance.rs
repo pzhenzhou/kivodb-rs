@@ -12,6 +12,12 @@ use crate::wal::ReclaimBoundary;
 
 #[derive(Clone, Debug, Default)]
 pub struct MaintenanceSample {
+    pub gc_active: bool,
+    pub gc_report: Option<crate::gc::GcReport>,
+    pub gc_retry: super::RetrySample,
+    pub base_files: u64,
+    pub compaction_active: bool,
+    pub compaction: super::compaction::Sample,
     pub queryable_lag: u64,
     pub checkpoint_lag: u64,
     pub uncheckpointed_bytes: u64,
@@ -43,9 +49,10 @@ pub(super) struct State {
     pub(super) fail_reclaims: usize,
     requested: u64,
     driving: bool,
-    checkpoint_retry: Retry,
+    pub(super) checkpoint_retry: Retry,
     reclaim_retry: Retry,
     last_checkpoint: Instant,
+    pub(super) last_compaction: Instant,
     authorized: u64,
     consumers: HashMap<u64, u64>,
     next_consumer: u64,
@@ -66,6 +73,7 @@ impl Default for State {
             checkpoint_retry: Retry::default(),
             reclaim_retry: Retry::default(),
             last_checkpoint: Instant::now(),
+            last_compaction: Instant::now(),
             authorized: 0,
             consumers: HashMap::new(),
             next_consumer: 0,
@@ -214,6 +222,13 @@ impl WriteTable {
         let mut sample = m.sample.clone();
         drop(m);
 
+        sample.base_files = file_count(&p.1);
+        {
+            let gc = self.inner.garbage.lock().unwrap_or_else(|e| e.into_inner());
+            sample.gc_active = gc.active;
+            sample.gc_report = gc.report.clone();
+            sample.gc_retry = gc.retry.snapshot();
+        }
         let c = p.1.checkpoint();
         let q = p.1.queryable();
         sample.queryable_lag = p.0.ingested - q;
@@ -300,6 +315,11 @@ impl WriteTable {
             .checkpoint
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        match super::compaction::sample(&self.inner) {
+            Ok(compaction) => sample.compaction = compaction,
+            Err(error) => sample.failure = Some(error),
+        }
+        sample.compaction_active = s.compacting && s.phase != CheckpointPhase::Idle;
         sample.last_orphan = s.last_orphan.clone();
         sample.orphan_rounds = s.orphan_rounds;
         sample.possible_orphan_bytes = s.possible_orphan_bytes;
@@ -479,10 +499,11 @@ async fn observe(table: &Arc<Table>) {
 fn wal_error(e: crate::wal::WalError) -> EngineError {
     EngineError::WalMaintenance(Arc::new(e))
 }
-async fn turn(table: &Arc<Table>) {
+pub(super) async fn turn(table: &Arc<Table>) {
     if table.service.failed.load(Ordering::Acquire) {
         return;
     }
+    super::garbage::schedule(table);
     let Ok(slot) = table.service.maintenance_cpu.clone().acquire_owned().await else {
         return;
     };
@@ -621,6 +642,28 @@ async fn turn(table: &Arc<Table>) {
     if active || pending || blocked || !cfg.publish || !bound {
         return;
     }
+    let failed_compaction = {
+        let state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+        state.compacting
+            && phase == CheckpointPhase::Idle
+            && failure.is_some()
+            && state.debt.is_none()
+            && state.cleanup_failure.is_none()
+    };
+    if failed_compaction {
+        // Compaction owns its bounded retry policy. Its capacity cannot stop flush.
+        let mut state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+        state.failure = None;
+        state.compacting = false;
+        drop(state);
+        table
+            .maintenance
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .checkpoint_retry
+            .success();
+        return;
+    }
     let backlog_driving = super::backlog::needs_checkpoint(table);
     let driving = {
         let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
@@ -650,7 +693,23 @@ async fn turn(table: &Arc<Table>) {
         }
         return;
     }
-    if !driving || c == q {
+    let compacting = {
+        let s = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+        (s.compacting && (phase != CheckpointPhase::Idle || failure.is_some()))
+            || (!driving
+                && c > 0
+                && super::compaction::sample(table).is_ok_and(|s| s.enabled)
+                && s.compaction_readers.is_some()
+                && (super::compaction::needs_check(table)
+                    || table
+                        .maintenance
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .last_compaction
+                        .elapsed()
+                        >= table.service.config.compaction.interval))
+    };
+    if !compacting && (!driving || c == q) {
         return;
     }
     if let Some(error) = failure {
@@ -725,7 +784,11 @@ async fn turn(table: &Arc<Table>) {
     let result = if phase == CheckpointPhase::LocalReady && !used {
         writer.publish_checkpoint().map(|_| ())
     } else if phase == CheckpointPhase::Idle {
-        writer.request_checkpoint().map(|_| ())
+        if compacting {
+            writer.request_compaction().map(|_| ())
+        } else {
+            writer.request_checkpoint().map(|_| ())
+        }
     } else {
         Ok(())
     };
@@ -803,5 +866,16 @@ pub(super) fn publication_finished(
             &table.service.config.checkpoint,
             Instant::now(),
         );
+    }
+}
+
+pub(super) fn file_count(view: &super::ReadView) -> u64 {
+    match view
+        .directories()
+        .and_then(|d| d.files.as_ref())
+        .map(|r| r.summary())
+    {
+        Some(crate::storage::analytics::SubtreeSummary::Files { count, .. }) => *count,
+        _ => 0,
     }
 }

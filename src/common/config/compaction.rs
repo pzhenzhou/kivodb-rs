@@ -1,0 +1,165 @@
+//! Independent physical maintenance bounds. Disabled until readers are bound.
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use super::{ANALYTICS_DATA_MAX_BYTES, ConfigError, kivo_config};
+
+/// Compaction policy and per-job limits. Defaults require workload calibration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CompactionConfig {
+    pub enabled: bool,
+    pub workers: usize,
+    pub max_inputs: usize,
+    pub max_output_files: usize,
+    pub input_bytes: u64,
+    pub memory_bytes: u64,
+    pub temp_bytes: u64,
+    /// Maximum rows in each output file, independent of flush capacity.
+    pub target_rows: usize,
+    /// Encoded output target; must leave ten percent below the encoder hard cap.
+    pub target_bytes: u64,
+    pub merge_base: usize,
+    pub fan_in: usize,
+    /// Minimum weighted reduction in candidate files per reference query.
+    pub min_read_gain: f64,
+    pub reference_ranges: usize,
+    pub max_boundaries: usize,
+    #[serde(with = "humantime_serde")]
+    pub quiet_after: Duration,
+    pub quiet_fan_in: usize,
+    pub catalog_bytes: u64,
+    pub no_benefit_entries: usize,
+    pub no_benefit_bytes: u64,
+    pub max_attempts: usize,
+    pub min_budget_bytes: u64,
+    pub io_budget_bytes_per_window: u64,
+    #[serde(with = "humantime_serde")]
+    pub io_budget_window: Duration,
+    /// Feedback target, not an unconditional bound on publication latency.
+    #[serde(with = "humantime_serde")]
+    pub commit_window_target: Duration,
+    pub warn_fanout: usize,
+    pub deleted_percent: u64,
+    #[serde(with = "humantime_serde")]
+    pub interval: Duration,
+}
+impl Default for CompactionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            workers: 1,
+            max_inputs: 8,
+            max_output_files: 1024,
+            input_bytes: 1 << 30,
+            memory_bytes: 64 << 20,
+            temp_bytes: 2 << 30,
+            target_rows: 16384,
+            target_bytes: 16 << 20,
+            merge_base: 2,
+            fan_in: 4,
+            min_read_gain: 0.01,
+            reference_ranges: 32,
+            max_boundaries: 4096,
+            quiet_after: Duration::from_secs(300),
+            quiet_fan_in: 2,
+            catalog_bytes: 16 << 20,
+            no_benefit_entries: 65536,
+            no_benefit_bytes: 16 << 20,
+            max_attempts: 3,
+            min_budget_bytes: 1 << 20,
+            io_budget_bytes_per_window: 2 << 30,
+            io_budget_window: Duration::from_secs(60),
+            commit_window_target: Duration::from_millis(100),
+            warn_fanout: 16,
+            deleted_percent: 30,
+            interval: Duration::from_secs(60),
+        }
+    }
+}
+impl CompactionConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        for (value, field) in [
+            (self.interval, "compaction.interval"),
+            (self.quiet_after, "compaction.quiet_after"),
+            (self.io_budget_window, "compaction.io_budget_window"),
+            (self.commit_window_target, "compaction.commit_window_target"),
+        ] {
+            kivo_config::validate_duration(value, false, field)?;
+        }
+        if !(1..=16).contains(&self.workers)
+            || !(2..=8).contains(&self.max_inputs)
+            || !(1..=1024).contains(&self.max_output_files)
+            || !(1..=1 << 30).contains(&self.input_bytes)
+            || !(1 << 20..=u32::MAX as u64).contains(&self.memory_bytes)
+            || self.temp_bytes == 0
+            || self.target_rows == 0
+            || self.target_bytes == 0
+            || u128::from(self.target_bytes) * 10 > u128::from(ANALYTICS_DATA_MAX_BYTES) * 9
+            || !(2..=self.max_inputs).contains(&self.merge_base)
+            || !(2..=self.max_inputs).contains(&self.fan_in)
+            || !(2..=self.fan_in).contains(&self.quiet_fan_in)
+            || !self.min_read_gain.is_finite()
+            || self.min_read_gain <= 0.0
+            || self.reference_ranges < 3
+            || self.max_boundaries < 2
+            || self.catalog_bytes == 0
+            || self.no_benefit_entries == 0
+            || self.no_benefit_bytes == 0
+            || self.max_attempts == 0
+            || !(1..=self.input_bytes).contains(&self.min_budget_bytes)
+            || self.io_budget_bytes_per_window < self.min_budget_bytes
+            || self.warn_fanout < self.fan_in
+            || !(1..=100).contains(&self.deleted_percent)
+        {
+            return Err(ConfigError::Message("invalid compaction bounds".into()));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GcConfig {
+    pub enabled: bool,
+    #[serde(with = "humantime_serde")]
+    pub interval: std::time::Duration,
+    pub list_page: usize,
+    pub max_objects: usize,
+    pub scan_bytes: u64,
+    #[serde(with = "humantime_serde")]
+    pub timeout: std::time::Duration,
+}
+impl Default for GcConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval: std::time::Duration::from_secs(60),
+            list_page: 256,
+            max_objects: 65536,
+            scan_bytes: 64 << 20,
+            timeout: std::time::Duration::from_secs(30),
+        }
+    }
+}
+impl GcConfig {
+    pub fn validate(&self) -> Result<(), config::ConfigError> {
+        super::kivo_config::validate_duration(self.interval, false, "gc.interval")?;
+        super::kivo_config::validate_duration(self.timeout, false, "gc.timeout")?;
+        if self.list_page == 0
+            || self.list_page > 1000
+            || self.max_objects < self.list_page
+            || self.scan_bytes < 1 << 20
+            || self.timeout.is_zero()
+            || self.interval.is_zero()
+        {
+            return Err(config::ConfigError::Message("invalid GC bounds".into()));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "compaction_tests.rs"]
+mod tests;

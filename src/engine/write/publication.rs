@@ -42,7 +42,7 @@ impl<O: MetadataObjects> Objects for O {
 }
 pub(super) struct Remote {
     objects: Arc<dyn Objects>,
-    limits: Limits,
+    pub(super) limits: Limits,
 }
 impl MetadataObjects for Remote {
     async fn read(&self, target: ReadTarget, limit: usize) -> Result<Object, ObjectError> {
@@ -85,6 +85,7 @@ pub(super) struct Pending {
     current: Current,
     bytes: ObjectBytes,
     prepared: Arc<ReadView>,
+    catalog: Option<Result<Arc<crate::checkpoint::compaction::catalog::Catalog>, EngineError>>,
     pause: String,
     fence: std::sync::Mutex<Option<FenceAttempt>>,
 }
@@ -613,6 +614,7 @@ async fn start(
     };
     let current = Current {
         format: 1,
+        index_format: None,
         history: head.current.history.clone(),
         generation: head.current.generation + 1,
         checkpoint: prepared.checkpoint(),
@@ -635,6 +637,7 @@ async fn start(
     };
     let pending = Arc::new(Pending {
         id: current.publication.clone(),
+        catalog: None,
         original: head,
         current,
         bytes,
@@ -1039,6 +1042,7 @@ fn excluded(
 }
 fn same_pointer(a: &Current, b: &Current) -> bool {
     a.format == b.format
+        && a.index_format == b.index_format
         && a.history == b.history
         && a.generation == b.generation
         && a.checkpoint == b.checkpoint
@@ -1071,6 +1075,10 @@ async fn install(
         p.2.checkpoint_raw_bytes = p.0.prefix_bytes(pending.current.checkpoint);
         let old = std::mem::replace(&mut p.2.view, pending.prepared.clone());
         p.2.pause = None;
+        table
+            .service
+            .protection
+            .authority(&head.current.history, head.current.manifest.clone());
         s.head = Some(head);
         s.paused_at = None;
         s.pending = None;
@@ -1080,6 +1088,12 @@ async fn install(
         // I, the complete result root, and accepted membership are untouched.
         old
     };
+    // Catalog is advisory: a capacity failure pauses compaction, never flush.
+    super::compaction::installed(
+        table,
+        pending.catalog.clone(),
+        pending.current.checkpoint > old.checkpoint(),
+    )?;
     #[cfg(test)]
     super::recovery_crashpoint("after_install");
     drop(old);
@@ -1184,6 +1198,7 @@ impl WriteTable {
                 manifest: m.clone(),
                 directory,
                 report: checkpoint::LocalReady {
+                    compaction: None,
                     target: RevisionToken {
                         identity: m.history.clone(),
                         revision: m.target,
@@ -1338,7 +1353,7 @@ impl WriteTable {
     }
 }
 
-fn remote_error(e: CatalogError) -> EngineError {
+pub(super) fn remote_error(e: CatalogError) -> EngineError {
     match e {
         CatalogError::OutcomeUnknown { operation } => {
             EngineError::Object(ObjectError::OutcomeUnknown(operation))
@@ -1485,7 +1500,8 @@ async fn start_analytics(
     let capture = proposal.view();
     if capture.base_manifest() != Some(&head.current.manifest)
         || capture.checkpoint() != head.current.checkpoint
-        || capture.queryable() <= capture.checkpoint()
+        || capture.queryable() < capture.checkpoint()
+        || (capture.queryable() == capture.checkpoint() && !proposal.physical_rewrite())
     {
         return Err(checkpoint::corrupt("analytics publication parent"));
     }
@@ -1576,6 +1592,8 @@ async fn start_analytics(
         .map_err(checkpoint::corrupt)?,
     ));
     frozen.snapshot.validate(&table.definition)?;
+    let pin = table.service.protection.root(manifest.clone())?;
+    frozen.snapshot.lease = Some(Arc::new((frozen.snapshot.lease.take(), pin)));
     // The fixed reservation covers every admitted survivor, including work
     // accepted while artifact upload ran. Configuration proves R <= this cap.
     let handoff = table.service.resources.reserve(
@@ -1640,6 +1658,7 @@ async fn start_analytics(
     };
     let current = Current {
         format: head.current.format,
+        index_format: head.current.index_format.clone(),
         history: head.current.history.clone(),
         generation: head.current.generation + 1,
         checkpoint: prepared.checkpoint(),
@@ -1655,6 +1674,7 @@ async fn start_analytics(
         }
     };
     let pending = Arc::new(Pending {
+        catalog: frozen.catalog,
         id,
         original: head,
         current,

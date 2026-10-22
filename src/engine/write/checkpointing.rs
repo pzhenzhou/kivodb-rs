@@ -80,6 +80,8 @@ pub(super) struct State {
     pub(super) published: watch::Sender<Option<Result<RevisionToken, EngineError>>>,
     pub(super) phase: CheckpointPhase,
     pub(super) input: Option<checkpoint::build::Input>,
+    pub(super) compacting: bool,
+    pub(super) compaction_readers: Option<crate::checkpoint::compaction::Readers>,
     pub(super) active: bool,
     pub(super) cleaning: bool,
     pub(super) target: Option<RevisionToken>,
@@ -121,6 +123,8 @@ impl Default for State {
             published: watch::channel(None).0,
             phase: CheckpointPhase::Idle,
             input: None,
+            compacting: false,
+            compaction_readers: None,
             active: false,
             cleaning: false,
             target: None,
@@ -140,7 +144,7 @@ impl State {
         self.blocked.clone().or_else(|| {
             self.failure
                 .as_ref()
-                .filter(|e| matches!(e, EngineError::CheckpointCapacity { .. }))
+                .filter(|e| !self.compacting && matches!(e, EngineError::CheckpointCapacity { .. }))
                 .cloned()
         })
     }
@@ -165,6 +169,21 @@ impl WriteTable {
     /// Capture T=Q once. Repeated requests coalesce through LocalReady. This
     /// method neither waits for I nor publishes remote checkpoint authority.
     pub fn request_checkpoint(&self) -> Result<CheckpointTicket, EngineError> {
+        self.request_build(false)
+    }
+
+    /// Build a physical rewrite at fixed C. Publication uses the same owner as
+    /// flush. Disabling compaction leaves logical visibility unchanged.
+    pub fn request_compaction(&self) -> Result<CheckpointTicket, EngineError> {
+        if self.check_compaction_enabled().is_err() {
+            return Err(EngineError::Unsupported {
+                operation: "compaction disabled",
+            });
+        }
+        self.request_build(true)
+    }
+
+    fn request_build(&self, compacting: bool) -> Result<CheckpointTicket, EngineError> {
         let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
         if gate.dropped {
             return Err(EngineError::Dropped);
@@ -186,7 +205,24 @@ impl WriteTable {
                 .publication
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let view = p.2.view.clone();
+            let view = if compacting {
+                let mut view = (*p.2.view).clone();
+                if view.history_format().is_none() || view.checkpoint() == 0 {
+                    return Err(EngineError::Unsupported {
+                        operation: "compaction requires analytics base",
+                    });
+                }
+                view.queryable = view.checkpoint();
+                view.tail = p.0.pin(
+                    view.identity().clone(),
+                    view.checkpoint(),
+                    view.checkpoint(),
+                )?;
+                view.roots = Arc::new(crate::index::IndexSnapshot::empty(&self.inner.definition));
+                Arc::new(view)
+            } else {
+                p.2.view.clone()
+            };
             let records =
                 p.0.pin(view.identity().clone(), view.checkpoint(), view.queryable())?;
             checkpoint::build::Input { view, records }
@@ -200,12 +236,36 @@ impl WriteTable {
         if let Some(error) = state.capacity_failure() {
             return Err(error);
         }
+        if compacting
+            && state.phase == CheckpointPhase::Idle
+            && let Some(error) = &state.failure
+        {
+            if !matches!(error, EngineError::Unsupported { .. })
+                && !matches!(
+                    error.retry_class(),
+                    crate::api::RetryClass::Capacity | crate::api::RetryClass::Transient
+                )
+            {
+                return Err(error.clone());
+            }
+            self.inner
+                .maintenance
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .checkpoint_retry
+                .success();
+        }
         if state.debt.is_some() || state.cleaning {
             return Err(EngineError::ResourceExhausted {
                 resource: "checkpoint cleanup debt",
             });
         }
         if state.phase != CheckpointPhase::Idle {
+            if compacting != state.compacting {
+                return Err(EngineError::Conflict {
+                    reason: "another maintenance proposal owns publication".into(),
+                });
+            }
             return Ok(CheckpointTicket {
                 completion: state.completion.subscribe(),
             });
@@ -214,6 +274,14 @@ impl WriteTable {
             identity: view.identity().clone(),
             revision: view.queryable(),
         };
+        if compacting {
+            self.inner
+                .maintenance
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_compaction = std::time::Instant::now();
+        }
+        state.compacting = compacting;
         state.target = Some(target.clone());
         state.failure = None;
         state.utilization = Utilization::default();
@@ -221,8 +289,9 @@ impl WriteTable {
         let ticket = CheckpointTicket {
             completion: state.completion.subscribe(),
         };
-        if target.revision == view.checkpoint() {
+        if !compacting && target.revision == view.checkpoint() {
             state.completion.send_replace(Some(Ok(LocalReady {
+                compaction: None,
                 target,
                 publication: None,
                 utilization: Utilization::default(),
@@ -233,12 +302,32 @@ impl WriteTable {
             tokio::time::Instant::now() + self.inner.service.config.checkpoint.retry_round_timeout,
         );
         state.queued_at = Some(std::time::Instant::now());
-        state.phase = CheckpointPhase::Build;
-        state.input = Some(input);
+        state.phase = if compacting {
+            CheckpointPhase::Checking
+        } else {
+            CheckpointPhase::Build
+        };
         self.inner.checkpoint_idle.send_replace(false);
+        if compacting {
+            state.active = true;
+            let table = self.inner.clone();
+            tokio::spawn(async move {
+                let owner = table.clone();
+                if let Err(error) =
+                    tokio::spawn(super::compaction::check_and_queue(owner, input)).await
+                {
+                    table.service.mark_failed();
+                    super::compaction::complete_check(&table, Err(checkpoint::worker_error(error)));
+                }
+            });
+        } else {
+            state.input = Some(input);
+        }
         drop(state);
         drop(gate);
-        self.inner.service.scheduler.request_checkpoint(&self.inner);
+        if !compacting {
+            self.inner.service.scheduler.request_checkpoint(&self.inner);
+        }
         Ok(ticket)
     }
 
@@ -402,8 +491,23 @@ fn cancel_queued(table: &Table) {
         table.checkpoint_idle.send_replace(true);
     }
 }
-async fn turn(table: &Arc<Table>, input: checkpoint::build::Input, permit: OwnedSemaphorePermit) {
-    let config = table.service.config.checkpoint.clone();
+pub(super) async fn turn(
+    table: &Arc<Table>,
+    input: checkpoint::build::Input,
+    permit: OwnedSemaphorePermit,
+) {
+    let (compacting, readers) = {
+        let state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+        (state.compacting, state.compaction_readers.clone())
+    };
+    let mut config = table.service.config.checkpoint.clone();
+    if compacting {
+        config.memory_bytes = table.service.config.compaction.memory_bytes;
+        config.temp_bytes = table.service.config.compaction.temp_bytes;
+        config.max_files = table.service.config.compaction.max_output_files;
+        config.rows_per_file = table.service.config.compaction.target_rows;
+        config.max_object_bytes = table.service.config.compaction.target_bytes as usize;
+    }
     #[cfg(test)]
     let hooks = table.clone();
     let cpu = table
@@ -432,8 +536,15 @@ async fn turn(table: &Arc<Table>, input: checkpoint::build::Input, permit: Owned
             permit,
         );
         let built = if let Some(backend) = backend {
-            backend.build(input, directory, config).await
+            if compacting {
+                drop(cpu);
+                backend.compact(input, directory, config, readers).await
+            } else {
+                drop(cpu);
+                backend.build(input, directory, config).await
+            }
         } else {
+            drop(cpu);
             Err(checkpoint::build::Failure {
                 error: EngineError::Unsupported {
                     operation: "analytics checkpoint dependencies",
@@ -443,7 +554,17 @@ async fn turn(table: &Arc<Table>, input: checkpoint::build::Input, permit: Owned
                 utilization: Utilization::default(),
             })
         };
-        drop(cpu);
+        if compacting {
+            let candidate = super::compaction::lock(table)
+                .ok()
+                .and_then(|state| state.candidate.clone());
+            if let Some(candidate) = candidate {
+                let error = built.as_ref().err().map(|failure| &failure.error);
+                if super::compaction::finished(table, &candidate, error).is_err() {
+                    table.service.mark_failed();
+                }
+            }
+        }
         let mut state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
         state.active = false;
         match built {
@@ -454,6 +575,21 @@ async fn turn(table: &Arc<Table>, input: checkpoint::build::Input, permit: Owned
                     .completion
                     .send_replace(Some(Ok(bundle.report.clone())));
                 state.analytics_bundle = Some(bundle);
+            }
+            Err(failure)
+                if compacting
+                    && matches!(failure.error, EngineError::NotFound)
+                    && failure.cleanup_failure.is_none() =>
+            {
+                state.phase = CheckpointPhase::Idle;
+                state.compacting = false;
+                state.failure = None;
+                state.completion.send_replace(Some(Ok(LocalReady {
+                    compaction: None,
+                    target: state.target.clone().expect("accepted compaction target"),
+                    publication: None,
+                    utilization: Utilization::default(),
+                })));
             }
             Err(failure) => {
                 state.phase = CheckpointPhase::Idle;
@@ -579,7 +715,11 @@ async fn finish_cleanup(table: &Arc<Table>, cleanup: Cleanup) -> Result<(), Engi
         state.paused_at = None;
     }
     table.checkpoint_idle.send_replace(true);
+    let compacting = state.compacting;
     drop(state);
+    if compacting && outcome.is_ok() {
+        super::compaction::settled(table)?;
+    }
     table.service.scheduler.kick_checkpoint();
     outcome
 }

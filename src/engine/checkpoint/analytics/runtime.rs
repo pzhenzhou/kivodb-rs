@@ -19,6 +19,13 @@ use crate::storage::analytics::*;
 use crate::write::{ReadView, WriteTable};
 
 pub(crate) trait Backend: Send + Sync {
+    fn compact(
+        &self,
+        input: super::super::build::Input,
+        directory: super::super::build::Directory,
+        config: CheckpointConfig,
+        readers: Option<crate::checkpoint::compaction::Readers>,
+    ) -> BoxFuture<'_, Result<Bundle, super::super::build::Failure>>;
     fn build(
         &self,
         input: super::super::build::Input,
@@ -27,6 +34,7 @@ pub(crate) trait Backend: Send + Sync {
     ) -> BoxFuture<'_, Result<Bundle, super::super::build::Failure>>;
 }
 pub(crate) trait Proposal: Send + Sync {
+    fn physical_rewrite(&self) -> bool;
     fn view(&self) -> &Arc<ReadView>;
     fn stats(&self) -> file_write::UploadStats;
     fn freeze(&self, deadline: Instant) -> BoxFuture<'_, Result<Frozen, EngineError>>;
@@ -34,6 +42,7 @@ pub(crate) trait Proposal: Send + Sync {
 #[derive(Clone)]
 pub(crate) struct Frozen {
     pub snapshot: DirectorySnapshot,
+    pub catalog: Option<Result<Arc<crate::checkpoint::compaction::catalog::Catalog>, EngineError>>,
     pub bytes: crate::object_store::ObjectBytes,
 }
 pub(crate) struct Bundle {
@@ -44,10 +53,102 @@ pub(crate) struct Bundle {
 pub(crate) struct Builder<S: DataObjects> {
     pub table: std::sync::Weak<crate::write::Table>,
     pub writer: Arc<FileWriter<S>>,
+    pub compaction_writer: Arc<FileWriter<S>>,
     pub scheduler: Arc<Scheduler>,
     pub deletions: Arc<dyn DeletionSource>,
 }
 impl<S: DataObjects + 'static> Backend for Builder<S> {
+    fn compact(
+        &self,
+        input: super::super::build::Input,
+        mut directory: super::super::build::Directory,
+        config: CheckpointConfig,
+        readers: Option<crate::checkpoint::compaction::Readers>,
+    ) -> BoxFuture<'_, Result<Bundle, super::super::build::Failure>> {
+        Box::pin(async move {
+            self.compaction_writer.reset_upload_stats();
+            let started = std::time::Instant::now();
+            let view = input.view;
+            let result = async {
+                let readers = readers.ok_or(EngineError::Unsupported {
+                    operation: "analytics compaction readers",
+                })?;
+                let table = WriteTable {
+                    inner: self.table.upgrade().ok_or(EngineError::Closed)?,
+                };
+                crate::checkpoint::compaction::build(
+                    &table,
+                    view.clone(),
+                    &mut directory,
+                    &config,
+                    self.compaction_writer.clone(),
+                    readers,
+                )
+                .await
+            }
+            .await;
+            match result {
+                Ok(built) => {
+                    let data = built.data;
+                    let removed = built.removed;
+                    let evidence = built.evidence;
+                    let id = crate::common::identity::fresh_id();
+                    let report = LocalReady {
+                        compaction: Some(evidence.clone()),
+                        target: RevisionToken {
+                            identity: view.identity().clone(),
+                            revision: view.queryable(),
+                        },
+                        publication: Some(id.clone()),
+                        utilization: Utilization {
+                            winners: data.files.iter().map(|f| f.data.rows()).sum(),
+                            result_records: view.queryable() - view.checkpoint(),
+                            artifact_bytes: data.files.iter().map(|f| f.data.length()).sum(),
+                            artifact_count: data.files.len(),
+                            workspace_bytes: config.memory_bytes,
+                            build_time: started.elapsed(),
+                            ..Default::default()
+                        },
+                    };
+                    Ok(Bundle {
+                        report,
+                        directory,
+                        proposal: Arc::new(Ready {
+                            view,
+                            removed,
+                            evidence: Some(evidence),
+                            id,
+                            config,
+                            writer: self.compaction_writer.clone(),
+                            scheduler: self.scheduler.clone(),
+                            table: self.table.clone(),
+                            deletions: self.deletions.clone(),
+                            state: tokio::sync::Mutex::new(FreezeState {
+                                data,
+                                artifacts: BTreeMap::new(),
+                                objects: BTreeMap::new(),
+                                packs: BTreeMap::new(),
+                                roots: BTreeMap::new(),
+                                frozen: None,
+                                deadline: None,
+                                protection: None,
+                            }),
+                        }),
+                    })
+                }
+                Err(error) => {
+                    let cleanup_failure = directory.blocking(|d| d.cleanup()).await.err();
+                    Err(super::super::build::Failure {
+                        error,
+                        debt: cleanup_failure.as_ref().map(|_| directory),
+                        cleanup_failure,
+                        utilization: Utilization::default(),
+                    })
+                }
+            }
+        })
+    }
+
     fn build(
         &self,
         input: super::super::build::Input,
@@ -88,6 +189,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                 Ok(data) => {
                     let id = crate::common::identity::fresh_id();
                     let report = LocalReady {
+                        compaction: None,
                         target: RevisionToken {
                             identity: view.identity().clone(),
                             revision: view.queryable(),
@@ -108,6 +210,8 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                         directory,
                         proposal: Arc::new(Ready {
                             view,
+                            removed: Vec::new(),
+                            evidence: None,
                             id,
                             config,
                             writer: self.writer.clone(),
@@ -122,12 +226,13 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                                 roots: BTreeMap::new(),
                                 frozen: None,
                                 deadline: None,
+                                protection: None,
                             }),
                         }),
                     })
                 }
                 Err(error) => {
-                    let cleanup_failure = directory.cleanup().err();
+                    let cleanup_failure = directory.blocking(|d| d.cleanup()).await.err();
                     Err(super::super::build::Failure {
                         error,
                         debt: cleanup_failure.as_ref().map(|_| directory),
@@ -140,6 +245,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
     }
 }
 struct FreezeState {
+    protection: Option<Arc<crate::gc::Output>>,
     data: super::data::LocalData,
     artifacts: BTreeMap<String, Arc<EncodedFile>>,
     objects: BTreeMap<String, Arc<ObjectRef>>,
@@ -150,6 +256,8 @@ struct FreezeState {
 }
 struct Ready<S: DataObjects> {
     view: Arc<ReadView>,
+    removed: Vec<FileKey>,
+    evidence: Option<crate::checkpoint::compaction::plan::Evidence>,
     id: String,
     config: CheckpointConfig,
     writer: Arc<FileWriter<S>>,
@@ -317,7 +425,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             .packs
             .get_mut(name)
             .ok_or_else(|| corrupt("pack proposal"))?
-            .finish_before(&self.writer, state.deadline)
+            .finish_protected(&self.writer, state.deadline, state.protection.as_ref())
             .await?;
         let root = packed.root.clone();
         state.roots.insert(name.into(), root.clone());
@@ -325,6 +433,10 @@ impl<S: DataObjects + 'static> Ready<S> {
     }
 }
 impl<S: DataObjects + 'static> Proposal for Ready<S> {
+    fn physical_rewrite(&self) -> bool {
+        !self.removed.is_empty()
+    }
+
     fn view(&self) -> &Arc<ReadView> {
         &self.view
     }
@@ -338,6 +450,9 @@ impl<S: DataObjects + 'static> Proposal for Ready<S> {
             let mut state = self.state.lock().await;
             if let Some(frozen) = &state.frozen {
                 return Ok(frozen.clone());
+            }
+            if state.protection.is_none() {
+                state.protection = Some(self.table()?.protect_output(&self.id)?);
             }
             state.deadline = Some(state.deadline.map_or(deadline, |old| old.min(deadline)));
             let frozen = self.freeze_inner(&mut state).await?;
@@ -378,6 +493,22 @@ impl<S: DataObjects + 'static> Ready<S> {
                 format.limits().schema,
             )
             .await?;
+        if !self.removed.is_empty() {
+            let table = WriteTable {
+                inner: self.table.upgrade().ok_or(EngineError::Closed)?,
+            };
+            table.check_compaction_enabled()?;
+            let evidence = self
+                .evidence
+                .as_ref()
+                .ok_or_else(|| corrupt("compaction output proof missing"))?;
+            if evidence.input_files != self.removed.len()
+                || evidence.output_files != state.data.files.len()
+                || evidence.output_files > evidence.input_files
+            {
+                return Err(corrupt("compaction output proof shape"));
+            }
+        }
         let mut mutation_bytes = 0;
         let mut file_changes = Vec::new();
         let mut primary_changes = BTreeMap::new();
@@ -548,6 +679,17 @@ impl<S: DataObjects + 'static> Ready<S> {
                 )?;
                 primary_changes.insert(physical.as_bytes().to_vec(), None);
             }
+        }
+        for key in &self.removed {
+            charge(
+                &mut mutation_bytes,
+                key.encoded().len() as u64 + 256,
+                self.config.memory_bytes,
+            )?;
+            file_changes.push(Mutation {
+                key: key.encoded(),
+                value: None,
+            });
         }
         let file_tree = self.tree(DirectoryKind::File, previous.files.clone())?;
         for (key, overlay) in self.view.roots().base_overlay() {
@@ -806,6 +948,14 @@ impl<S: DataObjects + 'static> Ready<S> {
                     .collect(),
             )
             .await?;
+        let catalog = self.table.upgrade().and_then(|table| {
+            crate::write::compaction::prepare_catalog(
+                &table,
+                previous.generation,
+                generation,
+                &file_changes,
+            )
+        });
         let files = self
             .directory(state, "files", file_tree, file_changes)
             .await?;
@@ -902,6 +1052,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             .sum::<u64>()
             + (64 << 10);
         Ok(Frozen {
+            catalog,
             snapshot: DirectorySnapshot {
                 identity: previous.identity.clone(),
                 manifest: None,

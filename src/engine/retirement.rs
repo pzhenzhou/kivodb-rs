@@ -165,6 +165,7 @@ impl Owner {
                     }
                     match result {
                         Ok(()) => {
+                            self.writers.protection.retired(&entry.identity);
                             let removed = self
                                 .tables
                                 .lock()

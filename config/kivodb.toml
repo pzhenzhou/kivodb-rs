@@ -90,3 +90,60 @@ retained_high_bytes = 67108864
 retained_low_bytes = 33554432
 wal_high_bytes = 0
 wal_low_bytes = 0
+
+# Initial compaction defaults. Workload calibration is a separate acceptance gate.
+[compaction]
+# Enable physical maintenance after its readers are bound.
+enabled = false
+# Maximum concurrent compaction jobs.
+workers = 1
+# Maximum input files per job (2 to 8).
+max_inputs = 8
+# Artifact construction limit; publication also checks input/output counts.
+max_output_files = 1024
+# Maximum input data bytes per job.
+input_bytes = 1073741824
+# Workspace bytes per worker.
+memory_bytes = 67108864
+# Temporary bytes per worker.
+temp_bytes = 2147483648
+# Maximum rows per output file, independent of flush.
+target_rows = 16384
+# Output bytes; must be at most 90 percent of encoder hard capacity.
+target_bytes = 16777216
+# Maximum input size must not exceed total size divided by this value.
+merge_base = 2
+# Normal overlap threshold; does not authorize rewriting by itself.
+fan_in = 4
+# Minimum weighted reduction in candidate files per reference query.
+min_read_gain = 0.01
+# Maximum reference ranges, including narrow, wide and full ranges.
+reference_ranges = 32
+# Maximum boundaries evaluated in a selection round.
+max_boundaries = 4096
+# History-wide time without a base-changing flush before quiet evaluation.
+quiet_after = "5m"
+# Quiet overlap threshold; other acceptance rules still apply.
+quiet_fan_in = 2
+# Maximum catalog bytes per history.
+catalog_bytes = 16777216
+# Maximum retained no-benefit records per history.
+no_benefit_entries = 65536
+# Maximum no-benefit state bytes per history.
+no_benefit_bytes = 16777216
+# Finite capacity-failure attempts for a candidate.
+max_attempts = 3
+# Minimum adaptive input budget; must fit input_bytes.
+min_budget_bytes = 1048576
+# Rolling I/O budget including abandoned work.
+io_budget_bytes_per_window = 2147483648
+# Rolling I/O accounting window.
+io_budget_window = "1m"
+# Commit feedback target, not a hard latency guarantee.
+commit_window_target = "100ms"
+# Fanout at which enabled maintenance reports a health warning.
+warn_fanout = 16
+# Minimum deleted-row percentage for a single-file purge.
+deleted_percent = 30
+# Interval between candidate checks.
+interval = "1m"

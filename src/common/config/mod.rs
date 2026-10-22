@@ -57,3 +57,6 @@ pub(crate) use write_reservation::{WriteShape, index_revision_cost};
 
 mod tree_build;
 pub use tree_build::TreeBuildConfig;
+
+mod compaction;
+pub use compaction::{CompactionConfig, GcConfig};

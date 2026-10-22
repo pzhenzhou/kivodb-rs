@@ -37,6 +37,31 @@ impl Directory {
         }
     }
 
+    /// Move the directory reservation with blocking local work, including unwind.
+    pub(crate) async fn blocking<T: Send + 'static>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> Result<T, EngineError> + Send + 'static,
+    ) -> Result<T, EngineError> {
+        let placeholder = Self {
+            path: self.path.clone(),
+            bytes: self.bytes,
+            permit: None,
+        };
+        let mut owned = std::mem::replace(self, placeholder);
+        let (returned, result) = tokio::task::spawn_blocking(move || {
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| operation(&mut owned)))
+                    .unwrap_or_else(|_| {
+                        Err(super::worker_error("local directory worker panicked"))
+                    });
+            (owned, result)
+        })
+        .await
+        .map_err(super::worker_error)?;
+        *self = returned;
+        result
+    }
+
     pub fn cleanup(&mut self) -> Result<(), EngineError> {
         match std::fs::remove_dir_all(&self.path) {
             Ok(()) => {}
@@ -685,6 +710,7 @@ pub(crate) fn build(
     match result {
         Ok(manifest) => {
             let report = LocalReady {
+                compaction: None,
                 target: RevisionToken {
                     identity: manifest.history.clone(),
                     revision: manifest.target,

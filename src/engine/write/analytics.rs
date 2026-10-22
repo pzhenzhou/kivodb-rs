@@ -1,5 +1,9 @@
 //! Resource bridges for local analytics builders. These do not activate a format.
+use std::path::PathBuf;
+
 use super::*;
+use crate::common::config::MaintenanceLimits;
+use crate::storage::analytics::file_write::FileWriter;
 
 impl WriteTable {
     /// Create a directory builder on the service ledger. Table Close drains it.
@@ -121,7 +125,11 @@ impl WriteTable {
         operations: Arc<dyn crate::index::base::OperationSource>,
     ) -> Result<(), EngineError> {
         let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
-        check_available(&self.inner, &gate)?;
+        if gate.active {
+            check_available(&self.inner, &gate)?;
+        } else if gate.closed || gate.dropped || self.inner.service.failed.load(Ordering::Acquire) {
+            return Err(EngineError::Closed);
+        }
         if self.inner.history_format.is_none() {
             return Err(EngineError::Unsupported {
                 operation: "analytics checkpoint on legacy history",
@@ -144,6 +152,15 @@ impl WriteTable {
         }
         let reference = crate::storage::analytics::ReferenceBound::new(objects.version_bytes())
             .map_err(input::invalid)?;
+        let limits =
+            MaintenanceLimits::for_config(&self.inner.service.config).map_err(input::invalid)?;
+        let compaction_writer = FileWriter::new(
+            objects.clone(),
+            self.inner.service.resources.clone(),
+            limits.compaction_writer,
+            PathBuf::from(&self.inner.service.config.checkpoint.directory).join("compaction-files"),
+            self.identity().clone(),
+        )?;
         let writer = crate::storage::analytics::file_write::FileWriter::new(
             objects,
             self.inner.service.resources.clone(),
@@ -163,7 +180,11 @@ impl WriteTable {
             .file_writers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .extend([writer.registry(), scheduler.registry()]);
+            .extend([
+                writer.registry(),
+                compaction_writer.registry(),
+                scheduler.registry(),
+            ]);
         *self
             .inner
             .pk_source
@@ -177,9 +198,105 @@ impl WriteTable {
         state.analytics_backend = Some(Arc::new(crate::checkpoint::analytics::Builder {
             table: Arc::downgrade(&self.inner),
             writer,
+            compaction_writer,
             scheduler,
             deletions,
         }));
         Ok(())
+    }
+}
+
+impl WriteTable {
+    /// Bind fixed-C file enumeration and live-row streams for physical maintenance.
+    pub async fn bind_analytics_compaction(
+        &self,
+        readers: crate::checkpoint::compaction::Readers,
+    ) -> Result<(), EngineError> {
+        {
+            let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+            check_available(&self.inner, &gate)?;
+            let state = self
+                .inner
+                .checkpoint
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.inner.history_format.is_none() || state.analytics_backend.is_none() {
+                return Err(EngineError::Unsupported {
+                    operation: "analytics compaction writer",
+                });
+            }
+            if state.phase != CheckpointPhase::Idle
+                || state.active
+                || state.cleaning
+                || state.pending.is_some()
+            {
+                return Err(EngineError::Conflict {
+                    reason: "compaction dependencies active".into(),
+                });
+            }
+        }
+        let snapshot = self
+            .read_view()?
+            .directories()
+            .cloned()
+            .ok_or_else(|| crate::checkpoint::corrupt("compaction directory missing"))?;
+        super::compaction::ensure_catalog(&self.inner, snapshot.clone(), &readers).await?;
+        let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+        check_available(&self.inner, &gate)?;
+        let mut state = self
+            .inner
+            .checkpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state.phase != CheckpointPhase::Idle
+            || state.active
+            || state.cleaning
+            || state.pending.is_some()
+        {
+            return Err(EngineError::Conflict {
+                reason: "compaction dependencies active".into(),
+            });
+        }
+        state.compaction_readers = Some(readers);
+        Ok(())
+    }
+
+    pub(crate) fn compaction_config(&self) -> crate::common::config::CompactionConfig {
+        self.inner.service.config.compaction.clone()
+    }
+
+    pub(crate) fn compaction_primary(&self) -> Arc<dyn crate::index::base::PkSnapshot> {
+        self.inner
+            .pk_source
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+impl WriteTable {
+    pub(crate) fn reserve_compaction_workspace(&self) -> Result<Arc<dyn Send + Sync>, EngineError> {
+        let config = &self.inner.service.config.compaction;
+        if !config.enabled {
+            // Runtime activation has no startup pool. Charge the workspace to
+            // the same remaining maintenance budget as catalog and retry state.
+            return super::compaction::accounting(&self.inner)?
+                .reserve(config.memory_bytes)
+                .map(|lease| lease as Arc<dyn Send + Sync>);
+        }
+        self.inner
+            .service
+            .compaction_workspace
+            .try_borrow(config.memory_bytes)
+            .map(|loan| Arc::new(loan) as Arc<dyn Send + Sync>)
+    }
+}
+
+impl WriteTable {
+    pub(crate) fn protect_output(&self, id: &str) -> Result<Arc<crate::gc::Output>, EngineError> {
+        self.inner
+            .service
+            .protection
+            .output(format!("rust-analytics-1/checkpoint/{id}"))
     }
 }

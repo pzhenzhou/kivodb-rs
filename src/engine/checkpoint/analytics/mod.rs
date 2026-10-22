@@ -2,7 +2,7 @@
 pub(crate) mod data;
 mod metadata;
 mod runtime;
-mod sort;
+pub(crate) mod sort;
 pub(crate) use runtime::*;
 
 fn format_error(error: crate::storage::analytics::FormatError) -> crate::api::EngineError {

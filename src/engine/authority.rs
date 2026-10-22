@@ -11,6 +11,8 @@ use crate::object_store::*;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Current {
     pub format: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_format: Option<String>,
     pub history: LogIdentity,
     pub generation: u64,
     pub checkpoint: u64,
@@ -73,6 +75,9 @@ pub(crate) async fn initialize<O: MetadataObjects>(
     .await?;
     let current = Current {
         format: 1,
+        index_format: def
+            .history_format_control()
+            .map(|_| "rust-analytics-1".into()),
         history: def.identity().clone(),
         generation: 1,
         checkpoint: 0,
@@ -114,11 +119,17 @@ pub(crate) async fn restore<O: MetadataObjects>(
         if current.format != 1 {
             return Err(CatalogError::Unsupported("table CURRENT format".into()));
         }
+        let expected_format = def.history_format_control().map(|_| "rust-analytics-1");
+        if current.index_format.as_deref() != expected_format {
+            return Err(CatalogError::Unsupported(
+                "table index discriminator".into(),
+            ));
+        }
         if current.history != *def.identity()
             || current.generation == 0
             || current.publication.is_empty()
             || current.fence.is_empty()
-            || current.manifest.key != manifest_key(def.identity(), &current.publication)?
+            || current.manifest.key != expected_manifest_key(def, &current)?
         {
             return Err(CatalogError::Corruption("table CURRENT identity".into()));
         }
@@ -197,4 +208,20 @@ pub(crate) async fn restore<O: MetadataObjects>(
 pub(crate) struct Head {
     pub current: Current,
     pub version: ObjectVersion,
+}
+
+/// C=0 uses the existing create-only bootstrap. Nonempty analytics histories
+/// use a disjoint manifest prefix and cannot fall through to the legacy decoder.
+fn expected_manifest_key(def: &TableDef, current: &Current) -> Result<ObjectKey, CatalogError> {
+    let analytics = crate::storage::analytics::HistoryFormat::from_definition(def)
+        .map_err(|e| CatalogError::Unsupported(e.to_string()))?
+        .is_some();
+    if analytics && current.checkpoint > 0 {
+        io::key(format!(
+            "rust-analytics-1/checkpoint/{}/manifest.json",
+            current.publication
+        ))
+    } else {
+        manifest_key(def.identity(), &current.publication)
+    }
 }

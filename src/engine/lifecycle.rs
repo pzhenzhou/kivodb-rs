@@ -44,6 +44,8 @@ pub struct EngineLifecycle<O: MetadataObjects> {
     tables: Arc<Mutex<HashMap<LogIdentity, Arc<TableRuntime>>>>,
     retirement: Arc<retirement::Owner>,
     closed: AtomicBool,
+    recovery: Arc<dyn crate::write::recovery::RecoverySource>,
+    require_analytics: bool,
 }
 impl<O: MetadataObjects> EngineLifecycle<O> {
     pub(crate) fn new(
@@ -69,7 +71,23 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
             slots: Arc::new(Semaphore::new(config.wal.max_open_logs)),
             tables,
             closed: AtomicBool::new(false),
+            recovery: Arc::new(crate::write::recovery::UnavailableRecoverySource),
+            require_analytics: false,
         })
+    }
+
+    pub(crate) fn with_recovery(
+        mut self,
+        source: Arc<dyn crate::write::recovery::RecoverySource>,
+        require_analytics: bool,
+    ) -> Self {
+        self.recovery = source;
+        self.require_analytics = require_analytics;
+        self
+    }
+
+    pub(crate) fn recovery_complete(&self) {
+        self.writers.protection.recovered();
     }
 
     pub(crate) fn seal_writes(&self) {
@@ -176,7 +194,12 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
         definition: Arc<TableDef>,
         operation: String,
     ) -> Result<PreparedTable, CatalogError> {
-        if definition.history_format_control().is_some() {
+        if self.require_analytics && definition.history_format_control().is_none() {
+            return Err(CatalogError::Unsupported(
+                "legacy table in analytics composition".into(),
+            ));
+        }
+        if definition.history_format_control().is_some() && !self.require_analytics {
             return Err(CatalogError::Unsupported(
                 "analytics checkpoint initialization is not installed".into(),
             ));
@@ -216,6 +239,15 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
         definition: Arc<TableDef>,
         operation: String,
     ) -> Result<PreparedTable, CatalogError> {
+        if self.require_analytics
+            && crate::storage::analytics::HistoryFormat::from_definition(&definition)
+                .map_err(|e| CatalogError::Unsupported(e.to_string()))?
+                .is_none()
+        {
+            return Err(CatalogError::Unsupported(
+                "legacy table in analytics startup".into(),
+            ));
+        }
         let token = self.reserve(definition.clone(), operation)?;
         let result = async {
             let base =
@@ -228,12 +260,29 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                 .runtime
                 .writer
                 .bind_remote(self.objects.clone(), self.limits.clone(), base);
-            let recovered_base = token
-                .runtime
-                .writer
-                .recover_base()
-                .await
-                .map_err(|e| CatalogError::RecoveryRequired(e.to_string()))?;
+            let analytics = crate::storage::analytics::HistoryFormat::from_definition(&definition)
+                .map_err(|e| CatalogError::Unsupported(e.to_string()))?
+                .is_some();
+            let (recovered_base, recovered_position) = if analytics {
+                let position = token
+                    .runtime
+                    .writer
+                    .recover_analytics(self.recovery.as_ref())
+                    .await
+                    .map_err(recovery_error)?;
+                (None, position)
+            } else {
+                let base = token
+                    .runtime
+                    .writer
+                    .recover_base()
+                    .await
+                    .map_err(recovery_error)?;
+                let position = base
+                    .as_ref()
+                    .map_or((0, 1), |b| (b.manifest.target, b.manifest.generation));
+                (base, position)
+            };
             let wal = self.wal.clone();
             let id = definition.identity().clone();
             let initial = schema(&definition)?;
@@ -255,8 +304,7 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                         "active WAL schema identity".into(),
                     ));
                 }
-                let checkpoint = recovered_base.as_ref().map_or(0, |b| b.manifest.target);
-                let generation = recovered_base.as_ref().map_or(1, |b| b.manifest.generation);
+                let (checkpoint, generation) = recovered_position;
                 if let Some(base) = recovered_base {
                     writer
                         .restore_checkpoint(base)
@@ -427,7 +475,11 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                 continue;
             }
             // Fence any old checkpoint writer even though DROP no longer needs its data.
-            super::authority::restore(self.objects.as_ref(), &definition, &self.limits).await?;
+            let head =
+                super::authority::restore(self.objects.as_ref(), &definition, &self.limits).await?;
+            self.writers
+                .protection
+                .authority(definition.identity(), head.current.manifest);
             self.retirement
                 .enqueue(definition.identity().clone(), record.retire_after_ms, None);
         }
@@ -503,5 +555,17 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
             return Err(CatalogError::RecoveryRequired(failures.join("; ")));
         }
         Ok(())
+    }
+}
+
+fn recovery_error(error: crate::api::EngineError) -> CatalogError {
+    match error {
+        crate::api::EngineError::Unsupported { operation } => {
+            CatalogError::Unsupported(operation.into())
+        }
+        crate::api::EngineError::ResourceExhausted { .. }
+        | crate::api::EngineError::CheckpointCapacity { .. } => CatalogError::ResourceExhausted,
+        crate::api::EngineError::Corruption { reason } => CatalogError::Corruption(reason),
+        error => CatalogError::RecoveryRequired(error.to_string()),
     }
 }

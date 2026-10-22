@@ -277,6 +277,19 @@ pub(crate) struct Loan {
     pool: Arc<ReservedPool>,
 }
 impl ReservedPool {
+    pub fn try_borrow(self: &Arc<Self>, bytes: u64) -> Result<Loan, EngineError> {
+        let mut lease = self.lease.lock().unwrap_or_else(|e| e.into_inner());
+        if lease.amount(self.dimension) < bytes {
+            return Err(EngineError::ResourceExhausted {
+                resource: self.dimension,
+            });
+        }
+        Ok(Loan {
+            lease: Some(lease.split_amount(self.dimension, bytes)),
+            pool: self.clone(),
+        })
+    }
+
     pub fn new(lease: Lease, dimension: &'static str) -> Arc<Self> {
         Arc::new(Self {
             capacity: lease.amount(dimension),

@@ -177,3 +177,33 @@ pub enum ObjectError {
     #[error("object adapter is closed")]
     Closed,
 }
+
+/// Listing discovers candidates only. It supplies no authority or reachability proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedObject {
+    pub key: ObjectKey,
+    pub version: ObjectVersion,
+    pub length: u64,
+}
+pub struct ObjectPage {
+    pub objects: Vec<ListedObject>,
+    /// Exclusive lexical continuation within the same immutable prefix.
+    pub after: Option<ObjectKey>,
+}
+pub trait MaintenanceObjects: Send + Sync + 'static {
+    fn list(
+        &self,
+        prefix: ObjectKey,
+        after: Option<ObjectKey>,
+        limit: usize,
+    ) -> futures_util::future::BoxFuture<'_, Result<ObjectPage, ObjectError>>;
+    /// Caller must retain retirement ownership. Keys are immutable and never
+    /// reused; a version check alone does not authorize deletion. The deadline
+    /// includes admission. A dispatched timeout is unknown, not a rejection.
+    /// The adapter retains accepted work and buffers until actual completion.
+    fn delete(
+        self: std::sync::Arc<Self>,
+        object: ListedObject,
+        deadline: tokio::time::Instant,
+    ) -> futures_util::future::BoxFuture<'static, Result<(), ObjectError>>;
+}

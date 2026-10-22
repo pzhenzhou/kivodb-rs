@@ -14,7 +14,7 @@ pub const FORMAT_VERSION: u32 = 1;
 ///
 /// Every section has defaults. The default empty S3 bucket must be supplied before
 /// validation succeeds. `env` can only be overridden through `KIVODB_ENV`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct KivoConfig {
     pub format_version: u32,
@@ -24,6 +24,8 @@ pub struct KivoConfig {
     pub objects: super::ObjectLimits,
     pub catalog: CatalogConfig,
     pub checkpoint: CheckpointConfig,
+    pub compaction: super::CompactionConfig,
+    pub gc: super::GcConfig,
     pub wal: WalConfig,
     pub write: WriteConfig,
     pub dynamic: super::DynamicLimits,
@@ -41,6 +43,8 @@ impl Default for KivoConfig {
             objects: super::ObjectLimits::default(),
             catalog: CatalogConfig::default(),
             checkpoint: CheckpointConfig::default(),
+            compaction: super::CompactionConfig::default(),
+            gc: super::GcConfig::default(),
             wal: WalConfig::default(),
             write: WriteConfig::default(),
             dynamic: super::DynamicLimits::default(),
@@ -140,6 +144,8 @@ impl KivoConfig {
             "objects.max_object_bytes must cover Catalog snapshots and 64 KiB pointers",
         )?;
         self.checkpoint.validate()?;
+        self.compaction.validate()?;
+        self.gc.validate()?;
         self.wal.validate()?;
         self.write.validate()?;
         self.backlog.validate()?;
@@ -152,7 +158,7 @@ impl KivoConfig {
                 && self.write.max_group_encoded_bytes <= self.wal.max_group_bytes,
             "write group limits exceed WAL limits",
         )?;
-        super::MaintenanceLimits::derive(&self.write, &self.checkpoint, &self.dynamic)?;
+        super::MaintenanceLimits::for_config(self)?;
         ensure(
             self.write.index_workers + self.checkpoint.workers <= 128,
             "write.index_workers and checkpoint.workers exceed the shared maintenance limit",
@@ -168,7 +174,11 @@ fn ensure(valid: bool, message: &str) -> Result<(), ConfigError> {
     }
 }
 
-fn validate_duration(value: Duration, allow_zero: bool, field: &str) -> Result<(), ConfigError> {
+pub(super) fn validate_duration(
+    value: Duration,
+    allow_zero: bool,
+    field: &str,
+) -> Result<(), ConfigError> {
     ensure(
         (allow_zero || !value.is_zero()) && value.as_nanos() <= i64::MAX as u128,
         &format!(
@@ -212,6 +222,10 @@ fn check_shape(
                 | (ValueKind::Boolean(_), ValueKind::Boolean(_)) => true,
                 (ValueKind::Boolean(_), ValueKind::String(text)) => {
                     matches!(text.as_str(), "true" | "false")
+                }
+                (ValueKind::Float(_), ValueKind::Float(number)) => number.is_finite(),
+                (ValueKind::Float(_), ValueKind::String(text)) => {
+                    text.trim() == text && text.parse::<f64>().is_ok_and(f64::is_finite)
                 }
                 (ValueKind::I64(_) | ValueKind::U64(_), ValueKind::I64(number)) => *number >= 0,
                 (ValueKind::I64(_) | ValueKind::U64(_), ValueKind::U64(number)) => {
@@ -778,6 +792,7 @@ mod tests {
                 ("KIVODB_CHECKPOINT__INTERVAL", "2m"),
                 ("KIVODB_WRITE__MAX_RPS", "23"),
                 ("KIVODB_DYNAMIC__MAX_NODES", "4096"),
+                ("KIVODB_COMPACTION__MIN_READ_GAIN", "0.125"),
                 ("KIVODB_ENV", "prod"),
                 ("KIVODB_WAL__DIR", "/persistent/wal"),
                 ("UNRELATED", "ignored"),
@@ -791,6 +806,7 @@ mod tests {
         assert_eq!(merged.checkpoint.workers, 2);
         assert_eq!(merged.write.max_rps, 23);
         assert_eq!(merged.dynamic.max_nodes, 4096);
+        assert_eq!(merged.compaction.min_read_gain, 0.125);
         assert_eq!(
             merged.write.prepare_workers,
             WriteConfig::default().prepare_workers

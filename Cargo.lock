@@ -1823,6 +1823,7 @@ dependencies = [
  "humantime-serde",
  "imbl",
  "libc",
+ "log",
  "object_store",
  "parquet-variant",
  "protobuf",

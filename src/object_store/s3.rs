@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use futures_util::TryStreamExt;
 use object_store_client::aws::{AmazonS3, AmazonS3Builder, S3ConditionalPut};
 use object_store_client::{
-    ClientOptions, GetOptions, ObjectStore, PutMode, RetryConfig, UpdateVersion,
+    ClientOptions, GetOptions, ObjectStore, ObjectStoreExt, PutMode, RetryConfig, UpdateVersion,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
@@ -701,5 +701,136 @@ mod version_token_tests {
         .unwrap();
         assert!(token.len() <= version_token_bound(scope));
         assert!(version_token_bound(scope) < crate::storage::analytics::OBJECT_STRING_CAP);
+    }
+}
+
+impl MaintenanceObjects for S3Store {
+    fn list(
+        &self,
+        prefix: ObjectKey,
+        after: Option<ObjectKey>,
+        limit: usize,
+    ) -> futures_util::future::BoxFuture<'_, Result<ObjectPage, ObjectError>> {
+        Box::pin(async move {
+            if limit == 0 || limit > 1000 {
+                return Err(ObjectError::InvalidInput("list page limit".into()));
+            }
+            let boundary = format!("{}/", prefix.as_str());
+            if after
+                .as_ref()
+                .is_some_and(|k| !k.as_str().starts_with(&boundary))
+            {
+                return Err(ObjectError::InvalidInput(
+                    "foreign list continuation".into(),
+                ));
+            }
+            let _lease = self.acquire(1 << 20).await?;
+            let path = self.path(&prefix)?;
+            let after_path = after.as_ref().map(|key| self.path(key)).transpose()?;
+            let mut stream = match &after_path {
+                Some(offset) => self.backend.list_with_offset(Some(&path), offset),
+                None => self.backend.list(Some(&path)),
+            };
+            tokio::time::timeout(self.limits.timeout, async {
+                let mut objects = Vec::with_capacity(limit);
+                while objects.len() < limit {
+                    let Some(meta) = stream.try_next().await.map_err(|e| classify(e, false))?
+                    else {
+                        break;
+                    };
+                    let full = meta.location.as_ref();
+                    let relative = if self.prefix.is_empty() {
+                        full
+                    } else {
+                        full.strip_prefix(&format!("{}/", self.prefix))
+                            .ok_or_else(|| ObjectError::Corruption("list scope".into()))?
+                    };
+                    if !relative.starts_with(&boundary) {
+                        continue;
+                    }
+                    let key = ObjectKey::new(relative)?;
+                    if after.as_ref().is_some_and(|a| key.as_str() <= a.as_str())
+                        || objects
+                            .last()
+                            .is_some_and(|a: &ListedObject| key.as_str() <= a.key.as_str())
+                    {
+                        return Err(ObjectError::Corruption("list order".into()));
+                    }
+                    objects.push(ListedObject {
+                        key,
+                        version: self.token(meta.e_tag, meta.version)?,
+                        length: meta.size,
+                    });
+                }
+                let after = (objects.len() == limit).then(|| objects.last().unwrap().key.clone());
+                Ok(ObjectPage { objects, after })
+            })
+            .await
+            .map_err(|_| ObjectError::Transient("list deadline".into()))?
+        })
+    }
+
+    fn delete(
+        self: Arc<Self>,
+        object: ListedObject,
+        deadline: tokio::time::Instant,
+    ) -> futures_util::future::BoxFuture<'static, Result<(), ObjectError>> {
+        Box::pin(async move {
+            let entered = self.enter()?;
+            let (send, receive) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let _entered = entered;
+                let result = async {
+                    let _slot =
+                        tokio::time::timeout_at(deadline, self.slots.clone().acquire_owned())
+                            .await
+                            .map_err(|_| {
+                                ObjectError::Transient("delete admission deadline".into())
+                            })?
+                            .map_err(|_| ObjectError::Closed)?;
+                    let path = self.path(&object.key)?;
+                    let expected = self.decode_token(&object.version)?;
+                    let head = match tokio::time::timeout_at(
+                        deadline.min(tokio::time::Instant::now() + self.limits.timeout),
+                        self.backend.head(&path),
+                    )
+                    .await
+                    {
+                        Ok(Ok(meta)) => meta,
+                        Ok(Err(object_store_client::Error::NotFound { .. })) => return Ok(()),
+                        Ok(Err(error)) => return Err(classify(error, false)),
+                        Err(_) => {
+                            return Err(ObjectError::Transient("delete identity deadline".into()));
+                        }
+                    };
+                    if head.e_tag.as_ref() != Some(&expected.etag)
+                        || head.size != object.length
+                        || expected
+                            .version
+                            .as_ref()
+                            .is_some_and(|v| head.version.as_ref() != Some(v))
+                    {
+                        return Err(ObjectError::Conflict("delete immutable identity".into()));
+                    }
+                    // The backend has no conditional-delete API. The consumer's
+                    // exclusive retirement proof and never-reused key bridge this gap.
+                    match tokio::time::timeout_at(
+                        deadline.min(tokio::time::Instant::now() + self.limits.timeout),
+                        self.backend.delete(&path),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) | Ok(Err(object_store_client::Error::NotFound { .. })) => Ok(()),
+                        Ok(Err(error)) => Err(classify(error, true)),
+                        Err(_) => Err(ObjectError::OutcomeUnknown("delete deadline".into())),
+                    }
+                }
+                .await;
+                let _ = send.send(result);
+            });
+            receive
+                .await
+                .map_err(|_| ObjectError::OutcomeUnknown("delete owner lost".into()))?
+        })
     }
 }

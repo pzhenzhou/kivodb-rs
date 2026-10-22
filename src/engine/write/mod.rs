@@ -2,6 +2,10 @@
 mod analytics;
 mod backlog;
 mod checkpointing;
+pub(crate) mod compaction;
+pub use compaction::{PauseReason as CompactionPauseReason, Sample as CompactionSample};
+mod garbage;
+pub mod recovery;
 pub use backlog::BacklogSample;
 mod maintenance;
 mod retry;
@@ -60,6 +64,10 @@ pub(crate) struct WriteService {
     clock: WriteClock,
     checkpoint_space: Arc<Semaphore>,
     checkpoint_cpu: Arc<Semaphore>,
+    compaction_space: Arc<Semaphore>,
+    compaction_queue: Mutex<compaction::Queue>,
+    compaction_workspace: Arc<crate::resources::ReservedPool>,
+    pub(crate) protection: Arc<crate::gc::Registry>,
     resident_space: Arc<crate::resources::Pool>,
     resident_bases: Arc<crate::resources::Pool>,
     maintenance_cpu: Arc<Semaphore>,
@@ -95,12 +103,8 @@ impl WriteService {
         config: &KivoConfig,
         operation_ids: Arc<dyn operation_id::OperationIds>,
     ) -> Result<Arc<Self>, EngineError> {
-        let maintenance = crate::common::config::MaintenanceLimits::derive(
-            &config.write,
-            &config.checkpoint,
-            &config.dynamic,
-        )
-        .map_err(input::invalid)?;
+        let maintenance =
+            crate::common::config::MaintenanceLimits::for_config(config).map_err(input::invalid)?;
         if config.write.max_group_records > config.wal.max_group_records
             || config.write.max_group_encoded_bytes > config.wal.max_group_bytes
         {
@@ -139,9 +143,19 @@ impl WriteService {
                     maintenance.checkpoint_workspace_bytes * config.checkpoint.workers as u64,
                 ),
                 crate::resources::Claim::global(
+                    "compaction workspace",
+                    maintenance.compaction_workspace_bytes,
+                    maintenance.compaction_workspace_bytes,
+                ),
+                crate::resources::Claim::global(
                     "checkpoint temporary files",
-                    maintenance.total_temp_bytes,
-                    maintenance.total_temp_bytes,
+                    maintenance.total_temp_bytes - maintenance.compaction_temp_bytes,
+                    maintenance.total_temp_bytes - maintenance.compaction_temp_bytes,
+                ),
+                crate::resources::Claim::global(
+                    "compaction temporary files",
+                    maintenance.compaction_temp_bytes,
+                    maintenance.compaction_temp_bytes,
                 ),
                 crate::resources::Claim::global(
                     "handoff workspace",
@@ -152,6 +166,10 @@ impl WriteService {
             "service completion capacity",
         )?;
         Ok(Arc::new(Self {
+            compaction_workspace: crate::resources::ReservedPool::new(
+                completion.take("compaction workspace"),
+                "compaction workspace",
+            ),
             q_workspace: crate::resources::ReservedPool::new(
                 completion.take("Q workspace"),
                 "Q workspace",
@@ -165,6 +183,9 @@ impl WriteService {
             clock,
             checkpoint_space: Arc::new(Semaphore::new(config.checkpoint.workers)),
             checkpoint_cpu: Arc::new(Semaphore::new(config.checkpoint.workers)),
+            compaction_space: Arc::new(Semaphore::new(config.compaction.workers)),
+            compaction_queue: Mutex::new(compaction::Queue::default()),
+            protection: Arc::new(crate::gc::Registry::with_ledger(resources.clone())),
             resident_bases: Arc::new(crate::resources::Pool::new(
                 resources.clone(),
                 "resident histories",
@@ -200,6 +221,8 @@ struct Gate {
     pending_bytes: u64,
 }
 pub(crate) struct Table {
+    gc_owner: Arc<crate::storage::analytics::file_write::Registry>,
+    garbage: Mutex<garbage::State>,
     file_writers: Mutex<Vec<Arc<crate::storage::analytics::file_write::Registry>>>,
     definition: Arc<TableDef>,
     history_format: Option<Arc<crate::storage::analytics::HistoryFormat>>,
@@ -209,6 +232,7 @@ pub(crate) struct Table {
     gate: Mutex<Gate>,
     publication: Mutex<(RunStore, WriteSample, indexing::State)>,
     checkpoint: Mutex<checkpointing::State>,
+    compaction: Mutex<Arc<compaction::State>>,
     checkpoint_idle: watch::Sender<bool>,
     maintenance: Mutex<maintenance::State>,
     maintenance_scheduled: AtomicBool,
@@ -251,6 +275,8 @@ impl WriteTable {
             .map(Arc::new);
         let indexes = indexing::State::new(definition.clone(), pin, history_format.clone());
         let inner = Arc::new(Table {
+            gc_owner: Arc::new(crate::storage::analytics::file_write::Registry::default()),
+            garbage: Mutex::new(garbage::State::default()),
             history_format,
             file_writers: Mutex::new(Vec::new()),
             backlog: Mutex::new(backlog::State::default()),
@@ -269,6 +295,7 @@ impl WriteTable {
             }),
             publication: Mutex::new((runs, WriteSample::default(), indexes)),
             checkpoint: Mutex::new(checkpointing::State::default()),
+            compaction: Mutex::new(Arc::new(compaction::State::default())),
             checkpoint_idle: watch::channel(true).0,
             maintenance: Mutex::new(maintenance::State::default()),
             maintenance_scheduled: AtomicBool::new(false),
@@ -321,6 +348,10 @@ impl WriteTable {
     }
 
     pub(crate) fn bind_base(&self, base: crate::object_store::ObjectIdentity) {
+        self.inner
+            .service
+            .protection
+            .authority(self.identity(), base.clone());
         let mut p = self
             .inner
             .publication
@@ -333,6 +364,7 @@ impl WriteTable {
     }
 
     pub(crate) fn seal(&self) {
+        self.inner.gc_owner.seal();
         self.inner.index_stopped.store(true, Ordering::Release);
         self.inner
             .index_changed
@@ -1198,6 +1230,20 @@ impl ServiceLifecycle for WriteTable {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
                 let mut file_failures = Vec::new();
+                if let Err(error) = table.gc_owner.close().await {
+                    file_failures.push(error);
+                }
+                if let Some(error) = table
+                    .garbage
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retry
+                    .sample
+                    .failure
+                    .clone()
+                {
+                    file_failures.push(error);
+                }
                 for owner in owners {
                     if let Err(error) = owner.close().await {
                         file_failures.push(error);

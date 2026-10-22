@@ -1,6 +1,7 @@
 //! Local, bounded checkpoint artifacts. LocalReady is not durable table authority.
 pub(crate) mod analytics;
 pub(crate) mod build;
+pub mod compaction;
 mod format;
 mod physical;
 pub use build::validate;
@@ -57,6 +58,7 @@ pub struct LocalReady {
     /// None denotes the empty C=Q=0 no-op.
     pub publication: Option<String>,
     pub utilization: Utilization,
+    pub compaction: Option<compaction::plan::Evidence>,
 }
 
 #[cfg(test)]

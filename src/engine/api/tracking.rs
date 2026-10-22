@@ -75,6 +75,8 @@ pub struct HealthSnapshot {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckpointPhase {
+    /// Candidate inspection has not authorized a build.
+    Checking,
     Idle,
     Build,
     LocalReady,

@@ -12,7 +12,9 @@ pub mod wal;
 
 mod authority;
 pub mod database;
+pub mod gc;
 pub mod lifecycle;
+mod startup_format;
 
 pub mod write;
 

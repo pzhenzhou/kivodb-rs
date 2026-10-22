@@ -884,7 +884,6 @@ async fn analytics_checkpoint_schema_result_only_and_delete_have_complete_covera
         },
     )
     .await;
-    table.activate().unwrap();
     let memory = super::publication_tests::bind(&table, &c).await;
     let reader = Arc::new(Reader {
         objects: memory.clone(),
@@ -902,7 +901,7 @@ async fn analytics_checkpoint_schema_result_only_and_delete_have_complete_covera
             reader.clone(),
         )
         .unwrap();
-    table.resume_indexing().unwrap();
+    table.activate().unwrap();
     table
         .await_queryable(RevisionToken {
             identity: table.identity().clone(),
@@ -1226,4 +1225,2045 @@ async fn persist_and_replay(table: &WriteTable, record: crate::wal::DecidedRecor
         .await
         .unwrap();
     table.replay(record).unwrap();
+}
+
+struct RecoveryFixture {
+    reader: Arc<Reader<super::publication_tests::Memory>>,
+    snapshot: Arc<DirectorySnapshot>,
+}
+impl super::recovery::RecoverySource for RecoveryFixture {
+    fn load(
+        &self,
+        request: super::recovery::RecoveryRequest,
+    ) -> BoxFuture<'_, Result<super::recovery::RecoveryRoots, EngineError>> {
+        Box::pin(async move {
+            assert_eq!(
+                request.manifest.key.as_str(),
+                self.snapshot.manifest.as_ref().unwrap().key()
+            );
+            assert!(request.output_bytes > 0);
+            let control: serde_json::Value =
+                serde_json::from_slice(request.bytes.as_slice()).unwrap();
+            let schema = &control["schema"];
+            let reference = ObjectRef::new(
+                schema["key"].as_str().unwrap().into(),
+                schema["version"].as_str().unwrap().into(),
+                schema["length"].as_u64().unwrap(),
+                serde_json::from_value(schema["sha256"].clone()).unwrap(),
+                ObjectKind::Schema,
+            )
+            .unwrap();
+            let object = self.reader.object(&reference).await?;
+            let stored: crate::wal::SchemaDefinition =
+                serde_json::from_slice(object.bytes.as_slice()).unwrap();
+            assert_eq!(
+                stored.definition,
+                serde_json::to_value(request.schema.as_ref()).unwrap()
+            );
+            for (kind, root) in [
+                (DirectoryKind::Primary, &self.snapshot.primary),
+                (DirectoryKind::File, &self.snapshot.files),
+                (DirectoryKind::Operation, &self.snapshot.operations),
+                (DirectoryKind::Revision, &self.snapshot.revisions),
+            ] {
+                if let Some(root) = root {
+                    self.reader.page(kind, root.clone()).await?;
+                }
+            }
+            let mut snapshot = (*self.snapshot).clone();
+            snapshot.lease = Some(request.lease);
+            Ok(super::recovery::RecoveryRoots {
+                snapshot: Arc::new(snapshot),
+                primary: self.reader.clone(),
+                operations: self.reader.clone(),
+            })
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_recovery_roots_only_then_tail_replay_and_original_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = super::publication_tests::configured(&dir);
+    let (service, table, memory, reader) = setup(&c).await;
+    let first = table.put(batch(vec![1, 2])).await.unwrap();
+    table.await_queryable(first.revision()).await.unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let tail = table.put(batch(vec![2, 3])).await.unwrap();
+    table.await_queryable(tail.revision()).await.unwrap();
+    let raw = table
+        .read_view()
+        .unwrap()
+        .tail()
+        .record(tail.original.revision)
+        .unwrap()
+        .record
+        .clone();
+    let limits = crate::catalog::persistence::Limits {
+        catalog: c.catalog.clone(),
+        objects: c.objects.clone(),
+        schema: table.inner.definition.limits().clone(),
+    };
+    let head = crate::authority::restore(memory.as_ref(), &table.inner.definition, &limits)
+        .await
+        .unwrap();
+    let recovered = WriteTable::prepared(table.inner.definition.clone(), service.clone());
+    recovered.bind_base(head.current.manifest.clone());
+    recovered.bind_remote(memory.clone(), limits, head);
+    assert!(matches!(
+        recovered
+            .recover_analytics(&super::recovery::UnavailableRecoverySource)
+            .await,
+        Err(EngineError::Unsupported { .. })
+    ));
+    assert_eq!(recovered.inner.publication.lock().unwrap().0.ingested, 0);
+    reader.reads.lock().unwrap().clear();
+    let source = RecoveryFixture {
+        reader: reader.clone(),
+        snapshot,
+    };
+    assert_eq!(
+        recovered.recover_analytics(&source).await.unwrap().0,
+        first.original.revision
+    );
+    assert_eq!(
+        reader
+            .reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| **k == ObjectKind::DirectoryPack)
+            .count(),
+        4
+    );
+    assert!(!reader.reads.lock().unwrap().iter().any(|k| matches!(
+        k,
+        ObjectKind::Data | ObjectKind::Results | ObjectKind::Selection
+    )));
+    {
+        let p = recovered.inner.publication.lock().unwrap();
+        assert_eq!(p.0.ingested, first.original.revision);
+        assert_eq!(p.2.view.queryable(), first.original.revision);
+        assert!(p.0.results.is_empty());
+    }
+    recovered.replay(raw).unwrap();
+    recovered.activate().unwrap();
+    recovered.await_queryable(tail.revision()).await.unwrap();
+    let view = recovered.read_view().unwrap();
+    assert_eq!(view.checkpoint(), first.original.revision);
+    assert_eq!(view.queryable(), tail.original.revision);
+    assert_eq!(view.roots().base_overlay().len(), 1);
+    assert!(
+        matches!(recovered.resolve_operation(first.operation.clone()).await.unwrap().state, OperationState::Committed(r) if r.result == first)
+    );
+    let _ = recovered.close().await;
+    let _ = table.close().await;
+}
+
+struct FilesFixture {
+    snapshot: Arc<DirectorySnapshot>,
+    files: Vec<FileState>,
+}
+struct FilesStreamFixture {
+    snapshot: Arc<DirectorySnapshot>,
+    files: std::vec::IntoIter<FileState>,
+    max: usize,
+    lease: Arc<dyn Send + Sync>,
+}
+impl DescriptorSource for FilesFixture {
+    fn open(
+        &self,
+        request: DescriptorRequest,
+    ) -> BoxFuture<'_, Result<Box<dyn DescriptorStream>, EngineError>> {
+        Box::pin(async move {
+            assert_eq!(request.snapshot.manifest, self.snapshot.manifest);
+            Ok(Box::new(FilesStreamFixture {
+                snapshot: request.snapshot,
+                files: self.files.clone().into_iter(),
+                max: request.max_files,
+                lease: request.lease,
+            }) as Box<dyn DescriptorStream>)
+        })
+    }
+}
+impl DescriptorStream for FilesStreamFixture {
+    fn next(&mut self) -> BoxFuture<'_, Result<Option<DescriptorBatch>, EngineError>> {
+        Box::pin(async move {
+            let files: Vec<_> = self.files.by_ref().take(self.max).collect();
+            Ok((!files.is_empty()).then(|| DescriptorBatch {
+                snapshot: self.snapshot.clone(),
+                files,
+                lease: self.lease.clone(),
+            }))
+        })
+    }
+}
+struct RowsStreamFixture {
+    batch: Option<crate::checkpoint::compaction::CompactionBatch>,
+    physical: u64,
+    live: u64,
+}
+impl crate::checkpoint::compaction::CompactionInput for RowsStreamFixture {
+    fn next(
+        &mut self,
+    ) -> BoxFuture<'_, Result<crate::checkpoint::compaction::CompactionItem, EngineError>> {
+        Box::pin(async move {
+            Ok(match self.batch.take() {
+                Some(batch) => crate::checkpoint::compaction::CompactionItem::Batch(batch),
+                None => crate::checkpoint::compaction::CompactionItem::End {
+                    physical_rows: self.physical,
+                    live_rows: self.live,
+                },
+            })
+        })
+    }
+}
+impl crate::checkpoint::compaction::CompactionSource for Reader<super::publication_tests::Memory> {
+    fn open(
+        &self,
+        request: crate::checkpoint::compaction::CompactionRequest,
+    ) -> BoxFuture<'_, Result<Box<dyn crate::checkpoint::compaction::CompactionInput>, EngineError>>
+    {
+        Box::pin(async move {
+            let object = self.object(request.file.data().data()).await?;
+            let empty =
+                super::input::prepare(&request.schema, batch(vec![0]).records, &Default::default())
+                    .unwrap()
+                    .0
+                    .slice(0, 0);
+            let physical_schema = crate::checkpoint::analytics::data::physical(
+                &request.schema,
+                &empty,
+                UInt64Array::from(vec![] as Vec<u64>),
+                UInt64Array::from(vec![] as Vec<u64>),
+            )
+            .unwrap()
+            .schema();
+            let codec = crate::storage::VortexCodec::new(
+                crate::common::config::StorageLimits::default(),
+                vortex::io::runtime::tokio::TokioRuntime::current(),
+            )
+            .unwrap();
+            let rows = codec
+                .restore(
+                    object.bytes.as_slice().to_vec(),
+                    physical_schema,
+                    request.file.data().row_count() as usize,
+                )
+                .await
+                .unwrap();
+            let mut ordinals = Vec::new();
+            for i in 0..rows.num_rows() {
+                if !self
+                    .deleted(
+                        request.snapshot.clone(),
+                        request.file.clone(),
+                        i as u64 / 65536,
+                    )
+                    .await?
+                    .contains(i as u64)
+                    .unwrap()
+                {
+                    ordinals.push(i as u64);
+                }
+            }
+            let selected =
+                arrow_select::take::take_record_batch(&rows, &UInt64Array::from(ordinals.clone()))
+                    .unwrap();
+            let n = empty.num_columns();
+            let revisions = selected
+                .column(n)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            let mutations = selected
+                .column(n + 1)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            let stamps = (0..selected.num_rows())
+                .map(|i| crate::common::identity::VersionStamp {
+                    revision: revisions.value(i),
+                    mutation_ordinal: mutations.value(i),
+                })
+                .collect();
+            let logical =
+                arrow_array::RecordBatch::try_new(empty.schema(), selected.columns()[..n].to_vec())
+                    .unwrap();
+            let live = logical.num_rows() as u64;
+            Ok(Box::new(RowsStreamFixture {
+                physical: request.file.data().row_count(),
+                live,
+                batch: (live > 0).then_some(crate::checkpoint::compaction::CompactionBatch {
+                    rows: logical,
+                    ordinals,
+                    stamps,
+                    lease: request.lease,
+                }),
+            })
+                as Box<dyn crate::checkpoint::compaction::CompactionInput>)
+        })
+    }
+}
+async fn fixture_files(
+    reader: &Reader<super::publication_tests::Memory>,
+    snapshot: Arc<DirectorySnapshot>,
+) -> Vec<FileState> {
+    let mut pending: Vec<_> = snapshot.files.iter().cloned().collect();
+    let mut files = Vec::new();
+    while let Some(root) = pending.pop() {
+        let page = reader.page(DirectoryKind::File, root).await.unwrap();
+        match page.page().unwrap().entries() {
+            Entries::Internal(children) => pending.extend(children.iter().map(|c| c.page.clone())),
+            Entries::Leaf(entries) => files.extend(entries.iter().map(|e| match &e.value {
+                LeafValue::File(f) => f.clone(),
+                _ => panic!("file leaf"),
+            })),
+        }
+    }
+    files.sort_by_key(|f| FileKey::from_file(f.data()));
+    files
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = super::publication_tests::configured(&dir);
+    c.compaction.enabled = true;
+    c.write.maintenance_bytes += c.compaction.memory_bytes;
+    let (_service, table, memory, reader) = setup(&c).await;
+    let first = table.put(batch(vec![1, 2, 3])).await.unwrap();
+    table.await_queryable(first.revision()).await.unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    table.discard_local_checkpoint().await.unwrap();
+    let second = table.put(batch(vec![2, 3])).await.unwrap();
+    table.await_queryable(second.revision()).await.unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    table.discard_local_checkpoint().await.unwrap();
+    let old = table.read_view().unwrap();
+    let snapshot = old.directories().unwrap().clone();
+    let files = fixture_files(&reader, snapshot.clone()).await;
+    assert_eq!(files.len(), 2);
+    table
+        .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+            files: Arc::new(FilesFixture {
+                snapshot: snapshot.clone(),
+                files,
+            }),
+            rows: reader.clone(),
+        })
+        .await
+        .unwrap();
+    table.request_compaction().unwrap().wait().await.unwrap();
+    let third = table.put(batch(vec![1])).await.unwrap();
+    table.await_queryable(third.revision()).await.unwrap();
+    memory.attempts.lock().unwrap().clear();
+    memory.mode.store(1, Ordering::Release);
+    let publication = table.publish_checkpoint().unwrap();
+    let id = publication.publication_id.clone();
+    assert!(matches!(
+        publication.wait().await,
+        Err(EngineError::PublicationUnknown { .. })
+    ));
+    assert_eq!(
+        table.read_view().unwrap().directories().unwrap().generation,
+        snapshot.generation
+    );
+    assert_eq!(
+        table.read_view().unwrap().checkpoint(),
+        second.original.revision
+    );
+    memory.mode.store(0, Ordering::Release);
+    assert_eq!(
+        table.resume_publication(&id).unwrap().wait().await.unwrap(),
+        second.revision()
+    );
+    let attempts = memory.attempts.lock().unwrap().clone();
+    assert!(attempts.iter().all(
+        |(bytes, condition)| bytes.as_slice() == attempts[0].0.as_slice()
+            && matches!((condition, &attempts[0].1), (WriteCondition::IfVersion(a), WriteCondition::IfVersion(b)) if a == b)
+    ));
+    drop(attempts);
+    let view = table.read_view().unwrap();
+    let compacted = view.directories().unwrap();
+    assert_eq!(view.checkpoint(), second.original.revision);
+    assert_eq!(view.queryable(), third.original.revision);
+    assert_eq!(compacted.generation, snapshot.generation + 1);
+    assert_eq!(compacted.operations, snapshot.operations);
+    assert_eq!(compacted.revisions, snapshot.revisions);
+    assert_ne!(compacted.primary, snapshot.primary);
+    assert_eq!(view.roots().base_overlay().len(), 1);
+    assert_eq!(old.directories().unwrap().primary, snapshot.primary);
+    assert!(
+        matches!(table.resolve_operation(first.operation.clone()).await.unwrap().state, OperationState::Committed(r) if r.result==first)
+    );
+    table.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the isolated S3 fixture"]
+async fn analytics_checkpoint_s3_gc_list_and_immutable_delete() {
+    let address = std::env::var("KIVODB_E2E_S3_ADDR").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = format!("http://{address}");
+    let (_c, table, store) = s3_setup(&endpoint, &dir).await;
+    let prefix = ObjectKey::new("rust-analytics-1/checkpoint/gc-fixture").unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut identities = Vec::new();
+    for name in ["a", "b", "c"] {
+        identities.push(
+            store
+                .put(
+                    ObjectKey::new(format!("{}/{name}", prefix.as_str())).unwrap(),
+                    ObjectBytes::new(vec![1, 2, 3], 3).unwrap(),
+                    WriteCondition::IfAbsent,
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    let mut after = None;
+    let mut listed = Vec::new();
+    loop {
+        let page = MaintenanceObjects::list(store.as_ref(), prefix.clone(), after, 1)
+            .await
+            .unwrap();
+        listed.extend(page.objects);
+        match page.after {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(listed.len(), 3);
+    assert_eq!(listed[0].key, identities[0].key);
+    let changed = store
+        .put(
+            identities[0].key.clone(),
+            ObjectBytes::new(vec![9], 1).unwrap(),
+            WriteCondition::IfVersion(identities[0].version.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        MaintenanceObjects::delete(store.clone(), listed[0].clone(), deadline).await,
+        Err(ObjectError::Conflict(_))
+    ));
+    for object in listed.into_iter().skip(1) {
+        MaintenanceObjects::delete(store.clone(), object, deadline)
+            .await
+            .unwrap();
+    }
+    MaintenanceObjects::delete(
+        store.clone(),
+        ListedObject {
+            key: changed.key,
+            version: changed.version,
+            length: changed.length,
+        },
+        deadline,
+    )
+    .await
+    .unwrap();
+    assert!(
+        MaintenanceObjects::list(store.as_ref(), prefix, None, 10)
+            .await
+            .unwrap()
+            .objects
+            .is_empty()
+    );
+    table.close().await.unwrap();
+    store.close().await;
+}
+
+struct BadEndSource;
+impl crate::checkpoint::compaction::CompactionSource for BadEndSource {
+    fn open(
+        &self,
+        request: crate::checkpoint::compaction::CompactionRequest,
+    ) -> BoxFuture<'_, Result<Box<dyn crate::checkpoint::compaction::CompactionInput>, EngineError>>
+    {
+        Box::pin(async move {
+            Ok(Box::new(RowsStreamFixture {
+                batch: None,
+                physical: request.file.data().row_count() - 1,
+                live: 0,
+            })
+                as Box<dyn crate::checkpoint::compaction::CompactionInput>)
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_full_delete_requires_exact_eof() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = super::publication_tests::configured(&dir);
+    c.compaction.enabled = true;
+    c.write.maintenance_bytes += c.compaction.memory_bytes;
+    let (_service, table, _memory, reader) = setup(&c).await;
+    for _ in 0..2 {
+        let result = table.put(batch(vec![1, 2])).await.unwrap();
+        table.await_queryable(result.revision()).await.unwrap();
+        table.request_checkpoint().unwrap().wait().await.unwrap();
+        table.publish_checkpoint().unwrap().wait().await.unwrap();
+        table.discard_local_checkpoint().await.unwrap();
+    }
+    let old = table.read_view().unwrap();
+    let snapshot = old.directories().unwrap().clone();
+    let files = fixture_files(&reader, snapshot.clone()).await;
+    let dead = files
+        .iter()
+        .find(|f| f.deleted().cardinality() == f.data().row_count())
+        .unwrap()
+        .clone();
+    let request = crate::checkpoint::compaction::CompactionRequest {
+        snapshot: snapshot.clone(),
+        file: dead,
+        schema: old.schema().clone(),
+        output_bytes: 4 << 20,
+        deadline: tokio::time::Instant::now() + Duration::from_secs(30),
+        lease: Arc::new(()),
+    };
+    let mut bad = crate::checkpoint::compaction::Cursor::open(&BadEndSource, request)
+        .await
+        .unwrap();
+    assert!(matches!(
+        bad.next(reader.as_ref()).await,
+        Err(EngineError::Corruption { .. })
+    ));
+    assert_eq!(
+        table.read_view().unwrap().directories().unwrap().generation,
+        snapshot.generation
+    );
+    table
+        .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+            files: Arc::new(FilesFixture {
+                snapshot: snapshot.clone(),
+                files,
+            }),
+            rows: reader.clone(),
+        })
+        .await
+        .unwrap();
+    let local = table.request_compaction().unwrap().wait().await.unwrap();
+    assert_eq!(local.utilization.winners, 0);
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    let view = table.read_view().unwrap();
+    assert_eq!(view.checkpoint(), old.checkpoint());
+    assert_eq!(
+        view.directories().unwrap().generation,
+        snapshot.generation + 1
+    );
+    assert_eq!(view.directories().unwrap().primary, snapshot.primary);
+    assert_eq!(view.directories().unwrap().operations, snapshot.operations);
+    assert_eq!(
+        fixture_files(&reader, view.directories().unwrap().clone())
+            .await
+            .len(),
+        1
+    );
+    assert_eq!(fixture_files(&reader, snapshot).await.len(), 2);
+    table.close().await.unwrap();
+}
+
+struct RepeatedRowSource(Arc<Reader<super::publication_tests::Memory>>);
+struct RepeatedRowInput {
+    batch: crate::checkpoint::compaction::CompactionBatch,
+}
+impl crate::checkpoint::compaction::CompactionInput for RepeatedRowInput {
+    fn next(
+        &mut self,
+    ) -> BoxFuture<'_, Result<crate::checkpoint::compaction::CompactionItem, EngineError>> {
+        Box::pin(async {
+            Ok(crate::checkpoint::compaction::CompactionItem::Batch(
+                crate::checkpoint::compaction::CompactionBatch {
+                    rows: self.batch.rows.slice(0, 1),
+                    ordinals: vec![self.batch.ordinals[0]],
+                    stamps: vec![self.batch.stamps[0]],
+                    lease: self.batch.lease.clone(),
+                },
+            ))
+        })
+    }
+}
+impl crate::checkpoint::compaction::CompactionSource for RepeatedRowSource {
+    fn open(
+        &self,
+        request: crate::checkpoint::compaction::CompactionRequest,
+    ) -> BoxFuture<'_, Result<Box<dyn crate::checkpoint::compaction::CompactionInput>, EngineError>>
+    {
+        Box::pin(async move {
+            let mut source =
+                crate::checkpoint::compaction::CompactionSource::open(self.0.as_ref(), request)
+                    .await?;
+            let crate::checkpoint::compaction::CompactionItem::Batch(batch) = source.next().await?
+            else {
+                panic!("fixture needs a live batch")
+            };
+            Ok(Box::new(RepeatedRowInput { batch })
+                as Box<dyn crate::checkpoint::compaction::CompactionInput>)
+        })
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_rejects_repeated_ordinal_across_batches() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = super::publication_tests::configured(&dir);
+    let (_service, table, _memory, reader) = setup(&c).await;
+    let result = table.put(batch(vec![1, 2, 3])).await.unwrap();
+    table.await_queryable(result.revision()).await.unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    let view = table.read_view().unwrap();
+    let snapshot = view.directories().unwrap().clone();
+    let file = fixture_files(&reader, snapshot.clone()).await.remove(0);
+    let mut cursor = crate::checkpoint::compaction::Cursor::open(
+        &RepeatedRowSource(reader.clone()),
+        crate::checkpoint::compaction::CompactionRequest {
+            snapshot,
+            file,
+            schema: view.schema().clone(),
+            output_bytes: 4 << 20,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(30),
+            lease: Arc::new(()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(cursor.next(reader.as_ref()).await.unwrap().is_some());
+    assert!(matches!(
+        cursor.next(reader.as_ref()).await,
+        Err(EngineError::Corruption { .. })
+    ));
+    assert!(matches!(
+        table.request_compaction(),
+        Err(EngineError::Unsupported { .. })
+    ));
+    assert_eq!(
+        table.read_view().unwrap().checkpoint(),
+        result.original.revision
+    );
+    table.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_recovery_database_startup_uses_injected_roots_and_retained_wal() {
+    use crate::catalog::{CreateOptions, TableSpec};
+    use crate::database::Database;
+    let dir = tempfile::tempdir().unwrap();
+    let c = super::publication_tests::configured(&dir);
+    let memory = Arc::new(super::publication_tests::Memory::default());
+    let db = Database::initialize_with_analytics_recovery(
+        memory.clone(),
+        c.clone(),
+        "recovery".into(),
+        Arc::new(super::recovery::UnavailableRecoverySource),
+    )
+    .await
+    .unwrap();
+    let mut spec: TableSpec = serde_json::from_value(serde_json::json!({"name":"events","columns":{"id":{"type":"int64"}},"keys":{"pk":["id"]},"primary_key":"pk","value":{"nullable":true}})).unwrap();
+    spec.analytics = Some(crate::catalog::AnalyticsSpec {
+        layout: Default::default(),
+        limits: crate::common::config::AnalyticsFormatLimits::correctness_profile(),
+    });
+    let created = db
+        .catalog()
+        .create_table(
+            spec,
+            CreateOptions {
+                operation_id: "create".into(),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap();
+    let table = db.writer(&created.identity).unwrap();
+    let reader = Arc::new(Reader {
+        objects: memory.clone(),
+        definition: table.inner.definition.clone(),
+        format: table.inner.history_format.clone().unwrap(),
+        fail: AtomicBool::new(false),
+        reads: Mutex::new(Vec::new()),
+    });
+    table
+        .bind_analytics_checkpoint(
+            memory.clone(),
+            reader.clone(),
+            reader.clone(),
+            reader.clone(),
+            reader.clone(),
+        )
+        .unwrap();
+    let first = table.put(batch(vec![1, 2])).await.unwrap();
+    table.await_queryable(first.revision()).await.unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    table.discard_local_checkpoint().await.unwrap();
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let tail = table.put(batch(vec![2, 3])).await.unwrap();
+    table.await_queryable(tail.revision()).await.unwrap();
+    db.close().await.unwrap();
+    assert!(matches!(
+        Database::open(memory.clone(), c.clone(), "recovery".into()).await,
+        Err(crate::catalog::CatalogError::Unsupported(_))
+    ));
+    reader.reads.lock().unwrap().clear();
+    let source = Arc::new(RecoveryFixture {
+        reader: reader.clone(),
+        snapshot,
+    });
+    let reopened = Database::open_with_analytics_recovery(
+        memory.clone(),
+        c.clone(),
+        "recovery".into(),
+        source,
+    )
+    .await
+    .unwrap();
+    let recovered = reopened.writer(&created.identity).unwrap();
+    recovered.await_queryable(tail.revision()).await.unwrap();
+    assert_eq!(
+        recovered.progress().unwrap().checkpoint().revision,
+        first.original.revision
+    );
+    assert_eq!(
+        recovered.progress().unwrap().ingested().revision,
+        tail.original.revision
+    );
+    assert!(!reader.reads.lock().unwrap().contains(&ObjectKind::Data));
+    assert!(
+        matches!(recovered.resolve_operation(first.operation.clone()).await.unwrap().state, OperationState::Committed(r) if r.result == first)
+    );
+    reopened.close().await.unwrap();
+    let before = memory
+        .objects
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(k, _)| k.as_str().ends_with("CURRENT.json"))
+        .map(|(k, v)| (k.clone(), v.bytes.as_slice().to_vec()))
+        .collect::<HashMap<_, _>>();
+    assert!(
+        Database::initialize(memory.clone(), c, "recovery".into())
+            .await
+            .is_err()
+    );
+    let after = memory
+        .objects
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(k, _)| k.as_str().ends_with("CURRENT.json"))
+        .map(|(k, v)| (k.clone(), v.bytes.as_slice().to_vec()))
+        .collect::<HashMap<_, _>>();
+    assert_eq!(before, after);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_small_files_resumes_capability() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = super::publication_tests::configured(&dir);
+    c.compaction.enabled = true;
+    c.write.maintenance_bytes += c.compaction.memory_bytes;
+    let (_service, table, _memory, reader) = setup(&c).await;
+    let mut originals = Vec::new();
+    for key in [1, 2] {
+        let result = table.put(batch(vec![key])).await.unwrap();
+        table.await_queryable(result.revision()).await.unwrap();
+        table.request_checkpoint().unwrap().wait().await.unwrap();
+        table.publish_checkpoint().unwrap().wait().await.unwrap();
+        table.discard_local_checkpoint().await.unwrap();
+        originals.push(result);
+    }
+    let before = table.read_view().unwrap();
+    let snapshot = before.directories().unwrap().clone();
+    let files = Arc::new(FilesFixture {
+        snapshot: snapshot.clone(),
+        files: fixture_files(&reader, snapshot.clone()).await,
+    });
+    table
+        .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+            files: files.clone(),
+            rows: Arc::new(crate::checkpoint::compaction::UnavailableCompactionSource),
+        })
+        .await
+        .unwrap();
+    let failed = table.request_compaction().unwrap();
+    assert!(matches!(
+        failed.clone().wait().await,
+        Err(EngineError::Unsupported { .. })
+    ));
+    assert_eq!(
+        table.read_view().unwrap().directories().unwrap().generation,
+        snapshot.generation
+    );
+    table
+        .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+            files,
+            rows: reader.clone(),
+        })
+        .await
+        .unwrap();
+    table.request_compaction().unwrap().wait().await.unwrap();
+    assert!(matches!(
+        table.request_checkpoint(),
+        Err(EngineError::Conflict { .. })
+    ));
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    let view = table.read_view().unwrap();
+    assert_eq!(
+        fixture_files(&reader, view.directories().unwrap().clone())
+            .await
+            .len(),
+        1
+    );
+    assert_eq!(view.checkpoint(), before.checkpoint());
+    assert!(matches!(
+        failed.wait().await,
+        Err(EngineError::Unsupported { .. })
+    ));
+    for result in originals {
+        assert!(
+            matches!(table.resolve_operation(result.operation.clone()).await.unwrap().state, OperationState::Committed(r) if r.result == result)
+        );
+    }
+    let third = table.put(batch(vec![3])).await.unwrap();
+    table.await_queryable(third.revision()).await.unwrap();
+    table.close().await.unwrap();
+}
+
+#[cfg(test)]
+mod startup_format_tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::catalog::CatalogError;
+    const LOCAL: &str = "ANALYTICS.json";
+    const CATALOG: &str = "rust-analytics-1/catalog/FORMAT.json";
+    use crate::database::Database;
+    use crate::write::recovery::{RecoveryRequest, RecoveryRoots, RecoverySource};
+    struct NoDecoder;
+    impl RecoverySource for NoDecoder {
+        fn load(
+            &self,
+            _: RecoveryRequest,
+        ) -> futures_util::future::BoxFuture<'_, Result<RecoveryRoots, crate::api::EngineError>>
+        {
+            panic!("format rejection must precede the reader")
+        }
+    }
+    #[tokio::test]
+    async fn analytics_startup_rejects_missing_old_and_unknown_markers_before_wal_or_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = crate::write::publication_tests::configured(&dir);
+        let objects = Arc::new(crate::write::publication_tests::Memory::default());
+        let path = PathBuf::from(&c.wal.dir);
+        std::fs::create_dir_all(&path).unwrap();
+        for bytes in [
+            None,
+            Some(br#"{"format":1}"#.to_vec()),
+            Some(br#"{"format":"kivodb.analytics-local","version":"9","database":"db"}"#.to_vec()),
+        ] {
+            if let Some(bytes) = bytes {
+                std::fs::write(path.join(LOCAL), bytes).unwrap();
+            }
+            assert!(matches!(
+                Database::open_with_analytics_recovery(
+                    objects.clone(),
+                    c.clone(),
+                    "db".into(),
+                    Arc::new(NoDecoder)
+                )
+                .await,
+                Err(CatalogError::Unsupported(_))
+            ));
+            assert!(!path.join("STORE.json").exists());
+            assert!(objects.objects.lock().unwrap().is_empty());
+        }
+        std::fs::write(
+            path.join(LOCAL),
+            encode_marker(StoreRole::Local, "db").unwrap(),
+        )
+        .unwrap();
+        objects
+            .put(
+                ObjectKey::new(CATALOG).unwrap(),
+                ObjectBytes::new(br#"{"format":1}"#.to_vec(), 4096).unwrap(),
+                crate::object_store::WriteCondition::IfAbsent,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            Database::open_with_analytics_recovery(objects, c, "db".into(), Arc::new(NoDecoder))
+                .await,
+            Err(CatalogError::Unsupported(_))
+        ));
+    }
+}
+
+// The fixture replaces only the file-directory summary. Put admission must not
+// traverse these unrelated ranges or use their count as a resource limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backlog_accepts_put_above_former_file_limit_with_compaction_disabled() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::publication_tests::configured(&directory);
+    assert!(!config.compaction.enabled);
+    let (_service, table, _objects, _reader) = setup(&config).await;
+    let first = table.put(batch(vec![1])).await.unwrap();
+    table.await_queryable(first.revision()).await.unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    table.discard_local_checkpoint().await.unwrap();
+    let previous = table.read_view().unwrap();
+    let mut snapshot = previous.directories().unwrap().as_ref().clone();
+    let root = snapshot.files.as_ref().unwrap();
+    snapshot.files = Some(
+        PageRef::new(
+            root.pack().clone(),
+            root.range(),
+            *root.digest(),
+            *root.schema(),
+            root.decoded_bytes(),
+            root.entries(),
+            SubtreeSummary::Files {
+                count: 65537,
+                cluster_min: vec![1],
+                cluster_max: vec![255],
+            },
+        )
+        .unwrap()
+        .into(),
+    );
+    let mut replacement = previous.as_ref().clone();
+    replacement.directories = Some(Arc::new(snapshot));
+    let replacement = Arc::new(replacement);
+    let old = {
+        let mut publication = table.inner.publication.lock().unwrap();
+        std::mem::replace(&mut publication.2.view, replacement)
+    };
+    drop(old);
+    assert_eq!(table.maintenance_sample().base_files, 65537);
+    let accepted = table.put(batch(vec![2])).await;
+    table.close().await.unwrap();
+    assert!(accepted.is_ok(), "file count rejected Put: {accepted:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_uses_independent_output_row_capacity() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::publication_tests::configured(&directory);
+    config.compaction.enabled = true;
+    config.compaction.target_rows = 2;
+    config.write.maintenance_bytes += config.compaction.memory_bytes;
+    let (_service, table, _objects, reader) = setup(&config).await;
+    for key in 1..=4 {
+        let result = table.put(batch(vec![key])).await.unwrap();
+        table.await_queryable(result.revision()).await.unwrap();
+        table.request_checkpoint().unwrap().wait().await.unwrap();
+        table.publish_checkpoint().unwrap().wait().await.unwrap();
+        table.discard_local_checkpoint().await.unwrap();
+    }
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let files = fixture_files(&reader, snapshot.clone()).await;
+    assert_eq!(files.len(), 4);
+    table
+        .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+            files: Arc::new(FilesFixture { snapshot, files }),
+            rows: reader.clone(),
+        })
+        .await
+        .unwrap();
+    table.request_compaction().unwrap().wait().await.unwrap();
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let outputs = fixture_files(&reader, snapshot).await;
+    table.close().await.unwrap();
+    assert!(outputs.len() < 4);
+    assert_eq!(
+        outputs
+            .iter()
+            .map(|file| file.data().row_count())
+            .sum::<u64>(),
+        4
+    );
+    assert!(outputs.iter().all(|file| file.data().row_count() <= 2));
+    assert!(
+        outputs
+            .iter()
+            .all(|file| file.data().data().length() <= config.compaction.target_bytes)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_f1_full_disjoint_files_are_not_candidates() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::publication_tests::configured(&directory);
+    config.compaction.target_rows = 2;
+    let (_service, table, _objects, reader) = setup(&config).await;
+    for key in 0..8 {
+        let result = table
+            .put(batch(vec![key * 10, key * 10 + 1]))
+            .await
+            .unwrap();
+        table.await_queryable(result.revision()).await.unwrap();
+        table.request_checkpoint().unwrap().wait().await.unwrap();
+        table.publish_checkpoint().unwrap().wait().await.unwrap();
+        table.discard_local_checkpoint().await.unwrap();
+    }
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let files = fixture_files(&reader, snapshot.clone()).await;
+    let readers = crate::checkpoint::compaction::Readers {
+        files: Arc::new(FilesFixture {
+            snapshot: snapshot.clone(),
+            files,
+        }),
+        rows: reader,
+    };
+    let selected = crate::checkpoint::compaction::select(
+        &readers,
+        snapshot,
+        &config.compaction,
+        tokio::time::Instant::now() + Duration::from_secs(10),
+        Arc::new(()),
+    )
+    .await
+    .unwrap();
+    table.close().await.unwrap();
+    assert!(
+        selected.is_empty(),
+        "full disjoint files must not be rewritten"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_f7_purge_does_not_combine_across_protected_gap() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::publication_tests::configured(&directory);
+    let (_service, table, _objects, reader) = setup(&config).await;
+    for values in [vec![1, 100], vec![150], vec![201, 300], vec![1, 300]] {
+        let result = table.put(batch(values)).await.unwrap();
+        table.await_queryable(result.revision()).await.unwrap();
+        table.request_checkpoint().unwrap().wait().await.unwrap();
+        table.publish_checkpoint().unwrap().wait().await.unwrap();
+        table.discard_local_checkpoint().await.unwrap();
+    }
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let files = fixture_files(&reader, snapshot.clone()).await;
+    // Isolate the two purge inputs and the protected live middle file.
+    let files: Vec<_> = files
+        .into_iter()
+        .filter(|file| file.deleted().cardinality() > 0 || file.data().row_count() == 1)
+        .collect();
+    // This descriptor fixture represents a three-file virtual directory.
+    // Keep its count consistent with the isolated leaves used by the regression.
+    let mut isolated = snapshot.as_ref().clone();
+    let root = snapshot.files.as_ref().unwrap();
+    let SubtreeSummary::Files {
+        cluster_min,
+        cluster_max,
+        ..
+    } = root.summary()
+    else {
+        panic!("file summary")
+    };
+    isolated.files = Some(Arc::new(
+        PageRef::new(
+            root.pack().clone(),
+            root.range(),
+            *root.digest(),
+            *root.schema(),
+            root.decoded_bytes(),
+            root.entries().min(files.len() as u64),
+            SubtreeSummary::Files {
+                count: files.len() as u64,
+                cluster_min: cluster_min.clone(),
+                cluster_max: cluster_max.clone(),
+            },
+        )
+        .unwrap(),
+    ));
+    let snapshot = Arc::new(isolated);
+    let readers = crate::checkpoint::compaction::Readers {
+        files: Arc::new(FilesFixture {
+            snapshot: snapshot.clone(),
+            files,
+        }),
+        rows: reader,
+    };
+    let selected = crate::checkpoint::compaction::select(
+        &readers,
+        snapshot,
+        &config.compaction,
+        tokio::time::Instant::now() + Duration::from_secs(10),
+        Arc::new(()),
+    )
+    .await
+    .unwrap();
+    table.close().await.unwrap();
+    assert!(
+        !(selected.len() == 2 && selected.iter().all(|file| file.deleted().cardinality() > 0)),
+        "purge must not combine the two sides while leaving the middle file outside"
+    );
+}
+
+async fn compaction_flush_values(table: &WriteTable, values: Vec<i64>) {
+    let result = table.put(batch(values)).await.unwrap();
+    table.await_queryable(result.revision()).await.unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    table.discard_local_checkpoint().await.unwrap();
+}
+
+async fn compaction_potential(
+    table: &WriteTable,
+    reader: &Reader<super::publication_tests::Memory>,
+) -> (u64, usize, usize, usize) {
+    use crate::checkpoint::compaction::{CompactionRequest, Cursor};
+    let view = table.read_view().unwrap();
+    let snapshot = view.directories().unwrap().clone();
+    let files = fixture_files(reader, snapshot.clone()).await;
+    let mut live = Vec::new();
+    for file in &files {
+        let mut cursor = Cursor::open(
+            reader,
+            CompactionRequest {
+                snapshot: snapshot.clone(),
+                file: file.clone(),
+                schema: view.schema().clone(),
+                output_bytes: 4 << 20,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(30),
+                lease: Arc::new(()),
+            },
+        )
+        .await
+        .unwrap();
+        while let Some((_, rows)) = cursor.next(reader).await.unwrap() {
+            live.extend(rows.into_iter().map(|row| row.cluster));
+        }
+    }
+    let fanout = live
+        .iter()
+        .map(|key| {
+            files
+                .iter()
+                .filter(|file| {
+                    let (min, max) = file.data().cluster_bounds();
+                    file.deleted().cardinality() < file.data().row_count()
+                        && min <= key.as_slice()
+                        && key.as_slice() <= max
+                })
+                .count()
+        })
+        .sum();
+    (
+        files.iter().map(|file| file.deleted().cardinality()).sum(),
+        files.len(),
+        fanout,
+        live.len(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_fixed_example_builds_two_outputs_and_reduces_potential() {
+    use crate::checkpoint::compaction::catalog::Entry;
+    use crate::checkpoint::compaction::select;
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::publication_tests::configured(&directory);
+    config.compaction.enabled = true;
+    config.compaction.target_rows = 8;
+    config.write.maintenance_bytes += config.compaction.memory_bytes;
+    let (service, table, _objects, reader) = setup(&config).await;
+    let mut inputs = Vec::new();
+    let mut previous = Vec::new();
+    for (index, values) in [
+        vec![3, 7, 12, 20],
+        vec![25, 31, 44, 50],
+        vec![5, 9, 18, 27],
+        vec![33, 41, 48, 60],
+        vec![1, 8, 15, 22],
+        vec![29, 36, 47, 55],
+        vec![2, 3, 11, 12],
+        vec![57, 58],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        compaction_flush_values(&table, values).await;
+        let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+        let files = fixture_files(&reader, snapshot).await;
+        let added = files
+            .iter()
+            .find(|file| !previous.contains(&FileKey::from_file(file.data())))
+            .unwrap();
+        if [0, 2, 4, 6].contains(&index) {
+            inputs.push(FileKey::from_file(added.data()));
+        }
+        previous = files
+            .iter()
+            .map(|file| FileKey::from_file(file.data()))
+            .collect();
+    }
+    assert_eq!(compaction_potential(&table, &reader).await, (2, 8, 77, 28));
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let files = fixture_files(&reader, snapshot.clone()).await;
+    let entries: Vec<_> = files
+        .iter()
+        .map(|file| Entry::new(file.clone(), None).unwrap())
+        .collect();
+    let selected: Vec<_> = entries
+        .iter()
+        .filter(|entry| inputs.contains(&entry.key))
+        .cloned()
+        .collect();
+    let candidate = select::evaluate(
+        selected,
+        &entries,
+        &config.compaction,
+        4,
+        false,
+        &select::references(&entries, 32),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(candidate.estimated.len(), 2);
+    assert!(candidate.cuts.is_empty());
+    table
+        .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+            files: Arc::new(FilesFixture { snapshot, files }),
+            rows: reader.clone(),
+        })
+        .await
+        .unwrap();
+    // Pin the specified plan after selection and before worker admission.
+    let permit = service
+        .compaction_space
+        .clone()
+        .acquire_owned()
+        .await
+        .unwrap();
+    let completion = table.request_compaction().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if service.compaction_queue.lock().unwrap().ready_count() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    super::compaction::replace_candidate_for_test(&table.inner, candidate);
+    drop(permit);
+    let ready = completion.wait().await.unwrap();
+    let evidence = ready.compaction.as_ref().unwrap();
+    assert_eq!(
+        (
+            evidence.input_files,
+            evidence.output_files,
+            evidence.removed_dead_rows
+        ),
+        (4, 2, 2)
+    );
+    assert!(evidence.read_gain > 0.0);
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    assert_eq!(compaction_potential(&table, &reader).await, (0, 6, 49, 28));
+    table.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_actual_no_benefit_cleans_output_and_is_not_rebuilt() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::publication_tests::configured(&directory);
+    config.compaction.enabled = true;
+    config.compaction.target_rows = 8;
+    config.write.maintenance_bytes += config.compaction.memory_bytes;
+    let (service, table, _objects, reader) = setup(&config).await;
+    compaction_flush_values(&table, vec![1, 2, 3, 4]).await;
+    compaction_flush_values(&table, vec![10, 11, 12, 13]).await;
+    let view = table.read_view().unwrap();
+    let snapshot = view.directories().unwrap().clone();
+    let files = fixture_files(&reader, snapshot.clone()).await;
+    let readers = crate::checkpoint::compaction::Readers {
+        files: Arc::new(FilesFixture {
+            snapshot: snapshot.clone(),
+            files,
+        }),
+        rows: reader,
+    };
+    table
+        .bind_analytics_compaction(readers.clone())
+        .await
+        .unwrap();
+    let plan = super::compaction::prepare(&table.inner, snapshot.clone(), &readers)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.estimated.len(), 1);
+    super::compaction::replace_candidate_for_test(&table.inner, plan.clone());
+    let backend = table
+        .inner
+        .checkpoint
+        .lock()
+        .unwrap()
+        .analytics_backend
+        .clone()
+        .unwrap();
+    let path = directory.path().join("no-benefit-output");
+    let permit = service
+        .compaction_space
+        .clone()
+        .acquire_owned()
+        .await
+        .unwrap();
+    let local = crate::checkpoint::build::Directory::reserved(path.clone(), permit);
+    let mut actual = config.checkpoint.clone();
+    actual.rows_per_file = 4; // Force an encoding split that the estimate did not predict.
+    let input = crate::checkpoint::build::Input {
+        records: table
+            .pin_ingested(view.checkpoint(), view.checkpoint())
+            .unwrap(),
+        view,
+    };
+    let result = backend
+        .compact(input, local, actual, Some(readers.clone()))
+        .await;
+    let failure = match result {
+        Err(failure) => failure,
+        Ok(_) => panic!("no-progress rewrite published"),
+    };
+    assert!(matches!(
+        failure.error,
+        EngineError::CompactionNoBenefit { .. }
+    ));
+    assert!(failure.debt.is_none() && failure.cleanup_failure.is_none());
+    assert!(!path.exists());
+    super::compaction::finished(&table.inner, &plan, Some(&failure.error)).unwrap();
+    for _ in 0..3 {
+        assert!(
+            super::compaction::prepare(&table.inner, snapshot.clone(), &readers)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(
+        table.read_view().unwrap().directories().unwrap().generation,
+        snapshot.generation
+    );
+    // A compaction failure must not block the next ordinary flush.
+    compaction_flush_values(&table, vec![100]).await;
+    table.close().await.unwrap();
+}
+
+struct HeldCompactionSource {
+    reader: Arc<Reader<super::publication_tests::Memory>>,
+    entered: tokio::sync::Semaphore,
+    release: tokio::sync::Semaphore,
+}
+impl crate::checkpoint::compaction::CompactionSource for HeldCompactionSource {
+    fn open(
+        &self,
+        request: crate::checkpoint::compaction::CompactionRequest,
+    ) -> BoxFuture<'_, Result<Box<dyn crate::checkpoint::compaction::CompactionInput>, EngineError>>
+    {
+        Box::pin(async move {
+            self.entered.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+            crate::checkpoint::compaction::CompactionSource::open(self.reader.as_ref(), request)
+                .await
+        })
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_disable_during_build_abandons_owned_work() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::publication_tests::configured(&directory);
+    config.compaction.enabled = true;
+    config.write.maintenance_bytes += config.compaction.memory_bytes;
+    let (service, table, _objects, reader) = setup(&config).await;
+    compaction_flush_values(&table, vec![1, 2]).await;
+    compaction_flush_values(&table, vec![3, 4]).await;
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let files = fixture_files(&reader, snapshot.clone()).await;
+    let source = Arc::new(HeldCompactionSource {
+        reader,
+        entered: tokio::sync::Semaphore::new(0),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    table
+        .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+            files: Arc::new(FilesFixture {
+                snapshot: snapshot.clone(),
+                files,
+            }),
+            rows: source.clone(),
+        })
+        .await
+        .unwrap();
+    let ticket = table.request_compaction().unwrap();
+    source.entered.acquire().await.unwrap().forget();
+    table.set_compaction_enabled(false).unwrap();
+    source.release.add_permits(config.compaction.max_inputs);
+    assert!(matches!(ticket.wait().await, Err(EngineError::Closed)));
+    let state = table.checkpoint_sample();
+    assert_eq!(state.phase, CheckpointPhase::Idle);
+    assert_eq!(
+        service.compaction_space.available_permits(),
+        config.compaction.workers
+    );
+    assert_eq!(
+        table.read_view().unwrap().directories().unwrap().generation,
+        snapshot.generation
+    );
+    table.set_compaction_enabled(true).unwrap();
+    assert!(table.maintenance_sample().compaction.enabled);
+    compaction_flush_values(&table, vec![5]).await;
+    table.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_timer_checks_without_building_full_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::publication_tests::configured(&directory);
+    config.compaction.enabled = true;
+    config.compaction.target_rows = 2;
+    config.write.maintenance_bytes += config.compaction.memory_bytes;
+    let (_service, table, _objects, reader) = setup(&config).await;
+    compaction_flush_values(&table, vec![1, 2]).await;
+    compaction_flush_values(&table, vec![10, 11]).await;
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let files = fixture_files(&reader, snapshot.clone()).await;
+    table
+        .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+            files: Arc::new(FilesFixture { snapshot, files }),
+            rows: reader,
+        })
+        .await
+        .unwrap();
+    let before = table.checkpoint_sample().builds;
+    for round in 1..=3 {
+        table.inner.maintenance.lock().unwrap().last_compaction =
+            std::time::Instant::now() - config.compaction.interval;
+        super::maintenance::turn(&table.inner).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if table.maintenance_sample().compaction.checks >= round
+                    && table.checkpoint_sample().phase == CheckpointPhase::Idle
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(table.checkpoint_sample().builds, before);
+    table.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_catalog_load_and_delta_match_directory_and_fail_atomically() {
+    use crate::checkpoint::compaction::catalog::{Catalog, Generation};
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::publication_tests::configured(&directory);
+    config.compaction.max_inputs = 2;
+    config.compaction.fan_in = 2;
+    let (_service, table, _objects, reader) = setup(&config).await;
+    for values in [vec![1, 2], vec![3, 4], vec![5, 6]] {
+        compaction_flush_values(&table, values).await;
+    }
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let files = fixture_files(&reader, snapshot.clone()).await;
+    let source = Arc::new(FilesFixture {
+        snapshot: snapshot.clone(),
+        files: files.clone(),
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let loaded = Catalog::load(
+        source.as_ref(),
+        snapshot.clone(),
+        &config.compaction,
+        deadline,
+        Arc::new(()),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(loaded.generation, Generation(snapshot.generation));
+    assert_eq!(
+        loaded
+            .entries
+            .values()
+            .map(|entry| entry.state.clone())
+            .collect::<Vec<_>>(),
+        files
+    );
+    let truncated = FilesFixture {
+        snapshot: snapshot.clone(),
+        files: files[..2].to_vec(),
+    };
+    assert!(
+        matches!(
+            Catalog::load(
+                &truncated,
+                snapshot.clone(),
+                &config.compaction,
+                deadline,
+                Arc::new(()),
+                None
+            )
+            .await,
+            Err(EngineError::Corruption { .. })
+        ),
+        "early EOF must not install a partial catalog"
+    );
+    let mut tiny = config.compaction.clone();
+    tiny.catalog_bytes = 1;
+    assert!(matches!(
+        Catalog::load(
+            source.as_ref(),
+            snapshot.clone(),
+            &tiny,
+            deadline,
+            Arc::new(()),
+            None
+        )
+        .await,
+        Err(EngineError::ResourceExhausted {
+            resource: "compaction catalog"
+        })
+    ));
+    assert!(matches!(
+        Catalog::load(
+            source.as_ref(),
+            snapshot.clone(),
+            &config.compaction,
+            tokio::time::Instant::now() - Duration::from_secs(1),
+            Arc::new(()),
+            None
+        )
+        .await,
+        Err(EngineError::MaintenanceDeadline { .. })
+    ));
+    table
+        .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+            files: source,
+            rows: reader.clone(),
+        })
+        .await
+        .unwrap();
+    compaction_flush_values(&table, vec![1, 7]).await;
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let files = fixture_files(&reader, snapshot.clone()).await;
+    let state = super::compaction::lock(&table.inner).unwrap();
+    let current = state.catalog.as_ref().unwrap();
+    assert_eq!(current.generation, Generation(snapshot.generation));
+    assert_eq!(
+        current
+            .entries
+            .values()
+            .map(|entry| entry.state.clone())
+            .collect::<Vec<_>>(),
+        files
+    );
+    assert_eq!(loaded.entries.len(), 3);
+    table.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_catalog_capacity_pauses_only_compaction() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::publication_tests::configured(&directory);
+    config.compaction.catalog_bytes = 1;
+    let (_service, table, _objects, reader) = setup(&config).await;
+    compaction_flush_values(&table, vec![1, 2]).await;
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let files = fixture_files(&reader, snapshot.clone()).await;
+    assert!(
+        table
+            .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+                files: Arc::new(FilesFixture { snapshot, files }),
+                rows: reader
+            })
+            .await
+            .is_err()
+    );
+    let sample = table.maintenance_sample().compaction;
+    assert_eq!(
+        sample.paused,
+        Some(super::compaction::PauseReason::CatalogCapacity)
+    );
+    assert_eq!(sample.catalog_bytes, 0);
+    assert!(sample.recovery.is_some());
+    compaction_flush_values(&table, vec![3]).await;
+    table.close().await.unwrap();
+}
+
+async fn fixed_compaction(
+    table: &WriteTable,
+    candidate: crate::checkpoint::compaction::plan::Candidate,
+) -> crate::checkpoint::LocalReady {
+    let service = &table.inner.service;
+    let permit = service
+        .compaction_space
+        .clone()
+        .acquire_owned()
+        .await
+        .unwrap();
+    let completion = table.request_compaction().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if service.compaction_queue.lock().unwrap().ready_count() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    super::compaction::replace_candidate_for_test(&table.inner, candidate);
+    drop(permit);
+    completion.wait().await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_purge_reports_capacity_then_reduces_dead_rows() {
+    use crate::checkpoint::compaction::catalog::Entry;
+    use crate::checkpoint::compaction::select;
+    for target in [10, 50] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = super::publication_tests::configured(&directory);
+        config.compaction.enabled = true;
+        config.compaction.target_rows = target;
+        config.write.maintenance_bytes += config.compaction.memory_bytes;
+        let (_service, table, _objects, reader) = setup(&config).await;
+        compaction_flush_values(&table, (0..100).collect()).await;
+        compaction_flush_values(&table, (0..50).collect()).await;
+        let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+        let files = fixture_files(&reader, snapshot.clone()).await;
+        let entries: Vec<_> = files
+            .iter()
+            .map(|file| Entry::new(file.clone(), None).unwrap())
+            .collect();
+        let input = entries
+            .iter()
+            .find(|file| file.deleted() == 50)
+            .unwrap()
+            .clone();
+        table
+            .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+                files: Arc::new(FilesFixture {
+                    snapshot: snapshot.clone(),
+                    files,
+                }),
+                rows: reader.clone(),
+            })
+            .await
+            .unwrap();
+        let builds = table.checkpoint_sample().builds;
+        if target == 10 {
+            assert!(
+                table
+                    .request_compaction()
+                    .unwrap()
+                    .wait()
+                    .await
+                    .unwrap()
+                    .publication
+                    .is_none()
+            );
+            assert_eq!(table.checkpoint_sample().builds, builds);
+            assert!(table.maintenance_sample().compaction.capacity_conflict);
+            assert_eq!(
+                table.read_view().unwrap().directories().unwrap().generation,
+                snapshot.generation
+            );
+        } else {
+            let plan = select::evaluate(
+                vec![input],
+                &entries,
+                &config.compaction,
+                4,
+                false,
+                &select::references(&entries, 32),
+            )
+            .unwrap()
+            .unwrap();
+            let report = fixed_compaction(&table, plan).await;
+            let evidence = report.compaction.unwrap();
+            assert_eq!(
+                (
+                    evidence.input_files,
+                    evidence.output_files,
+                    evidence.removed_dead_rows
+                ),
+                (1, 1, 50)
+            );
+            table.publish_checkpoint().unwrap().wait().await.unwrap();
+            assert_eq!(compaction_potential(&table, &reader).await.0, 0);
+        }
+        table.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_outputs_never_cross_protected_gap() {
+    use crate::checkpoint::compaction::catalog::Entry;
+    use crate::checkpoint::compaction::select;
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::publication_tests::configured(&directory);
+    config.compaction.enabled = true;
+    config.compaction.target_rows = 8;
+    config.write.maintenance_bytes += config.compaction.memory_bytes;
+    let (_service, table, _objects, reader) = setup(&config).await;
+    for values in [
+        vec![1, 10],
+        vec![2, 9],
+        vec![100, 110],
+        vec![101, 109],
+        vec![50, 60],
+    ] {
+        compaction_flush_values(&table, values).await;
+    }
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let files = fixture_files(&reader, snapshot.clone()).await;
+    let entries: Vec<_> = files
+        .iter()
+        .map(|file| Entry::new(file.clone(), None).unwrap())
+        .collect();
+    let middle = entries[2].clone();
+    let inputs = entries
+        .iter()
+        .filter(|file| file.key != middle.key)
+        .cloned()
+        .collect();
+    let plan = select::evaluate(
+        inputs,
+        &entries,
+        &config.compaction,
+        4,
+        false,
+        &select::references(&entries, 32),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(plan.protected.len(), 1);
+    let gap = plan.protected[0].clone();
+    table
+        .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+            files: Arc::new(FilesFixture { snapshot, files }),
+            rows: reader.clone(),
+        })
+        .await
+        .unwrap();
+    let evidence = fixed_compaction(&table, plan).await.compaction.unwrap();
+    assert_eq!(evidence.output_files, 2);
+    assert!(
+        evidence
+            .output_bounds
+            .iter()
+            .all(|output| !(output.min < gap.max && output.max > gap.min))
+    );
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let files = fixture_files(&reader, snapshot).await;
+    assert_eq!(files.len(), 3);
+    assert!(
+        files
+            .iter()
+            .any(|file| FileKey::from_file(file.data()) == middle.key)
+    );
+    table.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_partition_values_do_not_force_file_splits() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::publication_tests::configured(&directory);
+    config.compaction.enabled = true;
+    config.compaction.target_rows = 24576;
+    config.compaction.memory_bytes = 128 << 20;
+    // The existing Q admission model reserves worst-case tree copies for one
+    // 8192-row revision. These are quota ceilings, not measured allocations.
+    config.checkpoint.memory_bytes = 64 << 20;
+    config.checkpoint.resident_bytes = 128 << 20;
+    config.checkpoint.temp_bytes = 256 << 20;
+    config.write.index_workspace_bytes = 512 << 20;
+    config.write.maintenance_bytes = 2048 << 20;
+    config.write.index_retained_bytes = 8 << 30;
+    config.write.index_retained_global_bytes = 16 << 30;
+    config.write.index_handoff_bytes = 9 << 30;
+    config.write.index_handoff_pool_bytes = 32 << 30;
+    config.write.maintenance_bytes += config.compaction.memory_bytes;
+    let (service, original, _source) = super::analytics_tests::fixture(&config).await;
+    original.close().await.unwrap();
+    let mut spec: crate::catalog::TableSpec = serde_json::from_value(serde_json::json!({"name":"partitioned","columns":{"id":{"type":"int64"}},"keys":{"pk":["id"]},"primary_key":"pk","partition_key":"pk","value":{"nullable":true}})).unwrap();
+    spec.analytics = Some(crate::catalog::AnalyticsSpec {
+        layout: Default::default(),
+        limits: crate::common::config::AnalyticsFormatLimits::correctness_profile(),
+    });
+    let definition = Arc::new(
+        spec.compile(
+            LogIdentity {
+                table_id: "partitioned".into(),
+                history_epoch: "history".into(),
+            },
+            &Default::default(),
+        )
+        .unwrap(),
+    );
+    service
+        .wal
+        .create_history(
+            definition.identity().clone(),
+            crate::wal::SchemaDefinition {
+                format_version: 1,
+                definition: serde_json::to_value(definition.as_ref()).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    let table = WriteTable::prepared(definition, service.clone());
+    table.activate().unwrap();
+    let objects = super::publication_tests::bind(&table, &config).await;
+    let reader = Arc::new(Reader {
+        objects: objects.clone(),
+        definition: table.inner.definition.clone(),
+        format: table.inner.history_format.clone().unwrap(),
+        fail: AtomicBool::new(false),
+        reads: Mutex::new(Vec::new()),
+    });
+    table
+        .bind_analytics_checkpoint(
+            objects,
+            reader.clone(),
+            reader.clone(),
+            Arc::new(BatchPrimaryFixture {
+                reader: reader.clone(),
+                captured: Mutex::new(None),
+            }),
+            reader.clone(),
+        )
+        .unwrap();
+    compaction_flush_values(&table, (0..8192).collect()).await;
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    assert_eq!(fixture_files(&reader, snapshot).await.len(), 1);
+    compaction_flush_values(&table, (8192..16384).collect()).await;
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    assert_eq!(fixture_files(&reader, snapshot).await.len(), 2);
+    compaction_flush_values(&table, (16384..24576).collect()).await;
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let files = fixture_files(&reader, snapshot.clone()).await;
+    assert_eq!(files.len(), 3);
+    table
+        .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+            files: Arc::new(FilesFixture { snapshot, files }),
+            rows: Arc::new(ChunkedRowsFixture(reader.clone())),
+        })
+        .await
+        .unwrap();
+    let evidence = table
+        .request_compaction()
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+        .compaction
+        .unwrap();
+    assert_eq!(evidence.output_files, 1);
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let files = fixture_files(&reader, snapshot).await;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].data().row_count(), 24576);
+    table.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_unserviceable_fanout_is_health_not_put_admission() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::publication_tests::configured(&directory);
+    config.compaction.enabled = true;
+    config.compaction.fan_in = 2;
+    config.compaction.warn_fanout = 2;
+    config.write.maintenance_bytes += config.compaction.memory_bytes;
+    let (_service, table, _objects, reader) = setup(&config).await;
+    compaction_flush_values(&table, (0..1000).collect()).await;
+    compaction_flush_values(&table, vec![10, 20]).await;
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let files = fixture_files(&reader, snapshot.clone()).await;
+    table
+        .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+            files: Arc::new(FilesFixture { snapshot, files }),
+            rows: reader,
+        })
+        .await
+        .unwrap();
+    assert!(
+        table
+            .request_compaction()
+            .unwrap()
+            .wait()
+            .await
+            .unwrap()
+            .publication
+            .is_none()
+    );
+    let health = table.maintenance_sample().compaction;
+    assert_eq!(health.max_fanout, 2);
+    assert!(health.fanout_warning && health.unserviceable);
+    let accepted = table.put(batch(vec![5000])).await.unwrap();
+    table.await_queryable(accepted.revision()).await.unwrap();
+    table.close().await.unwrap();
+}
+
+/// A bounded fixture batch lookup for the large partition test. Each verified
+/// directory leaf is decoded once per request, rather than once per key.
+struct BatchPrimaryFixture {
+    reader: Arc<Reader<super::publication_tests::Memory>>,
+    captured: Mutex<Option<Arc<BatchPrimaryCapture>>>,
+}
+struct BatchPrimaryCapture {
+    snapshot: Arc<DirectorySnapshot>,
+    values: std::collections::BTreeMap<Vec<u8>, BaseLocation>,
+}
+impl PkSnapshot for BatchPrimaryFixture {
+    fn lookup_batch(&self, request: PkRequest) -> BoxFuture<'_, Result<PkResults, EngineError>> {
+        Box::pin(async move {
+            let existing = self.captured.lock().unwrap().clone();
+            let captured = if let Some(captured) =
+                existing.filter(|capture| capture.snapshot.primary == request.snapshot.primary)
+            {
+                captured
+            } else {
+                let files = fixture_files(&self.reader, request.snapshot.clone()).await;
+                let mut pending: Vec<_> = request.snapshot.primary.iter().cloned().collect();
+                let mut values = std::collections::BTreeMap::new();
+                while let Some(reference) = pending.pop() {
+                    let verified = self.reader.page(DirectoryKind::Primary, reference).await?;
+                    match verified
+                        .page()
+                        .map_err(crate::checkpoint::corrupt)?
+                        .entries()
+                    {
+                        Entries::Internal(children) => {
+                            pending.extend(children.iter().map(|child| child.page.clone()))
+                        }
+                        Entries::Leaf(entries) => {
+                            for entry in entries {
+                                let LeafValue::Primary(value) = &entry.value else {
+                                    return Err(crate::checkpoint::corrupt("fixture primary type"));
+                                };
+                                let state = files
+                                    .iter()
+                                    .find(|file| {
+                                        FileKey::from_file(file.data()) == value.location.0
+                                    })
+                                    .unwrap();
+                                assert_eq!(
+                                    state.deleted().cardinality(),
+                                    0,
+                                    "partition fixture has no deleted rows"
+                                );
+                                assert!(value.location.1 < state.data().row_count());
+                                values.insert(
+                                    entry.key.clone(),
+                                    BaseLocation {
+                                        stamp: crate::common::identity::VersionStamp {
+                                            revision: value.revision,
+                                            mutation_ordinal: value.mutation_ordinal,
+                                        },
+                                        file_key: value.location.0.clone(),
+                                        state: state.clone(),
+                                        ordinal: value.location.1,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                let captured = Arc::new(BatchPrimaryCapture {
+                    snapshot: request.snapshot.clone(),
+                    values,
+                });
+                let old = self.captured.lock().unwrap().replace(captured.clone());
+                drop(old);
+                captured
+            };
+            Ok(request
+                .keys
+                .into_iter()
+                .map(|key| {
+                    let location = captured.values.get(key.as_bytes()).cloned();
+                    (key, location)
+                })
+                .collect())
+        })
+    }
+}
+
+struct ChunkedRowsFixture(Arc<Reader<super::publication_tests::Memory>>);
+struct ChunkedRowsInput {
+    source: Box<dyn crate::checkpoint::compaction::CompactionInput>,
+    pending: Option<crate::checkpoint::compaction::CompactionBatch>,
+    offset: usize,
+}
+impl crate::checkpoint::compaction::CompactionSource for ChunkedRowsFixture {
+    fn open(
+        &self,
+        request: crate::checkpoint::compaction::CompactionRequest,
+    ) -> BoxFuture<'_, Result<Box<dyn crate::checkpoint::compaction::CompactionInput>, EngineError>>
+    {
+        Box::pin(async move {
+            let source =
+                crate::checkpoint::compaction::CompactionSource::open(self.0.as_ref(), request)
+                    .await?;
+            Ok(Box::new(ChunkedRowsInput {
+                source,
+                pending: None,
+                offset: 0,
+            })
+                as Box<dyn crate::checkpoint::compaction::CompactionInput>)
+        })
+    }
+}
+impl crate::checkpoint::compaction::CompactionInput for ChunkedRowsInput {
+    fn next(
+        &mut self,
+    ) -> BoxFuture<'_, Result<crate::checkpoint::compaction::CompactionItem, EngineError>> {
+        use crate::checkpoint::compaction::{CompactionBatch, CompactionItem};
+        Box::pin(async move {
+            if self.pending.is_none() {
+                match self.source.next().await? {
+                    CompactionItem::Batch(batch) => {
+                        self.pending = Some(batch);
+                        self.offset = 0;
+                    }
+                    end => return Ok(end),
+                }
+            }
+            let pending = self.pending.as_ref().unwrap();
+            let end = (self.offset + 512).min(pending.rows.num_rows());
+            let rows = arrow_select::take::take_record_batch(
+                &pending.rows,
+                &UInt64Array::from_iter_values(self.offset as u64..end as u64),
+            )
+            .unwrap();
+            let batch = CompactionBatch {
+                rows,
+                ordinals: pending.ordinals[self.offset..end].to_vec(),
+                stamps: pending.stamps[self.offset..end].to_vec(),
+                lease: pending.lease.clone(),
+            };
+            self.offset = end;
+            if end == pending.rows.num_rows() {
+                self.pending = None;
+            }
+            Ok(CompactionItem::Batch(batch))
+        })
+    }
 }

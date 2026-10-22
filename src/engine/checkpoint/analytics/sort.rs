@@ -182,7 +182,7 @@ impl Write for Output<'_> {
         self.file.flush()
     }
 }
-fn emit(
+pub(crate) fn emit(
     directory: &mut super::super::build::Directory,
     config: &CheckpointConfig,
     chunk: u64,
@@ -336,6 +336,30 @@ fn ipc_error(error: arrow_schema::ArrowError) -> EngineError {
         };
     }
     corrupt(error)
+}
+
+/// Concatenate already globally ordered bounded runs without loading all rows.
+pub(crate) fn concatenate(
+    directory: &mut super::super::build::Directory,
+    config: &CheckpointConfig,
+    runs: Vec<Run>,
+) -> Result<Run, EngineError> {
+    let chunk = config.analytics_sort_chunk_bytes();
+    let mut runs = runs.into_iter();
+    let mut current: Option<Reader> = None;
+    emit(directory, config, chunk, || {
+        loop {
+            if let Some(reader) = current.as_mut()
+                && let Some(row) = reader.next()?
+            {
+                return Ok(Some(row));
+            }
+            let Some(run) = runs.next() else {
+                return Ok(None);
+            };
+            current = Some(run.open(chunk)?);
+        }
+    })
 }
 
 #[cfg(test)]

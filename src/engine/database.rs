@@ -28,6 +28,18 @@ impl<O: MetadataObjects> Clone for Database<O> {
     }
 }
 impl<O: MetadataObjects> Database<O> {
+    /// Explicit analytics composition for a new store. This does not install
+    /// data readers or checkpoint writers. Bind those before accepting work.
+    /// Existing local or remote authority is never replaced.
+    pub async fn initialize_with_analytics_recovery(
+        objects: Arc<O>,
+        config: KivoConfig,
+        database_id: String,
+        source: Arc<dyn crate::write::recovery::RecoverySource>,
+    ) -> Result<Self, CatalogError> {
+        Self::start(objects, config, database_id, true, source, true).await
+    }
+
     /// Explicit creation of a new local store and remote Catalog. Existing
     /// authority is never replaced. A partial failure requires operator recovery.
     pub async fn initialize(
@@ -35,7 +47,15 @@ impl<O: MetadataObjects> Database<O> {
         config: KivoConfig,
         database_id: String,
     ) -> Result<Self, CatalogError> {
-        Self::start(objects, config, database_id, true).await
+        Self::start(
+            objects,
+            config,
+            database_id,
+            true,
+            Arc::new(crate::write::recovery::UnavailableRecoverySource),
+            false,
+        )
+        .await
     }
 
     /// Fence existing local and remote authority before activation. Checkpoint
@@ -45,7 +65,27 @@ impl<O: MetadataObjects> Database<O> {
         config: KivoConfig,
         database_id: String,
     ) -> Result<Self, CatalogError> {
-        Self::start(objects, config, database_id, false).await
+        Self::start(
+            objects,
+            config,
+            database_id,
+            false,
+            Arc::new(crate::write::recovery::UnavailableRecoverySource),
+            false,
+        )
+        .await
+    }
+
+    /// Open with explicit fixed-root readers for analytics histories. Production
+    /// composition must supply real readers; fixtures are not installed by default.
+    /// Legacy table histories are rejected before their data decoder runs.
+    pub async fn open_with_analytics_recovery(
+        objects: Arc<O>,
+        config: KivoConfig,
+        database_id: String,
+        source: Arc<dyn crate::write::recovery::RecoverySource>,
+    ) -> Result<Self, CatalogError> {
+        Self::start(objects, config, database_id, false, source, true).await
     }
 
     async fn start(
@@ -53,6 +93,8 @@ impl<O: MetadataObjects> Database<O> {
         config: KivoConfig,
         database_id: String,
         initialize: bool,
+        recovery: Arc<dyn crate::write::recovery::RecoverySource>,
+        require_analytics: bool,
     ) -> Result<Self, CatalogError> {
         config
             .validate()
@@ -64,7 +106,15 @@ impl<O: MetadataObjects> Database<O> {
         }
         let (reply, wait) = oneshot::channel();
         tokio::spawn(async move {
-            let result = Self::boot(objects, config, database_id, initialize).await;
+            let result = Self::boot(
+                objects,
+                config,
+                database_id,
+                initialize,
+                recovery,
+                require_analytics,
+            )
+            .await;
             // Startup is service-owned. If its observer disappeared, join an
             // orderly close rather than dropping the newly opened resources.
             if let Err(Ok(database)) = reply.send(result) {
@@ -81,7 +131,26 @@ impl<O: MetadataObjects> Database<O> {
         config: KivoConfig,
         database_id: String,
         initialize: bool,
+        recovery: Arc<dyn crate::write::recovery::RecoverySource>,
+        require_analytics: bool,
     ) -> Result<Self, CatalogError> {
+        let limits = Limits {
+            catalog: config.catalog.clone(),
+            objects: config.objects.clone(),
+            schema: SchemaLimits::default(),
+        };
+        let require_analytics = if initialize {
+            require_analytics
+        } else {
+            crate::startup_format::check(
+                objects.as_ref(),
+                config.wal.dir.clone(),
+                database_id.clone(),
+                require_analytics,
+                &limits,
+            )
+            .await?
+        };
         let wal_config = config.wal.clone();
         let id = database_id.clone();
         let wal = Arc::new(
@@ -96,34 +165,39 @@ impl<O: MetadataObjects> Database<O> {
             .map_err(|e| CatalogError::Lifecycle(e.to_string()))?
             .map_err(|e| CatalogError::LocalStorage(Arc::new(e)))?,
         );
-        let limits = Limits {
-            catalog: config.catalog.clone(),
-            objects: config.objects.clone(),
-            schema: SchemaLimits::default(),
-        };
-        let lifecycle = Arc::new(EngineLifecycle::new(
-            objects.clone(),
-            wal,
-            &config,
-            limits.clone(),
-        )?);
+        let lifecycle = Arc::new(
+            EngineLifecycle::new(objects.clone(), wal, &config, limits.clone())?
+                .with_recovery(recovery, require_analytics),
+        );
         let result = async {
             if initialize {
+                if require_analytics {
+                    crate::startup_format::initialize(
+                        objects.as_ref(),
+                        config.wal.dir.clone(),
+                        database_id.clone(),
+                        &limits,
+                    )
+                    .await?;
+                }
                 persistence::initialize(objects.as_ref(), &database_id, &limits).await?;
             }
             Catalog::start(objects.clone(), lifecycle.clone(), &database_id, limits).await
         }
         .await;
         match result {
-            Ok(catalog) => Ok(Self {
-                inner: Arc::new(Inner {
-                    catalog,
-                    lifecycle,
-                    objects,
-                    closing: Mutex::new(false),
-                    complete: watch::channel(None).0,
-                }),
-            }),
+            Ok(catalog) => {
+                lifecycle.recovery_complete();
+                Ok(Self {
+                    inner: Arc::new(Inner {
+                        catalog,
+                        lifecycle,
+                        objects,
+                        closing: Mutex::new(false),
+                        complete: watch::channel(None).0,
+                    }),
+                })
+            }
             Err(error) => {
                 let close = lifecycle.close().await;
                 objects.close().await;

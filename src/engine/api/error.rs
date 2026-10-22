@@ -12,6 +12,13 @@ use crate::wal::WalError;
 /// deliberately no blanket conversion from WalError to rejection or uncertainty.
 #[derive(Clone, Debug, Error)]
 pub enum EngineError {
+    /// The immutable identity remains Retiring until DELETE or absence is confirmed.
+    #[error("object retirement for {key} is unresolved: {source}")]
+    GcRetirementUnknown {
+        key: String,
+        #[source]
+        source: crate::object_store::ObjectError,
+    },
     /// Atomic resource admission failed before ownership was published.
     #[error("resource reservation rejected: {0:?}")]
     ReservationRejected(Arc<ResourceRejection>),
@@ -78,6 +85,11 @@ pub enum EngineError {
     /// A project-owned queue, counter, or retained resource reached its limit.
     #[error("engine resource exhausted: {resource}")]
     ResourceExhausted { resource: &'static str },
+    /// Actual output has no admissible progress under this exact plan.
+    #[error("compaction output has no admissible progress")]
+    CompactionNoBenefit {
+        plan: Arc<crate::checkpoint::compaction::plan::PlanIdentity>,
+    },
     /// Shutdown prevents new admission. Accepted operations retain their outcome.
     #[error("engine is closed")]
     Closed,
@@ -149,8 +161,11 @@ impl EngineError {
                 cas_may_have_started: false,
                 ..
             } => R::Transient,
-            Self::PublicationUnknown { .. } => R::PublicationUnknown,
-            Self::CheckpointCapacity { .. }
+            Self::PublicationUnknown { .. } | Self::GcRetirementUnknown { .. } => {
+                R::PublicationUnknown
+            }
+            Self::CompactionNoBenefit { .. }
+            | Self::CheckpointCapacity { .. }
             | Self::ResourceExhausted { .. }
             | Self::ReservationRejected(_)
             | Self::Object(O::ResourceExhausted) => R::Capacity,
