@@ -1,6 +1,8 @@
 //! Local, immutable directory pages and their authenticated IPC message codec.
 //! Pack ownership and remote reads are deliberately outside this module.
 pub(super) mod arrays;
+pub mod gc_source;
+pub mod gc_work;
 pub(super) mod values;
 use std::sync::Arc;
 
@@ -59,6 +61,9 @@ pub struct PrimaryValue {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LeafValue {
+    /// An unfinished GC task. Completed tasks are removed from the tree.
+    GcWork(Arc<gc_work::WorkRecord>),
+    GcSource(Arc<gc_source::SourceRecord>),
     Primary(PrimaryValue),
     File(FileState),
     Operation {
@@ -297,6 +302,8 @@ impl Page {
                     .map(|(i, e)| {
                         let mut row = vec![B(e.key.clone())];
                         row.extend(match &e.value {
+                            LeafValue::GcWork(v) => v.cells(),
+                            LeafValue::GcSource(v) => v.cells(),
                             LeafValue::Primary(v) => vec![
                                 F(vec![U(v.revision), U(v.mutation_ordinal)]),
                                 F(vec![
@@ -649,6 +656,8 @@ pub(crate) fn check_entry(
 fn validate_value(binding: &PageSchema, e: &LeafEntry) -> Result<(), FormatError> {
     let bad = || FormatError::Corruption("directory value binding");
     match (&binding.directory, &e.value) {
+        (DirectoryKind::GcWork, LeafValue::GcWork(v)) => v.validate(&e.key),
+        (DirectoryKind::GcSource, LeafValue::GcSource(v)) => v.validate(&e.key),
         (DirectoryKind::Primary, LeafValue::Primary(v)) => {
             if v.revision == 0 {
                 return Err(bad());
@@ -715,7 +724,9 @@ fn validate_value(binding: &PageSchema, e: &LeafEntry) -> Result<(), FormatError
 /// The subtree summary that one leaf entry contributes.
 fn entry_summary(binding: &PageSchema, e: &LeafEntry) -> Result<SubtreeSummary, FormatError> {
     match (&binding.directory, &e.value) {
-        (DirectoryKind::Primary, LeafValue::Primary(_))
+        (DirectoryKind::GcWork, LeafValue::GcWork(_))
+        | (DirectoryKind::GcSource, LeafValue::GcSource(_))
+        | (DirectoryKind::Primary, LeafValue::Primary(_))
         | (DirectoryKind::Operation, LeafValue::Operation { .. }) => Ok(SubtreeSummary::Count(1)),
         (DirectoryKind::File, LeafValue::File(v)) => {
             let (lo, hi) = v.data().cluster_bounds();
@@ -768,6 +779,8 @@ fn value_key_bytes(e: &LeafEntry) -> usize {
 /// Longest object string that a value encodes (see `PageShape::object_bytes`).
 fn value_object_bytes(e: &LeafEntry) -> usize {
     match &e.value {
+        LeafValue::GcWork(v) => v.object_bytes(),
+        LeafValue::GcSource(v) => v.object_bytes(),
         LeafValue::Primary(_) => 0,
         LeafValue::File(v) => {
             let data = v.data();
@@ -831,7 +844,11 @@ pub fn combine(
             (DirectoryKind::Revision, SubtreeSummary::Revisions(_))
             | (DirectoryKind::File, SubtreeSummary::Files { .. }) => {}
             (
-                DirectoryKind::Primary | DirectoryKind::Operation | DirectoryKind::Selection,
+                DirectoryKind::Primary
+                | DirectoryKind::Operation
+                | DirectoryKind::Selection
+                | DirectoryKind::GcWork
+                | DirectoryKind::GcSource,
                 SubtreeSummary::Count(_),
             ) => {}
             _ => return Err(FormatError::Corruption("summary kind")),
@@ -927,6 +944,8 @@ enum Columns<'a> {
 }
 #[allow(clippy::large_enum_variant)]
 enum LeafColumns<'a> {
+    GcWork(gc_work::Columns<'a>),
+    GcSource(gc_source::Columns<'a>),
     Primary(values::Primaries<'a>),
     File {
         data: values::DataFiles<'a>,
@@ -969,6 +988,8 @@ impl<'a> Columns<'a> {
             });
         }
         let values = match binding.directory {
+            DirectoryKind::GcWork => LeafColumns::GcWork(gc_work::Columns::new(s)?),
+            DirectoryKind::GcSource => LeafColumns::GcSource(gc_source::Columns::new(s)?),
             DirectoryKind::Primary => LeafColumns::Primary(values::Primaries::new(
                 nested(1)?,
                 nested(2)?,
@@ -1057,6 +1078,8 @@ impl<'a> Columns<'a> {
             return Err(FormatError::Corruption("entry of an internal page"));
         };
         let value = match values {
+            LeafColumns::GcWork(v) => LeafValue::GcWork(Arc::new(v.get(r)?)),
+            LeafColumns::GcSource(v) => LeafValue::GcSource(Arc::new(v.get(r)?)),
             LeafColumns::Primary(p) => {
                 let (revision, mutation_ordinal) = p.stamp(r);
                 let (index, ordinal) = p.location(r);

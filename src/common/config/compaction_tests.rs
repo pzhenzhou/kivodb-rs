@@ -104,3 +104,20 @@ fn selection_and_budget_boundaries_are_validated() {
     config.io_budget_window = Duration::MAX;
     assert!(config.validate().is_err());
 }
+
+#[test]
+fn gc_persistence_bounds_cover_decode_and_reject_overflow() {
+    let mut config = GcConfig::default();
+    config.validate().unwrap();
+    for limit in [0, 4095, usize::MAX] {
+        config.persistence.snapshot_bytes = limit;
+        assert!(config.validate().is_err());
+    }
+    config.persistence = GcPersistenceConfig::default();
+    config.persistence.snapshot_decoded_bytes = config.persistence.snapshot_bytes as u64 * 32;
+    assert!(config.validate().is_err());
+    config.persistence.snapshot_decoded_bytes += 4096;
+    config.validate().unwrap();
+    config.persistence.pack_read_bytes = u64::MAX;
+    assert!(config.validate().is_err());
+}

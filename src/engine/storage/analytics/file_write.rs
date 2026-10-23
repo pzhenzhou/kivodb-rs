@@ -837,6 +837,22 @@ impl<S: DataObjects> FileWriter<S> {
             .map(|a| Ok(a.object)))
     }
 
+    /// Upload a frozen immutable GC snapshot under the existing I/O owner.
+    /// This operation is create-only and cannot replace a control root.
+    pub(crate) fn upload_gc_snapshot_before(
+        self: &Arc<Self>,
+        file: Arc<EncodedFile>,
+        key: ObjectKey,
+        deadline: tokio::time::Instant,
+    ) -> Result<FileTicket<Arc<ObjectRef>>, EngineError> {
+        if !key.as_str().starts_with("rust-analytics-1/gc/snapshot/") {
+            return Err(invalid("GC snapshot prefix"));
+        }
+        Ok(self
+            .upload_as(file, key, ObjectKind::Manifest, Some(deadline))?
+            .map(|artifact| Ok(artifact.object)))
+    }
+
     fn upload_as(
         self: &Arc<Self>,
         file: Arc<EncodedFile>,

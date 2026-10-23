@@ -126,6 +126,15 @@ impl PackProposal {
         deadline: Option<tokio::time::Instant>,
         protection: Option<&Arc<crate::gc::Output>>,
     ) -> Result<PackedCandidate, EngineError> {
+        let prefix = if matches!(
+            self.candidate.tree.binding().directory,
+            DirectoryKind::GcWork | DirectoryKind::GcSource
+        ) {
+            GC_PACK_KEY_PREFIX
+        } else {
+            PACK_KEY_PREFIX
+        };
+        let key_bytes = prefix.len() + 32;
         if self.metadata_lease.is_none() {
             // Each retained reference holds its object strings, its summary
             // tuples and fixed fields. New pages use the planned pack key and
@@ -139,7 +148,7 @@ impl PackProposal {
                 _ => 0,
             };
             let reference = self.candidate.tree.reference_bound();
-            let planned = PACK_KEY_BYTES + reference.version_bytes() + 2048;
+            let planned = key_bytes + reference.version_bytes() + 2048;
             let new = self
                 .candidate
                 .pages
@@ -190,9 +199,9 @@ impl PackProposal {
                 binding.level = level;
                 let key_cap = self.candidate.tree.key_cap();
                 let refs = self.references.clone();
-                let key = format!("{PACK_KEY_PREFIX}{}", crate::common::identity::fresh_id());
+                let key = format!("{prefix}{}", crate::common::identity::fresh_id());
                 // Local parents were sized with this key length.
-                if key.len() != PACK_KEY_BYTES {
+                if key.len() != key_bytes {
                     return Err(format("pack key length"));
                 }
                 let key = ObjectKey::new(key)?;

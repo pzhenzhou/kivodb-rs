@@ -584,3 +584,235 @@ fn verified_pages_check_order_eagerly_and_entries_lazily() {
     }
     assert_eq!(intact.page().unwrap().entries(), page.entries());
 }
+
+fn gc_record(name: &str) -> gc_work::WorkRecord {
+    use crate::object_store::{ListedObject, ObjectKey, ObjectVersion};
+    gc_work::WorkRecord {
+        object: ListedObject {
+            key: ObjectKey::new(format!("rust-analytics-1/checkpoint/{name}")).unwrap(),
+            version: ObjectVersion("v".repeat(4096)),
+            length: u64::MAX,
+        },
+        sha256: None,
+        source: gc_work::WorkSource::Sweep { sweep_id: 1 },
+        state: gc_work::WorkState::Unknown,
+        attempts: 3,
+        retry_at_ms: u64::MAX,
+        error_code: 9,
+    }
+}
+
+#[test]
+fn gc_work_roundtrip_preserves_unknown_and_optional_digest() {
+    use gc_work::{CandidateOrdinal, WorkSource, WorkState};
+
+    use crate::object_store::ObjectIdentity;
+    let mut manifest = gc_record("a");
+    manifest.sha256 = Some([0; 32]);
+    manifest.source = WorkSource::Manifest {
+        manifest: ObjectIdentity {
+            key: manifest.object.key.clone(),
+            version: manifest.object.version.clone(),
+            length: 10,
+            sha256: [7; 32],
+        },
+        ordinal: CandidateOrdinal(u64::MAX),
+    };
+    let states = [
+        WorkState::Discovered,
+        WorkState::Protected,
+        WorkState::DeleteIntent,
+        WorkState::Unknown,
+        WorkState::CompletionPending,
+        WorkState::Paused,
+    ];
+    for state in states {
+        manifest.state = state;
+        let sweep = gc_record("b");
+        let entries = vec![manifest.clone(), sweep]
+            .into_iter()
+            .map(|record| LeafEntry {
+                key: record.object.key.as_str().as_bytes().to_vec(),
+                value: LeafValue::GcWork(Arc::new(record)),
+            })
+            .collect();
+        let page = Page::new(
+            binding(DirectoryKind::GcWork, 0),
+            Entries::Leaf(entries),
+            1024,
+            AnalyticsFormatLimits::correctness_profile().directory_page,
+        )
+        .unwrap();
+        roundtrip(&page, 1024);
+    }
+    assert!(WorkState::try_from(0).is_err());
+    assert!(WorkState::try_from(7).is_err());
+}
+
+#[test]
+fn gc_work_rejects_scope_key_binding_and_capacity() {
+    use crate::object_store::ObjectKey;
+    let limits = AnalyticsFormatLimits::correctness_profile();
+    let record = gc_record("a");
+    let entry = LeafEntry {
+        key: record.object.key.as_str().as_bytes().to_vec(),
+        value: LeafValue::GcWork(Arc::new(record.clone())),
+    };
+    let bind = binding(DirectoryKind::GcWork, 0);
+    let build = |entry, caps| Page::new(bind.clone(), Entries::Leaf(vec![entry]), 1024, caps);
+    let mut wrong = entry.clone();
+    wrong.key.push(b'x');
+    assert!(build(wrong, limits.directory_page).is_err());
+    for key in [
+        "rust-analytics-1/gc/CURRENT.json",
+        "catalog/CURRENT.json",
+        "rust-analytics-1/pack",
+    ] {
+        let mut wrong = record.clone();
+        wrong.object.key = ObjectKey::new(key).unwrap();
+        assert!(
+            build(
+                LeafEntry {
+                    key: key.as_bytes().to_vec(),
+                    value: LeafValue::GcWork(Arc::new(wrong))
+                },
+                limits.directory_page
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        build(
+            entry.clone(),
+            ArtifactCaps {
+                encoded: 1,
+                decoded: 1
+            }
+        )
+        .is_err()
+    );
+    let mut wrong = record.clone();
+    wrong.object.version.0.clear();
+    assert!(
+        build(
+            LeafEntry {
+                value: LeafValue::GcWork(Arc::new(wrong)),
+                ..entry.clone()
+            },
+            limits.directory_page
+        )
+        .is_err()
+    );
+    let mut wrong = record;
+    wrong.source = gc_work::WorkSource::Sweep { sweep_id: 0 };
+    assert!(
+        build(
+            LeafEntry {
+                value: LeafValue::GcWork(Arc::new(wrong)),
+                ..entry.clone()
+            },
+            limits.directory_page
+        )
+        .is_err()
+    );
+    assert!(
+        Page::new(
+            binding(DirectoryKind::Operation, 0),
+            Entries::Leaf(vec![entry]),
+            1024,
+            limits.directory_page
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn gc_source_roundtrip_and_identity_validation() {
+    use gc_source::{SourceRecord, Traversal};
+    use gc_work::CandidateOrdinal;
+
+    use crate::common::identity::LogIdentity;
+    use crate::object_store::{ObjectIdentity, ObjectKey, ObjectVersion};
+
+    let manifest = |name: &str| ObjectIdentity {
+        key: ObjectKey::new(format!("rust-analytics-1/checkpoint/{name}")).unwrap(),
+        version: ObjectVersion("v".repeat(4096)),
+        length: u64::MAX,
+        sha256: [9; 32],
+    };
+    let idle = SourceRecord {
+        history: LogIdentity {
+            table_id: "t".repeat(256),
+            history_epoch: "h".repeat(256),
+        },
+        completed_through: None,
+        traversal: None,
+    };
+    let mut active = idle.clone();
+    active.completed_through = Some(manifest("previous"));
+    active.traversal = Some(Traversal {
+        target_head: manifest("head"),
+        current: manifest("current"),
+        next_parent: Some(manifest("previous")),
+        next_candidate: CandidateOrdinal(u64::MAX),
+    });
+    let caps = AnalyticsFormatLimits::correctness_profile().directory_page;
+    for record in [idle.clone(), active.clone()] {
+        let page = Page::new(
+            binding(DirectoryKind::GcSource, 0),
+            Entries::Leaf(vec![LeafEntry {
+                key: record.key().unwrap(),
+                value: LeafValue::GcSource(Arc::new(record)),
+            }]),
+            1024,
+            caps,
+        )
+        .unwrap();
+        roundtrip(&page, 1024);
+    }
+    assert!(active.validate(b"wrong history").is_err());
+    let mut wrong = active.clone();
+    wrong.traversal.as_mut().unwrap().next_parent = Some(manifest("current"));
+    assert!(wrong.validate(&wrong.key().unwrap()).is_err());
+    let mut wrong = active.clone();
+    wrong.traversal.as_mut().unwrap().target_head = manifest("current");
+    wrong.traversal.as_mut().unwrap().target_head.version = ObjectVersion("different".into());
+    assert!(wrong.validate(&wrong.key().unwrap()).is_err());
+    let mut wrong = active.clone();
+    wrong.completed_through.as_mut().unwrap().key =
+        ObjectKey::new("rust-analytics-1/gc/other").unwrap();
+    assert!(wrong.validate(&wrong.key().unwrap()).is_err());
+    let mut wrong = active.clone();
+    wrong.completed_through.as_mut().unwrap().version = ObjectVersion("v".repeat(4097));
+    assert!(wrong.validate(&wrong.key().unwrap()).is_err());
+    let mut wrong = idle.clone();
+    wrong.history.table_id = "t".repeat(257);
+    assert!(wrong.key().is_err());
+    let mut other = idle;
+    other.history = LogIdentity {
+        table_id: "ab".into(),
+        history_epoch: "c".into(),
+    };
+    let key = other.key().unwrap();
+    other.history = LogIdentity {
+        table_id: "a".into(),
+        history_epoch: "bc".into(),
+    };
+    assert_ne!(
+        key,
+        other.key().unwrap(),
+        "history concatenation must be unambiguous"
+    );
+    assert!(
+        Page::new(
+            binding(DirectoryKind::GcWork, 0),
+            Entries::Leaf(vec![LeafEntry {
+                key: active.key().unwrap(),
+                value: LeafValue::GcSource(Arc::new(active)),
+            }]),
+            1024,
+            caps
+        )
+        .is_err()
+    );
+}

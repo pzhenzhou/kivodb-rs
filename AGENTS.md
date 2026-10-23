@@ -78,6 +78,7 @@ Prefer existing implementations of basic data structures. Reuse a crate when its
 
 ## Rust conventions, ownership, and dependencies
 
+- Follow the Rust coding style in [`.agents/skills/kivodb-rust-style/SKILL.md`](.agents/skills/kivodb-rust-style/SKILL.md). Read it before you write, review, or refactor Rust code. The Google Rust Style Guide is the default; the skill records every deviation, the concurrency rules (correctness, readability, performance, testing), and the procedure to migrate existing code. The contracts in this file take precedence over the skill.
 - Use idiomatic Rust and the toolchain pinned in `rust-toolchain.toml`. Respect `rustfmt.toml`. Do not change global toolchain settings as part of ordinary implementation work.
 - Document public APIs and non-obvious invariants, ownership, and failure semantics. Keep visibility narrow. Prefer `Result` and domain error enums over panic-based business outcomes; avoid unchecked `unwrap`/`expect` on external data or fallible I/O.
 - Keep code comments focused on component purpose, design intent, and lasting contracts. Put milestone labels, implementation progress, and temporary development notes in task or progress documents.

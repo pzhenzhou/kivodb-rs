@@ -193,6 +193,7 @@ impl Tree {
         binding.level = 0;
         page_schema(&binding)?;
         let key_cap = derive_schema_limits(&limits)?.max_key_bytes;
+        let reference = ReferenceBound::CAP.for_directory(binding.directory);
         Ok(Self {
             binding,
             root: None,
@@ -200,7 +201,7 @@ impl Tree {
             work_limit: None,
             limits,
             key_cap,
-            reference: ReferenceBound::CAP,
+            reference,
         })
     }
 
@@ -222,7 +223,7 @@ impl Tree {
 
     /// Plan local child references with the uploading adapter's bound.
     pub fn with_reference_bound(mut self, reference: ReferenceBound) -> Self {
-        self.reference = reference;
+        self.reference = reference.for_directory(self.binding.directory);
         self
     }
 

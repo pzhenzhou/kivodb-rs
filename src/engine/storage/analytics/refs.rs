@@ -8,6 +8,9 @@ pub const ANALYTICS_PREFIX: &str = "rust-analytics-1/";
 /// Directory pack keys are this prefix plus a 32-hex-digit fresh identity.
 pub const PACK_KEY_PREFIX: &str = "rust-analytics-1/pack/";
 pub const PACK_KEY_BYTES: usize = PACK_KEY_PREFIX.len() + 32;
+/// GC metadata is outside the analytics collector's enumeration scope.
+pub const GC_PACK_KEY_PREFIX: &str = "rust-analytics-1/gc/pack/";
+pub const GC_PACK_KEY_BYTES: usize = GC_PACK_KEY_PREFIX.len() + 32;
 
 /// Planned string lengths of a child reference that has no remote identity
 /// yet. The pack key length is fixed by its format; the version token length
@@ -15,11 +18,13 @@ pub const PACK_KEY_BYTES: usize = PACK_KEY_PREFIX.len() + 32;
 /// rejects a page whose actual references exceed the planned bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReferenceBound {
+    key_bytes: usize,
     version_bytes: usize,
 }
 impl ReferenceBound {
     /// Conservative bound for any adapter: the format cap.
     pub const CAP: Self = Self {
+        key_bytes: PACK_KEY_BYTES,
         version_bytes: OBJECT_STRING_CAP,
     };
 
@@ -27,12 +32,27 @@ impl ReferenceBound {
         if version_bytes == 0 || version_bytes > OBJECT_STRING_CAP {
             return Err(FormatError::ResourceExhausted("reference version bound"));
         }
-        Ok(Self { version_bytes })
+        Ok(Self {
+            key_bytes: PACK_KEY_BYTES,
+            version_bytes,
+        })
     }
 
     /// The longest object string of a planned local child reference.
     pub fn object_bytes(self) -> usize {
-        PACK_KEY_BYTES.max(self.version_bytes)
+        self.key_bytes.max(self.version_bytes)
+    }
+
+    pub(crate) fn for_directory(mut self, directory: super::DirectoryKind) -> Self {
+        self.key_bytes = if matches!(
+            directory,
+            super::DirectoryKind::GcWork | super::DirectoryKind::GcSource
+        ) {
+            GC_PACK_KEY_BYTES
+        } else {
+            PACK_KEY_BYTES
+        };
+        self
     }
 
     pub fn version_bytes(self) -> usize {

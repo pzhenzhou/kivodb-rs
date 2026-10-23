@@ -228,6 +228,49 @@ row count, and exclusion from the persistent deletion set. Missing members or co
 are Corruption. Tail lookup takes precedence under the same ReadView. An old
 ReadView never consults a newer FileState.
 
+### 3.1 Incremental file metadata encoding
+
+Physical data columns use `f_<FieldID>` for each top-level field. Arrays retain
+their nested types and extension metadata. Two non-null UInt64 columns follow
+the user columns: `__kivo_revision` and `__kivo_mutation_ordinal`. The complete
+schema identity binds the nested field layout.
+
+The FileMetadata control object is a JSON list of `(key_id, ObjectRef)` pairs.
+The first pair has a null key ID and references the statistics IPC file. The
+second has a null key ID and references the sparse IPC file. Later pairs have
+a declared named-key ID and reference that key's Bloom file. This object holds
+references only. The statistics object uses ObjectKind FileMetadata; its IPC
+schema metadata identifies its binary format.
+
+Statistics use one RecordBatch with `kivodb.format=analytics-statistics/1`:
+
+| Column | Arrow type | Nullable | Meaning |
+| --- | --- | --- | --- |
+| `field_path` | Binary | No | FieldID path, each ID encoded as 8 little-endian bytes. |
+| `physical_rows` | UInt64 | No | Final data-file row count. |
+| `null_count` | UInt64 | No | Null rows, including null enclosing structs. |
+| `minimum` | Binary | Yes | Minimum typed KeyCodec scalar bytes. |
+| `maximum` | Binary | Yes | Maximum typed KeyCodec scalar bytes. |
+
+A field without a comparable scalar encoding has null extrema. Such extrema
+cannot authorize pruning. Other scalar fields retain their own statistics.
+
+Sparse boundaries use one RecordBatch with
+`kivodb.format=analytics-sparse/1`. Its non-null columns are `ordinal: UInt64`
+and `cluster: Binary`. Boundaries start at zero and occur every 8,192 rows.
+The final boundary has ordinal equal to the file row count and the last row's
+complete cluster tuple. Equal tuples can cross boundaries. Readers must include
+every interval that can contain the requested tuple.
+
+Bloom version 1 uses the `fastbloom` 0.17.0 bit layout. Its bytes contain the
+8-byte magic `KIVOBL01`, a little-endian UInt32 hash count, a little-endian UInt64
+word count, and that many little-endian UInt64 words. The writer uses seed zero,
+7 hashes, and 10 bits per physical row, rounded by the library to 512-bit blocks
+with a minimum of one block. Each input is a complete declared named-key tuple
+encoded by KeyCodec. SHA-256 hashes that tuple; its first 8 bytes, interpreted
+as little-endian UInt64, are passed to `insert_hash` or `contains_hash`. A future
+library change must preserve this layout or use a new Bloom format version.
+
 ## 4. Selection records
 
 A SelectionRoot contains `domain`, `span`, `cardinality`, `mode`, and `pages`.
@@ -321,6 +364,31 @@ any parent still needed for resolution. The manifest is a complete snapshot.
 Generation is independent of C. All roots and child objects belong to the same
 history and compatible schema/comparator bindings.
 
+The optional `retired` field is an array of `ObjectIdentity` values. Each value
+contains `key`, `version`, `length`, and `sha256`. A writer emits this array for
+each generation. A reader treats an absent field in an older manifest as an
+empty array. A present field must be a valid array of exact object identities.
+
+For compaction, the array records the removed input data, integrity, metadata,
+statistics, sparse, Bloom, and selection payload objects. The writer uses the
+commit head, including selections installed by a concurrent flush. For flush,
+the array records only replaced selection payloads. If a selection becomes All,
+all payloads reachable from its old paged root become retirement candidates.
+The array excludes shared directory packs. Replacing a page does not retire
+its whole pack.
+
+The array contains candidates only. It is not a live root and does not authorize
+deletion. GC must check current and retained roots, recovery state, and in-flight
+output protection before it deletes an object. The array records changes in
+this generation, not a cumulative retirement history.
+
+The complete manifest, including `retired`, must fit the configured manifest
+encoded cap, decoded cap, and checkpoint `max_manifest_bytes`. The writer bounds
+the candidate list during construction and checks the complete serialized root
+before manifest publication or CURRENT CAS. Capacity failure does not install
+partial roots or a partial candidate list. Uploaded private artifacts remain
+subject to the existing output-protection and orphan-recovery protocol.
+
 LocalReady holds a local dependency graph. Local references are not ObjectRefs.
 Freeze and upload child packs before encoding parent pages with their returned
 opaque versions. Finish the IPC footer before freezing a pack's bytes. Freeze
@@ -351,7 +419,8 @@ changes the schema identity.
 Directory tags are Primary=1, File=2, Operation=3, Revision=4, Selection=5.
 Persisted PK leaves have no kind column.
 Object kind tags are Data=1, DirectoryPack=2, Integrity=3, FileMetadata=4,
-Selection=5, Results=6, Schema=7, Bloom=8, Sparse=9.
+Selection=5, Results=6, Schema=7, Bloom=8, Sparse=9, Manifest=10.
+Manifest identifies a confirmed control root; it is not a directory payload.
 Result kind tags are Schema=1 and Data=2. Result status tags are Succeeded=1
 and ConditionNotMet=2. Reject unknown tags. These binary status tags retain the
 WAL status meanings; they do not change the WAL JSON representation.

@@ -122,6 +122,7 @@ impl CompactionConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GcConfig {
+    pub persistence: GcPersistenceConfig,
     pub enabled: bool,
     #[serde(with = "humantime_serde")]
     pub interval: std::time::Duration,
@@ -134,6 +135,7 @@ pub struct GcConfig {
 impl Default for GcConfig {
     fn default() -> Self {
         Self {
+            persistence: GcPersistenceConfig::default(),
             enabled: false,
             interval: std::time::Duration::from_secs(60),
             list_page: 256,
@@ -145,6 +147,7 @@ impl Default for GcConfig {
 }
 impl GcConfig {
     pub fn validate(&self) -> Result<(), config::ConfigError> {
+        self.persistence.validate()?;
         super::kivo_config::validate_duration(self.interval, false, "gc.interval")?;
         super::kivo_config::validate_duration(self.timeout, false, "gc.timeout")?;
         if self.list_page == 0
@@ -163,3 +166,38 @@ impl GcConfig {
 #[cfg(test)]
 #[path = "compaction_tests.rs"]
 mod tests;
+
+/// Bounds for GC snapshot control metadata and one admitted pack read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GcPersistenceConfig {
+    pub snapshot_bytes: usize,
+    pub snapshot_decoded_bytes: u64,
+    pub pack_read_bytes: u64,
+}
+impl Default for GcPersistenceConfig {
+    fn default() -> Self {
+        Self {
+            snapshot_bytes: 64 << 10,
+            snapshot_decoded_bytes: 4 << 20,
+            pack_read_bytes: 64 << 20,
+        }
+    }
+}
+impl GcPersistenceConfig {
+    pub fn validate(&self) -> Result<(), config::ConfigError> {
+        if !(4096..=1 << 20).contains(&self.snapshot_bytes)
+            || self.snapshot_decoded_bytes
+                < (self.snapshot_bytes as u64)
+                    .saturating_mul(32)
+                    .saturating_add(4096)
+            || self.snapshot_decoded_bytes > 64 << 20
+            || !(1 << 20..=1 << 30).contains(&self.pack_read_bytes)
+        {
+            return Err(config::ConfigError::Message(
+                "invalid GC persistence bounds".into(),
+            ));
+        }
+        Ok(())
+    }
+}

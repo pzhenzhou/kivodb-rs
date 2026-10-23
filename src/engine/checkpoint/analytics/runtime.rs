@@ -544,6 +544,9 @@ impl<S: DataObjects + 'static> Ready<S> {
             .ok_or_else(|| corrupt("checkpoint history format"))?
             .layout();
         let comparator = match kind {
+            DirectoryKind::GcWork | DirectoryKind::GcSource => {
+                return Err(corrupt("GC directory in table checkpoint"));
+            }
             DirectoryKind::Primary => layout
                 .primary_comparator(self.view.schema())
                 .and_then(|c| c.identity())

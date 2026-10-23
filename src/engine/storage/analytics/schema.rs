@@ -15,6 +15,10 @@ pub enum DirectoryKind {
     Operation = 3,
     Revision = 4,
     Selection = 5,
+    /// Durable GC work; this schema does not change analytics leaves.
+    GcWork = 6,
+    /// Durable retirement-source progress.
+    GcSource = 7,
 }
 
 /// Every pack shares these exact identity/role/level bindings.
@@ -126,6 +130,8 @@ pub fn page_schema(binding: &PageSchema) -> Result<SchemaRef, FormatError> {
     } else {
         let mut fields = vec![f("key", D::Binary, false)];
         fields.extend(match binding.directory {
+            DirectoryKind::GcWork => super::page::gc_work::fields(),
+            DirectoryKind::GcSource => super::page::gc_source::fields(),
             DirectoryKind::Primary => vec![
                 f("stamp", stamp(), false),
                 f(
@@ -176,7 +182,15 @@ pub fn page_schema(binding: &PageSchema) -> Result<SchemaRef, FormatError> {
     Ok(Arc::new(Schema::new_with_metadata(
         fields,
         HashMap::from([
-            ("kivodb.format".into(), "analytics-ipc/1".into()),
+            (
+                "kivodb.format".into(),
+                match binding.directory {
+                    DirectoryKind::GcWork => "gc-work-ipc/1",
+                    DirectoryKind::GcSource => "gc-source-ipc/1",
+                    _ => "analytics-ipc/1",
+                }
+                .into(),
+            ),
             (
                 "kivodb.directory".into(),
                 (binding.directory as u8).to_string(),

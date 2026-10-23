@@ -1,4 +1,6 @@
 //! Single-writer object protection. Listing is discovery, never deletion proof.
+pub mod control;
+pub mod snapshot;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
 

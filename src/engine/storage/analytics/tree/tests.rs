@@ -941,3 +941,81 @@ fn conditional_primary_expectation_compares_file_ordinal_and_stamp() {
         );
     }
 }
+
+#[test]
+fn gc_work_tree_cold_reopen_update_and_completion() {
+    use crate::object_store::{ListedObject, ObjectKey, ObjectVersion};
+    use crate::storage::analytics::page::gc_work::{WorkRecord, WorkSource, WorkState};
+    let mut tree = tree();
+    tree.binding.directory = DirectoryKind::GcWork;
+    let changes: Vec<_> = (0..120)
+        .map(|index| {
+            let key = format!("rust-analytics-1/checkpoint/{index:06}");
+            Mutation {
+                expected: Expectation::Absent,
+                key: key.as_bytes().to_vec(),
+                value: Some(LeafValue::GcWork(Arc::new(WorkRecord {
+                    object: ListedObject {
+                        key: ObjectKey::new(key).unwrap(),
+                        version: ObjectVersion("v".repeat(4096)),
+                        length: index,
+                    },
+                    sha256: None,
+                    source: WorkSource::Sweep { sweep_id: 1 },
+                    state: WorkState::DeleteIntent,
+                    attempts: 1,
+                    retry_at_ms: 0,
+                    error_code: 0,
+                }))),
+            }
+        })
+        .collect();
+    let candidate = tree
+        .apply(&changes, &PageSet::default(), 512 << 20)
+        .unwrap();
+    assert!(
+        candidate.pages.len() > 1,
+        "exercise GC internal pages and splits"
+    );
+    let (reopened, pages, _) = freeze(&candidate);
+    assert_eq!(entries(&reopened, &pages).len(), changes.len());
+    let updates: Vec<_> = changes
+        .iter()
+        .take(60)
+        .map(|change| {
+            let mut updated = change.value.clone().unwrap();
+            if let LeafValue::GcWork(record) = &mut updated {
+                let record = Arc::make_mut(record);
+                record.state = WorkState::Unknown;
+                record.attempts += 1;
+            }
+            Mutation {
+                expected: Expectation::Value(change.value.clone().unwrap()),
+                key: change.key.clone(),
+                value: Some(updated),
+            }
+        })
+        .collect();
+    let updated = reopened.apply(&updates, &pages, 512 << 20).unwrap();
+    let original = entries(&reopened, &pages);
+    let current = entries(&updated.tree, &pages);
+    assert_ne!(current[&changes[0].key], original[&changes[0].key]);
+    let remove: Vec<_> = current
+        .into_iter()
+        .map(|(key, value)| Mutation {
+            expected: Expectation::Value(value),
+            key,
+            value: None,
+        })
+        .collect();
+    let completed = updated.tree.apply(&remove, &pages, 512 << 20).unwrap();
+    assert!(
+        completed.tree.root().is_none(),
+        "completion removes work without tombstones"
+    );
+    assert_eq!(
+        entries(&reopened, &pages),
+        original,
+        "old root remains immutable"
+    );
+}

@@ -47,4 +47,11 @@ if [ "$mode" = rust ]; then
     exit 1
   fi
   cat "$run_dir/rust-tests.log"
+  if ! NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost,::1" \
+    no_proxy="${no_proxy:+$no_proxy,}127.0.0.1,localhost,::1" \
+    cargo test --locked --lib analytics_checkpoint_s3 -- --ignored --test-threads=1 --nocapture > "$run_dir/analytics-tests.log" 2>&1; then
+    cat "$run_dir/analytics-tests.log"
+    exit 1
+  fi
+  cat "$run_dir/analytics-tests.log"
 fi

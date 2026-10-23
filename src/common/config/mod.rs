@@ -59,7 +59,7 @@ mod tree_build;
 pub use tree_build::TreeBuildConfig;
 
 mod compaction;
-pub use compaction::{CompactionConfig, GcConfig};
+pub use compaction::{CompactionConfig, GcConfig, GcPersistenceConfig};
 
 /// Maximum simultaneous artifact uploads for one compaction build.
 pub(crate) const COMPACTION_UPLOADS: usize = 4;

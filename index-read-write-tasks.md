@@ -1,6 +1,6 @@
 # KivoDB 索引重构阶段与任务
 
-状态：S0（IR-P0-01—04、IR-P1-01）已完成并于 2026-10-18 复核。S1 五项本地任务及退出检查已完成，证据见 [S1 进度](tmp/ir-s1-progress.md)。新格式尚未在生产 composition 启用；S2（W-12、W-13）及退出检查已完成，证据见 [S2 进度](tmp/ir-s2-progress.md)；Q 接线移交 S3 F2a / S4 IR-P2-04，生产退避取值移交生产启用 gate。S3（F1、F2a、IR-P1-03 剩余、IR-P1-04）及退出检查已完成，证据见 [S3 进度](tmp/ir-s3-progress.md)。捕获后 survivors 增长移交 IR-P3-03；后续任务按第 2 节的 S4—S9 执行。证据见 [P0 进度](tmp/ir-p0-progress.md)。read path 只列设计任务及写侧所需的接口骨架，不列详细读取实现。分阶段执行 prompt 见 [阶段 prompts](tmp/index-refactor-stage-prompts.md)。
+状态：现存任务记录将 S0—S5 标为已完成；S5 的结构结论为“保留 COW B+tree”。S6 已于 2026-10-19 完成受控读依赖下的增量 checkpoint 验收，后续任务按第 2 节的 S7—S9 执行。S6 的本次实现、检查日志和移交项见 [S6 进度](tmp/ir-s6-progress.md)。阶段记录见 [S0](tmp/ir-p0-progress.md)、[S1](tmp/ir-s1-progress.md)、[S2](tmp/ir-s2-progress.md)、[S3](tmp/ir-s3-progress.md)、[S4](tmp/ir-s4-progress.md)、[S5](tmp/ir-s5-progress.md)。这些记录于 2026-10-19 根据现存文档、提交和测试源码重建；原始验收日志未恢复，该次证据重建未重跑代码测试或测量。证据来源、缺失项和复核范围见 [证据索引](tmp/index-refactor-evidence-progress.md)。新格式尚未在生产 composition 启用；捕获后 survivors 增长已在 IR-P3-03 验收，真实 reader 和生产参数仍属于后续集成及生产启用 gate。read path 只列设计任务及写侧所需的接口骨架，不列详细读取实现。分阶段执行 prompt 见 [阶段 prompts](index-refactor-stage-prompts.md)。
 
 主设计：[索引、Write Path 与 Read Path 重构设计](index-read-write-design.md)。
 
@@ -270,7 +270,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 **S5 结构验证（F3）。** [review 修复计划](kivodb-rs-design-review-plan.md) 的 F3 是 S4 之后、S6 之前的独立阶段。S1/S4 用多组显式参数完成正确性原型，供 F3 测量。缓存及过滤器对照是测量条件；新增持久化字段不属于参数调整。F3 交付成本曲线和结构决策，结论按以下规则给出：
 
-状态（2026-10-18）：S5 范围已完成。16 组最终实验及退出检查通过，结构结论为“保留 B+tree”。目标 profile 未确认，因此不宣称性能通过。测量包含 1000 万条基线及 1 亿条单更新扩展；Q、cache 和过滤器使用受控 fixture，不代表真实 Query 性能。证据见 [S5 进度](tmp/ir-s5-progress.md)、[测量报告](tmp/f3-measurement.md) 和 [结构决策](docs/index-structure-decision.md)。S6 尚未开始。
+状态（2026-10-18）：S5 范围已完成。16 组最终实验及退出检查通过，结构结论为“保留 B+tree”。目标 profile 未确认，因此不宣称性能通过。测量包含 1000 万条基线及 1 亿条单更新扩展；Q、cache 和过滤器使用受控 fixture，不代表真实 Query 性能。证据见 [S5 进度](tmp/ir-s5-progress.md)、[测量报告](tmp/f3-measurement.md) 和 [结构决策](docs/index-structure-decision.md)。S6 已完成；证据见 [S6 进度](tmp/ir-s6-progress.md)。
 
 - 目标 profile 已确认时，按其预算判断结构。
 - 目标 profile 未确认时，只判断当前 B+tree 是否被正确性问题或明显失控的成本排除。未被排除即“保留”，S6 可以开始；不宣称性能通过。
@@ -282,7 +282,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 ### IR-P3-01 — 构建增量列式文件和裁剪元数据
 
-- 状态：未开始。
+- 状态：S6 范围完成。增量 winner 排序、Vortex 文件、裁剪元数据和 durable decision 前单行检查已验收。证据：[P3-01](tmp/ir-p3-01-progress.md)。
 - 阶段：S6。
 - 前置依赖：IR-P2-04、IR-P1-02、IR-P1-04。
 - 承接：IR-P0-03 的新格式整行可表示性检查接入 Put，在 durable decision 前拒绝，使用持久化的 history 参数。
@@ -294,7 +294,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 ### IR-P3-02 — 持久化 PK、删除集合和原结果覆盖
 
-- 状态：未开始。
+- 状态：S6 范围完成。受控 reader 下的 COW 目录、累计删除集合、全部原结果和连续 coverage 已验收。证据：[P3-02](tmp/ir-p3-02-progress.md)。
 - 阶段：S6。
 - 前置依赖：IR-P3-01、IR-P2-02、IR-P2-07、IR-P2-08；S5 结构结论为“保留”。不需要生产参数定值。
 - 承接：IR-P1-02 的 manifest 引用发布；IR-P2-02 的 PK 文件 key 在同一 manifest 的文件目录中存在，并且 FileID 一致；IR-P2-08 的持久化 operation 目录精确解析。
@@ -306,7 +306,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 ### IR-P3-03 — 接入完整发布、Q rebase 和安装
 
-- 状态：未开始。
+- 状态：S6 范围完成。共享 publication owner、survivor rebase、原子安装和新格式真实 S3 故障恢复已验收；真实冷恢复与联合读取仍待后续集成。证据：[P3-03](tmp/ir-p3-03-progress.md)。
 - 阶段：S6。
 - 前置依赖：IR-P3-02；W-12、W-13（S2）；F2a 的 handoff（S3）。
 - 承接：IR-P1-03 的“捕获后 survivors 增长仍在预留内”。
@@ -320,7 +320,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 ### IR-P3-04 — 对齐 WAL、结果和内存回收
 
-- 状态：未开始。
+- 状态：S6 范围完成。installed C、consumer floors、原结果根交接和旧 ReadView 资源保留已验收；原结果 reader 保持接口与明确失败的骨架。证据：[P3-04](tmp/ir-p3-04-progress.md)。
 - 阶段：S6。
 - 前置依赖：IR-P3-03。
 - 设计依据：[D05](index-read-write-design.md#d05)、[D09](index-read-write-design.md#d09)、[D13](index-read-write-design.md#d13)。
@@ -335,7 +335,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 ### IR-P4-01 — 重构恢复与原结果状态机并注入读取合同
 
-- 状态：未开始。
+- 状态：完成写侧恢复和 B 读取接口的受控验收。Database 已验证新格式标记、必要根/coverage、WAL Tail 和原结果；真实冷恢复按 S7 prompt 移交 F5。证据：[S7 任务记录](tmp/ir-p4-01-progress.md)。
 - 阶段：S7。
 - 前置依赖：IR-P3-04。
 - 承接：IR-P0-03 的 Database 启动路径新格式判别、旧/未知格式在数据 decoder 前拒绝、非覆盖初始化，以及恢复使用完整物理 PK 身份。不把新格式设为生产默认。
@@ -347,7 +347,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 ### IR-P4-02 — 实现独立物理 compaction
 
-- 状态：未开始。
+- 状态：完成固定 C 的独立 compaction 写侧实现和受控验收。验证 live-row 归并、EOF/原位置、Tail rebase、Unknown 原身份和小文件债务；真实输入 reader 待后续集成。证据：[S7 任务记录](tmp/ir-p4-02-progress.md)。
 - 阶段：S7。
 - 前置依赖：IR-P4-01。
 - 设计依据：[D10](index-read-write-design.md#d10)。
@@ -358,7 +358,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 ### IR-P4-03 — 实现保护 registry 和统一远端 GC
 
-- 状态：未开始。
+- 状态：完成保护 registry、受控图回收协议和真实 S3 list/delete adapter 的分别验收。真实冷图 reader 未实现，不宣称端到端 GC 可用。证据：[S7 任务记录](tmp/ir-p4-03-progress.md)。
 - 阶段：S7。
 - 前置依赖：IR-P4-02、IR-P2-07。
 - 设计依据：[D10](index-read-write-design.md#d10)、[D13](index-read-write-design.md#d13)。
@@ -371,7 +371,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 ### IR-P4-04 — 接入维护债务与显式 Close
 
-- 状态：未开始。
+- 状态：完成维护容量、文件债务、自动重试、显式能力恢复和 Close owner 验收。compaction/GC 默认关闭；真实性能尚未测量。证据：[S7 任务记录](tmp/ir-p4-04-progress.md)。
 - 阶段：S7。
 - 前置依赖：IR-P4-03。
 - 设计依据：[D08](index-read-write-design.md#d08)、[D13](index-read-write-design.md#d13)。

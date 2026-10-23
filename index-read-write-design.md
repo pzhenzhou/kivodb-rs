@@ -478,12 +478,13 @@ Q 准备逻辑可见性，checkpoint 将新状态持久化，compaction 改善�
 
 ### D10.2 候选与构建
 
-初始策略采用确定性规则，不引入自动调优器：
+候选、收益和输出规则以 [compaction-design.md](compaction-design.md) §3.3、§3.4、§3.5 为准。选择器使用同一套确定性规则：
 
-1. 优先处理持久化删除比例达到 30% 的文件。
-2. 其次选择同 history/schema/layout、聚簇边界相邻且小于目标大小的文件。
-3. 一个任务最多八个输入文件，编码输入总量最多 1 GiB；至少能单独重写一个低 live 比例文件。
-4. 同优先级按 cluster bound、FileID 排序。没有合格输入时不调度。
+1. 选择器在预算内枚举同 history 的相邻窗口及其子集。多文件候选必须满足行数和字节的规模比例。单文件 purge 使用持久化删除比例。
+2. 选择器为每个候选固定参考查询范围、权重和切分计划。高扇出处的合格候选优先；其他候选按读取收益与成本排序。单文件 purge 有有限等待轮数。
+3. 输出在行数容量、字节容量和受保护空隙处切分。可跨越空隙和可选非输入边界分别按 §3.5 处理。partition 值变化不强制切分。
+4. 构建器用实际输出复核文件数、规模比例、读取收益和严格进度。输出文件数不能增加。元数据边界交叠不能替代 live 行的 ordinal 证据。
+5. 没有合格候选时，系统不进入构建。静默只降低扇出初筛阈值，不豁免其他门槛。失败状态、有限尝试和恢复规则遵循 §3.6.2。
 
 compaction 固定 `(manifest generation, C)`，读取该 base 的持久化删除集合，不把当前 Tail overlay 写入 C。它流式扫描 base 的 live rows，按相同 cluster order 有界归并，生成新文件和位置。由于 C 的可见性已经准备完成，这里不从历史版本链重新选择 winner。
 
@@ -495,9 +496,11 @@ B 输入合同为每文件独立的 CompactionInput 流，固定 manifest、Data
 
 ### D10.3 安装与竞争
 
-compaction 构建可以和 flush 并行，但只能由共同 publication owner 安装。进入 CAS 前发现 parent 改变时，放弃未发布 proposal 并重新选择输入；不能把旧的 PK 位置更新直接应用到新 root。
+compaction 构建使用独立状态，可以和 flush 并行。共同 publication owner 串行提交，已准备的 flush 优先。提交以当前 head 为基础，按 [compaction-design.md](compaction-design.md) §4.2 重验输入身份、累计删除、受保护空隙、实际输出和资源预算。无关范围的 flush 不使候选失效；受保护空隙或身份失效时，执行器放弃未发布 proposal。
 
-安装采用 D09 的暂停和 survivor 重建，目标 T 为 C，因此所有 `(C,Q]` 都需要保留并针对新 base 重新生成 overlay。安装只提高 generation，C/Q/I 不变。一旦 CAS 开始，只解析这一次 publication，不重新生成 identity。
+提交计算 capture 之后的新增删除 `D_new`。PK 条件 apply 检查原位置和 stamp；跳过集合必须等于位置映射 `M(D_new)`，输出 selection 保存这些新增删除。执行器以 head 的 C、目录和原操作结果构建新 manifest。
+
+安装按 [compaction-design.md](compaction-design.md) §4.3 暂停 Q。执行器只把输入文件的 `base_overlay` 通过位置映射搬到输出文件，复用其余 tail 根。映射缺失或可见性校验失败时，执行器返回错误；自动路径不回退到全量 survivor 重建。安装只提高 generation，C/Q/I 不变。一旦 CAS 开始，系统保留原 publication identity 和 Unknown 解析责任。窗口反馈只缩小后续预算，不取消已发出的 CAS。
 
 ### D10.4 对象保护与回收
 

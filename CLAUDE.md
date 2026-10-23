@@ -110,6 +110,25 @@ only; do not infer savings or capabilities that were not observed.
 - Remove temporary probes (`eprintln!`, debug prints, forced failures) before
   finishing, and confirm the file matches the intended state.
 
+## Coding style
+
+Use the project skill `kivodb-rust-style`
+(`.agents/skills/kivodb-rust-style/`, linked from `.claude/skills/`) whenever
+a task writes, reviews, or refactors Rust code. It applies the Google Rust Style
+Guide with recorded deviations, and holds the concurrency rules for locks,
+critical sections, bounded concurrency, and interleaving tests. The rules that
+most often matter:
+
+- Never read a poisoned mutex. Use `std::sync::Mutex` by default, also in async
+  code; use `tokio::sync::Mutex` only for a stated reason.
+- Keep I/O, `.await`, encoding, hashing, and large drops out of critical
+  sections. Build new state outside the lock and swap it in.
+- External data and fallible I/O return `Result`; never `unwrap` or `expect`
+  them.
+- No glob imports, no tuples for multi-field state, newtypes for identities.
+- Migrate existing code one rule at a time with the skill's refactoring
+  procedure. Do not mix style migration with behavior changes.
+
 ## Performance work
 
 Use the project skill `kivodb-performance-design`
@@ -249,7 +268,11 @@ New analytics index format (index refactor, `src/engine/storage/analytics/`):
 - `index-read-write-design.md` and `index-read-write-tasks.md` at the repository
   root are the current index/read-path refactor design and task list. Both are
   in Chinese, by user request.
-- `.agents/skills/` holds reusable agent workflows. Link a skill from
-  `.claude/skills/` so that Claude Code discovers it.
+- `compaction-design.md` and `compaction-tasks.md` at the repository root are
+  the compaction redesign and its task list, in Chinese by user request.
+- `.agents/skills/` holds reusable agent workflows: `kivodb-rust-style` (coding
+  style and concurrency rules) and `kivodb-performance-design` (performance
+  design and measurement). Link a skill from `.claude/skills/` so that Claude
+  Code discovers it.
 - `tmp/` holds task progress notes, verification reports, measurement logs and
   e2e logs. It is gitignored and is not durable design.
