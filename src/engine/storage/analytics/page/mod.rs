@@ -1,6 +1,8 @@
 //! Local, immutable directory pages and their authenticated IPC message codec.
 //! Pack ownership and remote reads are deliberately outside this module.
 pub(super) mod arrays;
+pub mod gc_graph;
+pub mod gc_graph_job;
 pub mod gc_source;
 pub mod gc_work;
 pub(super) mod values;
@@ -64,6 +66,8 @@ pub enum LeafValue {
     /// An unfinished GC task. Completed tasks are removed from the tree.
     GcWork(Arc<gc_work::WorkRecord>),
     GcSource(Arc<gc_source::SourceRecord>),
+    GcGraph(Arc<gc_graph::GraphRecord>),
+    GcGraphJob(Arc<gc_graph_job::GraphJobRecord>),
     Primary(PrimaryValue),
     File(FileState),
     Operation {
@@ -304,6 +308,8 @@ impl Page {
                         row.extend(match &e.value {
                             LeafValue::GcWork(v) => v.cells(),
                             LeafValue::GcSource(v) => v.cells(),
+                            LeafValue::GcGraph(v) => v.cells(),
+                            LeafValue::GcGraphJob(v) => v.cells(),
                             LeafValue::Primary(v) => vec![
                                 F(vec![U(v.revision), U(v.mutation_ordinal)]),
                                 F(vec![
@@ -658,6 +664,8 @@ fn validate_value(binding: &PageSchema, e: &LeafEntry) -> Result<(), FormatError
     match (&binding.directory, &e.value) {
         (DirectoryKind::GcWork, LeafValue::GcWork(v)) => v.validate(&e.key),
         (DirectoryKind::GcSource, LeafValue::GcSource(v)) => v.validate(&e.key),
+        (DirectoryKind::GcGraph, LeafValue::GcGraph(v)) => v.validate(&e.key),
+        (DirectoryKind::GcGraphJob, LeafValue::GcGraphJob(v)) => v.validate(&e.key),
         (DirectoryKind::Primary, LeafValue::Primary(v)) => {
             if v.revision == 0 {
                 return Err(bad());
@@ -726,6 +734,8 @@ fn entry_summary(binding: &PageSchema, e: &LeafEntry) -> Result<SubtreeSummary, 
     match (&binding.directory, &e.value) {
         (DirectoryKind::GcWork, LeafValue::GcWork(_))
         | (DirectoryKind::GcSource, LeafValue::GcSource(_))
+        | (DirectoryKind::GcGraph, LeafValue::GcGraph(_))
+        | (DirectoryKind::GcGraphJob, LeafValue::GcGraphJob(_))
         | (DirectoryKind::Primary, LeafValue::Primary(_))
         | (DirectoryKind::Operation, LeafValue::Operation { .. }) => Ok(SubtreeSummary::Count(1)),
         (DirectoryKind::File, LeafValue::File(v)) => {
@@ -781,6 +791,8 @@ fn value_object_bytes(e: &LeafEntry) -> usize {
     match &e.value {
         LeafValue::GcWork(v) => v.object_bytes(),
         LeafValue::GcSource(v) => v.object_bytes(),
+        LeafValue::GcGraph(v) => v.object_bytes(),
+        LeafValue::GcGraphJob(v) => v.object_bytes(),
         LeafValue::Primary(_) => 0,
         LeafValue::File(v) => {
             let data = v.data();
@@ -848,7 +860,9 @@ pub fn combine(
                 | DirectoryKind::Operation
                 | DirectoryKind::Selection
                 | DirectoryKind::GcWork
-                | DirectoryKind::GcSource,
+                | DirectoryKind::GcSource
+                | DirectoryKind::GcGraph
+                | DirectoryKind::GcGraphJob,
                 SubtreeSummary::Count(_),
             ) => {}
             _ => return Err(FormatError::Corruption("summary kind")),
@@ -946,6 +960,8 @@ enum Columns<'a> {
 enum LeafColumns<'a> {
     GcWork(gc_work::Columns<'a>),
     GcSource(gc_source::Columns<'a>),
+    GcGraph(gc_graph::Columns<'a>),
+    GcGraphJob(gc_graph_job::Columns<'a>),
     Primary(values::Primaries<'a>),
     File {
         data: values::DataFiles<'a>,
@@ -990,6 +1006,8 @@ impl<'a> Columns<'a> {
         let values = match binding.directory {
             DirectoryKind::GcWork => LeafColumns::GcWork(gc_work::Columns::new(s)?),
             DirectoryKind::GcSource => LeafColumns::GcSource(gc_source::Columns::new(s)?),
+            DirectoryKind::GcGraph => LeafColumns::GcGraph(gc_graph::Columns::new(s)?),
+            DirectoryKind::GcGraphJob => LeafColumns::GcGraphJob(gc_graph_job::Columns::new(s)?),
             DirectoryKind::Primary => LeafColumns::Primary(values::Primaries::new(
                 nested(1)?,
                 nested(2)?,
@@ -1080,6 +1098,8 @@ impl<'a> Columns<'a> {
         let value = match values {
             LeafColumns::GcWork(v) => LeafValue::GcWork(Arc::new(v.get(r)?)),
             LeafColumns::GcSource(v) => LeafValue::GcSource(Arc::new(v.get(r)?)),
+            LeafColumns::GcGraph(v) => LeafValue::GcGraph(Arc::new(v.get(r)?)),
+            LeafColumns::GcGraphJob(v) => LeafValue::GcGraphJob(Arc::new(v.get(r)?)),
             LeafColumns::Primary(p) => {
                 let (revision, mutation_ordinal) = p.stamp(r);
                 let (index, ordinal) = p.location(r);

@@ -90,7 +90,10 @@ impl<S: MetadataObjects> Reader<S> {
 
     fn binding(&self, kind: DirectoryKind, r: &PageRef) -> Result<PageSchema, EngineError> {
         let comparator = match kind {
-            DirectoryKind::GcWork | DirectoryKind::GcSource => {
+            DirectoryKind::GcWork
+            | DirectoryKind::GcSource
+            | DirectoryKind::GcGraph
+            | DirectoryKind::GcGraphJob => {
                 return Err(crate::checkpoint::corrupt("GC directory in table fixture"));
             }
             DirectoryKind::Primary => self

@@ -1,4 +1,4 @@
-//! Durable GC work-tree snapshots. This owner does not authorize deletion.
+//! Durable GC source, work, graph, and graph job snapshots. This owner does not authorize deletion.
 //! Pack and snapshot uploads precede CURRENT; retries keep the original owners.
 mod format;
 pub mod reader;
@@ -26,6 +26,8 @@ pub struct Recovered {
     snapshot: format::Snapshot,
     tree: Tree,
     source: Tree,
+    graph: Tree,
+    graph_job: Tree,
     _lease: Arc<dyn Send + Sync>,
 }
 impl Recovered {
@@ -40,6 +42,16 @@ impl Recovered {
     /// Durable retirement-import progress from the same CURRENT as work().
     pub fn source(&self) -> &Tree {
         &self.source
+    }
+
+    /// Graph state from the same CURRENT as source() and work().
+    pub fn graph(&self) -> &Tree {
+        &self.graph
+    }
+
+    /// Graph job progress from the same CURRENT as graph().
+    pub fn graph_job(&self) -> &Tree {
+        &self.graph_job
     }
 
     pub fn reader<S: DataObjects>(
@@ -70,11 +82,31 @@ pub fn empty_source(database: &str, limits: AnalyticsFormatLimits) -> Result<Tre
     .map_err(checkpoint::corrupt)
 }
 
-/// Both indexes are required. The caller builds source progress and work
-/// insertion from one recovered snapshot; no index is implicitly reset.
+/// Construct the graph index for explicit initialization.
+pub fn empty_graph(database: &str, limits: AnalyticsFormatLimits) -> Result<Tree, EngineError> {
+    Tree::empty(
+        format::index_binding(database, DirectoryKind::GcGraph, 0)?,
+        limits,
+    )
+    .map_err(checkpoint::corrupt)
+}
+
+/// Construct the graph job index for explicit initialization.
+pub fn empty_graph_job(database: &str, limits: AnalyticsFormatLimits) -> Result<Tree, EngineError> {
+    Tree::empty(
+        format::index_binding(database, DirectoryKind::GcGraphJob, 0)?,
+        limits,
+    )
+    .map_err(checkpoint::corrupt)
+}
+
+/// All four indexes are required. The caller builds changes from one recovered
+/// snapshot, including graph effects and job progress; no index is implicitly reset.
 pub struct Candidates {
     pub work: Candidate,
     pub source: Candidate,
+    pub graph: Candidate,
+    pub graph_job: Candidate,
 }
 
 struct IndexCommit {
@@ -121,6 +153,8 @@ pub struct Commit<S: DataObjects> {
     snapshot: format::Snapshot,
     work: IndexCommit,
     source: IndexCommit,
+    graph: IndexCommit,
+    graph_job: IndexCommit,
     key: ObjectKey,
     encoding: Option<FileTicket<(Arc<EncodedFile>, ())>>,
     encoded: Option<Arc<EncodedFile>>,
@@ -146,19 +180,21 @@ impl<S: DataObjects> Commit<S> {
                 reason: error.to_string(),
             })?;
         let binding = candidates.work.tree.binding();
-        let source_binding = candidates.source.tree.binding();
-        if *source_binding
-            != format::index_binding(
-                &binding.table,
-                DirectoryKind::GcSource,
-                source_binding.level,
-            )?
-            || candidates.source.tree.limits() != candidates.work.tree.limits()
-            || !candidates.source.mismatches.is_empty()
-        {
-            return Err(checkpoint::corrupt(
-                "GC source candidate binding or expectations",
-            ));
+        for (candidate, directory) in [
+            (&candidates.source, DirectoryKind::GcSource),
+            (&candidates.graph, DirectoryKind::GcGraph),
+            (&candidates.graph_job, DirectoryKind::GcGraphJob),
+        ] {
+            let index_binding = candidate.tree.binding();
+            if *index_binding
+                != format::index_binding(&binding.table, directory, index_binding.level)?
+                || candidate.tree.limits() != candidates.work.tree.limits()
+                || !candidate.mismatches.is_empty()
+            {
+                return Err(checkpoint::corrupt(
+                    "GC index candidate binding or expectations",
+                ));
+            }
         }
         if *binding != format::binding(&binding.table, binding.level)
             || !candidates.work.mismatches.is_empty()
@@ -180,6 +216,8 @@ impl<S: DataObjects> Commit<S> {
         snapshot.tree()?;
         let work = IndexCommit::new(candidates.work)?;
         let source = IndexCommit::new(candidates.source)?;
+        let graph = IndexCommit::new(candidates.graph)?;
+        let graph_job = IndexCommit::new(candidates.graph_job)?;
         let metadata = writer.reserve_artifact_metadata(config.snapshot_decoded_bytes)?;
         Ok(Self {
             objects,
@@ -189,6 +227,8 @@ impl<S: DataObjects> Commit<S> {
             snapshot,
             work,
             source,
+            graph,
+            graph_job,
             key: ObjectKey::new(format!(
                 "rust-analytics-1/gc/snapshot/{}.json",
                 identity::fresh_id()
@@ -211,6 +251,8 @@ impl<S: DataObjects> Commit<S> {
         }
         self.snapshot.work = self.work.finish(&self.writer, deadline).await?;
         self.snapshot.source = self.source.finish(&self.writer, deadline).await?;
+        self.snapshot.graph = self.graph.finish(&self.writer, deadline).await?;
+        self.snapshot.graph_job = self.graph_job.finish(&self.writer, deadline).await?;
         if self.encoded.is_none() {
             if self.encoding.is_none() {
                 let snapshot = self.snapshot.clone();
@@ -272,6 +314,8 @@ impl<S: DataObjects> Commit<S> {
             current,
             tree: self.snapshot.tree()?,
             source: self.snapshot.source_tree()?,
+            graph: self.snapshot.graph_tree()?,
+            graph_job: self.snapshot.graph_job_tree()?,
             snapshot: self.snapshot.clone(),
             _lease: allocation,
         };
@@ -324,11 +368,15 @@ pub async fn recover<S: DataObjects>(
     }
     let tree = snapshot.tree()?;
     let source = snapshot.source_tree()?;
+    let graph = snapshot.graph_tree()?;
+    let graph_job = snapshot.graph_job_tree()?;
     Ok(Recovered {
         current,
         snapshot,
         tree,
         source,
+        graph,
+        graph_job,
         _lease: lease,
     })
 }

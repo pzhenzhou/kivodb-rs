@@ -19,6 +19,10 @@ pub enum DirectoryKind {
     GcWork = 6,
     /// Durable retirement-source progress.
     GcSource = 7,
+    /// Durable authenticated graph nodes and child edges.
+    GcGraph = 8,
+    /// Durable graph transition cursors and applied chunk markers.
+    GcGraphJob = 9,
 }
 
 /// Every pack shares these exact identity/role/level bindings.
@@ -132,6 +136,8 @@ pub fn page_schema(binding: &PageSchema) -> Result<SchemaRef, FormatError> {
         fields.extend(match binding.directory {
             DirectoryKind::GcWork => super::page::gc_work::fields(),
             DirectoryKind::GcSource => super::page::gc_source::fields(),
+            DirectoryKind::GcGraph => super::page::gc_graph::fields(),
+            DirectoryKind::GcGraphJob => super::page::gc_graph_job::fields(),
             DirectoryKind::Primary => vec![
                 f("stamp", stamp(), false),
                 f(
@@ -187,6 +193,8 @@ pub fn page_schema(binding: &PageSchema) -> Result<SchemaRef, FormatError> {
                 match binding.directory {
                     DirectoryKind::GcWork => "gc-work-ipc/1",
                     DirectoryKind::GcSource => "gc-source-ipc/1",
+                    DirectoryKind::GcGraph => "gc-graph-ipc/1",
+                    DirectoryKind::GcGraphJob => "gc-graph-job-ipc/1",
                     _ => "analytics-ipc/1",
                 }
                 .into(),

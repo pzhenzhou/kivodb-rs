@@ -212,6 +212,8 @@ fn decode_group(
     {
         Some("6") => DirectoryKind::GcWork,
         Some("7") => DirectoryKind::GcSource,
+        Some("8") => DirectoryKind::GcGraph,
+        Some("9") => DirectoryKind::GcGraphJob,
         _ => return Err(checkpoint::corrupt("GC schema directory")),
     };
     let binding = format::index_binding(database, directory, level)?;

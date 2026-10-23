@@ -15,7 +15,7 @@ use crate::storage::analytics::{
     PageSchema, SubtreeSummary,
 };
 
-const FORMAT: &str = "kivodb.gc-source-work-snapshot/1";
+const FORMAT: &str = "kivodb.gc-source-work-graph-job-snapshot/1";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,14 +25,18 @@ pub(super) struct Snapshot {
     pub fence: String,
     pub revision: GcRevision,
     pub limits: AnalyticsFormatLimits,
-    #[serde(deserialize_with = "required_work")]
+    #[serde(deserialize_with = "required_root")]
     pub work: Option<Root>,
-    #[serde(deserialize_with = "required_work")]
+    #[serde(deserialize_with = "required_root")]
     pub source: Option<Root>,
+    #[serde(deserialize_with = "required_root")]
+    pub graph: Option<Root>,
+    #[serde(deserialize_with = "required_root")]
+    pub graph_job: Option<Root>,
 }
 
 // An explicit null denotes an empty tree. A missing field is corruption.
-fn required_work<'de, D: serde::Deserializer<'de>>(
+fn required_root<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Root>, D::Error> {
     Option::<Root>::deserialize(deserializer)
@@ -157,6 +161,8 @@ impl Snapshot {
             limits,
             work,
             source: None,
+            graph: None,
+            graph_job: None,
         }
     }
 
@@ -168,6 +174,14 @@ impl Snapshot {
         self.index_tree(DirectoryKind::GcSource)
     }
 
+    pub fn graph_tree(&self) -> Result<Tree, EngineError> {
+        self.index_tree(DirectoryKind::GcGraph)
+    }
+
+    pub fn graph_job_tree(&self) -> Result<Tree, EngineError> {
+        self.index_tree(DirectoryKind::GcGraphJob)
+    }
+
     fn index_tree(&self, directory: DirectoryKind) -> Result<Tree, EngineError> {
         if self.database.is_empty()
             || self.database.len() > 256
@@ -177,10 +191,12 @@ impl Snapshot {
             return Err(checkpoint::corrupt("GC snapshot identity"));
         }
         self.limits.validate().map_err(checkpoint::corrupt)?;
-        let root = if directory == DirectoryKind::GcWork {
-            &self.work
-        } else {
-            &self.source
+        let root = match directory {
+            DirectoryKind::GcWork => &self.work,
+            DirectoryKind::GcSource => &self.source,
+            DirectoryKind::GcGraph => &self.graph,
+            DirectoryKind::GcGraphJob => &self.graph_job,
+            _ => return Err(checkpoint::corrupt("non-GC snapshot index")),
         };
         match root {
             None => Tree::empty(
@@ -204,6 +220,8 @@ impl Snapshot {
     pub fn encode(&self, config: &GcPersistenceConfig) -> Result<Vec<u8>, EngineError> {
         self.tree()?;
         self.source_tree()?;
+        self.graph_tree()?;
+        self.graph_job_tree()?;
         let bytes = persistence::encode(self, config.snapshot_bytes).map_err(metadata_error)?;
         Ok(bytes.as_slice().to_vec())
     }
@@ -224,6 +242,8 @@ impl Snapshot {
             persistence::decode(bytes.as_slice(), config.snapshot_bytes).map_err(metadata_error)?;
         snapshot.tree()?;
         snapshot.source_tree()?;
+        snapshot.graph_tree()?;
+        snapshot.graph_job_tree()?;
         Ok(snapshot)
     }
 }
@@ -250,6 +270,20 @@ pub(super) fn index_binding(
             level,
             "gc-source",
             b"kivodb.gc-source-history-key/1",
+        )),
+        DirectoryKind::GcGraph => Ok(gc_binding(
+            database,
+            directory,
+            level,
+            "gc-graph",
+            b"kivodb.gc-graph-object-version-edge-key/1",
+        )),
+        DirectoryKind::GcGraphJob => Ok(gc_binding(
+            database,
+            directory,
+            level,
+            "gc-graph-job",
+            b"kivodb.gc-graph-job-transition-ordinal-key/1",
         )),
         _ => Err(checkpoint::corrupt("non-GC snapshot index")),
     }

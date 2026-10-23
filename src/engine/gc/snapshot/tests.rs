@@ -14,11 +14,17 @@ use crate::object_store::{
     ReadTarget, VerifiedBytes, WriteCondition,
 };
 use crate::resources::Ledger;
+use crate::storage::analytics::page::gc_graph::{
+    Coverage, EdgeOrdinal, GraphRecord, GraphValue, Node,
+};
+use crate::storage::analytics::page::gc_graph_job::{
+    ChunkSequence, GraphJobRecord, JobOrdinal, JobPhase, TransitionId,
+};
 use crate::storage::analytics::page::gc_work::{WorkRecord, WorkSource, WorkState};
 use crate::storage::analytics::page::{LeafEntry, LeafValue};
 use crate::storage::analytics::read::ReadCancellation;
 use crate::storage::analytics::tree::scheduler::{PageRequest, PageSource};
-use crate::storage::analytics::tree::{BuildError, Expectation, Mutation, PageSet};
+use crate::storage::analytics::tree::{BuildError, Expectation, Link, Mutation, PageSet};
 
 struct Store {
     objects: Mutex<HashMap<ObjectKey, Object>>,
@@ -203,6 +209,13 @@ impl Fixture {
         .with_reference_bound(crate::storage::analytics::ReferenceBound::new(32).unwrap())
     }
 
+    fn empty_graph_jobs(&self) -> Candidate {
+        empty_graph_job("database", self.tree().limits().clone())
+            .unwrap()
+            .apply(&[], &PageSet::default(), 64 << 20)
+            .unwrap()
+    }
+
     fn prepare(
         &self,
         tree: &Tree,
@@ -217,7 +230,12 @@ impl Fixture {
             parent,
             "owner".into(),
             Candidates {
+                graph_job: self.empty_graph_jobs(),
                 work: candidate,
+                graph: empty_graph("database", tree.limits().clone())
+                    .unwrap()
+                    .apply(&[], &PageSet::default(), 64 << 20)
+                    .unwrap(),
                 source: empty_source("database", tree.limits().clone())
                     .unwrap()
                     .apply(&[], &PageSet::default(), 64 << 20)
@@ -244,6 +262,49 @@ impl Fixture {
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(20)
 }
+
+#[test]
+fn gc_snapshot_requires_explicit_indexes_and_rejects_old_formats() {
+    let config = GcPersistenceConfig::default();
+    let snapshot = format::Snapshot::new(
+        "database".into(),
+        "owner".into(),
+        GcRevision::next(None).unwrap(),
+        AnalyticsFormatLimits::correctness_profile(),
+        None,
+    );
+    let document: serde_json::Value =
+        serde_json::from_slice(&snapshot.encode(&config).unwrap()).unwrap();
+    for field in ["work", "source", "graph", "graph_job"] {
+        assert!(
+            document.get(field).is_some(),
+            "{field} must be explicit even when empty"
+        );
+        let mut missing = document.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        let bytes =
+            ObjectBytes::new(serde_json::to_vec(&missing).unwrap(), config.snapshot_bytes).unwrap();
+        assert!(matches!(
+            format::Snapshot::decode(&bytes, &config),
+            Err(EngineError::Corruption { .. })
+        ));
+    }
+    for old_format in [
+        "kivodb.gc-work-snapshot/1",
+        "kivodb.gc-source-work-snapshot/1",
+        "kivodb.gc-source-work-graph-snapshot/1",
+    ] {
+        let mut old = document.clone();
+        old["format"] = serde_json::json!(old_format);
+        let bytes =
+            ObjectBytes::new(serde_json::to_vec(&old).unwrap(), config.snapshot_bytes).unwrap();
+        assert!(matches!(
+            format::Snapshot::decode(&bytes, &config),
+            Err(EngineError::Unsupported { .. })
+        ));
+    }
+}
+
 fn changes(count: usize) -> Vec<Mutation> {
     (0..count)
         .map(|index| {
@@ -397,36 +458,94 @@ async fn gc_snapshot_upload_faults_keep_identity_and_publish_last() {
 }
 
 #[tokio::test]
-async fn gc_snapshot_cancelled_observer_joins_original_snapshot_upload() {
-    let fixture = Fixture::new();
-    fixture.store.block.store(2, Ordering::SeqCst);
-    let mut commit = fixture.prepare(&fixture.tree(), &PageSet::default(), &changes(2), None);
-    {
-        let pending = commit.finish(deadline());
-        tokio::pin!(pending);
-        tokio::select! {
-            result = &mut pending => panic!("blocked upload returned {:?}", result.err()),
-            permit = fixture.store.entered.acquire() => permit.unwrap().forget(),
-        }
-    }
-    assert!(fixture.ledger.used("file temporary") > 0);
-    fixture.store.release.add_permits(1);
-    let recovered = commit.finish(deadline()).await.unwrap();
-    assert_eq!(
-        fixture
-            .store
-            .objects
-            .lock()
+async fn gc_snapshot_cancelled_observer_joins_original_dependency_uploads() {
+    for blocked_phase in [1, 2, 4] {
+        let fixture = Fixture::new();
+        let tree = fixture.tree();
+        let graph = empty_graph("database", tree.limits().clone())
             .unwrap()
-            .keys()
-            .filter(|key| phase(key) == 2)
-            .count(),
-        1
-    );
-    assert_eq!(recovered.current().revision().value(), 1);
-    drop((commit, recovered));
-    fixture.writer.close().await.unwrap();
-    assert_eq!(fixture.ledger.used("file temporary"), 0);
+            .apply(&graph_changes(2), &PageSet::default(), 64 << 20)
+            .unwrap();
+        let mut commit = fixture.prepare(&tree, &PageSet::default(), &changes(2), None);
+        commit.graph = IndexCommit::new(graph).unwrap();
+        commit
+            .work
+            .finish(&fixture.writer, deadline())
+            .await
+            .unwrap();
+        commit
+            .source
+            .finish(&fixture.writer, deadline())
+            .await
+            .unwrap();
+        let job_record = graph_job_record(0);
+        let job = empty_graph_job("database", tree.limits().clone())
+            .unwrap()
+            .apply(
+                &[Mutation {
+                    key: job_record.key(),
+                    expected: Expectation::Absent,
+                    value: Some(LeafValue::GcGraphJob(Arc::new(job_record))),
+                }],
+                &PageSet::default(),
+                64 << 20,
+            )
+            .unwrap();
+        commit.graph_job = IndexCommit::new(job).unwrap();
+        if blocked_phase == 4 {
+            commit
+                .graph
+                .finish(&fixture.writer, deadline())
+                .await
+                .unwrap();
+        }
+        fixture.store.block.store(
+            if blocked_phase == 4 { 1 } else { blocked_phase },
+            Ordering::SeqCst,
+        );
+        {
+            let pending = commit.finish(deadline());
+            tokio::pin!(pending);
+            tokio::select! {
+                result = &mut pending => panic!("blocked upload returned {:?}", result.err()),
+                permit = fixture.store.entered.acquire() => permit.unwrap().forget(),
+            }
+        }
+        assert!(fixture.ledger.used("file temporary") > 0);
+        assert!(
+            !fixture
+                .store
+                .objects
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|key| phase(key) == 3)
+        );
+        fixture.store.release.add_permits(1);
+        let recovered = commit.finish(deadline()).await.unwrap();
+        assert_eq!(
+            fixture
+                .store
+                .objects
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|key| phase(key) == 2)
+                .count(),
+            1
+        );
+        assert_eq!(recovered.current().revision().value(), 1);
+        let reader = recovered
+            .reader(fixture.writer.clone(), GcPersistenceConfig::default())
+            .unwrap();
+        assert_eq!(loaded_tree(recovered.graph(), &reader).await.0.len(), 3);
+        assert_eq!(loaded_tree(recovered.graph_job(), &reader).await.0.len(), 1);
+        reader.close().await.unwrap();
+        drop((commit, recovered, reader));
+        fixture.writer.close().await.unwrap();
+        assert_eq!(fixture.ledger.used("file temporary"), 0);
+        assert_eq!(fixture.ledger.used("file metadata"), 0);
+    }
 }
 
 #[tokio::test]
@@ -519,7 +638,7 @@ async fn gc_snapshot_recovery_rejects_missing_or_corrupt_dependencies() {
         .lock()
         .unwrap()
         .insert(snapshot_key, original.clone());
-    for field in ["work", "source"] {
+    for field in ["work", "source", "graph", "graph_job"] {
         let mut missing: serde_json::Value =
             serde_json::from_slice(original.bytes.as_slice()).unwrap();
         missing.as_object_mut().unwrap().remove(field);
@@ -620,9 +739,470 @@ async fn loaded_tree(tree: &Tree, reader: &reader::PageReader<Store>) -> (Vec<Le
     }
 }
 
+fn graph_changes(edges: u64) -> Vec<Mutation> {
+    let parent = ObjectIdentity {
+        key: ObjectKey::new("rust-analytics-1/checkpoint/graph-root").unwrap(),
+        version: ObjectVersion("v".repeat(4096)),
+        length: 100,
+        sha256: [3; 32],
+    };
+    let mut records = vec![GraphRecord {
+        object: parent.clone(),
+        value: GraphValue::Node(Node {
+            incoming: 0,
+            roots: 1,
+            coverage: Coverage::Complete { edges },
+        }),
+    }];
+    records.extend((0..edges).map(|ordinal| GraphRecord {
+        object: parent.clone(),
+        value: GraphValue::Edge {
+            ordinal: EdgeOrdinal(ordinal),
+            child: ObjectIdentity {
+                key: ObjectKey::new(format!("rust-analytics-1/pack/child-{ordinal:06}")).unwrap(),
+                version: ObjectVersion("child-version".into()),
+                length: ordinal + 1,
+                sha256: [5; 32],
+            },
+        },
+    }));
+    records
+        .into_iter()
+        .map(|record| Mutation {
+            key: record.key().unwrap(),
+            expected: Expectation::Absent,
+            value: Some(LeafValue::GcGraph(Arc::new(record))),
+        })
+        .collect()
+}
+
+fn graph_job_record(job: u64) -> GraphJobRecord {
+    let root = ObjectIdentity {
+        key: ObjectKey::new("rust-analytics-1/checkpoint/graph-root").unwrap(),
+        version: ObjectVersion("v".repeat(4096)),
+        length: 100,
+        sha256: [3; 32],
+    };
+    GraphJobRecord {
+        transition: TransitionId::new("root-transition".into()).unwrap(),
+        job: JobOrdinal(job),
+        phase: JobPhase::Add,
+        root: root.clone(),
+        retained_root: None,
+        object: root,
+        next_edge: EdgeOrdinal(0),
+        applied_chunk: ChunkSequence(1),
+    }
+}
+
 #[tokio::test]
-async fn gc_source_and_work_publish_atomically_across_failures() {
-    for failed_phase in 1..=4 {
+async fn gc_graph_job_chunk_effect_and_marker_commit_together() {
+    let fixture = Fixture::new();
+    let tree = fixture.tree();
+    let mut node_changes = graph_changes(0);
+    let Some(LeafValue::GcGraph(record)) = &mut node_changes[0].value else {
+        unreachable!()
+    };
+    let GraphValue::Node(node) = &mut Arc::make_mut(record).value else {
+        unreachable!()
+    };
+    node.roots = 0;
+    let mut pending = graph_job_record(0);
+    pending.applied_chunk = ChunkSequence(0);
+    let job_change = Mutation {
+        key: pending.key(),
+        expected: Expectation::Absent,
+        value: Some(LeafValue::GcGraphJob(Arc::new(pending))),
+    };
+    let mut initial = fixture.prepare(&tree, &PageSet::default(), &[], None);
+    initial.graph = IndexCommit::new(
+        empty_graph("database", tree.limits().clone())
+            .unwrap()
+            .apply(&node_changes, &PageSet::default(), 64 << 20)
+            .unwrap(),
+    )
+    .unwrap();
+    initial.graph_job = IndexCommit::new(
+        empty_graph_job("database", tree.limits().clone())
+            .unwrap()
+            .apply(&[job_change], &PageSet::default(), 64 << 20)
+            .unwrap(),
+    )
+    .unwrap();
+    initial.finish(deadline()).await.unwrap();
+    drop(initial);
+    let old = fixture.reopen().await;
+    let reader = old
+        .reader(fixture.writer.clone(), GcPersistenceConfig::default())
+        .unwrap();
+    let (old_graph, graph_pages) = loaded_tree(old.graph(), &reader).await;
+    let (old_jobs, job_pages) = loaded_tree(old.graph_job(), &reader).await;
+    let mut node_value = old_graph[0].value.clone();
+    let LeafValue::GcGraph(record) = &mut node_value else {
+        unreachable!()
+    };
+    let GraphValue::Node(node) = &mut Arc::make_mut(record).value else {
+        unreachable!()
+    };
+    node.roots = 1;
+    let effect = Mutation {
+        key: old_graph[0].key.clone(),
+        expected: Expectation::Value(old_graph[0].value.clone()),
+        value: Some(node_value.clone()),
+    };
+    let marker = Mutation {
+        key: old_jobs[0].key.clone(),
+        expected: Expectation::Value(old_jobs[0].value.clone()),
+        value: Some(LeafValue::GcGraphJob(Arc::new(graph_job_record(0)))),
+    };
+    let mut commit = Commit::prepare(
+        fixture.store.clone(),
+        fixture.writer.clone(),
+        Some(old.current()),
+        "owner".into(),
+        Candidates {
+            work: old
+                .work()
+                .apply(&[], &PageSet::default(), 64 << 20)
+                .unwrap(),
+            source: old
+                .source()
+                .apply(&[], &PageSet::default(), 64 << 20)
+                .unwrap(),
+            graph: old
+                .graph()
+                .apply(&[effect], &graph_pages, 64 << 20)
+                .unwrap(),
+            graph_job: old
+                .graph_job()
+                .apply(std::slice::from_ref(&marker), &job_pages, 64 << 20)
+                .unwrap(),
+        },
+        GcPersistenceConfig::default(),
+        Arc::new(()),
+    )
+    .unwrap();
+    commit
+        .graph
+        .finish(&fixture.writer, deadline())
+        .await
+        .unwrap();
+    fixture.store.failure.store(1, Ordering::SeqCst);
+    assert!(commit.finish(deadline()).await.is_err());
+    fixture.store.failure.store(0, Ordering::SeqCst);
+    let before = fixture.reopen().await;
+    assert_eq!(loaded_tree(before.graph(), &reader).await.0, old_graph);
+    assert_eq!(loaded_tree(before.graph_job(), &reader).await.0, old_jobs);
+    fixture.store.failure.store(3, Ordering::SeqCst);
+    assert!(
+        commit.finish(deadline()).await.is_err(),
+        "lost CURRENT response remains unresolved"
+    );
+    fixture.store.failure.store(0, Ordering::SeqCst);
+    let published = fixture.reopen().await;
+    let (new_graph, new_graph_pages) = loaded_tree(published.graph(), &reader).await;
+    let (new_jobs, new_job_pages) = loaded_tree(published.graph_job(), &reader).await;
+    assert_eq!(new_graph[0].value, node_value);
+    assert_eq!(Some(&new_jobs[0].value), marker.value.as_ref());
+    let resolved = commit.finish(deadline()).await.unwrap();
+    assert_eq!(
+        resolved.current().snapshot(),
+        published.current().snapshot()
+    );
+    assert_eq!(
+        resolved.current().revision().value(),
+        old.current().revision().value() + 1
+    );
+    // A repeated conditional marker update cannot publish another graph effect.
+    let replay = published
+        .graph_job()
+        .apply(&[marker], &new_job_pages, 64 << 20)
+        .unwrap();
+    assert_eq!(replay.mismatches.len(), 1);
+    assert!(matches!(
+        Commit::prepare(
+            fixture.store.clone(),
+            fixture.writer.clone(),
+            Some(published.current()),
+            "owner".into(),
+            Candidates {
+                work: published
+                    .work()
+                    .apply(&[], &PageSet::default(), 64 << 20)
+                    .unwrap(),
+                source: published
+                    .source()
+                    .apply(&[], &PageSet::default(), 64 << 20)
+                    .unwrap(),
+                graph: published
+                    .graph()
+                    .apply(&[], &new_graph_pages, 64 << 20)
+                    .unwrap(),
+                graph_job: replay,
+            },
+            GcPersistenceConfig::default(),
+            Arc::new(())
+        ),
+        Err(EngineError::Corruption { .. })
+    ));
+    assert_eq!(
+        fixture.reopen().await.current().revision(),
+        published.current().revision()
+    );
+    reader.close().await.unwrap();
+    drop((
+        commit,
+        old,
+        before,
+        published,
+        resolved,
+        reader,
+        graph_pages,
+        job_pages,
+        new_graph_pages,
+        new_job_pages,
+    ));
+    fixture.writer.close().await.unwrap();
+    assert_eq!(fixture.ledger.used("file metadata"), 0);
+    assert_eq!(fixture.ledger.used("file temporary"), 0);
+}
+
+#[tokio::test]
+async fn gc_graph_job_multilevel_reopen_removal_and_old_root_retention() {
+    let fixture = Fixture::new();
+    let mutations: Vec<_> = (0..160)
+        .map(|ordinal| {
+            let record = graph_job_record(ordinal);
+            Mutation {
+                key: record.key(),
+                expected: Expectation::Absent,
+                value: Some(LeafValue::GcGraphJob(Arc::new(record))),
+            }
+        })
+        .collect();
+    let graph_job = empty_graph_job("database", fixture.tree().limits().clone())
+        .unwrap()
+        .apply(&mutations, &PageSet::default(), 64 << 20)
+        .unwrap();
+    assert!(graph_job.tree.binding().level > 0);
+    let mut commit = fixture.prepare(&fixture.tree(), &PageSet::default(), &[], None);
+    commit.graph_job = IndexCommit::new(graph_job).unwrap();
+    commit.finish(deadline()).await.unwrap();
+    drop(commit);
+    let old = fixture.reopen().await;
+    let reader = old
+        .reader(fixture.writer.clone(), GcPersistenceConfig::default())
+        .unwrap();
+    let (rows, pages) = loaded_tree(old.graph_job(), &reader).await;
+    assert_eq!(rows.len(), mutations.len());
+    for (row, mutation) in rows.iter().zip(&mutations) {
+        assert_eq!(row.key, mutation.key);
+        assert_eq!(Some(&row.value), mutation.value.as_ref());
+    }
+    let removals: Vec<_> = rows
+        .iter()
+        .map(|row| Mutation {
+            key: row.key.clone(),
+            expected: Expectation::Value(row.value.clone()),
+            value: None,
+        })
+        .collect();
+    let graph_job = old.graph_job().apply(&removals, &pages, 64 << 20).unwrap();
+    let mut cleanup = Commit::prepare(
+        fixture.store.clone(),
+        fixture.writer.clone(),
+        Some(old.current()),
+        "owner".into(),
+        Candidates {
+            work: old
+                .work()
+                .apply(&[], &PageSet::default(), 64 << 20)
+                .unwrap(),
+            source: old
+                .source()
+                .apply(&[], &PageSet::default(), 64 << 20)
+                .unwrap(),
+            graph: old
+                .graph()
+                .apply(&[], &PageSet::default(), 64 << 20)
+                .unwrap(),
+            graph_job,
+        },
+        GcPersistenceConfig::default(),
+        Arc::new(()),
+    )
+    .unwrap();
+    cleanup.finish(deadline()).await.unwrap();
+    drop(cleanup);
+    let latest = fixture.reopen().await;
+    assert!(latest.graph_job().root().is_none());
+    assert_eq!(loaded_tree(old.graph_job(), &reader).await.0, rows);
+    assert!(
+        fixture
+            .store
+            .objects
+            .lock()
+            .unwrap()
+            .keys()
+            .all(|key| key.as_str().starts_with("rust-analytics-1/gc/"))
+    );
+    reader.close().await.unwrap();
+    drop((old, latest, pages, reader));
+    fixture.writer.close().await.unwrap();
+    assert_eq!(fixture.ledger.used("file metadata"), 0);
+    assert_eq!(fixture.ledger.used("file temporary"), 0);
+}
+
+#[tokio::test]
+async fn gc_graph_commit_rejects_wrong_binding_and_failed_expectations() {
+    let fixture = Fixture::new();
+    let work = fixture.tree();
+    for case in 0..3 {
+        let graph = match case {
+            0 => empty_source("database", work.limits().clone())
+                .unwrap()
+                .apply(&[], &PageSet::default(), 64 << 20)
+                .unwrap(),
+            1 => empty_graph("other-database", work.limits().clone())
+                .unwrap()
+                .apply(&[], &PageSet::default(), 64 << 20)
+                .unwrap(),
+            2 => {
+                let mut change = graph_changes(0).remove(0);
+                change.expected = Expectation::Value(change.value.clone().unwrap());
+                empty_graph("database", work.limits().clone())
+                    .unwrap()
+                    .apply(&[change], &PageSet::default(), 64 << 20)
+                    .unwrap()
+            }
+            _ => unreachable!(),
+        };
+        assert!(matches!(
+            Commit::prepare(
+                fixture.store.clone(),
+                fixture.writer.clone(),
+                None,
+                "owner".into(),
+                Candidates {
+                    graph_job: fixture.empty_graph_jobs(),
+                    work: work.apply(&[], &PageSet::default(), 64 << 20).unwrap(),
+                    source: empty_source("database", work.limits().clone())
+                        .unwrap()
+                        .apply(&[], &PageSet::default(), 64 << 20)
+                        .unwrap(),
+                    graph,
+                },
+                GcPersistenceConfig::default(),
+                Arc::new(()),
+            ),
+            Err(EngineError::Corruption { .. })
+        ));
+    }
+    assert!(fixture.store.objects.lock().unwrap().is_empty());
+    fixture.writer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn gc_graph_multilevel_reopen_update_and_old_root_retention() {
+    let fixture = Fixture::new();
+    let work_tree = fixture.tree();
+    let mutations = graph_changes(160);
+    let graph = empty_graph("database", work_tree.limits().clone())
+        .unwrap()
+        .apply(&mutations, &PageSet::default(), 64 << 20)
+        .unwrap();
+    assert!(
+        graph.tree.binding().level > 0,
+        "edges must span multiple pages"
+    );
+    let mut commit = Commit::prepare(
+        fixture.store.clone(),
+        fixture.writer.clone(),
+        None,
+        "owner".into(),
+        Candidates {
+            graph_job: fixture.empty_graph_jobs(),
+            work: work_tree.apply(&[], &PageSet::default(), 64 << 20).unwrap(),
+            source: empty_source("database", work_tree.limits().clone())
+                .unwrap()
+                .apply(&[], &PageSet::default(), 64 << 20)
+                .unwrap(),
+            graph,
+        },
+        GcPersistenceConfig::default(),
+        Arc::new(()),
+    )
+    .unwrap();
+    commit.finish(deadline()).await.unwrap();
+    drop(commit);
+    let old = fixture.reopen().await;
+    let reader = old
+        .reader(fixture.writer.clone(), GcPersistenceConfig::default())
+        .unwrap();
+    let (rows, pages) = loaded_tree(old.graph(), &reader).await;
+    assert_eq!(rows.len(), mutations.len());
+    for (row, mutation) in rows.iter().zip(&mutations) {
+        assert_eq!(row.key, mutation.key);
+        assert_eq!(Some(&row.value), mutation.value.as_ref());
+    }
+    let removals: Vec<_> = rows
+        .iter()
+        .map(|row| Mutation {
+            key: row.key.clone(),
+            expected: Expectation::Value(row.value.clone()),
+            value: None,
+        })
+        .collect();
+    let graph = old.graph().apply(&removals, &pages, 64 << 20).unwrap();
+    let mut cleanup = Commit::prepare(
+        fixture.store.clone(),
+        fixture.writer.clone(),
+        Some(old.current()),
+        "owner".into(),
+        Candidates {
+            graph_job: fixture.empty_graph_jobs(),
+            work: old
+                .work()
+                .apply(&[], &PageSet::default(), 64 << 20)
+                .unwrap(),
+            source: old
+                .source()
+                .apply(&[], &PageSet::default(), 64 << 20)
+                .unwrap(),
+            graph,
+        },
+        GcPersistenceConfig::default(),
+        Arc::new(()),
+    )
+    .unwrap();
+    cleanup.finish(deadline()).await.unwrap();
+    drop(cleanup);
+    let latest = fixture.reopen().await;
+    assert!(latest.graph().root().is_none());
+    assert_eq!(
+        loaded_tree(old.graph(), &reader).await.0,
+        rows,
+        "old graph stays immutable"
+    );
+    assert!(
+        fixture
+            .store
+            .objects
+            .lock()
+            .unwrap()
+            .keys()
+            .all(|key| key.as_str().starts_with("rust-analytics-1/gc/"))
+    );
+    reader.close().await.unwrap();
+    drop((old, latest, pages, reader));
+    fixture.writer.close().await.unwrap();
+    assert_eq!(fixture.ledger.used("file metadata"), 0);
+    assert_eq!(fixture.ledger.used("file temporary"), 0);
+}
+
+#[tokio::test]
+async fn gc_indexes_publish_atomically_across_failures() {
+    for failed_phase in 1..=6 {
         let fixture = Fixture::new();
         let work_tree = fixture.tree();
         let source_tree = empty_source("database", work_tree.limits().clone()).unwrap();
@@ -640,6 +1220,21 @@ async fn gc_source_and_work_publish_atomically_across_failures() {
                 &PageSet::default(),
                 64 << 20,
             )
+            .unwrap();
+        let graph_changes = graph_changes(2);
+        let graph = empty_graph("database", work_tree.limits().clone())
+            .unwrap()
+            .apply(&graph_changes, &PageSet::default(), 64 << 20)
+            .unwrap();
+        let job_record = graph_job_record(0);
+        let job_changes = vec![Mutation {
+            key: job_record.key(),
+            expected: Expectation::Absent,
+            value: Some(LeafValue::GcGraphJob(Arc::new(job_record.clone()))),
+        }];
+        let graph_job = empty_graph_job("database", work_tree.limits().clone())
+            .unwrap()
+            .apply(&job_changes, &PageSet::default(), 64 << 20)
             .unwrap();
         let mut work_changes = changes(2);
         for (ordinal, change) in work_changes.iter_mut().enumerate() {
@@ -659,20 +1254,39 @@ async fn gc_source_and_work_publish_atomically_across_failures() {
             fixture.writer.clone(),
             Some(old.current()),
             "owner".into(),
-            Candidates { work, source },
+            Candidates {
+                graph_job,
+                work,
+                source,
+                graph,
+            },
             GcPersistenceConfig::default(),
             Arc::new(()),
         )
         .unwrap();
-        if failed_phase == 4 {
+        if failed_phase >= 4 {
             commit
                 .work
                 .finish(&fixture.writer, deadline())
                 .await
                 .unwrap();
         }
+        if failed_phase >= 5 {
+            commit
+                .source
+                .finish(&fixture.writer, deadline())
+                .await
+                .unwrap();
+        }
+        if failed_phase == 6 {
+            commit
+                .graph
+                .finish(&fixture.writer, deadline())
+                .await
+                .unwrap();
+        }
         fixture.store.failure.store(
-            if failed_phase == 4 { 1 } else { failed_phase },
+            if failed_phase >= 4 { 1 } else { failed_phase },
             Ordering::SeqCst,
         );
         assert!(commit.finish(deadline()).await.is_err());
@@ -683,15 +1297,22 @@ async fn gc_source_and_work_publish_atomically_across_failures() {
             .unwrap();
         let work_rows = loaded_tree(observed.work(), &reader).await.0;
         let source_rows = loaded_tree(observed.source(), &reader).await.0;
+        let graph_rows = loaded_tree(observed.graph(), &reader).await.0;
+        let job_rows = loaded_tree(observed.graph_job(), &reader).await.0;
         if failed_phase != 3 {
             assert!(
-                work_rows.is_empty() && source_rows.is_empty(),
-                "unconfirmed dependency cannot advance either index"
+                work_rows.is_empty()
+                    && source_rows.is_empty()
+                    && graph_rows.is_empty()
+                    && job_rows.is_empty(),
+                "unconfirmed dependency cannot advance any index"
             );
             assert_eq!(observed.current().revision(), old.current().revision());
         } else {
             assert_eq!(work_rows.len(), 2);
             assert_eq!(source_rows.len(), 1);
+            assert_eq!(graph_rows.len(), graph_changes.len());
+            assert_eq!(job_rows.len(), 1);
         }
         let confirmed = commit.finish(deadline()).await.unwrap();
         drop(commit);
@@ -708,7 +1329,16 @@ async fn gc_source_and_work_publish_atomically_across_failures() {
         let (work_rows, work_pages) = loaded_tree(reopened.work(), &reader).await;
         assert_eq!(work_rows.len(), 2);
         assert!(old.work().root().is_none() && old.source().root().is_none());
-        // A work-only update must carry the unchanged source root explicitly.
+        let (graph_rows, graph_pages) = loaded_tree(reopened.graph(), &reader).await;
+        for (row, change) in graph_rows.iter().zip(&graph_changes) {
+            assert_eq!(Some(&row.value), change.value.as_ref());
+        }
+        let (job_rows, job_pages) = loaded_tree(reopened.graph_job(), &reader).await;
+        assert_eq!(
+            job_rows[0].value,
+            LeafValue::GcGraphJob(Arc::new(job_record))
+        );
+        // A work-only update must carry all unchanged roots explicitly.
         let work = reopened
             .work()
             .apply(
@@ -725,12 +1355,22 @@ async fn gc_source_and_work_publish_atomically_across_failures() {
             .source()
             .apply(&[], &source_pages, 64 << 20)
             .unwrap();
+        let graph = reopened.graph().apply(&[], &graph_pages, 64 << 20).unwrap();
+        let graph_job = reopened
+            .graph_job()
+            .apply(&[], &job_pages, 64 << 20)
+            .unwrap();
         let mut completion = Commit::prepare(
             fixture.store.clone(),
             fixture.writer.clone(),
             Some(reopened.current()),
             "owner".into(),
-            Candidates { work, source },
+            Candidates {
+                graph_job,
+                work,
+                source,
+                graph,
+            },
             GcPersistenceConfig::default(),
             Arc::new(()),
         )
@@ -747,6 +1387,48 @@ async fn gc_source_and_work_publish_atomically_across_failures() {
             panic!("source root must be remote")
         };
         assert_eq!(completed_root, reference);
+        let Link::Remote(graph_root) = completed.graph().root().unwrap() else {
+            panic!("graph root must be remote")
+        };
+        let Link::Remote(old_graph_root) = reopened.graph().root().unwrap() else {
+            panic!("graph root must be remote")
+        };
+        assert_eq!(graph_root, old_graph_root);
+        let Link::Remote(job_root) = completed.graph_job().root().unwrap() else {
+            panic!("remote job root")
+        };
+        let Link::Remote(old_job_root) = reopened.graph_job().root().unwrap() else {
+            panic!("remote job root")
+        };
+        assert_eq!(job_root, old_job_root);
+        assert!(
+            reader
+                .load(PageRequest {
+                    references: vec![job_root.clone()],
+                    binding: reopened.graph().binding().clone(),
+                    decoded_bytes: job_root.decoded_bytes(),
+                    deadline: deadline(),
+                    cancellation: ReadCancellation::default(),
+                    lease: Arc::new(()),
+                })
+                .await
+                .is_err(),
+            "graph reader must reject a graph job pack"
+        );
+        assert!(
+            reader
+                .load(PageRequest {
+                    references: vec![graph_root.clone()],
+                    binding: reopened.source().binding().clone(),
+                    decoded_bytes: graph_root.decoded_bytes(),
+                    deadline: deadline(),
+                    cancellation: ReadCancellation::default(),
+                    lease: Arc::new(()),
+                })
+                .await
+                .is_err(),
+            "a source request cannot load a graph pack"
+        );
         assert_eq!(loaded_tree(completed.work(), &reader).await.0.len(), 1);
 
         assert!(
@@ -774,6 +1456,8 @@ async fn gc_source_and_work_publish_atomically_across_failures() {
             reader,
             source_pages,
             work_pages,
+            graph_pages,
+            job_pages,
         ));
         fixture.writer.close().await.unwrap();
         assert_eq!(fixture.ledger.used("file metadata"), 0);
@@ -811,7 +1495,15 @@ async fn gc_source_multilevel_cold_reopen_uses_dedicated_packs() {
         fixture.writer.clone(),
         None,
         "owner".into(),
-        Candidates { work, source },
+        Candidates {
+            graph_job: fixture.empty_graph_jobs(),
+            work,
+            source,
+            graph: empty_graph("database", work_tree.limits().clone())
+                .unwrap()
+                .apply(&[], &PageSet::default(), 64 << 20)
+                .unwrap(),
+        },
         GcPersistenceConfig::default(),
         Arc::new(()),
     )

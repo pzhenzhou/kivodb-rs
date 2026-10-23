@@ -1258,6 +1258,12 @@ fn gc_work_snapshot_s3_publish_reopen_and_complete() {
     use kivodb::common::identity::LogIdentity;
     use kivodb::gc::snapshot::{self, Commit};
     use kivodb::storage::analytics::page::LeafValue;
+    use kivodb::storage::analytics::page::gc_graph::{
+        Coverage, EdgeOrdinal, GraphRecord, GraphValue, Node,
+    };
+    use kivodb::storage::analytics::page::gc_graph_job::{
+        ChunkSequence, GraphJobRecord, JobOrdinal, JobPhase, TransitionId,
+    };
     use kivodb::storage::analytics::page::gc_source::{SourceRecord, Traversal};
     use kivodb::storage::analytics::page::gc_work::{
         CandidateOrdinal, WorkRecord, WorkSource, WorkState,
@@ -1319,6 +1325,28 @@ fn gc_work_snapshot_s3_publish_reopen_and_complete() {
         };
         let source_key = source_record.key().unwrap();
         let source_value = LeafValue::GcSource(Arc::new(source_record));
+        let graph_record = GraphRecord {
+            object: object.clone(),
+            value: GraphValue::Node(Node {
+                incoming: 0,
+                roots: 0,
+                coverage: Coverage::Complete { edges: 0 },
+            }),
+        };
+        let job_record = GraphJobRecord {
+            transition: TransitionId::new("s3-root-transition".into()).unwrap(),
+            job: JobOrdinal(0),
+            phase: JobPhase::Remove,
+            root: object.clone(),
+            retained_root: None,
+            object: object.clone(),
+            next_edge: EdgeOrdinal(0),
+            applied_chunk: ChunkSequence(1),
+        };
+        let job_key = job_record.key();
+        let job_value = LeafValue::GcGraphJob(Arc::new(job_record));
+        let graph_key = graph_record.key().unwrap();
+        let graph_value = LeafValue::GcGraph(Arc::new(graph_record));
         let work = LeafValue::GcWork(Arc::new(WorkRecord {
             object: ListedObject {
                 key: object.key.clone(),
@@ -1355,6 +1383,36 @@ fn gc_work_snapshot_s3_publish_reopen_and_complete() {
             None,
             "owner".into(),
             snapshot::Candidates {
+                graph_job: snapshot::empty_graph_job(
+                    "gc-fixture",
+                    AnalyticsFormatLimits::correctness_profile(),
+                )
+                .unwrap()
+                .apply(
+                    &[Mutation {
+                        key: job_key.clone(),
+                        expected: Expectation::Absent,
+                        value: Some(job_value.clone()),
+                    }],
+                    &PageSet::default(),
+                    16 << 20,
+                )
+                .unwrap(),
+                graph: snapshot::empty_graph(
+                    "gc-fixture",
+                    AnalyticsFormatLimits::correctness_profile(),
+                )
+                .unwrap()
+                .apply(
+                    &[Mutation {
+                        key: graph_key.clone(),
+                        expected: Expectation::Absent,
+                        value: Some(graph_value.clone()),
+                    }],
+                    &PageSet::default(),
+                    16 << 20,
+                )
+                .unwrap(),
                 work: candidate,
                 source: snapshot::empty_source(
                     "gc-fixture",
@@ -1420,30 +1478,37 @@ fn gc_work_snapshot_s3_publish_reopen_and_complete() {
                 Err(error) => panic!("GC cold read failed: {error}"),
             }
         }
-        loop {
-            match recovered.source().lookup(&source_key, &pages) {
-                Ok(value) => {
-                    assert_eq!(value, Some(source_value.clone()));
-                    break;
-                }
-                Err(BuildError::NeedPages(references)) => {
-                    let decoded_bytes = references.iter().map(|page| page.decoded_bytes()).sum();
-                    for page in reader
-                        .load(PageRequest {
-                            references,
-                            binding: recovered.source().binding().clone(),
-                            decoded_bytes,
-                            deadline: deadline(),
-                            cancellation: ReadCancellation::default(),
-                            lease: Arc::new(()),
-                        })
-                        .await
-                        .unwrap()
-                    {
-                        pages.insert(page);
+        for (index, key, expected) in [
+            (recovered.source(), &source_key, &source_value),
+            (recovered.graph(), &graph_key, &graph_value),
+            (recovered.graph_job(), &job_key, &job_value),
+        ] {
+            loop {
+                match index.lookup(key, &pages) {
+                    Ok(value) => {
+                        assert_eq!(value, Some(expected.clone()));
+                        break;
                     }
+                    Err(BuildError::NeedPages(references)) => {
+                        let decoded_bytes =
+                            references.iter().map(|page| page.decoded_bytes()).sum();
+                        for page in reader
+                            .load(PageRequest {
+                                references,
+                                binding: index.binding().clone(),
+                                decoded_bytes,
+                                deadline: deadline(),
+                                cancellation: ReadCancellation::default(),
+                                lease: Arc::new(()),
+                            })
+                            .await
+                            .unwrap()
+                        {
+                            pages.insert(page);
+                        }
+                    }
+                    Err(error) => panic!("GC index cold read: {error}"),
                 }
-                Err(error) => panic!("GC source cold read: {error}"),
             }
         }
         let candidate = recovered
@@ -1464,6 +1529,8 @@ fn gc_work_snapshot_s3_publish_reopen_and_complete() {
             Some(recovered.current()),
             "owner".into(),
             snapshot::Candidates {
+                graph_job: recovered.graph_job().apply(&[], &pages, 16 << 20).unwrap(),
+                graph: recovered.graph().apply(&[], &pages, 16 << 20).unwrap(),
                 work: candidate,
                 source: recovered.source().apply(&[], &pages, 16 << 20).unwrap(),
             },

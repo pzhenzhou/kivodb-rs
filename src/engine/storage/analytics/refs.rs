@@ -46,7 +46,10 @@ impl ReferenceBound {
     pub(crate) fn for_directory(mut self, directory: super::DirectoryKind) -> Self {
         self.key_bytes = if matches!(
             directory,
-            super::DirectoryKind::GcWork | super::DirectoryKind::GcSource
+            super::DirectoryKind::GcWork
+                | super::DirectoryKind::GcSource
+                | super::DirectoryKind::GcGraph
+                | super::DirectoryKind::GcGraphJob
         ) {
             GC_PACK_KEY_BYTES
         } else {

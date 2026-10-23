@@ -128,7 +128,10 @@ impl PackProposal {
     ) -> Result<PackedCandidate, EngineError> {
         let prefix = if matches!(
             self.candidate.tree.binding().directory,
-            DirectoryKind::GcWork | DirectoryKind::GcSource
+            DirectoryKind::GcWork
+                | DirectoryKind::GcSource
+                | DirectoryKind::GcGraph
+                | DirectoryKind::GcGraphJob
         ) {
             GC_PACK_KEY_PREFIX
         } else {
