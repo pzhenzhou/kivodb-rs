@@ -1,8 +1,9 @@
 //! Local proposal ownership and dependency-ordered analytics object construction.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::time::Instant;
 
 use super::super::{LocalReady, Utilization, bound, corrupt};
@@ -10,13 +11,94 @@ use super::{format_error, schedule_error};
 use crate::api::{EngineError, RevisionToken};
 use crate::common::config::CheckpointConfig;
 use crate::index::base::{DeletionSource, DirectorySnapshot};
-use crate::object_store::{ObjectIdentity, ObjectKey};
+use crate::object_store::{ObjectIdentity, ObjectKey, ObjectVersion};
+use crate::resources::Lease;
 use crate::storage::analytics::file_write::{DataObjects, EncodedFile, FileWriter};
 use crate::storage::analytics::page::{FileKey, LeafValue, PrimaryValue};
 use crate::storage::analytics::tree::scheduler::Scheduler;
-use crate::storage::analytics::tree::{Mutation, Tree};
+use crate::storage::analytics::tree::{Expectation, Mutation, Tree};
 use crate::storage::analytics::*;
 use crate::write::{ReadView, WriteTable};
+
+/// Per-generation hints only. Published reachability remains the GC authority.
+struct RetirementCandidates {
+    objects: Vec<ObjectIdentity>,
+    leases: Vec<Arc<Lease>>,
+    encoded: usize,
+    limit: usize,
+}
+impl RetirementCandidates {
+    fn new(limit: usize) -> Self {
+        Self {
+            objects: Vec::new(),
+            leases: Vec::new(),
+            encoded: 2,
+            limit,
+        }
+    }
+
+    fn push<S: DataObjects>(
+        &mut self,
+        writer: &FileWriter<S>,
+        reference: &ObjectRef,
+    ) -> Result<(), EngineError> {
+        let lease = writer.reserve_artifact_metadata(
+            (reference.key().len()
+                + reference.version().len()
+                + 2 * std::mem::size_of::<ObjectIdentity>()
+                + 128) as u64,
+        )?;
+        let identity = object_identity(reference)?;
+        let mut length = SerializedLength(0);
+        serde_json::to_writer(&mut length, &identity).map_err(corrupt)?;
+        let next = self
+            .encoded
+            .saturating_add(length.0 + usize::from(!self.objects.is_empty()));
+        bound(
+            "analytics manifest retirement candidates",
+            next as u64,
+            self.limit as u64,
+        )?;
+        self.encoded = next;
+        self.objects.push(identity);
+        self.leases.push(lease);
+        Ok(())
+    }
+}
+
+struct SerializedLength(usize);
+impl std::io::Write for SerializedLength {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .ok_or_else(|| std::io::Error::other("metadata length overflow"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn object_identity(reference: &ObjectRef) -> Result<ObjectIdentity, EngineError> {
+    Ok(ObjectIdentity {
+        key: ObjectKey::new(reference.key())?,
+        version: ObjectVersion(reference.version().into()),
+        length: reference.length(),
+        sha256: *reference.digest(),
+    })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachmentReference {
+    key: String,
+    version: String,
+    length: u64,
+    sha256: [u8; 32],
+    kind: String,
+}
 
 pub(crate) trait Backend: Send + Sync {
     fn compact(
@@ -37,13 +119,26 @@ pub(crate) trait Proposal: Send + Sync {
     fn physical_rewrite(&self) -> bool;
     fn view(&self) -> &Arc<ReadView>;
     fn stats(&self) -> file_write::UploadStats;
-    fn freeze(&self, deadline: Instant) -> BoxFuture<'_, Result<Frozen, EngineError>>;
+    fn freeze(
+        &self,
+        head: Arc<ReadView>,
+        deadline: Instant,
+    ) -> BoxFuture<'_, Result<Frozen, EngineError>>;
 }
 #[derive(Clone)]
 pub(crate) struct Frozen {
+    pub upload_work: Option<Arc<crate::resources::WorkLimit>>,
+    pub relocation: Option<Relocation>,
     pub snapshot: DirectorySnapshot,
     pub catalog: Option<Result<Arc<crate::checkpoint::compaction::catalog::Catalog>, EngineError>>,
     pub bytes: crate::object_store::ObjectBytes,
+}
+#[derive(Clone)]
+pub(crate) struct Relocation {
+    pub page_work: Arc<crate::resources::WorkLimit>,
+    pub mapping: Arc<crate::checkpoint::compaction::mapping::Mapping>,
+    pub outputs: Vec<FileState>,
+    pub deleted: Vec<roaring::RoaringTreemap>,
 }
 pub(crate) struct Bundle {
     pub proposal: Arc<dyn Proposal>,
@@ -110,30 +205,49 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                             ..Default::default()
                         },
                     };
+                    let proposal = Arc::new(Ready {
+                        commit_lease: Some(built.commit_lease),
+                        view,
+                        removed,
+                        mapping: Some(built.mapping),
+                        evidence: Some(evidence),
+                        id,
+                        config,
+                        writer: self.compaction_writer.clone(),
+                        scheduler: self.scheduler.clone(),
+                        table: self.table.clone(),
+                        deletions: self.deletions.clone(),
+                        state: tokio::sync::Mutex::new(FreezeState {
+                            data,
+                            artifacts: BTreeMap::new(),
+                            objects: BTreeMap::new(),
+                            packs: BTreeMap::new(),
+                            roots: BTreeMap::new(),
+                            mismatches: Vec::new(),
+                            frozen: None,
+                            page_work: None,
+                            upload_work: None,
+                            deadline: None,
+                            protection: None,
+                        }),
+                    });
+                    if let Err(error) = proposal.upload_build().await {
+                        drop(proposal);
+                        let cleanup_failure = directory
+                            .blocking(|directory| directory.cleanup())
+                            .await
+                            .err();
+                        return Err(super::super::build::Failure {
+                            error,
+                            debt: cleanup_failure.as_ref().map(|_| directory),
+                            cleanup_failure,
+                            utilization: Utilization::default(),
+                        });
+                    }
                     Ok(Bundle {
                         report,
                         directory,
-                        proposal: Arc::new(Ready {
-                            view,
-                            removed,
-                            evidence: Some(evidence),
-                            id,
-                            config,
-                            writer: self.compaction_writer.clone(),
-                            scheduler: self.scheduler.clone(),
-                            table: self.table.clone(),
-                            deletions: self.deletions.clone(),
-                            state: tokio::sync::Mutex::new(FreezeState {
-                                data,
-                                artifacts: BTreeMap::new(),
-                                objects: BTreeMap::new(),
-                                packs: BTreeMap::new(),
-                                roots: BTreeMap::new(),
-                                frozen: None,
-                                deadline: None,
-                                protection: None,
-                            }),
-                        }),
+                        proposal,
                     })
                 }
                 Err(error) => {
@@ -209,8 +323,10 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                         report,
                         directory,
                         proposal: Arc::new(Ready {
+                            commit_lease: None,
                             view,
                             removed: Vec::new(),
+                            mapping: None,
                             evidence: None,
                             id,
                             config,
@@ -224,7 +340,10 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                                 objects: BTreeMap::new(),
                                 packs: BTreeMap::new(),
                                 roots: BTreeMap::new(),
+                                mismatches: Vec::new(),
                                 frozen: None,
+                                page_work: None,
+                                upload_work: None,
                                 deadline: None,
                                 protection: None,
                             }),
@@ -251,12 +370,17 @@ struct FreezeState {
     objects: BTreeMap<String, Arc<ObjectRef>>,
     packs: BTreeMap<String, pack::PackProposal>,
     roots: BTreeMap<String, Option<Arc<PageRef>>>,
+    mismatches: Vec<crate::storage::analytics::tree::Mismatch>,
     frozen: Option<Frozen>,
     deadline: Option<Instant>,
+    page_work: Option<Arc<crate::resources::WorkLimit>>,
+    upload_work: Option<Arc<crate::resources::WorkLimit>>,
 }
 struct Ready<S: DataObjects> {
+    commit_lease: Option<Arc<crate::resources::Lease>>,
     view: Arc<ReadView>,
     removed: Vec<FileKey>,
+    mapping: Option<Arc<crate::checkpoint::compaction::mapping::Mapping>>,
     evidence: Option<crate::checkpoint::compaction::plan::Evidence>,
     id: String,
     config: CheckpointConfig,
@@ -267,6 +391,91 @@ struct Ready<S: DataObjects> {
     state: tokio::sync::Mutex<FreezeState>,
 }
 impl<S: DataObjects + 'static> Ready<S> {
+    async fn upload_build(&self) -> Result<(), EngineError> {
+        let deadline = Instant::now() + self.config.retry_round_timeout;
+        let mut state = self.state.lock().await;
+        state.protection = Some(self.table()?.protect_output(&self.id)?);
+        let mut jobs = Vec::new();
+        for file in &state.data.files {
+            jobs.push((
+                format!("data-{}", file.id),
+                ObjectKind::Data,
+                file.data.clone(),
+            ));
+            jobs.push((
+                format!("stats-{}", file.id),
+                ObjectKind::FileMetadata,
+                file.statistics.clone(),
+            ));
+            jobs.push((
+                format!("sparse-{}", file.id),
+                ObjectKind::Sparse,
+                file.sparse.clone(),
+            ));
+            for (key, artifact) in &file.blooms {
+                jobs.push((
+                    format!("bloom-{}-{key}", file.id),
+                    ObjectKind::Bloom,
+                    artifact.clone(),
+                ));
+            }
+        }
+        let mut jobs = jobs.into_iter();
+        loop {
+            self.table()?.check_compaction_enabled()?;
+            let mut uploads = FuturesUnordered::new();
+            for (name, kind, file) in jobs
+                .by_ref()
+                .take(crate::common::config::COMPACTION_UPLOADS)
+            {
+                // Each future waits for the service-owned upload ticket. Errors
+                // are collected only after every accepted upload in this group ends.
+                uploads.push(async move {
+                    async {
+                        if kind == ObjectKind::Data {
+                            let uploaded = self
+                                .writer
+                                .upload_before(file, self.key(&name)?, deadline)?
+                                .wait()
+                                .await?;
+                            Ok(vec![
+                                (
+                                    name.replacen("data-", "integrity-", 1),
+                                    uploaded.integrity.descriptor().clone(),
+                                ),
+                                (name, uploaded.data),
+                            ])
+                        } else {
+                            let object = self
+                                .writer
+                                .upload_object_before(file, self.key(&name)?, kind, deadline)?
+                                .wait()
+                                .await?;
+                            Ok::<_, EngineError>(vec![(name, object)])
+                        }
+                    }
+                    .await
+                });
+            }
+            if uploads.is_empty() {
+                break;
+            }
+            let mut failure = None;
+            while let Some(result) = uploads.next().await {
+                match result {
+                    Ok(objects) => state.objects.extend(objects),
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+            if let Some(error) = failure {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     fn table(&self) -> Result<WriteTable, EngineError> {
         Ok(WriteTable {
             inner: self.table.upgrade().ok_or(EngineError::Closed)?,
@@ -384,7 +593,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         &self,
         state: &mut FreezeState,
         name: &str,
-        tree: Tree,
+        mut tree: Tree,
         mut changes: Vec<Mutation>,
     ) -> Result<Option<Arc<PageRef>>, EngineError> {
         if let Some(root) = state.roots.get(name) {
@@ -401,6 +610,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                     .map_err(corrupt)?)
             .max(1);
             let reserved = table.reserve_index_nodes(tree.limits(), nodes)?;
+            tree.work_limit = state.page_work.clone();
             let candidate = self
                 .scheduler
                 .build(
@@ -416,6 +626,11 @@ impl<S: DataObjects + 'static> Ready<S> {
                 .wait()
                 .await
                 .map_err(schedule_error)?;
+            if name == "primary" {
+                state.mismatches = candidate.mismatches.clone();
+            } else if !candidate.mismatches.is_empty() {
+                return Err(corrupt("unexpected directory mismatch"));
+            }
             state.packs.insert(
                 name.into(),
                 pack::PackProposal::new(candidate).map_err(format_error)?,
@@ -445,7 +660,11 @@ impl<S: DataObjects + 'static> Proposal for Ready<S> {
         self.writer.upload_stats()
     }
 
-    fn freeze(&self, deadline: Instant) -> BoxFuture<'_, Result<Frozen, EngineError>> {
+    fn freeze(
+        &self,
+        head: Arc<ReadView>,
+        deadline: Instant,
+    ) -> BoxFuture<'_, Result<Frozen, EngineError>> {
         Box::pin(async move {
             let mut state = self.state.lock().await;
             if let Some(frozen) = &state.frozen {
@@ -455,7 +674,25 @@ impl<S: DataObjects + 'static> Proposal for Ready<S> {
                 state.protection = Some(self.table()?.protect_output(&self.id)?);
             }
             state.deadline = Some(state.deadline.map_or(deadline, |old| old.min(deadline)));
-            let frozen = self.freeze_inner(&mut state).await?;
+            if let Some(mapping) = &self.mapping
+                && state.page_work.is_none()
+            {
+                let table = self.table.upgrade().ok_or(EngineError::Closed)?;
+                let limits = crate::write::compaction::commit_limits(&table)?;
+                let rows = mapping.counts.iter().sum();
+                bound("compaction commit rows", rows, limits.rows)?;
+                state.page_work = Some(Arc::new(crate::resources::WorkLimit::new(
+                    "compaction directory page work",
+                    limits.pages,
+                )));
+                let uploads = Arc::new(crate::resources::WorkLimit::new(
+                    "compaction directory upload bytes",
+                    limits.bytes,
+                ));
+                self.writer.limit_upload_work(uploads.clone())?;
+                state.upload_work = Some(uploads);
+            }
+            let frozen = self.freeze_inner(&mut state, head).await?;
             state.frozen = Some(frozen.clone());
             Ok(frozen)
         })
@@ -463,21 +700,88 @@ impl<S: DataObjects + 'static> Proposal for Ready<S> {
 }
 
 impl<S: DataObjects + 'static> Ready<S> {
-    async fn freeze_inner(&self, state: &mut FreezeState) -> Result<Frozen, EngineError> {
+    async fn freeze_inner(
+        &self,
+        state: &mut FreezeState,
+        head: Arc<ReadView>,
+    ) -> Result<Frozen, EngineError> {
         let deadline = state
             .deadline
             .ok_or_else(|| corrupt("missing publication deadline"))?;
-        let previous = self
-            .view
+        let previous = head
             .directories()
             .ok_or_else(|| corrupt("missing captured directories"))?
             .clone();
         previous.validate(self.view.schema())?;
+        let target = if self.physical_rewrite() {
+            previous.checkpoint
+        } else {
+            self.view.queryable()
+        };
+        let commit_lease = self.commit_lease.clone();
+        let commit = if let Some(mapping) = &self.mapping {
+            let table = self.table.upgrade().ok_or(EngineError::Closed)?;
+            let policy = crate::write::compaction::lock(&table)?;
+            let candidate = policy
+                .candidate
+                .as_ref()
+                .ok_or_else(|| corrupt("compaction candidate absent at commit"))?;
+            let catalog = policy
+                .catalog
+                .as_ref()
+                .ok_or_else(|| corrupt("compaction catalog absent at commit"))?;
+            let outputs = state
+                .data
+                .files
+                .iter()
+                .map(|file| {
+                    (
+                        crate::checkpoint::compaction::fanout::Bounds {
+                            min: file.cluster_min.clone(),
+                            max: file.cluster_max.clone(),
+                        },
+                        file.data.rows(),
+                    )
+                })
+                .collect();
+            Some(
+                crate::checkpoint::compaction::commit::prepare(
+                    mapping.clone(),
+                    candidate,
+                    self.view
+                        .directories()
+                        .expect("captured directories")
+                        .clone(),
+                    previous.clone(),
+                    catalog,
+                    outputs,
+                    self.deletions.as_ref(),
+                    &self.table()?.compaction_config(),
+                    deadline,
+                    commit_lease.clone().expect("commit lease"),
+                    state.page_work.clone().expect("compaction page allowance"),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let mut expectations = BTreeMap::new();
+        let mut expected_skips = std::collections::BTreeSet::new();
+        let mut output_states = Vec::new();
         let format = previous.format.clone();
         let generation = previous
             .generation
             .checked_add(1)
             .ok_or_else(|| corrupt("checkpoint generation exhausted"))?;
+        let manifest_limit = (format
+            .limits()
+            .manifest
+            .encoded
+            .min(format.limits().manifest.decoded.saturating_sub(4096) / 32)
+            as usize)
+            .min(self.config.max_manifest_bytes);
+        let mut retired = RetirementCandidates::new(manifest_limit);
         let caps = format.limits().file_descriptor;
         let schema_bytes = serde_json::to_vec(&crate::wal::SchemaDefinition {
             format_version: 1,
@@ -627,12 +931,20 @@ impl<S: DataObjects + 'static> Ready<S> {
                 deleted,
             )
             .map_err(format_error)?;
+            let file_state = if let Some(commit) = &commit {
+                self.output_selection(state, &previous, file_state, &commit.deleted[i])
+                    .await?
+            } else {
+                file_state
+            };
+            output_states.push(file_state.clone());
             charge(
                 &mut mutation_bytes,
                 4096 + file_key.encoded().len() as u64,
                 self.config.memory_bytes,
             )?;
             file_changes.push(Mutation {
+                expected: Default::default(),
                 key: file_key.encoded(),
                 value: Some(LeafValue::File(file_state)),
             });
@@ -648,6 +960,26 @@ impl<S: DataObjects + 'static> Ready<S> {
                     (row.primary.len() + file_key.encoded().len() + 256) as u64,
                     self.config.memory_bytes,
                 )?;
+                if let (Some(commit), Some(mapping)) = (&commit, &self.mapping) {
+                    let origin = commit
+                        .origins
+                        .get(&(i, ordinal))
+                        .ok_or_else(|| corrupt("missing output origin"))?;
+                    expectations.insert(
+                        row.primary.clone(),
+                        Expectation::Value(LeafValue::Primary(PrimaryValue {
+                            revision: row.revision,
+                            mutation_ordinal: row.mutation,
+                            location: (
+                                FileKey::from_file(mapping.inputs[origin.input].data()),
+                                origin.ordinal,
+                            ),
+                        })),
+                    );
+                    if origin.deleted {
+                        expected_skips.insert(row.primary.clone());
+                    }
+                }
                 if primary_changes
                     .insert(
                         row.primary,
@@ -687,11 +1019,35 @@ impl<S: DataObjects + 'static> Ready<S> {
                 self.config.memory_bytes,
             )?;
             file_changes.push(Mutation {
+                expected: Default::default(),
                 key: key.encoded(),
                 value: None,
             });
         }
         let file_tree = self.tree(DirectoryKind::File, previous.files.clone())?;
+        // Resolve removed files against head, including concurrent flush selections.
+        let mut removed_keys: Vec<_> = self.removed.iter().map(FileKey::encoded).collect();
+        removed_keys.sort();
+        let mut retirement_tree = file_tree.clone();
+        retirement_tree.work_limit = state.page_work.clone();
+        for keys in removed_keys.chunks(64) {
+            let files = self
+                .scheduler
+                .lookup(
+                    &retirement_tree,
+                    keys,
+                    deadline,
+                    &read::ReadCancellation::default(),
+                )
+                .await
+                .map_err(schedule_error)?;
+            for file in files {
+                let Some(LeafValue::File(file)) = file else {
+                    return Err(corrupt("retired input absent from head"));
+                };
+                self.retire_file(state, &file, &mut retired).await?;
+            }
+        }
         for (key, overlay) in self.view.roots().base_overlay() {
             let old = self
                 .scheduler
@@ -792,6 +1148,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                     )
                     .await?;
                 changes.push(Mutation {
+                    expected: Default::default(),
                     key: number.to_be_bytes().to_vec(),
                     value: Some(LeafValue::Selection {
                         page: object,
@@ -813,6 +1170,14 @@ impl<S: DataObjects + 'static> Ready<S> {
             let SubtreeSummary::Count(cardinality) = root.summary() else {
                 return Err(corrupt("deletion summary"));
             };
+            if *cardinality == file.data().row_count() {
+                self.retire_selection(state, &file, None, &mut retired)
+                    .await?;
+            } else {
+                let numbers: Vec<_> = overlay.pages.keys().copied().collect();
+                self.retire_selection(state, &file, Some(&numbers), &mut retired)
+                    .await?;
+            }
             let mode = if *cardinality == file.data().row_count() {
                 SelectionMode::All
             } else {
@@ -842,6 +1207,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 self.config.memory_bytes,
             )?;
             file_changes.push(Mutation {
+                expected: Default::default(),
                 key: key.encoded(),
                 value: Some(LeafValue::File(file)),
             });
@@ -944,10 +1310,58 @@ impl<S: DataObjects + 'static> Ready<S> {
                 self.tree(DirectoryKind::Primary, previous.primary.clone())?,
                 primary_changes
                     .into_iter()
-                    .map(|(key, value)| Mutation { key, value })
+                    .map(|(key, value)| Mutation {
+                        expected: expectations.remove(&key).unwrap_or_default(),
+                        key,
+                        value,
+                    })
                     .collect(),
             )
             .await?;
+        let skipped: std::collections::BTreeSet<_> = state
+            .mismatches
+            .iter()
+            .map(|mismatch| mismatch.key.clone())
+            .collect();
+        if skipped != expected_skips || skipped.len() != state.mismatches.len() {
+            return Err(corrupt("compaction conditional PK mismatch outside D_new"));
+        }
+        if let (Some(commit), Some(mapping), Some(evidence)) =
+            (&commit, &self.mapping, &self.evidence)
+        {
+            let survives = evidence.live_overlap.as_ref().is_some_and(|witness| {
+                crate::checkpoint::compaction::commit::live_overlap(
+                    &commit.live_inputs,
+                    &witness.cluster,
+                ) && mapping
+                    .inputs
+                    .iter()
+                    .position(|file| FileKey::from_file(file.data()) == witness.file)
+                    .is_some_and(|input| {
+                        commit.origins.values().any(|origin| {
+                            origin.input == input
+                                && origin.ordinal == witness.ordinal
+                                && !origin.deleted
+                        })
+                    })
+            });
+            if evidence.removed_dead_rows == 0
+                && state.data.files.len() == mapping.inputs.len()
+                && !survives
+            {
+                let policy = crate::write::compaction::lock(
+                    self.table.upgrade().ok_or(EngineError::Closed)?.as_ref(),
+                )?;
+                return Err(EngineError::CompactionNoBenefit {
+                    plan: policy
+                        .candidate
+                        .as_ref()
+                        .ok_or_else(|| corrupt("missing compaction plan"))?
+                        .identity
+                        .clone(),
+                });
+            }
+        }
         let catalog = self.table.upgrade().and_then(|table| {
             crate::write::compaction::prepare_catalog(
                 &table,
@@ -980,7 +1394,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             _ => return Err(corrupt("operation count")),
         };
         coverage
-            .check_root(self.view.queryable(), operations_count)
+            .check_root(target, operations_count)
             .map_err(format_error)?;
         #[derive(serde::Serialize)]
         struct Manifest<'a> {
@@ -991,6 +1405,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             checkpoint: u64,
             publication: &'a str,
             parent: Option<&'a ObjectIdentity>,
+            retired: &'a [ObjectIdentity],
             schema: &'a ObjectRef,
             primary: &'a Option<Arc<PageRef>>,
             files: &'a Option<Arc<PageRef>>,
@@ -1005,9 +1420,10 @@ impl<S: DataObjects + 'static> Ready<S> {
             table: &previous.identity.table_id,
             history: &previous.identity.history_epoch,
             generation,
-            checkpoint: self.view.queryable(),
+            checkpoint: target,
             publication: &self.id,
-            parent: self.view.base_manifest(),
+            parent: head.base_manifest(),
+            retired: &retired.objects,
             schema: &schema,
             primary: &primary,
             files: &files,
@@ -1017,13 +1433,6 @@ impl<S: DataObjects + 'static> Ready<S> {
             operation_count: operations_count,
             limits: format.limits(),
         };
-        let manifest_limit = (format
-            .limits()
-            .manifest
-            .encoded
-            .min(format.limits().manifest.decoded.saturating_sub(4096) / 32)
-            as usize)
-            .min(self.config.max_manifest_bytes);
         let bytes = crate::catalog::persistence::encode(&manifest, manifest_limit).map_err(
             |e| match e {
                 crate::catalog::CatalogError::ResourceExhausted => super::super::capacity(
@@ -1052,12 +1461,19 @@ impl<S: DataObjects + 'static> Ready<S> {
             .sum::<u64>()
             + (64 << 10);
         Ok(Frozen {
+            upload_work: state.upload_work.clone(),
+            relocation: self.mapping.clone().map(|mapping| Relocation {
+                page_work: state.page_work.clone().expect("compaction page allowance"),
+                mapping,
+                outputs: output_states,
+                deleted: commit.as_ref().expect("relocation commit").deleted.clone(),
+            }),
             catalog,
             snapshot: DirectorySnapshot {
                 identity: previous.identity.clone(),
                 manifest: None,
                 generation,
-                checkpoint: self.view.queryable(),
+                checkpoint: target,
                 primary,
                 files,
                 operations,
@@ -1067,6 +1483,229 @@ impl<S: DataObjects + 'static> Ready<S> {
             },
             bytes,
         })
+    }
+
+    async fn retire_file(
+        &self,
+        state: &FreezeState,
+        file: &FileState,
+        retired: &mut RetirementCandidates,
+    ) -> Result<(), EngineError> {
+        for reference in [
+            file.data().data(),
+            file.data().integrity(),
+            file.data().metadata(),
+        ] {
+            retired.push(self.writer.as_ref(), reference)?;
+        }
+        let metadata = file.data().metadata();
+        let caps = self
+            .view
+            .directories()
+            .expect("captured directories")
+            .format
+            .limits()
+            .file_descriptor;
+        bound(
+            "retirement metadata encoded",
+            metadata.length(),
+            caps.encoded,
+        )?;
+        let allocation = metadata.length().saturating_mul(32).saturating_add(4096);
+        bound("retirement metadata decoded", allocation, caps.decoded)?;
+        let _lease = self.writer.reserve_artifact_metadata(allocation)?;
+        let bytes = self
+            .writer
+            .read_metadata_before(
+                object_identity(metadata)?,
+                caps.encoded as usize,
+                state
+                    .deadline
+                    .ok_or_else(|| corrupt("missing retirement deadline"))?,
+            )
+            .await?;
+        let attachments: Vec<(Option<u64>, AttachmentReference)> =
+            crate::catalog::persistence::decode(bytes.as_slice(), caps.encoded as usize)
+                .map_err(corrupt)?;
+        let mut statistics = false;
+        let mut sparse = false;
+        let mut blooms = BTreeSet::new();
+        let expected_blooms = self
+            .view
+            .directories()
+            .expect("captured directories")
+            .format
+            .layout()
+            .bloom_keys();
+        for (key, reference) in attachments {
+            let kind = match (key, reference.kind.as_str()) {
+                (None, "FileMetadata") if !statistics => {
+                    statistics = true;
+                    ObjectKind::FileMetadata
+                }
+                (None, "Sparse") if !sparse => {
+                    sparse = true;
+                    ObjectKind::Sparse
+                }
+                (Some(key), "Bloom") if expected_blooms.contains(&key) && blooms.insert(key) => {
+                    ObjectKind::Bloom
+                }
+                _ => return Err(corrupt("retired file attachment kind or duplicate")),
+            };
+            let reference = ObjectRef::new(
+                reference.key,
+                reference.version,
+                reference.length,
+                reference.sha256,
+                kind,
+            )
+            .map_err(format_error)?;
+            retired.push(self.writer.as_ref(), &reference)?;
+        }
+        if !statistics || !sparse || blooms.len() != expected_blooms.len() {
+            return Err(corrupt("incomplete retired file attachments"));
+        }
+        self.retire_selection(state, file, None, retired).await
+    }
+
+    /// A flush visits changed spans. Removing a file or collapsing to All visits
+    /// all old spans in bounded chunks. Directory packs are never candidates.
+    async fn retire_selection(
+        &self,
+        state: &FreezeState,
+        file: &FileState,
+        numbers: Option<&[u64]>,
+        retired: &mut RetirementCandidates,
+    ) -> Result<(), EngineError> {
+        let SelectionMode::Paged(root) = file.deleted().mode() else {
+            return Ok(());
+        };
+        let mut tree = self.tree(DirectoryKind::Selection, Some(root.clone()))?;
+        tree.work_limit = state.page_work.clone();
+        let count = numbers.map_or(file.data().row_count().div_ceil(65536), |n| n.len() as u64);
+        for start in (0..count).step_by(64) {
+            let keys: Vec<_> = (start..(start + 64).min(count))
+                .map(|index| {
+                    numbers
+                        .map_or(index, |n| n[index as usize])
+                        .to_be_bytes()
+                        .to_vec()
+                })
+                .collect();
+            let values = self
+                .scheduler
+                .lookup(
+                    &tree,
+                    &keys,
+                    state
+                        .deadline
+                        .ok_or_else(|| corrupt("missing retirement deadline"))?,
+                    &read::ReadCancellation::default(),
+                )
+                .await
+                .map_err(schedule_error)?;
+            for value in values {
+                match value {
+                    Some(LeafValue::Selection { page, .. }) => {
+                        retired.push(self.writer.as_ref(), &page)?
+                    }
+                    None => {}
+                    _ => return Err(corrupt("retired selection value")),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn output_selection(
+        &self,
+        state: &mut FreezeState,
+        snapshot: &DirectorySnapshot,
+        file: FileState,
+        positions: &roaring::RoaringTreemap,
+    ) -> Result<FileState, EngineError> {
+        if positions.is_empty() {
+            return Ok(file);
+        }
+        let rows = file.data().row_count();
+        let domain = row_selection::Domain::new(
+            snapshot.identity.table_id.clone(),
+            snapshot.identity.history_epoch.clone(),
+            row_selection::DomainKind::File(file.data().file_id().into()),
+            rows,
+        )
+        .map_err(format_error)?;
+        let selection = row_selection::RowSelection::new(
+            domain,
+            row_selection::Membership::Bitmap(Arc::new(positions.clone())),
+        )
+        .map_err(format_error)?;
+        let mode = if positions.len() == rows {
+            SelectionMode::All
+        } else {
+            let mut changes = Vec::new();
+            for number in 0..rows.div_ceil(65536) {
+                let Some(page) = row_selection::SelectionPage::from_selection(
+                    &selection,
+                    number,
+                    snapshot.format.limits().selection_page,
+                )
+                .map_err(format_error)?
+                else {
+                    continue;
+                };
+                let (bytes, _) = page
+                    .encode(snapshot.format.limits().selection_page)
+                    .map_err(format_error)?;
+                let object = self
+                    .object(
+                        state,
+                        &format!("relocated-delete-{}-{number}", file.data().file_id()),
+                        ObjectKind::Selection,
+                        bytes,
+                        snapshot.format.limits().selection_page,
+                    )
+                    .await?;
+                let (start, end) = selection_span(rows, number).map_err(format_error)?;
+                changes.push(Mutation {
+                    expected: Expectation::Absent,
+                    key: number.to_be_bytes().to_vec(),
+                    value: Some(LeafValue::Selection {
+                        page: object,
+                        span_start: start,
+                        span_end: end,
+                        cardinality: page.cardinality(),
+                    }),
+                });
+            }
+            let tree = self.tree(DirectoryKind::Selection, None)?;
+            SelectionMode::Paged(
+                self.directory(
+                    state,
+                    &format!("relocated-selection-{}", file.data().file_id()),
+                    tree,
+                    changes,
+                )
+                .await?
+                .ok_or_else(|| corrupt("missing output selection"))?,
+            )
+        };
+        let root = SelectionRoot::new(
+            snapshot.identity.table_id.clone(),
+            snapshot.identity.history_epoch.clone(),
+            file.data().file_id().into(),
+            rows,
+            positions.len(),
+            mode,
+        )
+        .map_err(format_error)?;
+        FileState::new(
+            &snapshot.identity.table_id,
+            &snapshot.identity.history_epoch,
+            file.data().clone(),
+            Arc::new(root),
+        )
+        .map_err(format_error)
     }
 
     async fn segment(
@@ -1121,6 +1760,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             for (index, record) in records.drain(..count).enumerate() {
                 if let OriginalResult::Data { operation_id, .. } = record.body() {
                     operations.push(Mutation {
+                        expected: Default::default(),
                         key: operation_id.as_bytes().to_vec(),
                         value: Some(LeafValue::Operation {
                             segment: reference.clone(),
@@ -1130,6 +1770,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                     });
                 }
                 revisions.push(Mutation {
+                    expected: Default::default(),
                     key: record.revision().to_be_bytes().to_vec(),
                     value: Some(LeafValue::Revision {
                         segment: reference.clone(),

@@ -108,6 +108,7 @@ async fn pack_unknown_reuses_bytes_and_identity_and_freezes_children_first() {
     );
     let changes = (0..1500)
         .map(|i| Mutation {
+            expected: Default::default(),
             key: format!("{i:04}").into_bytes(),
             value: Some(LeafValue::Operation {
                 segment: segment.clone(),

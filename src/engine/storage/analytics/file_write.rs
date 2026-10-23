@@ -248,6 +248,7 @@ pub struct FileWriter<S: DataObjects> {
     identity: LogIdentity,
     registry: Arc<Registry>,
     stats: Mutex<UploadStats>,
+    upload_work: Mutex<Option<Arc<crate::resources::WorkLimit>>>,
 }
 impl<S: DataObjects> FileWriter<S> {
     pub(crate) fn new(
@@ -266,6 +267,7 @@ impl<S: DataObjects> FileWriter<S> {
             identity,
             registry: Arc::new(Registry::default()),
             stats: Mutex::new(UploadStats::default()),
+            upload_work: Mutex::new(None),
         }))
     }
 
@@ -273,7 +275,37 @@ impl<S: DataObjects> FileWriter<S> {
         self.stats.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    pub(crate) fn limit_upload_work(
+        &self,
+        limit: Arc<crate::resources::WorkLimit>,
+    ) -> Result<(), EngineError> {
+        *self
+            .upload_work
+            .lock()
+            .map_err(|_| EngineError::ComponentFailed {
+                component: "file upload budget",
+                reason: "poisoned lock".into(),
+            })? = Some(limit);
+        Ok(())
+    }
+
+    fn charge_upload(&self, bytes: u64) -> Result<(), EngineError> {
+        let limit = self
+            .upload_work
+            .lock()
+            .map_err(|_| EngineError::ComponentFailed {
+                component: "file upload budget",
+                reason: "poisoned lock".into(),
+            })?
+            .clone();
+        if let Some(limit) = limit {
+            limit.charge(bytes)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn reset_upload_stats(&self) {
+        *self.upload_work.lock().expect("file upload budget lock") = None;
         *self.stats.lock().unwrap_or_else(|e| e.into_inner()) = UploadStats::default();
     }
 
@@ -291,6 +323,32 @@ impl<S: DataObjects> FileWriter<S> {
             "pack dependency metadata",
         )
         .map(Arc::new)
+    }
+
+    /// Read one pinned control object. The caller owns the decoded-byte lease.
+    pub(crate) async fn read_metadata_before(
+        &self,
+        identity: ObjectIdentity,
+        max_bytes: usize,
+        deadline: tokio::time::Instant,
+    ) -> Result<ObjectBytes, EngineError> {
+        let _active = self.registry.enter()?;
+        let object = tokio::time::timeout_at(
+            deadline,
+            self.objects
+                .read(ReadTarget::Pinned(identity.clone()), max_bytes),
+        )
+        .await
+        .map_err(|_| EngineError::MaintenanceDeadline {
+            phase: "retirement metadata read",
+        })??;
+        if object.identity != identity
+            || object.bytes.as_slice().len() as u64 != identity.length
+            || crate::object_store::digest(object.bytes.as_slice()) != identity.sha256
+        {
+            return Err(crate::checkpoint::corrupt("retirement metadata identity"));
+        }
+        Ok(object.bytes)
     }
 
     /// Encode one domain-bound selection page. Its confirmed ObjectRef can then
@@ -800,7 +858,11 @@ impl<S: DataObjects> FileWriter<S> {
         let lease = self.reserve(
             vec![
                 Claim::global("file upload", file.length(), self.config.upload_bytes),
-                Claim::global("file upload metadata", 1 << 20, 1 << 20),
+                Claim::global(
+                    "file upload metadata",
+                    1 << 20,
+                    (crate::common::config::COMPACTION_UPLOADS as u64) << 20,
+                ),
             ],
             "data upload",
         )?;
@@ -867,6 +929,7 @@ impl<S: DataObjects> FileWriter<S> {
             if tokio::time::Instant::now() >= deadline {
                 break;
             }
+            self.charge_upload(bytes.bytes().len() as u64)?;
             self.stats
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -947,6 +1010,7 @@ impl<S: DataObjects> FileWriter<S> {
             if tokio::time::Instant::now() >= deadline {
                 break;
             }
+            self.charge_upload(body.len() as u64)?;
             self.stats
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

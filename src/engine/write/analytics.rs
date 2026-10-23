@@ -243,34 +243,19 @@ impl WriteTable {
         super::compaction::ensure_catalog(&self.inner, snapshot.clone(), &readers).await?;
         let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
         check_available(&self.inner, &gate)?;
-        let mut state = self
-            .inner
-            .checkpoint
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if state.phase != CheckpointPhase::Idle
-            || state.active
-            || state.cleaning
-            || state.pending.is_some()
-        {
+        let work = super::compaction::work(&self.inner)?;
+        let mut state = work.lock().map_err(|_| super::failed())?;
+        if state.phase != CheckpointPhase::Idle || state.active || state.bundle.is_some() {
             return Err(EngineError::Conflict {
                 reason: "compaction dependencies active".into(),
             });
         }
-        state.compaction_readers = Some(readers);
+        state.readers = Some(readers);
         Ok(())
     }
 
     pub(crate) fn compaction_config(&self) -> crate::common::config::CompactionConfig {
         self.inner.service.config.compaction.clone()
-    }
-
-    pub(crate) fn compaction_primary(&self) -> Arc<dyn crate::index::base::PkSnapshot> {
-        self.inner
-            .pk_source
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
     }
 }
 

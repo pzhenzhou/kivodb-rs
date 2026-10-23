@@ -256,14 +256,17 @@ mod tests {
         let added = entry("c", 400, 500, 100, 0, 1000);
         let changes = vec![
             Mutation {
+                expected: Default::default(),
                 key: first.key.encoded(),
                 value: None,
             },
             Mutation {
+                expected: Default::default(),
                 key: replacement.key.encoded(),
                 value: Some(LeafValue::File(replacement.state.clone())),
             },
             Mutation {
+                expected: Default::default(),
                 key: added.key.encoded(),
                 value: Some(LeafValue::File(added.state.clone())),
             },

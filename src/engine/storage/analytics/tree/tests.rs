@@ -25,6 +25,7 @@ fn tree() -> Tree {
 }
 fn mutation(key: u64, rev: u64) -> Mutation {
     Mutation {
+        expected: Default::default(),
         key: format!("{key:06}").into_bytes(),
         value: Some(LeafValue::Operation {
             segment: Arc::new(
@@ -186,6 +187,7 @@ fn model_updates_splits_old_roots_and_cold_reopen() {
         tree = tree
             .apply(
                 &[Mutation {
+                    expected: Default::default(),
                     key: key.clone(),
                     value: None,
                 }],
@@ -256,6 +258,7 @@ fn missing_pages_retry_and_workspace_failure_are_atomic() {
     let original = entries(&cold, &full);
     let deletes: Vec<_> = (0..119)
         .map(|i| Mutation {
+            expected: Default::default(),
             key: mutation(i, 1).key,
             value: None,
         })
@@ -347,6 +350,7 @@ fn maximum_primary_keys_split_without_changing_retained_locations() {
             let mut key = vec![1; tree.key_cap];
             key[..8].copy_from_slice(&i.to_be_bytes());
             Mutation {
+                expected: Default::default(),
                 key,
                 value: Some(LeafValue::Primary(page::PrimaryValue {
                     revision: 1,
@@ -362,6 +366,7 @@ fn maximum_primary_keys_split_without_changing_retained_locations() {
     let updated = cold
         .apply(
             &[Mutation {
+                expected: Default::default(),
                 key: changes[40].key.clone(),
                 value: None,
             }],
@@ -546,10 +551,11 @@ async fn scheduler_batches_shared_paths_preserves_model_and_returns_failed_reser
         ReferenceBound::CAP,
     )
     .unwrap();
-    let changes = (0..8)
+    let mut changes = (0..8)
         .map(|i| {
             if i % 2 == 0 {
                 Mutation {
+                    expected: Default::default(),
                     key: mutation(i, 2).key,
                     value: None,
                 }
@@ -558,6 +564,13 @@ async fn scheduler_batches_shared_paths_preserves_model_and_returns_failed_reser
             }
         })
         .collect::<Vec<_>>();
+    for (index, change) in changes.iter_mut().enumerate() {
+        change.expected = if index % 3 == 0 {
+            Expectation::Absent
+        } else {
+            Expectation::Value(mutation(index as u64, 1).value.unwrap())
+        };
+    }
     let expected = cold.apply(&changes, &pages, 1 << 30).unwrap();
     let result = scheduler
         .build(
@@ -575,6 +588,8 @@ async fn scheduler_batches_shared_paths_preserves_model_and_returns_failed_reser
         entries(&result.tree, &pages),
         entries(&expected.tree, &pages)
     );
+    assert_eq!(result.mismatches, expected.mismatches);
+    assert_eq!(result.mismatches.len(), 3);
     assert_eq!(entries(&cold, &pages).len(), 80);
     let requested = source
         .requests
@@ -804,4 +819,125 @@ async fn scheduler_cancelled_observer_keeps_io_lease_until_close_joins() {
     close.await.unwrap().unwrap();
     assert_eq!(ledger.used("Q workspace"), 0);
     assert_eq!(ledger.used("Q retained"), 0);
+}
+
+#[test]
+fn conditional_apply_checks_each_expected_value_and_keeps_matching_changes() {
+    let pages = PageSet::default();
+    let base = tree()
+        .apply(&[mutation(1, 1), mutation(2, 1)], &pages, 1 << 30)
+        .unwrap();
+    let mut changes = vec![
+        mutation(1, 2),
+        mutation(2, 2),
+        mutation(3, 2),
+        mutation(4, 2),
+    ];
+    changes[0].expected = Expectation::Absent;
+    changes[1].expected = Expectation::Value(mutation(2, 1).value.unwrap());
+    changes[2].expected = Expectation::Absent;
+    changes[3].expected = Expectation::Value(mutation(4, 1).value.unwrap());
+    let result = base.tree.apply(&changes, &pages, 1 << 30).unwrap();
+    assert_eq!(
+        result.mismatches,
+        vec![
+            Mismatch {
+                key: mutation(1, 1).key
+            },
+            Mismatch {
+                key: mutation(4, 1).key
+            }
+        ]
+    );
+    assert_eq!(
+        result.tree.lookup(&mutation(1, 1).key, &pages).unwrap(),
+        mutation(1, 1).value
+    );
+    assert_eq!(
+        result.tree.lookup(&mutation(2, 1).key, &pages).unwrap(),
+        mutation(2, 2).value
+    );
+    assert_eq!(
+        result.tree.lookup(&mutation(3, 1).key, &pages).unwrap(),
+        mutation(3, 2).value
+    );
+    assert_eq!(
+        result.tree.lookup(&mutation(4, 1).key, &pages).unwrap(),
+        None
+    );
+    // Repeated keys compare against the successful preceding change.
+    let mut first = mutation(1, 3);
+    first.expected = Expectation::Value(mutation(1, 1).value.unwrap());
+    let mut second = mutation(1, 4);
+    second.expected = Expectation::Value(mutation(1, 3).value.unwrap());
+    let result = result
+        .tree
+        .apply(&[first, second], &pages, 1 << 30)
+        .unwrap();
+    assert!(result.mismatches.is_empty());
+    assert_eq!(
+        result.tree.lookup(&mutation(1, 1).key, &pages).unwrap(),
+        mutation(1, 4).value
+    );
+    let empty = tree()
+        .apply(
+            &[Mutation {
+                key: mutation(1, 1).key,
+                expected: Expectation::Value(mutation(1, 1).value.unwrap()),
+                value: mutation(1, 2).value,
+            }],
+            &pages,
+            1 << 30,
+        )
+        .unwrap();
+    assert_eq!(empty.mismatches.len(), 1);
+    assert!(empty.tree.root().is_none());
+}
+
+#[test]
+fn conditional_primary_expectation_compares_file_ordinal_and_stamp() {
+    let value = page::PrimaryValue {
+        revision: 7,
+        mutation_ordinal: 9,
+        location: (FileKey::new(vec![1], "old".into()).unwrap(), 4),
+    };
+    let mut tree = tree();
+    tree.binding.directory = DirectoryKind::Primary;
+    let base = tree
+        .apply(
+            &[Mutation {
+                key: vec![1],
+                expected: Expectation::Absent,
+                value: Some(LeafValue::Primary(value.clone())),
+            }],
+            &PageSet::default(),
+            1 << 30,
+        )
+        .unwrap();
+    for field in 0..4 {
+        let mut wrong = value.clone();
+        match field {
+            0 => wrong.revision += 1,
+            1 => wrong.mutation_ordinal += 1,
+            2 => wrong.location.1 += 1,
+            _ => wrong.location.0 = FileKey::new(vec![1], "other".into()).unwrap(),
+        }
+        let result = base
+            .tree
+            .apply(
+                &[Mutation {
+                    key: vec![1],
+                    expected: Expectation::Value(LeafValue::Primary(wrong)),
+                    value: None,
+                }],
+                &PageSet::default(),
+                1 << 30,
+            )
+            .unwrap();
+        assert_eq!(result.mismatches, vec![Mismatch { key: vec![1] }]);
+        assert_eq!(
+            result.tree.lookup(&[1], &PageSet::default()).unwrap(),
+            Some(LeafValue::Primary(value.clone()))
+        );
+    }
 }

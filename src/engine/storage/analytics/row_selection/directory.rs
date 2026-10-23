@@ -83,6 +83,7 @@ impl SelectionDirectory {
         };
         let candidate = self.tree.apply(
             &[Mutation {
+                expected: Default::default(),
                 key: number.to_be_bytes().to_vec(),
                 value,
             }],

@@ -99,6 +99,7 @@ impl Node {
 }
 #[derive(Clone, Debug)]
 pub struct Tree {
+    pub(crate) work_limit: Option<Arc<crate::resources::WorkLimit>>,
     binding: PageSchema,
     root: Option<Link>,
     next_id: u64,
@@ -157,14 +158,28 @@ pub enum BuildError {
     #[error(transparent)]
     Format(#[from] FormatError),
 }
+/// An unchecked write, an absent key, or an exact old value.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Expectation {
+    #[default]
+    Unchecked,
+    Absent,
+    Value(LeafValue),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mismatch {
+    pub key: Vec<u8>,
+}
 #[derive(Clone, Debug)]
 pub struct Mutation {
+    pub expected: Expectation,
     pub key: Vec<u8>,
     pub value: Option<LeafValue>,
 }
 /// Nothing escapes on failure. Reachable new pages are emitted child first;
 /// superseded private intermediates do not occur in this list.
 pub struct Candidate {
+    pub mismatches: Vec<Mismatch>,
     pub tree: Tree,
     pub pages: Vec<Arc<Node>>,
     pub replaced: Vec<Arc<PageRef>>,
@@ -182,6 +197,7 @@ impl Tree {
             binding,
             root: None,
             next_id: 0,
+            work_limit: None,
             limits,
             key_cap,
             reference: ReferenceBound::CAP,
@@ -400,13 +416,24 @@ impl Tree {
             used: 0,
             replaced: vec![],
             schemas: vec![],
+            mismatches: Vec::new(),
         };
+        let mismatch_bytes = mutations
+            .iter()
+            .filter(|mutation| mutation.expected != Expectation::Unchecked)
+            .try_fold(0u64, |sum, mutation| {
+                sum.checked_add(mutation.key.len() as u64 + 64)
+            })
+            .ok_or(FormatError::ResourceExhausted(
+                "conditional mutation results",
+            ))?;
+        build.reserve(mismatch_bytes)?;
         let mut level = build.tree.binding.level;
         let mut links = match build.tree.root.clone() {
             Some(root) => build.update(&root, level, None, None, mutations, true)?,
             None => {
                 level = 0;
-                match merge_leaf(Vec::new(), mutations) {
+                match merge_leaf(Vec::new(), mutations, &mut build.mismatches) {
                     Some(entries) => build.split(0, Contents::Leaf(entries), true)?,
                     None => vec![],
                 }
@@ -446,6 +473,7 @@ impl Tree {
             )?;
         }
         Ok(Candidate {
+            mismatches: build.mismatches,
             tree: build.tree,
             pages: output,
             replaced: build.replaced,
@@ -688,6 +716,7 @@ fn scan(
     Ok(())
 }
 struct Builder<'a> {
+    mismatches: Vec<Mismatch>,
     reservation: Option<&'a mut NodeReservation>,
     tree: Tree,
     pages: &'a PageSet,
@@ -699,7 +728,11 @@ struct Builder<'a> {
 /// Apply key-ordered mutations to key-ordered entries in one pass. Equal keys
 /// apply in input order, so the last mutation of a key decides its final state.
 /// Returns `None` when no entry changes.
-fn merge_leaf(entries: Vec<LeafEntry>, mutations: &[Mutation]) -> Option<Vec<LeafEntry>> {
+fn merge_leaf(
+    entries: Vec<LeafEntry>,
+    mutations: &[Mutation],
+    mismatches: &mut Vec<Mismatch>,
+) -> Option<Vec<LeafEntry>> {
     let mut out = Vec::with_capacity(entries.len() + mutations.len());
     let mut changed = false;
     let mut existing = entries.into_iter().peekable();
@@ -713,17 +746,28 @@ fn merge_leaf(entries: Vec<LeafEntry>, mutations: &[Mutation]) -> Option<Vec<Lea
         while let Some(e) = existing.next_if(|e| e.key < *key) {
             out.push(e);
         }
-        match (&mutations[last].value, existing.next_if(|e| e.key == *key)) {
-            (None, None) => {}
-            (None, Some(_)) => changed = true,
-            (Some(value), Some(e)) if e.value == *value => out.push(e),
-            (Some(value), _) => {
-                changed = true;
-                out.push(LeafEntry {
-                    key: key.clone(),
-                    value: value.clone(),
-                });
+        let original = existing
+            .next_if(|entry| entry.key == *key)
+            .map(|entry| entry.value);
+        let mut value = original.as_ref();
+        for mutation in &mutations[i..=last] {
+            let matches = match &mutation.expected {
+                Expectation::Unchecked => true,
+                Expectation::Absent => value.is_none(),
+                Expectation::Value(expected) => value == Some(expected),
+            };
+            if matches {
+                value = mutation.value.as_ref();
+            } else {
+                mismatches.push(Mismatch { key: key.clone() });
             }
+        }
+        changed |= value != original.as_ref();
+        if let Some(value) = value {
+            out.push(LeafEntry {
+                key: key.clone(),
+                value: value.clone(),
+            });
         }
         i = last + 1;
     }
@@ -824,6 +868,11 @@ impl Builder<'_> {
     }
 
     fn make(&mut self, level: u8, contents: Contents) -> Result<Link, BuildError> {
+        if let Some(limit) = &self.tree.work_limit {
+            limit
+                .charge(1)
+                .map_err(|_| FormatError::ResourceExhausted("compaction directory page work"))?;
+        }
         let bounds = self.bounds(level, &contents)?;
         self.reserve(bounds.decoded)?;
         let summary = match &contents {
@@ -1101,7 +1150,7 @@ impl Builder<'_> {
                     && mutations.last().is_some_and(|m| {
                         m.value.is_some() && v.last().is_none_or(|e| m.key > e.key)
                     });
-                let Some(merged) = merge_leaf(v, mutations) else {
+                let Some(merged) = merge_leaf(v, mutations, &mut self.mismatches) else {
                     return Ok(vec![link.clone()]);
                 };
                 self.split(0, Contents::Leaf(merged), append)?

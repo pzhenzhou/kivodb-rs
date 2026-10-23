@@ -19,12 +19,24 @@ impl DataObjects for super::publication_tests::Memory {
         key: ObjectKey,
         bytes: VerifiedBytes,
     ) -> Result<ObjectIdentity, ObjectError> {
-        self.put(
-            key,
-            ObjectBytes::new(bytes.bytes().as_slice().to_vec(), usize::MAX)?,
-            WriteCondition::IfAbsent,
-        )
-        .await
+        let hold = self.upload_hold.lock().unwrap().clone();
+        if let Some(hold) = &hold {
+            let active = hold.active.fetch_add(1, Ordering::Relaxed) + 1;
+            hold.peak.fetch_max(active, Ordering::Relaxed);
+            hold.entered.add_permits(1);
+            hold.release.acquire().await.unwrap().forget();
+        }
+        let result = self
+            .put(
+                key,
+                ObjectBytes::new(bytes.bytes().as_slice().to_vec(), usize::MAX)?,
+                WriteCondition::IfAbsent,
+            )
+            .await;
+        if let Some(hold) = hold {
+            hold.active.fetch_sub(1, Ordering::Relaxed);
+        }
+        result
     }
 
     async fn verify_data(
@@ -50,6 +62,7 @@ struct Reader<S> {
     format: Arc<HistoryFormat>,
     fail: AtomicBool,
     reads: Mutex<Vec<ObjectKind>>,
+    pk_reads: std::sync::atomic::AtomicUsize,
 }
 impl<S: MetadataObjects> Reader<S> {
     async fn object(&self, r: &ObjectRef) -> Result<Object, EngineError> {
@@ -254,6 +267,7 @@ impl<S: MetadataObjects> PageSource for Reader<S> {
 }
 impl<S: MetadataObjects> PkSnapshot for Reader<S> {
     fn lookup_batch(&self, r: PkRequest) -> BoxFuture<'_, Result<PkResults, EngineError>> {
+        self.pk_reads.fetch_add(1, Ordering::Relaxed);
         Box::pin(async move {
             let mut results = Vec::new();
             for key in r.keys {
@@ -434,7 +448,20 @@ async fn setup_with_limits(
     Arc<super::publication_tests::Memory>,
     Arc<Reader<super::publication_tests::Memory>>,
 ) {
-    let (service, table, _) = super::analytics_tests::fixture_with_limits(c, limits).await;
+    setup_with_layout(c, limits, crate::catalog::PhysicalLayoutSpec::default()).await
+}
+
+async fn setup_with_layout(
+    c: &KivoConfig,
+    limits: crate::common::config::AnalyticsFormatLimits,
+    layout: crate::catalog::PhysicalLayoutSpec,
+) -> (
+    Arc<WriteService>,
+    WriteTable,
+    Arc<super::publication_tests::Memory>,
+    Arc<Reader<super::publication_tests::Memory>>,
+) {
+    let (service, table, _) = super::analytics_tests::fixture_with_layout(c, limits, layout).await;
     let memory = super::publication_tests::bind(&table, c).await;
     let reader = Arc::new(Reader {
         objects: memory.clone(),
@@ -442,6 +469,7 @@ async fn setup_with_limits(
         format: table.inner.history_format.clone().unwrap(),
         fail: AtomicBool::new(false),
         reads: Mutex::new(Vec::new()),
+        pk_reads: std::sync::atomic::AtomicUsize::new(0),
     });
     table
         .bind_analytics_checkpoint(
@@ -466,6 +494,7 @@ async fn analytics_checkpoint_unavailable_result_reader_cannot_authorize_reclama
         format: table.inner.history_format.clone().unwrap(),
         fail: AtomicBool::new(false),
         reads: Mutex::new(Vec::new()),
+        pk_reads: std::sync::atomic::AtomicUsize::new(0),
     });
     assert!(matches!(
         table.bind_analytics_checkpoint(
@@ -891,6 +920,7 @@ async fn analytics_checkpoint_schema_result_only_and_delete_have_complete_covera
         format: table.inner.history_format.clone().unwrap(),
         fail: AtomicBool::new(false),
         reads: Mutex::new(Vec::new()),
+        pk_reads: std::sync::atomic::AtomicUsize::new(0),
     });
     table
         .bind_analytics_checkpoint(
@@ -987,6 +1017,7 @@ async fn s3_setup(
         format: table.inner.history_format.clone().unwrap(),
         fail: AtomicBool::new(false),
         reads: Mutex::new(Vec::new()),
+        pk_reads: std::sync::atomic::AtomicUsize::new(0),
     });
     table
         .bind_analytics_checkpoint(
@@ -1561,6 +1592,8 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
     table.request_compaction().unwrap().wait().await.unwrap();
     let third = table.put(batch(vec![1])).await.unwrap();
     table.await_queryable(third.revision()).await.unwrap();
+    let before_remap = table.read_view().unwrap();
+    let full_rebases = table.inner.analytics_full_rebases.load(Ordering::Relaxed);
     memory.attempts.lock().unwrap().clear();
     memory.mode.store(1, Ordering::Release);
     let publication = table.publish_checkpoint().unwrap();
@@ -1578,6 +1611,7 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
         second.original.revision
     );
     memory.mode.store(0, Ordering::Release);
+    super::compaction::test_commit_limits(&table.inner, [0, 0, 0]);
     assert_eq!(
         table.resume_publication(&id).unwrap().wait().await.unwrap(),
         second.revision()
@@ -1597,6 +1631,81 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
     assert_eq!(compacted.revisions, snapshot.revisions);
     assert_ne!(compacted.primary, snapshot.primary);
     assert_eq!(view.roots().base_overlay().len(), 1);
+    assert_eq!(
+        table.inner.analytics_full_rebases.load(Ordering::Relaxed),
+        full_rebases
+    );
+    assert_eq!(
+        table.inner.analytics_overlay_rows.load(Ordering::Relaxed),
+        1
+    );
+    for (key, value) in before_remap.roots().primary() {
+        assert!(Arc::ptr_eq(value, view.roots().primary().get(key).unwrap()));
+    }
+    let output_files = fixture_files(&reader, compacted.clone()).await;
+    let mut roots = view.roots().clone();
+    let mut first_charge = None;
+    for _ in 0..3 {
+        let lease = table
+            .inner
+            .service
+            .resources
+            .reserve(
+                &mut table.inner.service.resources.lock(),
+                vec![crate::resources::Claim::global(
+                    "index handoff",
+                    8192,
+                    c.write.index_handoff_pool_bytes,
+                )],
+                "overlay test",
+            )
+            .unwrap();
+        let (next, rows) = roots
+            .remap_overlay(
+                view.schema(),
+                &output_files,
+                &output_files,
+                |input, ordinal| Ok((input, ordinal)),
+                lease,
+                8192,
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+        roots = next;
+        let used = table.inner.service.resources.used("index handoff");
+        if let Some(first) = first_charge {
+            assert_eq!(used, first, "replaced overlay must release its remap lease");
+        } else {
+            first_charge = Some(used);
+        }
+    }
+    let lease = table
+        .inner
+        .service
+        .resources
+        .reserve(
+            &mut table.inner.service.resources.lock(),
+            vec![crate::resources::Claim::global(
+                "index handoff",
+                8192,
+                c.write.index_handoff_pool_bytes,
+            )],
+            "missing mapping test",
+        )
+        .unwrap();
+    assert!(
+        roots
+            .remap_overlay(
+                view.schema(),
+                &output_files,
+                &output_files,
+                |_, _| Err(crate::checkpoint::corrupt("missing compaction mapping")),
+                lease,
+                8192
+            )
+            .is_err()
+    );
+
     assert_eq!(old.directories().unwrap().primary, snapshot.primary);
     assert!(
         matches!(table.resolve_operation(first.operation.clone()).await.unwrap().state, OperationState::Committed(r) if r.result==first)
@@ -1731,7 +1840,7 @@ async fn analytics_compaction_full_delete_requires_exact_eof() {
         .await
         .unwrap();
     assert!(matches!(
-        bad.next(reader.as_ref()).await,
+        bad.next().await,
         Err(EngineError::Corruption { .. })
     ));
     assert_eq!(
@@ -1833,9 +1942,9 @@ async fn analytics_compaction_rejects_repeated_ordinal_across_batches() {
     )
     .await
     .unwrap();
-    assert!(cursor.next(reader.as_ref()).await.unwrap().is_some());
+    assert!(cursor.next().await.unwrap().is_some());
     assert!(matches!(
-        cursor.next(reader.as_ref()).await,
+        cursor.next().await,
         Err(EngineError::Corruption { .. })
     ));
     assert!(matches!(
@@ -1887,6 +1996,7 @@ async fn analytics_recovery_database_startup_uses_injected_roots_and_retained_wa
         format: table.inner.history_format.clone().unwrap(),
         fail: AtomicBool::new(false),
         reads: Mutex::new(Vec::new()),
+        pk_reads: std::sync::atomic::AtomicUsize::new(0),
     });
     table
         .bind_analytics_checkpoint(
@@ -2008,10 +2118,7 @@ async fn analytics_compaction_small_files_resumes_capability() {
         .await
         .unwrap();
     table.request_compaction().unwrap().wait().await.unwrap();
-    assert!(matches!(
-        table.request_checkpoint(),
-        Err(EngineError::Conflict { .. })
-    ));
+    table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     let view = table.read_view().unwrap();
     assert_eq!(
@@ -2340,7 +2447,7 @@ async fn compaction_potential(
         )
         .await
         .unwrap();
-        while let Some((_, rows)) = cursor.next(reader).await.unwrap() {
+        while let Some((_, rows)) = cursor.next().await.unwrap() {
             live.extend(rows.into_iter().map(|row| row.cluster));
         }
     }
@@ -2605,6 +2712,14 @@ async fn analytics_compaction_disable_during_build_abandons_owned_work() {
         .unwrap();
     let ticket = table.request_compaction().unwrap();
     source.entered.acquire().await.unwrap().forget();
+    compaction_flush_values(&table, vec![100]).await;
+    assert!(
+        super::compaction::lock(&table.inner)
+            .unwrap()
+            .candidate
+            .is_some(),
+        "flush must retain the active compaction plan"
+    );
     table.set_compaction_enabled(false).unwrap();
     source.release.add_permits(config.compaction.max_inputs);
     assert!(matches!(ticket.wait().await, Err(EngineError::Closed)));
@@ -2616,7 +2731,7 @@ async fn analytics_compaction_disable_during_build_abandons_owned_work() {
     );
     assert_eq!(
         table.read_view().unwrap().directories().unwrap().generation,
-        snapshot.generation
+        snapshot.generation + 1
     );
     table.set_compaction_enabled(true).unwrap();
     assert!(table.maintenance_sample().compaction.enabled);
@@ -3036,6 +3151,7 @@ async fn analytics_compaction_partition_values_do_not_force_file_splits() {
         format: table.inner.history_format.clone().unwrap(),
         fail: AtomicBool::new(false),
         reads: Mutex::new(Vec::new()),
+        pk_reads: std::sync::atomic::AtomicUsize::new(0),
     });
     table
         .bind_analytics_checkpoint(
@@ -3207,7 +3323,14 @@ impl PkSnapshot for BatchPrimaryFixture {
 }
 
 struct ChunkedRowsFixture(Arc<Reader<super::publication_tests::Memory>>);
+struct BatchWindow(Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for BatchWindow {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 struct ChunkedRowsInput {
+    window: Arc<std::sync::atomic::AtomicUsize>,
     source: Box<dyn crate::checkpoint::compaction::CompactionInput>,
     pending: Option<crate::checkpoint::compaction::CompactionBatch>,
     offset: usize,
@@ -3223,6 +3346,7 @@ impl crate::checkpoint::compaction::CompactionSource for ChunkedRowsFixture {
                 crate::checkpoint::compaction::CompactionSource::open(self.0.as_ref(), request)
                     .await?;
             Ok(Box::new(ChunkedRowsInput {
+                window: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 source,
                 pending: None,
                 offset: 0,
@@ -3253,11 +3377,13 @@ impl crate::checkpoint::compaction::CompactionInput for ChunkedRowsInput {
                 &UInt64Array::from_iter_values(self.offset as u64..end as u64),
             )
             .unwrap();
+            let active = self.window.fetch_add(1, Ordering::Relaxed) + 1;
+            assert!(active <= 2, "one cursor may retain at most two batches");
             let batch = CompactionBatch {
                 rows,
                 ordinals: pending.ordinals[self.offset..end].to_vec(),
                 stamps: pending.stamps[self.offset..end].to_vec(),
-                lease: pending.lease.clone(),
+                lease: Arc::new((pending.lease.clone(), BatchWindow(self.window.clone()))),
             };
             self.offset = end;
             if end == pending.rows.num_rows() {
@@ -3265,5 +3391,830 @@ impl crate::checkpoint::compaction::CompactionInput for ChunkedRowsInput {
             }
             Ok(CompactionItem::Batch(batch))
         })
+    }
+}
+
+// A multi-thread runtime runs the close owner while the input remains held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_close_and_drop_join_actual_build() {
+    for dropping in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = super::publication_tests::configured(&directory);
+        config.compaction.enabled = true;
+        config.write.maintenance_bytes += config.compaction.memory_bytes;
+        let (service, table, _objects, reader) = setup(&config).await;
+        compaction_flush_values(&table, vec![1, 2]).await;
+        compaction_flush_values(&table, vec![3, 4]).await;
+        let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+        let files = fixture_files(&reader, snapshot.clone()).await;
+        let source = Arc::new(HeldCompactionSource {
+            reader,
+            entered: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        table
+            .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+                files: Arc::new(FilesFixture { snapshot, files }),
+                rows: source.clone(),
+            })
+            .await
+            .unwrap();
+        drop(table.request_compaction().unwrap());
+        source.entered.acquire().await.unwrap().forget();
+        if dropping {
+            table.begin_drop("compaction-drop".into()).unwrap();
+            table.commit_drop();
+        }
+        let closing = table.close();
+        tokio::pin!(closing);
+        assert!(futures_util::poll!(&mut closing).is_pending());
+        super::tests::until(|| {
+            table
+                .inner
+                .closing
+                .load(std::sync::atomic::Ordering::Acquire)
+        })
+        .await;
+        assert!(table.inner.close_done.borrow().is_none());
+        assert_eq!(
+            service.compaction_space.available_permits(),
+            config.compaction.workers - 1
+        );
+        source.release.add_permits(config.compaction.max_inputs);
+        closing.await.unwrap();
+        assert_eq!(
+            service.compaction_space.available_permits(),
+            config.compaction.workers
+        );
+        let work = super::compaction::work(&table.inner).unwrap();
+        let work = work.lock().unwrap();
+        assert!(!work.active && work.bundle.is_none() && work.debt.is_none());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_commit_defers_flush_and_queued_close_releases_ticket() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::publication_tests::configured(&directory);
+    config.compaction.enabled = true;
+    config.write.maintenance_bytes += config.compaction.memory_bytes;
+    let (service, table, _objects, reader) = setup(&config).await;
+    compaction_flush_values(&table, vec![1, 2]).await;
+    compaction_flush_values(&table, vec![3, 4]).await;
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    table
+        .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+            files: Arc::new(FilesFixture {
+                files: fixture_files(&reader, snapshot.clone()).await,
+                snapshot,
+            }),
+            rows: reader.clone(),
+        })
+        .await
+        .unwrap();
+    reader.pk_reads.store(0, Ordering::Relaxed);
+    table.request_compaction().unwrap().wait().await.unwrap();
+    assert_eq!(
+        reader.pk_reads.load(Ordering::Relaxed),
+        0,
+        "build must not read PK"
+    );
+    table.inner.publication_hooks.arm(CheckpointPhase::Upload);
+    let publication = table.publish_checkpoint().unwrap();
+    super::tests::until(|| {
+        table
+            .inner
+            .publication_hooks
+            .entered
+            .load(std::sync::atomic::Ordering::Acquire)
+    })
+    .await;
+    let added = table.put(batch(vec![100])).await.unwrap();
+    table.await_queryable(added.revision()).await.unwrap();
+    let flush = table.request_checkpoint().unwrap();
+    let waiting = flush.wait();
+    tokio::pin!(waiting);
+    assert!(
+        futures_util::poll!(&mut waiting).is_pending(),
+        "flush must not return a previous completion"
+    );
+    table.inner.publication_hooks.release.notify_one();
+    publication.wait().await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .expect("accepted deferred flush must resume without another caller action")
+            .unwrap()
+            .target,
+        added.revision()
+    );
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    table.discard_local_checkpoint().await.unwrap();
+    assert_eq!(
+        table.read_view().unwrap().checkpoint(),
+        added.revision().revision
+    );
+    compaction_flush_values(&table, vec![200, 201, 202, 203]).await;
+    // Occupied global capacity must not prevent closing this queued history.
+    let slot = service
+        .compaction_space
+        .clone()
+        .acquire_owned()
+        .await
+        .unwrap();
+    let queued = table.request_compaction().unwrap();
+    super::tests::until(|| service.compaction_queue.lock().unwrap().ready_count() == 1).await;
+    table.close().await.unwrap();
+    assert!(matches!(queued.wait().await, Err(EngineError::Closed)));
+    assert_eq!(service.compaction_space.available_permits(), 0);
+    drop(slot);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_latest_head_preserves_unrelated_flush_and_maps_new_deletes() {
+    for values in [vec![100], vec![1, 10, 20], vec![5], vec![1, 2]] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = super::publication_tests::configured(&directory);
+        config.compaction.enabled = true;
+        config.write.maintenance_bytes += config.compaction.memory_bytes;
+        let (_service, table, _objects, reader) = setup(&config).await;
+        compaction_flush_values(&table, vec![1, 2]).await;
+        compaction_flush_values(&table, vec![10, 11]).await;
+        compaction_flush_values(&table, vec![20, 21]).await;
+        let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+        let files = fixture_files(&reader, snapshot.clone()).await;
+        let input_keys: Vec<_> = files
+            .iter()
+            .map(|file| FileKey::from_file(file.data()))
+            .collect();
+        let source = Arc::new(HeldCompactionSource {
+            reader: reader.clone(),
+            entered: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        table
+            .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+                files: Arc::new(FilesFixture {
+                    snapshot: snapshot.clone(),
+                    files,
+                }),
+                rows: source.clone(),
+            })
+            .await
+            .unwrap();
+        let build = table.request_compaction().unwrap();
+        // Both opens must overlap before either input can advance.
+        tokio::select! {
+            entered = source.entered.acquire_many(3) => entered.unwrap().forget(),
+            completed = build.clone().wait() => panic!("build completed before three concurrent inputs: {completed:?}"),
+        }
+        for value in &values {
+            compaction_flush_values(&table, vec![*value]).await;
+        }
+        let head = table.read_view().unwrap();
+        source.release.add_permits(3);
+        build.wait().await.unwrap();
+        let result = table.publish_checkpoint().unwrap().wait().await;
+        if values == vec![5] || values == vec![1, 2] {
+            assert!(
+                matches!(result, Err(EngineError::CompactionNoBenefit { .. })),
+                "new head file protects the crossed gap: {result:?}"
+            );
+            assert_eq!(
+                table.read_view().unwrap().directories().unwrap().generation,
+                head.directories().unwrap().generation
+            );
+        } else {
+            result.unwrap();
+            let head_files = fixture_files(&reader, head.directories().unwrap().clone()).await;
+            let retired = retired_manifest(&table, &reader).await;
+            for file in head_files
+                .iter()
+                .filter(|file| input_keys.contains(&FileKey::from_file(file.data())))
+            {
+                for identity in retirement_selection(&reader, file).await {
+                    assert!(
+                        retired.contains(&identity),
+                        "retirement must use the concurrent flush head"
+                    );
+                }
+            }
+            let after = table.read_view().unwrap();
+            assert_eq!(after.checkpoint(), head.checkpoint());
+            assert_eq!(after.queryable(), head.queryable());
+            let files = fixture_files(&reader, after.directories().unwrap().clone()).await;
+            assert!(
+                files
+                    .iter()
+                    .all(|file| !input_keys.contains(&FileKey::from_file(file.data())))
+            );
+            assert_eq!(files.len(), 1 + values.len());
+            assert_eq!(
+                files
+                    .iter()
+                    .map(|file| file.deleted().cardinality())
+                    .sum::<u64>(),
+                if values.len() == 3 { 3 } else { 0 }
+            );
+            assert_eq!(
+                files
+                    .iter()
+                    .map(|file| file.data().row_count() - file.deleted().cardinality())
+                    .sum::<u64>(),
+                if values.len() == 3 { 6 } else { 7 }
+            );
+        }
+        table.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_pre_cas_drop_and_deferred_noop() {
+    for dropping in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = super::publication_tests::configured(&directory);
+        config.compaction.enabled = true;
+        config.write.maintenance_bytes += config.compaction.memory_bytes;
+        let (_, table, memory, reader) = setup(&config).await;
+        compaction_flush_values(&table, vec![1, 2]).await;
+        compaction_flush_values(&table, vec![3, 4]).await;
+        let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+        table
+            .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+                files: Arc::new(FilesFixture {
+                    files: fixture_files(&reader, snapshot.clone()).await,
+                    snapshot,
+                }),
+                rows: reader,
+            })
+            .await
+            .unwrap();
+        table.request_compaction().unwrap().wait().await.unwrap();
+        table.inner.publication_hooks.arm(CheckpointPhase::Publish);
+        memory.attempts.lock().unwrap().clear();
+        let publication = table.publish_checkpoint().unwrap();
+        super::tests::until(|| {
+            table
+                .inner
+                .publication_hooks
+                .entered
+                .load(Ordering::Acquire)
+        })
+        .await;
+        let deferred = if dropping {
+            table.begin_drop("pre-cas-drop".into()).unwrap();
+            None
+        } else {
+            Some(table.request_checkpoint().unwrap())
+        };
+        table.inner.publication_hooks.release.notify_one();
+        if dropping {
+            assert!(matches!(
+                publication.wait().await,
+                Err(EngineError::DropPending { .. })
+            ));
+            assert!(
+                memory.attempts.lock().unwrap().is_empty(),
+                "DROP before dispatch forbids CAS"
+            );
+        } else {
+            publication.wait().await.unwrap();
+            table.discard_local_checkpoint().await.unwrap();
+            let ready = deferred.unwrap().wait().await.unwrap();
+            assert!(
+                ready.publication.is_none(),
+                "deferred no-op must not build an empty flush"
+            );
+        }
+        table.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_commit_limits_stop_before_cas() {
+    for limits in [
+        [0, u64::MAX, u64::MAX],
+        [u64::MAX, 0, u64::MAX],
+        [u64::MAX, u64::MAX, 0],
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = super::publication_tests::configured(&directory);
+        config.compaction.enabled = true;
+        config.write.maintenance_bytes += config.compaction.memory_bytes;
+        let (_, table, memory, reader) = setup(&config).await;
+        compaction_flush_values(&table, vec![1, 2]).await;
+        compaction_flush_values(&table, vec![3, 4]).await;
+        let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+        table
+            .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+                files: Arc::new(FilesFixture {
+                    files: fixture_files(&reader, snapshot.clone()).await,
+                    snapshot: snapshot.clone(),
+                }),
+                rows: reader,
+            })
+            .await
+            .unwrap();
+        table.request_compaction().unwrap().wait().await.unwrap();
+        super::compaction::test_commit_limits(&table.inner, limits);
+        memory.attempts.lock().unwrap().clear();
+        let result = table.publish_checkpoint().unwrap().wait().await;
+        assert!(
+            matches!(
+                result,
+                Err(EngineError::ResourceExhausted { .. })
+                    | Err(EngineError::CheckpointCapacity { .. })
+            ),
+            "{limits:?}: {result:?}"
+        );
+        assert!(
+            memory.attempts.lock().unwrap().is_empty(),
+            "exhausted work cannot issue CAS"
+        );
+        assert_eq!(
+            table.read_view().unwrap().directories().unwrap().generation,
+            snapshot.generation
+        );
+        assert!(!table.inner.checkpoint.lock().unwrap().cas_may_have_started);
+        let put = table.put(batch(vec![100])).await.unwrap();
+        table.await_queryable(put.revision()).await.unwrap();
+        let flush = table.request_checkpoint().unwrap();
+        let ready = tokio::time::timeout(Duration::from_secs(5), flush.wait())
+            .await
+            .expect("compaction failure must release the flush lane")
+            .unwrap();
+        assert_eq!(ready.target, put.revision());
+        assert!(table.maintenance_sample().compaction.failure.is_some());
+        table.publish_checkpoint().unwrap().wait().await.unwrap();
+        table.discard_local_checkpoint().await.unwrap();
+        table.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_definite_cas_rejection_releases_owner() {
+    {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = super::publication_tests::configured(&directory);
+        config.compaction.enabled = true;
+        config.write.maintenance_bytes += config.compaction.memory_bytes;
+        let (_, table, memory, reader) = setup(&config).await;
+        compaction_flush_values(&table, vec![1, 2]).await;
+        compaction_flush_values(&table, vec![3, 4]).await;
+        let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+        table
+            .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+                files: Arc::new(FilesFixture {
+                    files: fixture_files(&reader, snapshot.clone()).await,
+                    snapshot: snapshot.clone(),
+                }),
+                rows: reader,
+            })
+            .await
+            .unwrap();
+        table.request_compaction().unwrap().wait().await.unwrap();
+        memory.mode.store(6, Ordering::Release);
+        memory.attempts.lock().unwrap().clear();
+        let result = table.publish_checkpoint().unwrap().wait().await;
+        assert!(
+            matches!(
+                result,
+                Err(EngineError::Object(ObjectError::ResourceExhausted))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(memory.attempts.lock().unwrap().len(), 1);
+        assert_eq!(
+            table.read_view().unwrap().directories().unwrap().generation,
+            snapshot.generation
+        );
+        memory.mode.store(0, Ordering::Release);
+        let put = table.put(batch(vec![100])).await.unwrap();
+        table.await_queryable(put.revision()).await.unwrap();
+        let flush = table.request_checkpoint().unwrap();
+        let ready = tokio::time::timeout(Duration::from_secs(5), flush.wait())
+            .await
+            .expect("compaction failure must release the flush lane")
+            .unwrap();
+        assert_eq!(ready.target, put.revision());
+        assert!(table.maintenance_sample().compaction.failure.is_some());
+        table.publish_checkpoint().unwrap().wait().await.unwrap();
+        table.discard_local_checkpoint().await.unwrap();
+        table.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_close_retains_failed_cleanup_debt() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::publication_tests::configured(&directory);
+    config.compaction.enabled = true;
+    config.write.maintenance_bytes += config.compaction.memory_bytes;
+    let (_, table, _, reader) = setup(&config).await;
+    compaction_flush_values(&table, vec![1, 2]).await;
+    compaction_flush_values(&table, vec![3, 4]).await;
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    table
+        .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+            files: Arc::new(FilesFixture {
+                files: fixture_files(&reader, snapshot.clone()).await,
+                snapshot,
+            }),
+            rows: reader,
+        })
+        .await
+        .unwrap();
+    table.request_compaction().unwrap().wait().await.unwrap();
+    let invalid = directory.path().join("not-a-directory");
+    std::fs::write(&invalid, b"fixture").unwrap();
+    let work = super::compaction::work(&table.inner).unwrap();
+    let original = {
+        let mut state = work.lock().unwrap();
+        let owned = &mut state.bundle.as_mut().unwrap().directory;
+        std::mem::replace(&mut owned.path, invalid)
+    };
+    assert!(super::compaction::close_work(&table.inner).await.is_err());
+    {
+        let mut state = work.lock().unwrap();
+        assert!(
+            state.debt.is_some(),
+            "failed cleanup must retain its reservation"
+        );
+        state.debt.as_mut().unwrap().path = original;
+    }
+    super::compaction::close_work(&table.inner).await.unwrap();
+    assert!(work.lock().unwrap().debt.is_none());
+    table.close().await.unwrap();
+}
+
+struct WrongStampSource(Arc<Reader<super::publication_tests::Memory>>);
+struct WrongStampInput(Box<dyn crate::checkpoint::compaction::CompactionInput>);
+impl crate::checkpoint::compaction::CompactionInput for WrongStampInput {
+    fn next(
+        &mut self,
+    ) -> BoxFuture<'_, Result<crate::checkpoint::compaction::CompactionItem, EngineError>> {
+        Box::pin(async move {
+            let mut item = self.0.next().await?;
+            if let crate::checkpoint::compaction::CompactionItem::Batch(batch) = &mut item {
+                for stamp in &mut batch.stamps {
+                    stamp.mutation_ordinal += 1;
+                }
+            }
+            Ok(item)
+        })
+    }
+}
+impl crate::checkpoint::compaction::CompactionSource for WrongStampSource {
+    fn open(
+        &self,
+        request: crate::checkpoint::compaction::CompactionRequest,
+    ) -> BoxFuture<'_, Result<Box<dyn crate::checkpoint::compaction::CompactionInput>, EngineError>>
+    {
+        Box::pin(async move {
+            let input =
+                crate::checkpoint::compaction::CompactionSource::open(self.0.as_ref(), request)
+                    .await?;
+            Ok(Box::new(WrongStampInput(input))
+                as Box<dyn crate::checkpoint::compaction::CompactionInput>)
+        })
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_non_d_new_pk_mismatch_is_corruption() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::publication_tests::configured(&directory);
+    config.compaction.enabled = true;
+    config.write.maintenance_bytes += config.compaction.memory_bytes;
+    let (_, table, memory, reader) = setup(&config).await;
+    compaction_flush_values(&table, vec![1, 2]).await;
+    compaction_flush_values(&table, vec![3, 4]).await;
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    table
+        .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+            files: Arc::new(FilesFixture {
+                files: fixture_files(&reader, snapshot.clone()).await,
+                snapshot: snapshot.clone(),
+            }),
+            rows: Arc::new(WrongStampSource(reader)),
+        })
+        .await
+        .unwrap();
+    table.request_compaction().unwrap().wait().await.unwrap();
+    memory.attempts.lock().unwrap().clear();
+    assert!(matches!(table.publish_checkpoint().unwrap().wait().await,
+        Err(EngineError::Corruption { reason }) if reason.contains("conditional PK mismatch outside D_new")));
+    assert!(memory.attempts.lock().unwrap().is_empty());
+    assert_eq!(
+        table.read_view().unwrap().directories().unwrap().generation,
+        snapshot.generation
+    );
+    super::tests::until(|| table.checkpoint_sample().phase == CheckpointPhase::Idle).await;
+    table.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_compaction_uploads_overlap_and_disable_drains_tickets() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::publication_tests::configured(&directory);
+    config.compaction.enabled = true;
+    config.write.maintenance_bytes += config.compaction.memory_bytes;
+    let (service, table, memory, reader) = setup(&config).await;
+    compaction_flush_values(&table, vec![1, 2]).await;
+    compaction_flush_values(&table, vec![3, 4]).await;
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    table
+        .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+            files: Arc::new(FilesFixture {
+                files: fixture_files(&reader, snapshot.clone()).await,
+                snapshot,
+            }),
+            rows: reader,
+        })
+        .await
+        .unwrap();
+    let hold = super::publication_tests::UploadHold::new();
+    *memory.upload_hold.lock().unwrap() = Some(hold.clone());
+    let build = table.request_compaction().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), hold.entered.acquire_many(3))
+        .await
+        .expect("independent uploads must overlap")
+        .unwrap()
+        .forget();
+    assert!(hold.peak.load(Ordering::Relaxed) >= 3);
+    assert!(hold.peak.load(Ordering::Relaxed) <= crate::common::config::COMPACTION_UPLOADS);
+    table.set_compaction_enabled(false).unwrap();
+    let waiting = build.wait();
+    tokio::pin!(waiting);
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    assert_eq!(service.compaction_space.available_permits(), 0);
+    *memory.upload_hold.lock().unwrap() = None;
+    hold.release
+        .add_permits(crate::common::config::COMPACTION_UPLOADS);
+    assert!(matches!(waiting.await, Err(EngineError::Closed)));
+    assert_eq!(hold.active.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        service.compaction_space.available_permits(),
+        config.compaction.workers
+    );
+    assert!(
+        super::compaction::work(&table.inner)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .bundle
+            .is_none()
+    );
+    assert_eq!(service.resources.used("file upload"), 0);
+    table.close().await.unwrap();
+}
+
+async fn retired_manifest(
+    table: &WriteTable,
+    reader: &Reader<super::publication_tests::Memory>,
+) -> Vec<ObjectIdentity> {
+    let view = table.read_view().unwrap();
+    let object = reader
+        .object(view.directories().unwrap().manifest.as_ref().unwrap())
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(object.bytes.as_slice()).unwrap();
+    serde_json::from_value(value["retired"].clone())
+        .expect("manifest must contain retirement candidates")
+}
+
+fn retirement_identity(reference: &ObjectRef) -> ObjectIdentity {
+    ObjectIdentity {
+        key: ObjectKey::new(reference.key()).unwrap(),
+        version: ObjectVersion(reference.version().into()),
+        length: reference.length(),
+        sha256: *reference.digest(),
+    }
+}
+
+async fn retirement_selection(
+    reader: &Reader<super::publication_tests::Memory>,
+    file: &FileState,
+) -> Vec<ObjectIdentity> {
+    let SelectionMode::Paged(root) = file.deleted().mode() else {
+        return Vec::new();
+    };
+    let mut objects = Vec::new();
+    for number in 0..file.data().row_count().div_ceil(65536) {
+        if let Some(LeafValue::Selection { page, .. }) = reader
+            .lookup(
+                DirectoryKind::Selection,
+                Some(root.clone()),
+                &number.to_be_bytes(),
+            )
+            .await
+            .unwrap()
+        {
+            objects.push(retirement_identity(&page));
+        }
+    }
+    objects
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_checkpoint_retired_objects_follow_flush_and_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = super::publication_tests::configured(&dir);
+    config.compaction.enabled = true;
+    config.write.maintenance_bytes += config.compaction.memory_bytes;
+    let (_service, table, _memory, reader) = setup_with_layout(
+        &config,
+        crate::common::config::AnalyticsFormatLimits::correctness_profile(),
+        crate::catalog::PhysicalLayoutSpec {
+            cluster_by: None,
+            bloom_keys: vec![1],
+        },
+    )
+    .await;
+    compaction_flush_values(&table, vec![1, 2, 3, 4]).await;
+    assert!(retired_manifest(&table, &reader).await.is_empty());
+    compaction_flush_values(&table, vec![2]).await;
+    assert!(retired_manifest(&table, &reader).await.is_empty());
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let files = fixture_files(&reader, snapshot).await;
+    let mut expected = Vec::new();
+    for file in &files {
+        expected.extend(retirement_selection(&reader, file).await);
+    }
+    assert_eq!(expected.len(), 1);
+    compaction_flush_values(&table, vec![3]).await;
+    assert_eq!(retired_manifest(&table, &reader).await, expected);
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let files = fixture_files(&reader, snapshot).await;
+    let original = files
+        .iter()
+        .find(|file| file.data().row_count() == 4)
+        .unwrap();
+    expected = retirement_selection(&reader, original).await;
+    compaction_flush_values(&table, vec![1, 4]).await;
+    assert_eq!(
+        retired_manifest(&table, &reader).await,
+        expected,
+        "All must retire the old paged selection"
+    );
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let before = fixture_files(&reader, snapshot.clone()).await;
+    table
+        .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+            files: Arc::new(FilesFixture {
+                snapshot,
+                files: before.clone(),
+            }),
+            rows: reader.clone(),
+        })
+        .await
+        .unwrap();
+    table.request_compaction().unwrap().wait().await.unwrap();
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let after = fixture_files(&reader, snapshot).await;
+    expected.clear();
+    for file in &before {
+        if after
+            .iter()
+            .any(|remaining| remaining.data() == file.data())
+        {
+            continue;
+        }
+        for reference in [
+            file.data().data(),
+            file.data().integrity(),
+            file.data().metadata(),
+        ] {
+            expected.push(retirement_identity(reference));
+        }
+        let object = reader.object(file.data().metadata()).await.unwrap();
+        let refs: Vec<(Option<u64>, serde_json::Value)> =
+            serde_json::from_slice(object.bytes.as_slice()).unwrap();
+        assert!(
+            refs.iter()
+                .any(|(_, reference)| reference["kind"] == "Bloom")
+        );
+        for (_, mut reference) in refs {
+            reference.as_object_mut().unwrap().remove("kind");
+            expected.push(serde_json::from_value(reference).unwrap());
+        }
+        expected.extend(retirement_selection(&reader, file).await);
+    }
+    assert!(!expected.is_empty());
+    let mut actual = retired_manifest(&table, &reader).await;
+    expected.sort_by(|a, b| a.key.as_str().cmp(b.key.as_str()));
+    actual.sort_by(|a, b| a.key.as_str().cmp(b.key.as_str()));
+    assert_eq!(actual, expected, "all input attachments, no shared packs");
+    table.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_checkpoint_retired_manifest_limit_keeps_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = super::publication_tests::configured(&dir);
+    config.checkpoint.max_manifest_bytes = 10_000;
+    config.compaction.enabled = true;
+    config.write.maintenance_bytes += config.compaction.memory_bytes;
+    let (_service, table, memory, reader) = setup(&config).await;
+    for values in [
+        vec![1, 2],
+        vec![10, 11],
+        vec![20, 21],
+        vec![30, 31],
+        vec![40, 41],
+    ] {
+        compaction_flush_values(&table, values).await;
+    }
+    let before = table.read_view().unwrap();
+    let snapshot = before.directories().unwrap().clone();
+    let files = fixture_files(&reader, snapshot.clone()).await;
+    table
+        .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+            files: Arc::new(FilesFixture {
+                snapshot: snapshot.clone(),
+                files,
+            }),
+            rows: reader,
+        })
+        .await
+        .unwrap();
+    table.request_compaction().unwrap().wait().await.unwrap();
+    memory.attempts.lock().unwrap().clear();
+    let failure = table.publish_checkpoint().unwrap().wait().await;
+    assert!(
+        matches!(
+            failure,
+            Err(EngineError::CheckpointCapacity {
+                resource: "analytics manifest",
+                ..
+            })
+        ),
+        "{failure:?}"
+    );
+    assert!(
+        memory.attempts.lock().unwrap().is_empty(),
+        "oversized manifest must not send CURRENT CAS"
+    );
+    let after = table.read_view().unwrap();
+    assert_eq!(after.directories().unwrap().generation, snapshot.generation);
+    assert_eq!(after.directories().unwrap().manifest, snapshot.manifest);
+    assert_eq!(after.directories().unwrap().files, snapshot.files);
+    assert_eq!(after.queryable(), before.queryable());
+    assert_eq!(after.checkpoint(), before.checkpoint());
+    // Definite pre-CAS rejection releases the owner and leaves flush usable.
+    compaction_flush_values(&table, vec![100]).await;
+    table.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_checkpoint_retirement_metadata_failure_prevents_cas() {
+    for corrupt_bytes in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = super::publication_tests::configured(&dir);
+        config.compaction.enabled = true;
+        config.write.maintenance_bytes += config.compaction.memory_bytes;
+        let (_service, table, memory, reader) = setup(&config).await;
+        compaction_flush_values(&table, vec![1, 2]).await;
+        compaction_flush_values(&table, vec![10, 11]).await;
+        compaction_flush_values(&table, vec![20, 21]).await;
+        let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+        let files = fixture_files(&reader, snapshot.clone()).await;
+        let metadata = ObjectKey::new(files[0].data().metadata().key()).unwrap();
+        table
+            .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+                files: Arc::new(FilesFixture {
+                    snapshot: snapshot.clone(),
+                    files,
+                }),
+                rows: reader,
+            })
+            .await
+            .unwrap();
+        table.request_compaction().unwrap().wait().await.unwrap();
+        let original = {
+            let mut objects = memory.objects.lock().unwrap();
+            let original = objects.remove(&metadata).unwrap();
+            if corrupt_bytes {
+                let mut corrupt = original.clone();
+                corrupt.bytes =
+                    ObjectBytes::new(vec![0; original.bytes.as_slice().len()], usize::MAX).unwrap();
+                objects.insert(metadata.clone(), corrupt);
+            }
+            original
+        };
+        memory.attempts.lock().unwrap().clear();
+        let result = table.publish_checkpoint().unwrap().wait().await;
+        assert!(
+            result.is_err(),
+            "missing or corrupt attachments cannot produce partial candidates"
+        );
+        assert!(memory.attempts.lock().unwrap().is_empty());
+        assert_eq!(
+            table.read_view().unwrap().directories().unwrap().manifest,
+            snapshot.manifest
+        );
+        memory.objects.lock().unwrap().insert(metadata, original);
+        compaction_flush_values(&table, vec![100]).await;
+        table.close().await.unwrap();
     }
 }

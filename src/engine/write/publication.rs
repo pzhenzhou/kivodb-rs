@@ -164,6 +164,7 @@ impl WriteTable {
             .checkpoint
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        super::compaction::handoff(&self.inner, &mut s)?;
         if !self.inner.service.config.checkpoint.publish {
             return Err(EngineError::Unsupported {
                 operation: "checkpoint publication disabled",
@@ -396,10 +397,32 @@ fn finish(table: &Arc<Table>, result: Result<RevisionToken, EngineError>) {
     if s.pending.is_none() && result.is_err() {
         s.phase = CheckpointPhase::LocalReady;
     }
+    let compaction_failure = if s.compacting() && !pending && s.blocked.is_none() {
+        failure.clone()
+    } else {
+        None
+    };
+    let cleanup = compaction_failure
+        .as_ref()
+        .map(|_| super::checkpointing::take_cleanup(table, &mut s));
     super::maintenance::publication_finished(table, pending, failure, attempts);
-    s.published.send_replace(Some(result));
-    table.checkpoint_idle.send_replace(true);
+    let published = s.published.clone();
+    table.checkpoint_idle.send_replace(cleanup.is_none());
     drop(s);
+    if let Some(error) = &compaction_failure
+        && let Ok(policy) = super::compaction::lock(table)
+        && let Some(candidate) = &policy.candidate
+        && super::compaction::finished(table, candidate, Some(error)).is_err()
+    {
+        table.service.mark_failed();
+    }
+    published.send_replace(Some(result));
+    if let Some(cleanup) = cleanup {
+        let table = table.clone();
+        tokio::spawn(async move {
+            let _ = super::checkpointing::finish_cleanup(&table, cleanup).await;
+        });
+    }
     if let Some((orphan, evicted)) = diagnostic {
         use std::io::Write;
         let logged = writeln!(std::io::stderr(), "checkpoint_orphan history={:?} publication={} prefix={} last_key={} objects={} possible_bytes={} unknown={}", orphan.identity, orphan.publication_id, orphan.prefix, orphan.last_key, orphan.attempted_objects, orphan.possible_bytes, orphan.outcome_unknown).is_ok();
@@ -513,6 +536,7 @@ async fn start(
                 &mut remaining,
                 RemotePhase::Artifact,
                 &manifest.publication,
+                None,
             )
             .await?,
         );
@@ -547,6 +571,7 @@ async fn start(
         &mut remaining,
         RemotePhase::RemoteManifest,
         &manifest.publication,
+        None,
     )
     .await?;
     if tokio::time::Instant::now() >= upload_deadline {
@@ -728,17 +753,34 @@ async fn resolve(
         if tokio::time::Instant::now() >= deadline {
             break;
         }
-        table
-            .checkpoint
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .attempts += 1;
-        // Record before dispatch. A later phase or missing receipt cannot erase this fact.
-        table
-            .checkpoint
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .cas_may_have_started = true;
+        // The gate orders first dispatch against DROP. Once admitted here, a
+        // later DROP must drain the original CAS and its resolution responsibility.
+        let admission = {
+            let gate = table.gate.lock().map_err(|_| super::failed())?;
+            let mut state = table.checkpoint.lock().map_err(|_| super::failed())?;
+            if !state.cas_may_have_started && gate.dropped {
+                Err(EngineError::Dropped)
+            } else if !state.cas_may_have_started && gate.drop_pending.is_some() {
+                Err(EngineError::DropPending {
+                    operation: gate.drop_pending.clone().expect("pending DROP"),
+                })
+            } else {
+                state.attempts += 1;
+                state.cas_may_have_started = true;
+                Ok(())
+            }
+        };
+        if let Err(error) = admission {
+            let discarded = table
+                .checkpoint
+                .lock()
+                .map_err(|_| super::failed())?
+                .pending
+                .take();
+            unpause(table, &pending.pause);
+            drop(discarded);
+            return Err(error);
+        }
         let outcome = io::put(
             remote,
             key.clone(),
@@ -764,6 +806,14 @@ async fn resolve(
                 .await;
             }
             Err(ObjectError::OutcomeUnknown(_)) => {
+                if table
+                    .checkpoint
+                    .lock()
+                    .map_err(|_| super::failed())?
+                    .compacting()
+                {
+                    super::compaction::record_commit(table, true)?;
+                }
                 uncertain = true;
                 phase(table, CheckpointPhase::Resolve);
                 block(table, unknown(table, &pending.id));
@@ -1381,6 +1431,13 @@ impl super::indexing::Scheduler {
         work: impl Future<Output = Result<RevisionToken, EngineError>> + Send + 'static,
     ) {
         tokio::spawn(async move {
+            let (compacting, resolving) = {
+                let state = table.checkpoint.lock().expect("publication state");
+                (state.compacting(), state.pending.is_some())
+            };
+            if compacting && !resolving {
+                let _ = super::compaction::begin_commit(&table);
+            }
             let result = match tokio::spawn(work).await {
                 Ok(result) => result,
                 Err(e) => {
@@ -1391,6 +1448,15 @@ impl super::indexing::Scheduler {
                     Err(failure)
                 }
             };
+            if compacting {
+                let unresolved = table
+                    .checkpoint
+                    .lock()
+                    .expect("publication state")
+                    .pending
+                    .is_some();
+                let _ = super::compaction::end_commit(&table, unresolved);
+            }
             finish(&table, result);
         });
     }
@@ -1426,6 +1492,7 @@ async fn upload(
     remaining: &mut usize,
     phase: RemotePhase,
     publication: &str,
+    work: Option<&crate::resources::WorkLimit>,
 ) -> Result<ObjectIdentity, EngineError> {
     if *remaining == 0 || tokio::time::Instant::now() >= deadline {
         return Err(EngineError::MaintenanceDeadline {
@@ -1444,6 +1511,9 @@ async fn upload(
         operation: key.as_str().into(),
     };
     while *remaining > 0 && tokio::time::Instant::now() < deadline {
+        if let Some(work) = work {
+            work.charge(bytes.len() as u64)?;
+        }
         table
             .checkpoint
             .lock()
@@ -1498,8 +1568,9 @@ async fn start_analytics(
     proposal: Arc<dyn checkpoint::analytics::Proposal>,
 ) -> Result<RevisionToken, EngineError> {
     let capture = proposal.view();
-    if capture.base_manifest() != Some(&head.current.manifest)
-        || capture.checkpoint() != head.current.checkpoint
+    if (!proposal.physical_rewrite()
+        && (capture.base_manifest() != Some(&head.current.manifest)
+            || capture.checkpoint() != head.current.checkpoint))
         || capture.queryable() < capture.checkpoint()
         || (capture.queryable() == capture.checkpoint() && !proposal.physical_rewrite())
     {
@@ -1525,10 +1596,22 @@ async fn start_analytics(
     hook(table, CheckpointPhase::Upload).await;
     let permit = cpu(table).await?;
     let runtime = tokio::runtime::Handle::current();
+    let head_view = table
+        .publication
+        .lock()
+        .map_err(|_| super::failed())?
+        .2
+        .view
+        .clone();
+    if head_view.base_manifest() != Some(&head.current.manifest)
+        || head_view.identity() != &head.current.history
+    {
+        return Err(checkpoint::corrupt("compaction publication head changed"));
+    }
     let build = proposal.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        runtime.block_on(build.freeze(deadline))
+        runtime.block_on(build.freeze(head_view, deadline))
     })
     .await
     .map_err(error)?;
@@ -1560,7 +1643,12 @@ async fn start_analytics(
     })?;
     if frozen.snapshot.generation != head.current.generation + 1
         || frozen.snapshot.identity != head.current.history
-        || frozen.snapshot.checkpoint != capture.queryable()
+        || frozen.snapshot.checkpoint
+            != if proposal.physical_rewrite() {
+                head.current.checkpoint
+            } else {
+                capture.queryable()
+            }
     {
         return Err(checkpoint::corrupt("analytics frozen capture"));
     }
@@ -1579,6 +1667,7 @@ async fn start_analytics(
         &mut remaining,
         RemotePhase::RemoteManifest,
         &id,
+        frozen.upload_work.as_deref(),
     )
     .await?;
     frozen.snapshot.manifest = Some(Arc::new(
@@ -1647,6 +1736,7 @@ async fn start_analytics(
         handoff,
         workspace,
         deadline,
+        frozen.relocation,
     )
     .await
     {
@@ -1702,6 +1792,7 @@ async fn prepare_analytics(
     handoff: crate::resources::Lease,
     workspace: Arc<crate::resources::Loan>,
     deadline: tokio::time::Instant,
+    relocation: Option<checkpoint::analytics::Relocation>,
 ) -> Result<Arc<ReadView>, EngineError> {
     let mut idle = table.index_idle.subscribe();
     while !*idle.borrow_and_update() {
@@ -1718,6 +1809,82 @@ async fn prepare_analytics(
             previous.queryable,
         )?
     };
+    if let Some(relocation) = relocation {
+        let roots = previous.roots.clone();
+        let schema = previous.schema.clone();
+        let permit = cpu(table).await?;
+        let limit = table.service.config.compaction.memory_bytes;
+        let (roots, rows) = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _workspace = workspace;
+            let mut readers = Vec::with_capacity(relocation.mapping.inputs.len());
+            for index in 0..relocation.mapping.inputs.len() {
+                readers.push(None);
+                // Open lazily: an untouched input does not require mapping I/O.
+                if roots.base_overlay().contains_key(
+                    &crate::storage::analytics::page::FileKey::from_file(
+                        relocation.mapping.inputs[index].data(),
+                    ),
+                ) {
+                    let mut reader = relocation.mapping.open(index)?;
+                    reader.work = Some(relocation.page_work.clone());
+                    readers[index] = Some(reader);
+                }
+            }
+            roots.remap_overlay(
+                &schema,
+                &relocation.mapping.inputs,
+                &relocation.outputs,
+                |input, old| {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(EngineError::MaintenanceDeadline {
+                            phase: "compaction overlay",
+                        });
+                    }
+                    let position = readers[input]
+                        .as_mut()
+                        .ok_or_else(|| checkpoint::corrupt("missing overlay mapping reader"))?
+                        .lookup(old)?;
+                    if relocation
+                        .deleted
+                        .get(position.output)
+                        .is_none_or(|deleted| deleted.contains(position.ordinal))
+                    {
+                        return Err(checkpoint::corrupt(
+                            "compaction overlay maps deleted output",
+                        ));
+                    }
+                    Ok((position.output, position.ordinal))
+                },
+                handoff,
+                limit,
+            )
+        })
+        .await
+        .map_err(error)??;
+        #[cfg(test)]
+        table
+            .analytics_overlay_rows
+            .fetch_add(rows, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(test))]
+        let _ = rows;
+        return Ok(Arc::new(ReadView {
+            reader: None,
+            schema: previous.schema.clone(),
+            history_format: previous.history_format.clone(),
+            base: Some(manifest),
+            directories: Some(snapshot),
+            resident: None,
+            epoch: previous.epoch + 1,
+            queryable: previous.queryable,
+            roots: Arc::new(roots),
+            tail: pin,
+        }));
+    }
+    #[cfg(test)]
+    table
+        .analytics_full_rebases
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut roots = IndexSnapshot::empty(&table.definition);
     let mut through = pin.interval().0;
     while through < pin.interval().1 {

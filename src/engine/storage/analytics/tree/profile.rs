@@ -340,6 +340,7 @@ fn mutations(rows: u64, width: usize, files: u64, delta: u64, distribution: &str
                 _ => unreachable!(),
             };
             Mutation {
+                expected: Default::default(),
                 key: key(n, width),
                 value: Some(value(n, files, 2)),
             }

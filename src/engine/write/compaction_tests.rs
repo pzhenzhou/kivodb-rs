@@ -372,3 +372,24 @@ async fn in_flight_io_keeps_its_charge_until_the_owner_finishes() {
     tokio::time::advance(Duration::from_secs(1)).await;
     state.charge_io(100, &config, Instant::now()).unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn commit_feedback_excludes_unknown_resolution_wait() {
+    let config = CompactionConfig::default();
+    let mut state = State {
+        budget: config.input_bytes,
+        ..Default::default()
+    };
+    state.commit_start(Instant::now());
+    tokio::time::advance(Duration::from_millis(10)).await;
+    state.commit_observe(Instant::now(), true, &config);
+    tokio::time::advance(Duration::from_secs(10)).await;
+    state.commit_observe(Instant::now(), false, &config);
+    assert_eq!(state.commit_window, Duration::from_millis(10));
+    assert_eq!(state.unknown_wait, Duration::from_secs(10));
+    assert_eq!(state.budget, config.input_bytes);
+    state.commit_start(Instant::now());
+    tokio::time::advance(config.commit_window_target + Duration::from_millis(1)).await;
+    state.commit_observe(Instant::now(), false, &config);
+    assert_eq!(state.budget, config.input_bytes / 2);
+}

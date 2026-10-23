@@ -62,11 +62,14 @@ pub struct Readers {
 
 mod build;
 pub(crate) mod catalog;
+pub(crate) mod commit;
 mod cursor;
 pub(crate) mod fanout;
+pub(crate) mod mapping;
 pub mod plan;
 pub(crate) mod select;
 pub(crate) use build::build;
+#[cfg(test)]
 pub(crate) use cursor::Cursor;
 #[cfg(test)]
 pub(crate) mod tests;

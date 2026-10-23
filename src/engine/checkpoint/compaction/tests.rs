@@ -462,6 +462,7 @@ fn exhaustive_small_rewrites_strictly_reduce_potential() {
                         > 1
                 })
                 .map(|(key, index)| plan::LiveWitness {
+                    cluster: key.to_be_bytes().to_vec(),
                     file: files[*index].key.clone(),
                     ordinal: rows[*index].0.iter().position(|k| k == key).unwrap() as u64,
                 });

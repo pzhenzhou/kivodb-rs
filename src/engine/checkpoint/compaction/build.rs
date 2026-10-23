@@ -8,12 +8,15 @@ use super::plan::{Evidence, LiveWitness};
 use crate::write::compaction;
 
 pub(crate) struct Built {
+    pub commit_lease: Arc<crate::resources::Lease>,
     pub data: crate::checkpoint::analytics::data::LocalData,
     pub removed: Vec<FileKey>,
     pub evidence: Evidence,
+    pub mapping: Arc<super::mapping::Mapping>,
 }
 
-use super::{CompactionRequest, Cursor, Readers};
+use super::mapping::{Mapping, Position, Record};
+use super::{CompactionRequest, Readers, cursor};
 use crate::api::EngineError;
 use crate::storage::analytics::page::FileKey;
 pub(crate) async fn build<S: crate::storage::analytics::file_write::DataObjects + 'static>(
@@ -23,6 +26,32 @@ pub(crate) async fn build<S: crate::storage::analytics::file_write::DataObjects 
     config: &crate::common::config::CheckpointConfig,
     writer: Arc<crate::storage::analytics::file_write::FileWriter<S>>,
     readers: Readers,
+) -> Result<Built, EngineError> {
+    let mut owners = tokio::task::JoinSet::new();
+    let result = build_inner(table, view, directory, config, writer, readers, &mut owners).await;
+    let mut failure = None;
+    while let Some(joined) = owners.join_next().await {
+        if let Err(error) = joined
+            .map_err(crate::checkpoint::worker_error)
+            .and_then(|value| value)
+        {
+            failure.get_or_insert(error);
+        }
+    }
+    match result {
+        Err(error) => Err(error),
+        Ok(built) => failure.map_or(Ok(built), Err),
+    }
+}
+#[allow(clippy::too_many_arguments)]
+async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'static>(
+    table: &crate::write::WriteTable,
+    view: Arc<crate::write::ReadView>,
+    directory: &mut crate::checkpoint::build::Directory,
+    config: &crate::common::config::CheckpointConfig,
+    writer: Arc<crate::storage::analytics::file_write::FileWriter<S>>,
+    readers: Readers,
+    owners: &mut tokio::task::JoinSet<Result<(), EngineError>>,
 ) -> Result<Built, EngineError> {
     let settings = table.compaction_config();
     let deadline = tokio::time::Instant::now() + config.retry_round_timeout;
@@ -39,13 +68,19 @@ pub(crate) async fn build<S: crate::storage::analytics::file_write::DataObjects 
     let removed = candidate.inputs.iter().map(|f| f.key.clone()).collect();
     let mut moved = vec![0u64; files.len()];
     let mut overlap = None;
-    let primary = table.compaction_primary();
-    let batch_budget = config.analytics_sort_chunk_bytes() / settings.max_inputs as u64;
+    let batch_budget = config.analytics_sort_chunk_bytes() / (2 * settings.max_inputs) as u64;
     let mut cursors = Vec::new();
     let mut heads = Vec::new();
+    let mapping = Mapping {
+        paths: (0..files.len())
+            .map(|index| directory.path.join(format!("mapping-{index}.bin")))
+            .collect(),
+        counts: vec![0; files.len()],
+        inputs: files.clone(),
+    };
     for file in files {
-        let mut cursor = Cursor::open(
-            readers.rows.as_ref(),
+        cursors.push(cursor::prefetch(
+            readers.rows.clone(),
             CompactionRequest {
                 snapshot: snapshot.clone(),
                 file,
@@ -54,10 +89,11 @@ pub(crate) async fn build<S: crate::storage::analytics::file_write::DataObjects 
                 deadline,
                 lease: lease.clone(),
             },
-        )
-        .await?;
-        heads.push(cursor.next(primary.as_ref()).await?);
-        cursors.push(cursor);
+            owners,
+        ));
+    }
+    for cursor in &mut cursors {
+        heads.push(cursor.recv().await.transpose()?);
     }
     let path = directory.path.clone();
     tokio::task::spawn_blocking(move || std::fs::create_dir_all(path))
@@ -65,7 +101,10 @@ pub(crate) async fn build<S: crate::storage::analytics::file_write::DataObjects 
         .map_err(crate::checkpoint::worker_error)?
         .map_err(crate::checkpoint::io)?;
     let mut positions = vec![0usize; heads.len()];
-    let mut output = Output::default();
+    let mut output = Output {
+        mapping: Some(mapping),
+        ..Default::default()
+    };
     loop {
         table.check_compaction_enabled()?;
         if output.rows.len() == config.rows_per_file {
@@ -74,6 +113,7 @@ pub(crate) async fn build<S: crate::storage::analytics::file_write::DataObjects 
         let remaining = config.rows_per_file - output.rows.len();
         let mut selected = Vec::new();
         let mut rows = Vec::new();
+        let mut origins = Vec::new();
         loop {
             let next = heads
                 .iter()
@@ -117,10 +157,15 @@ pub(crate) async fn build<S: crate::storage::analytics::file_write::DataObjects 
             {
                 let ordinal = heads[i].as_ref().expect("selected head").0.ordinals[positions[i]];
                 overlap = Some(LiveWitness {
+                    cluster: row.cluster.clone(),
                     file: candidate.inputs[i].key.clone(),
                     ordinal,
                 });
             }
+            origins.push((
+                i,
+                heads[i].as_ref().expect("selected head").0.ordinals[positions[i]],
+            ));
             selected.push((i, positions[i]));
             rows.push(row);
             positions[i] += 1;
@@ -172,6 +217,7 @@ pub(crate) async fn build<S: crate::storage::analytics::file_write::DataObjects 
         }
         output.bytes += bytes;
         output.rows.extend(rows);
+        output.origins.extend(origins);
         output.batches.push(batch);
         for i in 0..heads.len() {
             if heads[i]
@@ -179,12 +225,22 @@ pub(crate) async fn build<S: crate::storage::analytics::file_write::DataObjects 
                 .is_some_and(|(_, rows)| positions[i] == rows.len())
             {
                 heads[i] = None;
-                heads[i] = cursors[i].next(primary.as_ref()).await?;
+                heads[i] = cursors[i].recv().await.transpose()?;
                 positions[i] = 0;
             }
         }
     }
     output.emit(&view, directory, config, &writer).await?;
+    let mut mapping = output.mapping.take().expect("build mapping");
+    let limit = config.temp_bytes;
+    output.mapping = Some(
+        directory
+            .blocking(move |directory| {
+                mapping.append(vec![Vec::new(); mapping.inputs.len()], directory, limit)?;
+                Ok(mapping)
+            })
+            .await?,
+    );
     let work_config = config.clone();
     let runs = output.runs;
     let sorted = directory
@@ -225,13 +281,28 @@ pub(crate) async fn build<S: crate::storage::analytics::file_write::DataObjects 
             })
             .await?;
     }
+    // Reserve commit metadata while build ownership is still independent of
+    // publication. The allowance includes mapping buffers and per-row maps.
+    let commit_bytes = moved
+        .iter()
+        .sum::<u64>()
+        .saturating_mul(256)
+        .saturating_add(candidate.inputs.len() as u64 * 24 * 1024);
+    crate::checkpoint::bound(
+        "compaction commit metadata",
+        commit_bytes,
+        config.memory_bytes,
+    )?;
+    let commit_lease = writer.reserve_artifact_metadata(commit_bytes)?;
     Ok(Built {
+        commit_lease,
         data: crate::checkpoint::analytics::data::LocalData {
             files: output.files,
             sorted,
         },
         removed,
         evidence,
+        mapping: Arc::new(output.mapping.expect("build mapping")),
     })
 }
 
@@ -244,6 +315,8 @@ struct Output {
     batches: Vec<RecordBatch>,
     rows: Vec<crate::checkpoint::analytics::sort::Row>,
     bytes: u64,
+    origins: Vec<(usize, u64)>,
+    mapping: Option<Mapping>,
 }
 impl Output {
     async fn emit<S: crate::storage::analytics::file_write::DataObjects + 'static>(
@@ -291,6 +364,7 @@ impl Output {
             })
             .await?;
         self.runs.push(run);
+        let first_output = self.files.len();
         crate::checkpoint::analytics::data::encode_block(
             view,
             writer,
@@ -301,6 +375,35 @@ impl Output {
             physical,
         )
         .await?;
+        let mut mapping = self.mapping.take().expect("build mapping");
+        let mut records = vec![Vec::new(); mapping.inputs.len()];
+        let mut origins = std::mem::take(&mut self.origins).into_iter();
+        for (index, file) in self.files.iter().enumerate().skip(first_output) {
+            for ordinal in 0..file.data.rows() {
+                let (input, old_ordinal) = origins
+                    .next()
+                    .ok_or_else(|| crate::checkpoint::corrupt("mapping output count"))?;
+                records[input].push(Record {
+                    old_ordinal,
+                    position: Position {
+                        output: index,
+                        ordinal,
+                    },
+                });
+            }
+        }
+        if origins.next().is_some() {
+            return Err(crate::checkpoint::corrupt("mapping excess rows"));
+        }
+        let limit = config.temp_bytes;
+        self.mapping = Some(
+            directory
+                .blocking(move |directory| {
+                    mapping.append(records, directory, limit)?;
+                    Ok(mapping)
+                })
+                .await?,
+        );
         self.bytes = 0;
         Ok(())
     }

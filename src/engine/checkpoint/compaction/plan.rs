@@ -66,6 +66,7 @@ pub(crate) struct Candidate {
 /// An ordinal in the captured immutable input file.
 #[derive(Clone, Debug)]
 pub struct LiveWitness {
+    pub cluster: Vec<u8>,
     pub file: FileKey,
     pub ordinal: u64,
 }

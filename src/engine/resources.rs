@@ -416,3 +416,31 @@ mod tests {
         assert_eq!(ledger.used("bytes"), 0);
     }
 }
+
+/// A shared, non-renewable work allowance. Charge before dispatch, including retries.
+#[derive(Debug)]
+pub(crate) struct WorkLimit {
+    remaining: std::sync::atomic::AtomicU64,
+    resource: &'static str,
+}
+impl WorkLimit {
+    pub fn new(resource: &'static str, limit: u64) -> Self {
+        Self {
+            remaining: std::sync::atomic::AtomicU64::new(limit),
+            resource,
+        }
+    }
+
+    pub fn charge(&self, amount: u64) -> Result<(), EngineError> {
+        self.remaining
+            .fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |remaining| remaining.checked_sub(amount),
+            )
+            .map(|_| ())
+            .map_err(|_| EngineError::ResourceExhausted {
+                resource: self.resource,
+            })
+    }
+}

@@ -40,6 +40,7 @@ pub struct TailVersion {
 /// the containing generation retains the accepted revision's resource lease.
 #[derive(Clone)]
 pub struct FileOverlay {
+    remap_lease: Option<Arc<crate::resources::Lease>>,
     pub domain: crate::storage::analytics::row_selection::Domain,
     pub pages: OrdMap<u64, Arc<crate::storage::analytics::row_selection::RowSelection>>,
 }
@@ -114,6 +115,7 @@ impl IndexSnapshot {
             .get(&location.file_key)
             .cloned()
             .unwrap_or(FileOverlay {
+                remap_lease: None,
                 domain: domain.clone(),
                 pages: OrdMap::new(),
             });
@@ -137,6 +139,107 @@ impl IndexSnapshot {
         overlay.pages.insert(number, Arc::new(next));
         self.overlay.insert(location.file_key.clone(), overlay);
         Ok(())
+    }
+
+    /// Remap only overlays of replaced input files. Other roots and their leases
+    /// remain shared. The caller supplies a bounded, validated position mapping.
+    pub(crate) fn remap_overlay(
+        &self,
+        schema: &TableDef,
+        inputs: &[crate::storage::analytics::FileState],
+        outputs: &[crate::storage::analytics::FileState],
+        mut lookup: impl FnMut(usize, u64) -> Result<(usize, u64), EngineError>,
+        mut lease: crate::resources::Lease,
+        limit: u64,
+    ) -> Result<(Self, u64), EngineError> {
+        use crate::storage::analytics::page::FileKey;
+        use crate::storage::analytics::row_selection::{
+            Domain, DomainKind, Membership, RowSelection,
+        };
+        let mut roots = self.clone();
+        let mut changed =
+            std::collections::BTreeMap::<(usize, u64), roaring::RoaringTreemap>::new();
+        let mut rows = 0u64;
+        let mut cost = 0u64;
+        for (index, input) in inputs.iter().enumerate() {
+            let key = FileKey::from_file(input.data());
+            let Some(overlay) = self.overlay.get(&key) else {
+                continue;
+            };
+            let domain = Domain::new(
+                schema.identity().table_id.clone(),
+                schema.identity().history_epoch.clone(),
+                DomainKind::File(input.data().file_id().into()),
+                input.data().row_count(),
+            )
+            .map_err(index_error)?;
+            if overlay.domain != domain {
+                return Err(corrupt("compaction input overlay domain"));
+            }
+            cost = cost.saturating_add(4096);
+            for (number, page) in &overlay.pages {
+                let expected = RowSelection::new(domain.clone(), Membership::None)
+                    .map_err(index_error)?
+                    .page(*number)
+                    .map_err(index_error)?;
+                if page.domain() != expected.domain() {
+                    return Err(corrupt("compaction overlay page domain"));
+                }
+                let Membership::Bitmap(bits) = page.membership() else {
+                    return Err(corrupt("compaction overlay encoding"));
+                };
+                for local in bits.iter() {
+                    cost = cost.saturating_add(256);
+                    if cost > limit {
+                        return Err(EngineError::ResourceExhausted {
+                            resource: "compaction overlay work",
+                        });
+                    }
+                    let (output, ordinal) = lookup(index, number * 65536 + local)?;
+                    let file = outputs
+                        .get(output)
+                        .ok_or_else(|| corrupt("compaction overlay output"))?;
+                    if ordinal >= file.data().row_count() {
+                        return Err(corrupt("compaction overlay output ordinal"));
+                    }
+                    changed
+                        .entry((output, ordinal / 65536))
+                        .or_default()
+                        .insert(ordinal % 65536);
+                    rows += 1;
+                }
+            }
+            roots.overlay.remove(&key);
+        }
+        lease.resize("index handoff", cost, "compaction overlay remap")?;
+        let lease = Arc::new(lease);
+        for ((output, number), bits) in changed {
+            let file = outputs[output].data();
+            let key = FileKey::from_file(file);
+            let domain = Domain::new(
+                schema.identity().table_id.clone(),
+                schema.identity().history_epoch.clone(),
+                DomainKind::File(file.file_id().into()),
+                file.row_count(),
+            )
+            .map_err(index_error)?;
+            let empty = RowSelection::new(domain.clone(), Membership::None)
+                .map_err(index_error)?
+                .page(number)
+                .map_err(index_error)?;
+            let page =
+                RowSelection::new(empty.domain().clone(), Membership::Bitmap(Arc::new(bits)))
+                    .map_err(index_error)?;
+            let mut overlay = roots.overlay.get(&key).cloned().unwrap_or(FileOverlay {
+                remap_lease: None,
+                domain,
+                pages: OrdMap::new(),
+            });
+            overlay.remap_lease = Some(lease.clone());
+            overlay.pages.insert(number, Arc::new(page));
+            roots.overlay.insert(key, overlay);
+        }
+        Ok((roots, rows))
     }
 
     /// Live raw-run positions at this complete Q prefix. No predicate postings.

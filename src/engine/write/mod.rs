@@ -231,6 +231,10 @@ pub(crate) struct Table {
     service: Arc<WriteService>,
     gate: Mutex<Gate>,
     publication: Mutex<(RunStore, WriteSample, indexing::State)>,
+    #[cfg(test)]
+    analytics_full_rebases: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    analytics_overlay_rows: std::sync::atomic::AtomicU64,
     checkpoint: Mutex<checkpointing::State>,
     compaction: Mutex<Arc<compaction::State>>,
     checkpoint_idle: watch::Sender<bool>,
@@ -294,6 +298,10 @@ impl WriteTable {
                 pending_bytes: 0,
             }),
             publication: Mutex::new((runs, WriteSample::default(), indexes)),
+            #[cfg(test)]
+            analytics_full_rebases: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            analytics_overlay_rows: std::sync::atomic::AtomicU64::new(0),
             checkpoint: Mutex::new(checkpointing::State::default()),
             compaction: Mutex::new(Arc::new(compaction::State::default())),
             checkpoint_idle: watch::channel(true).0,
@@ -720,6 +728,13 @@ impl Drop for Accepted {
             };
             self.completion.send_replace(Some(Err(error)));
         }
+        // Drain is a release barrier, including the final accepted-work lease.
+        if let Ok(lease) = self.lease.get_mut() {
+            let empty = lease.take_many(&[]);
+            drop(std::mem::replace(lease, empty));
+        } else {
+            self.table.service.mark_failed();
+        }
         let mut gate = self.table.gate.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(operation) = self.operation.get() {
             gate.pending.remove(operation);
@@ -727,6 +742,11 @@ impl Drop for Accepted {
         gate.accepted -= 1;
         gate.pending_bytes -= self.bytes.load(Ordering::Acquire);
         drop(gate);
+        #[cfg(test)]
+        self.table.hooks.accepted_at_drain.store(
+            self.table.service.resources.used("accepted requests"),
+            Ordering::Release,
+        );
         self.table.drained.notify_one();
     }
 }
@@ -1174,6 +1194,7 @@ impl ServiceLifecycle for WriteTable {
     async fn close(&self) -> Result<CloseReport, EngineError> {
         self.seal();
         self.inner.service.scheduler.stop_checkpoint(&self.inner);
+        compaction::stop_queued(&self.inner);
         if !self.inner.closing.swap(true, Ordering::AcqRel) {
             let table = self.inner.clone();
             tokio::spawn(async move {
@@ -1224,12 +1245,13 @@ impl ServiceLifecycle for WriteTable {
                         }
                     }
                 }
+                let compaction_failure = compaction::close_work(&table).await.err();
                 let owners: Vec<_> = table
                     .file_writers
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
-                let mut file_failures = Vec::new();
+                let mut file_failures: Vec<_> = compaction_failure.into_iter().collect();
                 if let Err(error) = table.gc_owner.close().await {
                     file_failures.push(error);
                 }

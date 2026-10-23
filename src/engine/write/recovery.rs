@@ -2,11 +2,12 @@
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
+use serde::Deserialize;
 
 use super::*;
 use crate::index::base::{DirectorySnapshot, OperationSource, PkSnapshot};
 use crate::object_store::{ObjectBytes, ObjectIdentity};
-use crate::storage::analytics::{Coverage, SubtreeSummary};
+use crate::storage::analytics::{Coverage, ObjectKind, ObjectRef, SubtreeSummary};
 
 /// Authenticated control bytes under the fenced CURRENT identity. The reader
 /// validates schema and the four necessary root pages, without walking all
@@ -249,6 +250,27 @@ fn coverage(v: &serde_json::Value) -> Result<Coverage, EngineError> {
     )
     .map_err(crate::checkpoint::corrupt)
 }
+/// Retirement candidates are control metadata, not live roots or delete authority.
+/// A missing field denotes an older manifest with no recorded candidates.
+fn retired_objects(value: &serde_json::Value) -> Result<Vec<ObjectIdentity>, EngineError> {
+    let Some(value) = value.get("retired") else {
+        return Ok(Vec::new());
+    };
+    let objects: Vec<ObjectIdentity> =
+        Deserialize::deserialize(value).map_err(crate::checkpoint::corrupt)?;
+    for object in &objects {
+        ObjectRef::new(
+            object.key.as_str().into(),
+            object.version.0.clone(),
+            object.length,
+            object.sha256,
+            ObjectKind::Data,
+        )
+        .map_err(crate::checkpoint::corrupt)?;
+    }
+    Ok(objects)
+}
+
 fn check_header(
     v: &serde_json::Value,
     current: &crate::authority::Current,
@@ -271,12 +293,39 @@ fn check_header(
             "analytics recovery manifest identity",
         ));
     }
+    retired_objects(v)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::object_store::{ObjectKey, ObjectVersion};
+    #[test]
+    fn analytics_recovery_retired_defaults_and_validates_identities() {
+        assert!(retired_objects(&serde_json::json!({})).unwrap().is_empty());
+        let object = ObjectIdentity {
+            key: ObjectKey::new("rust-analytics-1/checkpoint/old/data").unwrap(),
+            version: ObjectVersion("version".into()),
+            length: 12,
+            sha256: [1; 32],
+        };
+        assert_eq!(
+            retired_objects(&serde_json::json!({"retired": [object]})).unwrap(),
+            vec![object.clone()]
+        );
+        for invalid in [
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!([{"key": "../bad"}]),
+        ] {
+            assert!(retired_objects(&serde_json::json!({"retired": invalid})).is_err());
+        }
+        let mut invalid = object;
+        invalid.version = ObjectVersion(String::new());
+        assert!(retired_objects(&serde_json::json!({"retired": [invalid]})).is_err());
+    }
+
     #[test]
     fn analytics_recovery_coverage_rejects_gaps_counts_and_unknown_manifest() {
         for value in [

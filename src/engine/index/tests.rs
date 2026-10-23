@@ -141,3 +141,38 @@ fn dictionary_keys_use_logical_values_and_key_errors_remain_explicit() {
         Err(KeyError::ResourceExhausted { .. })
     ));
 }
+
+#[test]
+fn bounded_layout_encoding_stops_dictionary_expansion_before_allocating_all_keys() {
+    let definition = definition(json!({"type":"utf8"}));
+    let fields = definition
+        .keys()
+        .iter()
+        .find(|key| key.id == definition.primary_key())
+        .unwrap()
+        .fields
+        .clone();
+    let layout = crate::common::schema::PhysicalLayout::restore(
+        &definition,
+        fields.clone(),
+        fields,
+        Vec::new(),
+    )
+    .unwrap();
+    let value = "x".repeat(512);
+    let dictionary: DictionaryArray<Int8Type> =
+        std::iter::repeat_n(Some(value.as_str()), 4096).collect();
+    let input = batch(Arc::new(dictionary));
+    let codec = KeyCodec::new(&SchemaLimits::default());
+    let mut visited = 0;
+    let mut retained = 0;
+    let result =
+        codec.visit_layout_bounded(&definition, &input, &layout, 8192, |primary, cluster| {
+            visited += 1;
+            retained += 2 * (primary.key.as_bytes().len() + cluster.key.as_bytes().len());
+            assert!(retained <= 8192);
+        });
+    assert!(matches!(result, Err(KeyError::ResourceExhausted { .. })));
+    assert_eq!(visited, 3);
+    assert!(input.get_array_memory_size() < 8192);
+}

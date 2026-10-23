@@ -319,7 +319,11 @@ impl WriteTable {
             Ok(compaction) => sample.compaction = compaction,
             Err(error) => sample.failure = Some(error),
         }
-        sample.compaction_active = s.compacting && s.phase != CheckpointPhase::Idle;
+        sample.compaction_active = (s.compacting() && s.phase != CheckpointPhase::Idle)
+            || super::compaction::work(&self.inner).is_ok_and(|work| {
+                work.lock()
+                    .is_ok_and(|state| state.phase != CheckpointPhase::Idle)
+            });
         sample.last_orphan = s.last_orphan.clone();
         sample.orphan_rounds = s.orphan_rounds;
         sample.possible_orphan_bytes = s.possible_orphan_bytes;
@@ -644,7 +648,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
     }
     let failed_compaction = {
         let state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        state.compacting
+        state.compacting()
             && phase == CheckpointPhase::Idle
             && failure.is_some()
             && state.debt.is_none()
@@ -654,7 +658,6 @@ pub(super) async fn turn(table: &Arc<Table>) {
         // Compaction owns its bounded retry policy. Its capacity cannot stop flush.
         let mut state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
         state.failure = None;
-        state.compacting = false;
         drop(state);
         table
             .maintenance
@@ -695,11 +698,12 @@ pub(super) async fn turn(table: &Arc<Table>) {
     }
     let compacting = {
         let s = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        (s.compacting && (phase != CheckpointPhase::Idle || failure.is_some()))
+        (s.compacting() && (phase != CheckpointPhase::Idle || failure.is_some()))
             || (!driving
                 && c > 0
                 && super::compaction::sample(table).is_ok_and(|s| s.enabled)
-                && s.compaction_readers.is_some()
+                && super::compaction::work(table)
+                    .is_ok_and(|work| work.lock().is_ok_and(|state| state.readers.is_some()))
                 && (super::compaction::needs_check(table)
                     || table
                         .maintenance
@@ -781,7 +785,13 @@ pub(super) async fn turn(table: &Arc<Table>) {
         }
         return;
     }
-    let result = if phase == CheckpointPhase::LocalReady && !used {
+    let compaction_ready = super::compaction::work(table).is_ok_and(|work| {
+        work.lock()
+            .is_ok_and(|state| state.phase == CheckpointPhase::LocalReady)
+    });
+    let result = if (phase == CheckpointPhase::LocalReady && !used)
+        || (phase == CheckpointPhase::Idle && compaction_ready)
+    {
         writer.publish_checkpoint().map(|_| ())
     } else if phase == CheckpointPhase::Idle {
         if compacting {

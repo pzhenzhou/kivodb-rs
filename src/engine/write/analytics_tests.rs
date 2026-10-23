@@ -69,11 +69,16 @@ pub(super) async fn fixture_with_limits(
     c: &KivoConfig,
     limits: crate::common::config::AnalyticsFormatLimits,
 ) -> (Arc<WriteService>, WriteTable, Arc<Source>) {
+    fixture_with_layout(c, limits, crate::catalog::PhysicalLayoutSpec::default()).await
+}
+
+pub(super) async fn fixture_with_layout(
+    c: &KivoConfig,
+    limits: crate::common::config::AnalyticsFormatLimits,
+    layout: crate::catalog::PhysicalLayoutSpec,
+) -> (Arc<WriteService>, WriteTable, Arc<Source>) {
     let mut spec: crate::catalog::TableSpec = serde_json::from_value(serde_json::json!({"name":"analytics", "columns":{"id":{"type":"int64"}}, "keys":{"pk":["id"]}, "primary_key":"pk", "value":{"nullable":true}})).unwrap();
-    spec.analytics = Some(crate::catalog::AnalyticsSpec {
-        layout: crate::catalog::PhysicalLayoutSpec::default(),
-        limits,
-    });
+    spec.analytics = Some(crate::catalog::AnalyticsSpec { layout, limits });
     let definition = Arc::new(
         spec.compile(
             LogIdentity {
@@ -135,9 +140,14 @@ async fn analytics_unrepresentable_row_is_rejected_before_decision() {
         })
     ));
     assert_eq!(table.progress().unwrap().ingested(), before);
+    // Outcome observation does not join the preparation task's final owner.
+    table.close().await.unwrap();
+    assert_eq!(
+        table.inner.hooks.accepted_at_drain.load(Ordering::Acquire),
+        0
+    );
     assert_eq!(service.resources.used("accepted requests"), 0);
     assert_eq!(service.resources.used("accepted bytes"), 0);
-    table.close().await.unwrap();
 }
 fn object(kind: ObjectKind) -> Arc<ObjectRef> {
     Arc::new(

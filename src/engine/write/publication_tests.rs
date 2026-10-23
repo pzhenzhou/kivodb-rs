@@ -7,8 +7,8 @@ use crate::object_store::*;
 #[derive(Default)]
 pub(super) struct Hooks {
     phase: Mutex<Option<CheckpointPhase>>,
-    entered: AtomicBool,
-    release: Notify,
+    pub(super) entered: AtomicBool,
+    pub(super) release: Notify,
 }
 impl Hooks {
     pub async fn at(&self, phase: CheckpointPhase) {
@@ -27,19 +27,36 @@ impl Hooks {
         }
     }
 
-    fn arm(&self, phase: CheckpointPhase) {
+    pub(super) fn arm(&self, phase: CheckpointPhase) {
         *self.phase.lock().unwrap() = Some(phase);
         self.entered.store(false, Ordering::Release);
     }
 }
 #[derive(Default)]
 pub(super) struct Memory {
+    pub(super) upload_hold: Mutex<Option<Arc<UploadHold>>>,
     pub(super) delay_ms: std::sync::atomic::AtomicU64,
     pub(super) objects: Mutex<HashMap<ObjectKey, Object>>,
     pub(super) mode: std::sync::atomic::AtomicU8,
     pub(super) upload_failure: Mutex<Option<ObjectError>>,
     pub(super) attempts: Mutex<Vec<(ObjectBytes, WriteCondition)>>,
     previous: Mutex<Option<Object>>,
+}
+pub(super) struct UploadHold {
+    pub entered: tokio::sync::Semaphore,
+    pub release: tokio::sync::Semaphore,
+    pub active: std::sync::atomic::AtomicUsize,
+    pub peak: std::sync::atomic::AtomicUsize,
+}
+impl UploadHold {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entered: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+            active: std::sync::atomic::AtomicUsize::new(0),
+            peak: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
 }
 impl Memory {
     fn write(
@@ -135,6 +152,7 @@ impl MetadataObjects for Memory {
                     self.write(key, bytes, condition)?;
                     return Err(ObjectError::OutcomeUnknown("response lost".into()));
                 }
+                6 => return Err(ObjectError::ResourceExhausted),
                 5 => {
                     return Err(ObjectError::Unclassified {
                         writing: true,

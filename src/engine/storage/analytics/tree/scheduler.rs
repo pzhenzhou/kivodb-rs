@@ -246,6 +246,8 @@ impl Scheduler {
         self.check(deadline, &cancellation)?;
         tree = tree.with_reference_bound(self.reference);
         let workspace = self.workspace().await?;
+        let mut mismatches = Vec::new();
+        let mut mismatch_bytes = 0u64;
         let mut replaced = Vec::new();
         let mut replaced_set = std::collections::HashSet::new();
         let mut final_candidate;
@@ -318,6 +320,17 @@ impl Scheduler {
                 self.check(deadline, &cancellation)?;
                 match result {
                     Ok(mut candidate) => {
+                        for mismatch in candidate.mismatches.drain(..) {
+                            mismatch_bytes =
+                                mismatch_bytes.saturating_add(mismatch.key.len() as u64 + 64);
+                            if mismatch_bytes > config.workspace_bytes {
+                                return Err(FormatError::ResourceExhausted(
+                                    "conditional mutation results",
+                                )
+                                .into());
+                            }
+                            mismatches.push(mismatch);
+                        }
                         for page in candidate.replaced.drain(..) {
                             if replaced_set.insert(page.clone()) {
                                 replaced.push(page);
@@ -366,6 +379,7 @@ impl Scheduler {
         }
         let mut result = final_candidate;
         result.replaced = replaced;
+        result.mismatches = mismatches;
         Ok(result)
     }
 
@@ -390,6 +404,9 @@ impl Scheduler {
                 .checked_add(bytes)
                 .filter(|n| *n < self.config.workspace_bytes)
                 .ok_or(FormatError::ResourceExhausted("decoded page workspace"))?;
+            if let Some(limit) = &tree.work_limit {
+                limit.charge(batch.len() as u64)?;
+            }
             let result = self
                 .source
                 .load(PageRequest {

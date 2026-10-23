@@ -208,6 +208,56 @@ impl KeyCodec {
         self.encode_layout_fields(definition, batch, layout, layout.cluster_fields())
     }
 
+    /// Bind once and encode within a shared key-byte allowance. The allowance
+    /// includes one retained copy and one conversion copy of each key. A tuple
+    /// stops growing before it exceeds the remaining allowance.
+    pub(crate) fn visit_layout_bounded(
+        &self,
+        definition: &TableDef,
+        batch: &RecordBatch,
+        layout: &PhysicalLayout,
+        mut remaining: usize,
+        mut visit: impl FnMut(PrimaryRow, PrimaryRow),
+    ) -> Result<(), KeyError> {
+        if !layout.matches(definition) {
+            return Err(KeyError::InvalidInput(
+                "physical layout schema/history mismatch",
+            ));
+        }
+        let bound = self.bind(definition, batch)?;
+        let slots = |fields: &[FieldPath]| {
+            fields
+                .iter()
+                .map(|path| {
+                    bound
+                        .bindings
+                        .iter()
+                        .position(|(bound, _)| bound == path)
+                        .ok_or(KeyError::InvalidInput("missing physical key binding"))
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let primary = slots(layout.primary_fields())?;
+        let cluster = slots(layout.cluster_fields())?;
+        for row in 0..batch.num_rows() {
+            let key = bound.tuple_limited(&primary, row, self.max_bytes.min(remaining / 2))?;
+            remaining -= key.as_bytes().len() * 2;
+            let cluster = bound.tuple_limited(&cluster, row, self.max_bytes.min(remaining / 2))?;
+            remaining -= cluster.as_bytes().len() * 2;
+            visit(
+                PrimaryRow {
+                    key,
+                    input_ordinal: row as u64,
+                },
+                PrimaryRow {
+                    key: cluster,
+                    input_ordinal: row as u64,
+                },
+            );
+        }
+        Ok(())
+    }
+
     fn encode_layout_fields(
         &self,
         definition: &TableDef,

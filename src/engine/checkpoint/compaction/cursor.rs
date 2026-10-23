@@ -3,8 +3,6 @@ use super::{
     CompactionBatch, CompactionInput, CompactionItem, CompactionRequest, CompactionSource,
 };
 use crate::api::EngineError;
-use crate::index::base::{PkRequest, PkSnapshot};
-use crate::storage::analytics::page::FileKey;
 /// Consumer validation spans batch boundaries. EOF is a checked coverage claim,
 /// including for a fully deleted file. Partial reads never authorize removal.
 pub(crate) struct Cursor {
@@ -60,7 +58,6 @@ impl Cursor {
 
     pub(crate) async fn next(
         &mut self,
-        primary: &dyn PkSnapshot,
     ) -> Result<
         Option<(
             CompactionBatch,
@@ -119,53 +116,31 @@ impl Cursor {
                 let (batch, keys, cluster) = tokio::task::spawn_blocking(move || {
                     let codec = crate::index::KeyCodec::new(schema.limits());
                     let layout = format.layout();
-                    let keys = codec
-                        .encode_layout_primary(&schema, &batch.rows, layout)
+                    let retained = batch.rows.get_array_memory_size() as u64 + n as u64 * 256;
+                    crate::checkpoint::bound("compaction key buffers", retained, output_bytes)?;
+                    let mut keys = Vec::with_capacity(n);
+                    let mut cluster = Vec::with_capacity(n);
+                    codec
+                        .visit_layout_bounded(
+                            &schema,
+                            &batch.rows,
+                            layout,
+                            (output_bytes - retained) as usize,
+                            |key, ordering| {
+                                keys.push(key);
+                                cluster.push(ordering);
+                            },
+                        )
                         .map_err(crate::checkpoint::key_error)?;
-                    let cluster = codec
-                        .encode_layout_cluster(&schema, &batch.rows, layout)
-                        .map_err(crate::checkpoint::key_error)?;
-                    let key_bytes = keys
-                        .iter()
-                        .chain(&cluster)
-                        .map(|k| k.key.as_bytes().len() as u64 + 64)
-                        .sum::<u64>();
-                    crate::checkpoint::bound(
-                        "compaction keys",
-                        key_bytes + batch.rows.get_array_memory_size() as u64 + n as u64 * 128,
-                        output_bytes,
-                    )?;
                     Ok::<_, EngineError>((batch, keys, cluster))
                 })
                 .await
                 .map_err(crate::checkpoint::worker_error)??;
-                let old = tokio::time::timeout_at(
-                    self.request.deadline,
-                    primary.lookup_batch(PkRequest {
-                        snapshot: self.request.snapshot.clone(),
-                        keys: keys.iter().map(|k| k.key.clone()).collect(),
-                        output_bytes: self.request.output_bytes,
-                        deadline: self.request.deadline,
-                        lease: self.request.lease.clone(),
-                    }),
-                )
-                .await
-                .map_err(|_| EngineError::MaintenanceDeadline {
-                    phase: "compaction PK",
-                })??;
-                if old.len() != n {
-                    return Err(crate::checkpoint::corrupt("compaction PK count"));
-                }
-                let file_key = FileKey::from_file(self.request.file.data());
                 let mut rows = Vec::with_capacity(n);
                 for i in 0..n {
                     let ordinal = batch.ordinals[i];
                     let stamp = batch.stamps[i];
                     let cluster = cluster[i].key.as_bytes();
-                    let location = old[i]
-                        .1
-                        .as_ref()
-                        .ok_or_else(|| crate::checkpoint::corrupt("missing live compaction PK"))?;
                     if ordinal >= self.request.file.data().row_count()
                         || stamp.revision == 0
                         || stamp.revision > self.request.snapshot.checkpoint
@@ -175,11 +150,6 @@ impl Cursor {
                             .is_some_and(|(o, k)| ordinal <= *o || cluster < k.as_slice())
                         || cluster < self.request.file.data().cluster_bounds().0
                         || cluster > self.request.file.data().cluster_bounds().1
-                        || old[i].0 != keys[i].key
-                        || location.stamp != stamp
-                        || location.file_key != file_key
-                        || location.ordinal != ordinal
-                        || location.state != self.request.file
                     {
                         return Err(crate::checkpoint::corrupt(
                             "compaction row identity or order",
@@ -208,4 +178,48 @@ impl Cursor {
             }
         }
     }
+}
+
+pub(crate) type Head = (
+    CompactionBatch,
+    Vec<crate::checkpoint::analytics::sort::Row>,
+);
+/// Two permits cover both the consumer's head and the producer's next batch.
+/// The enclosing build joins every producer, including on failure.
+pub(crate) fn prefetch(
+    source: std::sync::Arc<dyn CompactionSource>,
+    request: CompactionRequest,
+    owners: &mut tokio::task::JoinSet<Result<(), EngineError>>,
+) -> tokio::sync::mpsc::Receiver<Result<Head, EngineError>> {
+    let (send, receive) = tokio::sync::mpsc::channel(1);
+    owners.spawn(async move {
+        let result = async {
+            let capacity = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+            let mut cursor = Cursor::open(source.as_ref(), request).await?;
+            while !send.is_closed() {
+                let permit = capacity
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(crate::checkpoint::worker_error)?;
+                if send.is_closed() {
+                    break;
+                }
+                let Some((mut batch, rows)) = cursor.next().await? else {
+                    break;
+                };
+                batch.lease = std::sync::Arc::new((batch.lease, permit));
+                if send.send(Ok((batch, rows))).await.is_err() {
+                    break;
+                }
+            }
+            Ok::<_, EngineError>(())
+        }
+        .await;
+        if let Err(error) = &result {
+            let _ = send.send(Err(error.clone())).await;
+        }
+        result
+    });
+    receive
 }

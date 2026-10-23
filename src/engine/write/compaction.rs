@@ -1,12 +1,13 @@
 //! Per-history policy state. Publication ownership remains in checkpointing.
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio::time::Instant;
 
 use super::{Table, WriteTable};
-use crate::api::EngineError;
+use crate::api::{CheckpointPhase, EngineError, RevisionToken};
 use crate::checkpoint;
 use crate::checkpoint::compaction::catalog::{Accounting, Catalog, Generation};
 use crate::checkpoint::compaction::plan::{Candidate, PlanIdentity, Reason};
@@ -33,6 +34,8 @@ pub struct Sample {
     pub entry_capacity: usize,
     pub byte_capacity: u64,
     pub input_budget: u64,
+    pub commit_window: Duration,
+    pub unknown_wait: Duration,
     pub io_window_bytes: u64,
     pub max_fanout: usize,
     pub fanout_warning: bool,
@@ -62,6 +65,7 @@ struct IoCharge {
 }
 #[derive(Clone)]
 pub(crate) struct State {
+    pub work: Arc<Mutex<Work>>,
     pub catalog: Option<Arc<Catalog>>,
     pub catalog_failure: Option<EngineError>,
     pub candidate: Option<Arc<Candidate>>,
@@ -72,6 +76,12 @@ pub(crate) struct State {
     paused_at: Option<Instant>,
     last_flush: Instant,
     budget: u64,
+    #[cfg(test)]
+    commit_override: Option<[u64; 3]>,
+    commit_window: Duration,
+    commit_started: Option<Instant>,
+    unknown_started: Option<Instant>,
+    unknown_wait: Duration,
     io: VecDeque<IoCharge>,
     io_bytes: u64,
     in_flight_io: u64,
@@ -87,6 +97,7 @@ pub(crate) struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            work: Arc::new(Mutex::new(Work::default())),
             catalog: None,
             catalog_failure: None,
             candidate: None,
@@ -97,6 +108,12 @@ impl Default for State {
             paused_at: None,
             last_flush: Instant::now(),
             budget: 0,
+            #[cfg(test)]
+            commit_override: None,
+            commit_window: Duration::ZERO,
+            commit_started: None,
+            unknown_started: None,
+            unknown_wait: Duration::ZERO,
             io: VecDeque::new(),
             io_bytes: 0,
             in_flight_io: 0,
@@ -609,7 +626,10 @@ pub(crate) fn installed(
 ) -> Result<(), EngineError> {
     let config = &table.service.config.compaction;
     update(table, |state| {
-        state.settle_io(config)?;
+        if !flushed {
+            state.settle_io(config)?;
+            state.candidate = None;
+        }
         if flushed {
             state.last_flush = Instant::now();
             state.dirty = true;
@@ -627,7 +647,6 @@ pub(crate) fn installed(
             }
             None => {}
         }
-        state.candidate = None;
         Ok(())
     })
 }
@@ -637,7 +656,10 @@ pub(super) fn settled(table: &Table) -> Result<(), EngineError> {
         state.settle_io(&table.service.config.compaction)?;
         state.candidate = None;
         Ok(())
-    })
+    })?;
+    let work = work(table)?;
+    work.lock().map_err(|_| super::failed())?.phase = CheckpointPhase::Idle;
+    Ok(())
 }
 
 pub(super) fn needs_check(table: &Table) -> bool {
@@ -656,6 +678,8 @@ pub(super) fn sample(table: &Table) -> Result<Sample, EngineError> {
         entry_capacity: config.no_benefit_entries,
         byte_capacity: config.no_benefit_bytes,
         input_budget: state.budget,
+        commit_window: state.commit_window,
+        unknown_wait: state.unknown_started.map_or(state.unknown_wait, |start| start.elapsed()),
         io_window_bytes: state.io_bytes.saturating_add(state.in_flight_io),
         max_fanout: state.max_fanout,
         fanout_warning: state.enabled(config) && state.max_fanout >= config.warn_fanout,
@@ -735,11 +759,12 @@ struct Queued {
     score: f64,
 }
 pub(super) async fn check_and_queue(table: Arc<Table>, input: checkpoint::build::Input) {
-    let readers = match table.checkpoint.lock() {
-        Ok(state) => state.compaction_readers.clone(),
-        Err(_) => {
-            table.service.mark_failed();
-            table.checkpoint_idle.send_replace(true);
+    let readers = match work(&table)
+        .and_then(|work| Ok(work.lock().map_err(|_| super::failed())?.readers.clone()))
+    {
+        Ok(readers) => readers,
+        Err(error) => {
+            complete_check(&table, Err(error));
             return;
         }
     };
@@ -768,6 +793,14 @@ pub(super) async fn check_and_queue(table: Arc<Table>, input: checkpoint::build:
                     );
                     return;
                 };
+                if table
+                    .index_stopped
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    drop(queue);
+                    complete_check(&table, Err(EngineError::Closed));
+                    return;
+                }
                 queue.ready.push(Queued {
                     table,
                     input,
@@ -798,13 +831,16 @@ pub(super) fn complete_check(table: &Table, result: Result<(), EngineError>) {
     if settled(table).is_err() {
         table.service.mark_failed();
     }
-    let Ok(mut state) = table.checkpoint.lock() else {
+    let Ok(work) = work(table) else {
         table.service.mark_failed();
-        table.checkpoint_idle.send_replace(true);
+        return;
+    };
+    let Ok(mut state) = work.lock() else {
+        table.service.mark_failed();
         return;
     };
     state.active = false;
-    state.phase = crate::api::CheckpointPhase::Idle;
+    state.phase = CheckpointPhase::Idle;
     state.failure = result.as_ref().err().cloned();
     let completed = result.map(|()| checkpoint::LocalReady {
         target: state.target.clone().expect("accepted compaction check"),
@@ -813,8 +849,9 @@ pub(super) fn complete_check(table: &Table, result: Result<(), EngineError>) {
         compaction: None,
     });
     state.completion.send_replace(Some(completed));
-    table.checkpoint_idle.send_replace(true);
+    state.idle.send_replace(true);
 }
+
 async fn dispatch(service: Arc<super::WriteService>) {
     loop {
         {
@@ -836,7 +873,10 @@ async fn dispatch(service: Arc<super::WriteService>) {
                 service.mark_failed();
                 return;
             };
-            queue.take_highest().expect("queued compaction")
+            queue.take_highest()
+        };
+        let Some(job) = job else {
+            continue;
         };
         if job
             .table
@@ -852,9 +892,12 @@ async fn dispatch(service: Arc<super::WriteService>) {
             continue;
         }
         {
-            let Ok(mut state) = job.table.checkpoint.lock() else {
+            let Ok(work) = work(&job.table) else {
+                continue;
+            };
+            let Ok(mut state) = work.lock() else {
                 job.table.service.mark_failed();
-                job.table.checkpoint_idle.send_replace(true);
+
                 continue;
             };
             state.phase = crate::api::CheckpointPhase::Build;
@@ -862,10 +905,7 @@ async fn dispatch(service: Arc<super::WriteService>) {
         tokio::spawn(async move {
             let worker = job.table.clone();
             if let Err(error) =
-                tokio::spawn(
-                    async move { super::checkpointing::turn(&worker, job.input, permit).await },
-                )
-                .await
+                tokio::spawn(async move { turn(&worker, job.input, permit).await }).await
             {
                 job.table.service.mark_failed();
                 complete_check(&job.table, Err(checkpoint::worker_error(error)));
@@ -915,4 +955,341 @@ impl Queue {
     pub(super) fn ready_count(&self) -> usize {
         self.ready.len()
     }
+}
+
+/// Build ownership is independent of flush. The gate serializes admission with
+/// close. Publication takes checkpoint then work when handing off a ready bundle.
+pub(crate) struct Work {
+    pub readers: Option<Readers>,
+    pub active: bool,
+    pub phase: CheckpointPhase,
+    pub target: Option<RevisionToken>,
+    pub completion: watch::Sender<Option<Result<checkpoint::LocalReady, EngineError>>>,
+    pub idle: watch::Sender<bool>,
+    pub bundle: Option<checkpoint::analytics::Bundle>,
+    pub debt: Option<checkpoint::build::Directory>,
+    pub failure: Option<EngineError>,
+    pub builds: u64,
+}
+impl Default for Work {
+    fn default() -> Self {
+        Self {
+            readers: None,
+            active: false,
+            phase: CheckpointPhase::Idle,
+            target: None,
+            completion: watch::channel(None).0,
+            idle: watch::channel(true).0,
+            bundle: None,
+            debt: None,
+            failure: None,
+            builds: 0,
+        }
+    }
+}
+pub(super) fn work(table: &Table) -> Result<Arc<Mutex<Work>>, EngineError> {
+    Ok(lock(table)?.work.clone())
+}
+pub(super) fn request(
+    writer: &WriteTable,
+) -> Result<super::checkpointing::CheckpointTicket, EngineError> {
+    if writer.check_compaction_enabled().is_err() {
+        return Err(EngineError::Unsupported {
+            operation: "compaction disabled",
+        });
+    }
+    let table = &writer.inner;
+    let gate = table.gate.lock().map_err(|_| super::failed())?;
+    super::check_available(table, &gate)?;
+    let input = {
+        let publication = table.publication.lock().map_err(|_| super::failed())?;
+        let mut view = (*publication.2.view).clone();
+        if view.history_format().is_none() || view.checkpoint() == 0 {
+            return Err(EngineError::Unsupported {
+                operation: "compaction requires analytics base",
+            });
+        }
+        view.queryable = view.checkpoint();
+        view.tail = publication.0.pin(
+            view.identity().clone(),
+            view.checkpoint(),
+            view.checkpoint(),
+        )?;
+        view.roots = Arc::new(crate::index::IndexSnapshot::empty(&table.definition));
+        checkpoint::build::Input {
+            records: view.tail.clone(),
+            view: Arc::new(view),
+        }
+    };
+    let work = work(table)?;
+    let mut state = work.lock().map_err(|_| super::failed())?;
+    if state.active || state.phase != CheckpointPhase::Idle {
+        return Ok(super::checkpointing::CheckpointTicket {
+            completion: state.completion.subscribe(),
+        });
+    }
+    if state.debt.is_some() {
+        return Err(EngineError::ResourceExhausted {
+            resource: "compaction cleanup debt",
+        });
+    }
+    state.target = Some(RevisionToken {
+        identity: input.view.identity().clone(),
+        revision: input.view.checkpoint(),
+    });
+    state.failure = None;
+    state.completion = watch::channel(None).0;
+    state.phase = CheckpointPhase::Checking;
+    state.active = true;
+    state.idle.send_replace(false);
+    let ticket = super::checkpointing::CheckpointTicket {
+        completion: state.completion.subscribe(),
+    };
+    table
+        .maintenance
+        .lock()
+        .map_err(|_| super::failed())?
+        .last_compaction = std::time::Instant::now();
+    let table = table.clone();
+    tokio::spawn(async move {
+        let owner = table.clone();
+        if let Err(error) = tokio::spawn(check_and_queue(owner, input)).await {
+            table.service.mark_failed();
+            complete_check(&table, Err(checkpoint::worker_error(error)));
+        }
+    });
+    Ok(ticket)
+}
+async fn turn(table: &Arc<Table>, input: checkpoint::build::Input, permit: OwnedSemaphorePermit) {
+    let Ok(work) = work(table) else {
+        table.service.mark_failed();
+        return;
+    };
+    let readers = {
+        let Ok(mut state) = work.lock() else {
+            table.service.mark_failed();
+            return;
+        };
+        state.builds += 1;
+        state.readers.clone()
+    };
+    let backend = match table.checkpoint.lock() {
+        Ok(state) => state.analytics_backend.clone(),
+        Err(_) => {
+            table.service.mark_failed();
+            complete_check(table, Err(super::failed()));
+            return;
+        }
+    };
+    let Some(backend) = backend else {
+        complete_check(
+            table,
+            Err(EngineError::Unsupported {
+                operation: "analytics compaction writer",
+            }),
+        );
+        return;
+    };
+    let mut config = table.service.config.checkpoint.clone();
+    config.memory_bytes = table.service.config.compaction.memory_bytes;
+    config.temp_bytes = table.service.config.compaction.temp_bytes;
+    config.max_files = table.service.config.compaction.max_output_files;
+    config.rows_per_file = table.service.config.compaction.target_rows;
+    config.max_object_bytes = table.service.config.compaction.target_bytes as usize;
+    let directory = checkpoint::build::Directory::reserved(
+        std::path::PathBuf::from(&config.directory).join(crate::common::identity::fresh_id()),
+        permit,
+    );
+    let built = backend.compact(input, directory, config, readers).await;
+    if let Ok(policy) = lock(table)
+        && let Some(candidate) = &policy.candidate
+        && finished(
+            table,
+            candidate,
+            built.as_ref().err().map(|failure| &failure.error),
+        )
+        .is_err()
+    {
+        table.service.mark_failed();
+    }
+    let Ok(mut state) = work.lock() else {
+        table.service.mark_failed();
+        return;
+    };
+    state.active = false;
+    match built {
+        Ok(bundle) => {
+            state.phase = CheckpointPhase::LocalReady;
+            state
+                .completion
+                .send_replace(Some(Ok(bundle.report.clone())));
+            state.bundle = Some(bundle);
+        }
+        Err(failure) => {
+            state.phase = CheckpointPhase::Idle;
+            state.failure = Some(failure.error.clone());
+            state.debt = failure.debt;
+            state.completion.send_replace(Some(Err(failure.error)));
+        }
+    }
+    state.idle.send_replace(true);
+}
+
+/// Only an idle publication lane may accept this proposal. A flush already in
+/// Build or LocalReady keeps priority. The caller holds the checkpoint lock.
+pub(super) fn handoff(
+    table: &Table,
+    checkpoint: &mut super::checkpointing::State,
+) -> Result<(), EngineError> {
+    if checkpoint.phase != CheckpointPhase::Idle
+        || checkpoint.active
+        || checkpoint.cleaning
+        || checkpoint.debt.is_some()
+    {
+        return Ok(());
+    }
+    let work = work(table)?;
+    let mut state = work.lock().map_err(|_| super::failed())?;
+    if let Some(bundle) = state.bundle.take() {
+        checkpoint.target = Some(bundle.report.target.clone());
+        checkpoint.utilization = bundle.report.utilization.clone();
+        checkpoint.analytics_bundle = Some(bundle);
+        checkpoint.phase = CheckpointPhase::LocalReady;
+        checkpoint.used = false;
+        checkpoint.failure = None;
+        checkpoint.round_deadline =
+            Some(Instant::now() + table.service.config.checkpoint.retry_round_timeout);
+        state.phase = CheckpointPhase::Upload;
+    }
+    Ok(())
+}
+
+pub(super) async fn close_work(table: &Table) -> Result<(), EngineError> {
+    let work = work(table)?;
+    let mut idle = work.lock().map_err(|_| super::failed())?.idle.subscribe();
+    while !*idle.borrow_and_update() {
+        idle.changed().await.map_err(checkpoint::worker_error)?;
+    }
+    let (bundle, debt) = {
+        let mut state = work.lock().map_err(|_| super::failed())?;
+        (state.bundle.take(), state.debt.take())
+    };
+    let (outcome, debt) = tokio::task::spawn_blocking(move || {
+        let mut directory = if let Some(bundle) = bundle {
+            drop(bundle.proposal);
+            Some(bundle.directory)
+        } else {
+            debt
+        };
+        let outcome = directory
+            .as_mut()
+            .map_or(Ok(()), |directory| directory.cleanup());
+        let debt = if outcome.is_err() { directory } else { None };
+        (outcome, debt)
+    })
+    .await
+    .map_err(checkpoint::worker_error)?;
+    let mut state = work.lock().map_err(|_| super::failed())?;
+    state.debt = debt;
+    state.phase = CheckpointPhase::Idle;
+    outcome
+}
+
+/// Remove only queued work. Active work keeps its owner and close joins it.
+pub(super) fn stop_queued(table: &Arc<Table>) {
+    let removed = {
+        let Ok(mut queue) = table.service.compaction_queue.lock() else {
+            table.service.mark_failed();
+            return;
+        };
+        queue
+            .ready
+            .iter()
+            .position(|job| Arc::ptr_eq(&job.table, table))
+            .map(|index| queue.ready.remove(index))
+    };
+    if removed.is_some() {
+        complete_check(table, Err(EngineError::Closed));
+    }
+}
+
+pub(crate) struct CommitLimits {
+    pub rows: u64,
+    pub pages: u64,
+    pub bytes: u64,
+}
+pub(crate) fn commit_limits(table: &Table) -> Result<CommitLimits, EngineError> {
+    let config = &table.service.config.compaction;
+    let state = lock(table)?;
+    #[cfg(test)]
+    if let Some([rows, pages, bytes]) = state.commit_override {
+        return Ok(CommitLimits { rows, pages, bytes });
+    }
+
+    let bytes = if state.budget == 0 {
+        config.input_bytes
+    } else {
+        state.budget
+    };
+    let memory = (u128::from(config.memory_bytes) * u128::from(bytes)
+        / u128::from(config.input_bytes)) as u64;
+    Ok(CommitLimits {
+        rows: (memory / 256).max(1),
+        pages: (memory / 4096).max(1),
+        bytes,
+    })
+}
+impl State {
+    fn commit_start(&mut self, now: Instant) {
+        self.commit_started = Some(now);
+        self.unknown_started = None;
+        self.commit_window = Duration::ZERO;
+        self.unknown_wait = Duration::ZERO;
+    }
+
+    fn commit_observe(&mut self, now: Instant, unknown: bool, config: &CompactionConfig) {
+        if let Some(start) = self.commit_started.take() {
+            self.commit_window = now.duration_since(start);
+            if self.commit_window > config.commit_window_target {
+                self.budget = (self.budget / 2).max(config.min_budget_bytes);
+            }
+        }
+        if unknown && self.unknown_started.is_none() {
+            self.unknown_started = Some(now);
+        }
+        if let Some(start) = self.unknown_started {
+            self.unknown_wait = now.duration_since(start);
+        }
+    }
+}
+pub(super) fn begin_commit(table: &Table) -> Result<(), EngineError> {
+    update(table, |state| {
+        state.commit_start(Instant::now());
+        Ok(())
+    })
+}
+pub(super) fn record_commit(table: &Table, unknown: bool) -> Result<(), EngineError> {
+    update(table, |state| {
+        state.commit_observe(Instant::now(), unknown, &table.service.config.compaction);
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+pub(super) fn test_commit_limits(table: &Table, limits: [u64; 3]) {
+    update(table, |state| {
+        state.commit_override = Some(limits);
+        Ok(())
+    })
+    .unwrap();
+}
+
+pub(super) fn end_commit(table: &Table, unresolved: bool) -> Result<(), EngineError> {
+    update(table, |state| {
+        state.commit_observe(Instant::now(), false, &table.service.config.compaction);
+        if !unresolved {
+            state.unknown_started = None;
+        }
+        Ok(())
+    })
 }

@@ -8,6 +8,7 @@ use crate::wal::{RecoveryBaseline, RecoveryReader, SchemaDefinition, WalStorage}
 
 #[derive(Default)]
 pub(super) struct Hooks {
+    pub(super) accepted_at_drain: AtomicU64,
     pub(super) prepare: Mutex<(bool, bool, bool)>,
     changed: std::sync::Condvar,
     pub prepared: AtomicUsize,
