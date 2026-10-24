@@ -60,10 +60,13 @@ impl MaintenanceLimits {
                 .ok_or_else(fail)?;
         }
         if config.gc.enabled {
-            // One graph walk and persistent retirement records have separate bounds.
+            // The graph workspace, completion scratch and transport records
+            // have separate reservations. They cannot consume write completion.
             limits.total_workspace_bytes = limits
                 .total_workspace_bytes
-                .checked_add(config.gc.scan_bytes.checked_mul(2).ok_or_else(fail)?)
+                .checked_add(config.gc.scan_bytes)
+                .and_then(|bytes| bytes.checked_add(config.gc.completion_bytes))
+                .and_then(|bytes| bytes.checked_add(config.gc.request_bytes))
                 .ok_or_else(fail)?;
         }
         if limits.total_workspace_bytes > config.write.maintenance_bytes {
@@ -209,7 +212,10 @@ mod tests {
         config.gc.enabled = true;
         config.write.maintenance_bytes = base.total_workspace_bytes;
         assert!(MaintenanceLimits::for_config(&config).is_err());
-        config.write.maintenance_bytes += config.compaction.memory_bytes + config.gc.scan_bytes * 2;
+        config.write.maintenance_bytes += config.compaction.memory_bytes
+            + config.gc.scan_bytes
+            + config.gc.completion_bytes
+            + config.gc.request_bytes;
         let reserved = MaintenanceLimits::for_config(&config).unwrap();
         assert_eq!(
             reserved.total_workspace_bytes,

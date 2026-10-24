@@ -27,6 +27,7 @@ use crate::storage::analytics::tree::scheduler::{PageRequest, PageSource};
 use crate::storage::analytics::tree::{BuildError, Expectation, Mutation, PageSet};
 
 struct Store {
+    maintenance: collector_tests::Maintenance,
     objects: Mutex<HashMap<ObjectKey, Object>>,
     version: AtomicUsize,
     failure: AtomicU8,
@@ -47,6 +48,7 @@ struct Store {
 impl Default for Store {
     fn default() -> Self {
         Self {
+            maintenance: collector_tests::Maintenance::default(),
             objects: Mutex::new(HashMap::new()),
             version: AtomicUsize::new(0),
             failure: AtomicU8::new(0),
@@ -93,6 +95,7 @@ impl MetadataObjects for Store {
             self.release.acquire().await.unwrap().forget();
         }
         if stage == 1 {
+            self.maintenance.overlap_read().await;
             self.pack_reads.fetch_add(1, Ordering::SeqCst);
         } else if stage == 2 {
             self.snapshot_reads.fetch_add(1, Ordering::SeqCst);
@@ -875,3 +878,12 @@ mod recovery_tests;
 
 #[path = "owner_tests.rs"]
 mod owner_tests;
+
+#[path = "collector_tests.rs"]
+mod collector_tests;
+
+#[path = "collector_budget_tests.rs"]
+mod collector_budget_tests;
+
+#[path = "collector_shared_tests.rs"]
+mod collector_shared_tests;

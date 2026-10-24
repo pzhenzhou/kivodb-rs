@@ -77,6 +77,20 @@ impl WriteTable {
         objects: Arc<dyn MaintenanceObjects>,
         graph: Arc<dyn GraphSource>,
     ) -> Result<GcReport, EngineError> {
+        if !self.inner.service.config.gc.enabled {
+            return Err(EngineError::Unsupported {
+                operation: "GC disabled",
+            });
+        }
+        self.available()?;
+        self.inner.service.protection.check_ready()?;
+        if !graph.available() {
+            return Err(EngineError::Unsupported {
+                operation: "GC graph reader",
+            });
+        }
+        // Read-only capability rejection creates no accepted maintenance debt.
+        objects.check_delete_capability().await?;
         self.start_gc(Readers { objects, graph })?
             .await
             .map_err(crate::checkpoint::worker_error)?
@@ -94,15 +108,6 @@ impl WriteTable {
         }
         self.available()?;
         self.inner.service.protection.check_ready()?;
-        let lease = Arc::new(self.inner.service.resources.reserve(
-            &mut self.inner.service.resources.lock(),
-            vec![crate::resources::Claim::global(
-                "GC scan",
-                config.scan_bytes,
-                config.scan_bytes,
-            )],
-            "GC scan",
-        )?);
         let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
         check_available(&self.inner, &gate)?;
         let active = self.inner.gc_owner.enter()?;
@@ -121,7 +126,7 @@ impl WriteTable {
             let _active = active;
             let work = tokio::spawn(async move {
                 registry
-                    .collect(readers.objects, readers.graph, config, lease)
+                    .collect(readers.objects, readers.graph, config, Arc::new(()))
                     .await
             })
             .await;
@@ -197,27 +202,21 @@ pub(super) fn schedule(table: &Arc<super::Table>) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
     use futures_util::future::BoxFuture;
 
     use super::*;
+    use crate::gc::UnavailableGraphSource;
     use crate::object_store::{ListedObject, ObjectError, ObjectKey, ObjectPage};
 
-    struct EmptyObjects;
-    impl MaintenanceObjects for EmptyObjects {
+    struct UnsupportedObjects;
+    impl MaintenanceObjects for UnsupportedObjects {
         fn list(
             &self,
             _: ObjectKey,
             _: Option<ObjectKey>,
             _: usize,
         ) -> BoxFuture<'_, Result<ObjectPage, ObjectError>> {
-            Box::pin(async {
-                Ok(ObjectPage {
-                    objects: vec![],
-                    after: None,
-                })
-            })
+            Box::pin(async { panic!("missing durable owner cannot perform LIST") })
         }
 
         fn delete(
@@ -225,85 +224,29 @@ mod tests {
             _: ListedObject,
             _: tokio::time::Instant,
         ) -> BoxFuture<'static, Result<(), ObjectError>> {
-            Box::pin(async { panic!("empty listing cannot authorize deletion") })
+            Box::pin(async { panic!("missing durable owner cannot perform DELETE") })
         }
     }
-    struct Graph {
-        ready: AtomicBool,
-        attempts: AtomicUsize,
-        entered: tokio::sync::Semaphore,
-        release: tokio::sync::Semaphore,
-        retained: std::sync::Mutex<Option<Arc<dyn Send + Sync>>>,
-    }
-    impl GraphSource for Graph {
-        fn available(&self) -> bool {
-            self.ready.load(Ordering::Acquire)
-        }
-
-        fn children(
-            &self,
-            request: crate::gc::GraphRequest,
-        ) -> BoxFuture<'_, Result<Vec<crate::object_store::ObjectIdentity>, EngineError>> {
-            Box::pin(async move {
-                if self.attempts.fetch_add(1, Ordering::AcqRel) == 0 {
-                    return Err(EngineError::Object(ObjectError::Transient(
-                        "injected graph read".into(),
-                    )));
-                }
-                *self.retained.lock().unwrap() = Some(request.lease);
-                self.entered.add_permits(1);
-                self.release.acquire().await.unwrap().forget();
-                Ok(vec![])
-            })
-        }
-    }
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn gc_resume_retries_transient_and_close_joins_actual_owner() {
+    #[tokio::test]
+    async fn gc_requires_complete_database_owner_before_accepting_work() {
         use crate::api::ServiceLifecycle;
         let dir = tempfile::tempdir().unwrap();
-        let mut c = super::super::publication_tests::configured(&dir);
-        c.gc.enabled = true;
-        c.gc.interval = std::time::Duration::from_millis(10);
-        c.write.maintenance_bytes += c.gc.scan_bytes * 2;
-        c.checkpoint.retry_interval = std::time::Duration::from_millis(10);
-        let (_, service, tables) = super::super::tests::fixture(&c, &["gc_close"]).await;
+        let mut config = super::super::publication_tests::configured(&dir);
+        config.gc.enabled = true;
+        config.write.maintenance_bytes += config.gc.scan_bytes * 2;
+        let (_, service, tables) = super::super::tests::fixture(&config, &["gc_owner"]).await;
         let table = &tables[0];
-        super::super::publication_tests::bind(table, &c).await;
-        service.protection.recovered();
-        let graph = Arc::new(Graph {
-            ready: AtomicBool::new(false),
-            attempts: AtomicUsize::new(0),
-            entered: tokio::sync::Semaphore::new(0),
-            release: tokio::sync::Semaphore::new(0),
-            retained: std::sync::Mutex::new(None),
-        });
-        let first = table
-            .collect_garbage(Arc::new(EmptyObjects), graph.clone())
-            .await;
-        assert!(matches!(first, Err(EngineError::Unsupported { .. })));
-        assert_eq!(graph.attempts.load(Ordering::Acquire), 0);
-        table
-            .bind_garbage_collector(Arc::new(EmptyObjects), graph.clone())
-            .unwrap();
-        graph.ready.store(true, Ordering::Release);
-        table.resume_garbage_collection().unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), graph.entered.acquire())
-            .await
-            .unwrap()
-            .unwrap()
-            .forget();
-        assert!(graph.attempts.load(Ordering::Acquire) >= 2);
-        assert!(table.maintenance_sample().gc_active);
-        let owner = table.clone();
-        let close = tokio::spawn(async move { owner.close().await });
-        super::super::tests::until(|| table.inner.closing.load(Ordering::Acquire)).await;
-        assert!(!close.is_finished());
-        graph.release.add_permits(1);
-        assert!(close.await.unwrap().unwrap().failures.is_empty());
-        assert_eq!(service.resources.used("GC scan"), c.gc.scan_bytes);
-        graph.retained.lock().unwrap().take();
-        assert_eq!(service.resources.used("GC scan"), 0);
-        assert!(matches!(first, Err(EngineError::Unsupported { .. })));
+        assert!(matches!(
+            table
+                .collect_garbage(
+                    Arc::new(UnsupportedObjects),
+                    Arc::new(UnavailableGraphSource)
+                )
+                .await,
+            Err(EngineError::Unsupported { .. })
+        ));
+        assert!(!table.maintenance_sample().gc_active);
+        assert!(table.close().await.unwrap().failures.is_empty());
         service.wal.close().await.unwrap();
     }
 }

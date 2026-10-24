@@ -26,6 +26,7 @@ struct Manifest {
     generation: u64,
     publication: String,
     parent: Option<ObjectIdentity>,
+    #[serde(default)]
     retired: Vec<ObjectIdentity>,
 }
 impl Manifest {
@@ -173,6 +174,7 @@ pub(super) async fn import<S: DataObjects>(
             .len()
             .min(first.saturating_add(transaction.config.list_page));
         let mut changes = Changes::default();
+        let mut admitted = 0u64;
         for (ordinal, object) in current.retired.iter().enumerate().take(end).skip(first) {
             let key = object.key.as_str().as_bytes().to_vec();
             if !(object
@@ -191,27 +193,30 @@ pub(super) async fn import<S: DataObjects>(
                     if record.object.key == object.key
                         && record.object.version == object.version
                         && record.object.length == object.length
-                        && record.sha256 == Some(object.sha256) => {}
-                None => changes.work.push(Mutation {
-                    key,
-                    expected: Expectation::Absent,
-                    value: Some(LeafValue::GcWork(Arc::new(WorkRecord {
-                        object: ListedObject {
-                            key: object.key.clone(),
-                            version: object.version.clone(),
-                            length: object.length,
-                        },
-                        sha256: Some(object.sha256),
-                        source: WorkSource::Manifest {
-                            manifest: active.current.clone(),
-                            ordinal: CandidateOrdinal(ordinal as u64),
-                        },
-                        state: WorkState::Discovered,
-                        attempts: 0,
-                        retry_at_ms: 0,
-                        error_code: 0,
-                    }))),
-                }),
+                        && record.sha256.is_none_or(|digest| digest == object.sha256) => {}
+                None => {
+                    admitted += 1;
+                    changes.work.push(Mutation {
+                        key,
+                        expected: Expectation::Absent,
+                        value: Some(LeafValue::GcWork(Arc::new(WorkRecord {
+                            object: ListedObject {
+                                key: object.key.clone(),
+                                version: object.version.clone(),
+                                length: object.length,
+                            },
+                            sha256: Some(object.sha256),
+                            source: WorkSource::Manifest {
+                                manifest: active.current.clone(),
+                                ordinal: CandidateOrdinal(ordinal as u64),
+                            },
+                            state: WorkState::Discovered,
+                            attempts: 0,
+                            retry_at_ms: 0,
+                            error_code: 0,
+                        }))),
+                    });
+                }
                 _ => return Err(checkpoint::corrupt("retirement work identity conflict")),
             }
         }
@@ -246,8 +251,8 @@ pub(super) async fn import<S: DataObjects>(
         };
         checkpoint::bound(
             "GC retirement candidates",
-            count.saturating_add(changes.work.len() as u64),
-            transaction.config.max_objects as u64,
+            count.saturating_add(admitted),
+            transaction.config.durable_objects as u64,
         )?;
         changes.source.push(Mutation {
             key: key.clone(),

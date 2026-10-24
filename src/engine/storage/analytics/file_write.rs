@@ -28,6 +28,11 @@ use crate::storage::flat_probe::FlatInput;
 
 /// The storage consumer requires independent data PUT capacity and bounded verification.
 pub trait DataObjects: MetadataObjects {
+    /// Composition can attach physical reclamation to the database owner.
+    /// A backend without this capability still supports graph maintenance.
+    fn maintenance(self: Arc<Self>) -> Option<Arc<dyn crate::object_store::MaintenanceObjects>> {
+        None
+    }
     fn put_data(
         &self,
         key: ObjectKey,
@@ -46,6 +51,10 @@ pub trait DataObjects: MetadataObjects {
     }
 }
 impl DataObjects for S3Store {
+    fn maintenance(self: Arc<Self>) -> Option<Arc<dyn crate::object_store::MaintenanceObjects>> {
+        Some(self)
+    }
+
     async fn put_data(
         &self,
         key: ObjectKey,

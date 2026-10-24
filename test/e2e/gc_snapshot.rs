@@ -8,6 +8,49 @@ use super::{bytes, config, key, options, runtime, spec, store, upstream};
 
 #[test]
 #[ignore = "requires isolated real S3 fixture"]
+fn gc_s3_exact_absence_after_lost_delete_response() {
+    use kivodb::object_store::{MaintenanceObjects, Presence};
+    runtime().block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let proxy = Proxy::start(upstream());
+        let cfg = config(
+            &proxy.endpoint,
+            &format!("gc-delete/{}/", uuid::Uuid::new_v4()),
+            &directory,
+        );
+        let s3 = store(&cfg);
+        s3.check_delete_capability().await.unwrap();
+        let identity = s3
+            .put(
+                key("rust-analytics-1/checkpoint/orphan/data"),
+                bytes(b"owned"),
+                WriteCondition::IfAbsent,
+            )
+            .await
+            .unwrap();
+        let object = ListedObject {
+            key: identity.key,
+            version: identity.version,
+            length: identity.length,
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        assert_eq!(
+            s3.probe(object.clone(), deadline).await.unwrap(),
+            Presence::Present
+        );
+        proxy.arm_object(object.key.as_str(), Fault::LoseNextDelete);
+        let result = s3.clone().delete(object.clone(), deadline).await;
+        assert!(
+            matches!(result, Err(ObjectError::OutcomeUnknown(_))),
+            "DELETE lost response: {result:?}"
+        );
+        assert_eq!(s3.probe(object, deadline).await.unwrap(), Presence::Absent);
+        s3.close().await;
+    });
+}
+
+#[test]
+#[ignore = "requires isolated real S3 fixture"]
 fn gc_control_s3_lost_response_and_reopen() {
     use std::time::Duration;
 

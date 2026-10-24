@@ -993,6 +993,13 @@ async fn s3_setup(
     endpoint: &str,
     dir: &tempfile::TempDir,
 ) -> (KivoConfig, WriteTable, Arc<S3Store>) {
+    s3_setup_configured(endpoint, dir, |_| {}).await
+}
+async fn s3_setup_configured(
+    endpoint: &str,
+    dir: &tempfile::TempDir,
+    configure: impl FnOnce(&mut KivoConfig),
+) -> (KivoConfig, WriteTable, Arc<S3Store>) {
     let mut c = super::publication_tests::configured(dir);
     c.s3.bucket = "kivodb-rs-tests".into();
     c.s3.endpoint = endpoint.into();
@@ -1006,6 +1013,7 @@ async fn s3_setup(
     c.catalog.io_timeout = Duration::from_millis(100);
     c.analytics_write.retry_attempts = 1;
     c.analytics_write.retry_timeout = Duration::from_millis(300);
+    configure(&mut c);
     let (_, table, _) = super::analytics_tests::fixture(&c).await;
     let s3 = s3_store(&c);
     let limits = crate::catalog::persistence::Limits {
@@ -1458,7 +1466,7 @@ impl crate::checkpoint::compaction::CompactionInput for RowsStreamFixture {
         })
     }
 }
-impl crate::checkpoint::compaction::CompactionSource for Reader<super::publication_tests::Memory> {
+impl<S: MetadataObjects> crate::checkpoint::compaction::CompactionSource for Reader<S> {
     fn open(
         &self,
         request: crate::checkpoint::compaction::CompactionRequest,
@@ -1545,8 +1553,8 @@ impl crate::checkpoint::compaction::CompactionSource for Reader<super::publicati
         })
     }
 }
-pub(super) async fn fixture_files(
-    reader: &Reader<super::publication_tests::Memory>,
+pub(super) async fn fixture_files<S: MetadataObjects>(
+    reader: &Reader<S>,
     snapshot: Arc<DirectorySnapshot>,
 ) -> Vec<FileState> {
     let mut pending: Vec<_> = snapshot.files.iter().cloned().collect();
@@ -4230,3 +4238,6 @@ async fn analytics_checkpoint_retirement_metadata_failure_prevents_cas() {
 
 #[path = "analytics_checkpoint_graph_tests.rs"]
 mod graph_tests;
+
+#[path = "analytics_checkpoint_gc_tests.rs"]
+mod gc_tests;

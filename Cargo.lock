@@ -1828,6 +1828,7 @@ dependencies = [
  "parquet-variant",
  "protobuf",
  "protobuf-codegen-pure",
+ "quick-xml",
  "raft-engine",
  "roaring",
  "serde",

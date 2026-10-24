@@ -1,23 +1,27 @@
-//! Database-owned graph maintenance. This service never admits DELETE.
+//! Database-owned graph maintenance and recoverable physical reclamation.
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
+use super::collector::Collector;
 use super::snapshot::Recovered;
-use super::transaction::Transaction;
-use super::{Protection, Registry, graph, output, source};
+use super::transaction::{Changes, Transaction};
+use super::{GcReport, Protection, Registry, discovery, graph, output, source};
 use crate::api::EngineError;
 use crate::checkpoint;
 use crate::common::config::GcConfig;
-use crate::object_store::ObjectIdentity;
+use crate::object_store::{MaintenanceObjects, ObjectIdentity};
 use crate::storage::analytics::file_write::{DataObjects, FileWriter};
 use crate::storage::analytics::page::LeafValue;
 use crate::storage::analytics::page::gc_graph::{Coverage, GraphValue};
 use crate::storage::analytics::page::gc_graph_job::JobPhase;
+use crate::storage::analytics::tree::{Expectation, Mutation};
 
 struct Capture {
+    epoch: u64,
     roots: BTreeMap<String, ObjectIdentity>,
     heads: BTreeMap<String, ObjectIdentity>,
 }
@@ -38,8 +42,10 @@ impl Registry {
                 self.limits.max_objects as u64,
             )?;
             let mut captured = Vec::with_capacity(count);
+            let epoch;
             {
                 let state = self.state.lock().map_err(output::poisoned)?;
+                epoch = state.epoch;
                 if state.authorities.len().saturating_add(state.pins.len()) > captured.capacity() {
                     continue;
                 }
@@ -76,7 +82,11 @@ impl Registry {
                     return Err(checkpoint::corrupt("captured root identity conflict"));
                 }
             }
-            return Ok(Capture { roots, heads });
+            return Ok(Capture {
+                epoch,
+                roots,
+                heads,
+            });
         }
         Err(EngineError::ResourceExhausted {
             resource: "GC root capture changed",
@@ -92,16 +102,26 @@ struct RecoveredCoverage {
     expected: u64,
     observed: u64,
 }
+pub(crate) struct Request {
+    pub objects: Arc<dyn MaintenanceObjects>,
+    pub completion: oneshot::Sender<Result<GcReport, EngineError>>,
+}
 struct Driver<S: DataObjects> {
     transaction: Transaction<S>,
     registry: Arc<Registry>,
     roots: BTreeMap<String, ObjectIdentity>,
     imported: BTreeMap<String, ObjectIdentity>,
     transition: Option<Transition>,
+    collector: Collector,
+    objects: Option<Arc<dyn MaintenanceObjects>>,
+    epoch: Option<u64>,
+    sources_ready: bool,
+    resume_sources: bool,
+    cleanup_sources: bool,
 }
 impl<S: DataObjects> Driver<S> {
     async fn drain(&mut self) -> Result<(), EngineError> {
-        self.transaction.resolve().await?;
+        self.collector.settle(&mut self.transaction).await?;
         while graph::step(&mut self.transaction).await? {}
         if let Some(Transition { root, phase }) = self.transition.take() {
             match phase {
@@ -191,6 +211,19 @@ impl<S: DataObjects> Driver<S> {
         if coverage.is_some_and(|coverage| coverage.expected != coverage.observed) {
             return Err(checkpoint::corrupt("recovered graph missing final edges"));
         }
+        match self.reconcile().await {
+            Err(EngineError::CheckpointCapacity {
+                resource: "GC retirement candidates" | "GC durable records",
+                ..
+            }) if self.epoch.is_some() => Ok(()),
+            result => result,
+        }
+    }
+
+    async fn resume_sources(&mut self) -> Result<(), EngineError> {
+        if !self.resume_sources {
+            return Ok(());
+        }
         // A retired history can have a source cursor even when no table head
         // remains in the live registry. Resume that durable responsibility too.
         let mut cursor = None;
@@ -218,7 +251,57 @@ impl<S: DataObjects> Driver<S> {
             next.push(0);
             cursor = Some(next);
         }
-        self.reconcile().await
+        self.resume_sources = false;
+        Ok(())
+    }
+
+    async fn prune_sources(&mut self) -> Result<(), EngineError> {
+        // Work stores original manifest provenance. Keep retired-history
+        // source ownership until that responsibility has drained as well.
+        if !self.cleanup_sources || self.transaction.current.work().root().is_some() {
+            return Ok(());
+        }
+        let mut cursor = None;
+        loop {
+            let rows = self
+                .transaction
+                .scan(
+                    self.transaction.current.source(),
+                    cursor,
+                    self.transaction.config.list_page,
+                )
+                .await?;
+            if rows.is_empty() {
+                self.cleanup_sources = false;
+                return Ok(());
+            }
+            let mut changes = Changes::default();
+            for row in &rows {
+                let LeafValue::GcSource(source) = &row.value else {
+                    return Err(checkpoint::corrupt("source cleanup row"));
+                };
+                if source.traversal.is_none()
+                    && source
+                        .completed_through
+                        .as_ref()
+                        .is_some_and(|head| !self.imported.contains_key(head.key.as_str()))
+                {
+                    changes.source.push(Mutation {
+                        key: row.key.clone(),
+                        expected: Expectation::Value(row.value.clone()),
+                        value: None,
+                    });
+                }
+            }
+            cursor = rows.last().map(|row| {
+                let mut next = row.key.clone();
+                next.push(0);
+                next
+            });
+            if !changes.source.is_empty() {
+                self.transaction.commit(changes).await?;
+            }
+        }
     }
 
     async fn change(&mut self, root: ObjectIdentity, phase: JobPhase) -> Result<(), EngineError> {
@@ -231,6 +314,7 @@ impl<S: DataObjects> Driver<S> {
     }
 
     async fn reconcile(&mut self) -> Result<(), EngineError> {
+        self.epoch = None;
         self.drain().await?;
         let capture = self.registry.capture()?;
         // Complete all additions before starting any release. Existing readers
@@ -249,14 +333,6 @@ impl<S: DataObjects> Driver<S> {
                 self.change(root.clone(), JobPhase::Add).await?;
             }
         }
-        for (key, root) in &capture.heads {
-            if self.imported.get(key) != Some(root) {
-                source::import(&mut self.transaction, root).await?;
-                self.imported.insert(key.clone(), root.clone());
-            }
-        }
-        self.imported
-            .retain(|key, _| capture.heads.contains_key(key));
         let removed: Vec<_> = self
             .roots
             .iter()
@@ -266,7 +342,75 @@ impl<S: DataObjects> Driver<S> {
         for root in removed {
             self.change(root, JobPhase::Remove).await?;
         }
+        self.epoch = Some(capture.epoch);
+        self.sources_ready = false;
+        self.resume_sources().await?;
+        for (key, root) in &capture.heads {
+            if self.imported.get(key) != Some(root) {
+                if let Err(error) = source::import(&mut self.transaction, root).await {
+                    self.resume_sources = true;
+                    return Err(error);
+                }
+                self.imported.insert(key.clone(), root.clone());
+            }
+        }
+        let previous_sources = self.imported.len();
+        self.imported
+            .retain(|key, _| capture.heads.contains_key(key));
+        self.cleanup_sources |= previous_sources != self.imported.len();
+        self.prune_sources().await?;
+        self.sources_ready = true;
         Ok(())
+    }
+
+    async fn turn(&mut self) -> Result<GcReport, EngineError> {
+        let reconciled = self.reconcile().await;
+        // A completed capture remains usable when only source admission is
+        // blocked by capacity. Other failures never authorize retirement.
+        if let Err(error) = &reconciled
+            && !(self.epoch.is_some()
+                && matches!(
+                    error,
+                    EngineError::CheckpointCapacity {
+                        resource: "GC retirement candidates" | "GC durable records",
+                        ..
+                    }
+                ))
+        {
+            return reconciled.map(|()| GcReport::default());
+        }
+        let Some(objects) = self.objects.clone() else {
+            return reconciled.map(|()| GcReport::default());
+        };
+        let deletion = self
+            .collector
+            .turn(
+                &mut self.transaction,
+                &self.registry,
+                objects.clone(),
+                self.epoch
+                    .ok_or_else(|| checkpoint::corrupt("missing GC capture"))?,
+            )
+            .await;
+        // Resolve all accepted completion work before running metadata discovery.
+        self.collector.settle(&mut self.transaction).await?;
+        if self.sources_ready {
+            self.prune_sources().await?;
+        }
+        let scan = if deletion.is_ok() {
+            discovery::step(
+                &mut self.transaction,
+                objects,
+                self.sources_ready,
+                discovery::now_ms()?,
+            )
+            .await
+        } else {
+            Ok(0)
+        };
+        let mut report = deletion?;
+        report.scanned = scan?;
+        Ok(report)
     }
 }
 #[must_use]
@@ -303,6 +447,10 @@ pub(crate) async fn start<S: DataObjects>(
     config: GcConfig,
 ) -> Result<Owner, EngineError> {
     let interval = config.interval;
+    let maintenance = config
+        .enabled
+        .then(|| objects.clone().maintenance())
+        .flatten();
     let transaction = Transaction::new(current, writer, objects, registry.ledger.clone(), config)?;
     let mut driver = Driver {
         transaction,
@@ -310,31 +458,67 @@ pub(crate) async fn start<S: DataObjects>(
         roots: BTreeMap::new(),
         imported: BTreeMap::new(),
         transition: None,
+        collector: Collector::default(),
+        objects: maintenance,
+        epoch: None,
+        sources_ready: false,
+        resume_sources: true,
+        cleanup_sources: true,
     };
+    // Bootstrap consumes the protection changes that predate its capture.
+    // Changes during bootstrap retain their notification for the next turn.
+    let _ = driver.registry.changed.notified().now_or_never();
     if let Err(error) = driver.bootstrap().await {
         driver.transaction.close().await?;
         return Err(error);
     }
+    let (requests, mut requested) = mpsc::channel::<Request>(1);
+    *driver.registry.collector.lock().map_err(output::poisoned)? = Some(requests);
+    driver.registry.recovered();
     let current = Arc::new(Mutex::new(Some(driver.transaction.current.clone())));
     let published = current.clone();
     let (stop, mut stopped) = oneshot::channel();
     let (completion, completed) = watch::channel(None);
     tokio::spawn(async move {
         let mut timer = tokio::time::interval(interval);
+        // Consume the immediate tick. Discovery starts at the configured turn,
+        // or at an explicit request, so startup itself does not dispatch DELETE.
+        timer.tick().await;
         let result = loop {
-            tokio::select! {
+            let request = tokio::select! {
                 _ = &mut stopped => {
+                    requested.close();
+                    while let Some(request) = requested.recv().await {
+                        driver.objects = Some(request.objects);
+                        let result = driver.turn().await;
+                        let _ = request.completion.send(result);
+                    }
                     let resolved = driver.drain().await;
                     let joined = driver.transaction.close().await;
+                    // Queued turns and the final resolution can advance CURRENT
+                    // after the last normal turn published its local snapshot.
+                    match published.lock() {
+                        Ok(mut current) => {
+                            let old = current.replace(driver.transaction.current.clone());
+                            drop(current);
+                            drop(old);
+                        }
+                        Err(_) => break Err(checkpoint::corrupt("GC snapshot retention poisoned")),
+                    }
                     break resolved.and(joined);
                 },
-                _ = timer.tick() => {},
-                _ = driver.registry.changed.notified() => {},
+                request = requested.recv() => request,
+                _ = timer.tick() => None,
+                _ = driver.registry.changed.notified() => None,
+            };
+            if let Some(request) = &request {
+                driver.objects = Some(request.objects.clone());
             }
-            // A failed chunk retains its original transaction. Writes continue;
-            // no failure can turn incomplete coverage into deletion permission.
-            if let Err(error) = driver.reconcile().await {
-                eprintln!("gc_graph_error error={error}");
+            let result = driver.turn().await;
+            if let Some(request) = request {
+                let _ = request.completion.send(result);
+            } else if let Err(error) = result {
+                log::warn!(target: "kivodb::gc", error:display = error; "GC turn failed");
             }
             match published.lock() {
                 Ok(mut current) => {
@@ -345,6 +529,9 @@ pub(crate) async fn start<S: DataObjects>(
                 Err(_) => break Err(checkpoint::corrupt("GC snapshot retention poisoned")),
             }
         };
+        if let Ok(mut sender) = driver.registry.collector.lock() {
+            sender.take();
+        }
         drop(driver);
         completion.send_replace(Some(result));
     });

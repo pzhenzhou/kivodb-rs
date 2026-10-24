@@ -129,6 +129,18 @@ pub struct GcConfig {
     pub list_page: usize,
     pub max_objects: usize,
     pub scan_bytes: u64,
+    /// Concurrent single-identity deletion calls. Each call has its own result.
+    pub delete_concurrency: usize,
+    /// Current durable work rows; completed rows do not consume this capacity.
+    pub durable_objects: usize,
+    /// Logical payload of the five durable indexes. IPC page/pack envelopes
+    /// have separate format caps; this is not a remote-storage or RSS limit.
+    pub durable_record_bytes: u64,
+    /// Scratch capacity reserved before dispatch for completion transactions.
+    pub completion_bytes: u64,
+    pub request_bytes: u64,
+    #[serde(with = "humantime_serde")]
+    pub sweep_interval: std::time::Duration,
     #[serde(with = "humantime_serde")]
     pub timeout: std::time::Duration,
 }
@@ -141,6 +153,12 @@ impl Default for GcConfig {
             list_page: 256,
             max_objects: 65536,
             scan_bytes: 64 << 20,
+            delete_concurrency: 4,
+            durable_objects: 65536,
+            durable_record_bytes: 256 << 20,
+            completion_bytes: 16 << 20,
+            request_bytes: 1 << 20,
+            sweep_interval: std::time::Duration::from_secs(3600),
             timeout: std::time::Duration::from_secs(30),
         }
     }
@@ -150,10 +168,22 @@ impl GcConfig {
         self.persistence.validate()?;
         super::kivo_config::validate_duration(self.interval, false, "gc.interval")?;
         super::kivo_config::validate_duration(self.timeout, false, "gc.timeout")?;
+        super::kivo_config::validate_duration(self.sweep_interval, false, "gc.sweep_interval")?;
         if self.list_page == 0
             || self.list_page > 1000
             || self.max_objects < self.list_page
             || self.scan_bytes < 1 << 20
+            || self.delete_concurrency == 0
+            || self.delete_concurrency > self.max_objects
+            || self.durable_objects < self.list_page
+            || self.durable_record_bytes < 65536
+            || self.completion_bytes < 1 << 20
+            || self.completion_bytes < self.scan_bytes / 4
+            || (self.delete_concurrency as u64)
+                // Request/result allowance, owner fields, and two nonempty
+                // identity strings. Longer identities are charged at admission.
+                .checked_mul(16384 + 512 + 2)
+                .is_none_or(|required| self.request_bytes < required)
             || self.timeout.is_zero()
             || self.interval.is_zero()
         {

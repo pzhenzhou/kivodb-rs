@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 pub enum Fault {
     None,
     LoseNextPut,
+    LoseNextDelete,
     HideCommittedPut,
     HoldNextPut,
     HoldBeforePut,
@@ -424,7 +425,23 @@ fn forward(
             response_text.lines().next().unwrap_or("missing")
         );
     }
-    let response_body = body(&mut server, response_text)?;
+    // HEAD describes the object's length but carries no response body.
+    let response_body = if text.starts_with("HEAD ") {
+        Vec::new()
+    } else {
+        body(&mut server, response_text)?
+    };
+    if text.starts_with("DELETE ") && current {
+        let mut lock = state.0.lock().unwrap();
+        if lock.fault == Fault::LoseNextDelete {
+            assert!(response_text.starts_with("HTTP/1.1 2"));
+            lock.fault = Fault::None;
+            lock.reached = true;
+            state.1.notify_all();
+            client.shutdown(Shutdown::Both)?;
+            return Ok(());
+        }
+    }
     if put {
         count.fetch_add(1, Ordering::AcqRel);
         let mut lock = state.0.lock().unwrap();
@@ -454,7 +471,7 @@ fn forward(
                 assert!(!timeout.timed_out(), "held response not released");
                 lock.fault = Fault::None;
             }
-            Fault::None | Fault::HoldBeforePut => {}
+            Fault::None | Fault::HoldBeforePut | Fault::LoseNextDelete => {}
         }
     }
     let mut lines = response_text

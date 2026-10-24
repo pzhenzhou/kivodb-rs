@@ -507,7 +507,7 @@ impl MaintenanceObjects for Store {
 }
 
 #[tokio::test]
-async fn gc_database_metadata_does_not_authorize_old_collector() {
+async fn gc_database_complete_graph_still_requires_backend_delete_capability() {
     use crate::catalog::{AnalyticsSpec, CreateOptions, TableSpec};
     use crate::common::config::AnalyticsFormatLimits;
 
@@ -534,9 +534,7 @@ async fn gc_database_metadata_does_not_authorize_old_collector() {
     let table = database.writer(&created.identity).unwrap();
     assert!(matches!(
         table.collect_garbage(store, Arc::new(NoGraphReads)).await,
-        Err(EngineError::Unsupported {
-            operation: "GC before complete recovery"
-        })
+        Err(EngineError::Object(ObjectError::Unsupported(_)))
     ));
     database.close().await.unwrap();
 }

@@ -32,7 +32,11 @@ fn transaction(fixture: &Fixture, current: Recovered) -> Transaction<Store> {
     )
     .unwrap()
 }
-async fn object(fixture: &Fixture, name: &str, value: serde_json::Value) -> ObjectIdentity {
+pub(super) async fn object(
+    fixture: &Fixture,
+    name: &str,
+    value: serde_json::Value,
+) -> ObjectIdentity {
     let bytes = serde_json::to_vec(&value).unwrap();
     fixture
         .store
@@ -47,7 +51,7 @@ async fn object(fixture: &Fixture, name: &str, value: serde_json::Value) -> Obje
 fn reference(object: &ObjectIdentity) -> serde_json::Value {
     serde_json::json!({"key":object.key.as_str(), "version":object.version.0,"length":object.length,"sha256":object.sha256})
 }
-async fn root(
+pub(super) async fn root(
     fixture: &Fixture,
     publication: &str,
     schema: &ObjectIdentity,
@@ -372,7 +376,7 @@ async fn retirement_capacity_preserves_cursor_and_resumes_without_losing_candida
         .collect();
     let head = root(&fixture, "a", &leaf, Some(&parent), &candidates, 2).await;
     let mut transaction = transaction(&fixture, initial);
-    transaction.config.max_objects = 2;
+    transaction.config.durable_objects = 2;
     let result = source::import(&mut transaction, &head).await;
     assert!(
         matches!(

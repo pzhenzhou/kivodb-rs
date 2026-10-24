@@ -9,14 +9,14 @@ use super::snapshot::{Candidates, Commit, Recovered};
 use crate::api::EngineError;
 use crate::checkpoint;
 use crate::common::config::GcConfig;
-use crate::object_store::ObjectIdentity;
+use crate::object_store::{ListedObject, ObjectIdentity};
 use crate::resources::{Claim, Lease, Ledger};
 use crate::storage::analytics::FormatError;
 use crate::storage::analytics::file_write::{DataObjects, FileWriter};
-use crate::storage::analytics::page::{LeafEntry, LeafValue};
+use crate::storage::analytics::page::{Entries, LeafEntry, LeafValue};
 use crate::storage::analytics::read::ReadCancellation;
 use crate::storage::analytics::tree::scheduler::{PageRequest, PageSource};
-use crate::storage::analytics::tree::{BuildError, Candidate, Mutation, PageSet, Tree};
+use crate::storage::analytics::tree::{BuildError, Candidate, Link, Mutation, PageSet, Tree};
 
 pub(super) struct Transaction<S: DataObjects> {
     pub current: Recovered,
@@ -30,6 +30,8 @@ pub(super) struct Transaction<S: DataObjects> {
     pending: Option<Commit<S>>,
     children: BTreeMap<String, CachedChildren>,
     child_bytes: u64,
+    durable_bytes: Option<u64>,
+    pending_bytes: Option<u64>,
 }
 struct CachedChildren {
     object: ObjectIdentity,
@@ -42,8 +44,72 @@ pub(super) struct Changes {
     pub source: Vec<Mutation>,
     pub graph: Vec<Mutation>,
     pub jobs: Vec<Mutation>,
+    pub sweep: Vec<Mutation>,
 }
 impl<S: DataObjects> Transaction<S> {
+    /// Metadata sweep uses the confirmed snapshot only. No other transaction
+    /// may publish while this proof and the corresponding delete are running.
+    pub async fn metadata_protected(&self, object: &ListedObject) -> Result<bool, EngineError> {
+        if self.pending.is_some() {
+            return Err(checkpoint::corrupt("metadata sweep during pending CAS"));
+        }
+        let snapshot = self.current.current().snapshot();
+        if snapshot.key == object.key {
+            if snapshot.version != object.version || snapshot.length != object.length {
+                return Err(checkpoint::corrupt("snapshot identity conflict"));
+            }
+            return Ok(true);
+        }
+        if !object.key.as_str().starts_with("rust-analytics-1/gc/pack/") {
+            return Ok(false);
+        }
+        for tree in [
+            self.current.work(),
+            self.current.source(),
+            self.current.graph(),
+            self.current.graph_job(),
+            self.current.sweep(),
+        ] {
+            let mut pending = Vec::new();
+            if let Some(Link::Remote(root)) = tree.root() {
+                pending.push(root.clone());
+            }
+            while let Some(reference) = pending.pop() {
+                let pack = reference.pack().object();
+                if pack.key() == object.key.as_str() {
+                    if pack.version() != object.version.0 || pack.length() != object.length {
+                        return Err(checkpoint::corrupt("metadata pack identity conflict"));
+                    }
+                    return Ok(true);
+                }
+                let pages = self
+                    .reader
+                    .load(PageRequest {
+                        references: vec![reference.clone()],
+                        binding: tree.binding().clone(),
+                        decoded_bytes: reference.decoded_bytes(),
+                        deadline: Instant::now() + self.config.timeout,
+                        cancellation: ReadCancellation::default(),
+                        lease: self.lease.clone(),
+                    })
+                    .await?;
+                for page in pages {
+                    if let Entries::Internal(children) =
+                        page.page().map_err(checkpoint::corrupt)?.entries()
+                    {
+                        pending.extend(children.iter().map(|child| child.page.clone()));
+                    }
+                }
+                checkpoint::bound(
+                    "GC metadata sweep paths",
+                    pending.len() as u64 * 16384,
+                    self.config.scan_bytes / 4,
+                )?;
+            }
+        }
+        Ok(false)
+    }
+
     pub fn new(
         current: Recovered,
         writer: Arc<FileWriter<S>>,
@@ -73,6 +139,8 @@ impl<S: DataObjects> Transaction<S> {
             pending: None,
             children: BTreeMap::new(),
             child_bytes: 0,
+            durable_bytes: None,
+            pending_bytes: None,
         })
     }
 
@@ -227,11 +295,36 @@ impl<S: DataObjects> Transaction<S> {
         if self.pending.is_some() {
             return Err(checkpoint::corrupt("unresolved GC transaction"));
         }
+        let used = self.durable_bytes().await?;
+        let next_bytes = super::accounting::apply(
+            used,
+            &[
+                &changes.work,
+                &changes.source,
+                &changes.graph,
+                &changes.jobs,
+                &changes.sweep,
+            ],
+        )?;
+        checkpoint::bound(
+            "GC durable records",
+            next_bytes,
+            used.max(self.config.durable_record_bytes),
+        )?;
         let lease = self.lease.clone();
         let mut budget = self.config.scan_bytes / 4;
         let work = self
             .candidate(self.current.work(), changes.work, budget)
             .await?;
+        let work_count = |tree: &Tree| match tree.summary() {
+            Some(crate::storage::analytics::SubtreeSummary::Count(count)) => *count,
+            _ => 0,
+        };
+        checkpoint::bound(
+            "GC retirement candidates",
+            work_count(&work.tree),
+            work_count(self.current.work()).max(self.config.durable_objects as u64),
+        )?;
         budget = budget
             .checked_sub(work.workspace_charged)
             .ok_or_else(|| checkpoint::corrupt("GC candidate accounting"))?;
@@ -254,7 +347,7 @@ impl<S: DataObjects> Transaction<S> {
             .checked_sub(graph_job.workspace_charged)
             .ok_or_else(|| checkpoint::corrupt("GC candidate accounting"))?;
         let sweep = self
-            .candidate(self.current.sweep(), Vec::new(), budget)
+            .candidate(self.current.sweep(), changes.sweep, budget)
             .await?;
         let candidates = Candidates {
             work,
@@ -272,6 +365,7 @@ impl<S: DataObjects> Transaction<S> {
             self.config.persistence.clone(),
             lease,
         )?);
+        self.pending_bytes = Some(next_bytes);
         self.resolve().await
     }
 
@@ -283,8 +377,45 @@ impl<S: DataObjects> Transaction<S> {
         if let Some(commit) = &mut self.pending {
             self.current = commit.finish(Instant::now() + self.config.timeout).await?;
             self.pending = None;
+            self.durable_bytes = self.pending_bytes.take();
         }
         Ok(())
+    }
+
+    async fn durable_bytes(&mut self) -> Result<u64, EngineError> {
+        if let Some(used) = self.durable_bytes {
+            return Ok(used);
+        }
+        let mut used = 0u64;
+        // Recovery reconstructs this derived counter once from authenticated
+        // rows. Later commits apply only their exact mutation deltas.
+        for tree in [
+            self.current.work(),
+            self.current.source(),
+            self.current.graph(),
+            self.current.graph_job(),
+            self.current.sweep(),
+        ] {
+            let mut cursor = None;
+            loop {
+                let rows = self.scan(tree, cursor, self.config.list_page).await?;
+                if rows.is_empty() {
+                    break;
+                }
+                for row in &rows {
+                    used = used
+                        .checked_add(super::accounting::bytes(&row.key, &row.value)?)
+                        .ok_or_else(|| checkpoint::corrupt("GC durable accounting overflow"))?;
+                }
+                cursor = rows.last().map(|row| {
+                    let mut key = row.key.clone();
+                    key.push(0);
+                    key
+                });
+            }
+        }
+        self.durable_bytes = Some(used);
+        Ok(used)
     }
 
     pub async fn close(&mut self) -> Result<(), EngineError> {

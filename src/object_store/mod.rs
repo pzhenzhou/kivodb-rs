@@ -190,7 +190,32 @@ pub struct ObjectPage {
     /// Exclusive lexical continuation within the same immutable prefix.
     pub after: Option<ObjectKey>,
 }
+/// Result of a probe of one immutable identity. A different version is an
+/// error, never absence. LIST cannot produce this evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presence {
+    Present,
+    Absent,
+}
 pub trait MaintenanceObjects: Send + Sync + 'static {
+    /// Verify physical reclamation support. Unknown bucket versioning and
+    /// versioned or suspended key-only backends must reject this operation.
+    fn check_delete_capability(
+        &self,
+    ) -> futures_util::future::BoxFuture<'_, Result<(), ObjectError>> {
+        Box::pin(async {
+            Err(ObjectError::Unsupported(
+                "physical deletion capability".into(),
+            ))
+        })
+    }
+    fn probe(
+        &self,
+        _object: ListedObject,
+        _deadline: tokio::time::Instant,
+    ) -> futures_util::future::BoxFuture<'_, Result<Presence, ObjectError>> {
+        Box::pin(async { Err(ObjectError::Unsupported("exact deletion probe".into())) })
+    }
     fn list(
         &self,
         prefix: ObjectKey,
