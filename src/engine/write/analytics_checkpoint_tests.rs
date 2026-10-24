@@ -56,7 +56,7 @@ impl DataObjects for super::publication_tests::Memory {
         32
     }
 }
-struct Reader<S> {
+pub(super) struct Reader<S> {
     objects: Arc<S>,
     definition: Arc<TableDef>,
     format: Arc<HistoryFormat>,
@@ -430,7 +430,7 @@ impl<S: MetadataObjects> OperationSource for Reader<S> {
     }
 }
 
-async fn setup(
+pub(super) async fn setup(
     c: &KivoConfig,
 ) -> (
     Arc<WriteService>,
@@ -1403,11 +1403,11 @@ struct FilesFixture {
     snapshot: Arc<DirectorySnapshot>,
     files: Vec<FileState>,
 }
-struct FilesStreamFixture {
-    snapshot: Arc<DirectorySnapshot>,
-    files: std::vec::IntoIter<FileState>,
-    max: usize,
-    lease: Arc<dyn Send + Sync>,
+pub(super) struct FilesStreamFixture {
+    pub(super) snapshot: Arc<DirectorySnapshot>,
+    pub(super) files: std::vec::IntoIter<FileState>,
+    pub(super) max: usize,
+    pub(super) lease: Arc<dyn Send + Sync>,
 }
 impl DescriptorSource for FilesFixture {
     fn open(
@@ -1544,7 +1544,7 @@ impl crate::checkpoint::compaction::CompactionSource for Reader<super::publicati
         })
     }
 }
-async fn fixture_files(
+pub(super) async fn fixture_files(
     reader: &Reader<super::publication_tests::Memory>,
     snapshot: Arc<DirectorySnapshot>,
 ) -> Vec<FileState> {
@@ -2422,7 +2422,7 @@ async fn analytics_compaction_f7_purge_does_not_combine_across_protected_gap() {
     );
 }
 
-async fn compaction_flush_values(table: &WriteTable, values: Vec<i64>) {
+pub(super) async fn compaction_flush_values(table: &WriteTable, values: Vec<i64>) {
     let result = table.put(batch(values)).await.unwrap();
     table.await_queryable(result.revision()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
@@ -2430,7 +2430,7 @@ async fn compaction_flush_values(table: &WriteTable, values: Vec<i64>) {
     table.discard_local_checkpoint().await.unwrap();
 }
 
-async fn compaction_potential(
+pub(super) async fn compaction_potential(
     table: &WriteTable,
     reader: &Reader<super::publication_tests::Memory>,
 ) -> (u64, usize, usize, usize) {

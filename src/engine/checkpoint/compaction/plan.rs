@@ -19,23 +19,22 @@ pub(crate) struct ReferenceRange {
     pub open: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-/// Exact input, split, neighborhood and policy identity of one attempt.
+/// Exact input, split and neighborhood identity of one attempt. The policy
+/// configuration is fixed for the process, so it is not part of the identity.
 pub struct PlanIdentity {
     pub inputs: Vec<FileKey>,
     pub cuts: Vec<Vec<u8>>,
     pub(crate) layout: Vec<Arc<Entry>>,
-    pub policy: String,
 }
 impl PlanIdentity {
     pub(crate) fn bytes(&self) -> u64 {
         // Layout entries retain their existing catalog leases. Charge only
-        // the plan-owned keys, pointers, policy and record/map storage here.
-        (256 + self.policy.len()
-            + self
-                .inputs
-                .iter()
-                .map(|key| key.encoded().len() + 64)
-                .sum::<usize>()
+        // the plan-owned keys, pointers and record/map storage here.
+        (256 + self
+            .inputs
+            .iter()
+            .map(|key| key.encoded().len() + 64)
+            .sum::<usize>()
             + self.cuts.iter().map(|key| key.len() + 24).sum::<usize>()
             + self.layout.len() * std::mem::size_of::<Arc<Entry>>()) as u64
     }

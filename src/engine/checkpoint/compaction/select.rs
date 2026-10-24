@@ -186,7 +186,6 @@ pub(crate) fn evaluate(
         inputs: inputs.iter().map(|f| f.key.clone()).collect(),
         cuts: cuts.clone(),
         layout: plan::neighborhood(&inputs, files),
-        policy: serde_json::to_string(config).map_err(checkpoint::corrupt)?,
     };
     Ok(Some(Candidate {
         allocation: None,

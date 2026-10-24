@@ -486,8 +486,6 @@ pub(super) async fn prepare(
     .map_err(checkpoint::worker_error)??;
     let account = accounting(table)?;
     if let Some(candidate) = &mut selected.candidate {
-        Arc::make_mut(&mut candidate.identity).policy =
-            serde_json::to_string(config).map_err(checkpoint::corrupt)?;
         let bounds_bytes = candidate
             .estimated
             .iter()

@@ -1415,3 +1415,6 @@ mod analytics_tests;
 
 #[cfg(test)]
 mod analytics_checkpoint_tests;
+
+#[cfg(test)]
+mod compaction_layout_tests;

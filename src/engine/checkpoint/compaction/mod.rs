@@ -68,6 +68,8 @@ pub(crate) mod fanout;
 pub(crate) mod mapping;
 pub mod plan;
 pub(crate) mod select;
+#[cfg(test)]
+pub(crate) mod sim;
 pub(crate) use build::build;
 #[cfg(test)]
 pub(crate) use cursor::Cursor;

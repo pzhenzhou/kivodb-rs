@@ -8,6 +8,7 @@ deviation. Concurrency rules are in [concurrency.md](concurrency.md).
 
 | Rule | KivoDB requirement |
 |---|---|
+| File length (KivoDB project rule) | Keep each Rust source file within about 1,000 lines, including comments, blank lines, and inline tests. A small excess is acceptable when it keeps related code together. Do not substantially exceed this size. Split larger files by responsibility, or move tests into separate test modules. Do not compress formatting to reduce the line count. |
 | Name files and leaf modules after the primary item | When a leaf module is about one main type or responsibility, name the module and file after it in snake_case. |
 | Do not implement APIs in non-leaf modules | A `mod.rs` holds `mod` declarations, re-exports, and a small amount of code that ties submodules together. Put larger implementations in leaf modules. Test modules (`mod tests`, `*_tests.rs`) do not change whether a module is a leaf. |
 | No glob imports | Three exceptions only: `use super::*;` in an inline module such as `mod tests`; `use Enum::*;` inside a function that mainly handles that enum; `pub use submodule::*;` in a non-leaf module. Do not define preludes. A reviewer decides on a third-party prelude. |

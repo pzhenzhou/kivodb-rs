@@ -89,6 +89,9 @@ miss. Each line points to the full rule.
     never assert wall time. (concurrency §4)
 15. Avoid abbreviations. Variables that live longer than a few lines do not
     get single-letter names. (style-rules §9)
+16. Keep each Rust source file within about 1,000 lines. A small excess is
+    acceptable; a substantial excess requires splitting the file by
+    responsibility. (style-rules §1)
 
 ## When you write or modify code
 
