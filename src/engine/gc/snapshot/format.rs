@@ -15,7 +15,7 @@ use crate::storage::analytics::{
     PageSchema, SubtreeSummary,
 };
 
-const FORMAT: &str = "kivodb.gc-source-work-graph-job-snapshot/1";
+const FORMAT: &str = "kivodb.gc-source-work-graph-job-sweep-snapshot/1";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +33,8 @@ pub(super) struct Snapshot {
     pub graph: Option<Root>,
     #[serde(deserialize_with = "required_root")]
     pub graph_job: Option<Root>,
+    #[serde(deserialize_with = "required_root")]
+    pub sweep: Option<Root>,
 }
 
 // An explicit null denotes an empty tree. A missing field is corruption.
@@ -163,6 +165,7 @@ impl Snapshot {
             source: None,
             graph: None,
             graph_job: None,
+            sweep: None,
         }
     }
 
@@ -182,6 +185,10 @@ impl Snapshot {
         self.index_tree(DirectoryKind::GcGraphJob)
     }
 
+    pub fn sweep_tree(&self) -> Result<Tree, EngineError> {
+        self.index_tree(DirectoryKind::GcSweep)
+    }
+
     fn index_tree(&self, directory: DirectoryKind) -> Result<Tree, EngineError> {
         if self.database.is_empty()
             || self.database.len() > 256
@@ -196,6 +203,7 @@ impl Snapshot {
             DirectoryKind::GcSource => &self.source,
             DirectoryKind::GcGraph => &self.graph,
             DirectoryKind::GcGraphJob => &self.graph_job,
+            DirectoryKind::GcSweep => &self.sweep,
             _ => return Err(checkpoint::corrupt("non-GC snapshot index")),
         };
         match root {
@@ -222,6 +230,7 @@ impl Snapshot {
         self.source_tree()?;
         self.graph_tree()?;
         self.graph_job_tree()?;
+        self.sweep_tree()?;
         let bytes = persistence::encode(self, config.snapshot_bytes).map_err(metadata_error)?;
         Ok(bytes.as_slice().to_vec())
     }
@@ -244,6 +253,7 @@ impl Snapshot {
         snapshot.source_tree()?;
         snapshot.graph_tree()?;
         snapshot.graph_job_tree()?;
+        snapshot.sweep_tree()?;
         Ok(snapshot)
     }
 }
@@ -284,6 +294,13 @@ pub(super) fn index_binding(
             level,
             "gc-graph-job",
             b"kivodb.gc-graph-job-transition-ordinal-key/1",
+        )),
+        DirectoryKind::GcSweep => Ok(gc_binding(
+            database,
+            directory,
+            level,
+            "gc-sweep",
+            b"kivodb.gc-sweep-prefix-key/1",
         )),
         _ => Err(checkpoint::corrupt("non-GC snapshot index")),
     }

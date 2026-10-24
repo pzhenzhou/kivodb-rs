@@ -1,4 +1,5 @@
-//! Durable GC source, work, graph, and graph job snapshots. This owner does not authorize deletion.
+//! Atomic GC source, work, graph, graph job, and sweep snapshots.
+//! This owner does not authorize deletion.
 //! Pack and snapshot uploads precede CURRENT; retries keep the original owners.
 mod format;
 pub mod reader;
@@ -28,6 +29,7 @@ pub struct Recovered {
     source: Tree,
     graph: Tree,
     graph_job: Tree,
+    sweep: Tree,
     _lease: Arc<dyn Send + Sync>,
 }
 impl Recovered {
@@ -52,6 +54,11 @@ impl Recovered {
     /// Graph job progress from the same CURRENT as graph().
     pub fn graph_job(&self) -> &Tree {
         &self.graph_job
+    }
+
+    /// Sweep progress from the same CURRENT as the admitted work.
+    pub fn sweep(&self) -> &Tree {
+        &self.sweep
     }
 
     pub fn reader<S: DataObjects>(
@@ -100,13 +107,23 @@ pub fn empty_graph_job(database: &str, limits: AnalyticsFormatLimits) -> Result<
     .map_err(checkpoint::corrupt)
 }
 
-/// All four indexes are required. The caller builds changes from one recovered
+/// Construct the sweep index for explicit initialization.
+pub fn empty_sweep(database: &str, limits: AnalyticsFormatLimits) -> Result<Tree, EngineError> {
+    Tree::empty(
+        format::index_binding(database, DirectoryKind::GcSweep, 0)?,
+        limits,
+    )
+    .map_err(checkpoint::corrupt)
+}
+
+/// All five indexes are required. The caller builds changes from one recovered
 /// snapshot, including graph effects and job progress; no index is implicitly reset.
 pub struct Candidates {
     pub work: Candidate,
     pub source: Candidate,
     pub graph: Candidate,
     pub graph_job: Candidate,
+    pub sweep: Candidate,
 }
 
 struct IndexCommit {
@@ -155,6 +172,7 @@ pub struct Commit<S: DataObjects> {
     source: IndexCommit,
     graph: IndexCommit,
     graph_job: IndexCommit,
+    sweep: IndexCommit,
     key: ObjectKey,
     encoding: Option<FileTicket<(Arc<EncodedFile>, ())>>,
     encoded: Option<Arc<EncodedFile>>,
@@ -184,6 +202,7 @@ impl<S: DataObjects> Commit<S> {
             (&candidates.source, DirectoryKind::GcSource),
             (&candidates.graph, DirectoryKind::GcGraph),
             (&candidates.graph_job, DirectoryKind::GcGraphJob),
+            (&candidates.sweep, DirectoryKind::GcSweep),
         ] {
             let index_binding = candidate.tree.binding();
             if *index_binding
@@ -218,6 +237,7 @@ impl<S: DataObjects> Commit<S> {
         let source = IndexCommit::new(candidates.source)?;
         let graph = IndexCommit::new(candidates.graph)?;
         let graph_job = IndexCommit::new(candidates.graph_job)?;
+        let sweep = IndexCommit::new(candidates.sweep)?;
         let metadata = writer.reserve_artifact_metadata(config.snapshot_decoded_bytes)?;
         Ok(Self {
             objects,
@@ -229,6 +249,7 @@ impl<S: DataObjects> Commit<S> {
             source,
             graph,
             graph_job,
+            sweep,
             key: ObjectKey::new(format!(
                 "rust-analytics-1/gc/snapshot/{}.json",
                 identity::fresh_id()
@@ -253,6 +274,7 @@ impl<S: DataObjects> Commit<S> {
         self.snapshot.source = self.source.finish(&self.writer, deadline).await?;
         self.snapshot.graph = self.graph.finish(&self.writer, deadline).await?;
         self.snapshot.graph_job = self.graph_job.finish(&self.writer, deadline).await?;
+        self.snapshot.sweep = self.sweep.finish(&self.writer, deadline).await?;
         if self.encoded.is_none() {
             if self.encoding.is_none() {
                 let snapshot = self.snapshot.clone();
@@ -316,6 +338,7 @@ impl<S: DataObjects> Commit<S> {
             source: self.snapshot.source_tree()?,
             graph: self.snapshot.graph_tree()?,
             graph_job: self.snapshot.graph_job_tree()?,
+            sweep: self.snapshot.sweep_tree()?,
             snapshot: self.snapshot.clone(),
             _lease: allocation,
         };
@@ -370,6 +393,7 @@ pub async fn recover<S: DataObjects>(
     let source = snapshot.source_tree()?;
     let graph = snapshot.graph_tree()?;
     let graph_job = snapshot.graph_job_tree()?;
+    let sweep = snapshot.sweep_tree()?;
     Ok(Recovered {
         current,
         snapshot,
@@ -377,6 +401,7 @@ pub async fn recover<S: DataObjects>(
         source,
         graph,
         graph_job,
+        sweep,
         _lease: lease,
     })
 }

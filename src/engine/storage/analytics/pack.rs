@@ -132,6 +132,7 @@ impl PackProposal {
                 | DirectoryKind::GcSource
                 | DirectoryKind::GcGraph
                 | DirectoryKind::GcGraphJob
+                | DirectoryKind::GcSweep
         ) {
             GC_PACK_KEY_PREFIX
         } else {

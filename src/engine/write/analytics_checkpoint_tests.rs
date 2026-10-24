@@ -93,7 +93,8 @@ impl<S: MetadataObjects> Reader<S> {
             DirectoryKind::GcWork
             | DirectoryKind::GcSource
             | DirectoryKind::GcGraph
-            | DirectoryKind::GcGraphJob => {
+            | DirectoryKind::GcGraphJob
+            | DirectoryKind::GcSweep => {
                 return Err(crate::checkpoint::corrupt("GC directory in table fixture"));
             }
             DirectoryKind::Primary => self

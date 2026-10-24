@@ -180,7 +180,7 @@ pub fn derive_schema_limits(limits: &AnalyticsFormatLimits) -> Result<SchemaLimi
 /// admitted up to the format cap (compare PostgreSQL `BTMaxItemSize` with
 /// free-space accounting by actual tuple size).
 pub(super) fn is_object_string(field: &Field) -> bool {
-    matches!(field.name().as_str(), "version")
+    matches!(field.name().as_str(), "version" | "after_key")
         || (field.name() == "key" && *field.data_type() == D::Utf8)
 }
 

@@ -547,7 +547,8 @@ impl<S: DataObjects + 'static> Ready<S> {
             DirectoryKind::GcWork
             | DirectoryKind::GcSource
             | DirectoryKind::GcGraph
-            | DirectoryKind::GcGraphJob => {
+            | DirectoryKind::GcGraphJob
+            | DirectoryKind::GcSweep => {
                 return Err(corrupt("GC directory in table checkpoint"));
             }
             DirectoryKind::Primary => layout

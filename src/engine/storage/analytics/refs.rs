@@ -50,6 +50,7 @@ impl ReferenceBound {
                 | super::DirectoryKind::GcSource
                 | super::DirectoryKind::GcGraph
                 | super::DirectoryKind::GcGraphJob
+                | super::DirectoryKind::GcSweep
         ) {
             GC_PACK_KEY_BYTES
         } else {
