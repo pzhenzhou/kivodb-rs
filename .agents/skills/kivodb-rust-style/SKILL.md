@@ -1,6 +1,6 @@
 ---
 name: kivodb-rust-style
-description: Rust coding style for kivodb-rs, based on the Google Rust Style Guide with recorded deviations, plus concurrency rules for correctness, readability and performance, and concurrency testing rules. Use this skill whenever a kivodb-rs task writes, modifies, reviews or refactors Rust code — including module layout and imports, error handling and panics, unwrap/expect, newtypes and tuples, traits and generics versus dyn, naming, doc comments, unsafe, Mutex/RwLock/atomics, tokio::sync versus std::sync, lock scope and ordering, spawn_blocking, semaphores and bounded concurrency, select!/timeout cancellation safety, async tests, interleaving and race tests — and whenever someone asks whether code follows the project style or how to migrate existing code to it, even if they do not say "style".
+description: Rust coding style for kivodb-rs, based on the Google Rust Style Guide with recorded deviations, plus concurrency rules for correctness, readability and performance, and concurrency testing rules. Use this skill whenever a kivodb-rs task writes, modifies, reviews or refactors Rust code — including module and interface design (module depth, information hiding, pass-through methods, configuration keys, one concept one entity, duplicated or derived state, several fields that encode one state), module layout and imports, error handling and panics, unwrap/expect, newtypes and tuples, traits and generics versus dyn, naming, doc comments, unsafe, Mutex/RwLock/atomics, tokio::sync versus std::sync, lock scope and ordering, spawn_blocking, semaphores and bounded concurrency, select!/timeout cancellation safety, async tests, interleaving and race tests — and whenever someone asks whether code follows the project style or how to migrate existing code to it, even if they do not say "style".
 ---
 
 # KivoDB Rust style
@@ -24,6 +24,12 @@ Apply rules in this order when they conflict:
 3. The [Rust Style Guide](https://doc.rust-lang.org/style-guide/) and the
    [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/).
 
+Module and interface design (what a module hides, how wide its interface is,
+where a boundary goes) is a level that the Google guide does not cover.
+[references/module-design.md](references/module-design.md) sets those rules.
+It adapts *A Philosophy of Software Design*; AGENTS.md takes precedence over
+the book, and the file records each adaptation.
+
 A deviation from Google needs one of three reasons: AGENTS.md requires it, the
 Google rule is specific to Chromium, Android or Fuchsia, or an exception in the
 Google guide itself covers the case. Record each new deviation in
@@ -44,6 +50,7 @@ Read the file for the area you change. Read all of them for a full review.
 | File | Contents |
 |---|---|
 | [references/style-rules.md](references/style-rules.md) | Organization and imports, formatting, ownership, function signatures, error reporting, types, traits, macros, naming, documentation, other language features, implementation details, general tests. |
+| [references/module-design.md](references/module-design.md) | Module and interface design: one owner per design decision, decomposition by knowledge, interface items with callers, pass-through methods, layer abstractions, configuration, generality, error cases by semantics; one concept, one entity (state, derived values, enums, constants, names); and a review procedure. |
 | [references/concurrency.md](references/concurrency.md) | Lock choice and poison handling, readable lock code, concurrency performance principles, concurrency testing principles, cancellation safety. |
 | [references/deviations.md](references/deviations.md) | Every deviation from Google, the rules that do not apply, and the rules that look like deviations but are Google exceptions. |
 | [references/tooling.md](references/tooling.md) | rustfmt settings and the clippy and rustc lints that check these rules. |
@@ -95,6 +102,18 @@ miss. Each line points to the full rule.
 17. Every future in `select!` or under `timeout` is cancellation safe, or the
     work it starts has an owner that finishes it after the caller stops
     waiting. (concurrency §5)
+18. Each design decision (a byte layout, an encoding, an ordering rule) is
+    known by one module. If two modules must change together when it changes,
+    the decision has leaked. (module-design §1.1)
+19. Each new interface item (method, parameter, configuration key) has a
+    current caller that needs it. (module-design §1.3)
+20. No pass-through methods: a method adds an abstraction or it is removed.
+    (module-design §1.4)
+21. One meaning has one representation: no two flags, enum variants, result
+    channels (`Ok` and `Err`) or "empty" values mean the same thing, and one
+    state is one enum, not several fields. State is not mirrored by a second
+    component, and a constant is defined once, also for tests.
+    (module-design §2)
 
 ## When you write or modify code
 

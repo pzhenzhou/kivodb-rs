@@ -68,6 +68,9 @@ can panic to report an environment error. A panic policy that a dependency keeps
 (for example the raft-engine fsync panic) follows AGENTS.md and the WAL design.
 Kivo code does not catch it and turn it into success or an unknown outcome.
 
+Each outcome of an operation uses exactly one of these mechanisms; see
+[module-design.md](module-design.md) §2.3.3.
+
 ## 6 Types
 
 | Rule | KivoDB requirement |
