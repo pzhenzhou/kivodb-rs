@@ -1,27 +1,52 @@
 ---
 name: kivodb-performance-design
-description: Performance design principles and measurement method for kivodb-rs (index tree, scheduler, pages and packs, WAL, checkpoint, object store, resource accounting). Use this skill whenever a kivodb-rs task designs, reviews, changes or measures a hot path, ports or adapts an algorithm from a reference implementation or paper (bbolt, PostgreSQL, InnoDB), a byte or CPU budget, a resource ledger charge, a page/pack/IPC size bound, hashing or verification, retries and chunking, caching, or F3/benchmark results — and whenever someone asks why something is slow, how to make it faster, or whether a change regressed performance, even if they do not say "performance".
+description: Performance coding practices and measurement method for kivodb-rs (index tree, scheduler, pages and packs, WAL, checkpoint, compaction, object store, resource accounting). Use this skill whenever a kivodb-rs task designs, reviews, changes or measures a hot path, ports or adapts an algorithm from a reference implementation or paper (bbolt, PostgreSQL, InnoDB), a byte or CPU budget, a resource ledger charge, a page/pack/IPC size bound, hashing or verification, retries and chunking, caching, object-store requests, a maintenance policy, or F3/benchmark/matrix results — and whenever someone asks why something is slow, how to make it faster, or whether a change regressed performance, even if they do not say "performance".
 ---
 
 # KivoDB performance design
 
-This skill turns the lessons of the S5/F3 performance fix into rules for new
-designs and reviews. The fix made random 32K directory updates about 28x faster
-and hot updates about 370x faster without changing persisted page bytes. Almost
-all of the gain came from removing unnecessary work, not from parallelism or
-cleverer algorithms. Apply the same order of thinking: first remove work, then
-make the remaining work cheaper.
+This skill has two parts with different jobs:
+
+- **Performance coding practices** (Part 1) are rules about what the code
+  does: how it is designed and written so that it does no unnecessary work. A
+  practice tells you what to change.
+- **Measurement method** (Part 2) is the procedure that produces evidence
+  about cost: what to run, what to count, how to compare, how to report. A
+  measurement tells you whether a change helped.
+
+Do not use a practice as evidence. "The code now follows practice 2" is not a
+measured gain. Do not use a measurement as a rule. A number shows the effect on
+one workload; the practice is the reusable rule behind it.
+
+The practices come from the S5/F3 performance fix. That fix made random 32K
+directory updates about 28x faster and hot updates about 370x faster without
+changing persisted page bytes. Almost all of the gain came from removing
+unnecessary work, not from parallelism or cleverer algorithms. Apply the same
+order of thinking: first remove work, then make the remaining work cheaper,
+then add parallelism.
 
 The repository rules in AGENTS.md still apply: correctness contracts come first,
 performance claims need a stated workload, and facts, estimates and proposals
 stay separate. Write findings with trigger, consequence and evidence.
 
-## When you design or review a change
+## Files in this skill
 
-Walk the checklist below. Each item names the principle, the question to ask,
-and the failure it prevents. `references/case-study-s5.md` holds the measured
-evidence for each principle; read it when you need a concrete example or a
-number to compare against.
+| File | Part | Contents |
+|---|---|---|
+| [references/case-study-s5.md](references/case-study-s5.md) | Evidence | Measured symptom, cause, fix and result for each practice. |
+| [references/rust-practices.md](references/rust-practices.md) | 1 | General Rust performance practices from external guides, with a KivoDB verdict for each. |
+| [references/measurement.md](references/measurement.md) | 2 | Instruments, commands, counters, comparison rules and the report checklist. |
+| [references/example-compaction-ablation.md](references/example-compaction-ablation.md) | 2 | A complete example report: a deterministic ablation matrix. |
+| [scripts/compare_logs.py](scripts/compare_logs.py) | 2 | Compares `KIND key=value` profile logs (F3). |
+| [scripts/compare_matrix.py](scripts/compare_matrix.py) | 2 | Compares `MATRIX,...` CSV logs exactly and fails on any regression. |
+
+Lock, async and concurrency performance rules are in the `kivodb-rust-style`
+skill, `references/concurrency.md` §3. This skill does not repeat them.
+
+## Part 1: Performance coding practices
+
+Walk the checklist when you design or review a change. Each item names the
+practice, the question to ask, and the failure it prevents.
 
 ### 1. Work scales with touched nodes, not with entries
 
@@ -114,21 +139,11 @@ hash sets for deduplication, and prefix accumulation for split-point search
 Ask: does an emission order cut objects or requests smaller than the budget
 allows?
 
-Object-store requests cost latency and money per call. Order outputs so each
-compatible group is contiguous (for packs: by level, children first), then
-fill each object up to its byte and page budget. State the trade-off: larger
-objects keep dead pages alive longer until GC.
+Order outputs so each compatible group is contiguous (for packs: by level,
+children first), then fill each object up to its byte and page budget. State
+the trade-off: larger objects keep dead pages alive longer until GC.
 
-### 10. Separate structural cost from implementation cost
-
-Ask: what does a simple analytic model predict for this workload?
-
-If the measurement matches the model, the cost is structural and needs a
-parameter or architecture change. If it does not, the gap is implementation
-waste. Example model: uniform random updates touch L·(1 − e^(−k/L)) of L leaves
-for k updates. Write the model in the analysis before proposing a fix.
-
-### 11. Port the cost model with the algorithm
+### 10. Port the cost model with the algorithm
 
 Ask: when this code follows a reference implementation (bbolt, PostgreSQL,
 InnoDB, a paper), which reference mechanisms make each operation cheap, and
@@ -155,48 +170,101 @@ Before and after porting:
 2. For each Kivo adaptation, state how it changes a row of the table and how
    the port restores the amortization (for example, batch per touched node
    instead of a mutable cache).
-3. Add tests that guard the cost invariants, not only correctness: node
-   materializations or constructions per batch ≤ touched nodes, one split pass
-   per node, no full-page copy on read-only paths.
-4. Measure the port against the reference's complexity on a hot workload (one
-   page, many updates) and a scattered workload before declaring the port done.
-   Record the remaining gap explicitly.
+3. Guard the cost invariants with tests (method M9): node materializations or
+   constructions per batch ≤ touched nodes, one split pass per node, no
+   full-page copy on read-only paths.
+4. Measure the port on a hot workload (one page, many updates) and a scattered
+   workload before you declare the port done (Part 2). Record the remaining
+   gap explicitly.
 
-### 12. Record every trade-off and regression
+### 11. Count remote requests and bound them
 
-Ask: what gets worse?
+Ask: how many object-store requests does one operation issue, and what limits
+them?
 
-Larger pages reduce requests but raise rewrite bytes for random inserts. Lazy
-materialization speeds cold scattered lookups but adds per-lookup overhead for
-repeated hits on one page. Report the regression with numbers next to the gain;
-do not hide it in an average.
+Each request has a fixed latency and a price that do not depend on its size.
+Write the request count per operation in the design: GET, PUT, HEAD, LIST,
+DELETE, and retries. A retry is a request. Practice 9 reduces PUTs by grouping;
+this practice covers the rest of the remote path:
 
-## Measuring a change
+- Reuse one client per store. `S3Store::new` (`src/object_store/s3.rs`) builds
+  one backend client, and the store shares it. A new remote path uses that
+  store; it does not build its own client.
+- Bound requests in flight and bytes in flight. The store does this with
+  `ObjectLimits::concurrent_requests` and `ObjectLimits::io_bytes`. A new
+  fan-out acquires these limits; it does not add an unbounded loop around them.
+- Bound each response body before you read it (`ObjectLimits::max_object_bytes`
+  and the `limit` argument of `S3Store::read`). An unbounded body is an
+  unbounded allocation.
+- Give each operation a deadline (`ObjectLimits::timeout`) and a retry budget
+  with one owner (AGENTS.md). The store sets the transport retries of the
+  client to zero, so a hidden transport retry cannot repeat a conditional
+  write. Keep it that way.
 
-Follow `references/measurement.md` for commands, counters and report format.
+### General Rust performance practices
+
+[references/rust-practices.md](references/rust-practices.md) lists practices
+from the Microsoft Pragmatic Rust Guidelines and the Rust Performance Book
+(initial capacity, buffer reuse, telemetry cost, async future size, and
+others). KivoDB has no measurement for them yet. Apply them in new code where
+they cost nothing in clarity. Change existing code for them only on a hot path
+that a profile or a counter has identified (Part 2).
+
+## Part 2: Measurement method
+
+Follow [references/measurement.md](references/measurement.md) for instruments,
+commands, counters and the report format. A complete example report is in
+[references/example-compaction-ablation.md](references/example-compaction-ablation.md).
 The short form:
 
-1. Fix the conditions: same host, toolchain, release profile, workload matrix
-   and parameters as the baseline. Run cases sequentially with no other cargo
-   work. Do not edit sources while a measurement runs; each case recompiles and
-   would mix code versions.
-2. Keep the baseline logs and scripts unchanged. Write new logs under new names.
-3. Record counters, not only time: pages fetched and cache hits, hashed bytes
-   and calls, PUTs and upload bytes, node constructions, retained bytes, tree
-   height. Counters explain time and are deterministic.
-4. Compare with the analytic model (principle 10).
-5. Attribute with a sampling profiler before optimizing (`sample` on macOS,
-   `perf` on Linux). Timing spans give approximate shares only; say which you used.
-6. Run controlled A/B variants that change one variable (chunk 1 vs 32, page
-   size). For each fix, confirm that removing it makes a test fail.
-7. Guard structure, not time, in unit tests: node constructions equal reachable
-   new nodes, one pack per level, no duplicate page requests, observed shape
-   equals written shape.
-8. Repeat timing samples (five or more) when a difference is small relative to
-   noise; report the median and spread. Single samples are acceptable only for
-   large effects, and the report must say "one sample".
-9. Report before → after with ratios, list regressions separately, and state
-   scope: component measurements are not Query latency or production capacity.
+**M1 Write the analytic model first.** Before you measure, write what a simple
+model predicts for the workload. Example: uniform random updates touch
+L·(1 − e^(−k/L)) of L leaves for k updates. If the measurement matches the
+model, the cost is structural and needs a parameter or architecture change. If
+it does not, the gap is implementation waste.
+
+**M2 Fix the conditions.** Use the same host, toolchain, release profile,
+workload matrix and parameters as the baseline. Run cases sequentially with no
+other cargo work. Do not edit sources while a measurement runs; each case
+recompiles and would mix code versions.
+
+**M3 Keep baselines unchanged.** Do not rewrite a baseline log or script.
+Write each new run under a new name.
+
+**M4 Record counters next to times.** Pages fetched and cache hits, hashed
+bytes and calls, requests and upload bytes, node constructions, retained bytes,
+tree height, rows rewritten. Counters explain time.
+
+**M5 Compare by the kind of value.** A deterministic counter (same input and
+seed give the same value) needs no tolerance: compare exactly, and any increase
+is a regression. A timing needs five or more samples when the difference is
+small relative to noise; report the median and spread. A single timing sample
+is acceptable only for a large effect, and the report must say "one sample".
+
+**M6 Change one variable per comparison.** Run controlled A/B variants (chunk 1
+vs 32, page size, one policy mechanism removed). A mechanism has a measured
+benefit only if removing it makes some metric worse on some workload. For each
+fix, confirm that removing it makes a test fail.
+
+**M7 Check a model against the real path before you trust it.** A simulator or
+analytic model can drift from the code. Compare its predicted state with the
+real path step by step on a small case (the compaction fidelity test is the
+example). Report results from the model only after that check passes.
+
+**M8 Attribute before you optimize.** Use a sampling profiler (`sample` on
+macOS, `perf` on Linux). Timing spans give approximate shares only; say which
+you used.
+
+**M9 Guard structure, not time, in tests.** Node constructions equal reachable
+new nodes, one pack per level, no duplicate page requests, observed shape
+equals written shape, strict decrease of a progress potential.
+
+**M10 Report gains and regressions together.** Report before → after with
+ratios. List each regression separately with its number and cause; do not hide
+it in an average. Larger pages reduce requests but raise rewrite bytes for
+random inserts; lazy materialization speeds cold scattered lookups but slows
+repeated hits on one page. State the scope: a component measurement is not
+Query latency or production capacity.
 
 ## Output when this skill is used for a review
 
@@ -205,9 +273,9 @@ Use this structure so findings stay comparable across reviews:
 ```
 Conclusion: <2–5 lines: what costs too much, why, expected effect of the fix>
 
-| Principle | Trigger (code location) | Consequence | Evidence (measured or model) |
+| Practice | Trigger (code location) | Consequence | Evidence (measured or model) |
 
 Proposals: <ordered by expected gain; mark each as measured or estimated>
-Measurement plan: <cases, counters, baseline logs, A/B variants, tests that guard the fix>
+Measurement plan: <model (M1), cases, counters, baseline logs, A/B variants, tests that guard the fix>
 Trade-offs: <what may get worse and how it will be measured>
 ```

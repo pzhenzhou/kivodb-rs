@@ -1,6 +1,6 @@
 ---
 name: kivodb-rust-style
-description: Rust coding style for kivodb-rs, based on the Google Rust Style Guide with recorded deviations, plus concurrency rules for correctness, readability and performance, and concurrency testing rules. Use this skill whenever a kivodb-rs task writes, modifies, reviews or refactors Rust code — including module layout and imports, error handling and panics, unwrap/expect, newtypes and tuples, traits and generics versus dyn, naming, doc comments, unsafe, Mutex/RwLock/atomics, tokio::sync versus std::sync, lock scope and ordering, spawn_blocking, semaphores and bounded concurrency, async tests, interleaving and race tests — and whenever someone asks whether code follows the project style or how to migrate existing code to it, even if they do not say "style".
+description: Rust coding style for kivodb-rs, based on the Google Rust Style Guide with recorded deviations, plus concurrency rules for correctness, readability and performance, and concurrency testing rules. Use this skill whenever a kivodb-rs task writes, modifies, reviews or refactors Rust code — including module layout and imports, error handling and panics, unwrap/expect, newtypes and tuples, traits and generics versus dyn, naming, doc comments, unsafe, Mutex/RwLock/atomics, tokio::sync versus std::sync, lock scope and ordering, spawn_blocking, semaphores and bounded concurrency, select!/timeout cancellation safety, async tests, interleaving and race tests — and whenever someone asks whether code follows the project style or how to migrate existing code to it, even if they do not say "style".
 ---
 
 # KivoDB Rust style
@@ -44,7 +44,7 @@ Read the file for the area you change. Read all of them for a full review.
 | File | Contents |
 |---|---|
 | [references/style-rules.md](references/style-rules.md) | Organization and imports, formatting, ownership, function signatures, error reporting, types, traits, macros, naming, documentation, other language features, implementation details, general tests. |
-| [references/concurrency.md](references/concurrency.md) | Lock choice and poison handling, readable lock code, concurrency performance principles, concurrency testing principles. |
+| [references/concurrency.md](references/concurrency.md) | Lock choice and poison handling, readable lock code, concurrency performance principles, concurrency testing principles, cancellation safety. |
 | [references/deviations.md](references/deviations.md) | Every deviation from Google, the rules that do not apply, and the rules that look like deviations but are Google exceptions. |
 | [references/tooling.md](references/tooling.md) | rustfmt settings and the clippy and rustc lints that check these rules. |
 
@@ -92,6 +92,9 @@ miss. Each line points to the full rule.
 16. Keep each Rust source file within about 1,000 lines. A small excess is
     acceptable; a substantial excess requires splitting the file by
     responsibility. (style-rules §1)
+17. Every future in `select!` or under `timeout` is cancellation safe, or the
+    work it starts has an owner that finishes it after the caller stops
+    waiting. (concurrency §5)
 
 ## When you write or modify code
 
@@ -124,8 +127,8 @@ Migration changes structure, not behavior. Follow these steps:
 1. Choose one rule. Do not mix rules in one change. Examples: replace glob
    imports in one module; replace one tuple mutex with a named struct; replace
    poison recovery in one component.
-2. Write the task contract in `tmp/<task-name>-progress.md`: the rule, the
-   files in scope, the acceptance checks.
+2. Write the task contract in the task progress file that AGENTS.md requires
+   for complex tasks: the rule, the files in scope, the acceptance checks.
 3. Record the baseline: run the focused tests for the files in scope and keep
    the output.
 4. Make the change. Keep visible behavior, error categories, log fields and

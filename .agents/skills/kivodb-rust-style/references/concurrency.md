@@ -23,7 +23,7 @@ and from the measurement method in the `kivodb-performance-design` skill.
 | Panic under `tokio::sync::Mutex` | It does not poison. After a holder panics, the next waiter gets the lock. The protected state must therefore be consistent after a panic (for example a `()` token, or a value that is only replaced as a whole), or readers must check the component's failed flag before they use the state. |
 | `RwLock` | Use only after a measurement shows read contention on a critical section long enough to matter. `std::sync::RwLock` fairness depends on the platform, and writers can starve. A `Mutex` that guards an `Arc` snapshot is usually simpler and faster (§3 P1). |
 | Atomics | Use for single-word state that a hot path reads, such as a flag or a gauge published at install. Never build a multi-field invariant from several atomics. |
-| Threads | Do not call `std::thread::spawn` for a thread without an owner. Blocking work goes through `spawn_blocking` under a permit. Count dependency-owned thread pools in resource accounting (AGENTS.md). |
+| Threads | Do not call `std::thread::spawn` for a thread without an owner. Blocking work goes through `spawn_blocking` under a permit. A loop that blocks for the life of a component gets a dedicated named thread instead; the component owns its `JoinHandle` and joins it at close. Such a loop must not hold a `spawn_blocking` slot, because it reduces the pool for all other blocking work ([Tokio `spawn_blocking`](https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html)). Count dependency-owned thread pools in resource accounting (AGENTS.md). |
 | Async runtime | Tokio. Do not create a runtime per request. Keep fsync and long CPU work off async workers (AGENTS.md). |
 
 ## 2 Readable lock code
@@ -72,14 +72,20 @@ path or another hot path reads, and that changes only at install or
 maintenance time, goes into an atomic, not behind a lock. Use
 `Release` on the write and `Acquire` on the read when the value publishes other
 data. Use `Relaxed` only for statistics that no decision depends on. Use
-`SeqCst` only with a written reason.
+`SeqCst` only with a written reason. The reference for these orderings is Mara
+Bos, *Rust Atomics and Locks* (O'Reilly, 2023), chapter 3 "Memory Ordering".
 
 **P7 Do not block async workers.** Code between two `.await` points must be
 short; Tokio's guidance ([Alice Ryhl, "Async: What is
 blocking?"](https://ryhl.io/blog/async-what-is-blocking/)) puts the limit at
 roughly 10 to 100 microseconds. Longer CPU work, fsync and blocking calls go
 through `spawn_blocking`. Acquire the CPU or memory permit before you spawn, and
-move it into the closure so it is held until the work actually ends.
+move it into the closure so it is held until the work actually ends. Two facts
+from the [Tokio documentation](https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html)
+make the permit necessary: the blocking pool's thread limit is very large by
+default, so the pool does not bound CPU work; and a `spawn_blocking` task that
+has started cannot be aborted, so `abort` or a dropped `JoinHandle` does not
+stop it or release what it holds.
 
 **P8 Bound all concurrency.** Every fan-out has a limit: a `Semaphore`, a
 `JoinSet` with a cap, or `buffer_unordered(n)`. Never spawn one task per item
@@ -149,4 +155,31 @@ memory.
 **T9 Test performance structure with counters.** Concurrency performance tests
 assert structural bounds: lock acquisitions per batch, maximum in-flight
 requests, queue depth. Throughput and latency are measured with the
-`kivodb-performance-design` method, not asserted in unit tests.
+`kivodb-performance-design` measurement method (its Part 2), not asserted in
+unit tests.
+
+**T10 Test cancellation at each `.await` that can be cancelled.** For a
+future that runs inside `select!` or `timeout`, or that a caller can drop,
+force the cancellation at the point that matters with a hook (T1). Then check
+§5: no accepted work is lost, the operation's outcome is still known or
+reported as unknown, and permits and leases are released only when the work
+ends.
+
+## 5 Cancellation safety
+
+`tokio::select!` drops every branch that does not complete. `tokio::time::timeout`
+drops its future at the deadline. A caller can drop any future. Tokio defines
+the rule in its [`select!` documentation](https://docs.rs/tokio/latest/tokio/macro.select.html):
+a future is cancellation safe when dropping it and creating it again loses no
+progress. AGENTS.md adds the KivoDB contract: request cancellation does not
+revoke accepted work, and an uncertain completion stays distinguishable from a
+rejection.
+
+| Rule | Requirement |
+|---|---|
+| Know what each branch loses | For each future in a `select!` loop or under `timeout`, the code or a comment states whether it is cancellation safe. Tokio lists `mpsc` and `broadcast` `recv`, `watch::Receiver::changed`, and `AsyncRead::read` as safe. It lists `read_exact`, `read_to_end`, `read_to_string` and `write_all` as unsafe (they can lose data). |
+| Waiting in a queue is state | `Mutex::lock`, `RwLock::read` and `write`, `Semaphore::acquire` and `Notify::notified` lose their place in the fair queue when dropped. Do not put them in a `select!` loop that restarts often; acquire once, outside the loop, or pin the future across iterations. |
+| Accepted work has an owner | When an operation must finish after the caller stops waiting (a WAL append, a CAS publication, an upload), hand it to an owner task or `spawn` it with its permits and leases moved in. The caller waits on a `oneshot` or `watch`. Dropping that receiver must not stop the work. |
+| Cancel at a step boundary | Put the cancellation check (`select!` on a shutdown signal) between steps that leave the state consistent, not inside a step that changes durable state. |
+| Report the unknown outcome | If a cancelled or timed-out remote write may have taken effect, the result is "unknown outcome", not "failed". The retry owner resolves it before it retries (AGENTS.md). |
+| Shutdown may cancel | Cancelling a future that is not cancellation safe is acceptable during close, after the owner has stopped accepting work and has drained or recorded the accepted work. |
