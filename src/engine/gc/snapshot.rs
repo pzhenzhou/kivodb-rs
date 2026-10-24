@@ -2,22 +2,23 @@
 //! This owner does not authorize deletion.
 //! Pack and snapshot uploads precede CURRENT; retries keep the original owners.
 mod format;
+mod publication;
 pub mod reader;
+pub mod recovery;
 
 use std::sync::Arc;
 
 use tokio::time::Instant;
 
+use self::publication::SnapshotPublication;
 use crate::api::EngineError;
 use crate::checkpoint;
 use crate::common::config::{AnalyticsFormatLimits, GcPersistenceConfig};
-use crate::common::identity;
-use crate::gc::control::{self, ConfirmedRoot, GcRevision, Publication};
-use crate::object_store::ObjectKey;
-use crate::storage::analytics::file_write::{DataObjects, EncodedFile, FileTicket, FileWriter};
+use crate::gc::control::{self, ConfirmedRoot, GcRevision};
+use crate::storage::analytics::DirectoryKind;
+use crate::storage::analytics::file_write::{DataObjects, FileWriter};
 use crate::storage::analytics::pack::{PackProposal, PackedCandidate};
 use crate::storage::analytics::tree::{Candidate, Tree};
-use crate::storage::analytics::{DirectoryKind, ObjectRef};
 
 /// An immutable root and the metadata allocation retained by its owner.
 /// Keep this owner while using its tree or any candidate derived from the tree.
@@ -163,24 +164,12 @@ impl IndexCommit {
 /// only after admitted snapshot work has joined.
 #[must_use]
 pub struct Commit<S: DataObjects> {
-    objects: Arc<S>,
-    writer: Arc<FileWriter<S>>,
-    config: GcPersistenceConfig,
-    parent: Option<ConfirmedRoot>,
-    snapshot: format::Snapshot,
     work: IndexCommit,
     source: IndexCommit,
     graph: IndexCommit,
     graph_job: IndexCommit,
     sweep: IndexCommit,
-    key: ObjectKey,
-    encoding: Option<FileTicket<(Arc<EncodedFile>, ())>>,
-    encoded: Option<Arc<EncodedFile>>,
-    upload: Option<FileTicket<Arc<ObjectRef>>>,
-    uploaded: Option<Arc<ObjectRef>>,
-    publication: Option<Publication<S>>,
-    confirmed: Option<Recovered>,
-    lease: Arc<dyn Send + Sync>,
+    publication: SnapshotPublication<S>,
 }
 impl<S: DataObjects> Commit<S> {
     pub fn prepare(
@@ -238,112 +227,32 @@ impl<S: DataObjects> Commit<S> {
         let graph = IndexCommit::new(candidates.graph)?;
         let graph_job = IndexCommit::new(candidates.graph_job)?;
         let sweep = IndexCommit::new(candidates.sweep)?;
-        let metadata = writer.reserve_artifact_metadata(config.snapshot_decoded_bytes)?;
         Ok(Self {
-            objects,
-            writer,
-            config,
-            parent: parent.cloned(),
-            snapshot,
             work,
             source,
             graph,
             graph_job,
             sweep,
-            key: ObjectKey::new(format!(
-                "rust-analytics-1/gc/snapshot/{}.json",
-                identity::fresh_id()
-            ))?,
-            encoding: None,
-            encoded: None,
-            upload: None,
-            uploaded: None,
-            publication: None,
-            confirmed: None,
-            lease: Arc::new((lease, metadata)),
+            publication: SnapshotPublication::prepare(
+                objects, writer, parent, snapshot, config, lease,
+            )?,
         })
     }
 
     /// Upload changed packs, freeze the snapshot, then publish its exact identity.
     /// An error leaves all confirmed dependencies and active tickets reusable.
     pub async fn finish(&mut self, deadline: Instant) -> Result<Recovered, EngineError> {
-        if let Some(confirmed) = &self.confirmed {
+        let publication = &mut self.publication;
+        if let Some(confirmed) = &publication.confirmed {
             return Ok(confirmed.clone());
         }
-        self.snapshot.work = self.work.finish(&self.writer, deadline).await?;
-        self.snapshot.source = self.source.finish(&self.writer, deadline).await?;
-        self.snapshot.graph = self.graph.finish(&self.writer, deadline).await?;
-        self.snapshot.graph_job = self.graph_job.finish(&self.writer, deadline).await?;
-        self.snapshot.sweep = self.sweep.finish(&self.writer, deadline).await?;
-        if self.encoded.is_none() {
-            if self.encoding.is_none() {
-                let snapshot = self.snapshot.clone();
-                let config = self.config.clone();
-                self.encoding = Some(self.writer.encode_artifact(
-                    config.snapshot_bytes as u64,
-                    config.snapshot_decoded_bytes,
-                    move || snapshot.encode(&config).map(|bytes| (bytes, ())),
-                )?);
-            }
-            let result = self
-                .encoding
-                .as_mut()
-                .expect("snapshot encoding ticket")
-                .wait_mut()
-                .await;
-            self.encoding = None;
-            self.encoded = Some(result?.0);
-        }
-        if self.uploaded.is_none() {
-            if self.upload.is_none() {
-                self.upload = Some(self.writer.upload_gc_snapshot_before(
-                    self.encoded.as_ref().expect("encoded snapshot").clone(),
-                    self.key.clone(),
-                    deadline,
-                )?);
-            }
-            let result = self
-                .upload
-                .as_mut()
-                .expect("snapshot upload ticket")
-                .wait_mut()
-                .await;
-            self.upload = None;
-            self.uploaded = Some(result?);
-        }
-        if self.publication.is_none() {
-            self.publication = Some(Publication::prepare(
-                self.objects.clone(),
-                self.parent.as_ref(),
-                self.snapshot.database.clone(),
-                self.snapshot.fence.clone(),
-                format::identity(self.uploaded.as_ref().expect("confirmed snapshot upload"))?,
-                self.config.snapshot_bytes,
-                self.lease.clone(),
-            )?);
-        }
-        let current = self
-            .publication
-            .as_mut()
-            .expect("GC publication owner")
-            .finish(deadline)
-            .await?;
-        let allocation = self.writer.reserve_artifact_metadata(snapshot_allocation(
-            current.snapshot().length,
-            &self.config,
-        )?)?;
-        let recovered = Recovered {
-            current,
-            tree: self.snapshot.tree()?,
-            source: self.snapshot.source_tree()?,
-            graph: self.snapshot.graph_tree()?,
-            graph_job: self.snapshot.graph_job_tree()?,
-            sweep: self.snapshot.sweep_tree()?,
-            snapshot: self.snapshot.clone(),
-            _lease: allocation,
-        };
-        self.confirmed = Some(recovered.clone());
-        Ok(recovered)
+        publication.snapshot.work = self.work.finish(&publication.writer, deadline).await?;
+        publication.snapshot.source = self.source.finish(&publication.writer, deadline).await?;
+        publication.snapshot.graph = self.graph.finish(&publication.writer, deadline).await?;
+        publication.snapshot.graph_job =
+            self.graph_job.finish(&publication.writer, deadline).await?;
+        publication.snapshot.sweep = self.sweep.finish(&publication.writer, deadline).await?;
+        publication.finish(deadline).await
     }
 }
 

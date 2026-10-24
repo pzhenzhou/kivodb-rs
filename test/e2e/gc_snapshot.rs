@@ -97,6 +97,7 @@ fn gc_work_snapshot_s3_publish_reopen_and_complete() {
 
     use kivodb::common::config::{AnalyticsFormatLimits, GcPersistenceConfig};
     use kivodb::common::identity::LogIdentity;
+    use kivodb::gc::snapshot::recovery::Recovery;
     use kivodb::gc::snapshot::{self, Commit};
     use kivodb::storage::analytics::page::LeafValue;
     use kivodb::storage::analytics::page::gc_graph::{
@@ -309,14 +310,29 @@ fn gc_work_snapshot_s3_publish_reopen_and_complete() {
         assert!(commit.finish(deadline()).await.is_err());
         let confirmed = commit.finish(deadline()).await.unwrap();
         drop(commit);
+        let mut recovery = Recovery::new(
+            s3.clone(),
+            writer.clone(),
+            "gc-fixture".into(),
+            settings.clone(),
+            Arc::new(()),
+        )
+        .unwrap();
+        proxy.arm_object("rust-analytics-1/gc/CURRENT.json", Fault::LoseNextPut);
+        assert!(recovery.finish(deadline()).await.is_err());
+        assert!(recovery.join().await.is_err());
+        let fenced = recovery.finish(deadline()).await.unwrap();
+        recovery.join().await.unwrap();
+        assert_ne!(fenced.current().fence(), confirmed.current().fence());
+        assert_eq!(
+            fenced.current().revision().value(),
+            confirmed.current().revision().value() + 1
+        );
         let recovered =
             snapshot::recover(s3.as_ref(), &writer, "gc-fixture", &settings, deadline())
                 .await
                 .unwrap();
-        assert_eq!(
-            confirmed.current().snapshot(),
-            recovered.current().snapshot()
-        );
+        assert_eq!(fenced.current().snapshot(), recovered.current().snapshot());
         let reader = recovered.reader(writer.clone(), settings.clone()).unwrap();
         let mut pages = PageSet::default();
         loop {
@@ -398,7 +414,7 @@ fn gc_work_snapshot_s3_publish_reopen_and_complete() {
             s3.clone(),
             writer.clone(),
             Some(recovered.current()),
-            "owner".into(),
+            recovered.current().fence().into(),
             snapshot::Candidates {
                 sweep: recovered.sweep().apply(&[], &pages, 16 << 20).unwrap(),
                 graph_job: recovered.graph_job().apply(&[], &pages, 16 << 20).unwrap(),
@@ -430,8 +446,74 @@ fn gc_work_snapshot_s3_publish_reopen_and_complete() {
         // Work removal tests persistence only; no collector has deletion authority.
         assert!(s3.read(ReadTarget::Pinned(object), 1024).await.is_ok());
         reader.close().await.unwrap();
-        drop((reader, recovered, confirmed, complete, pages));
+        drop((
+            reader, recovered, confirmed, fenced, recovery, complete, pages,
+        ));
         writer.close().await.unwrap();
         database.close().await.unwrap();
+    });
+}
+
+#[test]
+#[ignore = "requires isolated real S3 fixture"]
+fn gc_database_s3_bootstrap_reopens_after_lost_fence_responses() {
+    use std::time::Duration;
+
+    use kivodb::gc::control;
+    use kivodb::write::recovery::UnavailableRecoverySource;
+    use tokio::time::Instant;
+
+    runtime().block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let proxy = Proxy::start(upstream());
+        let mut cfg = config(
+            &proxy.endpoint,
+            &format!("gc-bootstrap/{}/", uuid::Uuid::new_v4()),
+            &directory,
+        );
+        cfg.gc.enabled = true;
+        cfg.write.maintenance_bytes += 2 * cfg.gc.scan_bytes;
+        let s3 = store(&cfg);
+        proxy.arm_object("rust-analytics-1/gc/CURRENT.json", Fault::LoseNextPut);
+        let database = Database::initialize_with_analytics_recovery(
+            s3.clone(),
+            cfg.clone(),
+            "gc-bootstrap".into(),
+            Arc::new(UnavailableRecoverySource),
+        )
+        .await
+        .unwrap();
+        let root = control::load(
+            s3.as_ref(),
+            "gc-bootstrap",
+            cfg.gc.persistence.snapshot_bytes,
+            Instant::now() + Duration::from_secs(20),
+        )
+        .await
+        .unwrap();
+        assert_eq!(root.revision().value(), 1);
+        database.close().await.unwrap();
+        let s3 = store(&cfg);
+        proxy.arm_object("rust-analytics-1/gc/CURRENT.json", Fault::LoseNextPut);
+        let reopened = Database::open_with_analytics_recovery(
+            s3.clone(),
+            cfg.clone(),
+            "gc-bootstrap".into(),
+            Arc::new(UnavailableRecoverySource),
+        )
+        .await
+        .unwrap();
+        let fenced = control::load(
+            s3.as_ref(),
+            "gc-bootstrap",
+            cfg.gc.persistence.snapshot_bytes,
+            Instant::now() + Duration::from_secs(20),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fenced.revision().value(), 2);
+        assert_ne!(fenced.fence(), root.fence());
+        assert_ne!(fenced.snapshot(), root.snapshot());
+        reopened.close().await.unwrap();
     });
 }

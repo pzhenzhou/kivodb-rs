@@ -18,6 +18,7 @@ use super::{FormatError, ObjectKind, ObjectRef};
 use crate::api::{EngineError, LogIdentity};
 use crate::catalog::MetadataObjects;
 use crate::common::config::{FileWriteConfig, FlatEncodingBound, FlatWriteLimits};
+use crate::gc::Output;
 use crate::object_store::{
     ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ReadTarget, S3Store, VerifiedBytes,
     WriteCondition,
@@ -762,7 +763,7 @@ impl<S: DataObjects> FileWriter<S> {
         key: ObjectKey,
     ) -> Result<FileTicket<UploadedFile>, EngineError> {
         Ok(self
-            .upload_as(file, key, ObjectKind::Data, None)?
+            .upload_as(file, key, ObjectKind::Data, None, None)?
             .map(|artifact| {
                 Ok(UploadedFile {
                     data: artifact.object,
@@ -795,7 +796,7 @@ impl<S: DataObjects> FileWriter<S> {
             return Err(invalid("unsupported directory artifact kind"));
         }
         Ok(self
-            .upload_as(file, key, kind, None)?
+            .upload_as(file, key, kind, None, None)?
             .map(|artifact| Ok(artifact.object)))
     }
 
@@ -805,9 +806,10 @@ impl<S: DataObjects> FileWriter<S> {
         file: Arc<EncodedFile>,
         key: ObjectKey,
         deadline: tokio::time::Instant,
+        protection: Option<Arc<Output>>,
     ) -> Result<FileTicket<UploadedFile>, EngineError> {
         Ok(self
-            .upload_as(file, key, ObjectKind::Data, Some(deadline))?
+            .upload_as(file, key, ObjectKind::Data, Some(deadline), protection)?
             .map(|a| {
                 Ok(UploadedFile {
                     data: a.object,
@@ -819,12 +821,13 @@ impl<S: DataObjects> FileWriter<S> {
             }))
     }
 
-    pub(crate) fn upload_object_before(
+    pub(crate) fn upload_object_owned(
         self: &Arc<Self>,
         file: Arc<EncodedFile>,
         key: ObjectKey,
         kind: ObjectKind,
-        deadline: tokio::time::Instant,
+        deadline: Option<tokio::time::Instant>,
+        protection: Option<Arc<Output>>,
     ) -> Result<FileTicket<Arc<ObjectRef>>, EngineError> {
         if matches!(
             kind,
@@ -833,7 +836,7 @@ impl<S: DataObjects> FileWriter<S> {
             return Err(invalid("unsupported binary artifact kind"));
         }
         Ok(self
-            .upload_as(file, key, kind, Some(deadline))?
+            .upload_as(file, key, kind, deadline, protection)?
             .map(|a| Ok(a.object)))
     }
 
@@ -849,7 +852,7 @@ impl<S: DataObjects> FileWriter<S> {
             return Err(invalid("GC snapshot prefix"));
         }
         Ok(self
-            .upload_as(file, key, ObjectKind::Manifest, Some(deadline))?
+            .upload_as(file, key, ObjectKind::Manifest, Some(deadline), None)?
             .map(|artifact| Ok(artifact.object)))
     }
 
@@ -859,7 +862,11 @@ impl<S: DataObjects> FileWriter<S> {
         key: ObjectKey,
         kind: ObjectKind,
         deadline: Option<tokio::time::Instant>,
+        protection: Option<Arc<Output>>,
     ) -> Result<FileTicket<UploadedArtifact>, EngineError> {
+        if let Some(protection) = &protection {
+            protection.check_key(&key)?;
+        }
         {
             let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
             stats.objects += 1;
@@ -904,6 +911,7 @@ impl<S: DataObjects> FileWriter<S> {
                     _file: source,
                     _lease: lease,
                     _active: held,
+                    _protection: protection,
                 });
                 // The one hash of the reread bytes both detects a changed source
                 // file and supplies the digest that the adapter does not repeat.
@@ -1143,6 +1151,7 @@ impl Registry {
     }
 }
 struct UploadOwner {
+    _protection: Option<Arc<Output>>,
     bytes: Vec<u8>,
     _file: Arc<EncodedFile>,
     _lease: Lease,

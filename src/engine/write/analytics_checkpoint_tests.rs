@@ -1970,7 +1970,9 @@ async fn analytics_recovery_database_startup_uses_injected_roots_and_retained_wa
     use crate::catalog::{CreateOptions, TableSpec};
     use crate::database::Database;
     let dir = tempfile::tempdir().unwrap();
-    let c = super::publication_tests::configured(&dir);
+    let mut c = super::publication_tests::configured(&dir);
+    c.gc.enabled = true;
+    c.write.maintenance_bytes += 2 * c.gc.scan_bytes;
     let memory = Arc::new(super::publication_tests::Memory::default());
     let db = Database::initialize_with_analytics_recovery(
         memory.clone(),

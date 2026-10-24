@@ -8,7 +8,15 @@ use crate::catalog::{Catalog, CatalogCloseReport, CatalogError, MetadataObjects,
 use crate::common::config::{KivoConfig, SchemaLimits};
 use crate::common::identity::LogIdentity;
 use crate::lifecycle::EngineLifecycle;
+use crate::storage::analytics::file_write::DataObjects;
 use crate::wal::{WalStorage, WalStore};
+
+#[path = "database/gc_startup.rs"]
+mod gc_startup;
+
+#[cfg(test)]
+#[path = "database/gc_tests.rs"]
+mod gc_tests;
 
 pub struct Database<O: MetadataObjects> {
     inner: Arc<Inner<O>>,
@@ -17,6 +25,7 @@ struct Inner<O: MetadataObjects> {
     catalog: Catalog,
     lifecycle: Arc<EngineLifecycle<O>>,
     objects: Arc<O>,
+    gc: Option<gc_startup::Owner>,
     closing: Mutex<bool>,
     complete: watch::Sender<Option<Result<CatalogCloseReport, CatalogError>>>,
 }
@@ -31,13 +40,27 @@ impl<O: MetadataObjects> Database<O> {
     /// Explicit analytics composition for a new store. This does not install
     /// data readers or checkpoint writers. Bind those before accepting work.
     /// Existing local or remote authority is never replaced.
+    /// With GC enabled, initialize its metadata after Catalog recovery. This
+    /// metadata bootstrap does not grant object deletion authority.
     pub async fn initialize_with_analytics_recovery(
         objects: Arc<O>,
         config: KivoConfig,
         database_id: String,
         source: Arc<dyn crate::write::recovery::RecoverySource>,
-    ) -> Result<Self, CatalogError> {
-        Self::start(objects, config, database_id, true, source, true).await
+    ) -> Result<Self, CatalogError>
+    where
+        O: DataObjects,
+    {
+        Self::start(
+            objects,
+            config,
+            database_id,
+            true,
+            source,
+            true,
+            Some(gc_startup::start::<O>),
+        )
+        .await
     }
 
     /// Explicit creation of a new local store and remote Catalog. Existing
@@ -54,6 +77,7 @@ impl<O: MetadataObjects> Database<O> {
             true,
             Arc::new(crate::write::recovery::UnavailableRecoverySource),
             false,
+            None,
         )
         .await
     }
@@ -72,6 +96,7 @@ impl<O: MetadataObjects> Database<O> {
             false,
             Arc::new(crate::write::recovery::UnavailableRecoverySource),
             false,
+            None,
         )
         .await
     }
@@ -79,13 +104,27 @@ impl<O: MetadataObjects> Database<O> {
     /// Open with explicit fixed-root readers for analytics histories. Production
     /// composition must supply real readers; fixtures are not installed by default.
     /// Legacy table histories are rejected before their data decoder runs.
+    /// With GC enabled, existing GC metadata must be present and valid. Missing
+    /// metadata requires explicit repair; this method never initializes it.
     pub async fn open_with_analytics_recovery(
         objects: Arc<O>,
         config: KivoConfig,
         database_id: String,
         source: Arc<dyn crate::write::recovery::RecoverySource>,
-    ) -> Result<Self, CatalogError> {
-        Self::start(objects, config, database_id, false, source, true).await
+    ) -> Result<Self, CatalogError>
+    where
+        O: DataObjects,
+    {
+        Self::start(
+            objects,
+            config,
+            database_id,
+            false,
+            source,
+            true,
+            Some(gc_startup::start::<O>),
+        )
+        .await
     }
 
     async fn start(
@@ -95,10 +134,16 @@ impl<O: MetadataObjects> Database<O> {
         initialize: bool,
         recovery: Arc<dyn crate::write::recovery::RecoverySource>,
         require_analytics: bool,
+        gc_start: Option<gc_startup::Start<O>>,
     ) -> Result<Self, CatalogError> {
         config
             .validate()
             .map_err(|e| CatalogError::InvalidInput(e.to_string()))?;
+        if config.gc.enabled && gc_start.is_none() {
+            return Err(CatalogError::Unsupported(
+                "GC startup requires analytics recovery and DataObjects".into(),
+            ));
+        }
         if database_id.is_empty() || database_id.len() > 256 {
             return Err(CatalogError::InvalidInput(
                 "database identity length".into(),
@@ -113,6 +158,7 @@ impl<O: MetadataObjects> Database<O> {
                 initialize,
                 recovery,
                 require_analytics,
+                gc_start,
             )
             .await;
             // Startup is service-owned. If its observer disappeared, join an
@@ -133,6 +179,7 @@ impl<O: MetadataObjects> Database<O> {
         initialize: bool,
         recovery: Arc<dyn crate::write::recovery::RecoverySource>,
         require_analytics: bool,
+        gc_start: Option<gc_startup::Start<O>>,
     ) -> Result<Self, CatalogError> {
         let limits = Limits {
             catalog: config.catalog.clone(),
@@ -169,6 +216,7 @@ impl<O: MetadataObjects> Database<O> {
             EngineLifecycle::new(objects.clone(), wal, &config, limits.clone())?
                 .with_recovery(recovery, require_analytics),
         );
+        let mut gc = None;
         let result = async {
             if initialize {
                 if require_analytics {
@@ -182,17 +230,44 @@ impl<O: MetadataObjects> Database<O> {
                 }
                 persistence::initialize(objects.as_ref(), &database_id, &limits).await?;
             }
-            Catalog::start(objects.clone(), lifecycle.clone(), &database_id, limits).await
+            let catalog =
+                Catalog::start(objects.clone(), lifecycle.clone(), &database_id, limits).await?;
+            if config.gc.enabled {
+                let request = gc_startup::Request {
+                    objects: objects.clone(),
+                    database: database_id.clone(),
+                    mode: if initialize {
+                        gc_startup::Mode::Initialize
+                    } else {
+                        gc_startup::Mode::Open
+                    },
+                    config: config.clone(),
+                    ledger: lifecycle.resources(),
+                };
+                match gc_start.expect("validated GC startup capability")(request).await {
+                    Ok(owner) => gc = Some(owner),
+                    Err(error) => {
+                        catalog.close().await?;
+                        return Err(gc_startup::error(error));
+                    }
+                }
+            }
+            Ok(catalog)
         }
         .await;
         match result {
             Ok(catalog) => {
-                lifecycle.recovery_complete();
+                // Metadata recovery alone does not establish graph coverage.
+                // Only complete protection bootstrap may enable collection.
+                if gc.is_none() {
+                    lifecycle.recovery_complete();
+                }
                 Ok(Self {
                     inner: Arc::new(Inner {
                         catalog,
                         lifecycle,
                         objects,
+                        gc,
                         closing: Mutex::new(false),
                         complete: watch::channel(None).0,
                     }),
@@ -249,11 +324,15 @@ impl<O: MetadataObjects> Database<O> {
             tokio::spawn(async move {
                 let owner = tokio::spawn(async move {
                     let catalog = inner.catalog.close().await;
+                    let gc = match &inner.gc {
+                        Some(owner) => owner.close().await.map_err(gc_startup::error),
+                        None => Ok(()),
+                    };
                     let lifecycle = inner.lifecycle.close().await;
                     inner.objects.close().await;
-                    match (catalog, lifecycle) {
-                        (Ok(report), Ok(())) => Ok(report),
-                        (Err(e), _) | (_, Err(e)) => Err(e),
+                    match (catalog, gc, lifecycle) {
+                        (Ok(report), Ok(()), Ok(())) => Ok(report),
+                        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
                     }
                 });
                 let result = owner.await.unwrap_or_else(|error| {

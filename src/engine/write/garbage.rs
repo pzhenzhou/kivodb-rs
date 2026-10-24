@@ -29,6 +29,7 @@ impl WriteTable {
         graph: Arc<dyn GraphSource>,
     ) -> Result<(), EngineError> {
         self.available()?;
+        self.inner.service.protection.check_ready()?;
         let mut state = self.inner.garbage.lock().unwrap_or_else(|e| e.into_inner());
         if state.active {
             return Err(EngineError::Conflict {
@@ -91,6 +92,8 @@ impl WriteTable {
                 operation: "GC disabled",
             });
         }
+        self.available()?;
+        self.inner.service.protection.check_ready()?;
         let lease = Arc::new(self.inner.service.resources.reserve(
             &mut self.inner.service.resources.lock(),
             vec![crate::resources::Claim::global(

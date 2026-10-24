@@ -10,6 +10,7 @@ use super::super::{LocalReady, Utilization, bound, corrupt};
 use super::{format_error, schedule_error};
 use crate::api::{EngineError, RevisionToken};
 use crate::common::config::CheckpointConfig;
+use crate::gc::Output;
 use crate::index::base::{DeletionSource, DirectorySnapshot};
 use crate::object_store::{ObjectIdentity, ObjectKey, ObjectVersion};
 use crate::resources::Lease;
@@ -181,13 +182,17 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                 )
                 .await
             }
-            .await;
+            .await
+            .and_then(|built| {
+                let table = self.table.upgrade().ok_or(EngineError::Closed)?;
+                Ok((built, WriteTable { inner: table }.new_output()?))
+            });
             match result {
-                Ok(built) => {
+                Ok((built, output)) => {
                     let data = built.data;
                     let removed = built.removed;
                     let evidence = built.evidence;
-                    let id = crate::common::identity::fresh_id();
+                    let id = output.publication().to_owned();
                     let report = LocalReady {
                         compaction: Some(evidence.clone()),
                         target: RevisionToken {
@@ -211,7 +216,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                         removed,
                         mapping: Some(built.mapping),
                         evidence: Some(evidence),
-                        id,
+                        output,
                         config,
                         writer: self.compaction_writer.clone(),
                         scheduler: self.scheduler.clone(),
@@ -228,7 +233,6 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                             page_work: None,
                             upload_work: None,
                             deadline: None,
-                            protection: None,
                         }),
                     });
                     if let Err(error) = proposal.upload_build().await {
@@ -299,9 +303,13 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                 }
                 Err(error) => Err(error),
             };
+            let encoded = encoded.and_then(|data| {
+                let table = self.table.upgrade().ok_or(EngineError::Closed)?;
+                Ok((data, WriteTable { inner: table }.new_output()?))
+            });
             match encoded {
-                Ok(data) => {
-                    let id = crate::common::identity::fresh_id();
+                Ok((data, output)) => {
+                    let id = output.publication().to_owned();
                     let report = LocalReady {
                         compaction: None,
                         target: RevisionToken {
@@ -328,7 +336,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                             removed: Vec::new(),
                             mapping: None,
                             evidence: None,
-                            id,
+                            output,
                             config,
                             writer: self.writer.clone(),
                             scheduler: self.scheduler.clone(),
@@ -345,7 +353,6 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                                 page_work: None,
                                 upload_work: None,
                                 deadline: None,
-                                protection: None,
                             }),
                         }),
                     })
@@ -364,7 +371,6 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
     }
 }
 struct FreezeState {
-    protection: Option<Arc<crate::gc::Output>>,
     data: super::data::LocalData,
     artifacts: BTreeMap<String, Arc<EncodedFile>>,
     objects: BTreeMap<String, Arc<ObjectRef>>,
@@ -382,7 +388,7 @@ struct Ready<S: DataObjects> {
     removed: Vec<FileKey>,
     mapping: Option<Arc<crate::checkpoint::compaction::mapping::Mapping>>,
     evidence: Option<crate::checkpoint::compaction::plan::Evidence>,
-    id: String,
+    output: Arc<Output>,
     config: CheckpointConfig,
     writer: Arc<FileWriter<S>>,
     scheduler: Arc<Scheduler>,
@@ -394,7 +400,6 @@ impl<S: DataObjects + 'static> Ready<S> {
     async fn upload_build(&self) -> Result<(), EngineError> {
         let deadline = Instant::now() + self.config.retry_round_timeout;
         let mut state = self.state.lock().await;
-        state.protection = Some(self.table()?.protect_output(&self.id)?);
         let mut jobs = Vec::new();
         for file in &state.data.files {
             jobs.push((
@@ -435,7 +440,12 @@ impl<S: DataObjects + 'static> Ready<S> {
                         if kind == ObjectKind::Data {
                             let uploaded = self
                                 .writer
-                                .upload_before(file, self.key(&name)?, deadline)?
+                                .upload_before(
+                                    file,
+                                    self.key(&name)?,
+                                    deadline,
+                                    Some(self.output.clone()),
+                                )?
                                 .wait()
                                 .await?;
                             Ok(vec![
@@ -448,7 +458,13 @@ impl<S: DataObjects + 'static> Ready<S> {
                         } else {
                             let object = self
                                 .writer
-                                .upload_object_before(file, self.key(&name)?, kind, deadline)?
+                                .upload_object_owned(
+                                    file,
+                                    self.key(&name)?,
+                                    kind,
+                                    Some(deadline),
+                                    Some(self.output.clone()),
+                                )?
                                 .wait()
                                 .await?;
                             Ok::<_, EngineError>(vec![(name, object)])
@@ -483,7 +499,11 @@ impl<S: DataObjects + 'static> Ready<S> {
     }
 
     fn key(&self, name: &str) -> Result<ObjectKey, EngineError> {
-        ObjectKey::new(format!("rust-analytics-1/checkpoint/{}/{name}", self.id)).map_err(corrupt)
+        ObjectKey::new(format!(
+            "rust-analytics-1/checkpoint/{}/{name}",
+            self.output.publication()
+        ))
+        .map_err(corrupt)
     }
 
     async fn object(
@@ -523,13 +543,16 @@ impl<S: DataObjects + 'static> Ready<S> {
         };
         let object = self
             .writer
-            .upload_object_before(
+            .upload_object_owned(
                 encoded,
                 self.key(name)?,
                 kind,
-                state
-                    .deadline
-                    .ok_or_else(|| corrupt("missing publication deadline"))?,
+                Some(
+                    state
+                        .deadline
+                        .ok_or_else(|| corrupt("missing publication deadline"))?,
+                ),
+                Some(self.output.clone()),
             )?
             .wait()
             .await?;
@@ -647,7 +670,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             .packs
             .get_mut(name)
             .ok_or_else(|| corrupt("pack proposal"))?
-            .finish_protected(&self.writer, state.deadline, state.protection.as_ref())
+            .finish_protected(&self.writer, state.deadline, Some(&self.output))
             .await?;
         let root = packed.root.clone();
         state.roots.insert(name.into(), root.clone());
@@ -676,9 +699,6 @@ impl<S: DataObjects + 'static> Proposal for Ready<S> {
             let mut state = self.state.lock().await;
             if let Some(frozen) = &state.frozen {
                 return Ok(frozen.clone());
-            }
-            if state.protection.is_none() {
-                state.protection = Some(self.table()?.protect_output(&self.id)?);
             }
             state.deadline = Some(state.deadline.map_or(deadline, |old| old.min(deadline)));
             if let Some(mapping) = &self.mapping
@@ -839,7 +859,12 @@ impl<S: DataObjects + 'static> Ready<S> {
             } else {
                 let uploaded = self
                     .writer
-                    .upload_before(file.data.clone(), self.key(&data_name)?, deadline)?
+                    .upload_before(
+                        file.data.clone(),
+                        self.key(&data_name)?,
+                        deadline,
+                        Some(self.output.clone()),
+                    )?
                     .wait()
                     .await?;
                 let integrity = uploaded.integrity.descriptor().clone();
@@ -880,7 +905,13 @@ impl<S: DataObjects + 'static> Ready<S> {
                 } else {
                     let object = self
                         .writer
-                        .upload_object_before(bytes, self.key(&name)?, kind, deadline)?
+                        .upload_object_owned(
+                            bytes,
+                            self.key(&name)?,
+                            kind,
+                            Some(deadline),
+                            Some(self.output.clone()),
+                        )?
                         .wait()
                         .await?;
                     state.objects.insert(name, object.clone());
@@ -1428,7 +1459,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             history: &previous.identity.history_epoch,
             generation,
             checkpoint: target,
-            publication: &self.id,
+            publication: self.output.publication(),
             parent: head.base_manifest(),
             retired: &retired.objects,
             schema: &schema,
@@ -1488,7 +1519,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 format,
                 lease: Some(self.writer.reserve_artifact_metadata(root_bytes)?),
             },
-            bytes,
+            bytes: self.output.hold_bytes(bytes)?,
         })
     }
 

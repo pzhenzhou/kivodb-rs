@@ -278,10 +278,21 @@ impl WriteTable {
 }
 
 impl WriteTable {
-    pub(crate) fn protect_output(&self, id: &str) -> Result<Arc<crate::gc::Output>, EngineError> {
-        self.inner
-            .service
-            .protection
-            .output(format!("rust-analytics-1/checkpoint/{id}"))
+    /// Admit a fresh producer only while this table can accept work. The build
+    /// owner retains the capability through uploads and publication resolution.
+    pub(crate) fn new_output(&self) -> Result<Arc<crate::gc::Output>, EngineError> {
+        let output = self.inner.service.protection.output()?;
+        {
+            let gate = self
+                .inner
+                .gate
+                .lock()
+                .map_err(|_| EngineError::ComponentFailed {
+                    component: "table output admission",
+                    reason: "poisoned table gate".into(),
+                })?;
+            check_available(&self.inner, &gate)?;
+        }
+        Ok(output)
     }
 }

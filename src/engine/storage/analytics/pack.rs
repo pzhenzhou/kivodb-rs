@@ -203,14 +203,17 @@ impl PackProposal {
                 binding.level = level;
                 let key_cap = self.candidate.tree.key_cap();
                 let refs = self.references.clone();
-                let key = format!("{prefix}{}", crate::common::identity::fresh_id());
+                let key = if let Some(protection) = protection {
+                    if prefix != PACK_KEY_PREFIX {
+                        return Err(format("analytics output cannot own GC packs"));
+                    }
+                    protection.new_pack()?
+                } else {
+                    ObjectKey::new(format!("{prefix}{}", crate::common::identity::fresh_id()))?
+                };
                 // Local parents were sized with this key length.
-                if key.len() != key_bytes {
+                if key.as_str().len() != key_bytes {
                     return Err(format("pack key length"));
-                }
-                let key = ObjectKey::new(key)?;
-                if let Some(protection) = protection {
-                    protection.key(&key)?;
                 }
                 let encoding = writer.encode_artifact(budget.bytes(), scratch, move || {
                     let pages = nodes
@@ -251,20 +254,13 @@ impl PackProposal {
                     .encoded
                     .as_ref()
                     .ok_or_else(|| format("missing encoded pack"))?;
-                pending.upload = Some(if let Some(deadline) = deadline {
-                    writer.upload_object_before(
-                        file.clone(),
-                        pending.key.clone(),
-                        ObjectKind::DirectoryPack,
-                        deadline,
-                    )?
-                } else {
-                    writer.upload_object(
-                        file.clone(),
-                        pending.key.clone(),
-                        ObjectKind::DirectoryPack,
-                    )?
-                });
+                pending.upload = Some(writer.upload_object_owned(
+                    file.clone(),
+                    pending.key.clone(),
+                    ObjectKind::DirectoryPack,
+                    deadline,
+                    protection.cloned(),
+                )?);
             }
             let result = pending.upload.as_mut().unwrap().wait_mut().await;
             pending.upload = None;

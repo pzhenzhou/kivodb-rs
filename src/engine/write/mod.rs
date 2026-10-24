@@ -72,7 +72,7 @@ pub(crate) struct WriteService {
     resident_bases: Arc<crate::resources::Pool>,
     maintenance_cpu: Arc<Semaphore>,
     observation_slots: Arc<Semaphore>,
-    resources: Arc<crate::resources::Ledger>,
+    pub(crate) resources: Arc<crate::resources::Ledger>,
     _completion: crate::resources::Lease,
     q_workspace: Arc<crate::resources::ReservedPool>,
     cpu: Arc<Semaphore>,

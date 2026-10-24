@@ -1,11 +1,13 @@
 //! Single-writer object protection. Listing is discovery, never deletion proof.
 pub mod control;
+mod output;
 pub mod snapshot;
 pub mod sweep;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
 
 use futures_util::future::BoxFuture;
+pub(crate) use output::Output;
 
 use crate::api::EngineError;
 use crate::object_store::{ListedObject, MaintenanceObjects, ObjectIdentity, ObjectKey};
@@ -66,6 +68,7 @@ pub(crate) struct Registry {
     owner: tokio::sync::Mutex<()>,
     ledger: Arc<crate::resources::Ledger>,
 }
+#[must_use]
 pub(crate) struct Pin {
     registry: Weak<Registry>,
     id: u64,
@@ -73,13 +76,38 @@ pub(crate) struct Pin {
 impl Drop for Pin {
     fn drop(&mut self) {
         if let Some(registry) = self.registry.upgrade() {
-            let mut state = registry.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.pins.remove(&self.id);
-            state.epoch = state.epoch.wrapping_add(1);
+            let removed = {
+                let Ok(mut state) = registry.state.lock() else {
+                    return;
+                };
+                let removed = state.pins.remove(&self.id);
+                state.epoch = state.epoch.wrapping_add(1);
+                removed
+            };
+            drop(removed);
         }
     }
 }
 impl Registry {
+    /// Reject before accepting a maintenance owner when startup has not yet
+    /// established complete protection. Rejection creates no retry debt.
+    pub(crate) fn check_ready(&self) -> Result<(), EngineError> {
+        let ready = self
+            .state
+            .lock()
+            .map_err(|_| EngineError::ComponentFailed {
+                component: "GC protection",
+                reason: "poisoned registry".into(),
+            })?
+            .ready;
+        if !ready {
+            return Err(EngineError::Unsupported {
+                operation: "GC before complete recovery",
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn with_ledger(ledger: Arc<crate::resources::Ledger>) -> Self {
         Self {
             ledger,
@@ -88,7 +116,7 @@ impl Registry {
     }
 
     fn protect(self: &Arc<Self>, protection: Protection) -> Result<Arc<Pin>, EngineError> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().map_err(output::poisoned)?;
         let key = match &protection {
             Protection::Root(o) => o.key.as_str(),
             Protection::Prefix(p) | Protection::Key(p) => p,
@@ -122,14 +150,6 @@ impl Registry {
         self.protect(Protection::Root(object))
     }
 
-    pub(crate) fn output(self: &Arc<Self>, prefix: String) -> Result<Arc<Output>, EngineError> {
-        let pin = self.protect(Protection::Prefix(format!("{prefix}/")))?;
-        Ok(Arc::new(Output {
-            registry: self.clone(),
-            pins: Mutex::new(vec![pin]),
-        }))
-    }
-
     pub(crate) fn authority(
         &self,
         history: &crate::common::identity::LogIdentity,
@@ -155,19 +175,6 @@ impl Registry {
             .authorities
             .remove(&format!("{}/{}", history.table_id, history.history_epoch));
         state.epoch = state.epoch.wrapping_add(1);
-    }
-}
-pub(crate) struct Output {
-    registry: Arc<Registry>,
-    pins: Mutex<Vec<Arc<Pin>>>,
-}
-impl Output {
-    pub(crate) fn key(&self, key: &ObjectKey) -> Result<(), EngineError> {
-        self.pins.lock().unwrap_or_else(|e| e.into_inner()).push(
-            self.registry
-                .protect(Protection::Key(key.as_str().into()))?,
-        );
-        Ok(())
     }
 }
 #[derive(Default, Clone, Debug)]
@@ -199,7 +206,7 @@ impl Registry {
             })?;
         let deadline = tokio::time::Instant::now() + config.timeout;
         let (epoch, mut pending, protected) = {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let state = self.state.lock().map_err(output::poisoned)?;
             if !state.ready {
                 return Err(EngineError::Unsupported {
                     operation: "GC before complete recovery",
@@ -296,7 +303,7 @@ impl Registry {
         let retired = {
             self.state
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .map_err(output::poisoned)?
                 .retiring
                 .values()
                 .cloned()
@@ -313,7 +320,7 @@ impl Registry {
                 .delete(object.clone(), deadline)
                 .await
                 .map_err(|error| delete_error(&object, error))?;
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.lock().map_err(output::poisoned)?;
             state.retiring.remove(object.key.as_str());
             state.deleted.insert(object.key.as_str().into());
             report.deleted += 1;
@@ -364,7 +371,7 @@ impl Registry {
                     let needs_charge = !self
                         .state
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .map_err(output::poisoned)?
                         .retirement_leases
                         .contains_key(key);
                     let charge = if needs_charge {
@@ -381,7 +388,7 @@ impl Registry {
                         None
                     };
                     {
-                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut state = self.state.lock().map_err(output::poisoned)?;
                         if state.epoch != epoch {
                             report.epoch_changed = true;
                             return Ok(report);
@@ -407,7 +414,7 @@ impl Registry {
                         .delete(object.clone(), deadline)
                         .await
                         .map_err(|error| delete_error(&object, error))?;
-                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut state = self.state.lock().map_err(output::poisoned)?;
                     state.retiring.remove(key);
                     state.deleted.insert(key.into());
                     report.deleted += 1;
@@ -549,7 +556,8 @@ mod tests {
         let root = object("p/manifest.json");
         let child = object("p/data-file");
         let orphan = object("q/orphan");
-        let late = object("pending/data");
+        let pending = registry.output().unwrap();
+        let late = object(&format!("{}/data", pending.publication()));
         for o in [&root, &child, &orphan, &late] {
             store.insert(o);
         }
@@ -558,9 +566,6 @@ mod tests {
             (child.key.as_str().into(), vec![]),
         ])));
         let pin = registry.root(root.clone()).unwrap();
-        let pending = registry
-            .output("rust-analytics-1/checkpoint/pending".into())
-            .unwrap();
         let result = registry
             .collect(store.clone(), graph.clone(), config(), Arc::new(()))
             .await
@@ -721,9 +726,12 @@ mod tests {
         });
         paused.entered.acquire().await.unwrap().forget();
         assert!(registry.root(candidate.clone()).is_err());
+        // The production output API cannot reopen this retired prefix.
         assert!(
             registry
-                .output("rust-analytics-1/checkpoint/orphan".into())
+                .protect(Protection::Prefix(
+                    "rust-analytics-1/checkpoint/orphan/".into()
+                ))
                 .is_err()
         );
         assert!(
@@ -824,3 +832,6 @@ mod tests {
         assert!(store.values.lock().unwrap().contains_key(pack.key.as_str()));
     }
 }
+
+#[cfg(test)]
+mod output_tests;

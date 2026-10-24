@@ -90,6 +90,10 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
         self.writers.protection.recovered();
     }
 
+    pub(crate) fn resources(&self) -> Arc<crate::resources::Ledger> {
+        self.writers.resources.clone()
+    }
+
     pub(crate) fn seal_writes(&self) {
         let tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
         for runtime in tables.values() {
