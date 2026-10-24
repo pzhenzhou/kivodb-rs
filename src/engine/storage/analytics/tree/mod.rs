@@ -99,6 +99,7 @@ impl Node {
 }
 #[derive(Clone, Debug)]
 pub struct Tree {
+    pub(crate) protection: Option<Arc<crate::gc::Output>>,
     pub(crate) work_limit: Option<Arc<crate::resources::WorkLimit>>,
     binding: PageSchema,
     root: Option<Link>,
@@ -199,6 +200,7 @@ impl Tree {
             root: None,
             next_id: 0,
             work_limit: None,
+            protection: None,
             limits,
             key_cap,
             reference,
@@ -340,7 +342,32 @@ impl Tree {
                 None,
                 None,
                 (start, end),
-                max_entries,
+                ScanLimit::Complete(max_entries),
+                &mut out,
+            )?;
+        }
+        Ok(out)
+    }
+
+    /// Bounded ordered traversal. Missing referenced pages remain errors.
+    pub(crate) fn scan_page(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        pages: &PageSet,
+        max_entries: usize,
+    ) -> Result<Vec<LeafEntry>, BuildError> {
+        let mut out = Vec::new();
+        if let Some(root) = &self.root {
+            scan(
+                root,
+                self.binding.level,
+                &self.binding,
+                pages,
+                None,
+                None,
+                (start, end),
+                ScanLimit::Page(max_entries),
                 &mut out,
             )?;
         }
@@ -663,6 +690,11 @@ fn load(
     };
     Ok((level, contents))
 }
+#[derive(Clone, Copy)]
+enum ScanLimit {
+    Complete(usize),
+    Page(usize),
+}
 #[allow(clippy::too_many_arguments)]
 fn scan(
     link: &Link,
@@ -672,9 +704,12 @@ fn scan(
     lower: Option<&[u8]>,
     upper: Option<&[u8]>,
     range: (Option<&[u8]>, Option<&[u8]>),
-    limit: usize,
+    limit: ScanLimit,
     out: &mut Vec<LeafEntry>,
 ) -> Result<(), BuildError> {
+    if matches!(limit, ScanLimit::Page(max) if out.len() == max) {
+        return Ok(());
+    }
     let (_, contents) = load(link, level, binding, pages, lower, upper)?;
     match contents {
         Contents::Leaf(v) => {
@@ -682,8 +717,12 @@ fn scan(
                 if range.0.is_none_or(|lo| e.key.as_slice() >= lo)
                     && range.1.is_none_or(|hi| e.key.as_slice() < hi)
                 {
-                    if out.len() == limit {
-                        return Err(FormatError::ResourceExhausted("scan output").into());
+                    match limit {
+                        ScanLimit::Page(max) if out.len() == max => return Ok(()),
+                        ScanLimit::Complete(max) if out.len() == max => {
+                            return Err(FormatError::ResourceExhausted("scan output").into());
+                        }
+                        _ => {}
                     }
                     out.push(e);
                 }

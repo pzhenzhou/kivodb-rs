@@ -229,7 +229,8 @@ async fn pack_unknown_reuses_bytes_and_identity_and_freezes_children_first() {
             encode_pack(
                 &proposal.candidate.pages,
                 &decoded_pages,
-                proposal.candidate.tree.limits()
+                proposal.candidate.tree.limits(),
+                EdgeRecording::Skip,
             )
             .is_err()
         );

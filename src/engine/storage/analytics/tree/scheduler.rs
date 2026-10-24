@@ -428,6 +428,9 @@ impl Scheduler {
             }
             // Each page was decoded against its reference; no re-encoding check.
             for page in result {
+                if let Some(protection) = &tree.protection {
+                    protection.borrowed_page(&page)?;
+                }
                 pages.insert(page);
             }
         }

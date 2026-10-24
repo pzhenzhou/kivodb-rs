@@ -20,7 +20,13 @@ struct Block {
     entries: u64,
     summary: SubtreeSummary,
 }
+#[derive(Clone, Copy)]
+enum EdgeRecording {
+    Capture,
+    Skip,
+}
 struct Metadata {
+    children: Vec<crate::object_store::ObjectIdentity>,
     blocks: Vec<Block>,
     footer_offset: u64,
     footer_length: u64,
@@ -215,6 +221,11 @@ impl PackProposal {
                 if key.as_str().len() != key_bytes {
                     return Err(format("pack key length"));
                 }
+                let recording = if protection.is_some() {
+                    EdgeRecording::Capture
+                } else {
+                    EdgeRecording::Skip
+                };
                 let encoding = writer.encode_artifact(budget.bytes(), scratch, move || {
                     let pages = nodes
                         .iter()
@@ -227,7 +238,7 @@ impl PackProposal {
                         })
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(format_error)?;
-                    encode_pack(&nodes, &pages, &limits)
+                    encode_pack(&nodes, &pages, &limits, recording)
                 })?;
                 self.pending = Some(Pending {
                     key,
@@ -268,6 +279,9 @@ impl PackProposal {
             // resends that identity through the original upload owner.
             let object = result?;
             let (_, metadata) = pending.encoded.as_ref().unwrap();
+            if let Some(protection) = protection {
+                protection.confirmed(references::identity(&object)?, metadata.children.clone())?;
+            }
             let pack = Arc::new(
                 PackRef::new(
                     object.clone(),
@@ -341,6 +355,7 @@ fn encode_pack(
     nodes: &[Arc<Node>],
     pages: &[Page],
     limits: &crate::common::config::AnalyticsFormatLimits,
+    recording: EdgeRecording,
 ) -> Result<(Vec<u8>, Metadata), EngineError> {
     let schema = page_schema(pages[0].binding()).map_err(format_error)?;
     let mut bytes = Vec::new();
@@ -415,7 +430,20 @@ fn encode_pack(
             summary: page.summary().clone(),
         });
     }
+    let children = if matches!(recording, EdgeRecording::Capture) {
+        references::unique(
+            pages
+                .iter()
+                .map(references::page)
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .flatten(),
+        )?
+    } else {
+        Vec::new()
+    };
     let metadata = Metadata {
+        children,
         blocks,
         footer_offset: offset as u64,
         footer_length: footer_len as u64,

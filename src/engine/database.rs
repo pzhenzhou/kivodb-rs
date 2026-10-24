@@ -243,6 +243,7 @@ impl<O: MetadataObjects> Database<O> {
                     },
                     config: config.clone(),
                     ledger: lifecycle.resources(),
+                    protection: lifecycle.protection(),
                 };
                 match gc_start.expect("validated GC startup capability")(request).await {
                     Ok(owner) => gc = Some(owner),

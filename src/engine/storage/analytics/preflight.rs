@@ -33,6 +33,17 @@ pub fn preflight_page(
     if &crate::object_store::digest(bytes) != digest {
         return Err(FormatError::Corruption("page digest"));
     }
+    authenticated_page(bytes, schema, expected, encoded_cap, decoded_cap)
+}
+
+/// The parent pack was authenticated before this bounded child is decoded.
+pub(crate) fn authenticated_page(
+    bytes: &[u8],
+    schema: &Schema,
+    expected: PageExpectation,
+    encoded_cap: u64,
+    decoded_cap: u64,
+) -> Result<PageShape, FormatError> {
     let shape = observe_shape(bytes, schema)?;
     if shape.rows != expected.rows {
         return Err(FormatError::Corruption("IPC page entry count"));

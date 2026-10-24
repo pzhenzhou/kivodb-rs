@@ -282,6 +282,33 @@ impl Page {
         materialize(binding, &columns, observed, key_cap, caps)
     }
 
+    /// Decode a block from an already authenticated pack. The pack reader
+    /// checks the footer range and schema before calling this internal method.
+    pub(super) fn from_pack(
+        bytes: &[u8],
+        binding: PageSchema,
+        expected: PageExpectation,
+        key_cap: usize,
+        caps: ArtifactCaps,
+    ) -> Result<Self, FormatError> {
+        let schema = page_schema(&binding)?;
+        let observed = super::preflight::authenticated_page(
+            bytes,
+            &schema,
+            expected,
+            caps.encoded,
+            caps.decoded,
+        )?;
+        let batch = decode_batch(bytes::Bytes::copy_from_slice(bytes), schema)?;
+        materialize(
+            binding,
+            &arrow_array::StructArray::from(batch),
+            observed,
+            key_cap,
+            caps,
+        )
+    }
+
     fn cells(&self) -> Result<Vec<Vec<Cell>>, FormatError> {
         use Cell::{Bytes as B, Fields as F, List as L, U};
         match &self.entries {

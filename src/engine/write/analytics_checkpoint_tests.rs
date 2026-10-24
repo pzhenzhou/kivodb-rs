@@ -1016,7 +1016,7 @@ async fn s3_setup(
     let head = crate::authority::initialize(s3.as_ref(), &table.inner.definition, &limits)
         .await
         .unwrap();
-    table.bind_base(head.current.manifest.clone());
+    table.bind_base(&head).unwrap();
     table.bind_remote(s3.clone(), limits, head);
     let reader = Arc::new(Reader {
         objects: s3.clone(),
@@ -1348,7 +1348,7 @@ async fn analytics_recovery_roots_only_then_tail_replay_and_original_result() {
         .await
         .unwrap();
     let recovered = WriteTable::prepared(table.inner.definition.clone(), service.clone());
-    recovered.bind_base(head.current.manifest.clone());
+    recovered.bind_base(&head).unwrap();
     recovered.bind_remote(memory.clone(), limits, head);
     assert!(matches!(
         recovered
@@ -4227,3 +4227,6 @@ async fn analytics_checkpoint_retirement_metadata_failure_prevents_cas() {
         table.close().await.unwrap();
     }
 }
+
+#[path = "analytics_checkpoint_graph_tests.rs"]
+mod graph_tests;

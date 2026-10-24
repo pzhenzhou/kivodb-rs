@@ -723,6 +723,7 @@ async fn prepare(
         }
         roots.adopt_handoff(handoff)?;
         Ok(Arc::new(ReadView {
+            protection: previous.protection.clone(),
             history_format: previous.history_format.clone(),
             directories: previous.directories.clone(),
             reader: None,
@@ -799,6 +800,7 @@ async fn resolve(
                     table,
                     &pending,
                     Head {
+                        bootstrap: None,
                         current: pending.current.clone(),
                         version: identity.version,
                     },
@@ -855,6 +857,7 @@ async fn resolve(
                 table,
                 &pending,
                 Head {
+                    bootstrap: None,
                     current: pending.current.clone(),
                     version: object.identity.version,
                 },
@@ -939,6 +942,7 @@ async fn fenced(
                 table,
                 &pending,
                 Head {
+                    bootstrap: None,
                     current,
                     version: observed.identity.version,
                 },
@@ -962,6 +966,7 @@ async fn fenced(
                 table,
                 &pending,
                 Head {
+                    bootstrap: None,
                     current,
                     version: observed.identity.version,
                 },
@@ -1008,6 +1013,7 @@ async fn fenced(
                     table,
                     &pending,
                     Head {
+                        bootstrap: None,
                         current: attempt.current,
                         version: id.version,
                     },
@@ -1123,12 +1129,24 @@ async fn install(
         }
         let mut s = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
         p.2.checkpoint_raw_bytes = p.0.prefix_bytes(pending.current.checkpoint);
+        if head.current.index_format.is_some() {
+            let root = pending
+                .prepared
+                .protection
+                .as_ref()
+                .ok_or_else(|| error("prepared analytics root capability missing"))?;
+            if root.object() != &head.current.manifest {
+                return Err(error("prepared root differs from confirmed head"));
+            }
+            table
+                .service
+                .protection
+                .authority(&head.current.history, root)?;
+        } else {
+            table.service.protection.legacy_authority(&head)?;
+        }
         let old = std::mem::replace(&mut p.2.view, pending.prepared.clone());
         p.2.pause = None;
-        table
-            .service
-            .protection
-            .authority(&head.current.history, head.current.manifest.clone());
         s.head = Some(head);
         s.paused_at = None;
         s.pending = None;
@@ -1381,6 +1399,7 @@ impl WriteTable {
         }
         p.0 = restored;
         let view = Arc::new(ReadView {
+            protection: p.2.view.protection.clone(),
             history_format: p.2.view.history_format.clone(),
             directories: p.2.view.directories.clone(),
             reader: None,
@@ -1681,8 +1700,8 @@ async fn start_analytics(
         .map_err(checkpoint::corrupt)?,
     ));
     frozen.snapshot.validate(&table.definition)?;
-    let pin = table.service.protection.root(manifest.clone())?;
-    frozen.snapshot.lease = Some(Arc::new((frozen.snapshot.lease.take(), pin)));
+    let pin = frozen.construction.adopt(manifest.clone())?;
+    frozen.snapshot.lease = Some(Arc::new((frozen.snapshot.lease.take(), pin.clone())));
     // The fixed reservation covers every admitted survivor, including work
     // accepted while artifact upload ran. Configuration proves R <= this cap.
     let handoff = table.service.resources.reserve(
@@ -1740,7 +1759,11 @@ async fn start_analytics(
     )
     .await
     {
-        Ok(view) => view,
+        Ok(view) => {
+            let mut view = (*view).clone();
+            view.protection = Some(pin);
+            Arc::new(view)
+        }
         Err(error) => {
             unpause(table, &pause);
             return Err(error);
@@ -1869,6 +1892,7 @@ async fn prepare_analytics(
         #[cfg(not(test))]
         let _ = rows;
         return Ok(Arc::new(ReadView {
+            protection: previous.protection.clone(),
             reader: None,
             schema: previous.schema.clone(),
             history_format: previous.history_format.clone(),
@@ -1906,6 +1930,7 @@ async fn prepare_analytics(
             return Err(checkpoint::corrupt("analytics survivor progress"));
         }
         let prior = ReadView {
+            protection: previous.protection.clone(),
             reader: None,
             schema: previous.schema.clone(),
             history_format: previous.history_format.clone(),
@@ -1936,6 +1961,7 @@ async fn prepare_analytics(
         });
     }
     Ok(Arc::new(ReadView {
+        protection: previous.protection.clone(),
         reader: None,
         schema: previous.schema.clone(),
         history_format: previous.history_format.clone(),

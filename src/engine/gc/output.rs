@@ -13,7 +13,8 @@ use crate::storage::analytics::PACK_KEY_PREFIX;
 #[must_use]
 pub(crate) struct Output {
     publication: String,
-    registry: Arc<Registry>,
+    pub(super) registry: Arc<Registry>,
+    pub(super) evidence: Mutex<Option<super::provenance::Evidence>>,
     _prefix_pin: Arc<Pin>,
     // No registry lock is held with this lock. Pins are acquired first, then
     // inserted. The temporary pin protects the key during that handoff.
@@ -28,6 +29,7 @@ impl Registry {
         Ok(Arc::new(Output {
             publication,
             registry: self.clone(),
+            evidence: Mutex::new(Some(super::provenance::Evidence::default())),
             _prefix_pin: pin,
             packs: Mutex::new(BTreeMap::new()),
         }))
@@ -108,5 +110,14 @@ struct ProtectedBytes {
 impl AsRef<[u8]> for ProtectedBytes {
     fn as_ref(&self) -> &[u8] {
         self.bytes.as_slice()
+    }
+}
+
+impl std::fmt::Debug for Output {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Output")
+            .field("publication", &self.publication)
+            .finish_non_exhaustive()
     }
 }

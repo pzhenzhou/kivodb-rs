@@ -4,18 +4,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Field, Schema};
 use futures_util::future::BoxFuture;
 
 use super::format;
 use crate::api::EngineError;
-use crate::checkpoint;
 use crate::common::config::{AnalyticsFormatLimits, GcPersistenceConfig};
-use crate::object_store::{self, ObjectBytes};
 use crate::storage::analytics::file_write::{DataObjects, FileWriter, Registry};
 use crate::storage::analytics::page::VerifiedPage;
 use crate::storage::analytics::tree::scheduler::{PageRequest, PageSource};
 use crate::storage::analytics::{self, DirectoryKind, GC_PACK_KEY_PREFIX, PageRef};
+use crate::{checkpoint, object_store};
 
 /// Reader for the GC metadata namespace. Close joins admitted reads and CPU
 /// decode jobs. It does not close the shared object-store adapter or writer.
@@ -153,7 +151,7 @@ impl AsRef<[u8]> for PageBytes {
     }
 }
 fn decode_group(
-    contents: ObjectBytes,
+    contents: crate::object_store::VerifiedBytes,
     group: &[(usize, Arc<PageRef>)],
     database: &str,
     expected_directory: DirectoryKind,
@@ -161,7 +159,7 @@ fn decode_group(
     lease: Arc<dyn Send + Sync>,
 ) -> Result<Vec<(usize, VerifiedPage)>, EngineError> {
     let reference = &group[0].1;
-    let bytes = contents.as_slice();
+    let bytes = contents.bytes().as_slice();
     let range = reference.pack().footer();
     if bytes.len() < 10
         || !bytes.starts_with(b"ARROW1")
@@ -224,7 +222,7 @@ fn decode_group(
         ));
     }
     let expected = analytics::page_schema(&binding).map_err(checkpoint::corrupt)?;
-    check_schema(schema, &expected)?;
+    analytics::ipc_schema::check_schema(schema, &expected)?;
     let records = footer
         .recordBatches()
         .ok_or_else(|| checkpoint::corrupt("GC pack blocks"))?;
@@ -285,85 +283,4 @@ fn decode_group(
             Ok((*index, page))
         })
         .collect()
-}
-// Compare against the fixed expected schema before Arrow converts any fields.
-// Recursion follows the trusted schema, so a hostile footer cannot add depth.
-fn check_schema(actual: arrow_ipc::Schema<'_>, expected: &Schema) -> Result<(), EngineError> {
-    if actual.endianness() != arrow_ipc::Endianness::Little {
-        return Err(checkpoint::corrupt("GC schema endianness"));
-    }
-    let fields = actual
-        .fields()
-        .ok_or_else(|| checkpoint::corrupt("GC schema fields"))?;
-    if fields.len() != expected.fields().len() {
-        return Err(checkpoint::corrupt("GC schema field count"));
-    }
-    for (actual, expected) in fields.iter().zip(expected.fields()) {
-        check_field(actual, expected)?;
-    }
-    let metadata = actual
-        .custom_metadata()
-        .ok_or_else(|| checkpoint::corrupt("GC schema metadata"))?;
-    if metadata.len() != expected.metadata().len() {
-        return Err(checkpoint::corrupt("GC schema metadata count"));
-    }
-    let mut seen = BTreeSet::new();
-    for item in metadata {
-        let key = item
-            .key()
-            .ok_or_else(|| checkpoint::corrupt("GC schema metadata key"))?;
-        if !seen.insert(key) || expected.metadata().get(key).map(String::as_str) != item.value() {
-            return Err(checkpoint::corrupt("GC schema metadata binding"));
-        }
-    }
-    Ok(())
-}
-fn check_field(actual: arrow_ipc::Field<'_>, expected: &Field) -> Result<(), EngineError> {
-    let bad = || checkpoint::corrupt("GC schema field binding");
-    if actual.name() != Some(expected.name().as_str())
-        || actual.nullable() != expected.is_nullable()
-        || actual.dictionary().is_some()
-        || actual
-            .custom_metadata()
-            .is_some_and(|metadata| !metadata.is_empty())
-    {
-        return Err(bad());
-    }
-    let children = match expected.data_type() {
-        DataType::Struct(fields) if actual.type_type() == arrow_ipc::Type::Struct_ => Some(fields),
-        DataType::Binary if actual.type_type() == arrow_ipc::Type::Binary => None,
-        DataType::Utf8 if actual.type_type() == arrow_ipc::Type::Utf8 => None,
-        DataType::FixedSizeBinary(width)
-            if actual
-                .type_as_fixed_size_binary()
-                .is_some_and(|value| value.byteWidth() == *width) =>
-        {
-            None
-        }
-        DataType::UInt8 | DataType::UInt32 | DataType::UInt64 => {
-            let width = match expected.data_type() {
-                DataType::UInt8 => 8,
-                DataType::UInt32 => 32,
-                _ => 64,
-            };
-            if !actual
-                .type_as_int()
-                .is_some_and(|value| !value.is_signed() && value.bitWidth() == width)
-            {
-                return Err(bad());
-            }
-            None
-        }
-        _ => return Err(bad()),
-    };
-    let count = children.map_or(0, |fields| fields.len());
-    if actual.children().map_or(0, |fields| fields.len()) != count {
-        return Err(bad());
-    }
-    if let (Some(actual), Some(expected)) = (actual.children(), children) {
-        for (actual, expected) in actual.iter().zip(expected) {
-            check_field(actual, expected)?;
-        }
-    }
-    Ok(())
 }

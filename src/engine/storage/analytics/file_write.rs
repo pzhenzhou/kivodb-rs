@@ -14,7 +14,7 @@ use vortex::io::{IoBuf, VortexWrite};
 use vortex::session::VortexSession;
 
 use super::integrity::{DataDigests, IntegrityRef, hash_encoded_file};
-use super::{FormatError, ObjectKind, ObjectRef};
+use super::{FormatError, ObjectKind, ObjectRef, references};
 use crate::api::{EngineError, LogIdentity};
 use crate::catalog::MetadataObjects;
 use crate::common::config::{FileWriteConfig, FlatEncodingBound, FlatWriteLimits};
@@ -332,7 +332,7 @@ impl<S: DataObjects> FileWriter<S> {
         identity: ObjectIdentity,
         max_bytes: usize,
         deadline: tokio::time::Instant,
-    ) -> Result<ObjectBytes, EngineError> {
+    ) -> Result<VerifiedBytes, EngineError> {
         let _active = self.registry.enter()?;
         let object = tokio::time::timeout_at(
             deadline,
@@ -343,13 +343,19 @@ impl<S: DataObjects> FileWriter<S> {
         .map_err(|_| EngineError::MaintenanceDeadline {
             phase: "retirement metadata read",
         })??;
-        if object.identity != identity
-            || object.bytes.as_slice().len() as u64 != identity.length
-            || crate::object_store::digest(object.bytes.as_slice()) != identity.sha256
-        {
+        if object.identity != identity || object.bytes.as_slice().len() as u64 != identity.length {
             return Err(crate::checkpoint::corrupt("retirement metadata identity"));
         }
-        Ok(object.bytes)
+        tokio::task::spawn_blocking(move || {
+            let _active = _active;
+            let bytes = VerifiedBytes::hash(object.bytes);
+            if bytes.sha256() != identity.sha256 {
+                return Err(crate::checkpoint::corrupt("retirement metadata digest"));
+            }
+            Ok(bytes)
+        })
+        .await
+        .map_err(join_error)?
     }
 
     /// Encode one domain-bound selection page. Its confirmed ObjectRef can then
@@ -892,8 +898,16 @@ impl<S: DataObjects> FileWriter<S> {
         let owner = self.clone();
         let (reply, result) = oneshot::channel();
         tokio::spawn(async move {
+            let recording = protection.clone();
             let held = active.clone();
             let source = file.clone();
+            let attachments = recording.is_some()
+                && kind == ObjectKind::FileMetadata
+                && key
+                    .as_str()
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|name| name.starts_with("metadata-"));
             let read = tokio::task::spawn_blocking(move || {
                 let mut input = File::open(&source.path).map_err(local)?;
                 let mut bytes = vec![0; source.length() as usize];
@@ -922,13 +936,45 @@ impl<S: DataObjects> FileWriter<S> {
                 if verified.sha256() != expected {
                     return Err(changed());
                 }
-                Ok(verified)
+                let children = if attachments {
+                    references::attachments(verified.bytes().as_slice())?
+                } else {
+                    Vec::new()
+                };
+                Ok(VerifiedUpload {
+                    bytes: verified,
+                    children,
+                })
             })
             .await
             .map_err(join_error)
             .and_then(|r| r);
             let result = match read {
-                Ok(bytes) => owner.upload_inner(file, key, bytes, kind, deadline).await,
+                Ok(VerifiedUpload { bytes, children }) => {
+                    match owner.upload_inner(file, key, bytes, kind, deadline).await {
+                        Ok(artifact) => {
+                            let recorded = if let Some(output) = recording
+                                && !matches!(kind, ObjectKind::DirectoryPack | ObjectKind::Results)
+                            {
+                                references::identity(&artifact.object)
+                                    .and_then(|identity| output.confirmed(identity, children))
+                                    .and_then(|()| {
+                                        if let Some(integrity) = &artifact.integrity {
+                                            output.confirmed(
+                                                references::identity(integrity.descriptor())?,
+                                                Vec::new(),
+                                            )?;
+                                        }
+                                        Ok(())
+                                    })
+                            } else {
+                                Ok(())
+                            };
+                            recorded.map(|()| artifact)
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
                 Err(error) => Err(error),
             };
             let _ = reply.send(result);
@@ -1150,6 +1196,11 @@ impl Registry {
         .map_err(join_error)?
     }
 }
+struct VerifiedUpload {
+    bytes: VerifiedBytes,
+    children: Vec<crate::object_store::ObjectIdentity>,
+}
+
 struct UploadOwner {
     _protection: Option<Arc<Output>>,
     bytes: Vec<u8>,

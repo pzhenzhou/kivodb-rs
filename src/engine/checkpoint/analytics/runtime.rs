@@ -11,6 +11,7 @@ use super::{format_error, schedule_error};
 use crate::api::{EngineError, RevisionToken};
 use crate::common::config::CheckpointConfig;
 use crate::gc::Output;
+use crate::gc::provenance::Construction;
 use crate::index::base::{DeletionSource, DirectorySnapshot};
 use crate::object_store::{ObjectIdentity, ObjectKey, ObjectVersion};
 use crate::resources::Lease;
@@ -128,6 +129,7 @@ pub(crate) trait Proposal: Send + Sync {
 }
 #[derive(Clone)]
 pub(crate) struct Frozen {
+    pub construction: Arc<Construction>,
     pub upload_work: Option<Arc<crate::resources::WorkLimit>>,
     pub relocation: Option<Relocation>,
     pub snapshot: DirectorySnapshot,
@@ -641,6 +643,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             .max(1);
             let reserved = table.reserve_index_nodes(tree.limits(), nodes)?;
             tree.work_limit = state.page_work.clone();
+            tree.protection = Some(self.output.clone());
             let candidate = self
                 .scheduler
                 .build(
@@ -1498,7 +1501,24 @@ impl<S: DataObjects + 'static> Ready<S> {
             })
             .sum::<u64>()
             + (64 << 10);
+        let mut inputs = Vec::new();
+        for view in [&self.view, &head] {
+            let root = view
+                .protection
+                .clone()
+                .ok_or_else(|| corrupt("missing input root capability"))?;
+            if !inputs.iter().any(|old| Arc::ptr_eq(old, &root)) {
+                inputs.push(root);
+            }
+        }
+        let output = self.output.clone();
+        let manifest_bytes = bytes.clone();
+        let construction =
+            tokio::task::spawn_blocking(move || output.seal(&manifest_bytes, inputs))
+                .await
+                .map_err(super::super::worker_error)??;
         Ok(Frozen {
+            construction,
             upload_work: state.upload_work.clone(),
             relocation: self.mapping.clone().map(|mapping| Relocation {
                 page_work: state.page_work.clone().expect("compaction page allowance"),
@@ -1563,7 +1583,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             )
             .await?;
         let attachments: Vec<(Option<u64>, AttachmentReference)> =
-            crate::catalog::persistence::decode(bytes.as_slice(), caps.encoded as usize)
+            crate::catalog::persistence::decode(bytes.bytes().as_slice(), caps.encoded as usize)
                 .map_err(corrupt)?;
         let mut statistics = false;
         let mut sparse = false;
@@ -1795,6 +1815,15 @@ impl<S: DataObjects + 'static> Ready<S> {
                     caps,
                 )
                 .await?;
+            let children = records[..count]
+                .iter()
+                .filter_map(|record| match record.body() {
+                    OriginalResult::Schema { definition } => Some(references::identity(definition)),
+                    OriginalResult::Data { .. } => None,
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            self.output
+                .confirmed(references::identity(&reference)?, children)?;
             for (index, record) in records.drain(..count).enumerate() {
                 if let OriginalResult::Data { operation_id, .. } = record.body() {
                     operations.push(Mutation {

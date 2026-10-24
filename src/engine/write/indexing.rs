@@ -20,6 +20,7 @@ pub struct ReadView {
     pub(crate) schema: Arc<TableDef>,
     pub(crate) history_format: Option<Arc<crate::storage::analytics::HistoryFormat>>,
     pub(crate) base: Option<ObjectIdentity>,
+    pub(crate) protection: Option<Arc<crate::gc::Root>>,
     pub(crate) directories: Option<Arc<crate::index::base::DirectorySnapshot>>,
     pub(crate) resident: Option<Arc<crate::checkpoint::BaseState>>,
     pub(crate) epoch: u64,
@@ -132,6 +133,7 @@ impl State {
             queryable_raw_bytes: 0,
             checkpoint_raw_bytes: 0,
             view: Arc::new(ReadView {
+                protection: None,
                 reader: None,
                 directories: history_format.as_ref().map(|format| {
                     Arc::new(crate::index::base::DirectorySnapshot {
@@ -506,6 +508,7 @@ fn publish(
             Err(e) => return Err(Box::new((Some(e), built))),
         };
         let view = Arc::new(ReadView {
+            protection: previous.protection.clone(),
             reader: None,
             schema: previous.schema.clone(),
             history_format: previous.history_format.clone(),

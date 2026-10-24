@@ -185,7 +185,10 @@ impl WriteService {
             checkpoint_cpu: Arc::new(Semaphore::new(config.checkpoint.workers)),
             compaction_space: Arc::new(Semaphore::new(config.compaction.workers)),
             compaction_queue: Mutex::new(compaction::Queue::default()),
-            protection: Arc::new(crate::gc::Registry::with_ledger(resources.clone())),
+            protection: Arc::new(crate::gc::Registry::with_ledger(
+                resources.clone(),
+                config.gc.clone(),
+            )),
             resident_bases: Arc::new(crate::resources::Pool::new(
                 resources.clone(),
                 "resident histories",
@@ -355,20 +358,30 @@ impl WriteTable {
         Ok(())
     }
 
-    pub(crate) fn bind_base(&self, base: crate::object_store::ObjectIdentity) {
+    pub(crate) fn bind_base(&self, head: &crate::authority::Head) -> Result<(), EngineError> {
+        let authority = head
+            .bootstrap
+            .as_ref()
+            .ok_or_else(|| crate::checkpoint::corrupt("missing bootstrap authority"))?;
+        let root = self.inner.service.protection.bootstrap(authority)?;
+        if root.object() != &head.current.manifest {
+            return Err(crate::checkpoint::corrupt("bootstrap head identity"));
+        }
         self.inner
             .service
             .protection
-            .authority(self.identity(), base.clone());
-        let mut p = self
+            .authority(self.identity(), &root)?;
+        let mut publication = self
             .inner
             .publication
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut view = (*p.2.view).clone();
-        view.base = Some(base);
+        let mut view = (*publication.2.view).clone();
+        view.base = Some(root.object().clone());
+        view.protection = Some(root);
         view.epoch += 1;
-        p.2.view = Arc::new(view);
+        publication.2.view = Arc::new(view);
+        Ok(())
     }
 
     pub(crate) fn seal(&self) {

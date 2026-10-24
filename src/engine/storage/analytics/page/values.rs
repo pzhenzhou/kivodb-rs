@@ -117,7 +117,7 @@ pub(super) fn hash_at(a: &FixedSizeBinaryArray, row: usize) -> Result<[u8; 32], 
     a.value(row).try_into().map_err(|_| bad())
 }
 /// Typed view of an `object()` struct column.
-pub(super) struct Objects<'a> {
+pub(in crate::storage::analytics) struct Objects<'a> {
     key: &'a StringArray,
     version: &'a StringArray,
     length: &'a UInt64Array,
@@ -126,7 +126,7 @@ pub(super) struct Objects<'a> {
     format: &'a UInt64Array,
 }
 impl<'a> Objects<'a> {
-    pub(super) fn new(a: &'a StructArray) -> Result<Self, FormatError> {
+    pub(in crate::storage::analytics) fn new(a: &'a StructArray) -> Result<Self, FormatError> {
         Ok(Self {
             key: column(a, 0, true)?,
             version: column(a, 1, true)?,
@@ -137,7 +137,10 @@ impl<'a> Objects<'a> {
         })
     }
 
-    pub(super) fn get(&self, row: usize) -> Result<Arc<ObjectRef>, FormatError> {
+    pub(in crate::storage::analytics) fn get(
+        &self,
+        row: usize,
+    ) -> Result<Arc<ObjectRef>, FormatError> {
         if self.format.value(row) != 1 {
             return Err(FormatError::Unsupported("object version"));
         }

@@ -198,7 +198,7 @@ pub(super) async fn bind(table: &WriteTable, c: &KivoConfig) -> Arc<Memory> {
             .await
             .unwrap(),
     );
-    table.bind_base(head.current.manifest.clone());
+    table.bind_base(&head).unwrap();
     table.bind_remote(memory.clone(), limits, head);
     memory
 }

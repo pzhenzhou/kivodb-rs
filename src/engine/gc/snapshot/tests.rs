@@ -33,11 +33,14 @@ struct Store {
     block: AtomicU8,
     block_read: AtomicU8,
     pack_reads: AtomicUsize,
+    artifact_reads: AtomicUsize,
     snapshot_reads: AtomicUsize,
     current_reads: AtomicUsize,
     pack_writes: AtomicUsize,
     snapshot_writes: AtomicUsize,
     current_writes: AtomicUsize,
+    fail_current_before: AtomicUsize,
+    fail_current_after: AtomicUsize,
     entered: Semaphore,
     release: Semaphore,
 }
@@ -50,11 +53,14 @@ impl Default for Store {
             block: AtomicU8::new(0),
             block_read: AtomicU8::new(0),
             pack_reads: AtomicUsize::new(0),
+            artifact_reads: AtomicUsize::new(0),
             snapshot_reads: AtomicUsize::new(0),
             current_reads: AtomicUsize::new(0),
             pack_writes: AtomicUsize::new(0),
             snapshot_writes: AtomicUsize::new(0),
             current_writes: AtomicUsize::new(0),
+            fail_current_before: AtomicUsize::new(0),
+            fail_current_after: AtomicUsize::new(0),
             entered: Semaphore::new(0),
             release: Semaphore::new(0),
         }
@@ -74,6 +80,9 @@ fn phase(key: &ObjectKey) -> u8 {
 impl MetadataObjects for Store {
     async fn read(&self, target: ReadTarget, limit: usize) -> Result<Object, ObjectError> {
         let stage = phase(target.key());
+        if stage == 0 {
+            self.artifact_reads.fetch_add(1, Ordering::SeqCst);
+        }
         if stage != 0
             && self
                 .block_read
@@ -139,6 +148,12 @@ impl MetadataObjects for Store {
             self.entered.add_permits(1);
             self.release.acquire().await.unwrap().forget();
         }
+        if stage == 3
+            && self.fail_current_before.load(Ordering::SeqCst)
+                == self.current_writes.load(Ordering::SeqCst)
+        {
+            return Err(ObjectError::Transient("before CURRENT publication".into()));
+        }
         let mut objects = self.objects.lock().unwrap();
         let matches = match condition {
             WriteCondition::IfAbsent => !objects.contains_key(&key),
@@ -165,6 +180,14 @@ impl MetadataObjects for Store {
         );
         if stage != 0 && self.failure.load(Ordering::SeqCst) == stage {
             return Err(ObjectError::OutcomeUnknown("injected reply loss".into()));
+        }
+        if stage == 3
+            && self.fail_current_after.load(Ordering::SeqCst)
+                == self.current_writes.load(Ordering::SeqCst)
+        {
+            return Err(ObjectError::OutcomeUnknown(
+                "after CURRENT publication".into(),
+            ));
         }
         Ok(identity)
     }
@@ -849,3 +872,6 @@ mod sweep_tests;
 
 #[path = "recovery_tests.rs"]
 mod recovery_tests;
+
+#[path = "owner_tests.rs"]
+mod owner_tests;

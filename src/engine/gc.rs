@@ -1,6 +1,15 @@
 //! Single-writer object protection. Listing is discovery, never deletion proof.
+mod artifact;
 pub mod control;
+pub(crate) use crate::storage::analytics::references as edges;
+mod graph;
 mod output;
+pub(crate) mod owner;
+pub(crate) mod provenance;
+mod root;
+mod source;
+mod transaction;
+pub(crate) use root::Root;
 pub mod snapshot;
 pub mod sweep;
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,7 +56,7 @@ impl GraphSource for UnavailableGraphSource {
 }
 #[derive(Clone)]
 enum Protection {
-    Root(ObjectIdentity),
+    Root(Arc<ObjectIdentity>),
     Prefix(String),
     Key(String),
 }
@@ -57,7 +66,7 @@ struct State {
     next: u64,
     ready: bool,
     pins: BTreeMap<u64, Protection>,
-    authorities: BTreeMap<String, ObjectIdentity>,
+    authorities: BTreeMap<String, Arc<ObjectIdentity>>,
     retiring: BTreeMap<String, ListedObject>,
     deleted: BTreeSet<String>,
     retirement_leases: BTreeMap<String, Arc<crate::resources::Lease>>,
@@ -67,6 +76,8 @@ pub(crate) struct Registry {
     state: Mutex<State>,
     owner: tokio::sync::Mutex<()>,
     ledger: Arc<crate::resources::Ledger>,
+    limits: crate::common::config::GcConfig,
+    changed: tokio::sync::Notify,
 }
 #[must_use]
 pub(crate) struct Pin {
@@ -85,6 +96,7 @@ impl Drop for Pin {
                 removed
             };
             drop(removed);
+            registry.changed.notify_one();
         }
     }
 }
@@ -108,9 +120,13 @@ impl Registry {
         Ok(())
     }
 
-    pub(crate) fn with_ledger(ledger: Arc<crate::resources::Ledger>) -> Self {
+    pub(crate) fn with_ledger(
+        ledger: Arc<crate::resources::Ledger>,
+        limits: crate::common::config::GcConfig,
+    ) -> Self {
         Self {
             ledger,
+            limits,
             ..Self::default()
         }
     }
@@ -138,6 +154,8 @@ impl Registry {
         state.next = id;
         state.pins.insert(id, protection);
         state.epoch = state.epoch.wrapping_add(1);
+        drop(state);
+        self.changed.notify_one();
         Ok(Arc::new(Pin {
             registry: Arc::downgrade(self),
             id,
@@ -146,21 +164,53 @@ impl Registry {
 
     /// Only authenticated startup authority or an already protected publication
     /// can introduce a root. This is intentionally not a public bare-ID API.
+    #[cfg(test)]
     pub(crate) fn root(self: &Arc<Self>, object: ObjectIdentity) -> Result<Arc<Pin>, EngineError> {
-        self.protect(Protection::Root(object))
+        self.protect(Protection::Root(Arc::new(object)))
     }
 
     pub(crate) fn authority(
-        &self,
+        self: &Arc<Self>,
         history: &crate::common::identity::LogIdentity,
-        object: ObjectIdentity,
-    ) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.authorities.insert(
-            format!("{}/{}", history.table_id, history.history_epoch),
-            object,
-        );
+        root: &Root,
+    ) -> Result<(), EngineError> {
+        if !root.belongs_to(self) {
+            return Err(crate::checkpoint::corrupt("foreign root authority"));
+        }
+        let key = format!("{}/{}", history.table_id, history.history_epoch);
+        let object = Arc::new(root.object().clone());
+        let mut state = self.state.lock().map_err(output::poisoned)?;
+        let previous = state.authorities.insert(key, object);
         state.epoch = state.epoch.wrapping_add(1);
+        drop(state);
+        drop(previous);
+        self.changed.notify_one();
+        Ok(())
+    }
+
+    /// Legacy checkpoints have no analytics object graph. Only the confirmed
+    /// publication owner calls this after resolving CURRENT.
+    pub(crate) fn legacy_authority(
+        &self,
+        head: &crate::authority::Head,
+    ) -> Result<(), EngineError> {
+        if head.current.index_format.is_some() {
+            return Err(crate::checkpoint::corrupt(
+                "analytics authority requires root capability",
+            ));
+        }
+        let key = format!(
+            "{}/{}",
+            head.current.history.table_id, head.current.history.history_epoch
+        );
+        let object = Arc::new(head.current.manifest.clone());
+        let mut state = self.state.lock().map_err(output::poisoned)?;
+        let previous = state.authorities.insert(key, object);
+        state.epoch = state.epoch.wrapping_add(1);
+        drop(state);
+        drop(previous);
+        self.changed.notify_one();
+        Ok(())
     }
 
     /// Called only after Catalog recovery registered every managed history.
@@ -175,6 +225,8 @@ impl Registry {
             .authorities
             .remove(&format!("{}/{}", history.table_id, history.history_epoch));
         state.epoch = state.epoch.wrapping_add(1);
+        drop(state);
+        self.changed.notify_one();
     }
 }
 #[derive(Default, Clone, Debug)]
@@ -212,7 +264,11 @@ impl Registry {
                     operation: "GC before complete recovery",
                 });
             }
-            let root_bytes = state.authorities.values().map(identity_bytes).sum::<u64>();
+            let root_bytes = state
+                .authorities
+                .values()
+                .map(|object| identity_bytes(object))
+                .sum::<u64>();
             let pin_bytes = state
                 .pins
                 .values()
@@ -226,10 +282,14 @@ impl Registry {
                 root_bytes.saturating_add(pin_bytes).saturating_mul(2),
                 config.scan_bytes / 2,
             )?;
-            let mut roots: Vec<_> = state.authorities.values().cloned().collect();
+            let mut roots: Vec<_> = state
+                .authorities
+                .values()
+                .map(|object| object.as_ref().clone())
+                .collect();
             for p in state.pins.values() {
                 if let Protection::Root(root) = p {
-                    roots.push(root.clone());
+                    roots.push(root.as_ref().clone());
                 }
             }
             (
@@ -835,3 +895,6 @@ mod tests {
 
 #[cfg(test)]
 mod output_tests;
+
+#[cfg(test)]
+mod provenance_tests;

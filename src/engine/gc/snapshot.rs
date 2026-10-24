@@ -172,6 +172,10 @@ pub struct Commit<S: DataObjects> {
     publication: SnapshotPublication<S>,
 }
 impl<S: DataObjects> Commit<S> {
+    pub(crate) async fn join(&mut self) -> Result<(), EngineError> {
+        self.publication.join().await
+    }
+
     pub fn prepare(
         objects: Arc<S>,
         writer: Arc<FileWriter<S>>,
@@ -288,7 +292,7 @@ pub async fn recover<S: DataObjects>(
     let held = lease.clone();
     let snapshot = tokio::task::spawn_blocking(move || {
         let _lease = held;
-        format::Snapshot::decode(&bytes, &owned_config)
+        format::Snapshot::decode(bytes.bytes(), &owned_config)
     })
     .await
     .map_err(checkpoint::worker_error)??;

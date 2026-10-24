@@ -31,6 +31,7 @@ pub(super) struct Request<O: MetadataObjects> {
     pub mode: Mode,
     pub config: KivoConfig,
     pub ledger: Arc<Ledger>,
+    pub protection: Arc<crate::gc::Registry>,
 }
 
 /// Retains the confirmed five-index snapshot even when no WriteTable exists.
@@ -38,11 +39,13 @@ pub(super) struct Request<O: MetadataObjects> {
 /// takes the value and drops its allocation after releasing the mutex.
 #[must_use]
 pub(super) struct Owner {
-    pub(super) current: Mutex<Option<Recovered>>,
+    pub(super) current: Arc<Mutex<Option<Recovered>>>,
+    graph: crate::gc::owner::Owner,
     files: Arc<Registry>,
 }
 impl Owner {
     pub async fn close(&self) -> Result<(), EngineError> {
+        self.graph.close().await?;
         self.files.close().await?;
         let current = self
             .current
@@ -74,7 +77,7 @@ pub(super) fn start<S: DataObjects>(
         )?;
         let mut recovery = match request.mode {
             Mode::Initialize => Recovery::initialize(
-                request.objects,
+                request.objects.clone(),
                 writer.clone(),
                 request.database,
                 AnalyticsFormatLimits::correctness_profile(),
@@ -82,7 +85,7 @@ pub(super) fn start<S: DataObjects>(
                 Arc::new(()),
             ),
             Mode::Open => Recovery::new(
-                request.objects,
+                request.objects.clone(),
                 writer.clone(),
                 request.database,
                 config.gc.persistence.clone(),
@@ -102,10 +105,27 @@ pub(super) fn start<S: DataObjects>(
         let joined = recovery.join().await;
         drop(recovery);
         match (result, joined) {
-            (Ok(current), Ok(())) => Ok(Owner {
-                current: Mutex::new(Some(current)),
-                files: writer.registry(),
-            }),
+            (Ok(current), Ok(())) => {
+                match crate::gc::owner::start(
+                    current,
+                    writer.clone(),
+                    request.objects,
+                    request.protection,
+                    config.gc.clone(),
+                )
+                .await
+                {
+                    Ok(graph) => Ok(Owner {
+                        current: graph.current.clone(),
+                        graph,
+                        files: writer.registry(),
+                    }),
+                    Err(error) => {
+                        writer.close().await?;
+                        Err(error)
+                    }
+                }
+            }
             (result, joined) => {
                 // Even a failed/unknown bootstrap drains admitted local work.
                 // Its remote CURRENT remains available to the next fenced open.

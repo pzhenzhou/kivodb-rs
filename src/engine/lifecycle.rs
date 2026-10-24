@@ -90,6 +90,10 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
         self.writers.protection.recovered();
     }
 
+    pub(crate) fn protection(&self) -> Arc<crate::gc::Registry> {
+        self.writers.protection.clone()
+    }
+
     pub(crate) fn resources(&self) -> Arc<crate::resources::Ledger> {
         self.writers.resources.clone()
     }
@@ -223,7 +227,8 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
             token
                 .runtime
                 .writer
-                .bind_base(base.current.manifest.clone());
+                .bind_base(&base)
+                .map_err(|error| CatalogError::Lifecycle(error.to_string()))?;
             token
                 .runtime
                 .writer
@@ -259,7 +264,8 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
             token
                 .runtime
                 .writer
-                .bind_base(base.current.manifest.clone());
+                .bind_base(&base)
+                .map_err(|error| CatalogError::Lifecycle(error.to_string()))?;
             token
                 .runtime
                 .writer
@@ -481,9 +487,18 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
             // Fence any old checkpoint writer even though DROP no longer needs its data.
             let head =
                 super::authority::restore(self.objects.as_ref(), &definition, &self.limits).await?;
+            let authority = head.bootstrap.as_ref().ok_or_else(|| {
+                CatalogError::Corruption("missing retired bootstrap authority".into())
+            })?;
+            let root = self
+                .writers
+                .protection
+                .bootstrap(authority)
+                .map_err(recovery_error)?;
             self.writers
                 .protection
-                .authority(definition.identity(), head.current.manifest);
+                .authority(definition.identity(), &root)
+                .map_err(recovery_error)?;
             self.retirement
                 .enqueue(definition.identity().clone(), record.retire_after_ms, None);
         }

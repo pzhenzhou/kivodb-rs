@@ -94,10 +94,7 @@ pub(crate) async fn initialize<O: MetadataObjects>(
         deadline,
     )
     .await?;
-    Ok(Head {
-        current,
-        version: identity.version,
-    })
+    Ok(Head::bootstrap(current, identity.version))
 }
 pub(crate) async fn restore<O: MetadataObjects>(
     objects: &O,
@@ -167,7 +164,7 @@ pub(crate) async fn restore<O: MetadataObjects>(
             continue;
         };
         if current.checkpoint != 0 {
-            return Ok(Head { current, version });
+            return Ok(Head::bootstrap(current, version));
         }
         let object = io::read(
             objects,
@@ -197,7 +194,7 @@ pub(crate) async fn restore<O: MetadataObjects>(
         {
             return Err(CatalogError::Corruption("C=0 manifest authority".into()));
         }
-        return Ok(Head { current, version });
+        return Ok(Head::bootstrap(current, version));
     }
     Err(CatalogError::OutcomeUnknown {
         operation: "table startup fence".into(),
@@ -206,8 +203,31 @@ pub(crate) async fn restore<O: MetadataObjects>(
 
 #[derive(Clone)]
 pub(crate) struct Head {
+    pub bootstrap: Option<BootstrapRoot>,
     pub current: Current,
     pub version: ObjectVersion,
+}
+
+/// Only confirmed creation or a startup fence can issue this authority.
+#[derive(Clone)]
+pub(crate) struct BootstrapRoot {
+    object: ObjectIdentity,
+}
+impl BootstrapRoot {
+    pub(crate) fn object(&self) -> &ObjectIdentity {
+        &self.object
+    }
+}
+impl Head {
+    fn bootstrap(current: Current, version: ObjectVersion) -> Self {
+        Self {
+            bootstrap: Some(BootstrapRoot {
+                object: current.manifest.clone(),
+            }),
+            current,
+            version,
+        }
+    }
 }
 
 /// C=0 uses the existing create-only bootstrap. Nonempty analytics histories

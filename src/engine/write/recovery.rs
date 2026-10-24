@@ -119,7 +119,7 @@ impl WriteTable {
             deadline,
             source.load(RecoveryRequest {
                 manifest: head.current.manifest.clone(),
-                bytes: object.bytes,
+                bytes: object.bytes.clone(),
                 schema: self.inner.definition.clone(),
                 generation: head.current.generation,
                 checkpoint: head.current.checkpoint,
@@ -186,9 +186,15 @@ impl WriteTable {
         // Keep both source-owned decoded pages and the consumer's reservation.
         let pin = self
             .inner
-            .service
+            .publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .2
+            .view
             .protection
-            .root(head.current.manifest.clone())?;
+            .clone()
+            .ok_or_else(|| crate::checkpoint::corrupt("missing recovered root capability"))?;
+        pin.authenticate(object.bytes.as_slice())?;
         snapshot.lease = Some(Arc::new((snapshot.lease.take(), lease, pin)));
         let snapshot = Arc::new(snapshot);
         let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());

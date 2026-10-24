@@ -156,7 +156,7 @@ enum Observer {
 async fn upload_lifetime(observer: Observer) {
     let directory = tempfile::tempdir().unwrap();
     let ledger = Arc::new(Ledger::default());
-    let registry = Arc::new(Registry::with_ledger(ledger.clone()));
+    let registry = Arc::new(Registry::with_ledger(ledger.clone(), Default::default()));
     let output = registry.output().unwrap();
     let key = output.new_pack().unwrap();
     let store = Arc::new(PausedUpload {

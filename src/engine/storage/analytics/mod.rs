@@ -62,3 +62,8 @@ pub mod tree;
 pub mod row_selection;
 
 pub mod pack;
+
+pub(crate) mod graph;
+
+pub(crate) mod ipc_schema;
+pub(crate) mod references;
