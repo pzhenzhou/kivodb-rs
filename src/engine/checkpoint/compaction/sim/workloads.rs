@@ -84,6 +84,20 @@ pub(crate) fn workloads(scale: Scale) -> Vec<Workload> {
             pause_after: (flush + 1) % 10 == 0,
         }
     });
+    // Explicit hour prefix. Four flushes per hour arrive in random order
+    // within the hour; five percent of rows are late for the previous hour.
+    let hour = batches(&mut |flush| {
+        let current = (flush / 4) as u64 + 1;
+        Batch {
+            operations: (0..batch)
+                .map(|_| {
+                    let hour = current - u64::from(random.below(20) == 0);
+                    Operation::Put((hour << 32) | (random.below(1 << 28) * SPACING))
+                })
+                .collect(),
+            pause_after: false,
+        }
+    });
     vec![
         Workload {
             name: "ordered",
@@ -106,6 +120,10 @@ pub(crate) fn workloads(scale: Scale) -> Vec<Workload> {
             batches: partition,
         },
         Workload {
+            name: "hour",
+            batches: hour,
+        },
+        Workload {
             name: "intermittent",
             batches: intermittent,
         },
@@ -114,16 +132,27 @@ pub(crate) fn workloads(scale: Scale) -> Vec<Workload> {
 
 /// Put-only workloads for the real-path fidelity check, as key batches.
 pub(crate) fn fidelity_workloads() -> Vec<(&'static str, Vec<Vec<u64>>)> {
+    put_workloads(30, 64, 1000)
+}
+
+/// Put-only workloads as key batches. The public Put API has no delete
+/// operation, so `delete` is not included. The streams are the matrix streams
+/// at this scale.
+pub(crate) fn put_workloads(
+    flushes: usize,
+    batch_rows: usize,
+    id_space: u64,
+) -> Vec<(&'static str, Vec<Vec<u64>>)> {
     let scale = Scale {
-        flushes: 30,
-        batch_rows: 64,
-        id_space: 1000,
-        rows_per_file: 64,
-        target_rows: 128,
+        flushes,
+        batch_rows,
+        id_space,
+        rows_per_file: batch_rows,
+        target_rows: 2 * batch_rows,
     };
     workloads(scale)
         .into_iter()
-        .filter(|workload| ["ordered", "upsert"].contains(&workload.name))
+        .filter(|workload| workload.name != "delete")
         .map(|workload| {
             let batches = workload
                 .batches

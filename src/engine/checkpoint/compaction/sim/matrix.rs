@@ -9,6 +9,7 @@ struct Report {
     final_layout: Layout,
     average_layout: Layout,
     write: WriteCost,
+    stop: Vec<(&'static str, String, f64)>,
 }
 impl Report {
     fn print(&self) {
@@ -35,6 +36,12 @@ impl Report {
                 self.arm, self.workload
             );
         }
+        for (scope, metric, value) in &self.stop {
+            println!(
+                "MATRIX,{},{},{scope},{metric},{value:.6}",
+                self.arm, self.workload
+            );
+        }
     }
 }
 
@@ -49,14 +56,49 @@ pub(super) struct Scale {
 }
 
 fn config(scale: Scale) -> CompactionConfig {
-    CompactionConfig {
-        enabled: true,
-        target_rows: scale.target_rows,
-        ..CompactionConfig::default()
-    }
+    policy(scale.target_rows)
 }
 
-fn run(workload: &Workload, arm: Arm, scale: Scale) -> Report {
+/// The policy of every measured run, simulated or real. `CP_SIM_CONFIG`
+/// overrides policy keys with TOML values separated by `;`, for example
+/// `fan_in = 8; merge_base = 3`. Without an override, `target_rows` is the
+/// given value.
+pub(crate) fn policy(target_rows: usize) -> CompactionConfig {
+    let overrides = std::env::var("CP_SIM_CONFIG").unwrap_or_default();
+    let mut lines: Vec<_> = overrides
+        .split(';')
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    let overridden = |key: &str| {
+        lines.iter().any(|line| {
+            line.split('=')
+                .next()
+                .is_some_and(|name| name.trim() == key)
+        })
+    };
+    if !overridden("target_rows") {
+        lines.push(format!("target_rows = {target_rows}"));
+    }
+    lines.push("enabled = true".into());
+    ::config::Config::builder()
+        .add_source(::config::File::from_str(
+            &lines.join("\n"),
+            ::config::FileFormat::Toml,
+        ))
+        .build()
+        .and_then(|source| source.try_deserialize())
+        .expect("CP_SIM_CONFIG holds valid compaction keys")
+}
+
+/// One simulated run: the final model and the layout averaged over flushes.
+pub(super) struct Run {
+    pub(super) model: Model,
+    pub(super) average_layout: Layout,
+}
+
+pub(super) fn simulate(workload: &Workload, arm: Arm, scale: Scale) -> Run {
     let mut model = Model::new(config(scale), scale.rows_per_file);
     let mut policy = PolicyState::default();
     let mut sum = Layout::default();
@@ -78,12 +120,21 @@ fn run(workload: &Workload, arm: Arm, scale: Scale) -> Report {
     if arm == Arm::Policy {
         model.drain(&mut policy);
     }
+    Run {
+        model,
+        average_layout: sum.divided(workload.batches.len()),
+    }
+}
+
+fn run(workload: &Workload, arm: Arm, scale: Scale) -> Report {
+    let run = simulate(workload, arm, scale);
     Report {
         workload: workload.name,
         arm,
-        final_layout: model.measure(),
-        average_layout: sum.divided(workload.batches.len()),
-        write: model.write_cost(),
+        final_layout: run.model.measure(),
+        average_layout: run.average_layout,
+        write: run.model.write_cost(),
+        stop: run.model.stop_fields(),
     }
 }
 

@@ -145,6 +145,23 @@ impl AnalyticsFormatLimits {
         Ok(())
     }
 
+    /// Largest encoded bound of one control artifact or pack. A writer whose
+    /// file cap is lower cannot encode every artifact that a publication needs.
+    pub fn max_artifact_bytes(&self) -> u64 {
+        [
+            self.directory_page,
+            self.selection_page,
+            self.result_segment,
+            self.file_descriptor,
+            self.schema,
+            self.manifest,
+            self.pack_footer,
+        ]
+        .iter()
+        .map(|caps| caps.encoded)
+        .fold(self.pack_bytes, u64::max)
+    }
+
     /// Target only; the builder must also respect hard limits and minimum child
     /// counts. It must prove right-edge ordering before selecting that target.
     pub fn fill_target_bytes(&self, right_edge: bool) -> Result<u64, ConfigError> {

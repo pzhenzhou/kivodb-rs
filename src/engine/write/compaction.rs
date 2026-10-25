@@ -10,7 +10,7 @@ use super::{Table, WriteTable};
 use crate::api::{CheckpointPhase, EngineError, RevisionToken};
 use crate::checkpoint;
 use crate::checkpoint::compaction::catalog::{Accounting, Catalog, Generation};
-use crate::checkpoint::compaction::plan::{Candidate, PlanIdentity, Reason};
+use crate::checkpoint::compaction::plan::{Candidate, PlanIdentity, Reason, Rejections};
 use crate::checkpoint::compaction::{Readers, select};
 use crate::common::config::{CompactionConfig, MaintenanceLimits};
 use crate::index::base::DirectorySnapshot;
@@ -42,6 +42,9 @@ pub struct Sample {
     pub capacity_conflict: bool,
     pub unserviceable: bool,
     pub estimated_output_files: usize,
+    /// Why the input sets of the last selection check were not candidates.
+    /// When the check found no candidate, these counts are its stop reasons.
+    pub rejections: Rejections,
     pub checks: u64,
     pub reset_rounds: u64,
     pub catalog_generation: Option<u64>,
@@ -86,6 +89,7 @@ pub(crate) struct State {
     io_bytes: u64,
     in_flight_io: u64,
     dead_rounds: usize,
+    rejections: Rejections,
     checks: u64,
     resets: u64,
     max_fanout: usize,
@@ -118,6 +122,7 @@ impl Default for State {
             io_bytes: 0,
             in_flight_io: 0,
             dead_rounds: 0,
+            rejections: Rejections::default(),
             checks: 0,
             resets: 0,
             max_fanout: 0,
@@ -263,9 +268,18 @@ impl State {
         Ok(())
     }
 
-    fn settle_io(&mut self, config: &CompactionConfig) -> Result<(), EngineError> {
-        let bytes = std::mem::take(&mut self.in_flight_io);
-        if bytes > 0 {
+    /// Moves the in-flight reservation into the window. `consumed` is what a
+    /// published job actually read and uploaded; the window records it, at
+    /// most the reservation. Without it (failed or rejected jobs) the window
+    /// records the reservation.
+    fn settle_io(
+        &mut self,
+        config: &CompactionConfig,
+        consumed: Option<u64>,
+    ) -> Result<(), EngineError> {
+        let reserved = std::mem::take(&mut self.in_flight_io);
+        if reserved > 0 {
+            let bytes = consumed.map_or(reserved, |bytes| bytes.min(reserved));
             self.charge_io(bytes, config, Instant::now())?;
         }
         Ok(())
@@ -421,15 +435,46 @@ pub(super) async fn ensure_catalog(
     }
 }
 
+/// Policy inputs of one selection, captured under the state lock.
+struct Admission {
+    threshold: usize,
+    serve_dead: bool,
+    settings: CompactionConfig,
+    /// Moved-row bound of the commit under the current adaptive budget.
+    moved_rows: u64,
+    excluded: Vec<Arc<PlanIdentity>>,
+}
+
 pub(super) async fn prepare(
     table: &Arc<Table>,
     snapshot: Arc<DirectorySnapshot>,
     readers: &Readers,
 ) -> Result<Option<Candidate>, EngineError> {
-    let catalog = ensure_catalog(table, snapshot, readers).await?;
     let config = &table.service.config.compaction;
+    // The compaction writer caps every object at the output byte target, so
+    // it must hold the largest artifact of this history's format. Reject
+    // before any build work instead of failing when the result is frozen.
+    let artifacts = snapshot.format.limits().max_artifact_bytes();
+    if config.target_bytes < artifacts {
+        update(table, |state| {
+            state.capacity_conflict = true;
+            Ok(())
+        })?;
+        return Err(checkpoint::capacity(
+            "compaction target_bytes below format artifact caps",
+            artifacts,
+            config.target_bytes,
+        ));
+    }
+    let catalog = ensure_catalog(table, snapshot, readers).await?;
     let now = Instant::now();
-    let (threshold, serve_dead, mut settings, excluded) = update(table, |state| {
+    let Admission {
+        threshold,
+        serve_dead,
+        mut settings,
+        moved_rows,
+        excluded,
+    } = update(table, |state| {
         if !state.enabled(config) {
             return Err(EngineError::Closed);
         }
@@ -451,12 +496,13 @@ pub(super) async fn prepare(
             .filter(|r| r.no_benefit || r.attempts >= config.max_attempts || r.retry_at > now)
             .map(|r| r.identity.clone())
             .collect();
-        Ok((
+        Ok(Admission {
             threshold,
-            state.dead_rounds >= DEAD_WAIT_ROUNDS,
+            serve_dead: state.dead_rounds >= DEAD_WAIT_ROUNDS,
+            moved_rows: state.budget_limits(config).rows,
             settings,
             excluded,
-        ))
+        })
     })?;
     // Keep the configured policy identity stable while the adaptive input budget changes.
     settings.min_budget_bytes = settings.min_budget_bytes.min(settings.input_bytes);
@@ -476,11 +522,19 @@ pub(super) async fn prepare(
     let mut selected = tokio::task::spawn_blocking(move || {
         let _cpu = cpu;
         let _workspace = workspace;
-        select::choose(&work, &settings, threshold, serve_dead, deadline, |id| {
-            excluded.iter().any(|old| {
-                old.inputs == id.inputs && old.cuts == id.cuts && old.layout == id.layout
-            })
-        })
+        select::choose(
+            &work,
+            &settings,
+            threshold,
+            serve_dead,
+            moved_rows,
+            deadline,
+            |id| {
+                excluded.iter().any(|old| {
+                    old.inputs == id.inputs && old.cuts == id.cuts && old.layout == id.layout
+                })
+            },
+        )
     })
     .await
     .map_err(checkpoint::worker_error)??;
@@ -507,6 +561,7 @@ pub(super) async fn prepare(
         state.failure = None;
         state.checks += 1;
         state.max_fanout = selected.max_fanout;
+        state.rejections = selected.rejections;
         state.capacity_conflict = selected.capacity_conflict;
         state.unserviceable = selected.max_fanout >= threshold && selected.candidate.is_none();
         state.dead_rounds = if selected.dead_waiting {
@@ -574,7 +629,7 @@ impl State {
         self.failure = error.cloned();
         if let Some(error) = error {
             self.candidate = None;
-            self.settle_io(config)?;
+            self.settle_io(config, None)?;
             if matches!(error, EngineError::Unsupported { .. } | EngineError::Closed) {
                 return Ok(());
             }
@@ -617,15 +672,23 @@ impl State {
     }
 }
 
+/// `uploaded` holds the upload attempt bytes of the installed compaction
+/// publication, which with its input bytes settles the rolling I/O window.
 pub(crate) fn installed(
     table: &Table,
     catalog: Option<Result<Arc<Catalog>, EngineError>>,
     flushed: bool,
+    uploaded: Option<u64>,
 ) -> Result<(), EngineError> {
     let config = &table.service.config.compaction;
     update(table, |state| {
         if !flushed {
-            state.settle_io(config)?;
+            let input = state
+                .candidate
+                .as_ref()
+                .map_or(0, |candidate| candidate.input_bytes);
+            let consumed = uploaded.map(|bytes| bytes.saturating_add(input));
+            state.settle_io(config, consumed)?;
             state.candidate = None;
         }
         if flushed {
@@ -651,7 +714,7 @@ pub(crate) fn installed(
 
 pub(super) fn settled(table: &Table) -> Result<(), EngineError> {
     update(table, |state| {
-        state.settle_io(&table.service.config.compaction)?;
+        state.settle_io(&table.service.config.compaction, None)?;
         state.candidate = None;
         Ok(())
     })?;
@@ -684,6 +747,7 @@ pub(super) fn sample(table: &Table) -> Result<Sample, EngineError> {
         capacity_conflict: state.capacity_conflict,
         unserviceable: state.unserviceable,
         estimated_output_files: state.candidate.as_ref().map_or(0, |candidate| candidate.estimated.len()),
+        rejections: state.rejections,
         checks: state.checks,
         reset_rounds: state.resets,
         catalog_generation: state.catalog.as_ref().map(|catalog| catalog.generation.0),
@@ -1223,21 +1287,26 @@ pub(crate) fn commit_limits(table: &Table) -> Result<CommitLimits, EngineError> 
     if let Some([rows, pages, bytes]) = state.commit_override {
         return Ok(CommitLimits { rows, pages, bytes });
     }
-
-    let bytes = if state.budget == 0 {
-        config.input_bytes
-    } else {
-        state.budget
-    };
-    let memory = (u128::from(config.memory_bytes) * u128::from(bytes)
-        / u128::from(config.input_bytes)) as u64;
-    Ok(CommitLimits {
-        rows: (memory / 256).max(1),
-        pages: (memory / 4096).max(1),
-        bytes,
-    })
+    Ok(state.budget_limits(config))
 }
 impl State {
+    /// Commit work that the current adaptive budget allows. Selection admits
+    /// only jobs whose moved rows fit `rows`; the commit checks all three.
+    fn budget_limits(&self, config: &CompactionConfig) -> CommitLimits {
+        let bytes = if self.budget == 0 {
+            config.input_bytes
+        } else {
+            self.budget
+        };
+        let memory = (u128::from(config.memory_bytes) * u128::from(bytes)
+            / u128::from(config.input_bytes)) as u64;
+        CommitLimits {
+            rows: (memory / 256).max(1),
+            pages: (memory / 4096).max(1),
+            bytes,
+        }
+    }
+
     fn commit_start(&mut self, now: Instant) {
         self.commit_started = Some(now);
         self.unknown_started = None;

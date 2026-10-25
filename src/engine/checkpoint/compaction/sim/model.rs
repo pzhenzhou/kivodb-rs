@@ -10,7 +10,9 @@ use super::mirror::FileShape;
 use crate::api::EngineError;
 use crate::checkpoint::compaction::catalog::Catalog;
 use crate::checkpoint::compaction::fanout::Bounds;
-use crate::checkpoint::compaction::plan::{Candidate, LiveWitness, PlanIdentity, Reason};
+use crate::checkpoint::compaction::plan::{
+    Candidate, LiveWitness, PlanIdentity, Reason, Rejection, Rejections,
+};
 use crate::checkpoint::compaction::{select, tests};
 use crate::common::config::CompactionConfig;
 
@@ -38,6 +40,15 @@ impl fmt::Display for FileId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "sim{}", self.0)
     }
+}
+
+/// Encoded size and file id of one file on the real path. The catalog orders
+/// files with equal `cluster_min` by file id, so the model needs the real id
+/// to enumerate the same input windows.
+#[derive(Clone)]
+pub(super) struct Measured {
+    pub(super) bytes: u64,
+    pub(super) name: String,
 }
 
 /// One immutable data file: sorted physical keys and their deletion marks.
@@ -137,19 +148,30 @@ pub(super) struct Potential {
 }
 
 /// Process-local policy state that `write::compaction::State` keeps.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct PolicyState {
     dead_rounds: usize,
-    rejected: Vec<Arc<PlanIdentity>>,
+    pub(super) rejected: Vec<Arc<PlanIdentity>>,
 }
 
-struct Step {
-    candidate: Option<Candidate>,
+pub(super) struct Step {
+    pub(super) candidate: Option<Candidate>,
     examined: usize,
+    check: Check,
 }
 
-/// The only adapter between the model and the selector API.
-fn policy_step(
+/// The facts of one selection check that explain a stop.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Check {
+    pub(super) rejections: Rejections,
+    pub(super) max_fanout: usize,
+    pub(super) threshold: usize,
+    pub(super) capacity_conflict: bool,
+}
+
+/// The only adapter between the model and the selector API. The model has no
+/// commit-window feedback, so the moved-row bound is unlimited.
+pub(super) fn policy_step(
     catalog: &Catalog,
     config: &CompactionConfig,
     state: &mut PolicyState,
@@ -169,6 +191,7 @@ fn policy_step(
         config,
         threshold,
         state.dead_rounds >= DEAD_WAIT_ROUNDS,
+        u64::MAX,
         Instant::now() + Duration::from_secs(3600),
         |identity| {
             rejected.iter().any(|old| {
@@ -192,6 +215,12 @@ fn policy_step(
         state.dead_rounds = 0;
     }
     Step {
+        check: Check {
+            rejections: selection.rejections,
+            max_fanout: selection.max_fanout,
+            threshold,
+            capacity_conflict: selection.capacity_conflict,
+        },
         candidate: selection.candidate,
         examined: selection.examined,
     }
@@ -227,6 +256,11 @@ struct Counters {
     merge_rows: u64,
     purge_rows: u64,
     reorder_rows: u64,
+    /// Rejections summed over every check of the run.
+    rejections: Rejections,
+    /// The last check of the final drain, which returned no candidate.
+    stop: Check,
+    drain_jobs: u64,
 }
 
 #[derive(Clone)]
@@ -240,6 +274,9 @@ pub(super) struct Model {
     /// Rewrites of the current version of each key; a put starts at zero.
     pub(super) version_rewrites: HashMap<u64, u32>,
     pub(super) next_file: u64,
+    /// Facts that the real path measured for a file. A file without an entry
+    /// has `ROW_BYTES` per row and its simulator name.
+    pub(super) measured: HashMap<FileId, Measured>,
     counters: Counters,
 }
 impl Model {
@@ -252,6 +289,7 @@ impl Model {
             rewrites: HashMap::new(),
             version_rewrites: HashMap::new(),
             next_file: 0,
+            measured: HashMap::new(),
             counters: Counters::default(),
         }
     }
@@ -291,19 +329,28 @@ impl Model {
         }
     }
 
+    /// The model file behind a catalog entry name.
+    pub(super) fn file_of(&self, name: &str) -> FileId {
+        self.measured
+            .iter()
+            .find(|(_, file)| file.name == name)
+            .map_or_else(|| FileId::parse(name), |(id, _)| *id)
+    }
+
     pub(super) fn catalog(&self) -> Catalog {
         let entries: Vec<_> = self
             .files
             .iter()
             .map(|(id, file)| {
                 let rows = file.keys.len() as u64;
+                let measured = self.measured.get(id);
                 tests::entry(
-                    &id.to_string(),
+                    &measured.map_or_else(|| id.to_string(), |file| file.name.clone()),
                     file.min(),
                     file.max(),
                     rows,
                     rows - file.live as u64,
-                    rows * ROW_BYTES,
+                    measured.map_or(rows * ROW_BYTES, |file| file.bytes),
                 )
             })
             .collect();
@@ -317,13 +364,15 @@ impl Model {
         self.counters.checks += 1;
         self.counters.examined += step.examined as u64;
         self.counters.examined_max = self.counters.examined_max.max(step.examined);
+        self.counters.rejections.absorb(&step.check.rejections);
         let Some(candidate) = step.candidate else {
+            self.counters.stop = step.check;
             return false;
         };
         let inputs: Vec<_> = candidate
             .inputs
             .iter()
-            .map(|entry| FileId::parse(entry.state.data().file_id()))
+            .map(|entry| self.file_of(entry.state.data().file_id()))
             .collect();
         let built = self.build(&candidate, &inputs);
         let bounds: Vec<_> = built
@@ -348,9 +397,12 @@ impl Model {
         true
     }
 
+    /// Runs jobs until the selector returns no candidate. Records the largest
+    /// job count of any drain and the facts of the last stop.
     pub(super) fn drain(&mut self, policy: &mut PolicyState) {
-        for _ in 0..MAX_DRAIN_JOBS {
+        for jobs in 0..MAX_DRAIN_JOBS {
             if !self.compact_once(Phase::Draining, policy) {
+                self.counters.drain_jobs = self.counters.drain_jobs.max(jobs as u64);
                 return;
             }
         }
@@ -433,6 +485,7 @@ impl Model {
         );
         for id in inputs {
             self.files.remove(id).expect("input file");
+            self.measured.remove(id);
         }
         let moved: u64 = outputs.iter().map(|keys| keys.len() as u64).sum();
         // Merge removes files, purge rewrites one file, reorder only removes overlap.
@@ -529,6 +582,72 @@ impl Model {
         }
     }
 
+    /// Stop facts of the final drain, then the rejection totals of the run.
+    pub(super) fn stop_fields(&self) -> Vec<(&'static str, String, f64)> {
+        let stop = &self.counters.stop;
+        let flag = |value: bool| f64::from(u8::from(value));
+        let mut fields = vec![
+            (
+                "stop",
+                "drain_jobs_max".to_string(),
+                self.counters.drain_jobs as f64,
+            ),
+            ("stop", "max_fanout".to_string(), stop.max_fanout as f64),
+            ("stop", "threshold".to_string(), stop.threshold as f64),
+            (
+                "stop",
+                "capacity_conflict".to_string(),
+                flag(stop.capacity_conflict),
+            ),
+            (
+                "stop",
+                "unserviceable".to_string(),
+                flag(stop.max_fanout >= stop.threshold),
+            ),
+        ];
+        for (scope, rejections) in [
+            ("stop", stop.rejections),
+            ("rejected", self.counters.rejections),
+        ] {
+            for rejection in Rejection::ALL {
+                fields.push((scope, snake(rejection), rejections.count(rejection) as f64));
+            }
+        }
+        fields
+    }
+
+    /// Mean, p50, p99 and maximum rewrites over the live rows, counted per
+    /// key across versions (`per_version == false`) or for the live version.
+    pub(super) fn rewrite_distribution(&self, per_version: bool) -> [f64; 4] {
+        let counts = if per_version {
+            &self.version_rewrites
+        } else {
+            &self.rewrites
+        };
+        let mut values: Vec<_> = self
+            .owners
+            .keys()
+            .map(|key| counts.get(key).copied().unwrap_or(0))
+            .collect();
+        values.sort_unstable();
+        if values.is_empty() {
+            return [0.0; 4];
+        }
+        let at = |fraction: f64| {
+            values[((values.len() as f64 * fraction).ceil() as usize).saturating_sub(1)] as f64
+        };
+        let mean = values.iter().map(|value| f64::from(*value)).sum::<f64>() / values.len() as f64;
+        [mean, at(0.5), at(0.99), at(1.0)]
+    }
+
+    pub(super) fn live_rows(&self) -> usize {
+        self.owners.len()
+    }
+
+    pub(super) fn ingested_rows(&self) -> u64 {
+        self.counters.ingested_rows
+    }
+
     pub(super) fn write_cost(&self) -> WriteCost {
         let percentiles = |counts: &HashMap<u64, u32>| {
             let mut values: Vec<_> = self
@@ -565,6 +684,18 @@ impl Model {
             examined_max: self.counters.examined_max as f64,
         }
     }
+}
+
+/// `NoOverlap` becomes `no_overlap`.
+fn snake(rejection: Rejection) -> String {
+    let mut name = String::new();
+    for (index, letter) in format!("{rejection:?}").chars().enumerate() {
+        if letter.is_uppercase() && index > 0 {
+            name.push('_');
+        }
+        name.push(letter.to_ascii_lowercase());
+    }
+    name
 }
 
 /// Layout that the write path leaves behind.

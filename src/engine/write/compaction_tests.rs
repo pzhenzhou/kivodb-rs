@@ -23,6 +23,7 @@ fn candidate(config: &CompactionConfig) -> Candidate {
         &select::references(&files, config.reference_ranges),
     )
     .unwrap()
+    .candidate()
     .unwrap()
 }
 fn catalog(candidate: &Candidate, generation: u64) -> Catalog {
@@ -153,6 +154,7 @@ fn dead_rows_are_selected_after_bounded_open_file_rounds() {
             &config,
             4,
             round >= DEAD_WAIT_ROUNDS,
+            u64::MAX,
             Instant::now() + Duration::from_secs(10),
             |_| false,
         )
@@ -216,6 +218,7 @@ async fn resume_and_reset_preserve_history_boundaries_and_valid_records() {
         &config,
         4,
         false,
+        u64::MAX,
         Instant::now() + Duration::from_secs(10),
         |identity| {
             other
@@ -254,6 +257,7 @@ async fn quiet_threshold_and_flush_activity_do_not_bypass_other_gates() {
     assert!(
         select::evaluate(files.clone(), &files, &config, 4, false, &references)
             .unwrap()
+            .candidate()
             .is_some()
     );
     tokio::time::advance(Duration::from_secs(10)).await;
@@ -266,6 +270,7 @@ async fn quiet_threshold_and_flush_activity_do_not_bypass_other_gates() {
     assert!(
         select::evaluate(files.clone(), &files, &config, 2, false, &references)
             .unwrap()
+            .candidate()
             .is_some()
     );
     let unbalanced = vec![
@@ -282,9 +287,10 @@ async fn quiet_threshold_and_flush_activity_do_not_bypass_other_gates() {
             &select::references(&unbalanced, 32)
         )
         .unwrap()
+        .candidate()
         .is_none()
     );
-    super::installed(&table.inner, None, true).unwrap();
+    super::installed(&table.inner, None, true, None).unwrap();
     assert_eq!(
         super::lock(&table.inner)
             .unwrap()
@@ -364,13 +370,22 @@ async fn in_flight_io_keeps_its_charge_until_the_owner_finishes() {
     };
     tokio::time::advance(Duration::from_secs(20)).await;
     assert!(state.charge_io(1, &config, Instant::now()).is_err());
-    state.settle_io(&config).unwrap();
+    state.settle_io(&config, None).unwrap();
     assert_eq!(state.in_flight_io, 0);
     assert_eq!(state.io_bytes, 100);
     tokio::time::advance(Duration::from_secs(9)).await;
     assert!(state.charge_io(1, &config, Instant::now()).is_err());
     tokio::time::advance(Duration::from_secs(1)).await;
     state.charge_io(100, &config, Instant::now()).unwrap();
+    // A published job settles at its actual bytes, never above its reservation.
+    tokio::time::advance(Duration::from_secs(10)).await;
+    for (consumed, recorded) in [(30, 30), (500, 40)] {
+        state.expire_io(&config, Instant::now());
+        state.in_flight_io = 40;
+        state.settle_io(&config, Some(consumed)).unwrap();
+        assert_eq!(state.io_bytes, recorded);
+        tokio::time::advance(Duration::from_secs(10)).await;
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -93,7 +93,15 @@ pub(crate) async fn select(
         None,
     )
     .await?;
-    let selected = select::choose(&catalog, config, config.fan_in, false, deadline, |_| false)?;
+    let selected = select::choose(
+        &catalog,
+        config,
+        config.fan_in,
+        false,
+        u64::MAX,
+        deadline,
+        |_| false,
+    )?;
     Ok(selected.candidate.map_or_else(Vec::new, |c| {
         c.inputs.iter().map(|e| e.state.clone()).collect()
     }))

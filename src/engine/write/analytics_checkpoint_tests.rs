@@ -1501,17 +1501,18 @@ impl<S: MetadataObjects> crate::checkpoint::compaction::CompactionSource for Rea
                 .await
                 .unwrap();
             let mut ordinals = Vec::new();
+            // One selection page covers 65,536 ordinals; read each page once.
+            let mut page = None;
             for i in 0..rows.num_rows() {
-                if !self
-                    .deleted(
-                        request.snapshot.clone(),
-                        request.file.clone(),
-                        i as u64 / 65536,
-                    )
-                    .await?
-                    .contains(i as u64)
-                    .unwrap()
-                {
+                let index = i as u64 / 65536;
+                if page.as_ref().is_none_or(|(current, _)| *current != index) {
+                    let selection = self
+                        .deleted(request.snapshot.clone(), request.file.clone(), index)
+                        .await?;
+                    page = Some((index, selection));
+                }
+                let (_, selection) = page.as_ref().expect("selection page");
+                if !selection.contains(i as u64).unwrap() {
                     ordinals.push(i as u64);
                 }
             }
@@ -2551,6 +2552,7 @@ async fn analytics_compaction_fixed_example_builds_two_outputs_and_reduces_poten
         &select::references(&entries, 32),
     )
     .unwrap()
+    .candidate()
     .unwrap();
     assert_eq!(candidate.estimated.len(), 2);
     assert!(candidate.cuts.is_empty());
@@ -3024,6 +3026,7 @@ async fn analytics_compaction_purge_reports_capacity_then_reduces_dead_rows() {
                 &select::references(&entries, 32),
             )
             .unwrap()
+            .candidate()
             .unwrap();
             let report = fixed_compaction(&table, plan).await;
             let evidence = report.compaction.unwrap();
@@ -3082,6 +3085,7 @@ async fn analytics_compaction_outputs_never_cross_protected_gap() {
         &select::references(&entries, 32),
     )
     .unwrap()
+    .candidate()
     .unwrap();
     assert_eq!(plan.protected.len(), 1);
     let gap = plan.protected[0].clone();
@@ -4239,5 +4243,9 @@ async fn analytics_checkpoint_retirement_metadata_failure_prevents_cas() {
 #[path = "analytics_checkpoint_graph_tests.rs"]
 mod graph_tests;
 
+#[path = "analytics_checkpoint_capacity_tests.rs"]
+mod capacity_tests;
 #[path = "analytics_checkpoint_gc_tests.rs"]
 mod gc_tests;
+#[path = "analytics_checkpoint_measure_tests.rs"]
+mod measure_tests;

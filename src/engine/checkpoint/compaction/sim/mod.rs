@@ -8,7 +8,9 @@
 mod matrix;
 mod mirror;
 mod model;
+mod scale;
 mod workloads;
 
-pub(crate) use mirror::{FileShape, Mirror, SplitPlan};
-pub(crate) use workloads::fidelity_workloads;
+pub(crate) use matrix::policy;
+pub(crate) use mirror::{FileShape, Mirror, RealFile, SplitPlan};
+pub(crate) use workloads::{fidelity_workloads, put_workloads};

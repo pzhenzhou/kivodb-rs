@@ -1114,6 +1114,16 @@ async fn install(
     super::recovery_crashpoint("after_cas");
     phase(table, CheckpointPhase::Install);
     hook(table, CheckpointPhase::Install).await;
+    // Upload attempt bytes of this compaction publication; the writer resets
+    // them when each build starts.
+    let uploaded = table
+        .checkpoint
+        .lock()
+        .map_err(|_| super::failed())?
+        .analytics_bundle
+        .as_ref()
+        .filter(|bundle| bundle.proposal.physical_rewrite())
+        .map(|bundle| bundle.proposal.stats().attempt_bytes);
     let old = {
         let mut p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
         if p.2.pause.as_ref() != Some(&pending.pause)
@@ -1161,6 +1171,7 @@ async fn install(
         table,
         pending.catalog.clone(),
         pending.current.checkpoint > old.checkpoint(),
+        uploaded,
     )?;
     #[cfg(test)]
     super::recovery_crashpoint("after_install");

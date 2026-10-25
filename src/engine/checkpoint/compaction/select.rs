@@ -5,7 +5,9 @@ use tokio::time::Instant;
 
 use super::catalog::{Catalog, Entry};
 use super::fanout::{self, Bounds};
-use super::plan::{self, Candidate, PlanIdentity, Reason, ReferenceRange};
+use super::plan::{
+    self, Candidate, Evaluation, PlanIdentity, Reason, ReferenceRange, Rejection, Rejections,
+};
 use crate::api::EngineError;
 use crate::checkpoint;
 use crate::common::config::CompactionConfig;
@@ -16,6 +18,7 @@ pub(crate) struct Selection {
     pub examined: usize,
     pub capacity_conflict: bool,
     pub dead_waiting: bool,
+    pub rejections: Rejections,
 }
 
 pub(crate) fn references(files: &[Arc<Entry>], limit: usize) -> Vec<ReferenceRange> {
@@ -74,9 +77,10 @@ pub(crate) fn evaluate(
     threshold: usize,
     optional: bool,
     reference: &[ReferenceRange],
-) -> Result<Option<Candidate>, EngineError> {
+) -> Result<Evaluation, EngineError> {
+    let rejected = |rejection| Ok(Evaluation::Rejected(rejection));
     if inputs.is_empty() {
-        return Ok(None);
+        return rejected(Rejection::Empty);
     }
     let first = inputs[0].state.data();
     if inputs.iter().any(|entry| {
@@ -85,14 +89,14 @@ pub(crate) fn evaluate(
             || data.layout_version() != first.layout_version()
             || data.comparator() != first.comparator()
     }) {
-        return Ok(None);
+        return rejected(Rejection::Incompatible);
     }
     let input_bytes = inputs
         .iter()
         .try_fold(0u64, |sum, f| sum.checked_add(f.bytes()))
         .ok_or_else(|| checkpoint::corrupt("compaction input size overflow"))?;
     if input_bytes > config.input_bytes {
-        return Ok(None);
+        return rejected(Rejection::InputBytes);
     }
     let reason = if inputs.len() == 1 {
         let file = &inputs[0];
@@ -100,12 +104,12 @@ pub(crate) fn evaluate(
             || u128::from(file.deleted()) * 100
                 < u128::from(file.rows()) * u128::from(config.deleted_percent)
         {
-            return Ok(None);
+            return rejected(Rejection::DeadRatio);
         }
         Reason::DeadRows
     } else {
         if !plan::balanced(&inputs, config.merge_base) {
-            return Ok(None);
+            return rejected(Rejection::Unbalanced);
         }
         Reason::OpenFiles
     };
@@ -132,7 +136,7 @@ pub(crate) fn evaluate(
                         cuts.push(bound.to_vec());
                     }
                     if cuts.len() > config.max_boundaries {
-                        return Ok(None);
+                        return rejected(Rejection::Boundaries);
                     }
                 }
             }
@@ -144,11 +148,11 @@ pub(crate) fn evaluate(
         Ok(outputs) => outputs,
         Err(EngineError::ResourceExhausted {
             resource: "compaction estimated outputs",
-        }) => return Ok(None),
+        }) => return rejected(Rejection::OutputCapacity),
         Err(error) => return Err(error),
     };
     if estimated.len() > inputs.len() {
-        return Ok(None);
+        return rejected(Rejection::MoreOutputs);
     }
     let input_bounds: Vec<_> = inputs
         .iter()
@@ -161,11 +165,13 @@ pub(crate) fn evaluate(
         .max()
         .unwrap_or(0);
     let gain = plan::gain(&input_bounds, &estimated, reference);
-    if reason == Reason::OpenFiles
-        && ((input_fanout < threshold && estimated.len() >= inputs.len())
-            || gain < config.min_read_gain)
-    {
-        return Ok(None);
+    if reason == Reason::OpenFiles {
+        if input_fanout < threshold && estimated.len() >= inputs.len() {
+            return rejected(Rejection::NoOverlap);
+        }
+        if gain < config.min_read_gain {
+            return rejected(Rejection::ReadGain);
+        }
     }
     let rows: f64 = inputs.iter().map(|f| f.live() as f64).sum();
     let pages = (files.iter().map(|f| f.live() as f64).sum::<f64>() / 128.0)
@@ -187,7 +193,7 @@ pub(crate) fn evaluate(
         cuts: cuts.clone(),
         layout: plan::neighborhood(&inputs, files),
     };
-    Ok(Some(Candidate {
+    Ok(Evaluation::Candidate(Candidate {
         allocation: None,
         inputs,
         cuts,
@@ -207,6 +213,7 @@ pub(crate) fn choose(
     config: &CompactionConfig,
     threshold: usize,
     serve_dead: bool,
+    moved_rows: u64,
     deadline: Instant,
     mut excluded: impl FnMut(&PlanIdentity) -> bool,
 ) -> Result<Selection, EngineError> {
@@ -220,6 +227,7 @@ pub(crate) fn choose(
         examined: 0,
         capacity_conflict: false,
         dead_waiting: false,
+        rejections: Rejections::default(),
     };
     let mut best_open: Option<Candidate> = None;
     let mut best_dead: Option<Candidate> = None;
@@ -247,12 +255,17 @@ pub(crate) fn choose(
                     .filter(|(i, _)| !omit || *i != largest)
                     .map(|(_, f)| f.clone())
                     .collect();
+                if inputs.iter().map(|f| f.live()).sum::<u64>() > moved_rows {
+                    result.examined += 1;
+                    result.rejections.add(Rejection::MovedRows);
+                    continue;
+                }
                 for optional in [false, true] {
                     if optional && inputs.len() == 1 {
                         continue;
                     }
                     result.examined += 1;
-                    let candidate = evaluate(
+                    let evaluation = evaluate(
                         inputs.clone(),
                         &files,
                         config,
@@ -260,17 +273,22 @@ pub(crate) fn choose(
                         optional,
                         &reference,
                     )?;
-                    let Some(candidate) = candidate else {
-                        if inputs.len() == 1
-                            && inputs[0].deleted() > 0
-                            && (inputs[0].live() > config.target_rows as u64
-                                || inputs[0].live_bytes() > config.target_bytes as f64 * 0.9)
-                        {
-                            result.capacity_conflict = true;
+                    let candidate = match evaluation {
+                        Evaluation::Candidate(candidate) => candidate,
+                        Evaluation::Rejected(rejection) => {
+                            result.rejections.add(rejection);
+                            if inputs.len() == 1
+                                && inputs[0].deleted() > 0
+                                && (inputs[0].live() > config.target_rows as u64
+                                    || inputs[0].live_bytes() > config.target_bytes as f64 * 0.9)
+                            {
+                                result.capacity_conflict = true;
+                            }
+                            continue;
                         }
-                        continue;
                     };
                     if excluded(&candidate.identity) {
+                        result.rejections.add(Rejection::Excluded);
                         continue;
                     }
                     match candidate.reason {
@@ -323,9 +341,11 @@ mod tests {
         let settings = config(8);
         let first = select::evaluate(inputs.clone(), &files, &settings, 4, false, &refs)
             .unwrap()
+            .candidate()
             .unwrap();
         let second = select::evaluate(inputs, &files, &settings, 4, false, &refs)
             .unwrap()
+            .candidate()
             .unwrap();
         assert_eq!(first.score, second.score);
         assert!(first.score > 0.0);
@@ -340,6 +360,7 @@ mod tests {
                 &refs
             )
             .unwrap()
+            .candidate()
             .is_none()
         );
         assert!(choose(&files, &settings).examined <= files.len() * (4 * settings.max_inputs + 1));

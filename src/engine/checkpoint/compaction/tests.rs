@@ -5,7 +5,7 @@ use tokio::time::Instant;
 
 use super::catalog::{Catalog, Entry, Generation};
 use super::fanout::{self, Bounds};
-use super::plan::{self, Reason};
+use super::plan::{self, Reason, Rejection};
 use super::select;
 use crate::api::LogIdentity;
 use crate::common::config::CompactionConfig;
@@ -110,6 +110,7 @@ pub(crate) fn choose(files: &[Arc<Entry>], config: &CompactionConfig) -> select:
         config,
         config.fan_in,
         false,
+        u64::MAX,
         Instant::now() + Duration::from_secs(10),
         |_| false,
     )
@@ -185,9 +186,44 @@ fn full_files_and_unbalanced_inputs_have_no_open_files_candidate() {
                 &select::references(&files, 32)
             )
             .unwrap()
+            .candidate()
             .is_none()
         );
     }
+}
+
+/// The commit moves every live input row. Selection admits only input sets
+/// whose live rows fit the moved-row bound of the current adaptive budget;
+/// a larger set would build and upload, then stop before CAS.
+#[test]
+fn moved_row_bound_rejects_larger_input_sets() {
+    let files = vec![
+        entry("a", 1, 30, 10, 0, 100),
+        entry("b", 2, 29, 10, 0, 100),
+        entry("c", 3, 28, 10, 0, 100),
+    ];
+    let settings = config(30);
+    let select = |moved_rows| {
+        select::choose(
+            &catalog(&files),
+            &settings,
+            settings.fan_in,
+            false,
+            moved_rows,
+            Instant::now() + Duration::from_secs(10),
+            |_| false,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        select(u64::MAX).candidate.expect("unbounded").inputs.len(),
+        3
+    );
+    let bounded = select(19);
+    assert!(bounded.candidate.is_none());
+    assert!(bounded.rejections.count(Rejection::MovedRows) > 0);
+    let pair = select(20).candidate.expect("a two-file set fits");
+    assert_eq!(pair.inputs.iter().map(|file| file.live()).sum::<u64>(), 20);
 }
 
 #[test]
@@ -275,10 +311,12 @@ fn nine_outputs_are_rejected_and_purge_cannot_expand_file_count() {
     assert!(
         select::evaluate(inputs.clone(), &files, &settings, 4, true, &refs)
             .unwrap()
+            .candidate()
             .is_none()
     );
     let candidate = select::evaluate(inputs, &files, &settings, 4, false, &refs)
         .unwrap()
+        .candidate()
         .unwrap();
     assert_eq!(candidate.reason, Reason::OpenFiles);
     let file = entry("purge", 1, 100, 100, 50, 1000);
@@ -305,6 +343,7 @@ fn layout_fingerprint_tracks_neighbors_but_ignores_unrelated_generations() {
         &select::references(&files, 32),
     )
     .unwrap()
+    .candidate()
     .unwrap();
     let mut appended = files.clone();
     appended.push(entry("farther", 200, 201, 2, 0, 200));
@@ -329,6 +368,7 @@ fn metadata_overlap_is_not_live_progress_evidence() {
         &select::references(&files, 32),
     )
     .unwrap()
+    .candidate()
     .unwrap();
     let outputs = vec![
         Bounds {
@@ -416,7 +456,8 @@ fn exhaustive_small_rewrites_strictly_reduce_potential() {
                 false,
                 &select::references(&files, 32),
             )
-            .unwrap() else {
+            .unwrap()
+            .candidate() else {
                 continue;
             };
             let mut merged: Vec<_> = indexes

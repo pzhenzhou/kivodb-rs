@@ -12,6 +12,66 @@ pub(crate) enum Reason {
     OpenFiles,
     DeadRows,
 }
+/// The first selection check that one evaluated input set failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rejection {
+    Empty,
+    /// Inputs differ in schema, layout version or comparator.
+    Incompatible,
+    InputBytes,
+    /// A single file is below the `deleted_percent` threshold.
+    DeadRatio,
+    /// The `merge_base` size ratio rejects the set.
+    Unbalanced,
+    Boundaries,
+    /// The estimated outputs exceed the output capacity.
+    OutputCapacity,
+    MoreOutputs,
+    /// Input fanout is below the threshold and the file count does not drop.
+    NoOverlap,
+    ReadGain,
+    /// A failure record excludes this exact plan.
+    Excluded,
+    /// The live rows exceed the commit bound of the current adaptive budget.
+    MovedRows,
+}
+impl Rejection {
+    pub const ALL: [Rejection; 12] = [
+        Self::Empty,
+        Self::Incompatible,
+        Self::InputBytes,
+        Self::DeadRatio,
+        Self::Unbalanced,
+        Self::Boundaries,
+        Self::OutputCapacity,
+        Self::MoreOutputs,
+        Self::NoOverlap,
+        Self::ReadGain,
+        Self::Excluded,
+        Self::MovedRows,
+    ];
+}
+/// Rejection counts of one selection pass, indexed in `Rejection::ALL` order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rejections {
+    counts: [u64; Rejection::ALL.len()],
+}
+impl Rejections {
+    pub(crate) fn add(&mut self, rejection: Rejection) {
+        self.counts[rejection as usize] += 1;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn absorb(&mut self, other: &Rejections) {
+        for (sum, count) in self.counts.iter_mut().zip(other.counts) {
+            *sum += count;
+        }
+    }
+
+    pub fn count(&self, rejection: Rejection) -> u64 {
+        self.counts[rejection as usize]
+    }
+}
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ReferenceRange {
     pub bounds: Bounds,
@@ -46,6 +106,19 @@ impl PlanIdentity {
             .cloned()
             .collect();
         inputs.len() == self.inputs.len() && neighborhood(&inputs, files) == self.layout
+    }
+}
+pub(crate) enum Evaluation {
+    Candidate(Candidate),
+    Rejected(Rejection),
+}
+#[cfg(test)]
+impl Evaluation {
+    pub(crate) fn candidate(self) -> Option<Candidate> {
+        match self {
+            Self::Candidate(candidate) => Some(candidate),
+            Self::Rejected(_) => None,
+        }
     }
 }
 #[derive(Clone)]

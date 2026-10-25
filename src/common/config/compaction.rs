@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{ANALYTICS_DATA_MAX_BYTES, ConfigError, kivo_config};
 
-/// Compaction policy and per-job limits. Defaults require workload calibration.
+/// Compaction policy and per-job limits. Defaults are calibrated by CP-D-03
+/// (`compaction-design.md` section 10); they are not production guarantees.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CompactionConfig {
@@ -71,7 +72,7 @@ impl Default for CompactionConfig {
             min_budget_bytes: 1 << 20,
             io_budget_bytes_per_window: 2 << 30,
             io_budget_window: Duration::from_secs(60),
-            commit_window_target: Duration::from_millis(100),
+            commit_window_target: Duration::from_secs(5),
             warn_fanout: 16,
             deleted_percent: 30,
             interval: Duration::from_secs(60),
