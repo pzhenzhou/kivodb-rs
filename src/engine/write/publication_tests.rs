@@ -370,7 +370,7 @@ async fn old_current_and_retry_precondition_are_unknown_until_confirmed_fence() 
             .await,
         Err(EngineError::PublicationUnknown { .. })
     ));
-    assert!(t.inner.publication.lock().unwrap().2.pause.is_some());
+    assert!(t.inner.publication.lock().unwrap().index.pause.is_some());
     memory.mode.store(0, Ordering::Release);
     assert!(matches!(
         t.recover_publication(local.publication.as_ref().unwrap())
@@ -379,7 +379,7 @@ async fn old_current_and_retry_precondition_are_unknown_until_confirmed_fence() 
             .await,
         Err(EngineError::PublicationExcluded { .. })
     ));
-    assert!(t.inner.publication.lock().unwrap().2.pause.is_none());
+    assert!(t.inner.publication.lock().unwrap().index.pause.is_none());
     let (bytes, condition) = memory.attempts.lock().unwrap()[0].clone();
     assert!(matches!(
         memory.write(key, bytes, condition),
@@ -492,7 +492,7 @@ async fn pre_cas_resident_failure_never_publishes_and_stale_install_blocks() {
         old.identity
     );
     assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
-    assert!(t.inner.publication.lock().unwrap().2.pause.is_none());
+    assert!(t.inner.publication.lock().unwrap().index.pause.is_none());
     drop(reservation);
     t.discard_local_checkpoint().await.unwrap();
     t.request_checkpoint().unwrap().wait().await.unwrap();
@@ -501,9 +501,9 @@ async fn pre_cas_resident_failure_never_publishes_and_stale_install_blocks() {
     until(|| t.inner.publication_hooks.entered.load(Ordering::Acquire)).await;
     {
         let mut p = t.inner.publication.lock().unwrap();
-        let mut view = (*p.2.view).clone();
+        let mut view = (*p.index.view).clone();
         view.epoch += 1;
-        p.2.view = Arc::new(view);
+        p.index.view = Arc::new(view);
     }
     t.inner.publication_hooks.release.notify_one();
     assert!(matches!(
@@ -695,7 +695,7 @@ async fn automatic_resolution_rejects_divergence_and_lost_install_owner() {
         ));
         let attempts = memory.attempts.lock().unwrap().len();
         if lost_owner {
-            t.inner.publication.lock().unwrap().2.pause = None;
+            t.inner.publication.lock().unwrap().index.pause = None;
         } else {
             let key = crate::authority::current_key(t.identity()).unwrap();
             let object = memory.objects.lock().unwrap()[&key].clone();
@@ -851,7 +851,7 @@ async fn deadline_before_first_cas_does_not_create_unknown_publication() {
     ));
     assert!(memory.attempts.lock().unwrap().is_empty());
     assert!(t.inner.checkpoint.lock().unwrap().pending.is_none());
-    assert!(t.inner.publication.lock().unwrap().2.pause.is_none());
+    assert!(t.inner.publication.lock().unwrap().index.pause.is_none());
     assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
     close(&service, &tables).await;
 }

@@ -399,7 +399,7 @@ pub(super) async fn ensure_catalog(
                     .lock()
                     .map_err(|_| checkpoint::corrupt("publication poisoned"))?;
                 if publication
-                    .2
+                    .index
                     .view
                     .directories()
                     .is_none_or(|current| current.generation != catalog.generation.0)
@@ -1065,14 +1065,14 @@ pub(super) fn request(
     super::check_available(table, &gate)?;
     let input = {
         let publication = table.publication.lock().map_err(|_| super::failed())?;
-        let mut view = (*publication.2.view).clone();
+        let mut view = (*publication.index.view).clone();
         if view.history_format().is_none() || view.checkpoint() == 0 {
             return Err(EngineError::Unsupported {
                 operation: "compaction requires analytics base",
             });
         }
         view.queryable = view.checkpoint();
-        view.tail = publication.0.pin(
+        view.tail = publication.runs.pin(
             view.identity().clone(),
             view.checkpoint(),
             view.checkpoint(),

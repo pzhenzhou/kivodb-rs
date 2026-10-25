@@ -82,9 +82,9 @@ async fn fixed_capture_coalescing_fairness_stale_and_retained_view() {
     // Same Q, changed epoch: the captured output must not publish.
     {
         let mut p = a.inner.publication.lock().unwrap();
-        let mut view = (*p.2.view).clone();
+        let mut view = (*p.index.view).clone();
         view.epoch += 1;
-        p.2.view = Arc::new(view);
+        p.index.view = Arc::new(view);
     }
     a.inner.index_hooks.step();
     until(|| a.inner.index_hooks.entered.load(Ordering::Acquire) == 3).await;
@@ -93,14 +93,14 @@ async fn fixed_capture_coalescing_fairness_stale_and_retained_view() {
     // A different manifest at the same Q and epoch is independently stale.
     {
         let mut p = a.inner.publication.lock().unwrap();
-        let mut view = (*p.2.view).clone();
+        let mut view = (*p.index.view).clone();
         view.base = Some(crate::object_store::ObjectIdentity {
             key: crate::object_store::ObjectKey::new("test/manifest").unwrap(),
             version: crate::object_store::ObjectVersion("v2".into()),
             length: 10,
             sha256: [3; 32],
         });
-        p.2.view = Arc::new(view);
+        p.index.view = Arc::new(view);
     }
     a.inner.index_hooks.step();
     until(|| a.inner.index_hooks.entered.load(Ordering::Acquire) == 4).await;

@@ -341,9 +341,9 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Prepared
         let (publication, checkpoint, debt) = {
             let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
             (
-                p.0.clone(),
-                p.2.view.checkpoint(),
-                super::maintenance::retained_debt(&table, p.0.covered),
+                p.runs.clone(),
+                p.index.view.checkpoint(),
+                super::maintenance::retained_debt(&table, p.runs.covered),
             )
         };
         let started = Instant::now();
@@ -409,12 +409,12 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Prepared
                 let old = {
                     let mut publication =
                         table.publication.lock().unwrap_or_else(|e| e.into_inner());
-                    let covered = publication.2.view.checkpoint();
+                    let covered = publication.index.view.checkpoint();
                     let removed = decision.publication.trim(covered);
                     super::maintenance::remember(&table, &removed);
-                    let old = std::mem::replace(&mut publication.0, decision.publication);
-                    publication.1 = decision.sample;
-                    publication.1.ingestion = now.elapsed();
+                    let old = std::mem::replace(&mut publication.runs, decision.publication);
+                    publication.last_write = decision.sample;
+                    publication.last_write.ingestion = now.elapsed();
                     (old, removed)
                 };
                 drop(old);

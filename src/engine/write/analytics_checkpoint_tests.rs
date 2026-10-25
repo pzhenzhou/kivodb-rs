@@ -579,7 +579,7 @@ async fn analytics_checkpoint_splits_result_segments_at_history_caps() {
             .publication
             .lock()
             .unwrap()
-            .0
+            .runs
             .trim_results(checkpoint),
     );
     for original in results {
@@ -745,7 +745,7 @@ async fn analytics_checkpoint_incremental_rebase_results_and_file_reuse() {
     assert!(!reader.reads.lock().unwrap().contains(&ObjectKind::Data));
     {
         let mut p = table.inner.publication.lock().unwrap();
-        drop(p.0.trim_results(last.checkpoint()));
+        drop(p.runs.trim_results(last.checkpoint()));
     }
     let resolved = table
         .resolve_operation(first.operation.clone())
@@ -816,7 +816,16 @@ async fn analytics_checkpoint_rebase_reader_failure_restores_owned_pause() {
     ));
     assert!(memory.attempts.lock().unwrap().is_empty());
     assert_eq!(table.progress().unwrap().checkpoint().revision, 0);
-    assert!(table.inner.publication.lock().unwrap().2.pause.is_none());
+    assert!(
+        table
+            .inner
+            .publication
+            .lock()
+            .unwrap()
+            .index
+            .pause
+            .is_none()
+    );
     reader.fail.store(false, Ordering::Release);
     table.discard_local_checkpoint().await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
@@ -958,7 +967,7 @@ async fn analytics_checkpoint_schema_result_only_and_delete_have_complete_covera
     );
     {
         let mut p = table.inner.publication.lock().unwrap();
-        drop(p.0.trim_results(4));
+        drop(p.runs.trim_results(4));
     }
     let result = table
         .resolve_operation(OperationId::new("condition".into()).unwrap())
@@ -1364,7 +1373,7 @@ async fn analytics_recovery_roots_only_then_tail_replay_and_original_result() {
             .await,
         Err(EngineError::Unsupported { .. })
     ));
-    assert_eq!(recovered.inner.publication.lock().unwrap().0.ingested, 0);
+    assert_eq!(recovered.inner.publication.lock().unwrap().runs.ingested, 0);
     reader.reads.lock().unwrap().clear();
     let source = RecoveryFixture {
         reader: reader.clone(),
@@ -1390,9 +1399,9 @@ async fn analytics_recovery_roots_only_then_tail_replay_and_original_result() {
     )));
     {
         let p = recovered.inner.publication.lock().unwrap();
-        assert_eq!(p.0.ingested, first.original.revision);
-        assert_eq!(p.2.view.queryable(), first.original.revision);
-        assert!(p.0.results.is_empty());
+        assert_eq!(p.runs.ingested, first.original.revision);
+        assert_eq!(p.index.view.queryable(), first.original.revision);
+        assert!(p.runs.results.is_empty());
     }
     recovered.replay(raw).unwrap();
     recovered.activate().unwrap();
@@ -2267,7 +2276,7 @@ async fn backlog_accepts_put_above_former_file_limit_with_compaction_disabled() 
     let replacement = Arc::new(replacement);
     let old = {
         let mut publication = table.inner.publication.lock().unwrap();
-        std::mem::replace(&mut publication.2.view, replacement)
+        std::mem::replace(&mut publication.index.view, replacement)
     };
     drop(old);
     assert_eq!(table.maintenance_sample().base_files, 65537);

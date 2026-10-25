@@ -197,11 +197,12 @@ impl WriteTable {
         super::check_available(&self.inner, &gate)?;
         let input = {
             let publication = self.inner.publication.lock().map_err(|_| super::failed())?;
-            let view = publication.2.view.clone();
-            let records =
-                publication
-                    .0
-                    .pin(view.identity().clone(), view.checkpoint(), view.queryable())?;
+            let view = publication.index.view.clone();
+            let records = publication.runs.pin(
+                view.identity().clone(),
+                view.checkpoint(),
+                view.queryable(),
+            )?;
             checkpoint::build::Input { view, records }
         };
         let view = &input.view;
@@ -610,10 +611,10 @@ pub(super) async fn finish_cleanup(
         .is_some();
     let recaptured = if compacting || recapture {
         let publication = table.publication.lock().map_err(|_| super::failed())?;
-        let view = publication.2.view.clone();
+        let view = publication.index.view.clone();
         let records =
             publication
-                .0
+                .runs
                 .pin(view.identity().clone(), view.checkpoint(), view.queryable())?;
         Some(checkpoint::build::Input { view, records })
     } else {

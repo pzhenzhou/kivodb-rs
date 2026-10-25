@@ -299,7 +299,7 @@ async fn legacy_unreserved_coverage_overflow_cannot_be_checkpointed_or_reclaimed
         .publication
         .lock()
         .unwrap()
-        .0
+        .runs
         .runs
         .get(&1)
         .unwrap()
@@ -329,7 +329,7 @@ async fn legacy_unreserved_coverage_overflow_cannot_be_checkpointed_or_reclaimed
         .publication
         .lock()
         .unwrap()
-        .0
+        .runs
         .append(t.identity(), record, c.write.retained_bytes)
         .unwrap();
     t.inner.service.scheduler.request(&t.inner);
@@ -351,8 +351,8 @@ async fn legacy_unreserved_coverage_overflow_cannot_be_checkpointed_or_reclaimed
         assert_eq!(t.progress().unwrap().ingested().revision, 2);
         assert!(t.submit_put(batch(vec![3])).is_err());
     }
-    assert_eq!(t.inner.publication.lock().unwrap().0.covered, 0);
-    assert_eq!(t.inner.publication.lock().unwrap().0.runs.len(), 2);
+    assert_eq!(t.inner.publication.lock().unwrap().runs.covered, 0);
+    assert_eq!(t.inner.publication.lock().unwrap().runs.runs.len(), 2);
     close(&service, &tables).await;
 }
 

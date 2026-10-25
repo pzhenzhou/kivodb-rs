@@ -189,7 +189,7 @@ impl WriteTable {
             .publication
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .2
+            .index
             .view
             .protection
             .clone()
@@ -208,7 +208,7 @@ impl WriteTable {
             .publication
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if p.0.ingested != 0 || p.2.view.queryable != 0 {
+        if p.runs.ingested != 0 || p.index.view.queryable != 0 {
             return Err(crate::checkpoint::corrupt(
                 "recovery baseline already installed",
             ));
@@ -217,7 +217,7 @@ impl WriteTable {
         let mut runs = super::RunStore::default();
         runs.ingested = c;
         runs.covered = c;
-        let mut view = (*p.2.view).clone();
+        let mut view = (*p.index.view).clone();
         view.queryable = c;
         view.tail = runs.pin(self.identity().clone(), c, c)?;
         view.directories = Some(snapshot);
@@ -232,8 +232,8 @@ impl WriteTable {
             .operation_source
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(roots.operations);
-        p.0 = runs;
-        let old = std::mem::replace(&mut p.2.view, Arc::new(view));
+        p.runs = runs;
+        let old = std::mem::replace(&mut p.index.view, Arc::new(view));
         drop(p);
         drop(gate);
         drop(old);

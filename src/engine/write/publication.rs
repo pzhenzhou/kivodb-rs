@@ -134,13 +134,13 @@ impl WriteTable {
             .publication
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(directories) = &p.2.view.directories {
-            let mut view = (*p.2.view).clone();
+        if let Some(directories) = &p.index.view.directories {
+            let mut view = (*p.index.view).clone();
             let mut directories = (**directories).clone();
             directories.generation = head.current.generation;
             view.directories = Some(Arc::new(directories));
             view.epoch += 1;
-            p.2.view = Arc::new(view);
+            p.index.view = Arc::new(view);
         }
     }
 
@@ -435,7 +435,7 @@ fn base_admission(table: &Table) -> Result<Arc<crate::resources::Lease>, EngineE
         .publication
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .2
+        .index
         .view
         .resident_base()
         .and_then(|b| b._admission.clone());
@@ -604,14 +604,14 @@ async fn start(
     let pause = crate::common::identity::fresh_id();
     let (previous, old) = {
         let mut p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-        if p.2.pause.is_some() || p.2.view.base.as_ref() != Some(&head.current.manifest) {
+        if p.index.pause.is_some() || p.index.view.base.as_ref() != Some(&head.current.manifest) {
             return Err(checkpoint::corrupt("stale install parent"));
         }
-        let mut view = (*p.2.view).clone();
+        let mut view = (*p.index.view).clone();
         view.epoch += 1;
         let previous = Arc::new(view);
-        let old = std::mem::replace(&mut p.2.view, previous.clone());
-        p.2.pause = Some(pause.clone());
+        let old = std::mem::replace(&mut p.index.view, previous.clone());
+        p.index.pause = Some(pause.clone());
         (previous, old)
     };
     drop(old);
@@ -695,10 +695,10 @@ async fn prepare(
     }
     let pin = {
         let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-        if p.2.pause.as_deref() != Some(pause) {
+        if p.index.pause.as_deref() != Some(pause) {
             return Err(checkpoint::corrupt("lost Q pause"));
         }
-        p.0.pin(
+        p.runs.pin(
             table.definition.identity().clone(),
             base.manifest.target,
             previous.queryable,
@@ -1068,10 +1068,10 @@ fn fence_owner(table: &Table, pending: &Pending) -> Result<(), EngineError> {
         });
     }
     let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-    if p.2.pause.as_ref() != Some(&pending.pause)
-        || p.2.view.base.as_ref() != Some(&pending.original.current.manifest)
-        || p.2.view.queryable != pending.prepared.queryable
-        || p.2.view.epoch.checked_add(1) != Some(pending.prepared.epoch)
+    if p.index.pause.as_ref() != Some(&pending.pause)
+        || p.index.view.base.as_ref() != Some(&pending.original.current.manifest)
+        || p.index.view.queryable != pending.prepared.queryable
+        || p.index.view.epoch.checked_add(1) != Some(pending.prepared.epoch)
     {
         return Err(checkpoint::corrupt(
             "pending publication lost installation ownership",
@@ -1126,10 +1126,10 @@ async fn install(
         .map(|bundle| bundle.proposal.stats().attempt_bytes);
     let old = {
         let mut p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-        if p.2.pause.as_ref() != Some(&pending.pause)
-            || p.2.view.base.as_ref() != Some(&pending.original.current.manifest)
-            || p.2.view.queryable != pending.prepared.queryable
-            || p.2.view.epoch.checked_add(1) != Some(pending.prepared.epoch)
+        if p.index.pause.as_ref() != Some(&pending.pause)
+            || p.index.view.base.as_ref() != Some(&pending.original.current.manifest)
+            || p.index.view.queryable != pending.prepared.queryable
+            || p.index.view.epoch.checked_add(1) != Some(pending.prepared.epoch)
         {
             drop(p);
             let e =
@@ -1138,7 +1138,7 @@ async fn install(
             return Err(e);
         }
         let mut s = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        p.2.checkpoint_raw_bytes = p.0.prefix_bytes(pending.current.checkpoint);
+        p.index.checkpoint_raw_bytes = p.runs.prefix_bytes(pending.current.checkpoint);
         if head.current.index_format.is_some() {
             let root = pending
                 .prepared
@@ -1155,8 +1155,8 @@ async fn install(
         } else {
             table.service.protection.legacy_authority(&head)?;
         }
-        let old = std::mem::replace(&mut p.2.view, pending.prepared.clone());
-        p.2.pause = None;
+        let old = std::mem::replace(&mut p.index.view, pending.prepared.clone());
+        p.index.pause = None;
         s.head = Some(head);
         s.paused_at = None;
         s.pending = None;
@@ -1186,10 +1186,10 @@ async fn install(
 fn unpause(table: &Arc<Table>, pause: &str) {
     {
         let mut p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-        if p.2.pause.as_deref() != Some(pause) {
+        if p.index.pause.as_deref() != Some(pause) {
             return;
         }
-        p.2.pause = None;
+        p.index.pause = None;
     }
     table
         .checkpoint
@@ -1403,30 +1403,30 @@ impl WriteTable {
             .publication
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if p.0.ingested != 0 || !p.0.results.is_empty() {
+        if p.runs.ingested != 0 || !p.runs.results.is_empty() {
             return Err(checkpoint::corrupt(
                 "baseline must precede private WAL replay",
             ));
         }
-        p.0 = restored;
+        p.runs = restored;
         let view = Arc::new(ReadView {
-            protection: p.2.view.protection.clone(),
-            history_format: p.2.view.history_format.clone(),
-            directories: p.2.view.directories.clone(),
+            protection: p.index.view.protection.clone(),
+            history_format: p.index.view.history_format.clone(),
+            directories: p.index.view.directories.clone(),
             reader: None,
             schema: self.inner.definition.clone(),
-            base: p.2.view.base.clone(),
-            epoch: p.2.view.epoch + 1,
+            base: p.index.view.base.clone(),
+            epoch: p.index.view.epoch + 1,
             queryable: base.manifest.target,
             roots: Arc::new(IndexSnapshot::empty(&self.inner.definition)),
-            tail: p.0.pin(
+            tail: p.runs.pin(
                 self.identity().clone(),
                 base.manifest.target,
                 base.manifest.target,
             )?,
             resident: Some(base),
         });
-        let old = std::mem::replace(&mut p.2.view, view);
+        let old = std::mem::replace(&mut p.index.view, view);
         drop(p);
         drop(old);
         Ok(())
@@ -1630,7 +1630,7 @@ async fn start_analytics(
         .publication
         .lock()
         .map_err(|_| super::failed())?
-        .2
+        .index
         .view
         .clone();
     if head_view.base_manifest() != Some(&head.current.manifest)
@@ -1739,14 +1739,14 @@ async fn start_analytics(
     let pause = crate::common::identity::fresh_id();
     let (previous, old) = {
         let mut p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-        if p.2.pause.is_some() || p.2.view.base.as_ref() != Some(&head.current.manifest) {
+        if p.index.pause.is_some() || p.index.view.base.as_ref() != Some(&head.current.manifest) {
             return Err(checkpoint::corrupt("stale analytics parent"));
         }
-        let mut view = (*p.2.view).clone();
+        let mut view = (*p.index.view).clone();
         view.epoch += 1;
         let previous = Arc::new(view);
-        let old = std::mem::replace(&mut p.2.view, previous.clone());
-        p.2.pause = Some(pause.clone());
+        let old = std::mem::replace(&mut p.index.view, previous.clone());
+        p.index.pause = Some(pause.clone());
         (previous, old)
     };
     drop(old);
@@ -1834,10 +1834,10 @@ async fn prepare_analytics(
     }
     let pin = {
         let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-        if p.2.pause.as_deref() != Some(pause) {
+        if p.index.pause.as_deref() != Some(pause) {
             return Err(checkpoint::corrupt("lost analytics pause"));
         }
-        p.0.pin(
+        p.runs.pin(
             table.definition.identity().clone(),
             snapshot.checkpoint,
             previous.queryable,

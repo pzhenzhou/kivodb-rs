@@ -100,7 +100,7 @@ impl WalRetention {
             return Err(super::input::invalid("consumer history mismatch"));
         }
         let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-        if safe.revision > p.0.ingested {
+        if safe.revision > p.runs.ingested {
             return Err(super::input::invalid("consumer exceeds ingestion"));
         }
         let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
@@ -141,7 +141,7 @@ impl WriteTable {
             .unwrap_or_else(|e| e.into_inner());
         let token = RevisionToken {
             identity: self.identity().clone(),
-            revision: p.0.ingested,
+            revision: p.runs.ingested,
         };
         let mut m = self
             .inner
@@ -181,7 +181,7 @@ impl WriteTable {
             .maintenance
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if safe.revision < m.authorized || safe.revision > p.0.ingested {
+        if safe.revision < m.authorized || safe.revision > p.runs.ingested {
             return Err(super::input::invalid(
                 "consumer starts outside retained WAL",
             ));
@@ -214,7 +214,7 @@ impl WriteTable {
             .maintenance
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let snapshot = (p.0.clone(), p.2.view.clone());
+        let snapshot = (p.runs.clone(), p.index.view.clone());
         drop(p);
         let p = snapshot;
         let retired = m.retired.clone();
@@ -535,11 +535,11 @@ pub(super) async fn turn(table: &Arc<Table>) {
     // Release covered memory independently of physical WAL consumer retention.
     let removed = {
         let mut p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-        let c = p.2.view.checkpoint();
-        let removed = p.0.trim(c);
+        let c = p.index.view.checkpoint();
+        let removed = p.runs.trim(c);
         remember(table, &removed);
-        let results = if p.2.view.directories.is_some() {
-            p.0.trim_results(c)
+        let results = if p.index.view.directories.is_some() {
+            p.runs.trim_results(c)
         } else {
             Vec::new()
         };
@@ -556,7 +556,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
     };
     let (c, q) = {
         let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-        (p.2.view.checkpoint(), p.2.view.queryable())
+        (p.index.view.checkpoint(), p.index.view.queryable())
     };
     let boundary = {
         let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
@@ -827,10 +827,10 @@ pub(super) fn admission_sample(table: &Table) -> MaintenanceSample {
     let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
     let m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
     MaintenanceSample {
-        uncheckpointed_bytes: p.0.total_raw_bytes - p.2.checkpoint_raw_bytes,
-        index_backlog_bytes: p.0.total_raw_bytes - p.2.queryable_raw_bytes,
-        result_records: p.0.results.len(),
-        result_bytes: p.0.result_bytes,
+        uncheckpointed_bytes: p.runs.total_raw_bytes - p.index.checkpoint_raw_bytes,
+        index_backlog_bytes: p.runs.total_raw_bytes - p.index.queryable_raw_bytes,
+        result_records: p.runs.results.len(),
+        result_bytes: p.runs.result_bytes,
         retained_view_bytes: m.retained_bytes.load(Ordering::Acquire)
             + m.retired_raw_bytes.load(Ordering::Acquire),
         ..MaintenanceSample::default()

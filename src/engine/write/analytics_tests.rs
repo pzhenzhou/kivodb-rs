@@ -227,17 +227,17 @@ async fn analytics_q_lookup_overlay_atomicity_retries_and_old_pins() {
     // Install a controlled C=1 directory capture. This is not a checkpoint writer.
     {
         let mut p = table.inner.publication.lock().unwrap();
-        let mut view = (*p.2.view).clone();
+        let mut view = (*p.index.view).clone();
         let mut dirs = (**view.directories.as_ref().unwrap()).clone();
         dirs.checkpoint = 1;
         dirs.generation = 1;
         dirs.manifest = Some(object(ObjectKind::FileMetadata));
         view.directories = Some(Arc::new(dirs));
         view.roots = Arc::new(crate::index::IndexSnapshot::empty(&view.schema));
-        view.tail = p.0.pin(table.identity().clone(), 1, 1).unwrap();
+        view.tail = p.runs.pin(table.identity().clone(), 1, 1).unwrap();
         view.epoch += 1;
-        p.0.covered = 1;
-        p.2.view = Arc::new(view);
+        p.runs.covered = 1;
+        p.index.view = Arc::new(view);
     }
     let old = table.read_view().unwrap();
     source.requests.lock().unwrap().clear();
@@ -400,10 +400,10 @@ async fn analytics_q_failure_interval_model_stale_capture_and_close() {
     source.entered.acquire().await.unwrap().forget();
     {
         let mut p = table.inner.publication.lock().unwrap();
-        let mut view = (*p.2.view).clone();
+        let mut view = (*p.index.view).clone();
         // Change only the fixed directory identity, preserving Q and epoch.
         view.directories = Some(Arc::new((**view.directories.as_ref().unwrap()).clone()));
-        p.2.view = Arc::new(view);
+        p.index.view = Arc::new(view);
     }
     source.release.add_permits(1);
     source.entered.acquire().await.unwrap().forget();
@@ -566,17 +566,17 @@ async fn f3_q_cost() {
         // A controlled fixed C=1 capture. This does not publish a checkpoint.
         {
             let mut p = table.inner.publication.lock().unwrap();
-            let mut view = (*p.2.view).clone();
+            let mut view = (*p.index.view).clone();
             let mut dirs = (**view.directories.as_ref().unwrap()).clone();
             dirs.checkpoint = 1;
             dirs.generation = 1;
             dirs.manifest = Some(object(ObjectKind::FileMetadata));
             view.directories = Some(Arc::new(dirs));
             view.roots = Arc::new(crate::index::IndexSnapshot::empty(&view.schema));
-            view.tail = p.0.pin(table.identity().clone(), 1, 1).unwrap();
+            view.tail = p.runs.pin(table.identity().clone(), 1, 1).unwrap();
             view.epoch += 1;
-            p.0.covered = 1;
-            p.2.view = Arc::new(view);
+            p.runs.covered = 1;
+            p.index.view = Arc::new(view);
         }
         pages.reset(48 << 20, true);
         *table.inner.pk_source.lock().unwrap() = Arc::new(NumericSource {

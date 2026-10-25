@@ -221,9 +221,9 @@ impl Scheduler {
             let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
             if !table.index_stopped.load(Ordering::Acquire)
-                && p.2.failure.is_none()
-                && p.2.pause.is_none()
-                && p.2.view.queryable < p.0.ingested
+                && p.index.failure.is_none()
+                && p.index.pause.is_none()
+                && p.index.view.queryable < p.runs.ingested
             {
                 queue.ready.push_back(table.clone());
             } else {
@@ -240,19 +240,19 @@ pub(super) async fn turn(table: &Arc<Table>) {
     }
     let captured = {
         let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-        if p.2.pause.is_some()
-            || (p.2.failure.is_some() && !p.2.retry.ready(Instant::now()))
-            || p.2.view.queryable == p.0.ingested
+        if p.index.pause.is_some()
+            || (p.index.failure.is_some() && !p.index.retry.ready(Instant::now()))
+            || p.index.view.queryable == p.runs.ingested
         {
             return;
         }
-        let view = p.2.view.clone();
-        let pin = p.0.pin(
+        let view = p.index.view.clone();
+        let pin = p.runs.pin(
             table.definition.identity().clone(),
             view.queryable,
-            p.0.ingested,
+            p.runs.ingested,
         );
-        (view, pin, p.0.ingested)
+        (view, pin, p.runs.ingested)
     };
     let (previous, pin, captured_i) = captured;
     let pin = match pin {
@@ -490,16 +490,16 @@ fn publish(
     let replaced = {
         let mut p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
         if table.index_stopped.load(Ordering::Acquire)
-            || p.2.pause.is_some()
-            || !same_input(&p.2.view, previous)
+            || p.index.pause.is_some()
+            || !same_input(&p.index.view, previous)
             || built.through <= previous.queryable
             || built.through > captured_i
-            || captured_i > p.0.ingested
+            || captured_i > p.runs.ingested
         {
-            p.2.sample.stale_builds += 1;
+            p.index.sample.stale_builds += 1;
             return Err(Box::new((None, built)));
         }
-        let tail = match p.0.pin(
+        let tail = match p.runs.pin(
             table.definition.identity().clone(),
             previous.checkpoint(),
             built.through,
@@ -520,17 +520,17 @@ fn publish(
             roots: Arc::new(built.roots),
             tail,
         });
-        if p.2
+        if p.index
             .sample
             .failed_interval
             .is_none_or(|(_, end)| built.through >= end)
         {
-            p.2.failure = None;
-            p.2.sample.failure_phase = None;
-            p.2.sample.failed_interval = None;
-            p.2.retry.success();
+            p.index.failure = None;
+            p.index.sample.failure_phase = None;
+            p.index.sample.failed_interval = None;
+            p.index.retry.success();
         }
-        let sample = &mut p.2.sample;
+        let sample = &mut p.index.sample;
         sample.publications += 1;
         sample.revisions += built.revisions as u64;
         sample.mutations += built.rows;
@@ -540,9 +540,9 @@ fn publish(
         sample.max_microbatch = sample.max_microbatch.max(built.revisions);
         sample.last_microbatch = built.revisions;
         sample.soft_overruns += u64::from(built.overrun);
-        p.2.queryable_raw_bytes = p.0.prefix_bytes(view.queryable());
-        let old = std::mem::replace(&mut p.2.view, view);
-        p.2.sample.publication += publish_start.elapsed();
+        p.index.queryable_raw_bytes = p.runs.prefix_bytes(view.queryable());
+        let old = std::mem::replace(&mut p.index.view, view);
+        p.index.sample.publication += publish_start.elapsed();
         old
     };
     Ok(replaced)
@@ -564,20 +564,20 @@ fn fail(table: &Table, error: EngineError) {
 }
 fn fail_at(table: &Table, error: EngineError, expected: Option<&ReadView>, phase: &'static str) {
     let mut p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-    if expected.is_some_and(|view| !same_input(&p.2.view, view)) {
-        p.2.sample.stale_builds += 1;
+    if expected.is_some_and(|view| !same_input(&p.index.view, view)) {
+        p.index.sample.stale_builds += 1;
         return;
     }
-    p.2.sample.failure_epoch = p.2.sample.failure_epoch.saturating_add(1);
-    p.2.sample.failed_interval = Some((p.2.view.queryable + 1, p.0.ingested));
-    p.2.retry.fail(
+    p.index.sample.failure_epoch = p.index.sample.failure_epoch.saturating_add(1);
+    p.index.sample.failed_interval = Some((p.index.view.queryable + 1, p.runs.ingested));
+    p.index.retry.fail(
         error.clone(),
         1,
         &table.service.config.checkpoint,
         Instant::now(),
     );
-    p.2.failure = Some(error);
-    p.2.sample.failure_phase = Some(phase);
+    p.index.failure = Some(error);
+    p.index.sample.failure_phase = Some(phase);
     drop(p);
     table.index_changed.send_modify(|n| *n = n.wrapping_add(1));
 }
@@ -592,7 +592,7 @@ pub(super) fn counter() -> AtomicU64 {
 /// Timer entry: a failure keeps admission closed until a complete Q publication.
 pub(super) fn retry_due(table: &Table) -> bool {
     let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-    p.2.pause.is_none() && p.2.failure.is_some() && p.2.retry.ready(Instant::now())
+    p.index.pause.is_none() && p.index.failure.is_some() && p.index.retry.ready(Instant::now())
 }
 impl super::WriteTable {
     /// Retry a stopped resource/capability failure after the caller repairs its
@@ -618,7 +618,7 @@ impl super::WriteTable {
                 .publication
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if p.2.sample.failure_epoch != expected_failure_epoch {
+            if p.index.sample.failure_epoch != expected_failure_epoch {
                 return Err(EngineError::Conflict {
                     reason: "stale indexing failure epoch".into(),
                 });
@@ -628,9 +628,9 @@ impl super::WriteTable {
                     operation: operation.clone(),
                 });
             }
-            if let Some(error) = &p.2.failure {
+            if let Some(error) = &p.index.failure {
                 if matches!(error, EngineError::Unsupported { .. })
-                    && p.2.view.directories.is_some()
+                    && p.index.view.directories.is_some()
                     && !self
                         .inner
                         .pk_source
@@ -647,8 +647,8 @@ impl super::WriteTable {
                 {
                     return Err(error.clone());
                 }
-                p.2.retry.stopped = false;
-                p.2.retry.next = Instant::now();
+                p.index.retry.stopped = false;
+                p.index.retry.next = Instant::now();
             }
         }
         self.inner.service.scheduler.request(&self.inner);

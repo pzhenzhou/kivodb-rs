@@ -223,6 +223,12 @@ struct Gate {
     accepted: usize,
     pending_bytes: u64,
 }
+struct PublicationState {
+    runs: RunStore,
+    last_write: WriteSample,
+    index: indexing::State,
+}
+
 pub(crate) struct Table {
     gc_owner: Arc<crate::storage::analytics::file_write::Registry>,
     garbage: Mutex<garbage::State>,
@@ -233,7 +239,7 @@ pub(crate) struct Table {
     readers: Arc<std::sync::atomic::AtomicUsize>,
     service: Arc<WriteService>,
     gate: Mutex<Gate>,
-    publication: Mutex<(RunStore, WriteSample, indexing::State)>,
+    publication: Mutex<PublicationState>,
     #[cfg(test)]
     analytics_full_rebases: std::sync::atomic::AtomicU64,
     #[cfg(test)]
@@ -300,7 +306,11 @@ impl WriteTable {
                 accepted: 0,
                 pending_bytes: 0,
             }),
-            publication: Mutex::new((runs, WriteSample::default(), indexes)),
+            publication: Mutex::new(PublicationState {
+                runs,
+                last_write: WriteSample::default(),
+                index: indexes,
+            }),
             #[cfg(test)]
             analytics_full_rebases: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -376,11 +386,11 @@ impl WriteTable {
             .publication
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut view = (*publication.2.view).clone();
+        let mut view = (*publication.index.view).clone();
         view.base = Some(root.object().clone());
         view.protection = Some(root);
         view.epoch += 1;
-        publication.2.view = Arc::new(view);
+        publication.index.view = Arc::new(view);
         Ok(())
     }
 
@@ -430,7 +440,7 @@ impl WriteTable {
             .publication
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .0
+            .runs
             .pin(self.identity().clone(), after, through)?;
         pin.reader = Some(Arc::new(runs::ReaderLease::new(self.inner.readers.clone())));
         Ok(pin)
@@ -458,7 +468,7 @@ impl WriteTable {
             .publication
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut view = (*p.2.view).clone();
+        let mut view = (*p.index.view).clone();
         let lease = Arc::new(runs::ReaderLease::new(self.inner.readers.clone()));
         view.tail.reader = Some(lease.clone());
         view.reader = Some(lease);
@@ -475,11 +485,16 @@ impl WriteTable {
                 .unwrap_or_else(|e| e.into_inner());
             (
                 {
-                    let mut sample = p.2.sample.clone();
-                    sample.retry = p.2.retry.snapshot();
+                    let mut sample = p.index.sample.clone();
+                    sample.retry = p.index.retry.snapshot();
                     sample
                 },
-                p.0.pin(self.identity().clone(), p.2.view.queryable, p.0.ingested)
+                p.runs
+                    .pin(
+                        self.identity().clone(),
+                        p.index.view.queryable,
+                        p.runs.ingested,
+                    )
                     .expect("publication bounds"),
             )
         };
@@ -498,7 +513,7 @@ impl WriteTable {
             .publication
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .1
+            .last_write
             .clone()
     }
 
@@ -607,7 +622,7 @@ impl WriteTable {
             .publication
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .0
+            .runs
             .append_reserved(
                 self.identity(),
                 record,
@@ -643,7 +658,7 @@ fn check_available(table: &Table, gate: &Gate) -> Result<(), EngineError> {
         .publication
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .2
+        .index
         .failure
     {
         return Err(error.clone());
@@ -829,7 +844,7 @@ impl Writer for WriteTable {
             .publication
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .0
+            .runs
             .ingested;
         let coverage = (self.inner.service.config.checkpoint.max_result_records as u64)
             .saturating_sub(ingested);
@@ -936,7 +951,7 @@ impl OperationTracker for WriteTable {
             if gate.dropped {
                 return Err(EngineError::Dropped);
             }
-            let runs = &publication.0;
+            let runs = &publication.runs;
             let state = if let Some(result) = runs.results.get(&id) {
                 Some(OperationState::Committed(result.clone()))
             } else if self.inner.service.failed.load(Ordering::Acquire) {
@@ -950,7 +965,7 @@ impl OperationTracker for WriteTable {
                 None
             };
             let snapshot = publication
-                .2
+                .index
                 .view
                 .directories
                 .clone()
@@ -1054,9 +1069,9 @@ impl QueryableTracker for WriteTable {
             .unwrap_or_else(|e| e.into_inner());
         Progress::new(
             self.identity().clone(),
-            p.0.ingested,
-            p.2.view.queryable,
-            p.2.view.checkpoint(),
+            p.runs.ingested,
+            p.index.view.queryable,
+            p.index.view.checkpoint(),
             HealthSnapshot {
                 write: self
                     .inner
@@ -1064,7 +1079,7 @@ impl QueryableTracker for WriteTable {
                     .failed
                     .load(Ordering::Acquire)
                     .then(failed),
-                index: p.2.failure.clone(),
+                index: p.index.failure.clone(),
                 checkpoint: checkpoint
                     .failure()
                     .or_else(|| maintenance::failure(&self.inner)),
@@ -1099,7 +1114,7 @@ impl QueryableTracker for WriteTable {
                     .publication
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if p.2.view.queryable >= target.revision {
+                if p.index.view.queryable >= target.revision {
                     return Ok(target);
                 }
                 if let Some(error) = &self
@@ -1111,7 +1126,7 @@ impl QueryableTracker for WriteTable {
                 {
                     return Err(error.clone());
                 }
-                if let Some(error) = &p.2.failure {
+                if let Some(error) = &p.index.failure {
                     return Err(error.clone());
                 }
                 if self.inner.index_stopped.load(Ordering::Acquire) {
@@ -1155,7 +1170,7 @@ impl CheckpointTracker for WriteTable {
                     .publication
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if p.2.view.checkpoint() >= target.revision {
+                if p.index.view.checkpoint() >= target.revision {
                     return Ok(target);
                 }
                 let s = self
@@ -1174,8 +1189,8 @@ impl CheckpointTracker for WriteTable {
                 if self.inner.service.failed.load(Ordering::Acquire) {
                     return Err(failed());
                 }
-                if target.revision > p.2.view.queryable
-                    && let Some(e) = &p.2.failure
+                if target.revision > p.index.view.queryable
+                    && let Some(e) = &p.index.failure
                 {
                     return Err(e.clone());
                 }
@@ -1295,7 +1310,7 @@ impl ServiceLifecycle for WriteTable {
                     .publication
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .2
+                    .index
                     .failure
                     .clone();
                 let report = CloseReport {
@@ -1403,14 +1418,14 @@ impl WriteTable {
             let pin = runs
                 .pin(self.identity().clone(), 0, 0)
                 .expect("empty detached state");
-            let history_format = p.2.view.history_format.clone();
+            let history_format = p.index.view.history_format.clone();
             std::mem::replace(
                 &mut *p,
-                (
+                PublicationState {
                     runs,
-                    WriteSample::default(),
-                    indexing::State::new(self.inner.definition.clone(), pin, history_format),
-                ),
+                    last_write: WriteSample::default(),
+                    index: indexing::State::new(self.inner.definition.clone(), pin, history_format),
+                },
             )
         };
         let _ = tokio::task::spawn_blocking(move || drop(old)).await;
