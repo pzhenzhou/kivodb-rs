@@ -47,6 +47,9 @@ performance work, record the baseline measurement with the same evaluator that
 will judge the change (see "Performance work"). A change is an improvement only
 when the same evaluator shows it.
 
+Before a long or costly run, validate the evaluator on a small case with a
+known result. A defect found during a long run invalidates the run.
+
 ### 3. Work in bounded steps
 
 1. Read the progress file and the referenced files. A recorded status is a
@@ -72,8 +75,10 @@ edit. Record one row per requirement:
 
 | Requirement | Verdict (pass / fail / unresolved) | Evidence (path, command output) | Correction |
 
-Fix failures, rerun the affected checks, and keep unresolved rows visible.
-State whether a separate reviewer or a self-review pass was used.
+Each pass verdict cites an executable check. A row whose only evidence is
+self-review stays unresolved. Fix failures, rerun the affected checks, and keep
+unresolved rows visible. State whether a separate reviewer or a self-review
+pass was used.
 
 ### 5. Hand off and deliver
 

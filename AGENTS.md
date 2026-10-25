@@ -23,6 +23,19 @@ These are writing principles. Do not claim full STE compliance unless the comple
 - Read the relevant code and design before changing behavior. Batch independent reads and checks; serialize edits and dependent operations.
 - Finish when the relevant completion conditions and checks pass. Report changes, checks actually performed, and remaining blockers. Do not describe planned capabilities as implemented.
 
+## Outcome-driven work
+
+This section adds to "Working agreement". "Correctness contracts", "Performance decisions", and "Verification workflow" still apply; this section does not repeat them.
+
+- State the outcome before the solution: the user-visible result, the constraints, and the acceptance check. When the outcome is measurable, state the target as a number.
+- Treat a proposed implementation as a hypothesis unless the user or a contract requires it. When evidence shows a better path to the same outcome, propose it with that evidence. Do not change the outcome or widen the scope without agreement.
+- Start from primary evidence: source code, a reproducible workload, profiles, traces, counters, and failure logs. Summaries and earlier progress notes are claims to confirm, not evidence.
+- Test a stated cause against the evidence before fixing it. Use the methods of the relevant field, for example queueing analysis, contention profiling, memory accounting, or crash-recovery testing. Make the simplest change that removes the demonstrated cause, not a symptom.
+- Make the outcome checkable before working toward it. The work needs an environment and data that can verify the result. If no executable check exists, build one first: a test, a counter, a reproduction, an evaluator, or a fixture. If a required environment is not available, report the check as not run.
+- Judge results with executable checks. Self-review finds omissions; it does not prove correctness or performance.
+- Match the check to the claim. Functional tests, performance tests, and longevity/stress tests are separate classes. A refactor gate needs functional tests and a basic performance comparison; longevity/stress tests run as a separate task.
+- If the target is not reached, report the measured bottleneck, the attempts and their results, and the next experiment most likely to resolve it.
+
 ## Project scope
 
 KivoDB is a schema-first analytical record store for structured records and events. Typed schemas define primary, partition, and sort keys and declared access paths. The main workload is filtering, grouping, and aggregation over user-declared keys and partition keys. A partition key can contain multiple user-selected fields. Recommend a time dimension where it fits the workload, but do not require one or infer time semantics from a field name.
