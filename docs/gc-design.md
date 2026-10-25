@@ -154,7 +154,7 @@ requires the explicit repair path in section 9, not automatic empty-state startu
 | Work | Exact object key/version; length/digest if known; source manifest/ordinal or sweep ID; state; attempt count; retry time; last bounded error code | Keep unfinished tasks only. Remove a task in the same durable update that records completion progress. |
 | Graph | Exact object identity; authenticated child-edge pages; edge-completeness marker; live incoming count; root references | Keep the live graph, unfinished expansions, and bounded reusable cache. Evict unreachable completed nodes without a permanent deleted marker. |
 | Graph jobs | Root transition ID; add/remove phase; chunk cursor; applied-operation marker | Remove after its last chunk commits. The marker makes replay idempotent. |
-| Sweep | Sweep ID; prefix index; last accepted LIST key; current page offset; retry state | Fixed number of active sweeps. Replace at sweep completion. |
+| Sweep | Sweep ID; managed prefix; last durably accepted LIST key; retry state | Fixed number of active sweeps. Replace at sweep completion. |
 
 A work entry is deduplicated by exact identity. A repeated discovery with the
 same key but conflicting identity is quarantined until the producer and adapter
@@ -420,12 +420,23 @@ The sweep is a safety net for orphan uploads, old formats without retirement
 lists, shared packs, obsolete manifests, and GC metadata. Its schedule is
 independent of normal compaction and independent of new writes.
 
-Persist `(sweep_id, prefix, after_key, page_offset)` and the admitted candidate
-chunk in the same GC update. Advance `after_key` only after each object in the
-returned page is durably admitted or safely classified. A crash before that
-update rereads the page. A partial page resumes without skipping its tail.
-A continuation token is usable only with its pinned prefix and backend contract;
-the current adapter's lexical exclusive key is the baseline.
+Persist `(sweep_id, prefix, after_key)` and the admitted candidate chunk in the
+same GC update. `after_key` is the last key in the contiguous processed prefix
+of a LIST response. Advance it only after every object through that key is
+durably admitted or safely classified. A partial page can commit this key and
+resume with an exclusive lexical LIST after it. A crash before that update
+repeats discovery from the previous durable key.
+
+Do not apply an old page offset to a new LIST response. For example, a page
+contains A, B, C and the collector commits A. If A disappears before restart,
+the next page can contain B, C. Skipping one entry would skip B. A page offset
+is valid only within an immutable persisted page whose exact identity is also
+retained. The initial implementation uses the lexical key and stores no offset.
+Reject unordered, duplicate, foreign-prefix, or nonadvancing response keys.
+A continuation token is usable only with its pinned prefix and backend contract.
+The [S3 ListObjectsV2 API](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html)
+provides lexical order for general-purpose buckets, but not directory buckets.
+The current adapter's lexical exclusive key is the baseline.
 
 LIST does not provide a snapshot or a deletion proof. Before each deletion,
 apply section 4.3 against current protection. An epoch change invalidates a
@@ -580,9 +591,9 @@ contracts. The design reuses Kivo's existing tree algorithms and Arrow codec;
 it does not copy a new upstream data structure or claim an upstream algorithm
 has already been ported.
 
-The two AWS API references in section 6 were opened and checked on 2026-10-23.
-They establish only API request/result and version-deletion semantics. They do
-not prove a compatible S3 backend has the same behavior. No paper-specific
+The AWS API references in sections 6 and 7 were opened and checked on 2026-10-24.
+They establish only API request/result, ordering, and version-deletion semantics.
+They do not prove a compatible S3 backend has the same behavior. No paper-specific
 performance number or unverified research citation is used.
 
 The design trades durable index updates and root-transition work for reusable
