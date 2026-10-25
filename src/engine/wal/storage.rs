@@ -121,6 +121,9 @@ pub trait WalStorage: Send + Sync {
     /// Revisions must continue the durable prefix without duplicates or gaps.
     /// Serialize validation, write, and durable-position updates per history.
     /// Concurrent callers receive no automatic revision reordering.
+    /// New records use envelope v2 and preserve repeated PK mutations in order.
+    /// Encoding precedes the exclusive write lease. Close drains calls that
+    /// entered before it sealed admission, including their encoding work.
     ///
     /// # Errors
     ///
@@ -207,11 +210,11 @@ pub trait WalStorage: Send + Sync {
         })
     }
 
-    /// Request physical reclamation of files no longer needed by live histories.
+    /// Request physical reclamation of files no longer needed by this history.
     ///
     /// Logical compaction alone does not establish physical space release.
     /// The default returns Unsupported without reading or changing storage.
-    fn purge(&self) -> Result<PurgeReport, WalError> {
+    fn purge(&self, _identity: &LogIdentity) -> Result<PurgeReport, WalError> {
         Err(WalError::Unsupported { operation: "purge" })
     }
 }

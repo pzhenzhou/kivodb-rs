@@ -2,7 +2,8 @@
 //!
 //! Records preserve decided operations, original results, and owned Arrow data.
 //! Receipts describe WAL durability. Recovery baselines identify the checkpoint
-//! prefix that replay must skip. Scheduling belongs to the caller.
+//! prefix that replay must skip. [`WalExecutor`] provides bounded CPU work and
+//! parallel history write slots. The caller retains business commit and I ownership.
 //!
 //! Public fields carry decided values. Construction does not validate them.
 //! Append and recovery must check the documented invariants.
@@ -52,9 +53,18 @@
 mod backend;
 mod codec;
 mod error;
+mod executor;
+pub(crate) use executor::MaintenanceAdmission;
+mod filesystem;
+mod history;
+mod measure;
 mod storage;
 mod store;
+pub use executor::{AppendTicket, ExecutionError, MeasuredReceipt, WalExecutor};
+pub use measure::AppendTimings;
 
+#[cfg(test)]
+mod ordered_tests;
 #[cfg(test)]
 mod tests;
 
@@ -65,28 +75,7 @@ use serde_json::Value;
 pub use self::error::{AppendError, WalError};
 pub use self::storage::{RecoveryReader, WalStorage};
 pub use self::store::{WalRecoveryReader, WalStore};
-
-/// A table history that must never be reused.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LogIdentity {
-    /// Nonempty table identity assigned by the caller.
-    pub table_id: String,
-    /// Nonempty history identity. This is not an ordering counter.
-    pub history_epoch: String,
-}
-
-/// A revision bound to one history. Cross-history ordering is undefined.
-///
-/// No `Ord` or `PartialOrd` implementation is provided. Check identity before
-/// comparing revision numbers. Zero denotes the empty prefix.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RevisionToken {
-    /// Table and history that own the revision.
-    pub identity: LogIdentity,
-    /// Last revision in the prefix, including this revision.
-    pub revision: u64,
-}
+pub use crate::common::identity::{LogIdentity, RevisionToken};
 
 /// A nonempty group of consecutive decided records for one history.
 ///
@@ -122,7 +111,11 @@ pub enum RecordBody {
         request_digest: [u8; 32],
         /// Original result. Its identity comes from the containing group.
         result: OperationResult,
-        /// Changes with distinct full primary keys within this record.
+        /// Changes in mutation order. Repeated full primary keys are allowed.
+        ///
+        /// The vector position is the mutation ordinal within this revision.
+        /// Recovery preserves every mutation and never selects winning rows.
+        /// Historical envelope v1 records require distinct full primary keys.
         mutations: Vec<Mutation>,
         /// Owned Arrow references. Cloning a batch shares its immutable buffers.
         ///
@@ -285,3 +278,20 @@ pub struct PurgeReport {
     /// Observed physical byte count after purge. It is not a quota refund receipt.
     pub observed_bytes_after: u64,
 }
+
+/// Read-only durable mapping metadata for startup authority checks.
+#[derive(Clone, Debug)]
+pub struct WalHistory {
+    pub identity: LogIdentity,
+    pub initial_schema: SchemaDefinition,
+    pub last_revision: u64,
+    pub reclaimed_through: u64,
+    /// Permanent identity tombstone; new histories cannot reuse it.
+    pub retired: bool,
+}
+
+mod prepared;
+pub(crate) use prepared::{EncodedPut, PutPayload};
+
+#[cfg(test)]
+mod concurrency_tests;

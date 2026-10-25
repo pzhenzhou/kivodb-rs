@@ -1,0 +1,527 @@
+//! Private ordered upserts and immutable, complete index generations.
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use imbl::OrdMap;
+
+use super::{EncodedKey, KeyCodec, PostingPage, RowKeys};
+use crate::api::EngineError;
+use crate::common::config::WriteConfig;
+use crate::common::identity::VersionStamp;
+use crate::common::schema::TableDef;
+use crate::wal::{MutationKind, RecordBody};
+use crate::write::RunPin;
+
+/// A memory location, meaningful only in the containing history. Never a file ordinal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemRef {
+    pub run: crate::common::identity::RunId,
+    pub revision: u64,
+    pub row: u64,
+}
+/// A page in a single raw revision's Arrow payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MemPageId {
+    pub run: crate::common::identity::RunId,
+    pub revision: u64,
+    pub page: u64,
+}
+#[derive(Clone, Debug)]
+pub struct TailVersion {
+    pub stamp: VersionStamp,
+    pub kind: MutationKind,
+    pub location: Option<MemRef>,
+    pub keys: Option<Arc<RowKeys>>,
+    rows: u64,
+    cost: u64,
+}
+/// Sparse file-domain deletion pages added after C. Each page owns its buffers;
+/// the containing generation retains the accepted revision's resource lease.
+#[derive(Clone)]
+pub struct FileOverlay {
+    remap_lease: Option<Arc<crate::resources::Lease>>,
+    pub domain: crate::storage::analytics::row_selection::Domain,
+    pub pages: OrdMap<u64, Arc<crate::storage::analytics::row_selection::RowSelection>>,
+}
+
+/// Immutable roots. All access paths describe the same complete revision prefix.
+#[derive(Clone, Default)]
+pub struct IndexSnapshot {
+    charges: imbl::Vector<Arc<crate::resources::Lease>>,
+    pub(crate) handoff: Option<Arc<crate::resources::Lease>>,
+    pub(crate) primary: OrdMap<EncodedKey, Arc<TailVersion>>,
+    live: OrdMap<MemPageId, Arc<PostingPage>>,
+    pub(crate) overlay: OrdMap<crate::storage::analytics::page::FileKey, FileOverlay>,
+    pub(crate) estimated_bytes: u64,
+}
+impl IndexSnapshot {
+    pub(crate) fn empty(_def: &TableDef) -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn adopt_handoff(
+        &mut self,
+        mut lease: crate::resources::Lease,
+    ) -> Result<(), EngineError> {
+        let retained = self.charges.iter().fold(64_u64 << 10, |sum, charge| {
+            sum.saturating_add(charge.amount("Q retained"))
+        });
+        lease.resize("index handoff", retained, "prepared survivor roots")?;
+        self.charges.clear();
+        self.handoff = Some(Arc::new(lease));
+        Ok(())
+    }
+
+    pub fn primary(&self) -> &OrdMap<EncodedKey, Arc<TailVersion>> {
+        &self.primary
+    }
+
+    pub fn base_overlay(&self) -> &OrdMap<crate::storage::analytics::page::FileKey, FileOverlay> {
+        &self.overlay
+    }
+
+    pub(crate) fn hide_base(
+        &mut self,
+        schema: &TableDef,
+        location: &super::base::BaseLocation,
+    ) -> Result<(), EngineError> {
+        use crate::storage::analytics::row_selection::{
+            Domain, DomainKind, Membership, RowSelection,
+        };
+        let file = location.state.data();
+        if location.file_key != crate::storage::analytics::page::FileKey::from_file(file)
+            || location.ordinal >= file.row_count()
+            || location.stamp.revision == 0
+        {
+            return Err(corrupt("base PK file key or ordinal"));
+        }
+        crate::storage::analytics::FileState::new(
+            &schema.identity().table_id,
+            &schema.identity().history_epoch,
+            file.clone(),
+            location.state.deleted().clone(),
+        )
+        .map_err(index_error)?;
+        let domain = Domain::new(
+            schema.identity().table_id.clone(),
+            schema.identity().history_epoch.clone(),
+            DomainKind::File(file.file_id().into()),
+            file.row_count(),
+        )
+        .map_err(index_error)?;
+        let mut overlay = self
+            .overlay
+            .get(&location.file_key)
+            .cloned()
+            .unwrap_or(FileOverlay {
+                remap_lease: None,
+                domain: domain.clone(),
+                pages: OrdMap::new(),
+            });
+        if overlay.domain != domain {
+            return Err(corrupt("base overlay domain changed"));
+        }
+        let number = location.ordinal / 65536;
+        let empty = RowSelection::new(domain, Membership::None)
+            .map_err(index_error)?
+            .page(number)
+            .map_err(index_error)?;
+        let page = overlay.pages.get(&number).map_or(&empty, |p| p.as_ref());
+        let mut bits = match page.membership() {
+            Membership::Bitmap(bits) => bits.as_ref().clone(),
+            Membership::None => roaring::RoaringTreemap::new(),
+            _ => return Err(corrupt("overlay page encoding")),
+        };
+        bits.insert(location.ordinal % 65536);
+        let next = RowSelection::new(page.domain().clone(), Membership::Bitmap(Arc::new(bits)))
+            .map_err(index_error)?;
+        overlay.pages.insert(number, Arc::new(next));
+        self.overlay.insert(location.file_key.clone(), overlay);
+        Ok(())
+    }
+
+    /// Remap only overlays of replaced input files. Other roots and their leases
+    /// remain shared. The caller supplies a bounded, validated position mapping.
+    pub(crate) fn remap_overlay(
+        &self,
+        schema: &TableDef,
+        inputs: &[crate::storage::analytics::FileState],
+        outputs: &[crate::storage::analytics::FileState],
+        mut lookup: impl FnMut(usize, u64) -> Result<(usize, u64), EngineError>,
+        mut lease: crate::resources::Lease,
+        limit: u64,
+    ) -> Result<(Self, u64), EngineError> {
+        use crate::storage::analytics::page::FileKey;
+        use crate::storage::analytics::row_selection::{
+            Domain, DomainKind, Membership, RowSelection,
+        };
+        let mut roots = self.clone();
+        let mut changed =
+            std::collections::BTreeMap::<(usize, u64), roaring::RoaringTreemap>::new();
+        let mut rows = 0u64;
+        let mut cost = 0u64;
+        for (index, input) in inputs.iter().enumerate() {
+            let key = FileKey::from_file(input.data());
+            let Some(overlay) = self.overlay.get(&key) else {
+                continue;
+            };
+            let domain = Domain::new(
+                schema.identity().table_id.clone(),
+                schema.identity().history_epoch.clone(),
+                DomainKind::File(input.data().file_id().into()),
+                input.data().row_count(),
+            )
+            .map_err(index_error)?;
+            if overlay.domain != domain {
+                return Err(corrupt("compaction input overlay domain"));
+            }
+            cost = cost.saturating_add(4096);
+            for (number, page) in &overlay.pages {
+                let expected = RowSelection::new(domain.clone(), Membership::None)
+                    .map_err(index_error)?
+                    .page(*number)
+                    .map_err(index_error)?;
+                if page.domain() != expected.domain() {
+                    return Err(corrupt("compaction overlay page domain"));
+                }
+                let Membership::Bitmap(bits) = page.membership() else {
+                    return Err(corrupt("compaction overlay encoding"));
+                };
+                for local in bits.iter() {
+                    cost = cost.saturating_add(256);
+                    if cost > limit {
+                        return Err(EngineError::ResourceExhausted {
+                            resource: "compaction overlay work",
+                        });
+                    }
+                    let (output, ordinal) = lookup(index, number * 65536 + local)?;
+                    let file = outputs
+                        .get(output)
+                        .ok_or_else(|| corrupt("compaction overlay output"))?;
+                    if ordinal >= file.data().row_count() {
+                        return Err(corrupt("compaction overlay output ordinal"));
+                    }
+                    changed
+                        .entry((output, ordinal / 65536))
+                        .or_default()
+                        .insert(ordinal % 65536);
+                    rows += 1;
+                }
+            }
+            roots.overlay.remove(&key);
+        }
+        lease.resize("index handoff", cost, "compaction overlay remap")?;
+        let lease = Arc::new(lease);
+        for ((output, number), bits) in changed {
+            let file = outputs[output].data();
+            let key = FileKey::from_file(file);
+            let domain = Domain::new(
+                schema.identity().table_id.clone(),
+                schema.identity().history_epoch.clone(),
+                DomainKind::File(file.file_id().into()),
+                file.row_count(),
+            )
+            .map_err(index_error)?;
+            let empty = RowSelection::new(domain.clone(), Membership::None)
+                .map_err(index_error)?
+                .page(number)
+                .map_err(index_error)?;
+            let page =
+                RowSelection::new(empty.domain().clone(), Membership::Bitmap(Arc::new(bits)))
+                    .map_err(index_error)?;
+            let mut overlay = roots.overlay.get(&key).cloned().unwrap_or(FileOverlay {
+                remap_lease: None,
+                domain,
+                pages: OrdMap::new(),
+            });
+            overlay.remap_lease = Some(lease.clone());
+            overlay.pages.insert(number, Arc::new(page));
+            roots.overlay.insert(key, overlay);
+        }
+        Ok((roots, rows))
+    }
+
+    /// Live raw-run positions at this complete Q prefix. No predicate postings.
+    pub fn live(&self) -> &OrdMap<MemPageId, Arc<PostingPage>> {
+        &self.live
+    }
+}
+
+struct Builder {
+    roots: IndexSnapshot,
+    dirty: HashMap<MemPageId, PostingPage>,
+    work: u64,
+    limit: u64,
+}
+impl Builder {
+    fn charge(&mut self, bytes: u64) -> Result<(), EngineError> {
+        self.work = self.work.saturating_add(bytes);
+        if self.work > self.limit {
+            return Err(EngineError::ResourceExhausted {
+                resource: "index workspace",
+            });
+        }
+        Ok(())
+    }
+
+    fn memberships(&mut self, version: &Arc<TailVersion>, insert: bool) -> Result<(), EngineError> {
+        let Some(location) = version.location else {
+            return Ok(());
+        };
+        let id = MemPageId {
+            run: location.run,
+            revision: location.revision,
+            page: location.row / 65536,
+        };
+        if !self.dirty.contains_key(&id) {
+            let old = self.roots.live.get(&id).cloned();
+            self.charge(
+                old.as_ref()
+                    .map_or(256, |p| (p.cardinality() * 4 + 256).min(16640)),
+            )?;
+            let page = match old {
+                Some(p) => p.as_ref().clone(),
+                None => PostingPage::empty_for(version.rows, id.page).map_err(index_error)?,
+            };
+            self.dirty.insert(id, page);
+        }
+        self.dirty
+            .get_mut(&id)
+            .unwrap()
+            .set_member(location.row % 65536, insert)
+            .map_err(index_error)?;
+        Ok(())
+    }
+
+    fn finish(mut self) -> IndexSnapshot {
+        for (id, page) in self.dirty {
+            if page.cardinality() == 0 {
+                self.roots.live.remove(&id);
+            } else {
+                self.roots.live.insert(id, Arc::new(page));
+            }
+        }
+        self.roots
+    }
+}
+pub(crate) struct Built {
+    pub roots: IndexSnapshot,
+    pub through: u64,
+    pub revisions: usize,
+    pub rows: u64,
+    pub bytes: u64,
+    pub cpu: Duration,
+    pub overrun: bool,
+}
+pub(crate) fn build(
+    previous: &IndexSnapshot,
+    def: &TableDef,
+    pin: &RunPin,
+    config: &WriteConfig,
+    stopped: impl Fn() -> bool,
+) -> Result<Built, EngineError> {
+    build_mode(previous, def, pin, config, stopped, false)
+}
+#[cfg(test)]
+pub(crate) fn build_reduced(
+    previous: &IndexSnapshot,
+    def: &TableDef,
+    pin: &RunPin,
+    config: &WriteConfig,
+) -> Result<Built, EngineError> {
+    build_mode(previous, def, pin, config, || false, true)
+}
+fn build_mode(
+    previous: &IndexSnapshot,
+    def: &TableDef,
+    pin: &RunPin,
+    config: &WriteConfig,
+    stopped: impl Fn() -> bool,
+    reduce: bool,
+) -> Result<Built, EngineError> {
+    let start = Instant::now();
+    let mut builder = Builder {
+        roots: previous.clone(),
+        dirty: HashMap::new(),
+        work: 0,
+        limit: config.index_workspace_bytes,
+    };
+    let codec = KeyCodec::new(def.limits());
+    let mut through = pin.interval().0;
+    let mut revisions = 0;
+    let mut rows = 0;
+    let mut bytes: u64 = 0;
+    let mut reserved_workspace = 0_u64;
+    for raw in pin.records() {
+        let record = &raw.record;
+        if record.revision != through + 1 || record.schema_version != def.schema_version() {
+            return Err(corrupt("index input revision/schema gap"));
+        }
+        let size = raw.logical_bytes();
+        if raw.q_workspace > config.index_workspace_bytes {
+            return Err(EngineError::ResourceExhausted {
+                resource: "single revision Q workspace",
+            });
+        }
+        if revisions > 0
+            && (revisions >= config.index_max_revisions
+                || bytes.saturating_add(size) > config.index_max_input_bytes
+                || start.elapsed() >= config.index_cpu_budget)
+        {
+            break;
+        }
+        if revisions > 0
+            && reserved_workspace.saturating_add(raw.q_workspace) > config.index_workspace_bytes
+        {
+            break;
+        }
+        reserved_workspace = reserved_workspace.saturating_add(raw.q_workspace);
+        builder.charge(size)?;
+        if stopped() {
+            return Err(EngineError::Closed);
+        }
+        match &record.body {
+            RecordBody::Schema { definition } => {
+                if serde_json::to_value(def).map_err(index_error)? != definition.definition {
+                    return Err(corrupt("unsupported index schema transition"));
+                }
+            }
+            RecordBody::Data {
+                mutations, payload, ..
+            } => {
+                let bound = payload
+                    .as_ref()
+                    .map(|b| codec.bind(def, b))
+                    .transpose()
+                    .map_err(key_error)?;
+                // Test-only candidate: one complete revision is a schema-compatible span.
+                // Production always takes the sequential path. Every row is still validated.
+                let mut finals = HashMap::new();
+                if reduce {
+                    for (ordinal, mutation) in mutations.iter().enumerate() {
+                        builder.charge(mutation.primary_key.len() as u64 + 64)?;
+                        finals.insert(mutation.primary_key.as_slice(), ordinal);
+                    }
+                }
+                for (ordinal, mutation) in mutations.iter().enumerate() {
+                    if ordinal % 256 == 0 && stopped() {
+                        return Err(EngineError::Closed);
+                    }
+                    let stamp = VersionStamp {
+                        revision: record.revision,
+                        mutation_ordinal: ordinal as u64,
+                    };
+                    let primary = EncodedKey::from_record(&mutation.primary_key)?;
+                    let keys = if mutation.kind == MutationKind::Put {
+                        let key = bound
+                            .as_ref()
+                            .ok_or_else(|| corrupt("missing index payload"))?
+                            .encode_row_bounded(
+                                mutation
+                                    .payload_row
+                                    .ok_or_else(|| corrupt("missing payload ordinal"))?,
+                                usize::try_from(builder.limit.saturating_sub(builder.work) / 8)
+                                    .unwrap_or(usize::MAX),
+                            )
+                            .map_err(key_error)?;
+                        if key.primary != primary {
+                            return Err(corrupt("index PK differs from decided mutation"));
+                        }
+                        Some(Arc::new(key))
+                    } else {
+                        None
+                    };
+                    if builder
+                        .roots
+                        .primary
+                        .get(&primary)
+                        .is_some_and(|old| stamp <= old.stamp)
+                    {
+                        return Err(corrupt("non-increasing mutation stamp"));
+                    }
+                    rows += 1;
+                    if reduce && finals.get(mutation.primary_key.as_slice()) != Some(&ordinal) {
+                        continue;
+                    }
+                    let cost = 512
+                        + mutation.primary_key.len() as u64 * 8
+                        + keys.as_ref().map_or(0, |k| {
+                            k.named
+                                .iter()
+                                .map(|(_, k)| k.as_bytes().len() as u64 * 8 + 256)
+                                .sum::<u64>()
+                                + k.fields
+                                    .iter()
+                                    .map(|(_, k)| k.as_bytes().len() as u64 * 8 + 256)
+                                    .sum::<u64>()
+                        });
+                    // Persistent path allocations consume the revision lease.
+                    // Temporary key and posting buffers remain in workspace.
+                    builder.charge(mutation.primary_key.len() as u64)?;
+                    if let Some(old) = builder.roots.primary.get(&primary).cloned() {
+                        if stamp <= old.stamp {
+                            return Err(corrupt("non-increasing mutation stamp"));
+                        }
+                        builder.memberships(&old, false)?;
+                        builder.roots.estimated_bytes =
+                            builder.roots.estimated_bytes.saturating_sub(old.cost);
+                    }
+                    builder.roots.estimated_bytes =
+                        builder.roots.estimated_bytes.saturating_add(cost);
+                    let version = Arc::new(TailVersion {
+                        stamp,
+                        kind: mutation.kind,
+                        location: mutation.payload_row.map(|row| MemRef {
+                            run: raw.run,
+                            revision: record.revision,
+                            row,
+                        }),
+                        keys,
+                        rows: payload.as_ref().map_or(0, |b| b.num_rows() as u64),
+                        cost,
+                    });
+                    builder.memberships(&version, true)?;
+                    builder.roots.primary.insert(primary, version);
+                }
+            }
+        }
+        if let Some(lease) = &raw.q_lease {
+            builder.roots.charges.push_back(lease.clone());
+        }
+        through = record.revision;
+        revisions += 1;
+        bytes = bytes.saturating_add(size);
+    }
+    let roots = builder.finish();
+    let cpu = start.elapsed();
+    Ok(Built {
+        roots,
+        through,
+        revisions,
+        rows,
+        bytes,
+        cpu,
+        overrun: bytes > config.index_max_input_bytes || cpu > config.index_cpu_budget,
+    })
+}
+fn corrupt(reason: &str) -> EngineError {
+    EngineError::Corruption {
+        reason: reason.into(),
+    }
+}
+fn index_error(error: impl std::fmt::Display) -> EngineError {
+    corrupt(&error.to_string())
+}
+
+fn key_error(error: super::KeyError) -> EngineError {
+    match error {
+        super::KeyError::ResourceExhausted { .. } => EngineError::ResourceExhausted {
+            resource: "index key workspace",
+        },
+        super::KeyError::Unsupported(_) => EngineError::Unsupported {
+            operation: "index key type",
+        },
+        error => index_error(error),
+    }
+}

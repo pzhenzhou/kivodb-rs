@@ -1,0 +1,418 @@
+//! Bounded external merge of winner references. Raw Arrow buffers remain pinned.
+//! Scratch runs use Arrow IPC and never become remote authority.
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use arrow_array::{BinaryArray, RecordBatch, UInt64Array};
+use arrow_ipc::reader::StreamReader;
+use arrow_ipc::writer::StreamWriter;
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+
+use super::super::{bound, corrupt, io};
+use crate::api::EngineError;
+use crate::common::config::CheckpointConfig;
+use crate::index::KeyCodec;
+use crate::write::ReadView;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Row {
+    pub cluster: Vec<u8>,
+    pub primary: Vec<u8>,
+    pub revision: u64,
+    pub mutation: u64,
+    pub payload_row: u64,
+}
+impl Row {
+    fn bytes(&self) -> u64 {
+        (self.cluster.len() + self.primary.len()) as u64 + 128
+    }
+}
+pub(crate) struct Run {
+    path: PathBuf,
+    rows: u64,
+}
+pub(crate) struct Reader {
+    reader: StreamReader<File>,
+    batch: Option<RecordBatch>,
+    index: usize,
+    remaining: u64,
+    chunk_bytes: u64,
+}
+impl Run {
+    pub(crate) fn open(&self, chunk_bytes: u64) -> Result<Reader, EngineError> {
+        let reader =
+            StreamReader::try_new(File::open(&self.path).map_err(io)?, None).map_err(corrupt)?;
+        if reader.schema() != schema() {
+            return Err(corrupt("checkpoint sort schema"));
+        }
+        Ok(Reader {
+            reader,
+            batch: None,
+            index: 0,
+            remaining: self.rows,
+            chunk_bytes,
+        })
+    }
+}
+impl Reader {
+    pub(crate) fn next(&mut self) -> Result<Option<Row>, EngineError> {
+        if self
+            .batch
+            .as_ref()
+            .is_none_or(|b| self.index == b.num_rows())
+        {
+            self.batch = self.reader.next().transpose().map_err(corrupt)?;
+            self.index = 0;
+            if let Some(batch) = &self.batch {
+                if batch.num_rows() == 0 || batch.num_rows() as u64 > self.remaining {
+                    return Err(corrupt("checkpoint sort row coverage"));
+                }
+                bound(
+                    "sort decoded batch",
+                    batch
+                        .columns()
+                        .iter()
+                        .map(|a| {
+                            a.to_data()
+                                .buffers()
+                                .iter()
+                                .map(|b| b.len() as u64)
+                                .sum::<u64>()
+                        })
+                        .sum::<u64>()
+                        + 4096,
+                    self.chunk_bytes.saturating_add(8192),
+                )?;
+                if batch.columns().iter().any(|a| a.null_count() != 0) {
+                    return Err(corrupt("null checkpoint sort reference"));
+                }
+            }
+        }
+        let Some(batch) = &self.batch else {
+            return if self.remaining == 0 {
+                Ok(None)
+            } else {
+                Err(corrupt("truncated sort run"))
+            };
+        };
+        let bytes = |n: usize| -> Result<Vec<u8>, EngineError> {
+            Ok(batch
+                .column(n)
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .ok_or_else(|| corrupt("sort key type"))?
+                .value(self.index)
+                .to_vec())
+        };
+        let integer = |n: usize| -> Result<u64, EngineError> {
+            Ok(batch
+                .column(n)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .ok_or_else(|| corrupt("sort reference type"))?
+                .value(self.index))
+        };
+        let row = Row {
+            cluster: bytes(0)?,
+            primary: bytes(1)?,
+            revision: integer(2)?,
+            mutation: integer(3)?,
+            payload_row: integer(4)?,
+        };
+        self.index += 1;
+        self.remaining -= 1;
+        Ok(Some(row))
+    }
+}
+fn schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("cluster", DataType::Binary, false),
+        Field::new("primary", DataType::Binary, false),
+        Field::new("revision", DataType::UInt64, false),
+        Field::new("mutation", DataType::UInt64, false),
+        Field::new("payload_row", DataType::UInt64, false),
+    ]))
+}
+fn batch(rows: &[Row]) -> Result<RecordBatch, EngineError> {
+    RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(BinaryArray::from_iter_values(
+                rows.iter().map(|r| r.cluster.as_slice()),
+            )),
+            Arc::new(BinaryArray::from_iter_values(
+                rows.iter().map(|r| r.primary.as_slice()),
+            )),
+            Arc::new(UInt64Array::from_iter_values(
+                rows.iter().map(|r| r.revision),
+            )),
+            Arc::new(UInt64Array::from_iter_values(
+                rows.iter().map(|r| r.mutation),
+            )),
+            Arc::new(UInt64Array::from_iter_values(
+                rows.iter().map(|r| r.payload_row),
+            )),
+        ],
+    )
+    .map_err(corrupt)
+}
+struct Output<'a> {
+    file: File,
+    charged: &'a mut u64,
+    limit: u64,
+}
+impl Write for Output<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() as u64 > self.limit.saturating_sub(*self.charged) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "checkpoint sort temporary capacity",
+            ));
+        }
+        // Charge before I/O; partial writes remain in the owning directory's debt.
+        *self.charged += bytes.len() as u64;
+        self.file.write_all(bytes)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+pub(crate) fn emit(
+    directory: &mut super::super::build::Directory,
+    config: &CheckpointConfig,
+    chunk: u64,
+    mut next: impl FnMut() -> Result<Option<Row>, EngineError>,
+) -> Result<Run, EngineError> {
+    let path = directory.path.join(format!(
+        "sort-{}.arrow",
+        crate::common::identity::fresh_id()
+    ));
+    let file = File::options()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(io)?;
+    let output = Output {
+        file,
+        charged: &mut directory.bytes,
+        limit: config.temp_bytes,
+    };
+    let mut writer = StreamWriter::try_new(output, &schema()).map_err(ipc_error)?;
+    let mut rows = Vec::new();
+    let mut bytes = 0;
+    let mut count = 0;
+    while let Some(row) = next()? {
+        bound("sort row", row.bytes(), chunk)?;
+        if !rows.is_empty() && bytes + row.bytes() > chunk {
+            writer.write(&batch(&rows)?).map_err(ipc_error)?;
+            rows.clear();
+            bytes = 0;
+        }
+        bytes += row.bytes();
+        rows.push(row);
+        count += 1;
+    }
+    if !rows.is_empty() {
+        writer.write(&batch(&rows)?).map_err(ipc_error)?;
+    }
+    writer.finish().map_err(ipc_error)?;
+    Ok(Run { path, rows: count })
+}
+
+/// Select only final Tail winners at captured Q, then sort their references.
+/// Two-way merges bound decoded run buffers independently of total Tail size.
+pub(crate) fn winners(
+    view: &ReadView,
+    directory: &mut super::super::build::Directory,
+    config: &CheckpointConfig,
+) -> Result<Run, EngineError> {
+    let format = view
+        .history_format()
+        .ok_or_else(|| corrupt("missing analytics format"))?;
+    let codec = KeyCodec::new(view.schema().limits());
+    let chunk = config.analytics_sort_chunk_bytes();
+    let mut runs = VecDeque::new();
+    let mut rows = Vec::new();
+    let mut bytes = 0;
+    std::fs::create_dir_all(&directory.path).map_err(io)?;
+    for (primary, winner) in view.roots().primary() {
+        if winner.stamp.revision <= view.checkpoint() || winner.stamp.revision > view.queryable() {
+            return Err(corrupt("checkpoint winner interval"));
+        }
+        let Some(location) = winner.location else {
+            continue;
+        };
+        let raw = view
+            .tail()
+            .record(location.revision)
+            .ok_or_else(|| corrupt("winner run absent"))?;
+        let crate::wal::RecordBody::Data { mutations, .. } = &raw.record.body else {
+            return Err(corrupt("winner in schema record"));
+        };
+        let mutation = mutations
+            .get(winner.stamp.mutation_ordinal as usize)
+            .ok_or_else(|| corrupt("winner mutation absent"))?;
+        if raw.run != location.run
+            || winner.stamp.revision != location.revision
+            || mutation.payload_row != Some(location.row)
+            || mutation.primary_key.as_slice() != primary.as_bytes()
+            || mutation.kind != crate::wal::MutationKind::Put
+        {
+            return Err(corrupt("winner run or mutation identity"));
+        }
+        let keys = winner.keys.as_ref().ok_or_else(|| corrupt("winner keys"))?;
+        let row = Row {
+            cluster: codec
+                .cluster_from_keys(format.layout(), keys)
+                .map_err(super::super::key_error)?
+                .as_bytes()
+                .to_vec(),
+            primary: codec
+                .physical_primary(view.schema(), format.layout(), primary)
+                .map_err(super::super::key_error)?
+                .as_bytes()
+                .to_vec(),
+            revision: location.revision,
+            mutation: winner.stamp.mutation_ordinal,
+            payload_row: location.row,
+        };
+        bound("sort single reference", row.bytes(), chunk)?;
+        if !rows.is_empty() && bytes + row.bytes() > chunk {
+            rows.sort_unstable();
+            let mut iter = rows.drain(..);
+            runs.push_back(emit(directory, config, chunk, || Ok(iter.next()))?);
+            bound("sort run descriptors", runs.len() as u64 * 256, chunk)?;
+            bytes = 0;
+        }
+        bytes += row.bytes();
+        rows.push(row);
+    }
+    rows.sort_unstable();
+    if !rows.is_empty() || runs.is_empty() {
+        let mut iter = rows.into_iter();
+        runs.push_back(emit(directory, config, chunk, || Ok(iter.next()))?);
+    }
+    while runs.len() > 1 {
+        let left = runs.pop_front().ok_or_else(|| corrupt("sort left run"))?;
+        let right = runs.pop_front().ok_or_else(|| corrupt("sort right run"))?;
+        let mut a = left.open(chunk)?;
+        let mut b = right.open(chunk)?;
+        let mut x = a.next()?;
+        let mut y = b.next()?;
+        let merged = emit(directory, config, chunk, || {
+            if y.is_none() || x.as_ref().zip(y.as_ref()).is_some_and(|(x, y)| x <= y) {
+                let next = x.take();
+                x = a.next()?;
+                Ok(next)
+            } else {
+                let next = y.take();
+                y = b.next()?;
+                Ok(next)
+            }
+        })?;
+        drop((a, b));
+        for run in [left, right] {
+            let length = std::fs::metadata(&run.path).map_err(io)?.len();
+            std::fs::remove_file(&run.path).map_err(io)?;
+            directory.bytes = directory.bytes.saturating_sub(length);
+        }
+        runs.push_back(merged);
+    }
+    runs.pop_front()
+        .ok_or_else(|| corrupt("missing sorted run"))
+}
+
+fn ipc_error(error: arrow_schema::ArrowError) -> EngineError {
+    if let arrow_schema::ArrowError::IoError(_, ref source) = error
+        && source.kind() == std::io::ErrorKind::StorageFull
+    {
+        return EngineError::ResourceExhausted {
+            resource: "checkpoint sort temporary capacity",
+        };
+    }
+    corrupt(error)
+}
+
+/// Concatenate already globally ordered bounded runs without loading all rows.
+pub(crate) fn concatenate(
+    directory: &mut super::super::build::Directory,
+    config: &CheckpointConfig,
+    runs: Vec<Run>,
+) -> Result<Run, EngineError> {
+    let chunk = config.analytics_sort_chunk_bytes();
+    let mut runs = runs.into_iter();
+    let mut current: Option<Reader> = None;
+    emit(directory, config, chunk, || {
+        loop {
+            if let Some(reader) = current.as_mut()
+                && let Some(row) = reader.next()?
+            {
+                return Ok(Some(row));
+            }
+            let Some(run) = runs.next() else {
+                return Ok(None);
+            };
+            current = Some(run.open(chunk)?);
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ipc_spill_is_bounded_and_truncated_runs_are_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .unwrap();
+        let mut directory =
+            super::super::super::build::Directory::reserved(dir.path().join("runs"), permit);
+        std::fs::create_dir(&directory.path).unwrap();
+        let config = CheckpointConfig::default();
+        let expected = (0..100)
+            .map(|i| Row {
+                cluster: vec![i as u8; 128],
+                primary: vec![i as u8; 16],
+                revision: 2,
+                mutation: i,
+                payload_row: i,
+            })
+            .collect::<Vec<_>>();
+        let mut input = expected.clone().into_iter();
+        let run = emit(&mut directory, &config, 1024, || Ok(input.next())).unwrap();
+        let mut reader = run.open(1024).unwrap();
+        let mut actual = Vec::new();
+        while let Some(row) = reader.next().unwrap() {
+            actual.push(row);
+        }
+        assert_eq!(expected, actual);
+        let length = std::fs::metadata(&run.path).unwrap().len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&run.path)
+            .unwrap()
+            .set_len(length / 2)
+            .unwrap();
+        let mut reader = run.open(1024).unwrap();
+        loop {
+            match reader.next() {
+                Err(_) => break,
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("truncation became EOF"),
+            }
+        }
+        let mut constrained = config;
+        constrained.temp_bytes = directory.bytes;
+        assert!(matches!(
+            emit(&mut directory, &constrained, 1024, || Ok(None)),
+            Err(EngineError::ResourceExhausted { .. })
+        ));
+        directory.cleanup().unwrap();
+    }
+}

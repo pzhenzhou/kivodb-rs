@@ -1,0 +1,467 @@
+use std::collections::VecDeque;
+
+use arrow_array::RecordBatch;
+
+use super::*;
+use crate::wal::{
+    AppendError, DecidedRecord, EncodedPut, ExecutionError, OperationResult, OperationStatus,
+    PutPayload, RecordBody,
+};
+
+pub(super) struct Prepared {
+    accepted: Arc<Accepted>,
+    batch: RecordBatch,
+    mutations: Vec<crate::wal::Mutation>,
+    digest: [u8; 32],
+    size_hint: u64,
+    payload: PutPayload,
+    ready: tokio::time::Instant,
+    sample: WriteSample,
+}
+pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch) {
+    tokio::spawn(async move {
+        let service = accepted.table.service.clone();
+        let permit = match service.cpu.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => {
+                accepted.finish(Err(failed()));
+                return;
+            }
+        };
+        let owner = accepted.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            #[cfg(test)]
+            owner.table.hooks.before_prepare(&batch);
+            let mut sample = WriteSample {
+                preparation_queue: owner.accepted.elapsed(),
+                ..WriteSample::default()
+            };
+            let now = Instant::now();
+            let (batch, mutations, digest) = input::prepare(
+                &owner.table.definition,
+                batch,
+                &owner.table.service.config.dynamic,
+            )?;
+            if let Some(format) = &owner.table.history_format {
+                crate::checkpoint::analytics::data::admit_rows(
+                    &owner.table.definition,
+                    &batch,
+                    format,
+                    &owner.table.service.config.analytics_write,
+                    &owner.table.service.config.checkpoint,
+                )?;
+            }
+            sample.validation_digest = now.elapsed();
+            let now = Instant::now();
+            let payload = PutPayload::new(
+                owner.table.definition.identity().clone(),
+                owner.table.definition.schema_version(),
+                owner.operation().as_str().into(),
+                digest,
+                mutations.clone(),
+                batch.clone(),
+                &owner.table.service.config.wal,
+            )
+            .map_err(wal_rejected)?;
+            let size_hint = payload.size_hint().map_err(wal_rejected)?;
+            let cost = input::input_bytes(&batch)
+                .saturating_mul(2)
+                .saturating_add(payload.retained_bytes())
+                .saturating_add(
+                    mutations
+                        .iter()
+                        .map(|m| m.primary_key.capacity() as u64 + 128)
+                        .sum::<u64>(),
+                )
+                .saturating_add(size_hint.saturating_add(20).saturating_mul(3))
+                .saturating_add(4096);
+            owner.tighten(cost)?;
+            let raw_cost = input::input_bytes(&batch)
+                .saturating_add(
+                    mutations
+                        .iter()
+                        .map(|m| m.primary_key.capacity() as u64 + 128)
+                        .sum::<u64>(),
+                )
+                .saturating_add(2048);
+            let (state, scratch) = input::index_cost(
+                &owner.table.definition,
+                &batch,
+                owner.table.service.config.write.index_retained_bytes,
+            )?;
+            let scratch = scratch.saturating_add(raw_cost);
+            let mut lease = owner.lease.lock().unwrap_or_else(|e| e.into_inner());
+            if raw_cost > lease.amount("raw retained") {
+                return Err(input::invalid("raw reservation model bound exceeded"));
+            }
+            lease.resize("raw retained", raw_cost, "prepare")?;
+            if state > lease.amount("Q retained")
+                || scratch > owner.q_workspace.load(Ordering::Acquire)
+            {
+                return Err(input::invalid("Q reservation model bound exceeded"));
+            }
+            lease.resize("Q retained", state, "encoded keys")?;
+            owner.q_workspace.store(scratch, Ordering::Release);
+            drop(lease);
+            sample.ipc = now.elapsed();
+            Ok::<_, EngineError>(Prepared {
+                accepted: owner,
+                batch,
+                mutations,
+                digest,
+                size_hint,
+                payload,
+                ready: tokio::time::Instant::now(),
+                sample,
+            })
+        })
+        .await;
+        match output {
+            Ok(Ok(prepared)) => {
+                let sender = accepted
+                    .table
+                    .gate
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sender
+                    .clone();
+                match sender {
+                    Some(sender) => {
+                        // The service owns this wait. Accepted keeps both the
+                        // slot and byte reservation; the CPU permit was released
+                        // by the completed blocking task. Close drains Accepted
+                        // before closing this sender.
+                        if sender.send(prepared).await.is_err() {
+                            accepted.finish(Err(EngineError::Closed));
+                        }
+                    }
+                    None => accepted.finish(Err(EngineError::Closed)),
+                }
+                #[cfg(test)]
+                accepted
+                    .table
+                    .hooks
+                    .prepared
+                    .fetch_add(1, Ordering::Release);
+            }
+            Ok(Err(e)) => accepted.finish(Err(e)),
+            Err(_) => {
+                service.mark_failed();
+                accepted.finish(Err(failed()));
+            }
+        }
+    });
+}
+struct Decision {
+    selected: Vec<Prepared>,
+    suffix: VecDeque<Prepared>,
+    encoded: Vec<EncodedPut>,
+    publication: RunStore,
+    results: Vec<CommitResult>,
+    sample: WriteSample,
+}
+fn decide(
+    table: &Table,
+    mut candidates: VecDeque<Prepared>,
+    mut publication: RunStore,
+    checkpoint: u64,
+    debt: u64,
+) -> Decision {
+    let retained_budget = table
+        .service
+        .config
+        .write
+        .retained_bytes
+        .saturating_sub(debt);
+    let mut selected = Vec::new();
+    let mut encoded = Vec::new();
+    let mut results = Vec::new();
+    let mut bytes = 0_u64;
+    let mut sample = WriteSample::default();
+    let start = Instant::now();
+    let decided_at = tokio::time::Instant::now();
+    while let Some(p) = candidates.pop_front() {
+        let Some(revision) = publication.ingested.checked_add(1) else {
+            p.accepted.finish(Err(input::invalid("revision exhausted")));
+            continue;
+        };
+        let original = OperationResult {
+            status: OperationStatus::Succeeded,
+            revision,
+            observed_checkpoint: checkpoint,
+            affected_rows: p.mutations.len() as u64,
+        };
+        let envelope = match p.payload.finalize(original.clone()) {
+            Ok(e) => e,
+            Err(e) => {
+                p.accepted.finish(Err(wal_rejected(e)));
+                continue;
+            }
+        };
+        let size = envelope.len();
+        let limit = table.service.config.write.max_group_encoded_bytes;
+        if size > limit || size.saturating_add(16) > i32::MAX as u64 {
+            p.accepted.finish(Err(EngineError::ResourceExhausted {
+                resource: "single encoded record",
+            }));
+            continue;
+        }
+        if bytes.saturating_add(size) > limit
+            || bytes
+                .saturating_add(size)
+                .saturating_add(16 * (selected.len() as u64 + 1))
+                > i32::MAX as u64
+        {
+            candidates.push_front(p);
+            break;
+        }
+        let result = CommitResult {
+            identity: table.definition.identity().clone(),
+            operation: p.accepted.operation().clone(),
+            original: original.clone(),
+        };
+        let record = DecidedRecord {
+            revision,
+            schema_version: table.definition.schema_version(),
+            body: RecordBody::Data {
+                operation_id: p.accepted.operation().as_str().into(),
+                request_digest: p.digest,
+                result: original,
+                mutations: p.mutations.clone(),
+                payload: Some(p.batch.clone()),
+            },
+        };
+        // Persistent roots are staged privately. No fallible construction remains
+        // on the successful WAL-to-I publication path.
+        let mut next = publication.clone();
+        let reservation = {
+            let mut lease = p.accepted.lease.lock().unwrap_or_else(|e| e.into_inner());
+            super::runs::RevisionReservation {
+                raw: Some(lease.take("raw retained")),
+                q: Some(Arc::new(lease.take("Q retained"))),
+                workspace: p.accepted.q_workspace.load(Ordering::Acquire),
+            }
+        };
+        if let Err(e) = next.append_reserved(
+            table.definition.identity(),
+            record,
+            retained_budget,
+            reservation,
+        ) {
+            p.accepted.finish(Err(e));
+            continue;
+        }
+        if table.service.config.backlog.enabled
+            && next.bytes.saturating_sub(publication.bytes)
+                > p.accepted.bytes.load(Ordering::Acquire)
+        {
+            p.accepted.finish(Err(EngineError::Backlog {
+                reason: "prepared record exceeds reserved completion headroom",
+            }));
+            continue;
+        }
+        publication = next;
+        sample.preparation_queue += p.sample.preparation_queue;
+        sample.validation_digest += p.sample.validation_digest;
+        sample.ipc += p.sample.ipc;
+        sample.group_wait += decided_at.saturating_duration_since(p.ready);
+        sample.rows += p.batch.num_rows() as u64;
+        bytes += size;
+        selected.push(p);
+        encoded.push(envelope);
+        results.push(result);
+        if selected.len() == table.service.config.write.max_group_records {
+            break;
+        }
+    }
+    sample.requests = selected.len();
+    sample.encoded_bytes = bytes;
+    sample.finalization = start.elapsed();
+    Decision {
+        selected,
+        suffix: candidates,
+        encoded,
+        publication,
+        results,
+        sample,
+    }
+}
+/// Fixed ready_at deadline. New arrivals never replace this timestamp.
+pub(super) fn deadline(
+    ready: tokio::time::Instant,
+    config: &crate::common::config::WriteConfig,
+) -> tokio::time::Instant {
+    if config.wait_for_batch_on_idle {
+        ready + config.group_delay
+    } else {
+        ready
+    }
+}
+pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Prepared>) {
+    let mut pending = VecDeque::new();
+    loop {
+        if pending.is_empty() {
+            match receiver.recv().await {
+                Some(p) => pending.push_back(p),
+                None => break,
+            }
+        }
+        let collection_started = Instant::now();
+        let until = deadline(
+            pending.front().expect("nonempty queue").ready,
+            &table.service.config.write,
+        );
+        while pending.len() < table.service.config.write.max_group_records {
+            match receiver.try_recv() {
+                Ok(p) => pending.push_back(p),
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    if tokio::time::Instant::now() >= until
+                        || pending.iter().map(|p| p.size_hint).sum::<u64>()
+                            >= table.service.config.write.max_group_encoded_bytes
+                    {
+                        break;
+                    }
+                    tokio::select! {p=receiver.recv()=>match p {Some(p)=>pending.push_back(p),None=>break},_=tokio::time::sleep_until(until)=>break}
+                }
+            }
+        }
+        let batch_wait = if table.service.config.write.wait_for_batch_on_idle {
+            collection_started.elapsed()
+        } else {
+            Duration::ZERO
+        };
+        if table.service.failed.load(Ordering::Acquire) {
+            for p in pending.drain(..) {
+                p.accepted.finish(Err(failed()));
+            }
+            continue;
+        }
+        let (publication, checkpoint, debt) = {
+            let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                p.0.clone(),
+                p.2.view.checkpoint(),
+                super::maintenance::retained_debt(&table, p.0.covered),
+            )
+        };
+        let started = Instant::now();
+        let permit = match table.service.finalizers.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => {
+                table.service.mark_failed();
+                continue;
+            }
+        };
+        let work = std::mem::take(&mut pending);
+        let owner = table.clone();
+        let finalized = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let queue = started.elapsed();
+            let mut d = decide(&owner, work, publication, checkpoint, debt);
+            d.sample.finalize_queue = queue;
+            d
+        })
+        .await;
+        let mut decision = match finalized {
+            Ok(d) => d,
+            Err(_) => {
+                table.service.mark_failed();
+                continue;
+            }
+        };
+        decision.sample.batch_wait = batch_wait;
+        pending = std::mem::take(&mut decision.suffix);
+        if decision.selected.is_empty() {
+            continue;
+        }
+        let first = decision.results[0].original.revision;
+        let last = decision.publication.ingested;
+        let started: Vec<_> = decision
+            .selected
+            .iter()
+            .map(|p| p.accepted.wal_started.clone())
+            .collect();
+        let outcome = match table
+            .service
+            .wal
+            .submit_encoded(decision.encoded, &started)
+            .await
+        {
+            Ok(ticket) => ticket.wait().await,
+            Err(e) => Err(ExecutionError::Append(AppendError::Rejected {
+                source: Box::new(e),
+            })),
+        };
+        match outcome {
+            Ok(receipt)
+                if receipt.receipt.identity == *table.definition.identity()
+                    && receipt.receipt.first_revision == first
+                    && receipt.receipt.last_revision == last
+                    && receipt.receipt.record_count == decision.selected.len()
+                    && receipt.receipt.encoded_bytes == decision.sample.encoded_bytes =>
+            {
+                #[cfg(test)]
+                table.hooks.before_ingest().await;
+                decision.sample.wal = receipt.timings;
+                let now = Instant::now();
+                let old = {
+                    let mut publication =
+                        table.publication.lock().unwrap_or_else(|e| e.into_inner());
+                    let covered = publication.2.view.checkpoint();
+                    let removed = decision.publication.trim(covered);
+                    super::maintenance::remember(&table, &removed);
+                    let old = std::mem::replace(&mut publication.0, decision.publication);
+                    publication.1 = decision.sample;
+                    publication.1.ingestion = now.elapsed();
+                    (old, removed)
+                };
+                drop(old);
+                table.service.scheduler.request(&table);
+                for (p, result) in decision.selected.iter().zip(decision.results) {
+                    p.accepted.finish(Ok(result));
+                }
+            }
+            result => {
+                let error = match result {
+                    Err(ExecutionError::Append(AppendError::Rejected { source })) => {
+                        wal_rejected(*source)
+                    }
+                    Err(ExecutionError::Append(AppendError::OutcomeUnknown { source, .. })) => {
+                        table.service.mark_failed();
+                        EngineError::OutcomeUnknown {
+                            identity: table.definition.identity().clone(),
+                            operation: decision.selected[0].accepted.operation().clone(),
+                            cause: UnknownCause::Wal(Arc::from(source)),
+                        }
+                    }
+                    _ => {
+                        table.service.mark_failed();
+                        EngineError::OutcomeUnknown {
+                            identity: table.definition.identity().clone(),
+                            operation: decision.selected[0].accepted.operation().clone(),
+                            cause: UnknownCause::CompletionLost,
+                        }
+                    }
+                };
+                if matches!(error, EngineError::ComponentFailed { .. }) {
+                    table.service.mark_failed();
+                }
+                for p in &decision.selected {
+                    let error = match &error {
+                        EngineError::OutcomeUnknown {
+                            identity, cause, ..
+                        } => EngineError::OutcomeUnknown {
+                            identity: identity.clone(),
+                            operation: p.accepted.operation().clone(),
+                            cause: cause.clone(),
+                        },
+                        e => e.clone(),
+                    };
+                    p.accepted.finish(Err(error));
+                }
+            }
+        }
+    }
+}

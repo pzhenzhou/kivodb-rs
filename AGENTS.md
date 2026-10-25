@@ -1,5 +1,20 @@
 # KivoDB Rust contributor guidance
 
+## Primary principle: ASD-STE100
+
+[ASD-STE100](https://www.asd-ste100.org/) is the primary principle for collaboration in this repository. Apply it to problem analysis, answers, reviews, and documents. Apply it to English text and to Chinese text. If another style rule conflicts with it, follow ASD-STE100. Do not change a code identifier or an exact technical meaning to follow it.
+
+- Keep the answer inside the scope of the question. Do not add adjacent topics.
+- Write short sentences. Put one main idea in each sentence.
+- Use active voice. Name the component that does the action. In Chinese, write the subject of each sentence; do not omit it.
+- Use one term for one concept. Define each term before you use it. Define unfamiliar abbreviations.
+- Write one instruction in each procedure step.
+- Use simple, direct words and explicit conditions.
+- Keep API names, code identifiers, and technical terms exactly as they are.
+- In problem analysis, state the trigger condition, the consequence, and the evidence for each finding. Keep facts, estimates, and proposals separate.
+
+These are writing principles. Do not claim full STE compliance unless the complete rules and the controlled dictionary have been checked.
+
 ## Working agreement
 
 - Respond in Chinese when the request contains Chinese; otherwise use English. Preserve code identifiers and technical terms.
@@ -8,15 +23,32 @@
 - Read the relevant code and design before changing behavior. Batch independent reads and checks; serialize edits and dependent operations.
 - Finish when the relevant completion conditions and checks pass. Report changes, checks actually performed, and remaining blockers. Do not describe planned capabilities as implemented.
 
-## Project scope and reference implementation
+## Outcome-driven work
 
-KivoDB is a schema-first record store for structured records and events. Typed schemas define primary, partition, and sort keys and declared access paths. An ordered user timeline over a time window is a main workload.
+This section adds to "Working agreement". "Correctness contracts", "Performance decisions", and "Verification workflow" still apply; this section does not repeat them.
 
-This repository is the Rust implementation. The Go reference repository is `/Users/pangzhenzhou/workspace/golang/src/kivodb`. Consult its code and logical tests for existing behavior; do not modify it unless requested. The Rust repository currently starts with a minimal buildable skeleton.
+- State the outcome before the solution: the user-visible result, the constraints, and the acceptance check. When the outcome is measurable, state the target as a number.
+- Treat a proposed implementation as a hypothesis unless the user or a contract requires it. When evidence shows a better path to the same outcome, propose it with that evidence. Do not change the outcome or widen the scope without agreement.
+- Start from primary evidence: source code, a reproducible workload, profiles, traces, counters, and failure logs. Summaries and earlier progress notes are claims to confirm, not evidence.
+- Test a stated cause against the evidence before fixing it. Use the methods of the relevant field, for example queueing analysis, contention profiling, memory accounting, or crash-recovery testing. Make the simplest change that removes the demonstrated cause, not a symptom.
+- Make the outcome checkable before working toward it. The work needs an environment and data that can verify the result. If no executable check exists, build one first: a test, a counter, a reproduction, an evaluator, or a fixture. If a required environment is not available, report the check as not run.
+- Judge results with executable checks. Self-review finds omissions; it does not prove correctness or performance.
+- Match the check to the claim. Functional tests, performance tests, and longevity/stress tests are separate classes. A refactor gate needs functional tests and a basic performance comparison; longevity/stress tests run as a separate task.
+- If the target is not reached, report the measured bottleneck, the attempts and their results, and the next experiment most likely to resolve it.
 
-Read [rust-refactor-plan.md](rust-refactor-plan.md) for migration scope and acceptance criteria. M1 reproduces existing functionality, errors, recovery, CLI, and configuration behavior; M2 separately adds DataFusion SQL reads. Go Query/Exec declarations do not establish implemented SQL behavior. Rust uses independent data directories and object prefixes and does not need byte compatibility with Go storage formats. The Go native module and C ABI are outside the Rust migration scope.
+## Project scope
 
-The source layout below reflects the user's newer decision and supersedes the plan's initial workspace layout. Do not introduce a multi-crate workspace merely to match the older plan.
+KivoDB is a schema-first analytical record store for structured records and events. Typed schemas define primary, partition, and sort keys and declared access paths. The main workload is filtering, grouping, and aggregation over user-declared keys and partition keys. A partition key can contain multiple user-selected fields. Recommend a time dimension where it fits the workload, but do not require one or infer time semantics from a field name.
+
+Analysis with time-range filters is a priority workload. Queries without time filters must still return complete results. User timelines remain a supported scenario with explicit ordering, but do not drive the default physical layout. Public get-by-PK is optional and is not a high-QPS optimization target. Internal exact PK resolution remains necessary for upsert visibility even when public point reads are absent. Logical partition keys do not by themselves imply separate S3 directories or files.
+
+Writes retain ordered batch upsert semantics and batch atomicity. An analytical workload, including an insert-heavy event stream, does not imply append-only semantics or permission to omit duplicate-PK handling. Support performance claims with measured workloads; this positioning does not establish an unmeasured latency or throughput guarantee.
+
+The Rust repository is past the skeleton stage. The write path is implemented: Put admission, the per-history WAL on raft-engine, the I/Q/C watermarks, the in-memory index, full checkpoint publication to S3 through a CURRENT CAS, recovery, Catalog DDL, and DROP retirement. Unit tests, S3 e2e tests, and benchmarks cover it. These parts are not implemented: SQL reads (`Query` and `Exec` return `Unsupported`), the CLI binary (`main` is empty), and the new index format in `index-read-write-design.md`. Treat the code and tests as the source of truth for current behavior.
+
+Use the latest applicable designs and task acceptance criteria. For the index refactor, read [index-read-write-design.md](index-read-write-design.md), [index-read-write-tasks.md](index-read-write-tasks.md), [index-persistence-format.md](docs/index-persistence-format.md), and [kivodb-rs-design-review-plan.md](kivodb-rs-design-review-plan.md). Current code and tests establish implementation status. The retired migration plan is not a reference or prerequisite.
+
+Keep the single-crate source layout below. Do not introduce a multi-crate workspace to match historical designs.
 
 ## Source layout and module boundaries
 
@@ -43,6 +75,10 @@ The source layout below reflects the user's newer decision and supersedes the pl
 
 Rust owns catalog authority, commit history, versions, indexes, resources, and lifecycle. WAL preserves decided batches and original operation results for recovery; normal queries do not read it. Arrow memory holds uncheckpointed state. Immutable Vortex data and related artifacts become authoritative through a complete remote manifest. DataFusion executes over a fixed visible relation and does not own business durability.
 
+JSON is permitted only for control metadata, such as CURRENT, manifest roots, schema definitions, and object descriptors. Persist data and index contents in binary formats. Never place records, index entries, deletion selections, Bloom payloads, or original operation-result records in JSON, including hex or string wrappers. The analytics format uses Vortex for data files and Arrow IPC for COW B+tree pages, with one RecordBatch per page and homogeneous-schema IPC file packs. Reuse library codecs; Kivo owns identity, visibility, publication, and resource protocols. This target contract does not describe existing codecs as migrated.
+
+Prefer existing implementations of basic data structures. Reuse a crate when its contracts fit. Otherwise evaluate attributable source adaptation and upstream algorithms and tests before implementing from scratch. Record the upstream revision, license, required changes, and maintenance responsibility. An encoding library alone does not provide tree algorithms, and a port still requires verification of the changed storage and ownership boundaries.
+
 - Preserve one logical commit sequence per table/history. Preparation and artifact construction may run concurrently without changing commit order.
 - Preserve `C <= Q <= I`. Put success requires durable WAL and complete ingestion publication at `I`; it does not wait for `Q` or `C`. `Q` publishes a complete indexed prefix. `C` requires confirmed remote checkpoint publication and local installation. Local WAL alone does not protect against permanent local-volume loss.
 - Queries pin a coherent ReadView at `Q`. Data in `(Q, I]` cannot participate in candidates or hide base rows. Reads requiring a returned revision first await queryability.
@@ -55,6 +91,7 @@ Rust owns catalog authority, commit history, versions, indexes, resources, and l
 
 ## Rust conventions, ownership, and dependencies
 
+- Follow the Rust coding style in [`.agents/skills/kivodb-rust-style/SKILL.md`](.agents/skills/kivodb-rust-style/SKILL.md). Read it before you write, review, or refactor Rust code. The Google Rust Style Guide is the default; the skill records every deviation, the concurrency rules (correctness, readability, performance, testing), and the procedure to migrate existing code. The contracts in this file take precedence over the skill.
 - Use idiomatic Rust and the toolchain pinned in `rust-toolchain.toml`. Respect `rustfmt.toml`. Do not change global toolchain settings as part of ordinary implementation work.
 - Document public APIs and non-obvious invariants, ownership, and failure semantics. Keep visibility narrow. Prefer `Result` and domain error enums over panic-based business outcomes; avoid unchecked `unwrap`/`expect` on external data or fallible I/O.
 - Keep code comments focused on component purpose, design intent, and lasting contracts. Put milestone labels, implementation progress, and temporary development notes in task or progress documents.
@@ -64,7 +101,7 @@ Rust owns catalog authority, commit history, versions, indexes, resources, and l
 - Use bounded queues and explicit byte budgets where needed; queue slots are not memory limits. Accepted tasks retain their buffers, permits, and completion responsibility until actual completion. Dropping a Future or aborting a blocking task handle is not proof that work stopped.
 - Explicit async close drains and joins owned work. Drop cannot perform an awaited shutdown. Arrow slices, child arrays, and shared buffers retain their resource leases until the last consumer releases them; avoid duplicate accounting of shared buffers.
 - Add dependencies only for current, explained use. Follow the plan's selection criteria, then verify actual compatibility. Prefer upstream public APIs and minimal features; avoid incompatible Arrow/object-store types crossing boundaries.
-- Commit `Cargo.lock`. After dependency changes, review its diff and use `cargo tree -d` and feature inspection when relevant. Do not copy Go dependencies, Go native version pins, or entire upstream dependency lists mechanically.
+- Commit `Cargo.lock`. After dependency changes, review its diff and use `cargo tree -d` and feature inspection when relevant. Do not copy entire upstream dependency lists mechanically.
 
 ## Performance decisions
 
@@ -78,21 +115,21 @@ Apply these rules to affected paths; they do not require a performance project f
 
 ## Verification workflow
 
-- For the minimal skeleton, verify `cargo build --locked` and `cargo fmt --check`; do not add trivial placeholder tests.
-- For later code changes, run focused tests for affected behavior and the relevant build checks. Use `cargo test --locked` and `cargo clippy --locked --all-targets -- -D warnings` when the scope warrants them. Select feature combinations appropriate to the change rather than assuming all features should be enabled.
-- Add meaningful tests for changed behavior, ownership boundaries, failure paths, and contracts. Use logical Go fixtures as references, not old-format golden bytes. Use deterministic clocks and fault injection for timing and persistence protocols where appropriate.
+- For every code change, verify `cargo build --locked` and `cargo fmt --check`. Do not add trivial placeholder tests.
+- For code changes, run focused tests for affected behavior and the relevant build checks. Use `cargo test --locked` and `cargo clippy --locked --all-targets -- -D warnings` when the scope warrants them. Select feature combinations appropriate to the change rather than assuming all features should be enabled.
+- Add meaningful tests for changed behavior, ownership boundaries, failure paths, and contracts. Use deterministic clocks and fault injection for timing and persistence protocols where appropriate.
 - Verify cancellation, accepted-work completion, snapshot retention, crash recovery, and unknown publication outcomes when those paths change. Rust ownership is not proof of protocol correctness; use Miri or model checking only where the affected unsafe or concurrent code warrants it.
-- The Go repository's Make targets, build tags, race detector, and verification skill do not apply to this repository. Do not reference nonexistent Rust tooling as an available check.
+- Do not reference tooling that this repository does not provide as an available check.
 - For prose-only changes, check references, terminology, and contract consistency. Run code checks only when executable examples or affected contracts require them. Report only checks actually run; fix relevant failures rather than masking them with retries or skips.
 
 ## Design references and documentation
 
 All files under `docs/` must use English. This includes headings, tables, diagram labels, and code comments. This rule does not change the response language used in conversation.
 
-Use [ASD-STE100](https://www.asd-ste100.org/) writing principles for these documents. Write short sentences with one main idea. Prefer active voice and name the responsible component. Use one instruction per sentence in procedures. Use the same technical term for the same concept. Define unfamiliar terms and abbreviations. Use simple, direct words and explicit conditions. Preserve API names, code identifiers, and exact technical meanings. Apply these principles as writing guidance; do not claim full STE compliance without checking the complete rules and controlled dictionary.
+Write these documents under the [primary ASD-STE100 principle](#primary-principle-asd-ste100).
 
-Consult the Go reference repository's `docs/write-path-design.md`, `docs/write-path-index-design.md`, `docs/catalog.md`, and `docs/dynamic-value-contract.md` for the corresponding business contracts. Its engineering skeleton includes historical descriptions and is not an implementation inventory. Current code and tests establish existing behavior; the Rust plan establishes intended migration scope. Surface conflicts rather than silently combining incompatible assumptions.
+Current code and tests establish existing behavior; the latest applicable designs and task criteria establish the target contract. Surface conflicts rather than silently combining incompatible assumptions.
 
 Keep durable Rust designs in `docs/`, task notes and verification reports in root `tmp/`, and reusable agent workflows in `.agents/skills/` when needed. Keep AGENTS.md focused on durable shared rules. Write clear conclusions with supporting evidence, distinguish proposals from measured results, and explain the trigger and consequence of correctness findings.
 
-Do not update `rust-refactor-plan.md` merely because implementation work or checks succeeded. It is not a development progress log; edit it when the user requests a plan revision. For complex tasks, record development progress, completed checks, and remaining work in `tmp/<task-name>-progress.md`. Simple tasks do not require a progress file.
+Do not update design documents merely because implementation work or checks succeeded. Keep progress and verification evidence in task records. For complex tasks, record development progress, completed checks, and remaining work in `tmp/<task-name>-progress.md`. Simple tasks do not require a progress file.

@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::time::Duration;
 
@@ -13,17 +14,24 @@ pub const FORMAT_VERSION: u32 = 1;
 ///
 /// Every section has defaults. The default empty S3 bucket must be supplied before
 /// validation succeeds. `env` can only be overridden through `KIVODB_ENV`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct KivoConfig {
     pub format_version: u32,
     #[serde(rename = "env")]
     pub environment: String,
     pub s3: S3Config,
+    pub objects: super::ObjectLimits,
     pub catalog: CatalogConfig,
     pub checkpoint: CheckpointConfig,
+    pub compaction: super::CompactionConfig,
+    pub gc: super::GcConfig,
     pub wal: WalConfig,
     pub write: WriteConfig,
+    pub dynamic: super::DynamicLimits,
+    pub backlog: super::BacklogConfig,
+    pub analytics_write: super::FileWriteConfig,
+    pub analytics_tree: super::TreeBuildConfig,
 }
 
 impl Default for KivoConfig {
@@ -32,10 +40,17 @@ impl Default for KivoConfig {
             format_version: FORMAT_VERSION,
             environment: "dev".into(),
             s3: S3Config::default(),
+            objects: super::ObjectLimits::default(),
             catalog: CatalogConfig::default(),
             checkpoint: CheckpointConfig::default(),
+            compaction: super::CompactionConfig::default(),
+            gc: super::GcConfig::default(),
             wal: WalConfig::default(),
             write: WriteConfig::default(),
+            dynamic: super::DynamicLimits::default(),
+            backlog: super::BacklogConfig::default(),
+            analytics_write: super::FileWriteConfig::default(),
+            analytics_tree: super::TreeBuildConfig::default(),
         }
     }
 }
@@ -121,10 +136,29 @@ impl KivoConfig {
             "KIVODB_ENV must be dev, test, staging, or prod",
         )?;
         self.s3.validate()?;
+        self.objects.validate()?;
         self.catalog.validate()?;
+        ensure(
+            self.objects.max_object_bytes >= 64 << 10
+                && self.catalog.max_snapshot_bytes <= self.objects.max_object_bytes as u64,
+            "objects.max_object_bytes must cover Catalog snapshots and 64 KiB pointers",
+        )?;
         self.checkpoint.validate()?;
+        self.compaction.validate()?;
+        self.gc.validate()?;
         self.wal.validate()?;
         self.write.validate()?;
+        self.backlog.validate()?;
+        self.analytics_write.validate()?;
+        self.analytics_tree.validate()?;
+        self.dynamic.validate()?;
+        super::WalExecutionLimits::derive(&self.wal, &self.write)?;
+        ensure(
+            self.write.max_group_records <= self.wal.max_group_records
+                && self.write.max_group_encoded_bytes <= self.wal.max_group_bytes,
+            "write group limits exceed WAL limits",
+        )?;
+        super::MaintenanceLimits::for_config(self)?;
         ensure(
             self.write.index_workers + self.checkpoint.workers <= 128,
             "write.index_workers and checkpoint.workers exceed the shared maintenance limit",
@@ -140,7 +174,11 @@ fn ensure(valid: bool, message: &str) -> Result<(), ConfigError> {
     }
 }
 
-fn validate_duration(value: Duration, allow_zero: bool, field: &str) -> Result<(), ConfigError> {
+pub(super) fn validate_duration(
+    value: Duration,
+    allow_zero: bool,
+    field: &str,
+) -> Result<(), ConfigError> {
     ensure(
         (allow_zero || !value.is_zero()) && value.as_nanos() <= i64::MAX as u128,
         &format!(
@@ -184,6 +222,10 @@ fn check_shape(
                 | (ValueKind::Boolean(_), ValueKind::Boolean(_)) => true,
                 (ValueKind::Boolean(_), ValueKind::String(text)) => {
                     matches!(text.as_str(), "true" | "false")
+                }
+                (ValueKind::Float(_), ValueKind::Float(number)) => number.is_finite(),
+                (ValueKind::Float(_), ValueKind::String(text)) => {
+                    text.trim() == text && text.parse::<f64>().is_ok_and(f64::is_finite)
                 }
                 (ValueKind::I64(_) | ValueKind::U64(_), ValueKind::I64(number)) => *number >= 0,
                 (ValueKind::I64(_) | ValueKind::U64(_), ValueKind::U64(number)) => {
@@ -323,36 +365,116 @@ pub struct CheckpointConfig {
     #[serde(with = "humantime_serde")]
     pub interval: Duration,
     pub trigger_bytes: u64,
+    /// Minimum delay between completed retry rounds; no execution slot is held.
+    #[serde(with = "humantime_serde")]
+    pub retry_interval: Duration,
+    /// Maximum attempts in one round, not a lifetime failure limit.
+    pub retry_attempts: usize,
+    #[serde(with = "humantime_serde")]
+    pub retry_round_timeout: Duration,
+    #[serde(with = "humantime_serde")]
+    pub retry_backoff_max: Duration,
     pub workers: usize,
     pub directory: String,
     pub memory_bytes: u64,
+    /// Global resident checkpoint budget, retained by prepared installs and readers.
+    pub resident_bytes: u64,
     pub temp_bytes: u64,
     pub max_rows: usize,
     pub rows_per_file: usize,
     pub max_files: usize,
+    pub max_artifacts: usize,
+    pub max_object_bytes: usize,
+    pub max_manifest_bytes: usize,
+    pub max_result_bytes: usize,
+    pub max_result_records: usize,
 }
 
 impl Default for CheckpointConfig {
     fn default() -> Self {
         Self {
             publish: true,
-            base_bloom: true,
+            base_bloom: false,
             interval: Duration::from_secs(60),
             trigger_bytes: 64 << 20,
+            retry_interval: Duration::from_secs(1),
+            retry_attempts: 3,
+            retry_round_timeout: Duration::from_secs(30),
+            retry_backoff_max: Duration::from_secs(30),
             workers: 1,
             directory: "./data/checkpoints".into(),
             memory_bytes: 16 << 20,
+            resident_bytes: 64 << 20,
             temp_bytes: 32 << 20,
             max_rows: 32768,
             rows_per_file: 8192,
             max_files: 4,
+            max_artifacts: 1024,
+            max_object_bytes: 8 << 20,
+            max_manifest_bytes: 4 << 20,
+            max_result_bytes: 8 << 20,
+            max_result_records: 65_536,
         }
     }
 }
 
 impl CheckpointConfig {
+    /// Two decoded merge inputs, output, sorting and IPC scratch share the
+    /// existing checkpoint workspace. Each run batch uses at most one eighth.
+    pub(crate) fn analytics_sort_chunk_bytes(&self) -> u64 {
+        self.memory_bytes.saturating_sub(32 << 10) / 8
+    }
+
+    /// Positive jitter preserves the configured minimum; saturating math caps cost.
+    pub fn retry_delay(&self, failures: u64, entropy: u64) -> Duration {
+        let exponent = failures.saturating_sub(1).min(31) as u32;
+        let base = self
+            .retry_interval
+            .saturating_mul(1u32 << exponent)
+            .min(self.retry_backoff_max);
+        let jitter = base / 4 * (entropy % 101) as u32 / 100;
+        base.saturating_add(jitter).min(self.retry_backoff_max)
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
+        ensure(
+            self.resident_bytes / 2 >= self.memory_bytes && self.resident_bytes <= u32::MAX as u64,
+            "checkpoint resident_bytes must cover two memory_bytes reservations and fit u32",
+        )?;
+        ensure(!self.base_bloom, "checkpoint.base_bloom is unsupported")?;
+        ensure(
+            self.max_artifacts > 0
+                && self.max_artifacts <= 65536
+                && self.max_object_bytes > 0
+                && self.max_object_bytes as u64 <= self.temp_bytes
+                && self.max_manifest_bytes > 0
+                && self.max_manifest_bytes as u64 <= self.memory_bytes
+                && self.max_result_bytes > 0
+                && self.max_result_bytes <= self.max_object_bytes
+                && self.max_result_records > 0
+                && self.max_result_records <= 1 << 24,
+            "invalid checkpoint artifact/result limits",
+        )?;
         validate_duration(self.interval, true, "checkpoint.interval")?;
+        validate_duration(self.retry_interval, false, "checkpoint.retry_interval")?;
+        validate_duration(
+            self.retry_round_timeout,
+            false,
+            "checkpoint.retry_round_timeout",
+        )?;
+        validate_duration(
+            self.retry_backoff_max,
+            false,
+            "checkpoint.retry_backoff_max",
+        )?;
+        ensure(
+            self.retry_interval <= self.retry_backoff_max,
+            "checkpoint retry_interval exceeds retry_backoff_max",
+        )?;
+        ensure(
+            (1..=128).contains(&self.retry_attempts),
+            "checkpoint.retry_attempts per round must be in 1..=128",
+        )?;
         ensure(
             !self.interval.is_zero() || self.trigger_bytes > 0,
             "at least one checkpoint trigger must be enabled",
@@ -385,8 +507,9 @@ impl CheckpointConfig {
 /// Synchronous WAL limits and settings retained for database integration.
 ///
 /// The WAL enforces record/group/mutation/decode limits and `max_open_logs`.
-/// `segment_bytes` sets the backend target file size. Buffer/disk budgets,
-/// watermarks, recycling, and sync concurrency remain integration settings.
+/// `segment_bytes` sets each backend target file size. WalExecutor enforces
+/// buffer reservations and global physical concurrency. Disk quota and recycling
+/// settings remain reserved; optional history watermarks live in BacklogConfig.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WalConfig {
@@ -396,7 +519,7 @@ pub struct WalConfig {
     pub max_group_bytes: u64,
     pub max_group_records: usize,
     pub max_mutations: usize,
-    /// Reserved for integration. The standalone WAL has no shared buffer budget.
+    /// Owned executor buffer reservations. Direct synchronous callers do not share this quota.
     pub max_buffer_bytes: u64,
     /// Per-record decode charge: envelope bytes plus eight bytes per IPC field-node element.
     /// This excludes backend physical recovery buffers and is not a process memory limit.
@@ -407,9 +530,10 @@ pub struct WalConfig {
     pub high_watermark_percent: usize,
     /// Reserved. The standalone WAL disables backend recycling.
     pub recycle_files_per_log: usize,
-    /// Maximum registered table histories, not a file descriptor limit.
+    /// Maximum open history backends, including dropped histories awaiting retirement.
+    /// Retired metadata does not consume this capacity. This is not an FD limit.
     pub max_open_logs: usize,
-    /// Reserved for caller scheduling. The standalone WAL serializes its operations.
+    /// Global executor physical capacity, including one reserved maintenance slot.
     pub sync_concurrency: usize,
 }
 
@@ -422,7 +546,7 @@ impl Default for WalConfig {
             max_group_bytes: 16 << 20,
             max_group_records: 128,
             max_mutations: 65536,
-            max_buffer_bytes: 64 << 20,
+            max_buffer_bytes: 256 << 20,
             max_decode_bytes: 64 << 20,
             max_disk_bytes: 8 << 30,
             high_watermark_percent: 80,
@@ -478,6 +602,8 @@ impl WalConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WriteConfig {
+    /// Batches per second; zero disables admission limiting. Positive values
+    /// must retain a nonzero nanosecond replenishment interval.
     pub max_rps: u64,
     pub maintenance_bytes: u64,
     pub prepare_workers: usize,
@@ -485,8 +611,23 @@ pub struct WriteConfig {
     pub wal_workers: usize,
     pub index_workers: usize,
     pub index_workspace_bytes: u64,
+    /// Per-history retained nodes, including accepted work and old views.
+    pub index_retained_bytes: u64,
+    pub index_retained_global_bytes: u64,
+    /// Independent survivor state and root reserve. Old pins retain this lease.
+    pub index_handoff_bytes: u64,
+    pub index_handoff_pool_bytes: u64,
+    pub index_max_revisions: usize,
+    pub index_max_input_bytes: u64,
+    #[serde(with = "humantime_serde")]
+    pub index_cpu_budget: Duration,
     pub queue_capacity: usize,
     pub pending_capacity: usize,
+    pub max_group_records: usize,
+    pub max_group_encoded_bytes: u64,
+    pub wait_for_batch_on_idle: bool,
+    pub accepted_bytes: u64,
+    pub retained_bytes: u64,
     #[serde(with = "humantime_serde")]
     pub group_delay: Duration,
 }
@@ -500,16 +641,53 @@ impl Default for WriteConfig {
             commit_workers: 2,
             wal_workers: 2,
             index_workers: 1,
-            index_workspace_bytes: 64 << 10,
+            index_workspace_bytes: 64 << 20,
+            index_retained_bytes: 1 << 30,
+            index_retained_global_bytes: 2 << 30,
+            index_handoff_bytes: (1 << 30) + (64 << 10),
+            index_handoff_pool_bytes: (4 << 30) + (128 << 10),
+            index_max_revisions: 64,
+            index_max_input_bytes: 4 << 20,
+            index_cpu_budget: Duration::from_millis(5),
             queue_capacity: 1024,
             pending_capacity: 128,
+            max_group_records: 64,
+            max_group_encoded_bytes: 16 << 20,
+            wait_for_batch_on_idle: false,
+            accepted_bytes: 256 << 20,
+            retained_bytes: 512 << 20,
             group_delay: Duration::from_micros(200),
         }
     }
 }
 
 impl WriteConfig {
+    /// Derive the batch rate before constructing a limiter. Zero disables it.
+    pub fn batch_rate(&self) -> Result<Option<NonZeroU32>, ConfigError> {
+        ensure(
+            self.max_rps <= 1_000_000_000,
+            "write.max_rps must be zero (disabled) or in 1..=1000000000",
+        )?;
+        let rate = u32::try_from(self.max_rps)
+            .map_err(|_| ConfigError::Message("write.max_rps does not fit u32".into()))?;
+        Ok(NonZeroU32::new(rate))
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
+        super::validate_analytics_handoff(
+            self.index_retained_bytes,
+            64 << 10,
+            self.index_handoff_bytes,
+        )?;
+        ensure(
+            self.index_retained_global_bytes >= self.index_retained_bytes
+                && self
+                    .index_retained_global_bytes
+                    .checked_add(self.index_handoff_bytes)
+                    .is_some_and(|required| self.index_handoff_pool_bytes >= required),
+            "index retained and handoff pools must cover one history",
+        )?;
+        self.batch_rate()?;
         for (name, workers) in [
             ("prepare_workers", self.prepare_workers),
             ("commit_workers", self.commit_workers),
@@ -532,6 +710,22 @@ impl WriteConfig {
                 && self.index_workspace_bytes <= self.maintenance_bytes / self.index_workers as u64,
             "write.index_workspace_bytes must be >= 4096 and fit the shared maintenance budget for every index worker",
         )?;
+        ensure(
+            self.max_group_records > 0
+                && self.max_group_records <= 1 << 20
+                && self.max_group_encoded_bytes > 0
+                && self.max_group_encoded_bytes < i32::MAX as u64
+                && self.accepted_bytes > 0
+                && self.retained_bytes > 0,
+            "invalid write group or byte limits",
+        )?;
+        ensure(
+            self.index_max_revisions > 0
+                && self.index_max_revisions <= 1 << 20
+                && self.index_max_input_bytes > 0,
+            "invalid index turn limits",
+        )?;
+        validate_duration(self.index_cpu_budget, false, "write.index_cpu_budget")?;
         validate_duration(self.group_delay, true, "write.group_delay")
     }
 }
@@ -597,6 +791,8 @@ mod tests {
                 ("KIVODB_S3__FORCE_PATH_STYLE", "true"),
                 ("KIVODB_CHECKPOINT__INTERVAL", "2m"),
                 ("KIVODB_WRITE__MAX_RPS", "23"),
+                ("KIVODB_DYNAMIC__MAX_NODES", "4096"),
+                ("KIVODB_COMPACTION__MIN_READ_GAIN", "0.125"),
                 ("KIVODB_ENV", "prod"),
                 ("KIVODB_WAL__DIR", "/persistent/wal"),
                 ("UNRELATED", "ignored"),
@@ -609,6 +805,8 @@ mod tests {
         assert_eq!(merged.checkpoint.interval, Duration::from_secs(120));
         assert_eq!(merged.checkpoint.workers, 2);
         assert_eq!(merged.write.max_rps, 23);
+        assert_eq!(merged.dynamic.max_nodes, 4096);
+        assert_eq!(merged.compaction.min_read_gain, 0.125);
         assert_eq!(
             merged.write.prepare_workers,
             WriteConfig::default().prepare_workers
@@ -641,5 +839,38 @@ mod tests {
             .to_string()
             .contains("explicit wal.dir")
         );
+    }
+
+    #[test]
+    fn write_rate_range_is_checked_before_quota_construction() {
+        for rate in [0, 1, 1_000_000_000] {
+            assert!(
+                WriteConfig {
+                    max_rps: rate,
+                    ..WriteConfig::default()
+                }
+                .validate()
+                .is_ok()
+            );
+        }
+        for rate in [1_000_000_001, u32::MAX as u64, u64::MAX] {
+            assert!(
+                WriteConfig {
+                    max_rps: rate,
+                    ..WriteConfig::default()
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        let config = KivoConfig::load_with_environment(
+            None,
+            env(&[
+                ("KIVODB_S3__BUCKET", "test"),
+                ("KIVODB_WRITE__MAX_RPS", "1000000001"),
+            ]),
+        )
+        .unwrap_err();
+        assert!(config.to_string().contains("write.max_rps"));
     }
 }

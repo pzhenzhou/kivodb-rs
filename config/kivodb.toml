@@ -23,16 +23,25 @@ restore_concurrency = 4
 
 [checkpoint]
 publish = true
-base_bloom = true
+base_bloom = false
 interval = "1m"
 trigger_bytes = 67108864
+retry_interval = "1s"
+retry_attempts = 3
 workers = 1
 directory = "./data/checkpoints"
 memory_bytes = 16777216
+# Global ownership budget for installed/prepared bases and retained ReadViews.
+resident_bytes = 67108864
 temp_bytes = 33554432
 max_rows = 32768
 rows_per_file = 8192
 max_files = 4
+max_artifacts = 1024
+max_object_bytes = 8388608
+max_manifest_bytes = 4194304
+max_result_bytes = 8388608
+max_result_records = 65536
 
 [wal]
 dir = "./data/wal"
@@ -41,7 +50,8 @@ max_record_bytes = 8388608
 max_group_bytes = 16777216
 max_group_records = 128
 max_mutations = 65536
-max_buffer_bytes = 67108864
+# Conservative executor reservations for retained input and encoding/framing.
+max_buffer_bytes = 268435456
 max_decode_bytes = 67108864
 max_disk_bytes = 8589934592
 high_watermark_percent = 80
@@ -56,7 +66,88 @@ prepare_workers = 2
 commit_workers = 2
 wal_workers = 2
 index_workers = 1
-index_workspace_bytes = 65536
+index_workspace_bytes = 67108864
+index_max_revisions = 64
+index_max_input_bytes = 4194304
+index_cpu_budget = "5ms"
 queue_capacity = 1024
 pending_capacity = 128
+max_group_records = 64
+max_group_encoded_bytes = 16777216
+wait_for_batch_on_idle = false
+accepted_bytes = 268435456
+retained_bytes = 536870912
 group_delay = "200us"
+
+# Logical backlog hysteresis is independent of max_rps. Size it for the workload.
+# This is not an RSS limit or a hard WAL disk quota.
+[backlog]
+enabled = false
+high_bytes = 67108864
+low_bytes = 33554432
+pending_bytes = 268435456
+retained_high_bytes = 67108864
+retained_low_bytes = 33554432
+wal_high_bytes = 0
+wal_low_bytes = 0
+
+# Compaction defaults. CP-D-03 kept every default except commit_window_target;
+# evidence and trade-offs are recorded in compaction-design.md section 10.
+[compaction]
+# Enable physical maintenance after its readers are bound.
+enabled = false
+# Maximum concurrent compaction jobs.
+workers = 1
+# Maximum input files per job (2 to 8).
+max_inputs = 8
+# Artifact construction limit; publication also checks input/output counts.
+max_output_files = 1024
+# Maximum input data bytes per job.
+input_bytes = 1073741824
+# Workspace bytes per worker.
+memory_bytes = 67108864
+# Temporary bytes per worker.
+temp_bytes = 2147483648
+# Maximum rows per output file, independent of flush.
+target_rows = 16384
+# Output bytes; must be at most 90 percent of encoder hard capacity.
+target_bytes = 16777216
+# Maximum input size must not exceed total size divided by this value.
+merge_base = 2
+# Normal overlap threshold; does not authorize rewriting by itself.
+fan_in = 4
+# Minimum weighted reduction in candidate files per reference query.
+min_read_gain = 0.01
+# Maximum reference ranges, including narrow, wide and full ranges.
+reference_ranges = 32
+# Maximum boundaries evaluated in a selection round.
+max_boundaries = 4096
+# History-wide time without a base-changing flush before quiet evaluation.
+quiet_after = "5m"
+# Quiet overlap threshold; other acceptance rules still apply.
+quiet_fan_in = 2
+# Maximum catalog bytes per history.
+catalog_bytes = 16777216
+# Maximum retained no-benefit records per history.
+no_benefit_entries = 65536
+# Maximum no-benefit state bytes per history.
+no_benefit_bytes = 16777216
+# Finite capacity-failure attempts for a candidate.
+max_attempts = 3
+# Minimum adaptive input budget; must fit input_bytes.
+min_budget_bytes = 1048576
+# Rolling I/O budget including abandoned work.
+io_budget_bytes_per_window = 2147483648
+# Rolling I/O accounting window.
+io_budget_window = "1m"
+# Commit feedback target, not a hard latency guarantee. A commit above it halves
+# the next job budget. Measured on the SeaweedFS fixture: compaction commits took
+# 0.2-0.8 s, and up to 3.0 s with concurrent Puts and flushes; 100 ms collapsed
+# the budget. 5 s is above every measured commit (CP-D-03).
+commit_window_target = "5s"
+# Fanout at which enabled maintenance reports a health warning.
+warn_fanout = 16
+# Minimum deleted-row percentage for a single-file purge.
+deleted_percent = 30
+# Interval between candidate checks.
+interval = "1m"

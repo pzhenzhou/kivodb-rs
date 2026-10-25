@@ -50,6 +50,7 @@ rustc-ice-*.txt
 # Logs & Traces
 src/log/
 log/
+!src/common/log/
 *.log
 .trace
 dhat-heap.json

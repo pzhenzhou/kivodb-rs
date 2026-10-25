@@ -12,22 +12,52 @@ path = "src/engine/lib.rs"
 name = "kivodb"
 path = "src/cmd/main.rs"
 
+[[bench]]
+name = "wal_prepare"
+path = "test/bench/wal_prepare.rs"
+harness = false
+
 [dependencies]
+object_store_client = { package = "object_store", version = "=0.13.1", default-features = false, features = ["aws", "tls-webpki-roots"] }
+bytes = "1"
+log = { version = "=0.4.34", features = ["kv"] }
+getrandom = "=0.4.3"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+uuid = { version = "=1.28.0", default-features = false, features = ["v4"] }
+arrow-buffer = { version = "=59.3.0", default-features = false }
+arrow-data = { version = "=59.3.0", default-features = false }
 arrow-array = { version = "=59.3.0", default-features = false }
-arrow-schema = { version = "=59.3.0", default-features = false }
+arrow-schema = { version = "=59.3.0", default-features = false, features = ["serde"] }
+arrow-select = { version = "=59.3.0", default-features = false }
+arrow-cast = { version = "=59.3.0", default-features = false }
 arrow-ipc = { version = "=59.3.0", default-features = false }
 crc32c = "0.6"
 protobuf = "=2.28.0"
 raft-engine = { version = "=0.4.2", default-features = false }
 config = { version = "0.15", default-features = false, features = ["toml"] }
 humantime-serde = "1"
+governor = { version = "=0.10.4", default-features = false, features = ["std"] }
+imbl = { version = "=7.0.0", default-features = false }
+roaring = { version = "=0.11.5", default-features = false, features = ["std"] }
+fastbloom = { version = "=0.17.0", default-features = false, features = ["std"] }
+parquet-variant = { version = "=59.3.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+quick-xml = { version = "=0.38.4", features = ["serialize"] }
+serde_json = { version = "1", features = ["unbounded_depth"] }
+sha2 = { version = "=0.10.9", default-features = false }
 thiserror = "2"
+tokio = { version = "=1.53.2", default-features = false, features = ["rt-multi-thread", "sync", "time", "net", "macros"] }
 url = "2"
+vortex = { version = "=0.88.0", default-features = false, features = ["files", "parquet-variant", "tokio"] }
 
 [build-dependencies]
 protobuf-codegen-pure = "=2.28.0"
 
 [dev-dependencies]
+libc = "=0.2.190"
+tokio = { version = "=1.53.2", default-features = false, features = ["test-util"] }
 tempfile = "3"
+
+[[test]]
+name = "s3_catalog"
+path = "test/e2e/s3_catalog.rs"

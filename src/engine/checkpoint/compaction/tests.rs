@@ -1,0 +1,535 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+use super::catalog::{Catalog, Entry, Generation};
+use super::fanout::{self, Bounds};
+use super::plan::{self, Reason, Rejection};
+use super::select;
+use crate::api::LogIdentity;
+use crate::common::config::CompactionConfig;
+use crate::storage::analytics::{
+    DataFileRef, FileState, ObjectKind, ObjectRef, SelectionMode, SelectionRoot,
+};
+
+pub(crate) fn entry(
+    id: &str,
+    min: u64,
+    max: u64,
+    rows: u64,
+    deleted: u64,
+    bytes: u64,
+) -> Arc<Entry> {
+    let object = |kind| {
+        Arc::new(
+            ObjectRef::new(
+                format!("rust-analytics-1/{id}/{kind:?}"),
+                "v1".into(),
+                bytes.max(1),
+                [1; 32],
+                kind,
+            )
+            .unwrap(),
+        )
+    };
+    let data = Arc::new(
+        DataFileRef::new(
+            id.into(),
+            object(ObjectKind::Data),
+            rows,
+            [0; 32],
+            1,
+            [0; 32],
+            min.to_be_bytes().to_vec(),
+            max.to_be_bytes().to_vec(),
+            object(ObjectKind::Integrity),
+            object(ObjectKind::FileMetadata),
+            64,
+        )
+        .unwrap(),
+    );
+    // Partial selections have a stable page identity; the ordinal content is
+    // supplied separately by model/stream fixtures.
+    let mode = if deleted == 0 {
+        SelectionMode::None
+    } else if deleted == rows {
+        SelectionMode::All
+    } else {
+        let pack_object = object(ObjectKind::DirectoryPack);
+        let pack = Arc::new(
+            crate::storage::analytics::PackRef::new(
+                pack_object,
+                crate::storage::analytics::ByteRange::new(1, 1, bytes.max(2)).unwrap(),
+                [0; 32],
+            )
+            .unwrap(),
+        );
+        SelectionMode::Paged(Arc::new(
+            crate::storage::analytics::PageRef::new(
+                pack,
+                crate::storage::analytics::ByteRange::new(0, 1, bytes.max(2)).unwrap(),
+                [0; 32],
+                [0; 32],
+                64,
+                1,
+                crate::storage::analytics::SubtreeSummary::Count(1),
+            )
+            .unwrap(),
+        ))
+    };
+    let deleted = Arc::new(
+        SelectionRoot::new("t".into(), "h".into(), id.into(), rows, deleted, mode).unwrap(),
+    );
+    Entry::new(FileState::new("t", "h", data, deleted).unwrap(), None).unwrap()
+}
+pub(crate) fn catalog(files: &[Arc<Entry>]) -> Catalog {
+    let mut catalog = Catalog::empty(
+        LogIdentity {
+            table_id: "t".into(),
+            history_epoch: "h".into(),
+        },
+        Generation(1),
+        None,
+    );
+    for file in files {
+        catalog.insert(file.state.clone(), u64::MAX).unwrap();
+    }
+    catalog
+}
+pub(crate) fn config(rows: usize) -> CompactionConfig {
+    CompactionConfig {
+        target_rows: rows,
+        target_bytes: 10000,
+        ..Default::default()
+    }
+}
+pub(crate) fn choose(files: &[Arc<Entry>], config: &CompactionConfig) -> select::Selection {
+    select::choose(
+        &catalog(files),
+        config,
+        config.fan_in,
+        false,
+        u64::MAX,
+        Instant::now() + Duration::from_secs(10),
+        |_| false,
+    )
+    .unwrap()
+}
+
+#[test]
+fn fanout_scan_has_closed_endpoints_and_preserves_total_weight() {
+    let files = vec![
+        entry("f5", 1, 22, 4, 0, 100),
+        entry("f7", 2, 12, 4, 0, 100),
+        entry("f1", 3, 20, 4, 0, 100),
+        entry("f3", 5, 27, 4, 0, 100),
+    ];
+    let scan = fanout::scan(&files, 100).unwrap();
+    let intervals: Vec<_> = scan.iter().filter(|s| !s.point).map(|s| s.fanout).collect();
+    assert_eq!(intervals, vec![1, 2, 3, 4, 3, 2, 1]);
+    assert_eq!(
+        scan.iter()
+            .find(|s| s.point && s.bounds.min == 12u64.to_be_bytes())
+            .unwrap()
+            .fanout,
+        4
+    );
+    assert!((scan.iter().map(|s| s.weight).sum::<f64>() - 16.0).abs() < 1e-9);
+    let point = entry("point", 2, 2, 1, 0, 100);
+    let touching = entry("touch", 2, 3, 1, 0, 100);
+    assert_eq!(fanout::scan(&[point, touching], 10).unwrap()[0].fanout, 2);
+}
+
+#[test]
+fn protected_open_gaps_ignore_deleted_files_and_endpoint_contact() {
+    let a = entry("a", 1, 100, 100, 0, 1000);
+    let c = entry("c", 201, 300, 100, 0, 1000);
+    for (min, max, deleted, protected) in [
+        (90, 150, 0, true),
+        (100, 100, 0, false),
+        (201, 201, 0, false),
+        (90, 150, 1, false),
+    ] {
+        let n = entry("n", min, max, 1, deleted, 100);
+        assert_eq!(
+            !fanout::gaps(&[a.clone(), c.clone()], &[a.clone(), n, c.clone()]).is_empty(),
+            protected
+        );
+    }
+    let dead = entry("dead", 0, 400, 100, 100, 1000);
+    let n = entry("n", 90, 150, 1, 0, 100);
+    assert_eq!(
+        fanout::gaps(&[a.clone(), dead.clone(), c.clone()], &[a, n, c, dead]).len(),
+        1
+    );
+}
+
+#[test]
+fn full_files_and_unbalanced_inputs_have_no_open_files_candidate() {
+    let files: Vec<_> = (0..8)
+        .map(|i| entry(&format!("f{i}"), i * 10, i * 10 + 9, 8, 0, 100))
+        .collect();
+    assert!(choose(&files, &config(8)).candidate.is_none());
+    let large = entry("large", 0, 1000, 1000, 0, 1000);
+    let small = entry("small", 2, 3, 2, 0, 2);
+    let files = [large, small];
+    assert!(!plan::balanced(&files, 2));
+    for threshold in [4, 2] {
+        assert!(
+            select::evaluate(
+                files.to_vec(),
+                &files,
+                &config(8192),
+                threshold,
+                false,
+                &select::references(&files, 32)
+            )
+            .unwrap()
+            .candidate()
+            .is_none()
+        );
+    }
+}
+
+/// The commit moves every live input row. Selection admits only input sets
+/// whose live rows fit the moved-row bound of the current adaptive budget;
+/// a larger set would build and upload, then stop before CAS.
+#[test]
+fn moved_row_bound_rejects_larger_input_sets() {
+    let files = vec![
+        entry("a", 1, 30, 10, 0, 100),
+        entry("b", 2, 29, 10, 0, 100),
+        entry("c", 3, 28, 10, 0, 100),
+    ];
+    let settings = config(30);
+    let select = |moved_rows| {
+        select::choose(
+            &catalog(&files),
+            &settings,
+            settings.fan_in,
+            false,
+            moved_rows,
+            Instant::now() + Duration::from_secs(10),
+            |_| false,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        select(u64::MAX).candidate.expect("unbounded").inputs.len(),
+        3
+    );
+    let bounded = select(19);
+    assert!(bounded.candidate.is_none());
+    assert!(bounded.rejections.count(Rejection::MovedRows) > 0);
+    let pair = select(20).candidate.expect("a two-file set fits");
+    assert_eq!(pair.inputs.iter().map(|file| file.live()).sum::<u64>(), 20);
+}
+
+#[test]
+fn estimator_respects_rows_bytes_and_crossable_gaps() {
+    let files = [
+        entry("a", 1, 100, 100, 0, 100),
+        entry("b", 201, 300, 100, 0, 100),
+    ];
+    assert_eq!(plan::estimate(&files, &[], &config(200)).unwrap().len(), 1);
+    let files: Vec<_> = (0..4)
+        .map(|i| entry(&format!("b{i}"), i * 10, i * 10 + 9, 2, 0, 8500))
+        .collect();
+    assert_eq!(plan::estimate(&files, &[], &config(100)).unwrap().len(), 4);
+    let files = [
+        entry("a", 0, 8191, 8192, 0, 8192),
+        entry("b", 8192, 8291, 100, 0, 100),
+        entry("c", 8292, 16483, 8192, 0, 8192),
+    ];
+    let mut settings = config(8192);
+    settings.target_bytes = 100000;
+    assert_eq!(plan::estimate(&files, &[], &settings).unwrap().len(), 3);
+    settings.target_rows = 8242;
+    assert_eq!(plan::estimate(&files, &[], &settings).unwrap().len(), 2);
+    settings.target_bytes = 8000;
+    assert_eq!(plan::estimate(&files, &[], &settings).unwrap().len(), 3);
+}
+
+pub(crate) fn example() -> Vec<Arc<Entry>> {
+    [
+        ("f1", 3, 20, 4, 2),
+        ("f2", 25, 50, 4, 0),
+        ("f3", 5, 27, 4, 0),
+        ("f4", 33, 60, 4, 0),
+        ("f5", 1, 22, 4, 0),
+        ("f6", 29, 55, 4, 0),
+        ("f7", 2, 12, 4, 0),
+        ("f8", 57, 58, 2, 0),
+    ]
+    .into_iter()
+    .map(|(id, min, max, rows, dead)| entry(id, min, max, rows, dead, rows * 100))
+    .collect()
+}
+
+#[test]
+fn gap_queries_charge_new_output_envelopes() {
+    let inputs = vec![
+        Bounds {
+            min: vec![1],
+            max: vec![100],
+        },
+        Bounds {
+            min: vec![201],
+            max: vec![255],
+        },
+    ];
+    let outputs = vec![Bounds {
+        min: vec![1],
+        max: vec![255],
+    }];
+    let refs = vec![plan::ReferenceRange {
+        bounds: Bounds {
+            min: vec![120],
+            max: vec![150],
+        },
+        weight: 1.0,
+        open: false,
+    }];
+    assert_eq!(plan::gain(&inputs, &outputs, &refs), -1.0);
+}
+
+#[test]
+fn nine_outputs_are_rejected_and_purge_cannot_expand_file_count() {
+    let inputs: Vec<_> = (0..4)
+        .map(|i| entry(&format!("s{i}"), 1 + i, 37 + i, 10, 0, 100))
+        .collect();
+    let mut files = inputs.clone();
+    for (i, (min, max)) in [(5, 8), (13, 16), (21, 24), (29, 32)]
+        .into_iter()
+        .enumerate()
+    {
+        files.push(entry(&format!("n{i}"), min, max, 2, 0, 20));
+    }
+    let settings = config(100);
+    let refs = select::references(&files, 32);
+    assert!(
+        select::evaluate(inputs.clone(), &files, &settings, 4, true, &refs)
+            .unwrap()
+            .candidate()
+            .is_none()
+    );
+    let candidate = select::evaluate(inputs, &files, &settings, 4, false, &refs)
+        .unwrap()
+        .candidate()
+        .unwrap();
+    assert_eq!(candidate.reason, Reason::OpenFiles);
+    let file = entry("purge", 1, 100, 100, 50, 1000);
+    let files = [file];
+    assert!(choose(&files, &config(10)).candidate.is_none());
+    assert!(choose(&files, &config(10)).capacity_conflict);
+    assert!(choose(&files, &config(50)).candidate.is_some());
+}
+
+#[test]
+fn layout_fingerprint_tracks_neighbors_but_ignores_unrelated_generations() {
+    let files = vec![
+        entry("a", 1, 2, 2, 0, 200),
+        entry("b", 5, 6, 2, 0, 200),
+        entry("next", 10, 11, 2, 0, 200),
+        entry("far", 100, 101, 2, 0, 200),
+    ];
+    let candidate = select::evaluate(
+        files[..2].to_vec(),
+        &files,
+        &config(8),
+        4,
+        false,
+        &select::references(&files, 32),
+    )
+    .unwrap()
+    .candidate()
+    .unwrap();
+    let mut appended = files.clone();
+    appended.push(entry("farther", 200, 201, 2, 0, 200));
+    assert!(candidate.identity.matches_layout(&appended));
+    appended.push(entry("near", 7, 8, 2, 0, 200));
+    assert!(!candidate.identity.matches_layout(&appended));
+    let mut inside = files.clone();
+    inside.push(entry("gap", 3, 4, 2, 0, 200));
+    assert!(!candidate.identity.matches_layout(&inside));
+}
+
+#[test]
+fn metadata_overlap_is_not_live_progress_evidence() {
+    let files = vec![entry("a", 1, 10, 2, 0, 200), entry("b", 2, 9, 2, 0, 200)];
+    let settings = config(8);
+    let candidate = select::evaluate(
+        files.clone(),
+        &files,
+        &settings,
+        2,
+        false,
+        &select::references(&files, 32),
+    )
+    .unwrap()
+    .candidate()
+    .unwrap();
+    let outputs = vec![
+        Bounds {
+            min: 1u64.to_be_bytes().to_vec(),
+            max: 2u64.to_be_bytes().to_vec(),
+        },
+        Bounds {
+            min: 9u64.to_be_bytes().to_vec(),
+            max: 10u64.to_be_bytes().to_vec(),
+        },
+    ];
+    assert!(
+        candidate
+            .verify(&outputs, &[2, 2], None, &settings)
+            .is_err()
+    );
+}
+
+fn phi(files: &[(Vec<u64>, Vec<u64>)]) -> (usize, usize, usize) {
+    let dead = files.iter().map(|(all, live)| all.len() - live.len()).sum();
+    let mut overlap = 0;
+    for (_, live) in files {
+        for key in live {
+            overlap += files
+                .iter()
+                .filter(|(all, live)| {
+                    !live.is_empty() && all.first().unwrap() <= key && key <= all.last().unwrap()
+                })
+                .count();
+        }
+    }
+    (dead, files.len(), overlap)
+}
+
+#[test]
+fn exhaustive_small_rewrites_strictly_reduce_potential() {
+    let settings = config(2);
+    let mut accepted = 0;
+    // Each key has one live owner at most; the other file may retain a dead copy.
+    for state in 0usize..729 {
+        let mut number = state;
+        let mut rows = vec![(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
+        let mut valid = true;
+        for key in 1..=3 {
+            let code = number % 9;
+            number /= 9;
+            let kinds = [code % 3, code / 3];
+            if kinds == [2, 2] {
+                valid = false;
+                break;
+            }
+            for (index, kind) in kinds.into_iter().enumerate() {
+                if kind > 0 {
+                    rows[index].0.push(key);
+                }
+                if kind == 2 {
+                    rows[index].1.push(key);
+                }
+            }
+        }
+        if !valid || rows.iter().any(|(all, _)| all.is_empty()) {
+            continue;
+        }
+        let files: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(index, (all, live))| {
+                entry(
+                    &format!("f{index}"),
+                    all[0],
+                    *all.last().unwrap(),
+                    all.len() as u64,
+                    (all.len() - live.len()) as u64,
+                    all.len() as u64 * 100,
+                )
+            })
+            .collect();
+        for indexes in [vec![0], vec![1], vec![0, 1]] {
+            let inputs: Vec<_> = indexes.iter().map(|index| files[*index].clone()).collect();
+            let Some(candidate) = select::evaluate(
+                inputs,
+                &files,
+                &settings,
+                2,
+                false,
+                &select::references(&files, 32),
+            )
+            .unwrap()
+            .candidate() else {
+                continue;
+            };
+            let mut merged: Vec<_> = indexes
+                .iter()
+                .flat_map(|index| rows[*index].1.iter().map(move |key| (*key, *index)))
+                .collect();
+            merged.sort();
+            let mut outputs: Vec<Vec<u64>> = Vec::new();
+            for (key, _) in &merged {
+                let cut = candidate
+                    .cuts
+                    .partition_point(|cut| cut.as_slice() <= key.to_be_bytes().as_slice());
+                let new = outputs.last().is_none_or(|last| {
+                    last.len() == settings.target_rows
+                        || candidate.cuts.partition_point(|c| {
+                            c.as_slice() <= last.last().unwrap().to_be_bytes().as_slice()
+                        }) != cut
+                });
+                if new {
+                    outputs.push(Vec::new());
+                }
+                outputs.last_mut().unwrap().push(*key);
+            }
+            let bounds: Vec<_> = outputs
+                .iter()
+                .map(|keys| Bounds {
+                    min: keys[0].to_be_bytes().to_vec(),
+                    max: keys.last().unwrap().to_be_bytes().to_vec(),
+                })
+                .collect();
+            let overlap = merged
+                .iter()
+                .find(|(key, _)| {
+                    candidate
+                        .inputs
+                        .iter()
+                        .filter(|f| {
+                            f.live() > 0
+                                && f.bounds().0 <= key.to_be_bytes().as_slice()
+                                && key.to_be_bytes().as_slice() <= f.bounds().1
+                        })
+                        .count()
+                        > 1
+                })
+                .map(|(key, index)| plan::LiveWitness {
+                    cluster: key.to_be_bytes().to_vec(),
+                    file: files[*index].key.clone(),
+                    ordinal: rows[*index].0.iter().position(|k| k == key).unwrap() as u64,
+                });
+            let moved: Vec<_> = indexes.iter().map(|i| rows[*i].1.len() as u64).collect();
+            if candidate
+                .verify(&bounds, &moved, overlap, &settings)
+                .is_ok()
+            {
+                let mut after: Vec<_> = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !indexes.contains(i))
+                    .map(|(_, r)| r.clone())
+                    .collect();
+                after.extend(outputs.iter().map(|keys| (keys.clone(), keys.clone())));
+                assert!(
+                    phi(&after) < phi(&rows),
+                    "state={state}, inputs={indexes:?}"
+                );
+                assert!(after.len() <= rows.len());
+                accepted += 1;
+            }
+        }
+    }
+    assert!(
+        accepted > 100,
+        "the matrix must exercise successful rewrites"
+    );
+}

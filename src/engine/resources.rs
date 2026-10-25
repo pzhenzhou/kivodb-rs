@@ -1,0 +1,446 @@
+//! One reservation ledger for service and history resource dimensions.
+//! A lease releases capacity only when its last actual owner releases it.
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::api::{EngineError, LogIdentity, ResourceRejection};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Key {
+    pub dimension: &'static str,
+    pub history: Option<LogIdentity>,
+}
+#[derive(Clone, Debug)]
+pub(crate) struct Claim {
+    pub key: Key,
+    pub amount: u64,
+    pub limit: u64,
+}
+impl Claim {
+    pub fn history(
+        dimension: &'static str,
+        history: &LogIdentity,
+        amount: u64,
+        limit: u64,
+    ) -> Self {
+        Self {
+            key: Key {
+                dimension,
+                history: Some(history.clone()),
+            },
+            amount,
+            limit,
+        }
+    }
+
+    pub fn global(dimension: &'static str, amount: u64, limit: u64) -> Self {
+        Self {
+            key: Key {
+                dimension,
+                history: None,
+            },
+            amount,
+            limit,
+        }
+    }
+}
+#[derive(Default, Debug)]
+pub(crate) struct Ledger {
+    state: Mutex<HashMap<Key, u64>>,
+}
+impl Ledger {
+    /// Acquire before a history gate. The guard only checks or moves counters.
+    pub fn lock(&self) -> MutexGuard<'_, HashMap<Key, u64>> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn reserve(
+        self: &Arc<Self>,
+        state: &mut HashMap<Key, u64>,
+        claims: Vec<Claim>,
+        phase: &'static str,
+    ) -> Result<Lease, EngineError> {
+        // Validate the whole vector before modifying any counter. Callers use
+        // one claim per key so a dimension is never sold twice in one vector.
+        for (index, claim) in claims.iter().enumerate() {
+            if claims[..index].iter().any(|c| c.key == claim.key) {
+                return Err(EngineError::InvalidInput {
+                    reason: "duplicate reservation dimension".into(),
+                });
+            }
+            let used = state.get(&claim.key).copied().unwrap_or(0);
+            if claim.amount > claim.limit.saturating_sub(used) {
+                return Err(EngineError::ReservationRejected(Arc::new(
+                    ResourceRejection {
+                        dimension: claim.key.dimension,
+                        history: claim.key.history.clone(),
+                        required: claim.amount,
+                        available: claim.limit.saturating_sub(used),
+                        limit: claim.limit,
+                        phase,
+                    },
+                )));
+            }
+        }
+        for claim in &claims {
+            *state.entry(claim.key.clone()).or_default() += claim.amount;
+        }
+        Ok(Lease {
+            ledger: self.clone(),
+            claims,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn used(&self, dimension: &'static str) -> u64 {
+        self.lock()
+            .get(&Key {
+                dimension,
+                history: None,
+            })
+            .copied()
+            .unwrap_or(0)
+    }
+}
+#[derive(Debug)]
+pub(crate) struct Lease {
+    ledger: Arc<Ledger>,
+    claims: Vec<Claim>,
+}
+
+/// A named capacity in the service ledger. This contains no separate counters.
+pub(crate) struct Pool {
+    ledger: Arc<Ledger>,
+    dimension: &'static str,
+    limit: u64,
+}
+impl Pool {
+    pub fn try_acquire_owned(&self) -> Result<Lease, EngineError> {
+        self.try_acquire_many_owned(1)
+    }
+
+    pub fn new(ledger: Arc<Ledger>, dimension: &'static str, limit: u64) -> Self {
+        Self {
+            ledger,
+            dimension,
+            limit,
+        }
+    }
+
+    pub fn available_permits(&self) -> usize {
+        let used = self
+            .ledger
+            .lock()
+            .get(&Key {
+                dimension: self.dimension,
+                history: None,
+            })
+            .copied()
+            .unwrap_or(0);
+        self.limit.saturating_sub(used) as usize
+    }
+
+    pub fn try_acquire_many_owned(&self, amount: u32) -> Result<Lease, EngineError> {
+        self.ledger.reserve(
+            &mut self.ledger.lock(),
+            vec![Claim::global(self.dimension, amount as u64, self.limit)],
+            "pool acquisition",
+        )
+    }
+}
+impl Lease {
+    /// Return a split lease to its original owner without releasing ledger capacity.
+    pub(crate) fn merge(&mut self, mut other: Self) {
+        assert!(Arc::ptr_eq(&self.ledger, &other.ledger));
+        for claim in other.claims.drain(..) {
+            let target = self
+                .claims
+                .iter_mut()
+                .find(|c| c.key == claim.key)
+                .expect("split lease dimension");
+            target.amount += claim.amount;
+        }
+    }
+
+    /// Divide an existing reservation without an intervening release.
+    pub fn split_amount(&mut self, dimension: &'static str, amount: u64) -> Self {
+        let mut claims = Vec::new();
+        for claim in self
+            .claims
+            .iter_mut()
+            .filter(|c| c.key.dimension == dimension)
+        {
+            assert!(amount <= claim.amount, "split exceeds reservation");
+            let mut part = claim.clone();
+            part.amount = amount;
+            claim.amount -= amount;
+            claims.push(part);
+        }
+        Self {
+            ledger: self.ledger.clone(),
+            claims,
+        }
+    }
+
+    pub fn amount(&self, dimension: &'static str) -> u64 {
+        self.claims
+            .iter()
+            .filter(|c| c.key.dimension == dimension)
+            .map(|c| c.amount)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Move ownership without returning capacity to the ledger.
+    pub fn take(&mut self, dimension: &'static str) -> Self {
+        self.take_many(&[dimension])
+    }
+
+    pub fn take_many(&mut self, dimensions: &[&'static str]) -> Self {
+        let mut taken = Vec::new();
+        let mut kept = Vec::new();
+        for claim in self.claims.drain(..) {
+            if dimensions.contains(&claim.key.dimension) {
+                taken.push(claim);
+            } else {
+                kept.push(claim);
+            }
+        }
+        self.claims = kept;
+        Self {
+            ledger: self.ledger.clone(),
+            claims: taken,
+        }
+    }
+
+    pub fn resize(
+        &mut self,
+        dimension: &'static str,
+        amount: u64,
+        phase: &'static str,
+    ) -> Result<(), EngineError> {
+        let mut state = self.ledger.lock();
+        for claim in self.claims.iter().filter(|c| c.key.dimension == dimension) {
+            let used = state.get(&claim.key).copied().unwrap_or(0);
+            let available = claim.limit.saturating_sub(used - claim.amount);
+            if amount > available {
+                return Err(EngineError::ReservationRejected(Arc::new(
+                    ResourceRejection {
+                        dimension,
+                        history: claim.key.history.clone(),
+                        required: amount,
+                        available,
+                        limit: claim.limit,
+                        phase,
+                    },
+                )));
+            }
+        }
+        for claim in self
+            .claims
+            .iter_mut()
+            .filter(|c| c.key.dimension == dimension)
+        {
+            let used = state.entry(claim.key.clone()).or_default();
+            *used = *used - claim.amount + amount;
+            claim.amount = amount;
+        }
+        Ok(())
+    }
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut state = self.ledger.lock();
+        for claim in &self.claims {
+            if claim.amount == 0 {
+                continue;
+            }
+            let used = state.get_mut(&claim.key).expect("live reservation");
+            *used -= claim.amount;
+            if *used == 0 {
+                state.remove(&claim.key);
+            }
+        }
+    }
+}
+
+/// A service completion reservation divided among actual workers. Its lease is
+/// the only counter; borrowing does not reserve the same bytes a second time.
+pub(crate) struct ReservedPool {
+    lease: Mutex<Lease>,
+    dimension: &'static str,
+    capacity: u64,
+    changed: tokio::sync::watch::Sender<u64>,
+}
+pub(crate) struct Loan {
+    lease: Option<Lease>,
+    pool: Arc<ReservedPool>,
+}
+impl ReservedPool {
+    pub fn try_borrow(self: &Arc<Self>, bytes: u64) -> Result<Loan, EngineError> {
+        let mut lease = self.lease.lock().unwrap_or_else(|e| e.into_inner());
+        if lease.amount(self.dimension) < bytes {
+            return Err(EngineError::ResourceExhausted {
+                resource: self.dimension,
+            });
+        }
+        Ok(Loan {
+            lease: Some(lease.split_amount(self.dimension, bytes)),
+            pool: self.clone(),
+        })
+    }
+
+    pub fn new(lease: Lease, dimension: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            capacity: lease.amount(dimension),
+            lease: Mutex::new(lease),
+            dimension,
+            changed: tokio::sync::watch::channel(0).0,
+        })
+    }
+
+    pub async fn borrow(self: &Arc<Self>, bytes: u64) -> Result<Loan, EngineError> {
+        if bytes > self.capacity {
+            return Err(EngineError::ResourceExhausted {
+                resource: self.dimension,
+            });
+        }
+        let mut changed = self.changed.subscribe();
+        loop {
+            {
+                let mut lease = self.lease.lock().unwrap_or_else(|e| e.into_inner());
+                if lease.amount(self.dimension) >= bytes {
+                    return Ok(Loan {
+                        lease: Some(lease.split_amount(self.dimension, bytes)),
+                        pool: self.clone(),
+                    });
+                }
+            }
+            changed.changed().await.map_err(|_| EngineError::Closed)?;
+        }
+    }
+}
+impl Drop for Loan {
+    fn drop(&mut self) {
+        self.pool
+            .lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .merge(self.lease.take().unwrap());
+        self.pool.changed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_zero_resize_and_concurrent_reservations_conserve_capacity() {
+        let ledger = Arc::new(Ledger::default());
+        let mut first = ledger
+            .reserve(
+                &mut ledger.lock(),
+                vec![Claim::global("bytes", 8, 8)],
+                "test",
+            )
+            .unwrap();
+        let second = first.split_amount("bytes", 8);
+        drop(first);
+        assert_eq!(ledger.used("bytes"), 8);
+        drop(second);
+        let mut zero = ledger
+            .reserve(
+                &mut ledger.lock(),
+                vec![Claim::global("bytes", 0, 8)],
+                "test",
+            )
+            .unwrap();
+        let other_zero = ledger
+            .reserve(
+                &mut ledger.lock(),
+                vec![Claim::global("bytes", 0, 8)],
+                "test",
+            )
+            .unwrap();
+        drop(other_zero);
+        zero.resize("bytes", 8, "expand").unwrap();
+        assert!(zero.resize("bytes", 9, "expand").is_err());
+        assert_eq!(ledger.used("bytes"), 8);
+        drop(zero);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..1000 {
+                        let reserved = ledger.reserve(
+                            &mut ledger.lock(),
+                            vec![Claim::global("bytes", 1, 8)],
+                            "race",
+                        );
+                        if let Ok(lease) = reserved {
+                            assert!(ledger.used("bytes") <= 8);
+                            drop(lease);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(ledger.used("bytes"), 0);
+    }
+
+    #[test]
+    fn vector_failure_rolls_back_and_last_owner_releases() {
+        let ledger = Arc::new(Ledger::default());
+        let lease = ledger
+            .reserve(
+                &mut ledger.lock(),
+                vec![Claim::global("slots", 1, 2), Claim::global("bytes", 8, 10)],
+                "submit",
+            )
+            .unwrap();
+        let result = ledger.reserve(
+            &mut ledger.lock(),
+            vec![Claim::global("slots", 1, 2), Claim::global("bytes", 3, 10)],
+            "submit",
+        );
+        assert!(
+            matches!(result, Err(EngineError::ReservationRejected(e)) if e.dimension == "bytes" && e.available == 2)
+        );
+        assert_eq!(ledger.used("slots"), 1);
+        let owner = Arc::new(lease);
+        let observer = owner.clone();
+        drop(owner);
+        assert_eq!(ledger.used("bytes"), 8);
+        drop(observer);
+        assert_eq!(ledger.used("slots"), 0);
+        assert_eq!(ledger.used("bytes"), 0);
+    }
+}
+
+/// A shared, non-renewable work allowance. Charge before dispatch, including retries.
+#[derive(Debug)]
+pub(crate) struct WorkLimit {
+    remaining: std::sync::atomic::AtomicU64,
+    resource: &'static str,
+}
+impl WorkLimit {
+    pub fn new(resource: &'static str, limit: u64) -> Self {
+        Self {
+            remaining: std::sync::atomic::AtomicU64::new(limit),
+            resource,
+        }
+    }
+
+    pub fn charge(&self, amount: u64) -> Result<(), EngineError> {
+        self.remaining
+            .fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |remaining| remaining.checked_sub(amount),
+            )
+            .map(|_| ())
+            .map_err(|_| EngineError::ResourceExhausted {
+                resource: self.resource,
+            })
+    }
+}

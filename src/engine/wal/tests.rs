@@ -198,6 +198,13 @@ pub(super) fn append(
     })
 }
 
+fn rejection(error: AppendError) -> WalError {
+    match error {
+        AppendError::Rejected { source } => *source,
+        other => panic!("expected definite rejection, got {other}"),
+    }
+}
+
 #[test]
 fn local_workflow_restart_recover_and_append() {
     let directory = tempfile::tempdir().unwrap();
@@ -323,18 +330,18 @@ fn lifecycle_identity_exclusion_and_reserved_operations() {
     ] {
         store.create_history(id, definition(1)).unwrap();
     }
-    assert!(matches!(store.purge(), Err(WalError::Unsupported { .. })));
-    assert!(matches!(
-        store.retire_history(identity()),
-        Err(WalError::Unsupported { .. })
-    ));
+    assert!(store.purge(&identity()).is_ok());
     let token = baseline(0).checkpoint;
-    assert!(matches!(
-        store.reclaim(ReclaimBoundary {
-            safe_through: token
-        }),
-        Err(WalError::Unsupported { .. })
-    ));
+    assert_eq!(
+        store
+            .reclaim(ReclaimBoundary {
+                safe_through: token
+            })
+            .unwrap()
+            .reclaimed_through
+            .revision,
+        0
+    );
     store.close().unwrap();
     store.close().unwrap();
     assert!(matches!(
@@ -371,17 +378,29 @@ fn append_rejections_leave_revision_and_schema_unchanged() {
     config.max_group_records = 2;
     let store = WalStore::initialize(config.clone(), "db".into()).unwrap();
     store.create_history(identity(), definition(1)).unwrap();
-    for records in [
+    for (case, records) in [
         vec![],
         vec![result_only(2, 1)],
         vec![result_only(1, 7)],
         vec![result_only(1, 1), result_only(3, 1)],
         vec![result_only(1, 1), result_only(2, 1), result_only(3, 1)],
-    ] {
-        assert!(matches!(
-            append(&store, records),
-            Err(AppendError::Rejected { .. })
-        ));
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let error = rejection(append(&store, records).unwrap_err());
+        match case {
+            0 | 2 => assert!(matches!(error, WalError::InvalidInput { .. })),
+            1 | 3 => assert!(matches!(error, WalError::RevisionMismatch { .. })),
+            4 => assert!(matches!(
+                error,
+                WalError::ResourceExhausted {
+                    resource: "group records",
+                    ..
+                }
+            )),
+            _ => unreachable!(),
+        }
     }
     let mut oversized = result_only(1, 1);
     if let RecordBody::Data { operation_id, .. } = &mut oversized.body {
@@ -397,10 +416,27 @@ fn append_rejections_leave_revision_and_schema_unchanged() {
             definition: definition(2),
         },
     };
-    assert!(append(&store, vec![new_schema, result_only(3, 2)]).is_err());
-    assert!(append(&store, vec![result_only(1, 2)]).is_err());
+    assert!(matches!(
+        rejection(append(&store, vec![new_schema, result_only(3, 2)]).unwrap_err()),
+        WalError::RevisionMismatch {
+            expected: 2,
+            actual: 3,
+            ..
+        }
+    ));
+    assert!(matches!(
+        rejection(append(&store, vec![result_only(1, 2)]).unwrap_err()),
+        WalError::InvalidInput { .. }
+    ));
     append(&store, vec![result_only(1, 1)]).unwrap();
-    assert!(append(&store, vec![result_only(1, 1)]).is_err());
+    assert!(matches!(
+        rejection(append(&store, vec![result_only(1, 1)]).unwrap_err()),
+        WalError::RevisionMismatch {
+            expected: 2,
+            actual: 1,
+            ..
+        }
+    ));
     store.close().unwrap();
     let store = WalStore::open(config, "db".into()).unwrap();
     let mut reader = store.recover(baseline(0)).unwrap();
@@ -420,13 +456,13 @@ fn codec_rejects_unknown_formats_and_incomplete_ipc_with_valid_crc() {
     let record = fixtures().remove(0);
     let original = codec::encode(&identity(), &record, &config).unwrap();
     let mut unknown = original.clone();
-    unknown[8..10].copy_from_slice(&2u16.to_le_bytes());
+    unknown[8..10].copy_from_slice(&3u16.to_le_bytes());
     checksum(&mut unknown);
     assert!(matches!(
         codec::decode(&identity(), 1, &unknown, &config),
         Err(WalError::UnsupportedVersion {
             format: "envelope",
-            version: 2
+            version: 3
         })
     ));
     let mut incomplete = original.clone();
@@ -599,4 +635,549 @@ fn closed_store_reader_cannot_confirm_after_reopen() {
         append(&store, vec![result_only(4, 2)]).unwrap();
         store.close().unwrap();
     }
+}
+
+#[test]
+fn incomplete_physical_tail_recovers_only_complete_batches() {
+    // Each case shortens a real final LogBatch at a known batch boundary.
+    // This models persisted bytes from an interrupted write, not loss of an
+    // acknowledged suffix or arbitrary media corruption.
+    for cut in 0..4 {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(&directory);
+        let store = WalStore::initialize(config.clone(), "db".into()).unwrap();
+        store.create_history(identity(), definition(1)).unwrap();
+        append(&store, vec![result_only(1, 1)]).unwrap();
+        store.close().unwrap();
+        let logs: Vec<_> = std::fs::read_dir(store.history_directory(&identity()))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "raftlog"))
+            .collect();
+        assert_eq!(logs.len(), 1);
+        let path = &logs[0];
+        let prefix = std::fs::read(path).unwrap();
+
+        let store = WalStore::open(config.clone(), "db".into()).unwrap();
+        let mut reader = store.recover(baseline(0)).unwrap();
+        assert_eq!(reader.next().unwrap().unwrap(), result_only(1, 1));
+        assert!(reader.next().unwrap().is_none());
+        store.finish_recovery(reader).unwrap();
+        let tail = vec![
+            DecidedRecord {
+                revision: 2,
+                schema_version: 2,
+                body: RecordBody::Schema {
+                    definition: definition(2),
+                },
+            },
+            result_only(3, 2),
+        ];
+        append(&store, tail.clone()).unwrap();
+        store.close().unwrap();
+        let complete = std::fs::read(path).unwrap();
+        assert!(complete.starts_with(&prefix));
+        let batch_len = complete.len() - prefix.len();
+        assert!(batch_len > 2);
+        // Partial header, partial batch, missing final byte, and complete control.
+        let retained = [1, batch_len / 2, batch_len - 1, batch_len][cut];
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len((prefix.len() + retained) as u64).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        let store = WalStore::open(config.clone(), "db".into()).unwrap();
+        let mut reader = store.recover(baseline(0)).unwrap();
+        assert_eq!(reader.next().unwrap().unwrap(), result_only(1, 1));
+        if cut == 3 {
+            for record in tail {
+                assert_eq!(reader.next().unwrap().unwrap(), record);
+            }
+        }
+        assert!(reader.next().unwrap().is_none());
+        let end = if cut == 3 { 3 } else { 1 };
+        assert_eq!(
+            store.finish_recovery(reader).unwrap().recovered_revision,
+            end
+        );
+        if cut != 3 {
+            // A discarded batch must not publish its schema or last_revision.
+            assert!(matches!(append(&store, vec![result_only(2, 2)]),
+                Err(AppendError::Rejected { source }) if matches!(*source, WalError::InvalidInput { .. })));
+        }
+        let next = result_only(end + 1, if cut == 3 { 2 } else { 1 });
+        append(&store, vec![next.clone()]).unwrap();
+        store.close().unwrap();
+        let store = WalStore::open(config, "db".into()).unwrap();
+        let mut reader = store.recover(baseline(end)).unwrap();
+        assert_eq!(reader.next().unwrap().unwrap(), next);
+        assert!(reader.next().unwrap().is_none());
+        store.finish_recovery(reader).unwrap();
+        store.close().unwrap();
+    }
+}
+
+#[test]
+fn invalid_checkpoint_schemas_do_not_consume_recovery_session() {
+    let (_directory, store) = reopened_fixture();
+    let cases = [
+        vec![],
+        vec![SchemaSnapshot {
+            version: 0,
+            definition: definition(1),
+        }],
+        vec![SchemaSnapshot {
+            version: 1,
+            definition: definition(99),
+        }],
+        vec![
+            SchemaSnapshot {
+                version: 2,
+                definition: definition(2),
+            },
+            SchemaSnapshot {
+                version: 2,
+                definition: definition(99),
+            },
+        ],
+    ];
+    for schemas in cases {
+        let mut input = baseline(1);
+        input.schemas = schemas;
+        assert!(matches!(
+            store.recover(input),
+            Err(WalError::InvalidInput { .. })
+        ));
+    }
+    let mut reader = store.recover(baseline(1)).unwrap();
+    assert_eq!(reader.next().unwrap().unwrap(), fixtures()[1]);
+    assert_eq!(reader.next().unwrap().unwrap(), fixtures()[2]);
+    assert!(reader.next().unwrap().is_none());
+    store.finish_recovery(reader).unwrap();
+    append(&store, vec![result_only(4, 2)]).unwrap();
+    store.close().unwrap();
+}
+
+#[test]
+fn missing_or_conflicting_replay_schema_fails_without_eof() {
+    for checkpoint in [1, 2] {
+        let (directory, store) = reopened_fixture();
+        let mut input = baseline(checkpoint);
+        if checkpoint == 1 {
+            input.schemas[1].definition = definition(99);
+        } else {
+            input.schemas.truncate(1);
+        }
+        let mut reader = store.recover(input).unwrap();
+        assert!(matches!(reader.next(), Err(WalError::Corruption {
+            identity: Some(id), revision: Some(revision), ..
+        }) if id == identity() && revision == checkpoint + 1));
+        assert!(reader.summary().is_none());
+        assert!(matches!(
+            reader.next(),
+            Err(WalError::RecoveryFailed { .. })
+        ));
+        assert!(matches!(
+            store.finish_recovery(reader),
+            Err(WalError::RecoveryFailed { .. })
+        ));
+        assert!(matches!(append(&store, vec![result_only(4, 2)]),
+            Err(AppendError::Rejected { source }) if matches!(*source, WalError::RecoveryFailed { .. })));
+        store.close().unwrap();
+        let store = WalStore::open(config(&directory), "db".into()).unwrap();
+        let mut reader = store.recover(baseline(checkpoint)).unwrap();
+        while reader.next().unwrap().is_some() {}
+        store.finish_recovery(reader).unwrap();
+        append(&store, vec![result_only(4, 2)]).unwrap();
+        store.close().unwrap();
+    }
+}
+
+#[test]
+fn independent_resource_limits_reject_without_persisting() {
+    for resource in ["group bytes", "mutations", "histories"] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(&directory);
+        config.max_record_bytes = 1024;
+        config.max_group_bytes = 1024;
+        config.max_mutations = 1;
+        config.max_open_logs = 1;
+        let store = WalStore::initialize(config.clone(), "db".into()).unwrap();
+        store.create_history(identity(), definition(1)).unwrap();
+        let error = match resource {
+            "group bytes" => {
+                let records: Vec<_> = (1..=4).map(|rev| result_only(rev, 1)).collect();
+                let sizes: Vec<_> = records
+                    .iter()
+                    .map(|r| codec::encode(&identity(), r, &config).unwrap().len() as u64)
+                    .collect();
+                assert!(sizes.iter().all(|size| *size <= config.max_record_bytes));
+                assert!(sizes.iter().sum::<u64>() > config.max_group_bytes);
+                rejection(append(&store, records).unwrap_err())
+            }
+            "mutations" => rejection(append(&store, vec![fixtures().remove(0)]).unwrap_err()),
+            _ => {
+                let other = LogIdentity {
+                    table_id: "other".into(),
+                    ..identity()
+                };
+                store.create_history(other, definition(1)).unwrap_err()
+            }
+        };
+        assert!(
+            matches!(error, WalError::ResourceExhausted { resource: actual, .. } if actual == resource)
+        );
+        append(&store, vec![result_only(1, 1)]).unwrap();
+        store.close().unwrap();
+        let store = WalStore::open(config, "db".into()).unwrap();
+        let mut reader = store.recover(baseline(0)).unwrap();
+        assert_eq!(reader.next().unwrap().unwrap(), result_only(1, 1));
+        assert!(reader.next().unwrap().is_none());
+        store.finish_recovery(reader).unwrap();
+        append(&store, vec![result_only(2, 1)]).unwrap();
+        store.close().unwrap();
+    }
+}
+
+#[test]
+fn partial_initialization_is_preserved_and_failed_open_releases_locks() {
+    let directory = tempfile::tempdir().unwrap();
+    let partial_config = config(&directory);
+    std::fs::create_dir_all(&partial_config.dir).unwrap();
+    assert!(matches!(
+        WalStore::open(partial_config.clone(), "db".into()),
+        Err(WalError::NotInitialized { .. })
+    ));
+    let marker = std::path::Path::new(&partial_config.dir).join("partial-data");
+    std::fs::write(&marker, b"must survive initialization attempts").unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            WalStore::initialize(partial_config.clone(), "db".into()),
+            Err(WalError::AlreadyInitialized { .. })
+        ));
+        assert!(matches!(
+            WalStore::open(partial_config.clone(), "db".into()),
+            Err(WalError::NotInitialized { .. })
+        ));
+        assert_eq!(
+            std::fs::read(&marker).unwrap(),
+            b"must survive initialization attempts"
+        );
+    }
+    // A separate initialized directory reaches the backend before identity fails.
+    let (initialized, store) = reopened_fixture();
+    store.close().unwrap();
+    assert!(matches!(
+        WalStore::open(config(&initialized), "wrong-db".into()),
+        Err(WalError::DatabaseIdentityMismatch { .. })
+    ));
+    let store = WalStore::open(config(&initialized), "db".into()).unwrap();
+    store.close().unwrap();
+}
+
+#[test]
+fn history_mappings_remain_distinct_after_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = config(&directory);
+    let identities = [
+        identity(),
+        LogIdentity {
+            history_epoch: "history-b".into(),
+            ..identity()
+        },
+        LogIdentity {
+            table_id: "ab".into(),
+            history_epoch: "c".into(),
+        },
+        LogIdentity {
+            table_id: "a".into(),
+            history_epoch: "bc".into(),
+        },
+    ];
+    let store = WalStore::initialize(config.clone(), "db".into()).unwrap();
+    for (i, id) in identities.iter().enumerate() {
+        store
+            .create_history(id.clone(), definition(i as u64 + 1))
+            .unwrap();
+        store
+            .append_group(AppendGroup {
+                identity: id.clone(),
+                records: (1..=i as u64 + 1).map(|rev| result_only(rev, 1)).collect(),
+            })
+            .unwrap();
+    }
+    store.close().unwrap();
+    let store = WalStore::open(config, "db".into()).unwrap();
+    let unknown = LogIdentity {
+        history_epoch: "unknown".into(),
+        ..identity()
+    };
+    let mut input = baseline(0);
+    input.checkpoint.identity = unknown.clone();
+    assert!(matches!(
+        store.recover(input),
+        Err(WalError::HistoryNotFound { .. })
+    ));
+    assert!(matches!(store.append_group(AppendGroup {
+        identity: unknown, records: vec![result_only(1, 1)],
+    }), Err(AppendError::Rejected { source }) if matches!(*source, WalError::HistoryNotFound { .. })));
+    for (i, id) in identities.iter().enumerate() {
+        store
+            .create_history(id.clone(), definition(i as u64 + 1))
+            .unwrap();
+        assert!(matches!(
+            store.create_history(id.clone(), definition(99)),
+            Err(WalError::Conflict { .. })
+        ));
+        let mut input = baseline(0);
+        input.checkpoint.identity = id.clone();
+        let mut reader = store.recover(input).unwrap();
+        for rev in 1..=i as u64 + 1 {
+            assert_eq!(reader.next().unwrap().unwrap(), result_only(rev, 1));
+        }
+        assert!(reader.next().unwrap().is_none());
+        let summary = store.finish_recovery(reader).unwrap();
+        assert_eq!(summary.identity, *id);
+        assert_eq!(summary.recovered_revision, i as u64 + 1);
+        store
+            .append_group(AppendGroup {
+                identity: id.clone(),
+                records: vec![result_only(i as u64 + 2, 1)],
+            })
+            .unwrap();
+    }
+    store.close().unwrap();
+}
+
+#[test]
+fn independent_stores_recover_their_own_original_results_on_one_caller_thread() {
+    // Equal-sized records at matching physical positions must still belong to
+    // their own database. Runtime blocking threads can be reused across opens.
+    for marker in [17u8, 29u8] {
+        let directory = tempfile::tempdir().unwrap();
+        let cfg = config(&directory);
+        let store = WalStore::initialize(cfg.clone(), "db".into()).unwrap();
+        store.create_history(identity(), definition(1)).unwrap();
+        let mut record = result_only(1, 1);
+        if let RecordBody::Data { request_digest, .. } = &mut record.body {
+            *request_digest = [marker; 32];
+        }
+        append(&store, vec![record.clone()]).unwrap();
+        store.close().unwrap();
+        let reopened = WalStore::open(cfg, "db".into()).unwrap();
+        let mut reader = reopened.recover(baseline(0)).unwrap();
+        assert_eq!(reader.next().unwrap(), Some(record));
+        assert!(reader.next().unwrap().is_none());
+        reopened.finish_recovery(reader).unwrap();
+        reopened.close().unwrap();
+    }
+}
+
+#[test]
+fn reclaimed_prefix_is_durable_empty_and_shared_history_safe() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = config(&dir);
+    let store = WalStore::initialize(c.clone(), "db".into()).unwrap();
+    let other = LogIdentity {
+        table_id: "other".into(),
+        history_epoch: "epoch".into(),
+    };
+    store.create_history(identity(), definition(1)).unwrap();
+    store.create_history(other.clone(), definition(1)).unwrap();
+    append(&store, fixtures()).unwrap();
+    store
+        .append_group(AppendGroup {
+            identity: other.clone(),
+            records: vec![fixtures()[0].clone()],
+        })
+        .unwrap();
+    let through = baseline(3).checkpoint;
+    assert!(
+        store
+            .reclaim(ReclaimBoundary {
+                safe_through: baseline(4).checkpoint
+            })
+            .is_err()
+    );
+    store
+        .reclaim(ReclaimBoundary {
+            safe_through: through.clone(),
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .reclaim(ReclaimBoundary {
+                safe_through: baseline(1).checkpoint
+            })
+            .unwrap()
+            .reclaimed_through,
+        through
+    );
+    store.purge(&identity()).unwrap();
+    store.close().unwrap();
+    let store = WalStore::open(c.clone(), "db".into()).unwrap();
+    assert!(store.recover(baseline(2)).is_err());
+    let mut reader = store.recover(baseline(3)).unwrap();
+    assert!(reader.next().unwrap().is_none());
+    assert!(
+        store
+            .reclaim(ReclaimBoundary {
+                safe_through: through
+            })
+            .is_err()
+    );
+    assert!(append(&store, vec![result_only(4, 2)]).is_err());
+    // A crash/abandoned Engine replay after EOF has no append authorization.
+    drop(reader);
+    let mut reader = store.recover(baseline(3)).unwrap();
+    assert!(reader.next().unwrap().is_none());
+    store.finish_recovery(reader).unwrap();
+    append(&store, vec![result_only(4, 2)]).unwrap();
+    let mut b = baseline(0);
+    b.checkpoint.identity = other;
+    let mut reader = store.recover(b).unwrap();
+    assert_eq!(reader.next().unwrap(), Some(fixtures()[0].clone()));
+    assert!(reader.next().unwrap().is_none());
+    store.finish_recovery(reader).unwrap();
+    store.close().unwrap();
+    let store = WalStore::open(c, "db".into()).unwrap();
+    let mut reader = store.recover(baseline(3)).unwrap();
+    assert_eq!(reader.next().unwrap(), Some(result_only(4, 2)));
+    assert!(reader.next().unwrap().is_none());
+    store.finish_recovery(reader).unwrap();
+    store.close().unwrap();
+}
+
+#[test]
+fn reclaim_lost_completion_recovers_atomic_metadata_without_republication() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = config(&dir);
+    let store = WalStore::initialize(c.clone(), "db".into()).unwrap();
+    store.create_history(identity(), definition(1)).unwrap();
+    append(&store, fixtures()).unwrap();
+    store.fail_next_write(&identity());
+    assert!(
+        store
+            .reclaim(ReclaimBoundary {
+                safe_through: baseline(3).checkpoint
+            })
+            .is_err()
+    );
+    assert!(append(&store, vec![result_only(4, 2)]).is_err());
+    store.close().unwrap();
+    let store = WalStore::open(c, "db".into()).unwrap();
+    assert_eq!(store.histories().unwrap()[0].reclaimed_through, 3);
+    let mut reader = store.recover(baseline(3)).unwrap();
+    assert!(reader.next().unwrap().is_none());
+    store.finish_recovery(reader).unwrap();
+    assert_eq!(
+        store
+            .reclaim(ReclaimBoundary {
+                safe_through: baseline(3).checkpoint
+            })
+            .unwrap()
+            .reclaimed_through
+            .revision,
+        3
+    );
+    store.close().unwrap();
+}
+
+#[test]
+fn physical_purge_preserves_other_history_files_and_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config(&dir);
+    c.segment_bytes = 1 << 20;
+    c.max_record_bytes = 512 << 10;
+    c.max_group_bytes = 512 << 10;
+    let store = WalStore::initialize(c.clone(), "db".into()).unwrap();
+    store.create_history(identity(), definition(1)).unwrap();
+    let other = LogIdentity {
+        table_id: "other".into(),
+        history_epoch: "epoch".into(),
+    };
+    store.create_history(other.clone(), definition(1)).unwrap();
+    store
+        .append_group(AppendGroup {
+            identity: other.clone(),
+            records: vec![fixtures()[0].clone()],
+        })
+        .unwrap();
+    let other_directory = store.history_directory(&other);
+    let before: Vec<_> = std::fs::read_dir(&other_directory)
+        .unwrap()
+        .map(|e| {
+            let p = e.unwrap().path();
+            (p.clone(), std::fs::read(p).unwrap())
+        })
+        .collect();
+    for revision in 1..=16 {
+        let mut record = fixtures().remove(0);
+        record.revision = revision;
+        if let RecordBody::Data {
+            operation_id,
+            result,
+            payload,
+            ..
+        } = &mut record.body
+        {
+            *operation_id = format!("large-{revision}");
+            result.revision = revision;
+            *payload = Some(
+                RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8, false)])),
+                    vec![Arc::new(StringArray::from(vec![
+                        "x".repeat(128 << 10),
+                        "y".repeat(128 << 10),
+                    ]))],
+                )
+                .unwrap(),
+            );
+        }
+        append(&store, vec![record]).unwrap();
+    }
+    store
+        .reclaim(ReclaimBoundary {
+            safe_through: baseline(16).checkpoint,
+        })
+        .unwrap();
+    let report = store.purge(&identity()).unwrap();
+    assert!(
+        report.observed_bytes_after < report.observed_bytes_before,
+        "{report:?}"
+    );
+    for (path, bytes) in before {
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+    store.close().unwrap();
+    let store = WalStore::open(c, "db".into()).unwrap();
+    let mut b = baseline(0);
+    b.checkpoint.identity = other;
+    let mut reader = store.recover(b).unwrap();
+    assert_eq!(reader.next().unwrap(), Some(fixtures()[0].clone()));
+    assert!(reader.next().unwrap().is_none());
+    store.finish_recovery(reader).unwrap();
+    let mut reader = store.recover(baseline(16)).unwrap();
+    assert!(reader.next().unwrap().is_none());
+    store.finish_recovery(reader).unwrap();
+    store.close().unwrap();
+}
+
+#[test]
+fn retirement_is_durable_and_prevents_identity_reuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    let store = WalStore::initialize(cfg.clone(), "db".into()).unwrap();
+    store.create_history(identity(), definition(1)).unwrap();
+    append(&store, vec![result_only(1, 1)]).unwrap();
+    store.retire_history(identity()).unwrap();
+    store.retire_history(identity()).unwrap();
+    assert!(append(&store, vec![result_only(2, 1)]).is_err());
+    store.purge(&identity()).unwrap();
+    store.close().unwrap();
+    let store = WalStore::open(cfg, "db".into()).unwrap();
+    assert!(store.histories().unwrap()[0].retired);
+    assert!(store.create_history(identity(), definition(1)).is_err());
+    assert!(store.recover(baseline(1)).is_err());
+    store.close().unwrap();
 }
