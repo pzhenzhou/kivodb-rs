@@ -1,0 +1,207 @@
+# kivodb-rs 资源管理决定
+
+状态：决定记录，2026 年 10 月 25 日。本文记录 read path 重新设计过程中确定的全局资源决定。本文不是详细设计，也不描述已实现的行为。当前代码中的资源配置与本文不同，第 9 节列出差异。
+
+## 1 范围和前提
+
+- 资源问题是全局问题。read path、write path 和后台维护使用同一个进程的 CPU 和内存。本文同时覆盖读和写的关键路径。
+- 本文只管理 CPU（线程）和内存。kivodb 是 cloud native 的数据库，数据存放在 S3 上。
+- kivodb 自己管理线程和内存。宿主应用不参与 kivodb 的资源分配。宿主应用可以不是 Rust 程序。API 层（Go、Rust 等）是另一个主题，本文不讨论。
+- kivodb 不做严格的资源隔离，所有限制都是软限制。这个选择来自应用场景，与 DuckDB 和 SlateDB 的做法一致（见第 10 节）。
+
+## 2 术语
+
+| 术语 | 定义 |
+| --- | --- |
+| 前台工作 | 直接响应调用方请求的工作：查询（前台读）和 Put（前台写） |
+| 后台工作 | 不直接响应请求的工作：索引构建（推进 Q）、checkpoint（推进 C，包括上传 S3）、compaction、GC |
+| 软限制 | kivodb 用这个值决定反压、spill 或拒绝。实际使用量可以短时间超过这个值 |
+| 记账的字节 | kivodb 组件自己统计的内存字节数 |
+| 预留空间 | 留给不计量内存的空间：分配器开销、碎片、依赖库的内部缓冲、scan 缓冲区、算子之间的 batch |
+| 反压 | 写入超过额度时，kivodb 降低写入的接受速度 |
+
+## 3 线程
+
+### 3.1 配置
+
+用户配置两个值：
+
+| 配置 | 含义 |
+| --- | --- |
+| 线程总数 | kivodb 可以使用的线程总数。软限制 |
+| 读写比例 | 前台读线程与前台写线程的比例。默认读线程多于写线程 |
+
+kivodb 不提供分别配置读线程数和写线程数的方式。原因：两个独立的值的和可能与线程总数不一致。线程总数是唯一的来源。
+
+### 3.2 线程组
+
+| 线程组 | 工作 | 线程数 |
+| --- | --- | --- |
+| 前台读 | 查询 | （线程总数 − 3）× 读的比例，至少 1 |
+| 前台写 | Put：WAL 准备、编码、提交 | （线程总数 − 3）× 写的比例，至少 1 |
+| 索引构建 | 推进 Q | 固定 1，暂时不可调整 |
+| checkpoint | 推进 C，包括上传 S3 | 固定 1，暂时不可调整 |
+| compaction 和 GC | 合并文件，回收 S3 对象 | 固定 1，暂时不可调整 |
+
+### 3.3 规则
+
+1. 5 组线程的总和不超过线程总数。所以线程总数至少为 5。
+2. 主要等待 I/O 的线程（fsync、S3 请求）不计入线程总数。各自的并发配置限制这些线程的数量。
+3. 线程总数增加时，前台读线程和前台写线程按读写比例增加。后台线程池不增加。
+4. kivodb 使用线程池，不使用 thread-per-core（TPC）架构。线程不绑定 CPU 核。
+
+### 3.4 后台线程池分开的原因
+
+| 线程池 | 被延迟时的后果 | 分开的原因 |
+| --- | --- | --- |
+| 索引构建 | 写入后到可以被查询的时间变长；因为 `C <= Q`，checkpoint 也被延迟 | 它决定可见性。它的工作切片短，不能排在长的 checkpoint 后面 |
+| checkpoint | C 不推进，Tail 和 WAL 不能回收，写入被反压 | 它决定写入的持续吞吐。它不能排在长的 compaction 后面 |
+| compaction 和 GC | 读取变慢，S3 存储成本增加 | 被延迟时不影响正确性和可见性 |
+
+RocksDB 用同样的理由把 flush（HIGH 线程池）和 compaction（LOW 线程池）分开：flush 停顿会阻塞写入，提高 p99 延迟。
+
+### 3.5 不采用 TPC 的原因
+
+| 方面 | kivodb 的事实 | 与 TPC 的冲突 |
+| --- | --- | --- |
+| 负载 | 核心场景是时间范围聚合。公开的 get-by-PK 不是高 QPS 的优化目标 | TPC 的主要收益针对高 QPS 的小请求 |
+| 数据倾斜 | 文件大小和选择率不均匀 | TPC 中热点核不能借用其他核。线程池可以通过 work stealing 平衡 |
+| 执行引擎 | DataFusion 在多线程、work-stealing 的 Tokio runtime 上执行 partition | TPC 与 DataFusion 的执行模型冲突 |
+| 前后台隔离 | Tokio 没有 scheduling group 和 share | TPC 需要自己实现 Seastar 那样的调度器 |
+| 写入 | 每张表只有一个逻辑提交顺序 | 同一张表的写入不能分到多个核 |
+| 绑定核 | kivodb 是嵌入式的 | 绑定核与宿主应用冲突，而且只有 Linux 能硬绑定 |
+
+## 4 内存
+
+### 4.1 配置
+
+用户配置两个值：
+
+| 配置 | 含义 |
+| --- | --- |
+| 内存大小 | 记账的字节 + 预留空间。软限制。目标是接近进程的 RSS |
+| 3 类比例 | 记账的部分在写入、查询算子、缓存之间的分配比例 |
+
+预留空间是内存大小的固定比例，用户不能配置。DataFusion 文档建议为不计量的小分配预留约 10%。
+
+### 4.2 内存的分类
+
+| 类别 | 组件 | 性质 |
+| --- | --- | --- |
+| 写入 | WAL 缓冲、已接受的写入、Tail、Tail 的内存索引；维护工作区（索引构建、checkpoint、compaction） | 已接受的写入在完成前不能回收。维护工作区用完就释放 |
+| 查询算子 | DataFusion 的哈希表和排序缓冲区；快照（正在运行的查询持有的 ReadView） | 算子内存可以 spill。快照在查询结束前不能回收 |
+| 缓存 | Vortex segment、文件元数据、索引页 | 随时可以回收 |
+
+各组件的额度由 kivodb 从这 3 类推导，不开放给用户。
+
+### 4.3 查询内存
+
+- 所有查询共用一个整体限制，暂时不设置单个查询的限制。原因：只限制单个查询时，并发查询的数量没有上限，总内存仍然没有上限。
+- DataFusion 的一个 `MemoryPool` 可以被并发执行的多个计划共用。
+
+## 5 超过额度时的行为
+
+| 情况 | 行为 |
+| --- | --- |
+| 写入超过额度 | 反压，只降低写入速度 |
+| 查询算子超过额度 | 使用 DataFusion 的 spill |
+| spill 超过上限 | 当前查询失败。kivodb 把 DataFusion 返回的 `std::io::Error` 转换为 kivodb 的"资源耗尽"错误 |
+| 算子不能 spill（例如 hash join） | 返回"资源耗尽"错误 |
+| 进程内存 | kivodb 不因内存不足而自己失败。只有 OS 的 OOM killer 能终止进程 |
+
+spill 的规则：
+
+- spill 使用 DataFusion 的能力，行为与 DataFusion 一致。
+- kivodb 把 DataFusion 的 spill 配置（位置、上限）开放给用户。
+- DataFusion 55.2 的默认值：位置是 OS 临时目录，上限是 100 GB（`DEFAULT_MAX_TEMP_DIRECTORY_SIZE`），所有使用同一个 `DiskManager` 的查询共用这个上限。
+
+持续写入时的预期行为：反压限制了 Tail 的大小，所以写入压力增加时，查询会变慢，但不会失败。查询变慢的原因是 Tail 变大、compaction 落后、缓存被逐出。这三个原因都受写入额度限制，所以查询变慢有上限。
+
+## 6 后台线程池内的约束
+
+- compaction 可以关闭。当前默认关闭（`compaction.enabled = false`）。
+- compaction 打开时，compaction 优先于 GC。
+- GC 不能被饿死。compaction 产生的旧对象由 GC 回收。即使 compaction 一直有工作，GC 也必须在有限的时间内运行。具体的调度方法属于详细设计。
+
+## 7 扩展目标和验收
+
+| 负载 | 线程总数增加时的目标 |
+| --- | --- |
+| 查询 | 吞吐线性增长 |
+| 突发写入 | 吞吐随前台写线程增长 |
+| 持续写入 | 有固定上限，由索引线程和 checkpoint 线程的处理速度决定。这是后台线程池不可调整的后果 |
+
+查询的扩展不加专门的机制，使用 DataFusion 的并行能力。基准测试是验收标准：
+
+| 项目 | 内容 |
+| --- | --- |
+| 负载 | S1 时间范围聚合；S2 PK 查询 |
+| 状态 | 热缓存（隔离 CPU 的扩展）；冷缓存另测 |
+| 线程数 | 前台读线程 1、2、4、8，一直到核数 |
+| 指标 | 单个查询的延迟；并发查询的吞吐；每个线程的效率 = N 线程的吞吐 /（N × 单线程的吞吐） |
+| 目标 | 第一次建立基线之后确定 |
+
+DataFusion 以外、由 kivodb 决定的扩展因素：
+
+| 因素 | 后果 |
+| --- | --- |
+| scan 提供的 partition 数 | partition 比线程少时，多出的线程空闲 |
+| partition 的均匀程度 | 最慢的 partition 决定延迟。DataFusion 54 的 morsel-driven scan 只支持 Parquet |
+| Tail 的并行方式 | Tail 只有一个 partition 时，它的扫描是串行的 |
+| 共享缓存的锁 | 线程越多，争用越大 |
+| 共享的查询内存池 | 并发查询越多，每个查询分到的内存越少，spill 越多 |
+
+## 8 已知后果
+
+| 后果 | 原因 |
+| --- | --- |
+| 持续写入的吞吐有固定上限 | 索引构建和 checkpoint 各只有 1 个线程。S5 测量中，索引构建和 pack 的 CPU 时间接近墙钟时间，是 CPU 密集型的 |
+| 多张表的索引构建和 checkpoint 排队执行 | 后台线程池只有 1 个线程 |
+| 实际内存会超过记账的字节 | DataFusion 不计量 `DataSourceExec` 的内部内存和算子之间的 batch |
+| 本地磁盘有 4 个使用者 | WAL、checkpoint 临时文件、compaction 临时文件、spill 文件 |
+
+## 9 与当前实现的差异
+
+下列差异由后续的设计和任务处理，本阶段不解决。
+
+| 当前实现 | 本文的决定 |
+| --- | --- |
+| kivodb 的 task 运行在调用方的 Tokio runtime 上（`src/engine/wal/executor.rs` 调用 `Handle::try_current()`） | kivodb 自己管理线程 |
+| 各组件有独立的 worker 数配置：`write.prepare_workers`、`commit_workers`、`wal_workers`、`index_workers`、`checkpoint.workers`、`compaction.workers` | 线程总数 + 读写比例；后台 3 个池各 1 个线程 |
+| 约 10 个按组件划分的内存配置，例如 `wal.max_buffer_bytes`、`write.accepted_bytes`、`checkpoint.resident_bytes`、`compaction.memory_bytes` | 内存大小 + 3 类比例；组件额度由 kivodb 推导 |
+| 写入反压默认关闭（`backlog.enabled = false`），限速默认关闭（`max_rps = 0`） | 写入超过额度时反压 |
+
+## 10 待定事项
+
+| 事项 | 何时确定 |
+| --- | --- |
+| 预留空间的固定比例 | 详细设计 |
+| 读写比例和 3 类内存比例的默认值 | 详细设计 |
+| GC 不被饿死的具体方法 | 详细设计 |
+| vortex-datafusion 0.88 能否把一个文件拆成多个 partition | 核对源码 |
+| 查询扩展的效率目标 | 第一次建立基线之后 |
+
+## 11 参考
+
+业界做法：
+
+| 产品 | 线程 | 内存 | 是否严格隔离 |
+| --- | --- | --- | --- |
+| DuckDB | 一个全局线程池（`threads`），所有查询共用，没有优先级 | 一个全局上限（`memory_limit`，默认为 RAM 的 80%），缓存和算子共用 | 否。部分操作绕过 buffer manager，索引不受 buffer manager 管理 |
+| SlateDB 0.17 | 使用调用方的 Tokio runtime。compaction、GC、写入可以放到不同的 runtime 上 | 没有全局上限。`max_unflushed_bytes` 让写入暂停 | 否 |
+| RocksDB | HIGH 线程池运行 flush，LOW 线程池运行 compaction | — | 否 |
+| ScyllaDB（Seastar） | 每个核一个线程。前后台在同一个线程上，按 scheduling group 的 share 分配 CPU 时间；share 由控制器根据积压调整 | — | 按 share 分配，不是硬隔离 |
+
+资料：
+
+- DuckDB Configuration Overview：https://duckdb.org/docs/2.0/configuration/overview.html
+- DuckDB Out-of-Memory Issues：https://duckdb.org/docs/2.0/guides/performance/oom.html
+- Memory Management in DuckDB（2024）：https://duckdb.org/2024/07/09/memory-management.html
+- SlateDB DbBuilder：https://docs.rs/slatedb/latest/slatedb/struct.DbBuilder.html
+- SlateDB Settings：https://docs.rs/slatedb/latest/slatedb/config/struct.Settings.html
+- RocksDB Wiki, Thread Pool：https://github.com/facebook/rocksdb/wiki/Thread-Pool
+- ScyllaDB, How Scylla Leverages Control Theory to Keep Compactions Under Control（2018）：https://www.scylladb.com/2018/06/12/scylla-leverages-control-theory/
+- Seastar Tutorial, Isolation of application components：https://docs.seastar.io/master/tutorial.html
+- DataFusion MemoryPool（55.2.0）：https://docs.rs/datafusion-execution/55.2.0/datafusion_execution/memory_pool/trait.MemoryPool.html
+- DataFusion disk_manager.rs（55.2.0）：https://docs.rs/datafusion-execution/55.2.0/src/datafusion_execution/disk_manager.rs.html
+- Yang et al., "FIFO queues are all you need for cache eviction", SOSP 2023
