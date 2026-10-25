@@ -1,6 +1,13 @@
+use std::sync::Mutex;
+
 use super::tests::{batch, close, config, fixture, until};
 use super::*;
+use crate::api::{
+    CheckpointPhase, EngineError, OperationState, OperationTracker, Put, QueryableTracker,
+    ServiceLifecycle, Writer,
+};
 use crate::checkpoint::{ArtifactKind, Manifest, ResultSegment};
+use crate::wal::RevisionToken;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_checkpoint_winners_results_and_fixed_capture() {

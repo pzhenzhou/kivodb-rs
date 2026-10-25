@@ -1,8 +1,14 @@
 use super::publication_tests::{Memory, bind, configured};
 use super::tests::{batch, close, fixture, until};
 use super::*;
+use crate::api::{
+    CheckpointPhase, CheckpointTracker, EngineError, OperationState, OperationTracker,
+    QueryableTracker, Writer,
+};
 use crate::catalog::{CreateOptions, TableSpec};
+use crate::common::identity::OperationId;
 use crate::database::Database;
+use crate::wal::{RevisionToken, WalStore};
 
 pub(super) async fn create(db: &Database<Memory>, name: &str) -> WriteTable {
     let spec: TableSpec = serde_json::from_value(serde_json::json!({"name":name,"columns":{"id":{"type":"int64"}},"keys":{"pk":["id"]},"primary_key":"pk","value":{"nullable":true}})).unwrap();

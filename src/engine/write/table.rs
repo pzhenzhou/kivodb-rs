@@ -1,0 +1,659 @@
+//! Table state, preparation, snapshots, replay, and accepted-request ownership.
+use std::collections::HashMap;
+use std::mem;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use governor::clock;
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
+
+use super::indexing::{IndexSample, ReadView};
+use super::runs::{self, RunPin, RunStore};
+use super::{
+    backlog, checkpointing, compaction, garbage, indexing, input, maintenance, operation_id, worker,
+};
+#[cfg(test)]
+use super::{checkpoint_tests, index_tests, publication_tests, tests};
+use crate::admission::PutAdmission;
+use crate::api::{
+    CloseReport, CommitResult, EngineError, LogIdentity, OperationId, ResourceRejection,
+    UnknownCause,
+};
+use crate::authority::Head;
+use crate::common::config::KivoConfig;
+use crate::common::schema::TableDef;
+use crate::gc;
+use crate::index::base::{OperationSource, PkSnapshot, UnavailablePkSnapshot};
+use crate::resources::{Claim, Lease, Ledger, Pool, ReservedPool};
+use crate::storage::analytics::{HistoryFormat, file_write};
+use crate::wal::{AppendTimings, DecidedRecord, RecordBody, WalError, WalExecutor, WalStore};
+
+/// Phase totals for the last successful group. Backend contains write and sync.
+#[derive(Clone, Debug, Default)]
+pub struct WriteSample {
+    /// Sum over the group's requests of the wait from acceptance to preparation.
+    pub preparation_queue: Duration,
+    /// Sum over the group's requests of input validation and digest time.
+    pub validation_digest: Duration,
+    /// Sum over the group's requests of IPC payload encoding and Q sizing.
+    pub ipc: Duration,
+    /// Wait for a finalizer slot before the group decision.
+    pub finalize_queue: Duration,
+    /// Time to select the group's requests and build its decision.
+    pub finalization: Duration,
+    /// Sum over the group's requests of the wait from ready to the decision.
+    pub group_wait: Duration,
+    /// Batch collection time when `wait_for_batch_on_idle` is set; zero otherwise.
+    pub batch_wait: Duration,
+    /// Time to publish the group at I after the durable WAL receipt.
+    pub ingestion: Duration,
+    /// WAL append phase timings from the receipt.
+    pub wal: AppendTimings,
+    /// Number of requests in the group.
+    pub requests: usize,
+    /// Number of rows in the group.
+    pub rows: u64,
+    /// Encoded WAL bytes of the group.
+    pub encoded_bytes: u64,
+}
+#[cfg(not(test))]
+pub(super) type WriteClock = clock::MonotonicClock;
+#[cfg(test)]
+pub(super) type WriteClock = clock::FakeRelativeClock;
+
+pub(crate) struct WriteService {
+    pub(super) operation_ids: Arc<dyn operation_id::OperationIds>,
+    pub(super) config: KivoConfig,
+    pub(super) admission: PutAdmission<WriteClock>,
+    #[cfg(test)]
+    pub(super) clock: WriteClock,
+    pub(super) checkpoint_space: Arc<Semaphore>,
+    pub(super) checkpoint_cpu: Arc<Semaphore>,
+    pub(super) compaction_space: Arc<Semaphore>,
+    pub(super) compaction_queue: Mutex<compaction::Queue>,
+    pub(super) compaction_workspace: Arc<ReservedPool>,
+    pub(crate) protection: Arc<gc::Registry>,
+    pub(super) resident_space: Arc<Pool>,
+    pub(super) resident_bases: Arc<Pool>,
+    pub(super) maintenance_cpu: Arc<Semaphore>,
+    pub(super) observation_slots: Arc<Semaphore>,
+    pub(crate) resources: Arc<Ledger>,
+    pub(super) _completion: Lease,
+    pub(super) q_workspace: Arc<ReservedPool>,
+    pub(super) cpu: Arc<Semaphore>,
+    pub(super) finalizers: Arc<Semaphore>,
+    pub(super) failed: AtomicBool,
+    pub(super) scheduler: Arc<indexing::Scheduler>,
+    pub(super) health_changed: watch::Sender<u64>,
+    pub(super) store: Arc<WalStore>,
+    pub(crate) wal: WalExecutor,
+}
+pub(super) struct Gate {
+    pub(super) active: bool,
+    pub(super) closed: bool,
+    pub(super) dropped: bool,
+    pub(super) drop_pending: Option<String>,
+    pub(super) sender: Option<mpsc::Sender<worker::Prepared>>,
+    pub(super) pending:
+        HashMap<OperationId, watch::Sender<Option<Result<CommitResult, EngineError>>>>,
+    pub(super) accepted: usize,
+    pub(super) pending_bytes: u64,
+}
+pub(super) struct PublicationState {
+    pub(super) runs: RunStore,
+    pub(super) last_write: WriteSample,
+    pub(super) index: indexing::State,
+}
+
+pub(crate) struct Table {
+    pub(super) gc_owner: Arc<file_write::Registry>,
+    pub(super) garbage: Mutex<garbage::State>,
+    pub(super) file_writers: Mutex<Vec<Arc<file_write::Registry>>>,
+    pub(super) definition: Arc<TableDef>,
+    pub(super) history_format: Option<Arc<HistoryFormat>>,
+    pub(super) backlog: Mutex<backlog::State>,
+    pub(super) readers: Arc<AtomicUsize>,
+    pub(super) service: Arc<WriteService>,
+    pub(super) gate: Mutex<Gate>,
+    pub(super) publication: Mutex<PublicationState>,
+    #[cfg(test)]
+    pub(super) analytics_full_rebases: AtomicU64,
+    #[cfg(test)]
+    pub(super) analytics_overlay_rows: AtomicU64,
+    pub(super) checkpoint: Mutex<checkpointing::State>,
+    pub(super) compaction: Mutex<Arc<compaction::State>>,
+    pub(super) checkpoint_idle: watch::Sender<bool>,
+    pub(super) maintenance: Mutex<maintenance::State>,
+    pub(super) maintenance_scheduled: AtomicBool,
+    pub(super) maintenance_idle: watch::Sender<bool>,
+    pub(super) timer_done: watch::Sender<bool>,
+    pub(super) index_scheduled: AtomicBool,
+    pub(super) index_stopped: AtomicBool,
+    pub(super) pk_source: Mutex<Arc<dyn PkSnapshot>>,
+    pub(super) operation_source: Mutex<Option<Arc<dyn OperationSource>>>,
+    pub(super) index_idle: watch::Sender<bool>,
+    pub(super) index_changed: watch::Sender<u64>,
+    pub(super) index_notifications: AtomicU64,
+    #[cfg(test)]
+    pub(super) checkpoint_hooks: checkpoint_tests::Hooks,
+    #[cfg(test)]
+    pub(super) publication_hooks: publication_tests::Hooks,
+    #[cfg(test)]
+    pub(super) index_hooks: index_tests::Hooks,
+    pub(super) drained: Notify,
+    pub(super) worker_done: watch::Sender<bool>,
+    pub(super) close_done: watch::Sender<Option<CloseReport>>,
+    pub(super) closing: AtomicBool,
+    #[cfg(test)]
+    pub(super) hooks: tests::Hooks,
+}
+/// Immutable history handle. Preparation completion order determines commit order.
+#[derive(Clone)]
+pub struct WriteTable {
+    pub(crate) inner: Arc<Table>,
+}
+impl WriteTable {
+    pub(crate) fn prepared(definition: Arc<TableDef>, service: Arc<WriteService>) -> Self {
+        let (sender, receiver) = mpsc::channel(service.config.write.pending_capacity);
+        let runs = RunStore::default();
+        let pin = runs
+            .pin(definition.identity().clone(), 0, 0)
+            .expect("empty private pin");
+        let history_format = HistoryFormat::from_definition(&definition)
+            .expect("TableDef construction validates immutable history control")
+            .map(Arc::new);
+        let indexes = indexing::State::new(definition.clone(), pin, history_format.clone());
+        let inner = Arc::new(Table {
+            gc_owner: Arc::new(file_write::Registry::default()),
+            garbage: Mutex::new(garbage::State::default()),
+            history_format,
+            file_writers: Mutex::new(Vec::new()),
+            backlog: Mutex::new(backlog::State::default()),
+            readers: Arc::new(AtomicUsize::new(0)),
+            definition,
+            service,
+            gate: Mutex::new(Gate {
+                active: false,
+                closed: false,
+                dropped: false,
+                drop_pending: None,
+                sender: Some(sender),
+                pending: HashMap::new(),
+                accepted: 0,
+                pending_bytes: 0,
+            }),
+            publication: Mutex::new(PublicationState {
+                runs,
+                last_write: WriteSample::default(),
+                index: indexes,
+            }),
+            #[cfg(test)]
+            analytics_full_rebases: AtomicU64::new(0),
+            #[cfg(test)]
+            analytics_overlay_rows: AtomicU64::new(0),
+            checkpoint: Mutex::new(checkpointing::State::default()),
+            compaction: Mutex::new(Arc::new(compaction::State::default())),
+            checkpoint_idle: watch::channel(true).0,
+            maintenance: Mutex::new(maintenance::State::default()),
+            maintenance_scheduled: AtomicBool::new(false),
+            maintenance_idle: watch::channel(true).0,
+            timer_done: watch::channel(true).0,
+            index_scheduled: AtomicBool::new(false),
+            index_stopped: AtomicBool::new(false),
+            pk_source: Mutex::new(Arc::new(UnavailablePkSnapshot)),
+            operation_source: Mutex::new(None),
+            index_idle: watch::channel(true).0,
+            index_changed: indexing::channel(),
+            index_notifications: indexing::counter(),
+            #[cfg(test)]
+            checkpoint_hooks: checkpoint_tests::Hooks::default(),
+            #[cfg(test)]
+            publication_hooks: publication_tests::Hooks::default(),
+            #[cfg(test)]
+            index_hooks: index_tests::Hooks::default(),
+            drained: Notify::new(),
+            worker_done: watch::channel(false).0,
+            close_done: watch::channel(None).0,
+            closing: AtomicBool::new(false),
+            #[cfg(test)]
+            hooks: tests::Hooks::default(),
+        });
+        let owner = inner.clone();
+        tokio::spawn(async move {
+            let child = owner.clone();
+            if tokio::spawn(worker::run(child, receiver)).await.is_err() {
+                owner.service.mark_failed();
+            }
+            owner.worker_done.send_replace(true);
+        });
+        Self { inner }
+    }
+
+    pub(crate) fn activate(&self) -> Result<(), EngineError> {
+        let mut gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.closed {
+            return Err(EngineError::Closed);
+        }
+        let first = !gate.active;
+        gate.active = true;
+        drop(gate);
+        self.inner.service.scheduler.request(&self.inner);
+        if first {
+            maintenance::start_timer(&self.inner);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bind_base(&self, head: &Head) -> Result<(), EngineError> {
+        let authority = head
+            .bootstrap
+            .as_ref()
+            .ok_or_else(|| crate::checkpoint::corrupt("missing bootstrap authority"))?;
+        let root = self.inner.service.protection.bootstrap(authority)?;
+        if root.object() != &head.current.manifest {
+            return Err(crate::checkpoint::corrupt("bootstrap head identity"));
+        }
+        self.inner
+            .service
+            .protection
+            .authority(self.identity(), &root)?;
+        let mut publication = self
+            .inner
+            .publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut view = (*publication.index.view).clone();
+        view.base = Some(root.object().clone());
+        view.protection = Some(root);
+        view.epoch += 1;
+        publication.index.view = Arc::new(view);
+        Ok(())
+    }
+
+    pub(crate) fn seal(&self) {
+        self.inner.gc_owner.seal();
+        self.inner.index_stopped.store(true, Ordering::Release);
+        self.inner
+            .index_changed
+            .send_modify(|n| *n = n.wrapping_add(1));
+        self.inner
+            .gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed = true;
+        for owner in self
+            .inner
+            .file_writers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            owner.seal();
+        }
+    }
+
+    /// Exact immutable table/history identity; names cannot rebind this handle.
+    pub fn identity(&self) -> &LogIdentity {
+        self.inner.definition.identity()
+    }
+
+    /// Capture an ingestion interval. This does not expose a query capability.
+    pub fn pin_ingested(&self, after: u64, through: u64) -> Result<RunPin, EngineError> {
+        let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.dropped {
+            return Err(EngineError::Dropped);
+        }
+        if gate.closed {
+            return Err(EngineError::Closed);
+        }
+        if let Some(operation) = &gate.drop_pending {
+            return Err(EngineError::DropPending {
+                operation: operation.clone(),
+            });
+        }
+        let mut pin = self
+            .inner
+            .publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .runs
+            .pin(self.identity().clone(), after, through)?;
+        pin.reader = Some(Arc::new(runs::ReaderLease::new(self.inner.readers.clone())));
+        Ok(pin)
+    }
+
+    /// Pin the complete relation at Q. This does not execute a query.
+    pub fn read_view(&self) -> Result<Arc<ReadView>, EngineError> {
+        let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.dropped {
+            return Err(EngineError::Dropped);
+        }
+        if let Some(operation) = &gate.drop_pending {
+            return Err(EngineError::DropPending {
+                operation: operation.clone(),
+            });
+        }
+        if !gate.active {
+            return Err(EngineError::NotFound);
+        }
+        if gate.closed {
+            return Err(EngineError::Closed);
+        }
+        let p = self
+            .inner
+            .publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut view = (*p.index.view).clone();
+        let lease = Arc::new(runs::ReaderLease::new(self.inner.readers.clone()));
+        view.tail.reader = Some(lease.clone());
+        view.reader = Some(lease);
+        Ok(Arc::new(view))
+    }
+
+    /// Cumulative index work plus current unindexed debt, enumerated outside locks.
+    pub fn index_sample(&self) -> IndexSample {
+        let (mut sample, pin) = {
+            let publication = self
+                .inner
+                .publication
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (
+                {
+                    let mut sample = publication.index.sample.clone();
+                    sample.retry = publication.index.retry.snapshot();
+                    sample
+                },
+                publication
+                    .runs
+                    .pin(
+                        self.identity().clone(),
+                        publication.index.view.queryable,
+                        publication.runs.ingested,
+                    )
+                    .expect("publication bounds"),
+            )
+        };
+        sample.notifications = self.inner.index_notifications.load(Ordering::Relaxed);
+        for raw in pin.records() {
+            sample.backlog_bytes = sample.backlog_bytes.saturating_add(raw.logical_bytes());
+            sample.oldest_unindexed_age =
+                sample.oldest_unindexed_age.max(raw.ingested_at.elapsed());
+        }
+        sample
+    }
+
+    /// Diagnostics for the most recent successful group, captured with I.
+    pub fn last_write_sample(&self) -> WriteSample {
+        self.inner
+            .publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_write
+            .clone()
+    }
+
+    pub(crate) fn recovered_reclaim(&self, through: u64) {
+        maintenance::recovered(&self.inner, through);
+    }
+
+    pub(crate) fn replay(&self, record: DecidedRecord) -> Result<(), EngineError> {
+        // Called only on a private, inactive table during blocking recovery.
+        if let RecordBody::Data {
+            payload: Some(batch),
+            mutations,
+            request_digest,
+            ..
+        } = &record.body
+        {
+            let (_, checked, digest) = input::prepare(
+                &self.inner.definition,
+                batch.clone(),
+                &self.inner.service.config.dynamic,
+            )?;
+            if checked != *mutations || digest != *request_digest {
+                return Err(EngineError::Corruption {
+                    reason: "recovered payload/key mismatch".into(),
+                });
+            }
+        }
+        if record.schema_version != self.inner.definition.schema_version() {
+            return Err(EngineError::Unsupported {
+                operation: "schema evolution replay",
+            });
+        }
+        if let RecordBody::Schema { definition } = &record.body
+            && serde_json::to_value(self.inner.definition.as_ref()).map_err(input::invalid)?
+                != definition.definition
+        {
+            return Err(EngineError::Corruption {
+                reason: "recovered schema mismatch".into(),
+            });
+        }
+        let config = &self.inner.service.config;
+        if record.revision > config.checkpoint.max_result_records as u64 {
+            return Err(EngineError::CheckpointCapacity {
+                resource: "result records",
+                required: record.revision,
+                limit: config.checkpoint.max_result_records as u64,
+            });
+        }
+        let (raw, state, workspace) = match &record.body {
+            RecordBody::Data {
+                payload: Some(batch),
+                mutations,
+                ..
+            } => {
+                let raw = input::input_bytes(batch)
+                    .saturating_add(2048)
+                    .saturating_add(
+                        mutations
+                            .iter()
+                            .map(|m| m.primary_key.capacity() as u64 + 128)
+                            .sum::<u64>(),
+                    );
+                let (state, scratch) = input::index_cost(
+                    &self.inner.definition,
+                    batch,
+                    config.write.index_retained_bytes,
+                )?;
+                (raw, state, scratch.saturating_add(raw))
+            }
+            _ => (2048, 4096, 4096),
+        };
+        if workspace > config.write.index_workspace_bytes {
+            return Err(EngineError::ResourceExhausted {
+                resource: "replay Q workspace",
+            });
+        }
+        let mut lease = self.inner.service.resources.reserve(
+            &mut self.inner.service.resources.lock(),
+            vec![
+                Claim::history(
+                    "raw retained",
+                    self.identity(),
+                    raw,
+                    config.write.retained_bytes,
+                ),
+                Claim::history(
+                    "Q retained",
+                    self.identity(),
+                    state,
+                    config.write.index_retained_bytes,
+                ),
+                Claim::global(
+                    "Q retained",
+                    state,
+                    config.write.index_retained_global_bytes,
+                ),
+            ],
+            "replay",
+        )?;
+        let reservation = runs::RevisionReservation {
+            raw: Some(lease.take("raw retained")),
+            q: Some(Arc::new(lease.take("Q retained"))),
+            workspace,
+        };
+        self.inner
+            .publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .runs
+            .append_reserved(
+                self.identity(),
+                record,
+                self.inner.service.config.write.retained_bytes,
+                reservation,
+            )
+    }
+
+    pub(super) fn available(&self) -> Result<(), EngineError> {
+        let g = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+        check_available(&self.inner, &g)
+    }
+}
+pub(super) fn check_available(table: &Table, gate: &Gate) -> Result<(), EngineError> {
+    if gate.dropped {
+        return Err(EngineError::Dropped);
+    }
+    if let Some(operation) = &gate.drop_pending {
+        return Err(EngineError::DropPending {
+            operation: operation.clone(),
+        });
+    }
+    if gate.closed {
+        return Err(EngineError::Closed);
+    }
+    if !gate.active {
+        return Err(EngineError::NotFound);
+    }
+    if table.service.failed.load(Ordering::Acquire) {
+        return Err(failed());
+    }
+    if let Some(error) = &table
+        .publication
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .index
+        .failure
+    {
+        return Err(error.clone());
+    }
+    if let Some(error) = table
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .capacity_failure()
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+pub(super) fn failed() -> EngineError {
+    EngineError::ComponentFailed {
+        component: "write",
+        reason: "service requires recovery".into(),
+    }
+}
+pub(super) fn wal_rejected(e: WalError) -> EngineError {
+    match e {
+        WalError::ResourceExhausted { .. } => EngineError::ResourceExhausted {
+            resource: "WAL preparation/dispatch",
+        },
+        WalError::Closed => EngineError::Closed,
+        WalError::InvalidInput { reason } => input::invalid(reason),
+        e => EngineError::ComponentFailed {
+            component: "WAL",
+            reason: e.to_string(),
+        },
+    }
+}
+#[must_use]
+pub(super) struct Accepted {
+    pub(super) table: Arc<Table>,
+    pub(super) operation: OnceLock<OperationId>,
+    pub(super) completion: watch::Sender<Option<Result<CommitResult, EngineError>>>,
+    pub(super) lease: Mutex<Lease>,
+    pub(super) bytes: AtomicU64,
+    pub(super) q_workspace: AtomicU64,
+    pub(super) accepted: Instant,
+    pub(super) wal_started: Arc<AtomicBool>,
+}
+impl Accepted {
+    pub(super) fn operation(&self) -> &OperationId {
+        // Only the admission owner can dispatch work, after installing the ID.
+        self.operation
+            .get()
+            .expect("Accepted ID initialized before dispatch")
+    }
+
+    pub(super) fn tighten(&self, bytes: u64) -> Result<(), EngineError> {
+        let old = self.bytes.load(Ordering::Acquire);
+        if bytes > old {
+            return Err(EngineError::ReservationRejected(Arc::new(
+                ResourceRejection {
+                    dimension: "prepare model bound",
+                    history: Some(self.table.definition.identity().clone()),
+                    required: bytes,
+                    available: old,
+                    limit: old,
+                    phase: "prepare",
+                },
+            )));
+        }
+        self.lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resize("accepted bytes", bytes, "prepare")?;
+        self.bytes.store(bytes, Ordering::Release);
+        self.table
+            .gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_bytes -= old - bytes;
+        Ok(())
+    }
+
+    pub(super) fn finish(&self, result: Result<CommitResult, EngineError>) {
+        self.completion.send_replace(Some(result));
+    }
+}
+impl Drop for Accepted {
+    fn drop(&mut self) {
+        if self.completion.borrow().is_none() {
+            self.table.service.mark_failed();
+            let error = if self.wal_started.load(Ordering::Acquire) {
+                EngineError::OutcomeUnknown {
+                    identity: self.table.definition.identity().clone(),
+                    operation: self.operation().clone(),
+                    cause: UnknownCause::CompletionLost,
+                }
+            } else {
+                failed()
+            };
+            self.completion.send_replace(Some(Err(error)));
+        }
+        // Drain is a release barrier, including the final accepted-work lease.
+        if let Ok(lease) = self.lease.get_mut() {
+            let empty = lease.take_many(&[]);
+            drop(mem::replace(lease, empty));
+        } else {
+            self.table.service.mark_failed();
+        }
+        let mut gate = self.table.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(operation) = self.operation.get() {
+            gate.pending.remove(operation);
+        }
+        gate.accepted -= 1;
+        gate.pending_bytes -= self.bytes.load(Ordering::Acquire);
+        drop(gate);
+        #[cfg(test)]
+        self.table.hooks.accepted_at_drain.store(
+            self.table.service.resources.used("accepted requests"),
+            Ordering::Release,
+        );
+        self.table.drained.notify_one();
+    }
+}

@@ -1,11 +1,16 @@
 //! Abrupt child-process exits bypass Drop at protocol boundaries. This proves
 //! process restart behavior, not power-loss durability of the test object store.
+use std::sync::Mutex;
+
 use super::publication_tests::configured;
 use super::tests::{batch, until};
 use super::*;
+use crate::api::{CheckpointTracker, OperationState, OperationTracker, QueryableTracker, Writer};
 use crate::catalog::{CreateOptions, MetadataObjects, TableSpec};
+use crate::common::config::KivoConfig;
 use crate::database::Database;
 use crate::object_store::*;
+use crate::wal::LogIdentity;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Stored {

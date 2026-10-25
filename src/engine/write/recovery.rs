@@ -5,9 +5,12 @@ use futures_util::future::BoxFuture;
 use serde::Deserialize;
 
 use super::*;
+use crate::api::EngineError;
 use crate::index::base::{DirectorySnapshot, OperationSource, PkSnapshot};
 use crate::object_store::{ObjectBytes, ObjectIdentity};
 use crate::storage::analytics::{Coverage, ObjectKind, ObjectRef, SubtreeSummary};
+#[cfg(test)]
+use crate::wal::LogIdentity;
 
 /// Authenticated control bytes under the fenced CURRENT identity. The reader
 /// validates schema and the four necessary root pages, without walking all

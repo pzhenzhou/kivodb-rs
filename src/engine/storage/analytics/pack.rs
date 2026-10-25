@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::file_write::{DataObjects, EncodedFile, FileTicket, FileWriter};
+use super::file_write::{ArtifactBytes, DataObjects, EncodedArtifact, FileTicket, FileWriter};
 use super::page::Page;
 use super::tree::{Candidate, Link, LocalRef, Node};
 use super::*;
@@ -35,8 +35,8 @@ struct Metadata {
 struct Pending {
     key: ObjectKey,
     count: usize,
-    encoding: Option<FileTicket<(Arc<EncodedFile>, Metadata)>>,
-    encoded: Option<(Arc<EncodedFile>, Metadata)>,
+    encoding: Option<FileTicket<EncodedArtifact<Metadata>>>,
+    encoded: Option<EncodedArtifact<Metadata>>,
     upload: Option<FileTicket<Arc<ObjectRef>>>,
 }
 /// A complete local dependency graph and its original upload identities. Keep
@@ -261,12 +261,12 @@ impl PackProposal {
                 }
             }
             if pending.upload.is_none() {
-                let (file, _) = pending
+                let encoded = pending
                     .encoded
                     .as_ref()
                     .ok_or_else(|| format("missing encoded pack"))?;
                 pending.upload = Some(writer.upload_object_owned(
-                    file.clone(),
+                    encoded.file.clone(),
                     pending.key.clone(),
                     ObjectKind::DirectoryPack,
                     deadline,
@@ -278,7 +278,7 @@ impl PackProposal {
             // On Unknown, preserve the exact file and key. Retrying confirms or
             // resends that identity through the original upload owner.
             let object = result?;
-            let (_, metadata) = pending.encoded.as_ref().unwrap();
+            let metadata = &pending.encoded.as_ref().unwrap().metadata;
             if let Some(protection) = protection {
                 protection.confirmed(references::identity(&object)?, metadata.children.clone())?;
             }
@@ -356,7 +356,7 @@ fn encode_pack(
     pages: &[Page],
     limits: &crate::common::config::AnalyticsFormatLimits,
     recording: EdgeRecording,
-) -> Result<(Vec<u8>, Metadata), EngineError> {
+) -> Result<ArtifactBytes<Metadata>, EngineError> {
     let schema = page_schema(pages[0].binding()).map_err(format_error)?;
     let mut bytes = Vec::new();
     let mut writer = arrow_ipc::writer::FileWriter::try_new(&mut bytes, &schema).map_err(format)?;
@@ -449,7 +449,7 @@ fn encode_pack(
         footer_length: footer_len as u64,
         footer_digest: crate::object_store::digest(&bytes[offset..offset + footer_len]),
     };
-    Ok((bytes, metadata))
+    Ok(ArtifactBytes { bytes, metadata })
 }
 
 #[cfg(test)]

@@ -1,21 +1,29 @@
 //! Opt-in F3 experiment. Synthetic immutable input pages use the real IPC codec.
 //! The FIFO cache is experiment-only and does not change the format.
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use page::{FileKey, PrimaryValue, VerifiedPage};
 use scheduler::{PageRequest, PageSource, Scheduler};
 
 use super::*;
 use crate::api::{EngineError, LogIdentity};
-use crate::common::config::{ArtifactCaps, FileWriteConfig, TreeBuildConfig};
+use crate::common::config::{
+    AnalyticsFormatLimits, ArtifactCaps, FileWriteConfig, TreeBuildConfig,
+};
 use crate::object_store::{ObjectError, ObjectIdentity, ObjectKey, VerifiedBytes};
 use crate::resources::{Claim, Ledger};
 use crate::storage::analytics::file_write::{DataObjects, FileWriter};
 use crate::storage::analytics::fixtures::StoredPages;
 use crate::storage::analytics::pack::PackProposal;
+use crate::storage::analytics::page::{
+    ChildEntry, Entries, FileKey, LeafEntry, Page, PrimaryValue, VerifiedPage,
+};
 use crate::storage::analytics::read::ReadCancellation;
+use crate::storage::analytics::{
+    DirectoryKind, ObjectKind, ObjectRef, PageRef, PageSchema, ReferenceBound, SubtreeSummary,
+    page_schema, schema_identity,
+};
 
 pub(crate) fn key(n: u64, width: usize) -> Vec<u8> {
     if width == 79 {

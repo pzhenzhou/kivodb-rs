@@ -3,7 +3,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::retry::Retry;
-use super::{EngineError, WriteTable, check_available};
+use super::{WriteTable, check_available};
+use crate::api::EngineError;
 use crate::gc::{GcReport, GraphSource};
 use crate::object_store::MaintenanceObjects;
 

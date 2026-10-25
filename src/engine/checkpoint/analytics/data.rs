@@ -9,6 +9,7 @@ use crate::common::config::{FileWriteConfig, FlatEncodingBound};
 use crate::common::schema::TableDef;
 use crate::index::KeyCodec;
 use crate::storage::analytics::HistoryFormat;
+use crate::storage::analytics::file_write::ArtifactBytes;
 use crate::storage::flat_probe::FlatInput;
 
 /// Keep user arrays and their extension metadata. FieldID determines the
@@ -347,22 +348,25 @@ pub(crate) async fn encode_block<
         let statistics = writer
             .encode_artifact(caps.encoded, caps.decoded, move || {
                 let stats = super::metadata::statistics(&definition, &logical, caps)?;
-                Ok((super::metadata::ipc(&stats, caps)?, ()))
+                Ok(ArtifactBytes {
+                    bytes: super::metadata::ipc(&stats, caps)?,
+                    metadata: (),
+                })
             })?
             .wait()
             .await?
-            .0;
+            .file;
         let sparse_rows = file_rows.clone();
         let sparse = writer
             .encode_artifact(caps.encoded, caps.decoded, move || {
-                Ok((
-                    super::metadata::ipc(&super::metadata::sparse(&sparse_rows)?, caps)?,
-                    (),
-                ))
+                Ok(ArtifactBytes {
+                    bytes: super::metadata::ipc(&super::metadata::sparse(&sparse_rows)?, caps)?,
+                    metadata: (),
+                })
             })?
             .wait()
             .await?
-            .0;
+            .file;
         let mut blooms = Vec::new();
         for key_id in format.layout().bloom_keys() {
             let logical = batch.slice(offset, length);
@@ -384,14 +388,18 @@ pub(crate) async fn encode_block<
                             .map(|(_, key)| key.as_bytes().to_vec())
                             .ok_or_else(|| super::super::corrupt("missing declared Bloom key"))
                     });
-                    Ok((
-                        super::metadata::bloom(logical.num_rows() as u64, keys, caps.encoded)?,
-                        (),
-                    ))
+                    Ok(ArtifactBytes {
+                        bytes: super::metadata::bloom(
+                            logical.num_rows() as u64,
+                            keys,
+                            caps.encoded,
+                        )?,
+                        metadata: (),
+                    })
                 })?
                 .wait()
                 .await?
-                .0;
+                .file;
             blooms.push((key_id, bloom));
         }
         files.push(LocalFile {

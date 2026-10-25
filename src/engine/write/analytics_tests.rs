@@ -1,12 +1,16 @@
 //! Controlled read inputs exercise the production Q consumer, not a remote reader.
 use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 
 use super::tests::{batch, config, until};
 use super::*;
+use crate::api::{EngineError, QueryableTracker, ServiceLifecycle, Writer};
+use crate::common::config::KivoConfig;
 use crate::index::base::*;
 use crate::storage::analytics::page::FileKey;
 use crate::storage::analytics::*;
-use crate::wal::WalStorage;
+use crate::wal::{LogIdentity, WalStorage, WalStore};
 
 pub(super) struct Source {
     values: Mutex<BTreeMap<crate::index::EncodedKey, BaseLocation>>,

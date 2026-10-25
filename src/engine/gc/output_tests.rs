@@ -14,7 +14,9 @@ use crate::object_store::{
 };
 use crate::resources::Ledger;
 use crate::storage::analytics::ObjectKind;
-use crate::storage::analytics::file_write::{DataObjects, FileWriter};
+use crate::storage::analytics::file_write::{
+    ArtifactBytes, DataObjects, EncodedArtifact, FileWriter,
+};
 
 #[test]
 fn poisoned_registry_rejects_output_admission() {
@@ -175,8 +177,13 @@ async fn upload_lifetime(observer: Observer) {
         },
     )
     .unwrap();
-    let (file, ()) = writer
-        .encode_artifact(32, 32, || Ok((vec![7; 32], ())))
+    let EncodedArtifact { file, .. } = writer
+        .encode_artifact(32, 32, || {
+            Ok(ArtifactBytes {
+                bytes: vec![7; 32],
+                metadata: (),
+            })
+        })
         .unwrap()
         .wait()
         .await

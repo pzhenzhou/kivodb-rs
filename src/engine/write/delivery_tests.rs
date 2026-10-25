@@ -2,8 +2,13 @@ use super::maintenance_tests::{checkpoint, create};
 use super::publication_tests::{Memory, configured};
 use super::tests::{batch, until};
 use super::*;
+use crate::api::{
+    CheckpointTracker, EngineError, OperationState, OperationTracker, Put, QueryableTracker,
+    ServiceLifecycle, Writer,
+};
 use crate::catalog::{CatalogError, DropOptions};
 use crate::database::Database;
+use crate::wal::RevisionToken;
 fn drop_options(id: &str) -> DropOptions {
     DropOptions {
         operation_id: id.into(),

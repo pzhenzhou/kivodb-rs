@@ -1,7 +1,12 @@
-use std::sync::atomic::AtomicUsize;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use super::tests::{batch, close, config, fixture, until};
 use super::*;
+use crate::api::{
+    EngineError, OperationState, OperationTracker, Put, QueryableTracker, ServiceLifecycle, Writer,
+};
+use crate::wal::LogIdentity;
 
 #[derive(Default)]
 pub(super) struct Hooks {

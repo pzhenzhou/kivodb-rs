@@ -1,5 +1,7 @@
 use super::tests::{batch, close, config, fixture, until};
 use super::*;
+use crate::api::{EngineError, Put, QueryableTracker, Writer};
+use crate::wal::LogIdentity;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn coverage_is_reserved_before_prepare_and_rejected_vector_leaves_no_charge() {

@@ -2,6 +2,7 @@
 use std::path::PathBuf;
 
 use super::*;
+use crate::api::{CheckpointPhase, EngineError};
 use crate::common::config::MaintenanceLimits;
 use crate::storage::analytics::file_write::FileWriter;
 

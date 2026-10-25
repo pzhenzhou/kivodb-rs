@@ -1,7 +1,15 @@
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+
 use super::tests::{batch, close, config, fixture, until};
 use super::*;
+use crate::api::{
+    CheckpointPhase, CheckpointTracker, EngineError, OperationState, OperationTracker,
+    QueryableTracker, ServiceLifecycle, Writer,
+};
 use crate::catalog::MetadataObjects;
 use crate::catalog::persistence::Limits;
+use crate::common::config::KivoConfig;
 use crate::object_store::*;
 
 #[derive(Default)]

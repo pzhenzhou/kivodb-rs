@@ -1,0 +1,174 @@
+//! Put admission and request ownership transfer.
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+use tokio::sync::watch;
+
+use super::{Accepted, WriteTable, check_available, failed};
+use crate::api::{CommitResult, EngineError, Put, PutTicket, ResourceRejection, Writer};
+use crate::common::config;
+use crate::common::schema::ValueMode;
+use crate::resources::Claim;
+use crate::write::{backlog, input, worker};
+
+impl Writer for WriteTable {
+    fn submit_put(&self, input: Put) -> Result<PutTicket, EngineError> {
+        let shape = input::shape(&input.records)?;
+        let key_fields = self
+            .inner
+            .definition
+            .keys()
+            .iter()
+            .map(|k| k.fields.len() as u64)
+            .sum::<u64>();
+        let bytes = shape.reservation(
+            self.inner.definition.value_mode() == ValueMode::Dynamic,
+            key_fields,
+            self.inner.service.config.wal.max_record_bytes,
+        );
+        let fields = self
+            .inner
+            .definition
+            .keys()
+            .iter()
+            .flat_map(|k| k.fields.iter())
+            .collect::<BTreeSet<_>>();
+        let path_depth = fields.iter().map(|p| p.0.len() as u64).max().unwrap_or(1);
+        let key_bound = shape
+            .expanded
+            .saturating_mul(key_fields + 3)
+            .saturating_mul(2)
+            .saturating_add(
+                (input.records.num_rows() as u64)
+                    .saturating_mul(key_fields + 3)
+                    .saturating_mul(128),
+            );
+        let (q_state, q_work) = config::index_revision_cost(
+            input.records.num_rows() as u64,
+            key_bound,
+            fields.len() as u64,
+            self.inner.definition.keys().len() as u64,
+            path_depth,
+            self.inner.service.config.write.index_retained_bytes,
+        );
+        let q_work = q_work.saturating_add(bytes);
+        if q_work > self.inner.service.config.write.index_workspace_bytes {
+            return Err(EngineError::ReservationRejected(Arc::new(
+                ResourceRejection {
+                    dimension: "Q workspace",
+                    history: Some(self.identity().clone()),
+                    required: q_work,
+                    available: self.inner.service.config.write.index_workspace_bytes,
+                    limit: self.inner.service.config.write.index_workspace_bytes,
+                    phase: "submit",
+                },
+            )));
+        }
+        let mut resources = self.inner.service.resources.lock();
+        let mut gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+        check_available(&self.inner, &gate)?;
+        if input.records.num_rows() == 0 {
+            return Err(input::invalid("empty Put batch"));
+        }
+        self.inner.service.admission.check()?;
+        backlog::admit(self, &gate, bytes)?;
+        let ingested = self
+            .inner
+            .publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .runs
+            .ingested;
+        let coverage = (self.inner.service.config.checkpoint.max_result_records as u64)
+            .saturating_sub(ingested);
+        let lease = self.inner.service.resources.reserve(
+            &mut resources,
+            vec![
+                Claim::global(
+                    "accepted requests",
+                    1,
+                    self.inner.service.config.write.queue_capacity as u64,
+                ),
+                Claim::global(
+                    "accepted bytes",
+                    bytes,
+                    self.inner.service.config.write.accepted_bytes,
+                ),
+                Claim::history("revision coverage", self.identity(), 1, coverage),
+                Claim::history(
+                    "raw retained",
+                    self.identity(),
+                    bytes,
+                    self.inner.service.config.write.retained_bytes,
+                ),
+                Claim::global(
+                    "Q retained",
+                    q_state,
+                    self.inner.service.config.write.index_retained_global_bytes,
+                ),
+                Claim::history(
+                    "Q retained",
+                    self.identity(),
+                    q_state,
+                    self.inner.service.config.write.index_retained_bytes,
+                ),
+            ],
+            "submit",
+        )?;
+        let (completion, receiver) = watch::channel(None);
+        gate.accepted += 1;
+        gate.pending_bytes += bytes;
+        let accepted = Arc::new(Accepted {
+            table: self.inner.clone(),
+            operation: OnceLock::new(),
+            completion,
+            lease: Mutex::new(lease),
+            bytes: AtomicU64::new(bytes),
+            q_workspace: AtomicU64::new(q_work),
+            accepted: Instant::now(),
+            wal_started: Arc::new(AtomicBool::new(false)),
+        });
+        drop(gate);
+        drop(resources);
+        let operation = match self.inner.service.operation_ids.generate() {
+            Ok(operation) => operation,
+            Err(error) => {
+                accepted.finish(Err(error.clone()));
+                return Err(error);
+            }
+        };
+        let mut gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.pending.contains_key(&operation) {
+            let error = EngineError::Conflict {
+                reason: "operation ID collision".into(),
+            };
+            drop(gate);
+            accepted.finish(Err(error.clone()));
+            return Err(error);
+        }
+        if accepted.operation.set(operation.clone()).is_err() {
+            let error = failed();
+            drop(gate);
+            accepted.finish(Err(error.clone()));
+            return Err(error);
+        }
+        gate.pending
+            .insert(operation.clone(), accepted.completion.clone());
+        drop(gate);
+        worker::prepare(accepted, input.records);
+        Ok(PutTicket {
+            identity: self.identity().clone(),
+            operation,
+            completion: receiver,
+        })
+    }
+
+    async fn exec(&self, _sql: String) -> Result<CommitResult, EngineError> {
+        self.available()?;
+        Err(EngineError::Unsupported {
+            operation: "SQL write",
+        })
+    }
+}

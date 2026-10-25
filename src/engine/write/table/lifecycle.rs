@@ -1,0 +1,215 @@
+//! Reader interface, Close, and table retirement.
+use std::sync::atomic::Ordering;
+use std::{iter, mem};
+
+use tokio::task;
+
+use super::{PublicationState, WriteSample, WriteTable, failed};
+use crate::api::{CloseReport, EngineError, LogIdentity, Reader, ServiceLifecycle, TableHandle};
+use crate::write::runs::RunStore;
+use crate::write::{checkpointing, compaction, indexing, input, maintenance};
+
+impl Reader for WriteTable {
+    type Output = ();
+
+    async fn query(&self, _sql: String) -> Result<(), EngineError> {
+        self.available()?;
+        Err(EngineError::Unsupported { operation: "query" })
+    }
+}
+impl TableHandle for WriteTable {
+    fn identity(&self) -> &LogIdentity {
+        self.identity()
+    }
+}
+impl ServiceLifecycle for WriteTable {
+    async fn close(&self) -> Result<CloseReport, EngineError> {
+        self.seal();
+        self.inner.service.scheduler.stop_checkpoint(&self.inner);
+        compaction::stop_queued(&self.inner);
+        if !self.inner.closing.swap(true, Ordering::AcqRel) {
+            let table = self.inner.clone();
+            tokio::spawn(async move {
+                loop {
+                    let wait = table.drained.notified();
+                    if table
+                        .gate
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .accepted
+                        == 0
+                    {
+                        break;
+                    }
+                    wait.await;
+                }
+                table
+                    .gate
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sender
+                    .take();
+                let mut done = table.worker_done.subscribe();
+                while !*done.borrow_and_update() {
+                    if done.changed().await.is_err() {
+                        break;
+                    }
+                }
+                let mut index_done = table.index_idle.subscribe();
+                while !*index_done.borrow_and_update() {
+                    if index_done.changed().await.is_err() {
+                        break;
+                    }
+                }
+                let mut checkpoint_done = table.checkpoint_idle.subscribe();
+                while !*checkpoint_done.borrow_and_update() {
+                    if checkpoint_done.changed().await.is_err() {
+                        break;
+                    }
+                }
+                for mut done in [
+                    table.timer_done.subscribe(),
+                    table.maintenance_idle.subscribe(),
+                ] {
+                    while !*done.borrow_and_update() {
+                        if done.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                let compaction_failure = compaction::close_work(&table).await.err();
+                let owners: Vec<_> = table
+                    .file_writers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let mut file_failures: Vec<_> = compaction_failure.into_iter().collect();
+                if let Err(error) = table.gc_owner.close().await {
+                    file_failures.push(error);
+                }
+                if let Some(error) = table
+                    .garbage
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retry
+                    .sample
+                    .failure
+                    .clone()
+                {
+                    file_failures.push(error);
+                }
+                for owner in owners {
+                    if let Err(error) = owner.close().await {
+                        file_failures.push(error);
+                    }
+                }
+                let cleanup_failure = checkpointing::cleanup(&table).await.err();
+                let checkpoint_failure = table
+                    .checkpoint
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .failure();
+                let maintenance_failure = maintenance::failure(&table);
+                let index_failure = table
+                    .publication
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .index
+                    .failure
+                    .clone();
+                let report = CloseReport {
+                    failures: if table.service.failed.load(Ordering::Acquire) {
+                        iter::once(failed())
+                            .chain(index_failure)
+                            .chain(checkpoint_failure)
+                            .chain(cleanup_failure)
+                            .chain(maintenance_failure)
+                            .chain(file_failures)
+                            .collect()
+                    } else {
+                        index_failure
+                            .into_iter()
+                            .chain(checkpoint_failure)
+                            .chain(cleanup_failure)
+                            .chain(maintenance_failure)
+                            .chain(file_failures)
+                            .collect()
+                    },
+                    ..CloseReport::default()
+                };
+                table.close_done.send_replace(Some(report));
+            });
+        }
+        let mut done = self.inner.close_done.subscribe();
+        loop {
+            if let Some(report) = done.borrow_and_update().clone() {
+                return Ok(report);
+            }
+            done.changed().await.map_err(|_| failed())?;
+        }
+    }
+}
+impl WriteTable {
+    pub(crate) fn begin_drop(&self, operation: String) -> Result<(), EngineError> {
+        let mut gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.closed {
+            return Err(EngineError::Closed);
+        }
+        if gate.dropped {
+            return Err(EngineError::Dropped);
+        }
+        if gate
+            .drop_pending
+            .as_ref()
+            .is_some_and(|id| id != &operation)
+        {
+            return Err(input::invalid("another DROP owns barrier"));
+        }
+        gate.drop_pending = Some(operation);
+        Ok(())
+    }
+
+    pub(crate) fn abort_drop(&self, operation: &str) {
+        let mut g = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.closed && !g.dropped && g.drop_pending.as_deref() == Some(operation) {
+            g.drop_pending = None;
+        }
+    }
+
+    pub(crate) fn commit_drop(&self) {
+        self.inner
+            .gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dropped = true;
+        self.seal();
+    }
+
+    pub(crate) fn retirement_ready(&self) -> bool {
+        self.inner.readers.load(Ordering::Acquire) == 0 && maintenance::consumers_empty(&self.inner)
+    }
+
+    pub(crate) async fn detach_retired(&self) {
+        let old = {
+            let mut publication = self
+                .inner
+                .publication
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let runs = RunStore::default();
+            let pin = runs
+                .pin(self.identity().clone(), 0, 0)
+                .expect("empty detached state");
+            let history_format = publication.index.view.history_format.clone();
+            mem::replace(
+                &mut *publication,
+                PublicationState {
+                    runs,
+                    last_write: WriteSample::default(),
+                    index: indexing::State::new(self.inner.definition.clone(), pin, history_format),
+                },
+            )
+        };
+        let _ = task::spawn_blocking(move || drop(old)).await;
+    }
+}

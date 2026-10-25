@@ -10,7 +10,9 @@ use crate::common::identity;
 use crate::gc::control::{ConfirmedRoot, Publication};
 use crate::object_store::ObjectKey;
 use crate::storage::analytics::ObjectRef;
-use crate::storage::analytics::file_write::{DataObjects, EncodedFile, FileTicket, FileWriter};
+use crate::storage::analytics::file_write::{
+    ArtifactBytes, DataObjects, EncodedArtifact, EncodedFile, FileTicket, FileWriter,
+};
 
 pub(super) struct SnapshotPublication<S: DataObjects> {
     objects: Arc<S>,
@@ -20,7 +22,7 @@ pub(super) struct SnapshotPublication<S: DataObjects> {
     // The index commit fills these roots before the first finish call.
     pub snapshot: format::Snapshot,
     key: ObjectKey,
-    encoding: Option<FileTicket<(Arc<EncodedFile>, ())>>,
+    encoding: Option<FileTicket<EncodedArtifact<()>>>,
     encoded: Option<Arc<EncodedFile>>,
     upload: Option<FileTicket<Arc<ObjectRef>>>,
     uploaded: Option<Arc<ObjectRef>>,
@@ -73,7 +75,12 @@ impl<S: DataObjects> SnapshotPublication<S> {
                 self.encoding = Some(self.writer.encode_artifact(
                     config.snapshot_bytes as u64,
                     config.snapshot_decoded_bytes,
-                    move || snapshot.encode(&config).map(|bytes| (bytes, ())),
+                    move || {
+                        snapshot.encode(&config).map(|bytes| ArtifactBytes {
+                            bytes,
+                            metadata: (),
+                        })
+                    },
                 )?);
             }
             self.join_encoding().await?;
@@ -130,7 +137,7 @@ impl<S: DataObjects> SnapshotPublication<S> {
         if let Some(encoding) = self.encoding.as_mut() {
             let result = encoding.wait_mut().await;
             self.encoding = None;
-            self.encoded = Some(result?.0);
+            self.encoded = Some(result?.file);
         }
         Ok(())
     }

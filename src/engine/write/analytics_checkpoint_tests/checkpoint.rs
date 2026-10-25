@@ -1,0 +1,506 @@
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+use vortex::io::runtime::tokio::TokioRuntime;
+
+use super::super::{analytics_tests, input, publication_tests};
+use super::*;
+use crate::api::{
+    EngineError, OperationState, OperationTracker, QueryableTracker, ServiceLifecycle, Writer,
+};
+use crate::common::config::{AnalyticsFormatLimits, ArtifactCaps, StorageLimits};
+use crate::common::identity::OperationId;
+use crate::index::base::UnavailableOperationSource;
+use crate::object_store::ReadTarget;
+use crate::storage::VortexCodec;
+use crate::storage::analytics::{
+    DirectoryKind, IpcBounds, OBJECT_STRING_CAP, ObjectKind, PageShape, SubtreeSummary,
+    result_schema,
+};
+use crate::wal::{Mutation, MutationKind, RecordBody, RevisionToken};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_checkpoint_unavailable_result_reader_cannot_authorize_reclamation() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = publication_tests::configured(&dir);
+    let (_service, table, _) = analytics_tests::fixture(&c).await;
+    let memory = publication_tests::bind(&table, &c).await;
+    let reader = Arc::new(Reader {
+        objects: memory.clone(),
+        definition: table.inner.definition.clone(),
+        format: table.inner.history_format.clone().unwrap(),
+        fail: AtomicBool::new(false),
+        reads: Mutex::new(Vec::new()),
+        pk_reads: AtomicUsize::new(0),
+    });
+    assert!(matches!(
+        table.bind_analytics_checkpoint(
+            memory.clone(),
+            reader.clone(),
+            reader.clone(),
+            reader,
+            Arc::new(UnavailableOperationSource),
+        ),
+        Err(EngineError::Unsupported { .. })
+    ));
+    let put = table.put(batch(vec![1])).await.unwrap();
+    table.await_queryable(put.revision()).await.unwrap();
+    assert!(matches!(
+        table.request_checkpoint().unwrap().wait().await,
+        Err(EngineError::Unsupported { .. })
+    ));
+    assert_eq!(table.progress().unwrap().checkpoint().revision, 0);
+    assert_eq!(table.maintenance_sample().reclaimed_through, 0);
+    assert!(memory.attempts.lock().unwrap().is_empty());
+    assert!(matches!(
+        table.resolve_operation(put.operation).await.unwrap().state,
+        OperationState::Committed(_)
+    ));
+    table.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_checkpoint_splits_result_segments_at_history_caps() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = publication_tests::configured(&dir);
+    c.checkpoint.retry_round_timeout = Duration::from_secs(30);
+    let mut limits = AnalyticsFormatLimits::correctness_profile();
+    // The single-record bound remains legal. A 128-record batch must split.
+    let single = IpcBounds::for_schema(
+        &result_schema(),
+        PageShape {
+            rows: 1,
+            file_keys: 0,
+            key_bytes: 0,
+            object_bytes: OBJECT_STRING_CAP as u64,
+            selection_items: 0,
+        },
+    )
+    .unwrap();
+    limits.result_segment = ArtifactCaps {
+        encoded: single.encoded,
+        decoded: single.decoded,
+    };
+    let (_service, table, memory, _reader) = setup_with_limits(&c, limits.clone()).await;
+    let mut results = Vec::new();
+    for i in 0..129 {
+        results.push(table.put(batch(vec![i % 3])).await.unwrap());
+    }
+    table
+        .await_queryable(results.last().unwrap().revision())
+        .await
+        .unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    let segments = memory
+        .objects
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(key, _)| key.as_str().contains("/results-"))
+        .map(|(_, value)| value.identity.length)
+        .collect::<Vec<_>>();
+    assert!(segments.len() > 2, "{segments:?}");
+    assert!(segments.iter().all(|n| *n <= limits.result_segment.encoded));
+    let checkpoint = table.read_view().unwrap().checkpoint();
+    drop(
+        table
+            .inner
+            .publication
+            .lock()
+            .unwrap()
+            .runs
+            .trim_results(checkpoint),
+    );
+    for original in results {
+        let resolved = table
+            .resolve_operation(original.operation.clone())
+            .await
+            .unwrap();
+        assert!(matches!(resolved.state, OperationState::Committed(r) if r.result == original));
+    }
+    table.discard_local_checkpoint().await.unwrap();
+    let report = table.close().await.unwrap();
+    assert!(report.failures.is_empty(), "{report:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_checkpoint_reclamation_requires_install_and_consumer_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = publication_tests::configured(&dir);
+    c.checkpoint.retry_round_timeout = Duration::from_secs(30);
+    let (_service, table, memory, reader) = setup(&c).await;
+    let consumer = table
+        .retain_wal(RevisionToken {
+            identity: table.identity().clone(),
+            revision: 0,
+        })
+        .unwrap();
+    let first = table.put(batch(vec![1, 1, 2])).await.unwrap();
+    table.await_queryable(first.revision()).await.unwrap();
+    let old = table.read_view().unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    assert_eq!(table.maintenance_sample().reclaimed_through, 0);
+    assert_eq!(table.read_view().unwrap().checkpoint(), 0);
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    table.discard_local_checkpoint().await.unwrap();
+    table.request_maintenance().unwrap();
+    wait_s3(|| table.maintenance_sample().retained_view_bytes > 0).await;
+    assert_eq!(table.maintenance_sample().reclaimed_through, 0);
+    assert_eq!(old.tail().records().count(), 1);
+    let publications = memory.attempts.lock().unwrap().len();
+    consumer.advance(first.revision()).unwrap();
+    wait_s3(|| table.maintenance_sample().reclaimed_through == first.original.revision).await;
+    assert_eq!(memory.attempts.lock().unwrap().len(), publications);
+    let resolved = table
+        .resolve_operation(first.operation.clone())
+        .await
+        .unwrap();
+    let OperationState::Committed(result) = resolved.state else {
+        panic!("lost original result")
+    };
+    assert_eq!(result.result, first);
+    assert!(reader.reads.lock().unwrap().contains(&ObjectKind::Results));
+    assert!(table.maintenance_sample().retained_view_bytes > 0);
+    drop(old);
+    wait_s3(|| table.maintenance_sample().retained_view_bytes == 0).await;
+    drop(consumer);
+    let report = table.close().await.unwrap();
+    assert!(report.failures.is_empty(), "{report:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_checkpoint_incremental_rebase_results_and_file_reuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = publication_tests::configured(&dir);
+    c.checkpoint.retry_round_timeout = Duration::from_secs(30);
+    let (_service, table, memory, reader) = setup(&c).await;
+    let first = table.put(batch(vec![3, 1, 3, 2])).await.unwrap();
+    table.await_queryable(first.revision()).await.unwrap();
+    let old = table.read_view().unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    let survivor = table.put(batch(vec![2, 4])).await.unwrap();
+    table.await_queryable(survivor.revision()).await.unwrap();
+    let published = table.publish_checkpoint().unwrap().wait().await.unwrap();
+    assert_eq!(published, first.revision());
+    let view = table.read_view().unwrap();
+    assert_eq!(view.queryable(), survivor.original.revision);
+    assert_eq!(view.roots().base_overlay().len(), 1);
+    assert_eq!(old.checkpoint(), 0);
+    let base = view.directories().unwrap().clone();
+    let old_key = view.roots().base_overlay().keys().next().unwrap().clone();
+    let Some(LeafValue::File(first_file)) = reader
+        .lookup(DirectoryKind::File, base.files.clone(), &old_key.encoded())
+        .await
+        .unwrap()
+    else {
+        panic!("first file absent")
+    };
+    let payload = match &old
+        .tail()
+        .record(first.original.revision)
+        .unwrap()
+        .record
+        .body
+    {
+        RecordBody::Data {
+            payload: Some(p), ..
+        } => p.clone(),
+        _ => panic!("missing original payload"),
+    };
+    let logical =
+        arrow_select::take::take_record_batch(&payload, &UInt64Array::from(vec![1, 3, 2])).unwrap();
+    let expected = crate::checkpoint::analytics::data::physical(
+        old.schema(),
+        &logical,
+        UInt64Array::from(vec![first.original.revision; 3]),
+        UInt64Array::from(vec![1, 3, 2]),
+    )
+    .unwrap();
+    let object = memory
+        .read(
+            ReadTarget::Latest(ObjectKey::new(first_file.data().data().key()).unwrap()),
+            usize::MAX,
+        )
+        .await
+        .unwrap();
+    let codec = VortexCodec::new(StorageLimits::default(), TokioRuntime::current()).unwrap();
+    let actual = codec
+        .restore(object.bytes.as_slice().to_vec(), expected.schema(), 3)
+        .await
+        .unwrap();
+    assert_eq!(actual, expected);
+
+    table.discard_local_checkpoint().await.unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    let next = table.read_view().unwrap();
+    assert_eq!(next.checkpoint(), survivor.original.revision);
+    assert!(next.roots().primary().is_empty());
+    assert_ne!(base.files, next.directories().unwrap().files);
+    table.discard_local_checkpoint().await.unwrap();
+    let third = table.put(batch(vec![1, 1])).await.unwrap();
+    table.await_queryable(third.revision()).await.unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    let last = table.read_view().unwrap();
+    let Some(LeafValue::File(cumulative)) = reader
+        .lookup(
+            DirectoryKind::File,
+            last.directories().unwrap().files.clone(),
+            &old_key.encoded(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("old file lost")
+    };
+    assert_eq!(cumulative.data(), first_file.data());
+    assert_eq!(cumulative.deleted().cardinality(), 2);
+
+    assert_eq!(
+        memory
+            .objects
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.as_str().contains("/data-") && !k.as_str().ends_with(".integrity"))
+            .count(),
+        3
+    );
+    assert!(!reader.reads.lock().unwrap().contains(&ObjectKind::Data));
+    {
+        let mut p = table.inner.publication.lock().unwrap();
+        drop(p.runs.trim_results(last.checkpoint()));
+    }
+    let resolved = table
+        .resolve_operation(first.operation.clone())
+        .await
+        .unwrap();
+    let OperationState::Committed(result) = resolved.state else {
+        panic!("missing original result")
+    };
+    assert_eq!(result.result, first);
+    drop((old, view, next, last));
+    table.discard_local_checkpoint().await.unwrap();
+    let report = table.close().await.unwrap();
+    assert!(report.failures.is_empty(), "{report:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_checkpoint_unknown_keeps_original_prepared_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = publication_tests::configured(&dir);
+    c.checkpoint.retry_round_timeout = Duration::from_secs(10);
+    let (_service, table, memory, _reader) = setup(&c).await;
+    let first = table.put(batch(vec![1, 2])).await.unwrap();
+    table.await_queryable(first.revision()).await.unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    let survivor = table.put(batch(vec![2, 3])).await.unwrap();
+    table.await_queryable(survivor.revision()).await.unwrap();
+    memory.mode.store(1, Ordering::Release);
+    let ticket = table.publish_checkpoint().unwrap();
+    let id = ticket.publication_id.clone();
+    assert!(matches!(
+        ticket.wait().await,
+        Err(EngineError::PublicationUnknown { .. })
+    ));
+    assert_eq!(table.progress().unwrap().checkpoint().revision, 0);
+    assert!(matches!(
+        table.submit_put(batch(vec![4])),
+        Err(EngineError::PublicationUnknown { .. })
+    ));
+    let before = memory.attempts.lock().unwrap().clone();
+    memory.mode.store(0, Ordering::Release);
+    table.resume_publication(&id).unwrap().wait().await.unwrap();
+    assert_eq!(table.progress().unwrap().checkpoint(), first.revision());
+    assert_eq!(table.progress().unwrap().queryable(), survivor.revision());
+    let after = memory.attempts.lock().unwrap().clone();
+    assert!(after.iter().all(|(bytes,condition)| bytes.as_slice()==before[0].0.as_slice() && matches!((condition,&before[0].1),(WriteCondition::IfVersion(a),WriteCondition::IfVersion(b)) if a==b)));
+    table.discard_local_checkpoint().await.unwrap();
+    let report = table.close().await.unwrap();
+    assert!(report.failures.is_empty(), "{report:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_checkpoint_rebase_reader_failure_restores_owned_pause() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = publication_tests::configured(&dir);
+    c.checkpoint.retry_round_timeout = Duration::from_secs(10);
+    let (_service, table, memory, reader) = setup(&c).await;
+    let first = table.put(batch(vec![1])).await.unwrap();
+    table.await_queryable(first.revision()).await.unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    let survivor = table.put(batch(vec![1])).await.unwrap();
+    table.await_queryable(survivor.revision()).await.unwrap();
+    reader.fail.store(true, Ordering::Release);
+    assert!(matches!(
+        table.publish_checkpoint().unwrap().wait().await,
+        Err(EngineError::Unsupported {
+            operation: "injected analytics reader"
+        })
+    ));
+    assert!(memory.attempts.lock().unwrap().is_empty());
+    assert_eq!(table.progress().unwrap().checkpoint().revision, 0);
+    assert!(
+        table
+            .inner
+            .publication
+            .lock()
+            .unwrap()
+            .index
+            .pause
+            .is_none()
+    );
+    reader.fail.store(false, Ordering::Release);
+    table.discard_local_checkpoint().await.unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    assert_eq!(table.progress().unwrap().checkpoint(), survivor.revision());
+    table.discard_local_checkpoint().await.unwrap();
+    let report = table.close().await.unwrap();
+    assert!(report.failures.is_empty(), "{report:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analytics_checkpoint_schema_result_only_and_delete_have_complete_coverage() {
+    use crate::wal::{DecidedRecord, OperationResult, OperationStatus, SchemaDefinition};
+    let dir = tempfile::tempdir().unwrap();
+    let c = publication_tests::configured(&dir);
+    let (service, initial, _) = analytics_tests::fixture(&c).await;
+    let def = initial.inner.definition.clone();
+    initial.close().await.unwrap();
+    let table = WriteTable::prepared(def.clone(), service);
+    persist_and_replay(
+        &table,
+        DecidedRecord {
+            revision: 1,
+            schema_version: 1,
+            body: RecordBody::Schema {
+                definition: SchemaDefinition {
+                    format_version: 1,
+                    definition: serde_json::to_value(def.as_ref()).unwrap(),
+                },
+            },
+        },
+    )
+    .await;
+    let original = OperationResult {
+        status: OperationStatus::ConditionNotMet,
+        revision: 2,
+        observed_checkpoint: 0,
+        affected_rows: 0,
+    };
+    persist_and_replay(
+        &table,
+        DecidedRecord {
+            revision: 2,
+            schema_version: 1,
+            body: RecordBody::Data {
+                operation_id: "condition".into(),
+                request_digest: [7; 32],
+                result: original.clone(),
+                mutations: vec![],
+                payload: None,
+            },
+        },
+    )
+    .await;
+    let (payload, mutations, request_digest) =
+        input::prepare(&def, batch(vec![7]).records, &c.dynamic).unwrap();
+    let pk = mutations[0].primary_key.clone();
+    persist_and_replay(
+        &table,
+        DecidedRecord {
+            revision: 3,
+            schema_version: 1,
+            body: RecordBody::Data {
+                operation_id: "put".into(),
+                request_digest,
+                result: OperationResult {
+                    status: OperationStatus::Succeeded,
+                    revision: 3,
+                    observed_checkpoint: 0,
+                    affected_rows: 1,
+                },
+                mutations,
+                payload: Some(payload),
+            },
+        },
+    )
+    .await;
+    persist_and_replay(
+        &table,
+        DecidedRecord {
+            revision: 4,
+            schema_version: 1,
+            body: RecordBody::Data {
+                operation_id: "delete".into(),
+                request_digest: [8; 32],
+                result: OperationResult {
+                    status: OperationStatus::Succeeded,
+                    revision: 4,
+                    observed_checkpoint: 0,
+                    affected_rows: 1,
+                },
+                mutations: vec![Mutation {
+                    primary_key: pk,
+                    kind: MutationKind::Delete,
+                    payload_row: None,
+                }],
+                payload: None,
+            },
+        },
+    )
+    .await;
+    let memory = publication_tests::bind(&table, &c).await;
+    let reader = Arc::new(Reader {
+        objects: memory.clone(),
+        definition: def,
+        format: table.inner.history_format.clone().unwrap(),
+        fail: AtomicBool::new(false),
+        reads: Mutex::new(Vec::new()),
+        pk_reads: AtomicUsize::new(0),
+    });
+    table
+        .bind_analytics_checkpoint(
+            memory.clone(),
+            reader.clone(),
+            reader.clone(),
+            reader.clone(),
+            reader.clone(),
+        )
+        .unwrap();
+    table.activate().unwrap();
+    table
+        .await_queryable(RevisionToken {
+            identity: table.identity().clone(),
+            revision: 4,
+        })
+        .await
+        .unwrap();
+    let ready = table.request_checkpoint().unwrap().wait().await.unwrap();
+    assert_eq!(ready.utilization.winners, 0);
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    let view = table.read_view().unwrap();
+    let snapshot = view.directories().unwrap();
+    assert!(snapshot.primary.is_none());
+    assert!(snapshot.files.is_none());
+    assert!(
+        matches!(snapshot.revisions.as_ref().unwrap().summary(),SubtreeSummary::Revisions(c) if c.fields()==[1,4,4,3,1])
+    );
+    {
+        let mut p = table.inner.publication.lock().unwrap();
+        drop(p.runs.trim_results(4));
+    }
+    let result = table
+        .resolve_operation(OperationId::new("condition".into()).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        matches!(result.state,OperationState::Committed(r) if r.result.original==original && r.request_digest==[7;32])
+    );
+    table.discard_local_checkpoint().await.unwrap();
+    let report = table.close().await.unwrap();
+    assert!(report.failures.is_empty(), "{report:?}");
+}

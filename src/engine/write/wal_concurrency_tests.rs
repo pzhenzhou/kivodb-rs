@@ -1,5 +1,6 @@
 use super::tests::{batch, close, config, fixture, until};
 use super::*;
+use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn independent_history_sync_reaches_i_and_close_drains_canceled_observers() {

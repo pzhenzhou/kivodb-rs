@@ -8,6 +8,8 @@ case "$mode" in
 esac
 
 cd "$(dirname "$0")/.."
+checker=scripts/check-test-paths.py
+analytics_filter=analytics_checkpoint_s3
 mkdir -p tmp
 run_dir=$(mktemp -d "$PWD/tmp/s3-e2e-XXXXXXXX")
 project="kivodb-rs-$(basename "$run_dir" | tr '[:upper:]' '[:lower:]')"
@@ -38,6 +40,10 @@ compose run --build --rm --no-deps s3-check
 if [ "$mode" = rust ]; then
   KIVODB_E2E_S3_ADDR=$(compose port seaweedfs 8333)
   export KIVODB_E2E_S3_ADDR
+  cargo test --locked --test s3_catalog -- --list --ignored > "$run_dir/catalog-list.txt" 2> "$run_dir/catalog-list-build.log"
+  cargo test --locked --lib -- --list --ignored > "$run_dir/lib-list.txt" 2> "$run_dir/lib-list-build.log"
+  python3 "$checker" select --list "$run_dir/catalog-list.txt"
+  python3 "$checker" select --list "$run_dir/lib-list.txt" --filter "$analytics_filter"
   # Keep loopback fixture traffic inside the deterministic fault proxy. An
   # inherited corporate/system proxy can otherwise inject unrelated failures.
   if ! NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost,::1" \
@@ -47,11 +53,13 @@ if [ "$mode" = rust ]; then
     exit 1
   fi
   cat "$run_dir/rust-tests.log"
+  python3 "$checker" select --list "$run_dir/catalog-list.txt" --log "$run_dir/rust-tests.log"
   if ! NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost,::1" \
     no_proxy="${no_proxy:+$no_proxy,}127.0.0.1,localhost,::1" \
-    cargo test --locked --lib analytics_checkpoint_s3 -- --ignored --test-threads=1 --nocapture > "$run_dir/analytics-tests.log" 2>&1; then
+    cargo test --locked --lib "$analytics_filter" -- --ignored --test-threads=1 --nocapture > "$run_dir/analytics-tests.log" 2>&1; then
     cat "$run_dir/analytics-tests.log"
     exit 1
   fi
   cat "$run_dir/analytics-tests.log"
+  python3 "$checker" select --list "$run_dir/lib-list.txt" --filter "$analytics_filter" --log "$run_dir/analytics-tests.log"
 fi

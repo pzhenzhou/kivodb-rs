@@ -11,6 +11,7 @@ use crate::common::config::TreeBuildConfig;
 use crate::resources::{Claim, Ledger};
 use crate::storage::analytics::file_write::Registry;
 use crate::storage::analytics::read::ReadCancellation;
+use crate::storage::analytics::{FormatError, PageRef, PageSchema, ReferenceBound};
 
 /// A source must authenticate the footer and decode every requested block with
 /// `VerifiedPage::decode`, in request order. It cannot replace a missing

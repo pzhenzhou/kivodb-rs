@@ -1,17 +1,21 @@
 //! Versioned logical records. Backend framing and protobuf remain separate.
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::fmt::Formatter;
 use std::io::{self, Cursor, Write};
 
 use arrow_array::RecordBatch;
 use arrow_ipc::MessageHeader;
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, MapAccess, SeqAccess};
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
 
-use super::*;
+use super::{
+    DecidedRecord, LogIdentity, Mutation, MutationKind, OperationResult, OperationStatus,
+    RecordBody, SchemaDefinition, WalError,
+};
 use crate::common::config::WalConfig;
 
 /// The envelope version changes mutation semantics, not metadata or IPC layout.
@@ -291,14 +295,11 @@ impl<'de> Deserialize<'de> for UniqueJson {
         impl<'de> serde::de::Visitor<'de> for Visitor {
             type Value = UniqueJson;
 
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fn expecting(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
                 f.write_str("JSON without duplicate keys")
             }
 
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<UniqueJson, A::Error> {
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<UniqueJson, A::Error> {
                 let mut keys = HashSet::new();
                 while let Some(key) = map.next_key::<String>()? {
                     if !keys.insert(key) {
@@ -309,10 +310,7 @@ impl<'de> Deserialize<'de> for UniqueJson {
                 Ok(UniqueJson)
             }
 
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<UniqueJson, A::Error> {
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<UniqueJson, A::Error> {
                 while seq.next_element::<UniqueJson>()?.is_some() {}
                 Ok(UniqueJson)
             }
@@ -939,23 +937,32 @@ fn decode_inner(
     let payload_bytes = &bytes[24 + meta..total - 4];
     let (actual_id, record) = match u16_at(10) {
         1 => {
-            let m: DataMetadata = parse_json(metadata, config)?;
+            let data_metadata: DataMetadata = parse_json(metadata, config)?;
             limit(
                 "mutations",
-                m.mutations.len() as u64,
+                data_metadata.mutations.len() as u64,
                 config.max_mutations as u64,
             )?;
-            limit("payload rows", m.payload_rows, config.max_mutations as u64)?;
-            let digest: [u8; 32] = unhex(&m.request_digest)?
+            limit(
+                "payload rows",
+                data_metadata.payload_rows,
+                config.max_mutations as u64,
+            )?;
+            let digest: [u8; 32] = unhex(&data_metadata.request_digest)?
                 .try_into()
                 .map_err(|_| corrupt("invalid digest size"))?;
             let payload = if payload_len == 0 {
-                if m.payload_rows != 0 {
+                if data_metadata.payload_rows != 0 {
                     return Err(corrupt("missing payload rows"));
                 }
                 None
             } else {
-                check_ipc(payload_bytes, m.payload_rows, bytes.len() as u64, config)?;
+                check_ipc(
+                    payload_bytes,
+                    data_metadata.payload_rows,
+                    bytes.len() as u64,
+                    config,
+                )?;
                 let mut reader = StreamReader::try_new(Cursor::new(payload_bytes), None)
                     .map_err(|_| corrupt("invalid IPC schema"))?;
                 let batch = reader
@@ -972,7 +979,7 @@ fn decode_inner(
                 }
                 Some(batch)
             };
-            let mutations = m
+            let mutations = data_metadata
                 .mutations
                 .into_iter()
                 .map(|m| {
@@ -985,16 +992,16 @@ fn decode_inner(
                 .collect::<Result<_, WalError>>()?;
             (
                 LogIdentity {
-                    table_id: m.table_id,
-                    history_epoch: m.history_epoch,
+                    table_id: data_metadata.table_id,
+                    history_epoch: data_metadata.history_epoch,
                 },
                 DecidedRecord {
-                    revision: m.revision,
-                    schema_version: m.schema_version,
+                    revision: data_metadata.revision,
+                    schema_version: data_metadata.schema_version,
                     body: RecordBody::Data {
-                        operation_id: m.operation_id,
+                        operation_id: data_metadata.operation_id,
                         request_digest: digest,
-                        result: m.result,
+                        result: data_metadata.result,
                         mutations,
                         payload,
                     },
@@ -1005,17 +1012,17 @@ fn decode_inner(
             if payload_len != 0 {
                 return Err(corrupt("Schema record has payload"));
             }
-            let m: SchemaMetadata = parse_json(metadata, config)?;
+            let schema_metadata: SchemaMetadata = parse_json(metadata, config)?;
             (
                 LogIdentity {
-                    table_id: m.table_id,
-                    history_epoch: m.history_epoch,
+                    table_id: schema_metadata.table_id,
+                    history_epoch: schema_metadata.history_epoch,
                 },
                 DecidedRecord {
-                    revision: m.revision,
-                    schema_version: m.schema_version,
+                    revision: schema_metadata.revision,
+                    schema_version: schema_metadata.schema_version,
                     body: RecordBody::Schema {
-                        definition: m.schema_definition,
+                        definition: schema_metadata.schema_definition,
                     },
                 },
             )
