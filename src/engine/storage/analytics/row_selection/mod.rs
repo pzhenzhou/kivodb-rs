@@ -3,9 +3,9 @@ mod codec;
 mod directory;
 use std::sync::Arc;
 
+use arrow_buffer::BooleanBuffer;
 pub use codec::SelectionPage;
 pub use directory::SelectionDirectory;
-use roaring::RoaringTreemap;
 
 use super::{FormatError, IDENTITY_CAP, selection_span};
 
@@ -65,7 +65,7 @@ pub enum Membership {
     None,
     Ranges(Arc<Vec<(u64, u64)>>),
     Positions(Arc<Vec<u64>>),
-    Bitmap(Arc<RoaringTreemap>),
+    Bitmap(BooleanBuffer),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct RowSelection {
@@ -100,10 +100,10 @@ impl RowSelection {
                 v.len() as u64
             }
             Membership::Bitmap(v) => {
-                if v.max().is_some_and(|p| p >= domain.rows) {
+                if v.len() as u64 != domain.rows {
                     return Err(FormatError::Corruption("selection bitmap domain"));
                 }
-                v.len()
+                v.count_set_bits() as u64
             }
         };
         Ok(Self {
@@ -137,7 +137,7 @@ impl RowSelection {
                 i > 0 && ordinal < v[i - 1].1
             }
             Membership::Positions(v) => v.binary_search(&ordinal).is_ok(),
-            Membership::Bitmap(v) => v.contains(ordinal),
+            Membership::Bitmap(v) => v.value(ordinal as usize),
         })
     }
 
@@ -169,8 +169,8 @@ impl RowSelection {
                 }
             }
             Membership::Bitmap(v) => {
-                for p in v.iter() {
-                    push(p, p + 1)?;
+                for (start, end) in v.set_slices() {
+                    push(start as u64, end as u64)?;
                 }
             }
             _ => {}
@@ -204,11 +204,7 @@ impl RowSelection {
         {
             return Self::new(
                 self.domain.clone(),
-                Membership::Bitmap(Arc::new(if difference {
-                    a.as_ref() - b.as_ref()
-                } else {
-                    a.as_ref() & b.as_ref()
-                })),
+                Membership::Bitmap(if difference { a & &!b } else { a & b }),
             );
         }
         let left = self.ranges(limit)?;
@@ -293,11 +289,7 @@ impl RowSelection {
                 Membership::Positions(Arc::new(v[a..b].iter().map(|p| p - start).collect()))
             }
             Membership::Bitmap(v) => {
-                let mut iter = v.iter();
-                iter.advance_to(start);
-                Membership::Positions(Arc::new(
-                    iter.take_while(|p| *p < end).map(|p| p - start).collect(),
-                ))
+                Membership::Bitmap(v.slice(start as usize, (end - start) as usize))
             }
         };
         Self::new(domain, membership)

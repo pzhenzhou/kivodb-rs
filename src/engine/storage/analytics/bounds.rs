@@ -192,7 +192,7 @@ pub(super) fn value_limit(field: &Field) -> Option<u64> {
     }
     match field.name().as_str() {
         "table" | "history" | "file_id" | "operation_id" => Some(256),
-        "bitmap" => Some(131072),
+        "bitmap" => Some(super::SELECTION_BITMAP_BYTES as u64),
         _ => None,
     }
 }

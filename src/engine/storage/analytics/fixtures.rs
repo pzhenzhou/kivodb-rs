@@ -44,7 +44,7 @@ fn maximum(field: &Field, rows: usize, shape: PageShape) -> ArrayRef {
         }
         D::Binary => {
             let cap = if field.name() == "bitmap" {
-                131072
+                SELECTION_BITMAP_BYTES
             } else {
                 shape.key_bytes as usize
             };

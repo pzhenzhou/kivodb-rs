@@ -53,7 +53,9 @@ mod history;
 pub use history::HistoryFormat;
 
 mod selection;
-pub use selection::{SelectionPayload, selection_span};
+pub use selection::{
+    SELECTION_BITMAP_BYTES, SELECTION_PAGE_ROWS, SelectionPayload, selection_span,
+};
 
 pub mod page;
 

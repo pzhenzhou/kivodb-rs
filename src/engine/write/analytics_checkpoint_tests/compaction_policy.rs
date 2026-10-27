@@ -97,6 +97,35 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
         assert!(Arc::ptr_eq(value, view.roots().primary().get(key).unwrap()));
     }
     let output_files = fixture_files(&reader, compacted.clone()).await;
+    // One input and one mapped row cost 4,352 bytes before the bitmap.
+    // Arrow allocates at least 64 bytes even for this partial page.
+    let lease = table
+        .inner
+        .service
+        .resources
+        .reserve(
+            &mut table.inner.service.resources.lock(),
+            vec![Claim::global(
+                "index handoff",
+                8192,
+                c.write.index_handoff_pool_bytes,
+            )],
+            "bitmap allocation bound test",
+        )
+        .unwrap();
+    assert!(matches!(
+        view.roots().remap_overlay(
+            view.schema(),
+            &output_files,
+            &output_files,
+            |input, ordinal| Ok((input, ordinal)),
+            lease,
+            4415,
+        ),
+        Err(EngineError::ResourceExhausted {
+            resource: "compaction overlay work",
+        })
+    ));
     let mut roots = view.roots().clone();
     let mut first_charge = None;
     for _ in 0..3 {
@@ -121,7 +150,7 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
                 &output_files,
                 |input, ordinal| Ok((input, ordinal)),
                 lease,
-                8192,
+                4416,
             )
             .unwrap();
         assert_eq!(rows, 1);

@@ -1,9 +1,42 @@
+use arrow_buffer::BooleanBuffer;
+
 use super::*;
 use crate::common::config::AnalyticsFormatLimits;
 use crate::storage::analytics::tree::PageSet;
 use crate::storage::analytics::{ObjectKind, ObjectRef};
 fn domain(rows: u64) -> Domain {
     Domain::new("t".into(), "h".into(), DomainKind::File("f".into()), rows).unwrap()
+}
+
+#[test]
+fn scattered_deletions_choose_fixed_bitmap() {
+    let caps = AnalyticsFormatLimits::correctness_profile().selection_page;
+    let positions = (0..30_000).map(|ordinal| ordinal * 2).collect();
+    let selection =
+        RowSelection::new(domain(65536), Membership::Positions(Arc::new(positions))).unwrap();
+    let page = SelectionPage::from_selection(&selection, 0, caps)
+        .unwrap()
+        .unwrap();
+    let crate::storage::analytics::SelectionPayload::Bitmap(bitmap) = page.payload() else {
+        panic!("scattered deletions must choose Bitmap");
+    };
+    assert_eq!(bitmap.len(), 8192);
+    assert!(bitmap[..7500].iter().all(|byte| *byte == 0x55));
+    assert!(bitmap[7500..].iter().all(|byte| *byte == 0));
+    assert_eq!(page.cardinality(), 30_000);
+    let (bytes, shape) = page.encode(caps).unwrap();
+    assert_eq!(
+        SelectionPage::decode(
+            &bytes,
+            crate::object_store::digest(&bytes),
+            shape,
+            selection.domain(),
+            0,
+            caps,
+        )
+        .unwrap(),
+        page
+    );
 }
 #[test]
 fn domain_algebra_and_page_boundaries_preserve_old_values() {
@@ -70,13 +103,20 @@ fn domain_algebra_and_page_boundaries_preserve_old_values() {
         let b: Vec<_> = (0..200).filter(|n| (n * 7 + seed) % 11 < 5).collect();
         let left = RowSelection::new(
             domain(200),
-            Membership::Bitmap(Arc::new(a.iter().copied().collect())),
+            Membership::Bitmap(BooleanBuffer::from_iter((0..200).map(|n| a.contains(&n)))),
         )
         .unwrap();
         let right =
             RowSelection::new(domain(200), Membership::Positions(Arc::new(b.clone()))).unwrap();
+        let bitmap_right = RowSelection::new(
+            domain(200),
+            Membership::Bitmap(BooleanBuffer::from_iter((0..200).map(|n| b.contains(&n)))),
+        )
+        .unwrap();
         let intersection = left.intersection(&right, 200).unwrap();
         let difference = left.difference(&right, 200).unwrap();
+        let bitmap_intersection = left.intersection(&bitmap_right, 200).unwrap();
+        let bitmap_difference = left.difference(&bitmap_right, 200).unwrap();
         for n in 0..200 {
             assert_eq!(
                 intersection.contains(n).unwrap(),
@@ -86,8 +126,19 @@ fn domain_algebra_and_page_boundaries_preserve_old_values() {
                 difference.contains(n).unwrap(),
                 a.contains(&n) && !b.contains(&n)
             );
+            assert_eq!(bitmap_intersection.contains(n), intersection.contains(n));
+            assert_eq!(bitmap_difference.contains(n), difference.contains(n));
         }
     }
+    let bits = BooleanBuffer::from_iter((0..65543).map(|n| [0, 65535, 65536, 65542].contains(&n)));
+    let selected = RowSelection::new(domain(65543), Membership::Bitmap(bits)).unwrap();
+    let page = selected.page(1).unwrap();
+    assert_eq!(page.cardinality(), 2);
+    assert!(page.contains(0).unwrap());
+    assert!(page.contains(6).unwrap());
+    assert!(!page.contains(1).unwrap());
+    assert_eq!(selected.page(0).unwrap().cardinality(), 2);
+    assert!(RowSelection::new(domain(7), Membership::Bitmap(BooleanBuffer::new_unset(8))).is_err());
 }
 #[test]
 fn binary_page_choice_and_sparse_cow_directory() {

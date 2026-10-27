@@ -1,10 +1,13 @@
 use arrow_array::RecordBatch;
+use arrow_buffer::BooleanBufferBuilder;
 
-use super::*;
+use super::{Domain, DomainKind, RowSelection};
 use crate::common::config::ArtifactCaps;
 use crate::storage::analytics::page::arrays::{self, Cell};
-use crate::storage::analytics::page::{self};
-use crate::storage::analytics::*;
+use crate::storage::analytics::{
+    FormatError, IpcBounds, PageExpectation, PageShape, SELECTION_PAGE_ROWS, SelectionPayload,
+    page, preflight, preflight_page, selection_schema, selection_span,
+};
 #[derive(Clone, Debug, PartialEq)]
 pub struct SelectionPage {
     domain: Domain,
@@ -46,16 +49,14 @@ impl SelectionPage {
                 .map(|n| n as u16)
                 .collect(),
         ));
-        let bitmap: roaring::RoaringBitmap = ranges
-            .iter()
-            .flat_map(|(a, b)| *a..*b)
-            .map(|n| n as u32)
-            .collect();
-        let mut bytes = Vec::new();
-        bitmap
-            .serialize_into(&mut bytes)
-            .map_err(|_| FormatError::Corruption("Roaring encode"))?;
-        payloads.push(SelectionPayload::Bitmap(bytes));
+        let mut bitmap = BooleanBufferBuilder::new(SELECTION_PAGE_ROWS);
+        bitmap.append_n(SELECTION_PAGE_ROWS, false);
+        for (start, end) in &ranges {
+            for position in *start..*end {
+                bitmap.set_bit(position as usize, true);
+            }
+        }
+        payloads.push(SelectionPayload::Bitmap(bitmap.finish().values().to_vec()));
         let mut best: Option<(usize, Self)> = None;
         for payload in payloads {
             let candidate = Self {
@@ -156,13 +157,7 @@ impl SelectionPage {
             .map_err(|_| FormatError::Corruption("selection batch"))?;
         let bytes = page::encode_batch(&batch)?;
         // The digest is computed once by the artifact writer, not here.
-        crate::storage::analytics::preflight::preflight_layout(
-            &bytes,
-            &schema,
-            shape,
-            caps.encoded,
-            caps.decoded,
-        )?;
+        preflight::preflight_layout(&bytes, &schema, shape, caps.encoded, caps.decoded)?;
         Ok((bytes, shape))
     }
 
@@ -254,5 +249,89 @@ impl SelectionPage {
             payload,
             cardinality,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::common::config::AnalyticsFormatLimits;
+    use crate::storage::analytics::row_selection::Membership;
+
+    #[test]
+    fn page_choice_matches_smallest_ipc_encoding_with_stable_ties() {
+        let caps = AnalyticsFormatLimits::correctness_profile().selection_page;
+        let domain =
+            Domain::new("t".into(), "h".into(), DomainKind::File("f".into()), 65536).unwrap();
+        for (positions, tag) in [
+            ((0..65536).collect::<Vec<_>>(), 1),
+            ((100..1100).collect(), 2),
+            (vec![0, 65535], 3),
+            ((0..30_000).map(|ordinal| ordinal * 2).collect(), 4),
+        ] {
+            let selection = RowSelection::new(
+                domain.clone(),
+                Membership::Positions(Arc::new(positions.clone())),
+            )
+            .unwrap();
+            let chosen = SelectionPage::from_selection(&selection, 0, caps)
+                .unwrap()
+                .unwrap();
+            assert_eq!(chosen.payload.tag(), tag);
+            let mut bitmap = BooleanBufferBuilder::new(SELECTION_PAGE_ROWS);
+            bitmap.append_n(SELECTION_PAGE_ROWS, false);
+            for ordinal in &positions {
+                bitmap.set_bit(*ordinal as usize, true);
+            }
+            let candidates = [
+                SelectionPayload::All,
+                SelectionPayload::Ranges(
+                    selection
+                        .ranges(SELECTION_PAGE_ROWS)
+                        .unwrap()
+                        .into_iter()
+                        .map(|(start, end)| (start as u32, end as u32))
+                        .collect(),
+                ),
+                SelectionPayload::Positions(positions.into_iter().map(|p| p as u16).collect()),
+                SelectionPayload::Bitmap(bitmap.finish().values().to_vec()),
+            ];
+            let minimum = candidates
+                .into_iter()
+                .filter_map(|payload| {
+                    if matches!(payload, SelectionPayload::All)
+                        && chosen.cardinality != SELECTION_PAGE_ROWS as u64
+                    {
+                        return None;
+                    }
+                    let page = SelectionPage {
+                        payload,
+                        ..chosen.clone()
+                    };
+                    match page.encode(caps) {
+                        Ok((bytes, _)) => Some((bytes.len(), page.payload.tag())),
+                        Err(FormatError::ResourceExhausted(_)) => None,
+                        Err(error) => panic!("valid selection encoding failed: {error:?}"),
+                    }
+                })
+                .min()
+                .unwrap();
+            let (bytes, shape) = chosen.encode(caps).unwrap();
+            assert_eq!((bytes.len(), chosen.payload.tag()), minimum);
+            assert_eq!(
+                SelectionPage::decode(
+                    &bytes,
+                    crate::object_store::digest(&bytes),
+                    shape,
+                    &domain,
+                    0,
+                    caps
+                )
+                .unwrap(),
+                chosen
+            );
+        }
     }
 }

@@ -1,8 +1,10 @@
 //! Private ordered upserts and immutable, complete index generations.
 use std::collections::HashMap;
+use std::collections::btree_map::Entry;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use arrow_buffer::{BooleanBufferBuilder, bit_util};
 use imbl::OrdMap;
 
 use super::{EncodedKey, KeyCodec, PostingPage, RowKeys};
@@ -128,13 +130,14 @@ impl IndexSnapshot {
             .page(number)
             .map_err(index_error)?;
         let page = overlay.pages.get(&number).map_or(&empty, |p| p.as_ref());
-        let mut bits = match page.membership() {
-            Membership::Bitmap(bits) => bits.as_ref().clone(),
-            Membership::None => roaring::RoaringTreemap::new(),
+        let mut bits = BooleanBufferBuilder::new(page.domain().rows() as usize);
+        match page.membership() {
+            Membership::Bitmap(previous) => bits.append_buffer(previous),
+            Membership::None => bits.append_n(page.domain().rows() as usize, false),
             _ => return Err(corrupt("overlay page encoding")),
-        };
-        bits.insert(location.ordinal % 65536);
-        let next = RowSelection::new(page.domain().clone(), Membership::Bitmap(Arc::new(bits)))
+        }
+        bits.set_bit((location.ordinal % 65536) as usize, true);
+        let next = RowSelection::new(page.domain().clone(), Membership::Bitmap(bits.finish()))
             .map_err(index_error)?;
         overlay.pages.insert(number, Arc::new(next));
         self.overlay.insert(location.file_key.clone(), overlay);
@@ -157,8 +160,7 @@ impl IndexSnapshot {
             Domain, DomainKind, Membership, RowSelection,
         };
         let mut roots = self.clone();
-        let mut changed =
-            std::collections::BTreeMap::<(usize, u64), roaring::RoaringTreemap>::new();
+        let mut changed = std::collections::BTreeMap::<(usize, u64), BooleanBufferBuilder>::new();
         let mut rows = 0u64;
         let mut cost = 0u64;
         for (index, input) in inputs.iter().enumerate() {
@@ -188,24 +190,40 @@ impl IndexSnapshot {
                 let Membership::Bitmap(bits) = page.membership() else {
                     return Err(corrupt("compaction overlay encoding"));
                 };
-                for local in bits.iter() {
+                for local in bits.set_indices() {
                     cost = cost.saturating_add(256);
                     if cost > limit {
                         return Err(EngineError::ResourceExhausted {
                             resource: "compaction overlay work",
                         });
                     }
-                    let (output, ordinal) = lookup(index, number * 65536 + local)?;
+                    let (output, ordinal) = lookup(index, number * 65536 + local as u64)?;
                     let file = outputs
                         .get(output)
                         .ok_or_else(|| corrupt("compaction overlay output"))?;
                     if ordinal >= file.data().row_count() {
                         return Err(corrupt("compaction overlay output ordinal"));
                     }
-                    changed
-                        .entry((output, ordinal / 65536))
-                        .or_default()
-                        .insert(ordinal % 65536);
+                    let bits = match changed.entry((output, ordinal / 65536)) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => {
+                            let span = (file.data().row_count() - ordinal / 65536 * 65536)
+                                .min(65536) as usize;
+                            // Arrow rounds buffer capacity to 64 bytes. Charge
+                            // each new output page before allocating its bits.
+                            let bytes = bit_util::round_upto_multiple_of_64(span.div_ceil(8));
+                            cost = cost.saturating_add(bytes as u64);
+                            if cost > limit {
+                                return Err(EngineError::ResourceExhausted {
+                                    resource: "compaction overlay work",
+                                });
+                            }
+                            let mut bits = BooleanBufferBuilder::new(span);
+                            bits.append_n(span, false);
+                            entry.insert(bits)
+                        }
+                    };
+                    bits.set_bit((ordinal % 65536) as usize, true);
                     rows += 1;
                 }
             }
@@ -213,7 +231,7 @@ impl IndexSnapshot {
         }
         lease.resize("index handoff", cost, "compaction overlay remap")?;
         let lease = Arc::new(lease);
-        for ((output, number), bits) in changed {
+        for ((output, number), mut bits) in changed {
             let file = outputs[output].data();
             let key = FileKey::from_file(file);
             let domain = Domain::new(
@@ -227,9 +245,8 @@ impl IndexSnapshot {
                 .map_err(index_error)?
                 .page(number)
                 .map_err(index_error)?;
-            let page =
-                RowSelection::new(empty.domain().clone(), Membership::Bitmap(Arc::new(bits)))
-                    .map_err(index_error)?;
+            let page = RowSelection::new(empty.domain().clone(), Membership::Bitmap(bits.finish()))
+                .map_err(index_error)?;
             let mut overlay = roots.overlay.get(&key).cloned().unwrap_or(FileOverlay {
                 remap_lease: None,
                 domain,

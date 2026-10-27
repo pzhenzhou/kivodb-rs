@@ -316,7 +316,7 @@ pub(super) async fn prepare_analytics(
                     if relocation
                         .deleted
                         .get(position.output)
-                        .is_none_or(|deleted| deleted.contains(position.ordinal))
+                        .is_none_or(|deleted| deleted.binary_search(&position.ordinal).is_ok())
                     {
                         return Err(checkpoint::corrupt(
                             "compaction overlay maps deleted output",

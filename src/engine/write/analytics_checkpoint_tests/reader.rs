@@ -3,6 +3,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use arrow_array::RecordBatch;
+use arrow_buffer::{BooleanBuffer, Buffer};
 use arrow_ipc::reader::FileReader;
 use bytes::Bytes;
 use vortex::io::runtime::tokio::TokioRuntime;
@@ -271,13 +272,14 @@ impl<S: MetadataObjects> Reader<S> {
                 r.iter().flat_map(|(a, b)| *a..*b).map(u64::from).collect()
             }
             SelectionPayload::Positions(p) => p.iter().copied().map(u64::from).collect(),
-            SelectionPayload::Bitmap(b) => {
-                roaring::RoaringBitmap::deserialize_from(&mut Cursor::new(b))
-                    .unwrap()
-                    .iter()
-                    .map(u64::from)
-                    .collect()
-            }
+            SelectionPayload::Bitmap(b) => BooleanBuffer::new(
+                Buffer::from_slice_ref(b),
+                0,
+                crate::storage::analytics::SELECTION_PAGE_ROWS,
+            )
+            .set_indices()
+            .map(|ordinal| ordinal as u64)
+            .collect(),
         };
         Ok(RowSelection::new(
             domain,

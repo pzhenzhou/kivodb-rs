@@ -151,7 +151,7 @@ pub(crate) struct Relocation {
     pub page_work: Arc<WorkLimit>,
     pub mapping: Arc<Mapping>,
     pub outputs: Vec<FileState>,
-    pub deleted: Vec<roaring::RoaringTreemap>,
+    pub deleted: Vec<Vec<u64>>,
 }
 pub(crate) struct Bundle {
     pub proposal: Arc<dyn Proposal>,

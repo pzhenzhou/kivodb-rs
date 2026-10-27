@@ -7,6 +7,86 @@ use crate::api::{CheckpointPhase, EngineError, QueryableTracker, ServiceLifecycl
 use crate::checkpoint::compaction::Readers;
 use crate::object_store::ObjectError;
 
+#[tokio::test]
+async fn analytics_compaction_bounds_dense_deletions_before_materializing_positions() {
+    use crate::checkpoint::compaction::catalog::{Catalog, Entry, Generation};
+    use crate::checkpoint::compaction::{commit, mapping, select};
+    use crate::resources::WorkLimit;
+    use crate::storage::analytics::{FileState, SelectionMode, SelectionRoot};
+
+    let directory = tempfile::tempdir().unwrap();
+    let config = publication_tests::configured(&directory);
+    let (_, table, _, reader) = setup(&config).await;
+    compaction_flush_values(&table, vec![1, 2]).await;
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let files = fixture_files(&reader, snapshot.clone()).await;
+    let data = files[0].data().clone();
+    let root = SelectionRoot::new(
+        snapshot.identity.table_id.clone(),
+        snapshot.identity.history_epoch.clone(),
+        data.file_id().into(),
+        data.row_count(),
+        data.row_count(),
+        SelectionMode::All,
+    )
+    .unwrap();
+    let file = FileState::new(
+        &snapshot.identity.table_id,
+        &snapshot.identity.history_epoch,
+        data,
+        Arc::new(root),
+    )
+    .unwrap();
+    let inputs = vec![Entry::new(file.clone(), None).unwrap()];
+    let candidate = select::evaluate(
+        inputs.clone(),
+        &inputs,
+        &config.compaction,
+        config.compaction.fan_in,
+        false,
+        &[],
+    )
+    .unwrap()
+    .candidate()
+    .unwrap();
+    let mut catalog = Catalog::empty(
+        snapshot.identity.clone(),
+        Generation(snapshot.generation),
+        None,
+    );
+    catalog.insert(file.clone(), u64::MAX).unwrap();
+    let mapping = Arc::new(mapping::Mapping {
+        inputs: vec![file],
+        paths: Vec::new(),
+        counts: Vec::new(),
+    });
+    let mut limits = config.compaction.clone();
+    limits.memory_bytes = 1;
+    let result = commit::prepare(
+        mapping,
+        &candidate,
+        snapshot.clone(),
+        snapshot,
+        &catalog,
+        Vec::new(),
+        reader.as_ref(),
+        &limits,
+        time::Instant::now() + Duration::from_secs(30),
+        Arc::new(()),
+        Arc::new(WorkLimit::new("test", u64::MAX)),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(EngineError::CheckpointCapacity {
+            resource: "compaction deletion positions",
+            required: 32,
+            limit: 1,
+        })
+    ));
+    table.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_compaction_latest_head_preserves_unrelated_flush_and_maps_new_deletes() {
     for values in [vec![100], vec![1, 10, 20], vec![5], vec![1, 2]] {

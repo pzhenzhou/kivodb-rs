@@ -158,7 +158,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         state: &mut FreezeState,
         snapshot: &DirectorySnapshot,
         file: FileState,
-        positions: &roaring::RoaringTreemap,
+        positions: &[u64],
     ) -> Result<FileState, EngineError> {
         if positions.is_empty() {
             return Ok(file);
@@ -173,10 +173,10 @@ impl<S: DataObjects + 'static> Ready<S> {
         .map_err(format_error)?;
         let selection = row_selection::RowSelection::new(
             domain,
-            row_selection::Membership::Bitmap(Arc::new(positions.clone())),
+            row_selection::Membership::Positions(Arc::new(positions.to_vec())),
         )
         .map_err(format_error)?;
-        let mode = if positions.len() == rows {
+        let mode = if positions.len() as u64 == rows {
             SelectionMode::All
         } else {
             let mut changes = Vec::new();
@@ -231,7 +231,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             snapshot.identity.history_epoch.clone(),
             file.data().file_id().into(),
             rows,
-            positions.len(),
+            positions.len() as u64,
             mode,
         )
         .map_err(format_error)?;

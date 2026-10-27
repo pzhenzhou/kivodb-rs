@@ -97,10 +97,9 @@ fn original_result_ipc_fixture_preserves_tags_nullability_and_full_width_outcome
 fn selection_ipc_fixture_preserves_binary_payloads_and_exclusive_nullability() {
     use arrow_array::Array;
     use arrow_buffer::NullBuffer;
-    let mut bitmap = Vec::new();
-    roaring::RoaringBitmap::from_iter([0, 65535])
-        .serialize_into(&mut bitmap)
-        .unwrap();
+    let mut bitmap = vec![0; SELECTION_BITMAP_BYTES];
+    bitmap[0] = 1;
+    bitmap[SELECTION_BITMAP_BYTES - 1] = 0x80;
     let payloads = [
         SelectionPayload::All,
         SelectionPayload::Ranges(vec![(0, 1), (65535, 65536)]),

@@ -1,7 +1,10 @@
 //! Fixed-domain selection value checks. Arrow IPC remains the page codec.
-use std::io::Cursor;
-
 use super::FormatError;
+
+/// Number of local positions represented by one persistent selection page.
+pub const SELECTION_PAGE_ROWS: usize = 65_536;
+/// Fixed Binary payload length for the Bitmap encoding.
+pub const SELECTION_BITMAP_BYTES: usize = SELECTION_PAGE_ROWS / 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SelectionPayload {
@@ -22,7 +25,8 @@ impl SelectionPayload {
     }
 
     pub fn validate(&self, span: u64, cardinality: u64) -> Result<(), FormatError> {
-        if span == 0 || span > 65536 || cardinality == 0 || cardinality > span {
+        if span == 0 || span > SELECTION_PAGE_ROWS as u64 || cardinality == 0 || cardinality > span
+        {
             return Err(FormatError::Corruption("selection span or cardinality"));
         }
         let count = match self {
@@ -53,18 +57,19 @@ impl SelectionPayload {
                 positions.len() as u64
             }
             Self::Bitmap(bytes) => {
-                preflight_roaring(bytes)?;
-                let mut cursor = Cursor::new(bytes);
-                let bitmap = roaring::RoaringBitmap::deserialize_from(&mut cursor)
-                    .map_err(|_| FormatError::Corruption("selection bitmap"))?;
-                if cursor.position() != bytes.len() as u64
-                    || bitmap.max().is_some_and(|p| u64::from(p) >= span)
-                {
-                    return Err(FormatError::Corruption(
-                        "selection bitmap domain or trailing bytes",
-                    ));
+                if bytes.len() != SELECTION_BITMAP_BYTES {
+                    return Err(FormatError::Corruption("selection bitmap size"));
                 }
-                bitmap.len()
+                let mut count = 0;
+                for (index, byte) in bytes.iter().enumerate() {
+                    let remaining = span.saturating_sub(index as u64 * 8).min(8);
+                    let mask = ((1u16 << remaining) - 1) as u8;
+                    if byte & !mask != 0 {
+                        return Err(FormatError::Corruption("selection bitmap domain"));
+                    }
+                    count += u64::from(byte.count_ones());
+                }
+                count
             }
         };
         if count != cardinality {
@@ -72,70 +77,6 @@ impl SelectionPayload {
         }
         Ok(())
     }
-}
-
-/// Each page's local offsets fit one Roaring container with high key zero.
-/// Inspect counts and offsets before the library allocates its container arrays.
-fn preflight_roaring(bytes: &[u8]) -> Result<(), FormatError> {
-    if bytes.len() > 131072 || bytes.len() < 9 {
-        return Err(FormatError::Corruption("selection bitmap size"));
-    }
-    let cookie = u32::from_le_bytes(
-        bytes[..4]
-            .try_into()
-            .map_err(|_| FormatError::Corruption("bitmap cookie"))?,
-    );
-    let (description, payload, run) = if cookie == 12346 {
-        let count = u32::from_le_bytes(
-            bytes[4..8]
-                .try_into()
-                .map_err(|_| FormatError::Corruption("bitmap count"))?,
-        );
-        if count != 1 || bytes.len() < 16 || bytes[12..16] != 16u32.to_le_bytes() {
-            return Err(FormatError::Corruption("bitmap container count or offset"));
-        }
-        (8, 16, false)
-    } else if cookie == 12347 {
-        // Run-cookie size is encoded in its upper 16 bits. Exact cookie fixes
-        // one container. Its one-byte bitmap has no unused set bits.
-        if bytes[4] > 1 {
-            return Err(FormatError::Corruption("bitmap run flags"));
-        }
-        (5, 9, bytes[4] == 1)
-    } else {
-        return Err(FormatError::Corruption("bitmap cookie or container count"));
-    };
-    if bytes[description..description + 2] != [0, 0] {
-        return Err(FormatError::Corruption("bitmap high key"));
-    }
-    let count = u16::from_le_bytes(
-        bytes[description + 2..description + 4]
-            .try_into()
-            .map_err(|_| FormatError::Corruption("bitmap cardinality"))?,
-    ) as usize
-        + 1;
-    let payload_bytes = if run {
-        if bytes.len() < payload + 2 {
-            return Err(FormatError::Corruption("bitmap runs"));
-        }
-        let runs = u16::from_le_bytes(
-            bytes[payload..payload + 2]
-                .try_into()
-                .map_err(|_| FormatError::Corruption("bitmap runs"))?,
-        ) as usize;
-        if runs == 0 || runs > 32768 {
-            return Err(FormatError::Corruption("bitmap run count"));
-        }
-        2 + runs * 4
-    } else if count <= 4096 {
-        count * 2
-    } else {
-        8192
-    };
-    if bytes.len() != payload + payload_bytes {
-        return Err(FormatError::Corruption("bitmap payload length"));
-    }
-    Ok(())
 }
 
 /// The last physical page can end at u64::MAX without overflowing its boundary.
@@ -160,19 +101,42 @@ mod tests {
             .validate(65536, 2)
             .unwrap();
         for values in [vec![0, 65535], (0..65536).collect()] {
-            let bitmap: roaring::RoaringBitmap = values.into_iter().collect();
-            let mut bytes = Vec::new();
-            bitmap.serialize_into(&mut bytes).unwrap();
+            let mut bytes = vec![0; SELECTION_BITMAP_BYTES];
+            for &position in &values {
+                bytes[position / 8] |= 1 << (position % 8);
+            }
             SelectionPayload::Bitmap(bytes.clone())
-                .validate(65536, bitmap.len())
+                .validate(65536, values.len() as u64)
                 .unwrap();
             bytes.push(0);
             assert!(
                 SelectionPayload::Bitmap(bytes)
-                    .validate(65536, bitmap.len())
+                    .validate(65536, values.len() as u64)
                     .is_err()
             );
         }
+        let mut partial = vec![0; SELECTION_BITMAP_BYTES];
+        partial[0] = 0b0100_0001;
+        SelectionPayload::Bitmap(partial.clone())
+            .validate(7, 2)
+            .unwrap();
+        assert!(
+            SelectionPayload::Bitmap(partial.clone())
+                .validate(6, 2)
+                .is_err()
+        );
+        assert!(
+            SelectionPayload::Bitmap(partial.clone())
+                .validate(7, 1)
+                .is_err()
+        );
+        partial[1] = 1;
+        assert!(SelectionPayload::Bitmap(partial).validate(7, 3).is_err());
+        assert!(
+            SelectionPayload::Bitmap(vec![0; SELECTION_BITMAP_BYTES - 1])
+                .validate(65536, 1)
+                .is_err()
+        );
         assert!(
             SelectionPayload::Ranges(vec![(0, 1), (1, 2)])
                 .validate(2, 2)
