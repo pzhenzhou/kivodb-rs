@@ -80,18 +80,12 @@ fn field_bound(
     *nodes = add(*nodes, 1)?;
     // Charge validity even if the writer omits an all-valid bitmap.
     let mut body = aligned(add(rows, 7)? / 8)?;
-    let width = match field.data_type() {
-        D::UInt8 => Some(1),
-        D::UInt16 => Some(2),
-        D::UInt32 => Some(4),
-        D::UInt64 => Some(8),
-        D::FixedSizeBinary(32) => Some(32),
-        _ => None,
-    };
+    let width = fixed_width(field.data_type());
     if let Some(width) = width {
         return add(body, aligned(mul(rows, width)?)?);
     }
     match field.data_type() {
+        D::Boolean => add(body, aligned(rows.div_ceil(8))?),
         D::Binary | D::Utf8 => {
             let width = value_width(field, shape);
             body = add(body, aligned(mul(add(rows, 1)?, 4)?)?)?;
@@ -204,4 +198,17 @@ pub(super) fn value_width(field: &Field, shape: PageShape) -> u64 {
         return shape.object_bytes;
     }
     value_limit(field).unwrap_or(shape.key_bytes)
+}
+
+/// Shared physical widths for bounded, dictionary-free scalar IPC arrays.
+pub(super) fn fixed_width(data_type: &D) -> Option<u64> {
+    match data_type {
+        D::Int8 | D::UInt8 => Some(1),
+        D::Int16 | D::UInt16 => Some(2),
+        D::Int32 | D::UInt32 => Some(4),
+        D::Int64 | D::UInt64 | D::Timestamp(_, _) => Some(8),
+        D::Decimal128(_, _) => Some(16),
+        D::FixedSizeBinary(width) if *width > 0 => Some(*width as u64),
+        _ => None,
+    }
 }

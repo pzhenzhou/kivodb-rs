@@ -35,6 +35,9 @@ pub(super) async fn retirement_selection(
     reader: &Reader<Memory>,
     file: &FileState,
 ) -> Vec<ObjectIdentity> {
+    if let SelectionMode::Flat(object) = file.deleted().mode() {
+        return vec![retirement_identity(object)];
+    }
     let SelectionMode::Paged(root) = file.deleted().mode() else {
         return Vec::new();
     };

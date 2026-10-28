@@ -11,7 +11,7 @@ use super::*;
 use crate::api::{CheckpointPhase, EngineError, QueryableTracker, ServiceLifecycle, Writer};
 use crate::checkpoint::compaction::Readers;
 use crate::common::config::COMPACTION_UPLOADS;
-use crate::storage::analytics::{PageRef, SubtreeSummary};
+use crate::storage::analytics::{DataFileRef, SelectionMode, SelectionRoot};
 
 // The fixture replaces only the file-directory summary. Put admission must not
 // traverse these unrelated ranges or use their count as a resource limit.
@@ -28,24 +28,49 @@ async fn backlog_accepts_put_above_former_file_limit_with_compaction_disabled() 
     table.discard_local_checkpoint().await.unwrap();
     let previous = table.read_view().unwrap();
     let mut snapshot = previous.directories().unwrap().as_ref().clone();
-    let root = snapshot.files.as_ref().unwrap();
-    snapshot.files = Some(
-        PageRef::new(
-            root.pack().clone(),
-            root.range(),
-            *root.digest(),
-            *root.schema(),
-            root.decoded_bytes(),
-            root.entries(),
-            SubtreeSummary::Files {
-                count: 65537,
-                cluster_min: vec![1],
-                cluster_max: vec![255],
-            },
-        )
-        .unwrap()
-        .into(),
-    );
+    let source = snapshot.files.as_ref().unwrap();
+    let mut entries = Vec::new();
+    let mut roots = std::collections::BTreeMap::new();
+    for index in 0..65537 {
+        let mut entry = source.directory.shards[0]
+            .shard
+            .entry(&source.layout, 0, usize::MAX)
+            .unwrap();
+        let file = &entry.file;
+        let id = format!("fixture-{index:08}");
+        entry.file = Arc::new(
+            DataFileRef::new(
+                id.clone(),
+                file.data().clone(),
+                file.row_count(),
+                *file.schema(),
+                file.layout_version(),
+                *file.comparator(),
+                file.cluster_bounds().0.to_vec(),
+                file.cluster_bounds().1.to_vec(),
+                file.integrity().clone(),
+                file.metadata().clone(),
+                usize::MAX,
+            )
+            .unwrap(),
+        );
+        roots.insert(
+            id.clone(),
+            Arc::new(
+                SelectionRoot::new(
+                    snapshot.identity.table_id.clone(),
+                    snapshot.identity.history_epoch.clone(),
+                    id,
+                    entry.file.row_count(),
+                    0,
+                    SelectionMode::None,
+                )
+                .unwrap(),
+            ),
+        );
+        entries.push(entry);
+    }
+    snapshot.files = Some(fixtures::virtual_files(source, entries, roots));
     let mut replacement = previous.as_ref().clone();
     replacement.directories = Some(Arc::new(snapshot));
     let replacement = Arc::new(replacement);
@@ -341,7 +366,18 @@ async fn analytics_compaction_uploads_overlap_and_disable_drains_tickets() {
     let mut config = publication_tests::configured(&directory);
     config.compaction.enabled = true;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
-    let (service, table, memory, reader) = setup(&config).await;
+    // Statistics now live in the shard. Opt in to Bloom so this fixture still
+    // has three independent uploads: data, sparse boundaries, and Bloom.
+    let (service, table, memory, reader) = fixtures::setup_with_layout(
+        &config,
+        crate::common::config::AnalyticsFormatLimits::correctness_profile(),
+        crate::catalog::PhysicalLayoutSpec {
+            bloom_keys: vec![1],
+            ..Default::default()
+        },
+    )
+    .await;
+
     compaction_flush_values(&table, vec![1, 2]).await;
     compaction_flush_values(&table, vec![3, 4]).await;
     let snapshot = table.read_view().unwrap().directories().unwrap().clone();

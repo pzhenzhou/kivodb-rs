@@ -51,7 +51,7 @@ fn structure(fields: Vec<Field>) -> D {
 fn list(ty: D) -> D {
     D::List(Arc::new(f("item", ty, false)))
 }
-fn object() -> D {
+pub(super) fn object() -> D {
     structure(vec![
         f("key", D::Utf8, false),
         f("version", D::Utf8, false),
@@ -93,7 +93,7 @@ fn page_ref() -> D {
         f("summary", summary(), false),
     ])
 }
-fn data_file() -> D {
+pub(super) fn data_file() -> D {
     structure(vec![
         f("file_id", D::Utf8, false),
         f("data", object(), false),
@@ -107,7 +107,7 @@ fn data_file() -> D {
         f("metadata", object(), false),
     ])
 }
-fn selection_root() -> D {
+pub(super) fn selection_root() -> D {
     structure(vec![
         f("table", D::Utf8, false),
         f("history", D::Utf8, false),
@@ -116,6 +116,7 @@ fn selection_root() -> D {
         u("cardinality"),
         f("mode", D::UInt8, false),
         f("pages", page_ref(), true),
+        f("flat", object(), true),
     ])
 }
 fn stamp() -> D {

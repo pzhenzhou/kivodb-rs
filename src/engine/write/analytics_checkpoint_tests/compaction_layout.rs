@@ -12,7 +12,6 @@ use crate::checkpoint;
 use crate::checkpoint::build::{Directory, Input};
 use crate::checkpoint::compaction::Readers;
 use crate::common::config::AnalyticsFormatLimits;
-use crate::storage::analytics::{PageRef, SubtreeSummary};
 use crate::wal::{LogIdentity, SchemaDefinition};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -37,31 +36,22 @@ async fn analytics_compaction_f7_purge_does_not_combine_across_protected_gap() {
     // This descriptor fixture represents a three-file virtual directory.
     // Keep its count consistent with the isolated leaves used by the regression.
     let mut isolated = snapshot.as_ref().clone();
-    let root = snapshot.files.as_ref().unwrap();
-    let SubtreeSummary::Files {
-        cluster_min,
-        cluster_max,
-        ..
-    } = root.summary()
-    else {
-        panic!("file summary")
-    };
-    isolated.files = Some(Arc::new(
-        PageRef::new(
-            root.pack().clone(),
-            root.range(),
-            *root.digest(),
-            *root.schema(),
-            root.decoded_bytes(),
-            root.entries().min(files.len() as u64),
-            SubtreeSummary::Files {
-                count: files.len() as u64,
-                cluster_min: cluster_min.clone(),
-                cluster_max: cluster_max.clone(),
-            },
-        )
-        .unwrap(),
-    ));
+    let source = snapshot.files.as_ref().unwrap();
+    let entries = files
+        .iter()
+        .map(|file| {
+            let position = source.directory.position(file.data().file_id()).unwrap();
+            source.directory.shards[position.shard]
+                .shard
+                .entry(&source.layout, position.row, usize::MAX)
+                .unwrap()
+        })
+        .collect();
+    let roots = files
+        .iter()
+        .map(|file| (file.data().file_id().to_owned(), file.deleted().clone()))
+        .collect();
+    isolated.files = Some(fixtures::virtual_files(source, entries, roots));
     let snapshot = Arc::new(isolated);
     let readers = Readers {
         files: Arc::new(FilesFixture {

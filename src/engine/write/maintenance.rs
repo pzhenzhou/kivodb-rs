@@ -880,12 +880,7 @@ pub(super) fn publication_finished(
 }
 
 pub(super) fn file_count(view: &super::ReadView) -> u64 {
-    match view
-        .directories()
-        .and_then(|d| d.files.as_ref())
-        .map(|r| r.summary())
-    {
-        Some(crate::storage::analytics::SubtreeSummary::Files { count, .. }) => *count,
-        _ => 0,
-    }
+    view.directories()
+        .and_then(|directory| directory.files.as_ref())
+        .map_or(0, |files| files.directory.len() as u64)
 }

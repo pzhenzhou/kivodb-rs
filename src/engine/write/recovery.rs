@@ -160,7 +160,6 @@ impl WriteTable {
         }
         for (name, root) in [
             ("primary", &snapshot.primary),
-            ("files", &snapshot.files),
             ("operations", &snapshot.operations),
             ("revisions", &snapshot.revisions),
         ] {
@@ -169,6 +168,19 @@ impl WriteTable {
                     "recovered root differs from manifest",
                 ));
             }
+        }
+        let files = snapshot
+            .files
+            .as_ref()
+            .ok_or_else(|| crate::checkpoint::corrupt("recovered file metadata missing"))?;
+        if serde_json::to_value(&files.index).map_err(crate::checkpoint::corrupt)?
+            != value["zonemap_index"]
+            || serde_json::to_value(&files.deletions).map_err(crate::checkpoint::corrupt)?
+                != value["deletions"]
+        {
+            return Err(crate::checkpoint::corrupt(
+                "recovered file metadata differs from manifest",
+            ));
         }
         if snapshot.revisions.as_ref().map(|r| r.summary())
             != Some(&SubtreeSummary::Revisions(coverage))

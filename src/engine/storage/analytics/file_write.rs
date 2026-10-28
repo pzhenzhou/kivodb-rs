@@ -377,6 +377,19 @@ impl<S: DataObjects> FileWriter<S> {
         .map(Arc::new)
     }
 
+    /// Resident file metadata is charged to both its history and the shared pool.
+    pub(crate) fn reserve_file_metadata(&self, bytes: u64) -> Result<Arc<Lease>, EngineError> {
+        let limit = self.config.footer_bytes * self.config.jobs as u64;
+        self.reserve(
+            vec![
+                Claim::global("file metadata", bytes, limit),
+                Claim::history("file metadata", &self.identity, bytes, limit),
+            ],
+            "resident file metadata",
+        )
+        .map(Arc::new)
+    }
+
     /// Read one pinned control object. The caller owns the decoded-byte lease.
     pub(crate) async fn read_metadata_before(
         &self,

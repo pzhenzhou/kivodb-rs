@@ -59,7 +59,7 @@ pub(super) fn page(v: &PageRef) -> Cell {
         summary(v.summary()),
     ])
 }
-pub(super) fn file(v: &DataFileRef) -> Cell {
+pub(in crate::storage::analytics) fn file(v: &DataFileRef) -> Cell {
     let (lo, hi) = v.cluster_bounds();
     F(vec![
         T(v.file_id().into()),
@@ -74,12 +74,13 @@ pub(super) fn file(v: &DataFileRef) -> Cell {
         object(v.metadata()),
     ])
 }
-pub(super) fn selection(v: &SelectionRoot) -> Cell {
+pub(in crate::storage::analytics) fn selection(v: &SelectionRoot) -> Cell {
     let (t, h, id, rows) = v.domain();
-    let (mode, p) = match v.mode() {
-        SelectionMode::All => (1, Cell::Null),
-        SelectionMode::None => (2, Cell::Null),
-        SelectionMode::Paged(p) => (3, page(p)),
+    let (mode, p, flat) = match v.mode() {
+        SelectionMode::All => (1, Cell::Null, Cell::Null),
+        SelectionMode::None => (2, Cell::Null, Cell::Null),
+        SelectionMode::Paged(p) => (3, page(p), Cell::Null),
+        SelectionMode::Flat(o) => (4, Cell::Null, object(o)),
     };
     F(vec![
         T(t.into()),
@@ -89,6 +90,7 @@ pub(super) fn selection(v: &SelectionRoot) -> Cell {
         U(v.cardinality()),
         U(mode),
         p,
+        flat,
     ])
 }
 
@@ -256,7 +258,7 @@ impl<'a> PageRefs<'a> {
     }
 }
 /// Typed view of a `data_file()` struct column.
-pub(super) struct DataFiles<'a> {
+pub(in crate::storage::analytics) struct DataFiles<'a> {
     file_id: &'a StringArray,
     data: Objects<'a>,
     row_count: &'a UInt64Array,
@@ -269,7 +271,7 @@ pub(super) struct DataFiles<'a> {
     metadata: Objects<'a>,
 }
 impl<'a> DataFiles<'a> {
-    pub(super) fn new(a: &'a StructArray) -> Result<Self, FormatError> {
+    pub(in crate::storage::analytics) fn new(a: &'a StructArray) -> Result<Self, FormatError> {
         let object = |i: usize| -> Result<Objects<'a>, FormatError> {
             Objects::new(structure(
                 a.columns().get(i).ok_or_else(bad)?.as_ref(),
@@ -290,7 +292,11 @@ impl<'a> DataFiles<'a> {
         })
     }
 
-    pub(super) fn get(&self, row: usize, key_cap: usize) -> Result<Arc<DataFileRef>, FormatError> {
+    pub(in crate::storage::analytics) fn get(
+        &self,
+        row: usize,
+        key_cap: usize,
+    ) -> Result<Arc<DataFileRef>, FormatError> {
         Ok(Arc::new(DataFileRef::new(
             self.file_id.value(row).into(),
             self.data.get(row)?,
@@ -307,7 +313,7 @@ impl<'a> DataFiles<'a> {
     }
 }
 /// Typed view of a `selection_root()` struct column.
-pub(super) struct Selections<'a> {
+pub(in crate::storage::analytics) struct Selections<'a> {
     table: &'a StringArray,
     history: &'a StringArray,
     file_id: &'a StringArray,
@@ -316,10 +322,13 @@ pub(super) struct Selections<'a> {
     mode: &'a UInt8Array,
     pages_valid: &'a StructArray,
     pages: PageRefs<'a>,
+    flat_valid: &'a StructArray,
+    flat: Objects<'a>,
 }
 impl<'a> Selections<'a> {
-    pub(super) fn new(a: &'a StructArray) -> Result<Self, FormatError> {
+    pub(in crate::storage::analytics) fn new(a: &'a StructArray) -> Result<Self, FormatError> {
         let pages = structure(a.columns().get(6).ok_or_else(bad)?.as_ref(), false)?;
+        let flat = structure(a.columns().get(7).ok_or_else(bad)?.as_ref(), false)?;
         Ok(Self {
             table: column(a, 0, true)?,
             history: column(a, 1, true)?,
@@ -329,15 +338,22 @@ impl<'a> Selections<'a> {
             mode: column(a, 5, true)?,
             pages_valid: pages,
             pages: PageRefs::new(pages)?,
+            flat_valid: flat,
+            flat: Objects::new(flat)?,
         })
     }
 
-    pub(super) fn get(&self, row: usize) -> Result<Arc<SelectionRoot>, FormatError> {
+    pub(in crate::storage::analytics) fn get(
+        &self,
+        row: usize,
+    ) -> Result<Arc<SelectionRoot>, FormatError> {
         let paged = !self.pages_valid.is_null(row);
+        let flat = !self.flat_valid.is_null(row);
         let mode = match self.mode.value(row) {
-            1 if !paged => SelectionMode::All,
-            2 if !paged => SelectionMode::None,
-            3 if paged => SelectionMode::Paged(self.pages.get(row)?),
+            1 if !paged && !flat => SelectionMode::All,
+            2 if !paged && !flat => SelectionMode::None,
+            3 if paged && !flat => SelectionMode::Paged(self.pages.get(row)?),
+            4 if !paged && flat => SelectionMode::Flat(self.flat.get(row)?),
             _ => return Err(FormatError::Corruption("selection root mode")),
         };
         Ok(Arc::new(SelectionRoot::new(
@@ -401,7 +417,7 @@ impl<'a> Primaries<'a> {
     }
 
     /// One entry of the first-row table, without parsing the whole table.
-    pub(super) fn file(&self, index: usize) -> Result<FileKey, FormatError> {
+    pub(in crate::storage::analytics) fn file(&self, index: usize) -> Result<FileKey, FormatError> {
         if self.file_keys.is_empty() || self.file_keys.is_null(0) {
             return Err(FormatError::Corruption("file table placement"));
         }

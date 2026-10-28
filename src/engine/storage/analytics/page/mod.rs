@@ -833,6 +833,7 @@ fn value_object_bytes(e: &LeafEntry) -> usize {
             let data = v.data();
             let pages = match v.deleted().mode() {
                 SelectionMode::Paged(p) => p.pack().object().object_bytes(),
+                SelectionMode::Flat(o) => o.object_bytes(),
                 SelectionMode::All | SelectionMode::None => 0,
             };
             data.data()

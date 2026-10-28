@@ -75,6 +75,27 @@ async fn analytics_checkpoint_s3_pre_cas_windows_recover_automatically() {
             proxy.release();
             wait_s3(|| table.progress().unwrap().checkpoint().revision == put.original.revision)
                 .await;
+            if manifest && status.is_none() {
+                let view = table.read_view().unwrap();
+                let source = view.directories().unwrap().files.as_ref().unwrap();
+                let reader = Reader {
+                    objects: s3.clone(),
+                    definition: table.inner.definition.clone(),
+                    format: view.history_format().unwrap().clone(),
+                    fail: std::sync::atomic::AtomicBool::new(false),
+                    reads: std::sync::Mutex::new(Vec::new()),
+                    pk_reads: std::sync::atomic::AtomicUsize::new(0),
+                };
+                let loaded = reader
+                    .file_metadata(source, c.write.index_handoff_pool_bytes, Arc::new(()))
+                    .await
+                    .unwrap();
+                assert_eq!(loaded.files().unwrap(), source.files().unwrap());
+                assert_eq!(
+                    reader.reads.lock().unwrap().len(),
+                    2 + source.directory.shards.len()
+                );
+            }
             assert_eq!(old.checkpoint(), 0);
             assert_eq!(old.queryable(), put.original.revision);
             let report = table.close().await.unwrap();

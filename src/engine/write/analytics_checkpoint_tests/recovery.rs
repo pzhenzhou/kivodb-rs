@@ -69,7 +69,17 @@ async fn analytics_recovery_roots_only_then_tail_replay_and_original_result() {
             .iter()
             .filter(|k| **k == ObjectKind::DirectoryPack)
             .count(),
-        4
+        3
+    );
+    assert_eq!(
+        reader
+            .reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|kind| **kind == ObjectKind::FileMetadata)
+            .count(),
+        3
     );
     assert!(!reader.reads.lock().unwrap().iter().any(|k| matches!(
         k,

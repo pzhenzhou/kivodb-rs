@@ -226,14 +226,7 @@ impl<'a> Cursor<'a> {
                 return Err(FormatError::Corruption("IPC validity count"));
             }
         }
-        let width = match field.data_type() {
-            D::UInt8 => Some(1),
-            D::UInt16 => Some(2),
-            D::UInt32 => Some(4),
-            D::UInt64 => Some(8),
-            D::FixedSizeBinary(32) => Some(32),
-            _ => None,
-        };
+        let width = super::bounds::fixed_width(field.data_type());
         if let Some(width) = width {
             if self.buffer()?.len() as u64
                 != rows
@@ -245,6 +238,12 @@ impl<'a> Cursor<'a> {
             return Ok(());
         }
         match field.data_type() {
+            D::Boolean => {
+                if self.buffer()?.len() as u64 != rows.div_ceil(8) {
+                    return Err(FormatError::Corruption("IPC boolean buffer length"));
+                }
+                Ok(())
+            }
             D::Struct(fields) => {
                 for child in fields {
                     self.field(child, rows)?;

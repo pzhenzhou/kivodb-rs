@@ -14,8 +14,7 @@ use crate::index::base::UnavailableOperationSource;
 use crate::object_store::ReadTarget;
 use crate::storage::VortexCodec;
 use crate::storage::analytics::{
-    DirectoryKind, IpcBounds, OBJECT_STRING_CAP, ObjectKind, PageShape, SubtreeSummary,
-    result_schema,
+    IpcBounds, OBJECT_STRING_CAP, ObjectKind, PageShape, SubtreeSummary, result_schema,
 };
 use crate::wal::{Mutation, MutationKind, RecordBody, RevisionToken};
 
@@ -189,13 +188,13 @@ async fn analytics_checkpoint_incremental_rebase_results_and_file_reuse() {
     assert_eq!(old.checkpoint(), 0);
     let base = view.directories().unwrap().clone();
     let old_key = view.roots().base_overlay().keys().next().unwrap().clone();
-    let Some(LeafValue::File(first_file)) = reader
-        .lookup(DirectoryKind::File, base.files.clone(), &old_key.encoded())
-        .await
+    let first_file = base
+        .files
+        .as_ref()
         .unwrap()
-    else {
-        panic!("first file absent")
-    };
+        .file(&old_key)
+        .unwrap()
+        .unwrap();
     let payload = match &old
         .tail()
         .record(first.original.revision)
@@ -244,17 +243,15 @@ async fn analytics_checkpoint_incremental_rebase_results_and_file_reuse() {
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     let last = table.read_view().unwrap();
-    let Some(LeafValue::File(cumulative)) = reader
-        .lookup(
-            DirectoryKind::File,
-            last.directories().unwrap().files.clone(),
-            &old_key.encoded(),
-        )
-        .await
+    let cumulative = last
+        .directories()
         .unwrap()
-    else {
-        panic!("old file lost")
-    };
+        .files
+        .as_ref()
+        .unwrap()
+        .file(&old_key)
+        .unwrap()
+        .unwrap();
     assert_eq!(cumulative.data(), first_file.data());
     assert_eq!(cumulative.deleted().cardinality(), 2);
 
@@ -485,7 +482,7 @@ async fn analytics_checkpoint_schema_result_only_and_delete_have_complete_covera
     let view = table.read_view().unwrap();
     let snapshot = view.directories().unwrap();
     assert!(snapshot.primary.is_none());
-    assert!(snapshot.files.is_none());
+    assert!(snapshot.files.as_ref().unwrap().directory.is_empty());
     assert!(
         matches!(snapshot.revisions.as_ref().unwrap().summary(),SubtreeSummary::Revisions(c) if c.fields()==[1,4,4,3,1])
     );

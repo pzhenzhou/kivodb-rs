@@ -97,6 +97,35 @@ impl Output {
         Ok(())
     }
 
+    /// The complete metadata object is authenticated before its edges enter
+    /// this proof. seal still requires reachability from an input root.
+    pub(crate) fn borrowed_metadata(
+        &self,
+        object: ObjectIdentity,
+        bytes: &crate::object_store::VerifiedBytes,
+        caps: crate::common::config::ArtifactCaps,
+    ) -> Result<(), EngineError> {
+        if object.length != bytes.bytes().len() as u64 || object.sha256 != bytes.sha256() {
+            return Err(checkpoint::corrupt("borrowed metadata identity"));
+        }
+        let children = crate::storage::analytics::zonemap::graph::children(bytes, caps)?;
+        let key = BorrowedPage {
+            pack: object.key.as_str().to_owned(),
+            offset: 0,
+        };
+        let proof = self.proof(object, children)?;
+        let old = {
+            let mut evidence = self.evidence.lock().map_err(poisoned)?;
+            evidence
+                .as_mut()
+                .ok_or_else(|| checkpoint::corrupt("construction already sealed"))?
+                .borrowed
+                .insert(key, proof)
+        };
+        drop(old);
+        Ok(())
+    }
+
     /// Producers call this only after encoding and receipt verification. Every
     /// reference is derived from the exact encoded page or metadata descriptor.
     pub(crate) fn confirmed(

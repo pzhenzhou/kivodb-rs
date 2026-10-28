@@ -69,3 +69,5 @@ pub(crate) mod graph;
 
 pub(crate) mod ipc_schema;
 pub(crate) mod references;
+
+pub mod zonemap;

@@ -172,6 +172,14 @@ impl<S: DataObjects> FileWriter<S> {
                     .rsplit('/')
                     .next()
                     .is_some_and(|name| name.starts_with("metadata-"));
+            // These producers bind children after the receipt, as pack and
+            // result producers do. Do not first record an empty edge set.
+            let zonemap = kind == ObjectKind::FileMetadata
+                && key
+                    .as_str()
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|name| name.starts_with("zonemap-") || name == "deletions");
             let read = task::spawn_blocking(move || {
                 let mut input = File::open(&source.path).map_err(local)?;
                 let mut bytes = vec![0; source.length() as usize];
@@ -219,6 +227,7 @@ impl<S: DataObjects> FileWriter<S> {
                         Ok(artifact) => {
                             let recorded = if let Some(output) = recording
                                 && !matches!(kind, ObjectKind::DirectoryPack | ObjectKind::Results)
+                                && !zonemap
                             {
                                 references::identity(&artifact.object)
                                     .and_then(|identity| output.confirmed(identity, children))

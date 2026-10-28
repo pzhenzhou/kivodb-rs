@@ -37,6 +37,8 @@ pub struct AnalyticsFormatLimits {
     pub selection_page: ArtifactCaps,
     pub result_segment: ArtifactCaps,
     pub file_descriptor: ArtifactCaps,
+    /// Complete zonemap index, shard, or per-manifest deletion table.
+    pub zonemap: ArtifactCaps,
     pub schema: ArtifactCaps,
     pub manifest: ArtifactCaps,
     #[serde(with = "super::decimal")]
@@ -72,6 +74,10 @@ impl AnalyticsFormatLimits {
                 decoded: 16 << 20,
             },
             file_descriptor: page,
+            zonemap: ArtifactCaps {
+                encoded: 8 << 20,
+                decoded: 32 << 20,
+            },
             schema: ArtifactCaps {
                 encoded: 1 << 20,
                 decoded: 4 << 20,
@@ -100,6 +106,7 @@ impl AnalyticsFormatLimits {
             self.selection_page,
             self.result_segment,
             self.file_descriptor,
+            self.zonemap,
             self.schema,
             self.manifest,
             self.pack_footer,
@@ -153,6 +160,7 @@ impl AnalyticsFormatLimits {
             self.selection_page,
             self.result_segment,
             self.file_descriptor,
+            self.zonemap,
             self.schema,
             self.manifest,
             self.pack_footer,

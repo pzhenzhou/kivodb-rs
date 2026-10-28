@@ -225,6 +225,25 @@ impl<S: MetadataObjects> Reader<S> {
         )
         .unwrap();
         let (start, end) = selection_span(file.data().row_count(), number).unwrap();
+        let flat = if let SelectionMode::Flat(object) = file.deleted().mode() {
+            let bytes = self.object(object).await?;
+            let pages = crate::storage::analytics::zonemap::selection::decode(
+                bytes::Bytes::copy_from_slice(bytes.bytes.as_slice()),
+                object,
+                &domain,
+                self.format.limits().selection_page,
+                self.format.limits().zonemap,
+            )
+            .map_err(checkpoint::corrupt)?;
+            if pages.values().map(|page| page.cardinality()).sum::<u64>()
+                != file.deleted().cardinality()
+            {
+                return Err(checkpoint::corrupt("selection cardinality"));
+            }
+            Some(pages)
+        } else {
+            None
+        };
         let value = match file.deleted().mode() {
             SelectionMode::None => return Ok(RowSelection::new(domain, Membership::None).unwrap()),
             SelectionMode::All => {
@@ -234,6 +253,7 @@ impl<S: MetadataObjects> Reader<S> {
                 )
                 .unwrap());
             }
+            SelectionMode::Flat(_) => None,
             SelectionMode::Paged(root) => {
                 self.lookup(
                     DirectoryKind::Selection,
@@ -243,29 +263,37 @@ impl<S: MetadataObjects> Reader<S> {
                 .await?
             }
         };
-        let Some(LeafValue::Selection {
-            page, cardinality, ..
-        }) = value
-        else {
-            return Ok(RowSelection::new(domain, Membership::None).unwrap());
+        let payload = if let Some(mut pages) = flat {
+            let Some(page) = pages.remove(&number) else {
+                return Ok(RowSelection::new(domain, Membership::None).unwrap());
+            };
+            page
+        } else {
+            let Some(LeafValue::Selection {
+                page, cardinality, ..
+            }) = value
+            else {
+                return Ok(RowSelection::new(domain, Membership::None).unwrap());
+            };
+            let object = self.object(&page).await?;
+            let payload = SelectionPage::decode(
+                object.bytes.as_slice(),
+                *page.digest(),
+                PageShape {
+                    rows: 1,
+                    file_keys: 0,
+                    key_bytes: 0,
+                    object_bytes: 4096,
+                    selection_items: 65536,
+                },
+                &domain,
+                number,
+                self.format.limits().selection_page,
+            )
+            .map_err(checkpoint::corrupt)?;
+            assert_eq!(payload.cardinality(), cardinality);
+            payload
         };
-        let object = self.object(&page).await?;
-        let payload = SelectionPage::decode(
-            object.bytes.as_slice(),
-            *page.digest(),
-            PageShape {
-                rows: 1,
-                file_keys: 0,
-                key_bytes: 0,
-                object_bytes: 4096,
-                selection_items: 65536,
-            },
-            &domain,
-            number,
-            self.format.limits().selection_page,
-        )
-        .map_err(checkpoint::corrupt)?;
-        assert_eq!(payload.cardinality(), cardinality);
         let local: Vec<u64> = match payload.payload() {
             SelectionPayload::All => (0..end - start).collect(),
             SelectionPayload::Ranges(r) => {
@@ -305,26 +333,61 @@ impl<S: MetadataObjects> PkSnapshot for Reader<S> {
     fn lookup_batch(&self, r: PkRequest) -> BoxFuture<'_, Result<PkResults, EngineError>> {
         self.pk_reads.fetch_add(1, Ordering::Relaxed);
         Box::pin(async move {
+            use crate::storage::analytics::tree::{BuildError, PageSet, Tree};
+            let values = if let Some(root) = &r.snapshot.primary {
+                let tree = Tree::reopen(
+                    self.binding(DirectoryKind::Primary, root)?,
+                    root.clone(),
+                    self.format.limits().clone(),
+                )
+                .map_err(checkpoint::corrupt)?;
+                let keys = r
+                    .keys
+                    .iter()
+                    .map(|key| key.as_bytes().to_vec())
+                    .collect::<Vec<_>>();
+                let mut pages = PageSet::default();
+                loop {
+                    match tree.lookup_batch(&keys, &pages) {
+                        Ok(values) => break values,
+                        Err(BuildError::NeedPages(references)) => {
+                            let additional = references
+                                .iter()
+                                .map(|page| page.decoded_bytes())
+                                .sum::<u64>();
+                            checkpoint::bound(
+                                "fixture PK batch pages",
+                                pages
+                                    .decoded_bytes()
+                                    .map_err(checkpoint::corrupt)?
+                                    .saturating_add(additional),
+                                r.output_bytes,
+                            )?;
+                            for reference in references {
+                                pages.insert(self.page(DirectoryKind::Primary, reference).await?);
+                            }
+                        }
+                        Err(error) => {
+                            return Err(checkpoint::corrupt(format!(
+                                "fixture PK batch: {error:?}"
+                            )));
+                        }
+                    }
+                }
+            } else {
+                vec![None; r.keys.len()]
+            };
             let mut results = Vec::new();
-            for key in r.keys {
-                let value = self
-                    .lookup(
-                        DirectoryKind::Primary,
-                        r.snapshot.primary.clone(),
-                        key.as_bytes(),
-                    )
-                    .await?;
+            for (key, value) in r.keys.into_iter().zip(values) {
                 let location = if let Some(LeafValue::Primary(value)) = value {
-                    let Some(LeafValue::File(state)) = self
-                        .lookup(
-                            DirectoryKind::File,
-                            r.snapshot.files.clone(),
-                            &value.location.0.encoded(),
-                        )
-                        .await?
-                    else {
-                        return Err(checkpoint::corrupt("fixture missing PK file"));
-                    };
+                    let state = r
+                        .snapshot
+                        .files
+                        .as_ref()
+                        .ok_or_else(|| checkpoint::corrupt("fixture missing file metadata"))?
+                        .file(&value.location.0)
+                        .map_err(checkpoint::corrupt)?
+                        .ok_or_else(|| checkpoint::corrupt("fixture missing PK file"))?;
                     if FileKey::from_file(state.data()) != value.location.0
                         || value.location.1 >= state.data().row_count()
                         || self
@@ -547,3 +610,31 @@ pub(super) struct RepeatedRowSource(pub(super) Arc<Reader<Memory>>);
 pub(super) struct ChunkedRowsFixture(pub(super) Arc<Reader<Memory>>);
 
 pub(super) struct WrongStampSource(pub(super) Arc<Reader<Memory>>);
+
+impl<S: MetadataObjects> Reader<S> {
+    /// Reload only the immutable metadata identified by the fixed manifest.
+    pub(super) async fn file_metadata(
+        &self,
+        source: &crate::storage::analytics::zonemap::Snapshot,
+        budget: u64,
+        retention: Arc<dyn Send + Sync>,
+    ) -> Result<Arc<crate::storage::analytics::zonemap::Snapshot>, EngineError> {
+        let (snapshot, metrics) = crate::storage::analytics::zonemap::load(
+            self.objects.as_ref(),
+            crate::storage::analytics::zonemap::LoadRequest {
+                index: source.index.clone(),
+                deletions: source.deletions.clone(),
+                layout: source.layout.clone(),
+                caps: self.format.limits().zonemap,
+                budget,
+                retention,
+            },
+        )
+        .await?;
+        self.reads
+            .lock()
+            .unwrap()
+            .extend(std::iter::repeat_n(ObjectKind::FileMetadata, metrics.gets));
+        Ok(snapshot)
+    }
+}

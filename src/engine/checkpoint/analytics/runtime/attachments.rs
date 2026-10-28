@@ -1,5 +1,5 @@
 //! Selection, result-segment, and retirement attachments.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::{
@@ -14,10 +14,10 @@ use crate::storage::analytics;
 use crate::storage::analytics::file_write::DataObjects;
 use crate::storage::analytics::page::LeafValue;
 use crate::storage::analytics::records::{OriginalResult, RevisionRecord};
-use crate::storage::analytics::tree::{Expectation, Mutation};
+use crate::storage::analytics::tree::Mutation;
 use crate::storage::analytics::{
     DirectoryKind, FileState, ObjectKind, ObjectRef, SelectionMode, SelectionRoot, read,
-    references, row_selection, selection_span,
+    references, row_selection,
 };
 
 impl<S: DataObjects + 'static> Ready<S> {
@@ -63,7 +63,6 @@ impl<S: DataObjects + 'static> Ready<S> {
         let attachments: Vec<(Option<u64>, AttachmentReference)> =
             persistence::decode(bytes.bytes().as_slice(), caps.encoded as usize)
                 .map_err(corrupt)?;
-        let mut statistics = false;
         let mut sparse = false;
         let mut blooms = BTreeSet::new();
         let expected_blooms = self
@@ -75,10 +74,6 @@ impl<S: DataObjects + 'static> Ready<S> {
             .bloom_keys();
         for (key, reference) in attachments {
             let kind = match (key, reference.kind.as_str()) {
-                (None, "FileMetadata") if !statistics => {
-                    statistics = true;
-                    ObjectKind::FileMetadata
-                }
                 (None, "Sparse") if !sparse => {
                     sparse = true;
                     ObjectKind::Sparse
@@ -98,7 +93,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             .map_err(format_error)?;
             retired.push(self.writer.as_ref(), &reference)?;
         }
-        if !statistics || !sparse || blooms.len() != expected_blooms.len() {
+        if !sparse || blooms.len() != expected_blooms.len() {
             return Err(corrupt("incomplete retired file attachments"));
         }
         self.retire_selection(state, file, None, retired).await
@@ -113,6 +108,10 @@ impl<S: DataObjects + 'static> Ready<S> {
         numbers: Option<&[u64]>,
         retired: &mut RetirementCandidates,
     ) -> Result<(), EngineError> {
+        if let SelectionMode::Flat(object) = file.deleted().mode() {
+            retired.push(self.writer.as_ref(), object)?;
+            return Ok(());
+        }
         let SelectionMode::Paged(root) = file.deleted().mode() else {
             return Ok(());
         };
@@ -179,7 +178,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         let mode = if positions.len() as u64 == rows {
             SelectionMode::All
         } else {
-            let mut changes = Vec::new();
+            let mut changes = BTreeMap::new();
             for number in 0..rows.div_ceil(65536) {
                 let Some(page) = row_selection::SelectionPage::from_selection(
                     &selection,
@@ -190,41 +189,10 @@ impl<S: DataObjects + 'static> Ready<S> {
                 else {
                     continue;
                 };
-                let (bytes, _) = page
-                    .encode(snapshot.format.limits().selection_page)
-                    .map_err(format_error)?;
-                let object = self
-                    .object(
-                        state,
-                        &format!("relocated-delete-{}-{number}", file.data().file_id()),
-                        ObjectKind::Selection,
-                        bytes,
-                        snapshot.format.limits().selection_page,
-                    )
-                    .await?;
-                let (start, end) = selection_span(rows, number).map_err(format_error)?;
-                changes.push(Mutation {
-                    expected: Expectation::Absent,
-                    key: number.to_be_bytes().to_vec(),
-                    value: Some(LeafValue::Selection {
-                        page: object,
-                        span_start: start,
-                        span_end: end,
-                        cardinality: page.cardinality(),
-                    }),
-                });
+                changes.insert(number, page);
             }
-            let tree = self.tree(DirectoryKind::Selection, None)?;
-            SelectionMode::Paged(
-                self.directory(
-                    state,
-                    &format!("relocated-selection-{}", file.data().file_id()),
-                    tree,
-                    changes,
-                )
-                .await?
-                .ok_or_else(|| corrupt("missing output selection"))?,
-            )
+            let (object, _) = self.selection_object(state, &file, changes).await?;
+            SelectionMode::Flat(object)
         };
         let root = SelectionRoot::new(
             snapshot.identity.table_id.clone(),
@@ -242,6 +210,79 @@ impl<S: DataObjects + 'static> Ready<S> {
             Arc::new(root),
         )
         .map_err(format_error)
+    }
+
+    /// Read the previous immutable object once, replace changed pages, then
+    /// publish one new object. The caller keeps the workspace lease until upload.
+    pub(super) async fn selection_object(
+        &self,
+        state: &mut FreezeState,
+        file: &FileState,
+        changes: BTreeMap<u64, row_selection::SelectionPage>,
+    ) -> Result<(Arc<ObjectRef>, u64), EngineError> {
+        let limits = self
+            .view
+            .history_format()
+            .ok_or_else(|| corrupt("format"))?
+            .limits();
+        let _lease = self
+            .writer
+            .reserve_artifact_metadata(limits.zonemap.decoded)?;
+        let mut pages = match file.deleted().mode() {
+            SelectionMode::None => BTreeMap::new(),
+            SelectionMode::Flat(object) => {
+                let bytes = self
+                    .writer
+                    .read_metadata_before(
+                        object_identity(object)?,
+                        limits.zonemap.encoded as usize,
+                        state
+                            .deadline
+                            .ok_or_else(|| corrupt("selection deadline"))?,
+                    )
+                    .await?;
+                let (table, history, id, rows) = file.deleted().domain();
+                let domain = row_selection::Domain::new(
+                    table.into(),
+                    history.into(),
+                    row_selection::DomainKind::File(id.into()),
+                    rows,
+                )
+                .map_err(format_error)?;
+                let pages = analytics::zonemap::selection::decode(
+                    bytes::Bytes::copy_from_slice(bytes.bytes().as_slice()),
+                    object,
+                    &domain,
+                    limits.selection_page,
+                    limits.zonemap,
+                )
+                .map_err(format_error)?;
+                if pages.values().map(|page| page.cardinality()).sum::<u64>()
+                    != file.deleted().cardinality()
+                {
+                    return Err(corrupt("selection cardinality"));
+                }
+                pages
+            }
+            SelectionMode::All | SelectionMode::Paged(_) => {
+                return Err(corrupt("unexpected selection format"));
+            }
+        };
+        pages.extend(changes);
+        let cardinality = pages.values().map(|page| page.cardinality()).sum();
+        let bytes =
+            analytics::zonemap::selection::encode(&pages, limits.selection_page, limits.zonemap)
+                .map_err(format_error)?;
+        let object = self
+            .object(
+                state,
+                &format!("selection-{}", file.data().file_id()),
+                ObjectKind::Selection,
+                bytes,
+                limits.zonemap,
+            )
+            .await?;
+        Ok((object, cardinality))
     }
 
     pub(super) async fn segment(

@@ -66,6 +66,9 @@ impl Entry {
         }
         let (table, history, file, _) = state.deleted().domain();
         charge += (table.len() + history.len() + file.len()) as u64;
+        if let SelectionMode::Flat(object) = state.deleted().mode() {
+            charge += object.object_bytes() as u64 + 128;
+        }
         if let SelectionMode::Paged(page) = state.deleted().mode() {
             charge += (page.pack().object().key().len()
                 + page.pack().object().version().len()
@@ -231,11 +234,10 @@ impl Catalog {
                 catalog.insert(state, config.catalog_bytes)?;
             }
         }
-        let expected = match snapshot.files.as_ref().map(|root| root.summary()) {
-            Some(crate::storage::analytics::SubtreeSummary::Files { count, .. }) => *count,
-            None => 0,
-            _ => return Err(checkpoint::corrupt("compaction file directory summary")),
-        };
+        let expected = snapshot
+            .files
+            .as_ref()
+            .map_or(0, |files| files.directory.len() as u64);
         if catalog.entries.len() as u64 != expected {
             return Err(checkpoint::corrupt("compaction catalog EOF coverage"));
         }

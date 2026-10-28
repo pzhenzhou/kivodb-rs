@@ -54,6 +54,9 @@ async fn analytics_checkpoint_s3_compaction_gc_unknown_restart_and_reader_releas
     });
     let files = fixture_files(&reader, snapshot.clone()).await;
     let retired_data = files[0].data().data().clone();
+    let old_shard = snapshot.files.as_ref().unwrap().directory.shards[0]
+        .object
+        .clone();
     table
         .bind_analytics_compaction(Readers {
             files: Arc::new(FilesFixture {
@@ -135,6 +138,20 @@ async fn analytics_checkpoint_s3_compaction_gc_unknown_restart_and_reader_releas
             )
             .await
             .is_ok()
+    );
+    let shard_object = reader.object(&old_shard).await.unwrap();
+    let old_metadata = snapshot.files.as_ref().unwrap();
+    let decoded = crate::storage::analytics::zonemap::Shard::decode(
+        bytes::Bytes::copy_from_slice(shard_object.bytes.as_slice()),
+        &old_shard,
+        &old_metadata.layout,
+        snapshot.format.limits().zonemap,
+        4096,
+    )
+    .unwrap();
+    assert_eq!(
+        decoded.batch(),
+        old_metadata.directory.shards[0].shard.batch()
     );
     gc.close().await.unwrap();
     drop(gc);

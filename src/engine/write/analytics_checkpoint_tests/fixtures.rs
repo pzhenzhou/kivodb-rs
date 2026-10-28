@@ -216,7 +216,6 @@ impl RecoverySource for RecoveryFixture {
             );
             for (kind, root) in [
                 (DirectoryKind::Primary, &self.snapshot.primary),
-                (DirectoryKind::File, &self.snapshot.files),
                 (DirectoryKind::Operation, &self.snapshot.operations),
                 (DirectoryKind::Revision, &self.snapshot.revisions),
             ] {
@@ -225,6 +224,13 @@ impl RecoverySource for RecoveryFixture {
                 }
             }
             let mut snapshot = (*self.snapshot).clone();
+            if let Some(files) = &self.snapshot.files {
+                snapshot.files = Some(
+                    self.reader
+                        .file_metadata(files, request.output_bytes, request.lease.clone())
+                        .await?,
+                );
+            }
             snapshot.lease = Some(request.lease);
             Ok(RecoveryRoots {
                 snapshot: Arc::new(snapshot),
@@ -301,18 +307,11 @@ pub(in crate::write) async fn fixture_files<S: MetadataObjects>(
     reader: &Reader<S>,
     snapshot: Arc<DirectorySnapshot>,
 ) -> Vec<FileState> {
-    let mut pending: Vec<_> = snapshot.files.iter().cloned().collect();
-    let mut files = Vec::new();
-    while let Some(root) = pending.pop() {
-        let page = reader.page(DirectoryKind::File, root).await.unwrap();
-        match page.page().unwrap().entries() {
-            Entries::Internal(children) => pending.extend(children.iter().map(|c| c.page.clone())),
-            Entries::Leaf(entries) => files.extend(entries.iter().map(|e| match &e.value {
-                LeafValue::File(f) => f.clone(),
-                _ => panic!("file leaf"),
-            })),
-        }
-    }
+    let _ = reader;
+    let mut files = snapshot
+        .files
+        .as_ref()
+        .map_or_else(Vec::new, |files| files.files().unwrap());
     files.sort_by_key(|f| FileKey::from_file(f.data()));
     files
 }
@@ -643,4 +642,29 @@ impl CompactionSource for WrongStampSource {
             Ok(Box::new(WrongStampInput(input)) as Box<dyn CompactionInput>)
         })
     }
+}
+
+/// An unpersisted descriptor fixture. Its arrays, rather than a forged subtree
+/// count, define the file membership used by the policy tests.
+pub(super) fn virtual_files(
+    source: &crate::storage::analytics::zonemap::Snapshot,
+    entries: Vec<crate::storage::analytics::zonemap::Entry>,
+    roots: std::collections::BTreeMap<String, Arc<crate::storage::analytics::SelectionRoot>>,
+) -> Arc<crate::storage::analytics::zonemap::Snapshot> {
+    use crate::storage::analytics::zonemap::{Directory, Shard, Snapshot, StoredShard};
+    let shards = entries
+        .chunks(4096)
+        .map(|entries| StoredShard {
+            object: source.index.clone(),
+            shard: Arc::new(Shard::build(&source.layout, entries).unwrap()),
+        })
+        .collect();
+    Arc::new(Snapshot {
+        index: source.index.clone(),
+        deletions: source.deletions.clone(),
+        directory: Directory::new(shards).unwrap(),
+        layout: source.layout.clone(),
+        roots,
+        retention: Arc::new(()),
+    })
 }

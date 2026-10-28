@@ -42,7 +42,16 @@ pub(super) async fn children<S: DataObjects>(
             .rsplit('/')
             .next()
             .is_some_and(|name| name.starts_with("metadata-"));
-    if !manifest && !attachments && !matches!(kind, ObjectKind::DirectoryPack | ObjectKind::Results)
+    let zonemap = object
+        .key
+        .as_str()
+        .rsplit('/')
+        .next()
+        .is_some_and(|name| name.starts_with("zonemap-") || name == "deletions");
+    if !manifest
+        && !attachments
+        && !zonemap
+        && !matches!(kind, ObjectKind::DirectoryPack | ObjectKind::Results)
     {
         return Ok(Vec::new());
     }
@@ -59,6 +68,14 @@ pub(super) async fn children<S: DataObjects>(
         let _lease = lease;
         if manifest {
             edges::manifest(bytes.bytes().as_slice())
+        } else if zonemap {
+            crate::storage::analytics::zonemap::graph::children(
+                &bytes,
+                crate::common::config::ArtifactCaps {
+                    encoded: budget,
+                    decoded: budget,
+                },
+            )
         } else if attachments {
             edges::attachments(bytes.bytes().as_slice())
         } else {

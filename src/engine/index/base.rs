@@ -18,7 +18,7 @@ pub struct DirectorySnapshot {
     pub generation: u64,
     pub checkpoint: u64,
     pub primary: Option<Arc<PageRef>>,
-    pub files: Option<Arc<PageRef>>,
+    pub files: Option<Arc<crate::storage::analytics::zonemap::Snapshot>>,
     pub operations: Option<Arc<PageRef>>,
     pub revisions: Option<Arc<PageRef>>,
     pub format: Arc<HistoryFormat>,

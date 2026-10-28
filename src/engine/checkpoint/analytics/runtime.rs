@@ -203,11 +203,6 @@ impl<S: DataObjects + 'static> Ready<S> {
                 file.data.clone(),
             ));
             jobs.push((
-                format!("stats-{}", file.id),
-                ObjectKind::FileMetadata,
-                file.statistics.clone(),
-            ));
-            jobs.push((
                 format!("sparse-{}", file.id),
                 ObjectKind::Sparse,
                 file.sparse.clone(),
@@ -417,3 +412,5 @@ mod attachments;
 mod build;
 mod directory;
 mod freeze;
+
+mod zonemap;

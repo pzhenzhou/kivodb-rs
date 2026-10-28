@@ -291,7 +291,7 @@ async fn deleted(
             result.extend(0..rows);
             return Ok(result);
         }
-        SelectionMode::Paged(_) => {}
+        SelectionMode::Paged(_) | SelectionMode::Flat(_) => {}
     }
     for number in 0..rows.div_ceil(65536) {
         work.charge(1)?;

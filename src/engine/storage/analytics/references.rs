@@ -30,9 +30,16 @@ pub(crate) fn role(key: &str) -> Result<ObjectKind, EngineError> {
         ObjectKind::Integrity
     } else if name.starts_with("data-") {
         ObjectKind::Data
-    } else if name.starts_with("metadata-") || name.starts_with("stats-") {
+    } else if name.starts_with("metadata-")
+        || name.starts_with("stats-")
+        || name.starts_with("zonemap-")
+        || name == "deletions"
+    {
         ObjectKind::FileMetadata
-    } else if name.starts_with("deleted-") || name.starts_with("relocated-delete-") {
+    } else if name.starts_with("deleted-")
+        || name.starts_with("relocated-delete-")
+        || name.starts_with("selection-")
+    {
         ObjectKind::Selection
     } else if name.starts_with("results-") {
         ObjectKind::Results
@@ -79,6 +86,9 @@ pub(crate) fn page(page: &Page) -> Result<Vec<ObjectIdentity>, EngineError> {
                             file.data().metadata(),
                         ] {
                             objects.push(identity(reference)?);
+                        }
+                        if let SelectionMode::Flat(object) = file.deleted().mode() {
+                            objects.push(identity(object)?);
                         }
                         if let SelectionMode::Paged(root) = file.deleted().mode() {
                             objects.push(identity(root.pack().object())?);
@@ -153,15 +163,26 @@ pub(crate) fn manifest(bytes: &[u8]) -> Result<Vec<ObjectIdentity>, EngineError>
     }
     let mut objects = vec![schema];
     for name in ["primary", "files", "operations", "revisions"] {
-        let root = value
-            .get(name)
-            .ok_or_else(|| checkpoint::corrupt("missing manifest root"))?;
+        let root = match value.get(name) {
+            Some(root) => root,
+            None if name == "files" && value.get("zonemap_index").is_some() => continue,
+            None => return Err(checkpoint::corrupt("missing manifest root")),
+        };
         if !root.is_null() {
             let pack = reference(&root["pack"]["object"])?;
             if role(pack.key.as_str())? != ObjectKind::DirectoryPack {
                 return Err(checkpoint::corrupt("manifest directory role"));
             }
             objects.push(pack);
+        }
+    }
+    if value.get("zonemap_index").is_some() {
+        for name in ["zonemap_index", "deletions"] {
+            let object = reference(&value[name])?;
+            if role(object.key.as_str())? != ObjectKind::FileMetadata {
+                return Err(checkpoint::corrupt("file metadata role"));
+            }
+            objects.push(object);
         }
     }
     unique(objects)

@@ -142,6 +142,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         }
         let mut mutation_bytes = 0;
         let mut file_changes = Vec::new();
+        let mut zonemap_entries = Vec::new();
         let mut primary_changes = BTreeMap::new();
         let sorted = state
             .data
@@ -177,20 +178,12 @@ impl<S: DataObjects + 'static> Ready<S> {
                 (uploaded.data, integrity)
             };
             let mut refs = Vec::new();
-            let mut artifacts = vec![
-                (
-                    format!("stats-{}", file.id),
-                    ObjectKind::FileMetadata,
-                    file.statistics.clone(),
-                    None,
-                ),
-                (
-                    format!("sparse-{}", file.id),
-                    ObjectKind::Sparse,
-                    file.sparse.clone(),
-                    None,
-                ),
-            ];
+            let mut artifacts = vec![(
+                format!("sparse-{}", file.id),
+                ObjectKind::Sparse,
+                file.sparse.clone(),
+                None,
+            )];
             artifacts.extend(file.blooms.iter().map(|(key, bytes)| {
                 (
                     format!("bloom-{}-{key}", file.id),
@@ -275,6 +268,28 @@ impl<S: DataObjects + 'static> Ready<S> {
             } else {
                 file_state
             };
+            zonemap_entries.push(crate::storage::analytics::zonemap::Entry {
+                file: file_state.data().clone(),
+                sparse: state
+                    .objects
+                    .get(&format!("sparse-{}", file_state.data().file_id()))
+                    .cloned()
+                    .ok_or_else(|| corrupt("missing sparse reference"))?,
+                blooms: file
+                    .blooms
+                    .iter()
+                    .map(|(key, _)| {
+                        state
+                            .objects
+                            .get(&format!("bloom-{}-{key}", file_state.data().file_id()))
+                            .cloned()
+                            .map(|object| (*key, object))
+                            .ok_or_else(|| corrupt("missing Bloom reference"))
+                    })
+                    .collect::<Result<_, _>>()?,
+                pk_covered: true,
+                statistics: file.statistics.clone(),
+            });
             output_states.push(file_state.clone());
             charge(
                 &mut mutation_bytes,
@@ -362,61 +377,33 @@ impl<S: DataObjects + 'static> Ready<S> {
                 value: None,
             });
         }
-        let file_tree = self.tree(DirectoryKind::File, previous.files.clone())?;
-        // Resolve removed files against head, including concurrent flush selections.
-        let mut removed_keys: Vec<_> = self.removed.iter().map(FileKey::encoded).collect();
-        removed_keys.sort();
-        let mut retirement_tree = file_tree.clone();
-        retirement_tree.work_limit = state.page_work.clone();
-        for keys in removed_keys.chunks(64) {
-            let files = self
-                .scheduler
-                .lookup(
-                    &retirement_tree,
-                    keys,
-                    deadline,
-                    &read::ReadCancellation::default(),
-                )
-                .await
-                .map_err(schedule_error)?;
-            for file in files {
-                let Some(LeafValue::File(file)) = file else {
-                    return Err(corrupt("retired input absent from head"));
-                };
-                self.retire_file(state, &file, &mut retired).await?;
-            }
+        for key in &self.removed {
+            let file = previous
+                .files
+                .as_ref()
+                .ok_or_else(|| corrupt("missing file metadata"))?
+                .file(key)
+                .map_err(format_error)?
+                .ok_or_else(|| corrupt("retired input absent from head"))?;
+            self.retire_file(state, &file, &mut retired).await?;
         }
         for (key, overlay) in self.view.roots().base_overlay() {
-            let old = self
-                .scheduler
-                .lookup(
-                    &file_tree,
-                    &[key.encoded()],
-                    state
-                        .deadline
-                        .ok_or_else(|| corrupt("missing publication deadline"))?,
-                    &read::ReadCancellation::default(),
-                )
-                .await
-                .map_err(schedule_error)?;
-            let Some(Some(LeafValue::File(file))) = old.into_iter().next() else {
-                return Err(corrupt("overlay file absent from captured directory"));
-            };
+            let file = previous
+                .files
+                .as_ref()
+                .ok_or_else(|| corrupt("missing file metadata"))?
+                .file(key)
+                .map_err(format_error)?
+                .ok_or_else(|| corrupt("overlay file absent from captured directory"))?;
             if FileKey::from_file(file.data()) != *key {
                 return Err(corrupt("overlay FileID"));
             }
-            let old_root = match file.deleted().mode() {
-                SelectionMode::Paged(root) => Some(root.clone()),
-                SelectionMode::None => None,
-                SelectionMode::All => return Err(corrupt("live PK in fully deleted file")),
-            };
-            let selection_tree = self.tree(DirectoryKind::Selection, old_root)?;
             bound(
                 "selection directory mutations",
                 overlay.pages.len() as u64 * 512 + mutation_bytes,
                 self.config.memory_bytes,
             )?;
-            let mut changes = Vec::new();
+            let mut changes = BTreeMap::new();
             for (number, overlay_page) in &overlay.pages {
                 let (start, end) =
                     selection_span(file.data().row_count(), *number).map_err(format_error)?;
@@ -473,42 +460,10 @@ impl<S: DataObjects + 'static> Ready<S> {
                 )
                 .map_err(format_error)?
                 .ok_or_else(|| corrupt("empty changed deletion page"))?;
-                let (bytes, _) = page
-                    .encode(format.limits().selection_page)
-                    .map_err(format_error)?;
-                let object = self
-                    .object(
-                        state,
-                        &format!("deleted-{}-{number}", key.file_id()),
-                        ObjectKind::Selection,
-                        bytes,
-                        format.limits().selection_page,
-                    )
-                    .await?;
-                changes.push(Mutation {
-                    expected: Default::default(),
-                    key: number.to_be_bytes().to_vec(),
-                    value: Some(LeafValue::Selection {
-                        page: object,
-                        span_start: start,
-                        span_end: end,
-                        cardinality: page.cardinality(),
-                    }),
-                });
+                changes.insert(*number, page);
             }
-            let root = self
-                .directory(
-                    state,
-                    &format!("selection-{}", key.file_id()),
-                    selection_tree,
-                    changes,
-                )
-                .await?
-                .ok_or_else(|| corrupt("missing deletion directory"))?;
-            let SubtreeSummary::Count(cardinality) = root.summary() else {
-                return Err(corrupt("deletion summary"));
-            };
-            if *cardinality == file.data().row_count() {
+            let (object, cardinality) = self.selection_object(state, &file, changes).await?;
+            if cardinality == file.data().row_count() {
                 self.retire_selection(state, &file, None, &mut retired)
                     .await?;
             } else {
@@ -516,10 +471,10 @@ impl<S: DataObjects + 'static> Ready<S> {
                 self.retire_selection(state, &file, Some(&numbers), &mut retired)
                     .await?;
             }
-            let mode = if *cardinality == file.data().row_count() {
+            let mode = if cardinality == file.data().row_count() {
                 SelectionMode::All
             } else {
-                SelectionMode::Paged(root.clone())
+                SelectionMode::Flat(object)
             };
             let deleted = Arc::new(
                 SelectionRoot::new(
@@ -527,7 +482,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                     previous.identity.history_epoch.clone(),
                     key.file_id().into(),
                     file.data().row_count(),
-                    *cardinality,
+                    cardinality,
                     mode,
                 )
                 .map_err(format_error)?,
@@ -708,9 +663,10 @@ impl<S: DataObjects + 'static> Ready<S> {
                 &file_changes,
             )
         });
-        let files = self
-            .directory(state, "files", file_tree, file_changes)
-            .await?;
+        let files = Some(
+            self.file_metadata(state, &previous, zonemap_entries, &file_changes)
+                .await?,
+        );
         let operations = self
             .directory(state, "operations", operation_tree, operation_changes)
             .await?;
@@ -746,7 +702,8 @@ impl<S: DataObjects + 'static> Ready<S> {
             retired: &'a [ObjectIdentity],
             schema: &'a ObjectRef,
             primary: &'a Option<Arc<PageRef>>,
-            files: &'a Option<Arc<PageRef>>,
+            zonemap_index: &'a ObjectRef,
+            deletions: &'a ObjectRef,
             operations: &'a Option<Arc<PageRef>>,
             revisions: &'a Option<Arc<PageRef>>,
             coverage: Coverage,
@@ -764,7 +721,8 @@ impl<S: DataObjects + 'static> Ready<S> {
             retired: &retired.objects,
             schema: &schema,
             primary: &primary,
-            files: &files,
+            zonemap_index: &files.as_ref().expect("frozen file metadata").index,
+            deletions: &files.as_ref().expect("frozen file metadata").deletions,
             operations: &operations,
             revisions: &revisions,
             coverage,
@@ -779,7 +737,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             ),
             e => corrupt(e),
         })?;
-        let root_bytes = [&primary, &files, &operations, &revisions]
+        let root_bytes = [&primary, &operations, &revisions]
             .into_iter()
             .flatten()
             .map(|p| {

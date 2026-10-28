@@ -113,3 +113,5 @@ mod recovery;
 mod retirement;
 mod s3;
 use retirement::{retired_manifest, retirement_selection};
+
+mod zonemap;

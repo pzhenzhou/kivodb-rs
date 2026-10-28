@@ -176,7 +176,8 @@ fn storage(error: crate::storage::StorageError) -> EngineError {
 pub(crate) struct LocalFile {
     pub id: String,
     pub data: Arc<crate::storage::analytics::file_write::EncodedFile>,
-    pub statistics: Arc<crate::storage::analytics::file_write::EncodedFile>,
+    pub statistics: RecordBatch,
+    pub _statistics_lease: Arc<crate::resources::Lease>,
     pub sparse: Arc<crate::storage::analytics::file_write::EncodedFile>,
     pub blooms: Vec<(u64, Arc<crate::storage::analytics::file_write::EncodedFile>)>,
     pub cluster_min: Vec<u8>,
@@ -350,12 +351,14 @@ pub(crate) async fn encode_block<
                 let stats = super::metadata::statistics(&definition, &logical, caps)?;
                 Ok(ArtifactBytes {
                     bytes: super::metadata::ipc(&stats, caps)?,
-                    metadata: (),
+                    metadata: stats,
                 })
             })?
             .wait()
             .await?
-            .file;
+            .metadata;
+        let statistics_lease =
+            writer.reserve_artifact_metadata(statistics.get_array_memory_size() as u64)?;
         let sparse_rows = file_rows.clone();
         let sparse = writer
             .encode_artifact(caps.encoded, caps.decoded, move || {
@@ -406,6 +409,7 @@ pub(crate) async fn encode_block<
             id: crate::common::identity::fresh_id(),
             data,
             statistics,
+            _statistics_lease: statistics_lease,
             sparse,
             blooms,
             cluster_min: file_rows[0].cluster.clone(),

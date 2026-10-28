@@ -430,6 +430,7 @@ pub enum SelectionMode {
     All,
     None,
     Paged(Arc<PageRef>),
+    Flat(Arc<ObjectRef>),
 }
 impl SelectionRoot {
     pub fn new(
@@ -449,6 +450,11 @@ impl SelectionRoot {
                 SelectionMode::All => cardinality != rows,
                 SelectionMode::None => cardinality != 0,
                 SelectionMode::Paged(_) => cardinality == 0 || cardinality == rows,
+                SelectionMode::Flat(object) => {
+                    cardinality == 0
+                        || cardinality == rows
+                        || object.kind() != ObjectKind::Selection
+                }
             }
         {
             return Err(FormatError::Corruption("selection domain or cardinality"));

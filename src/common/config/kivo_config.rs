@@ -383,6 +383,8 @@ pub struct CheckpointConfig {
     pub max_rows: usize,
     pub rows_per_file: usize,
     pub max_files: usize,
+    /// Maximum rows per immutable zonemap shard; byte caps still apply.
+    pub zonemap_shard_rows: usize,
     pub max_artifacts: usize,
     pub max_object_bytes: usize,
     pub max_manifest_bytes: usize,
@@ -409,6 +411,7 @@ impl Default for CheckpointConfig {
             max_rows: 32768,
             rows_per_file: 8192,
             max_files: 4,
+            zonemap_shard_rows: 4096,
             max_artifacts: 1024,
             max_object_bytes: 8 << 20,
             max_manifest_bytes: 4 << 20,
@@ -495,6 +498,7 @@ impl CheckpointConfig {
             (1..=1 << 24).contains(&self.max_rows)
                 && (1..=self.max_rows).contains(&self.rows_per_file)
                 && (1..=1024).contains(&self.max_files)
+                && (2..=65536).contains(&self.zonemap_shard_rows)
                 && self
                     .rows_per_file
                     .checked_mul(self.max_files)
