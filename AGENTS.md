@@ -17,11 +17,12 @@ These are writing principles. Do not claim full STE compliance unless the comple
 
 ## Working agreement
 
-- Respond in Chinese when the request contains Chinese; otherwise use English. Preserve code identifiers and technical terms.
+- Answer in the language of the prose in the latest user message: Chinese prose gets a Chinese answer; anything else gets an English answer. Embedded identifiers, error text, pastes and bare commands carry no language signal. Keep code identifiers and technical terms in English in both languages.
 - Complete the requested outcome, including necessary fixes, checks, and documentation. Make routine implementation decisions without asking again. Ask only when a missing decision materially changes the result or an action needs authorization not already given.
 - Use the simplest sufficient solution. Add abstractions, dependencies, and tests for concrete requirements. Preserve unrelated working-tree changes and avoid expanding the task.
 - Read the relevant code and design before changing behavior. Batch independent reads and checks; serialize edits and dependent operations.
 - Finish when the relevant completion conditions and checks pass. Report changes, checks actually performed, and remaining blockers. Do not describe planned capabilities as implemented.
+- After each task completes, remove its generated build outputs, test data, temporary fixtures, and other disposable files to release disk space. Keep test code, progress reports, and logs. Preserve source changes, required deliverables, and files that existed before the task. Record the cleanup result in the progress report. Apply this rule after each task, not only after a whole stage.
 
 ## Outcome-driven work
 
@@ -44,9 +45,9 @@ Analysis with time-range filters is a priority workload. Queries without time fi
 
 Writes retain ordered batch upsert semantics and batch atomicity. An analytical workload, including an insert-heavy event stream, does not imply append-only semantics or permission to omit duplicate-PK handling. Support performance claims with measured workloads; this positioning does not establish an unmeasured latency or throughput guarantee.
 
-The Rust repository is past the skeleton stage. The write path is implemented: Put admission, the per-history WAL on raft-engine, the I/Q/C watermarks, the in-memory index, full checkpoint publication to S3 through a CURRENT CAS, recovery, Catalog DDL, and DROP retirement. Unit tests, S3 e2e tests, and benchmarks cover it. These parts are not implemented: SQL reads (`Query` and `Exec` return `Unsupported`), the CLI binary (`main` is empty), and the new index format in `index-read-write-design.md`. Treat the code and tests as the source of truth for current behavior.
+The Rust repository is past the skeleton stage. The write path is implemented: Put admission, the per-history WAL on raft-engine, the I/Q/C watermarks, the in-memory index, full checkpoint publication to S3 through a CURRENT CAS, recovery, Catalog DDL, and DROP retirement. Unit tests, S3 e2e tests, and benchmarks cover it. These parts are not implemented: SQL reads (`Query` and `Exec` return `Unsupported`) and the CLI binary (`main` is empty). Treat the code and tests as the source of truth for current behavior.
 
-Use the latest applicable designs and task acceptance criteria. For the index refactor, read [index-read-write-design.md](index-read-write-design.md), [index-read-write-tasks.md](index-read-write-tasks.md), [index-persistence-format.md](docs/index-persistence-format.md), and [kivodb-rs-design-review-plan.md](kivodb-rs-design-review-plan.md). Current code and tests establish implementation status. The retired migration plan is not a reference or prerequisite.
+Use the latest applicable designs and task acceptance criteria. For the index refactor, read [index-structure-decision.md](docs/index-structure-decision.md) first, then [index-read-write-design.md](index-read-write-design.md), [index-read-write-tasks.md](index-read-write-tasks.md), [index-persistence-format.md](docs/index-persistence-format.md), and [kivodb-rs-design-review-plan.md](kivodb-rs-design-review-plan.md). Current code and tests establish implementation status. The retired migration plan is not a reference or prerequisite.
 
 Keep the single-crate source layout below. Do not introduce a multi-crate workspace to match historical designs.
 
@@ -75,7 +76,7 @@ Keep the single-crate source layout below. Do not introduce a multi-crate worksp
 
 Rust owns catalog authority, commit history, versions, indexes, resources, and lifecycle. WAL preserves decided batches and original operation results for recovery; normal queries do not read it. Arrow memory holds uncheckpointed state. Immutable Vortex data and related artifacts become authoritative through a complete remote manifest. DataFusion executes over a fixed visible relation and does not own business durability.
 
-JSON is permitted only for control metadata, such as CURRENT, manifest roots, schema definitions, and object descriptors. Persist data and index contents in binary formats. Never place records, index entries, deletion selections, Bloom payloads, or original operation-result records in JSON, including hex or string wrappers. The analytics format uses Vortex for data files and Arrow IPC for COW B+tree pages, with one RecordBatch per page and homogeneous-schema IPC file packs. Reuse library codecs; Kivo owns identity, visibility, publication, and resource protocols. This target contract does not describe existing codecs as migrated.
+JSON is permitted only for control metadata, such as CURRENT, manifest roots, schema definitions, and object descriptors. Persist data and index contents in binary formats. Never place records, index entries, deletion selections, Bloom payloads, or original operation-result records in JSON, including hex or string wrappers. The analytics format uses Vortex for data files; [index-structure-decision.md](docs/index-structure-decision.md) and [index-persistence-format.md](docs/index-persistence-format.md) define the index objects. Reuse library codecs; Kivo owns identity, visibility, publication, and resource protocols. This target contract does not describe existing codecs as migrated.
 
 Prefer existing implementations of basic data structures. Reuse a crate when its contracts fit. Otherwise evaluate attributable source adaptation and upstream algorithms and tests before implementing from scratch. Record the upstream revision, license, required changes, and maintenance responsibility. An encoding library alone does not provide tree algorithms, and a port still requires verification of the changed storage and ownership boundaries.
 
@@ -93,7 +94,7 @@ Prefer existing implementations of basic data structures. Reuse a crate when its
 
 - Follow the Rust coding style in [`.agents/skills/kivodb-rust-style/SKILL.md`](.agents/skills/kivodb-rust-style/SKILL.md). Read it before you write, review, or refactor Rust code. The Google Rust Style Guide is the default; the skill records every deviation, the concurrency rules (correctness, readability, performance, testing), and the procedure to migrate existing code. The contracts in this file take precedence over the skill.
 - Use idiomatic Rust and the toolchain pinned in `rust-toolchain.toml`. Respect `rustfmt.toml`. Do not change global toolchain settings as part of ordinary implementation work.
-- Document public APIs and non-obvious invariants, ownership, and failure semantics. Keep visibility narrow. Prefer `Result` and domain error enums over panic-based business outcomes; avoid unchecked `unwrap`/`expect` on external data or fallible I/O.
+- Document public APIs and non-obvious invariants, ownership, and failure semantics. Keep visibility narrow. Prefer `Result` and domain error enums over panic-based business outcomes; never `unwrap` or `expect` external data or fallible I/O.
 - Keep code comments focused on component purpose, design intent, and lasting contracts. Put milestone labels, implementation progress, and temporary development notes in task or progress documents.
 - Prefer safe Rust. Any necessary unsafe code must document its safety obligations and receive focused verification.
 - Use RAII for lock and resource lifetimes. Keep publication and cache critical sections short; do not hold their guards across I/O, await, quota acquisition, callbacks, or bulk reclamation. `Arc` does not make a multi-field publication atomic.
