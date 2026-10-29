@@ -7,7 +7,7 @@ use crate::api::EngineError;
 use crate::checkpoint;
 use crate::object_store::{ObjectIdentity, ObjectKey, ObjectVersion};
 use crate::storage::analytics::page::{Entries, LeafValue, Page};
-use crate::storage::analytics::{ObjectKind, ObjectRef, SelectionMode};
+use crate::storage::analytics::{ObjectKind, ObjectRef};
 
 /// Object names are assigned by the checkpoint and pack writers. A name
 /// determines whether the object can contain owning references.
@@ -84,26 +84,9 @@ pub(crate) fn page(page: &Page) -> Result<Vec<ObjectIdentity>, EngineError> {
         Entries::Leaf(entries) => {
             for entry in entries {
                 match &entry.value {
-                    LeafValue::Primary(_) => {}
-                    LeafValue::File(file) => {
-                        for reference in [
-                            file.data().data(),
-                            file.data().integrity(),
-                            file.data().metadata(),
-                        ] {
-                            objects.push(identity(reference)?);
-                        }
-                        if let SelectionMode::Flat(object) = file.deleted().mode() {
-                            objects.push(identity(object)?);
-                        }
-                        if let SelectionMode::Paged(root) = file.deleted().mode() {
-                            objects.push(identity(root.pack().object())?);
-                        }
-                    }
                     LeafValue::Operation { segment, .. } | LeafValue::Revision { segment, .. } => {
                         objects.push(identity(segment)?);
                     }
-                    LeafValue::Selection { page, .. } => objects.push(identity(page)?),
                     LeafValue::GcWork(_)
                     | LeafValue::GcSource(_)
                     | LeafValue::GcGraph(_)
@@ -168,10 +151,9 @@ pub(crate) fn manifest(bytes: &[u8]) -> Result<Vec<ObjectIdentity>, EngineError>
         return Err(checkpoint::corrupt("manifest schema role"));
     }
     let mut objects = vec![schema];
-    for name in ["primary", "files", "operations", "revisions"] {
+    for name in ["operations", "revisions"] {
         let root = match value.get(name) {
             Some(root) => root,
-            None if name == "files" && value.get("zonemap_index").is_some() => continue,
             None => return Err(checkpoint::corrupt("missing manifest root")),
         };
         if !root.is_null() {

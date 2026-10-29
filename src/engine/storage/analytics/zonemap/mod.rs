@@ -485,11 +485,6 @@ pub fn deletions(
             SelectionMode::All => (1, arrays::Cell::Null),
             SelectionMode::None => (2, arrays::Cell::Null),
             SelectionMode::Flat(object) => (4, values::object(object)),
-            SelectionMode::Paged(_) => {
-                return Err(FormatError::Unsupported(
-                    "tree selection in deletions table",
-                ));
-            }
         };
         modes.push(mode);
         objects.push(object);

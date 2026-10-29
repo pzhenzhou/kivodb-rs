@@ -7,11 +7,10 @@ use arrow_array::BooleanArray;
 use super::{FreezeState, Ready};
 use crate::api::EngineError;
 use crate::checkpoint::analytics::{format_error, metadata};
+use crate::checkpoint::compaction::catalog::FileChange;
 use crate::checkpoint::corrupt;
 use crate::index::base::DirectorySnapshot;
 use crate::storage::analytics::file_write::DataObjects;
-use crate::storage::analytics::page::LeafValue;
-use crate::storage::analytics::tree::Mutation;
 use crate::storage::analytics::{ObjectKind, references, zonemap};
 
 impl<S: DataObjects + 'static> Ready<S> {
@@ -20,7 +19,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         state: &mut FreezeState,
         previous: &DirectorySnapshot,
         mut entries: Vec<zonemap::Entry>,
-        changes: &[Mutation],
+        changes: &[FileChange],
     ) -> Result<Arc<zonemap::Snapshot>, EngineError> {
         let layout = zonemap::Layout::new(
             &previous.identity.table_id,
@@ -175,12 +174,8 @@ impl<S: DataObjects + 'static> Ready<S> {
             roots.remove(&id);
         }
         for change in changes {
-            match &change.value {
-                Some(LeafValue::File(file)) => {
-                    roots.insert(file.data().file_id().to_owned(), file.deleted().clone());
-                }
-                None => {}
-                _ => return Err(corrupt("file metadata mutation")),
+            if let Some(file) = &change.value {
+                roots.insert(file.data().file_id().to_owned(), file.deleted().clone());
             }
         }
         if roots.len() != directory.len() {
@@ -213,9 +208,6 @@ impl<S: DataObjects + 'static> Ready<S> {
         for root in &roots_vec {
             if let crate::storage::analytics::SelectionMode::Flat(object) = root.mode() {
                 children.push(references::identity(object)?);
-            }
-            if let crate::storage::analytics::SelectionMode::Paged(page) = root.mode() {
-                children.push(references::identity(page.pack().object())?);
             }
         }
         self.output.confirmed(

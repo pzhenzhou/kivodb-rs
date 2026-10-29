@@ -25,7 +25,7 @@ use crate::common::config::KivoConfig;
 use crate::common::schema::TableDef;
 use crate::gc;
 use crate::index::base::{OperationSource, PkSnapshot, UnavailablePkSnapshot};
-use crate::resources::{Claim, Lease, Ledger, Pool, ReservedPool};
+use crate::resources::{Claim, Lease, Ledger, ReservedPool};
 use crate::storage::analytics::{HistoryFormat, file_write};
 use crate::wal::{AppendTimings, DecidedRecord, RecordBody, WalError, WalExecutor, WalStore};
 
@@ -77,13 +77,12 @@ pub(crate) struct WriteService {
     pub(super) compaction_queue: Mutex<compaction::Queue>,
     pub(super) compaction_workspace: Arc<ReservedPool>,
     pub(crate) protection: Arc<gc::Registry>,
-    pub(super) resident_space: Arc<Pool>,
-    pub(super) resident_bases: Arc<Pool>,
     pub(super) maintenance_cpu: Arc<Semaphore>,
     pub(super) observation_slots: Arc<Semaphore>,
     pub(crate) resources: Arc<Ledger>,
     pub(super) _completion: Lease,
     pub(super) q_workspace: Arc<ReservedPool>,
+    pub(super) checkpoint_workspace: Arc<ReservedPool>,
     pub(super) cpu: Arc<Semaphore>,
     pub(super) finalizers: Arc<Semaphore>,
     pub(super) failed: AtomicBool,
@@ -113,6 +112,9 @@ pub(crate) struct Table {
     pub(super) gc_owner: Arc<file_write::Registry>,
     pub(super) garbage: Mutex<garbage::State>,
     pub(super) file_writers: Mutex<Vec<Arc<file_write::Registry>>>,
+    // These owners admit work only through the checkpoint scheduler. Close seals
+    // them after accepted checkpoint work has finished issuing artifact jobs.
+    pub(super) checkpoint_writers: Mutex<Vec<Arc<file_write::Registry>>>,
     pub(super) definition: Arc<TableDef>,
     pub(super) history_format: Option<Arc<HistoryFormat>>,
     pub(super) backlog: Mutex<backlog::State>,
@@ -172,6 +174,7 @@ impl WriteTable {
             garbage: Mutex::new(garbage::State::default()),
             history_format,
             file_writers: Mutex::new(Vec::new()),
+            checkpoint_writers: Mutex::new(Vec::new()),
             backlog: Mutex::new(backlog::State::default()),
             readers: Arc::new(AtomicUsize::new(0)),
             definition,

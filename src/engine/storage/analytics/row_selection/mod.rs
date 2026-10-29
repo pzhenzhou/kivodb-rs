@@ -1,11 +1,9 @@
 //! Fixed-domain row selections. Range algebra does not expand All into positions.
 mod codec;
-mod directory;
 use std::sync::Arc;
 
 use arrow_buffer::BooleanBuffer;
 pub use codec::SelectionPage;
-pub use directory::SelectionDirectory;
 
 use super::{FormatError, IDENTITY_CAP, selection_span};
 

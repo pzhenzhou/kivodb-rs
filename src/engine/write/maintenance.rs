@@ -56,10 +56,8 @@ pub(super) struct State {
     authorized: u64,
     consumers: HashMap<u64, u64>,
     next_consumer: u64,
-    retained_bytes: Arc<std::sync::atomic::AtomicU64>,
     retired_raw_bytes: Arc<std::sync::atomic::AtomicU64>,
     retired: imbl::HashMap<u64, (Weak<crate::storage::Retention>, u64, Instant)>,
-    bases: imbl::HashMap<u64, (Weak<crate::storage::Retention>, u64, Instant)>,
     sample: MaintenanceSample,
     queued_at: Option<Instant>,
 }
@@ -77,10 +75,8 @@ impl Default for State {
             authorized: 0,
             consumers: HashMap::new(),
             next_consumer: 0,
-            retained_bytes: Arc::default(),
             retired_raw_bytes: Arc::default(),
             retired: imbl::HashMap::new(),
-            bases: imbl::HashMap::new(),
             sample: MaintenanceSample::default(),
             queued_at: None,
         }
@@ -218,7 +214,6 @@ impl WriteTable {
         drop(p);
         let p = snapshot;
         let retired = m.retired.clone();
-        let bases = m.bases.clone();
         let mut sample = m.sample.clone();
         drop(m);
 
@@ -246,7 +241,7 @@ impl WriteTable {
                     sample.oldest_unindexed_age.max(raw.ingested_at.elapsed());
             }
         }
-        sample.result_records = p.0.results.len();
+        sample.result_records = result_records(&p.0, &p.1);
         sample.result_bytes =
             p.0.results
                 .keys()
@@ -260,13 +255,7 @@ impl WriteTable {
                     sample.oldest_retained_view_age.max(since.elapsed());
             }
         }
-        for (w, bytes, since) in bases.values() {
-            if w.strong_count() > 0 {
-                sample.retained_view_bytes += bytes;
-                sample.oldest_retained_view_age =
-                    sample.oldest_retained_view_age.max(since.elapsed());
-            }
-        }
+
         // Remove only dead entries from the captured generation. Concurrent additions survive.
         let dead: Vec<_> = retired
             .iter()
@@ -283,18 +272,7 @@ impl WriteTable {
                 .remove(&revision);
             drop(removed);
         }
-        for (generation, (owner, _, _)) in &bases {
-            if owner.strong_count() == 0 {
-                let removed = self
-                    .inner
-                    .maintenance
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .bases
-                    .remove(generation);
-                drop(removed);
-            }
-        }
+
         let m = self
             .inner
             .maintenance
@@ -344,15 +322,9 @@ pub(super) fn remember(table: &Table, removed: &[Arc<RawRecord>]) {
         });
     }
 }
-pub(super) fn installed(table: &Table, old: &super::ReadView, c: u64) {
+pub(super) fn installed(table: &Table, _old: &super::ReadView, c: u64) {
     let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(base) = old.resident_base() {
-        base._lease.retire(&m.retained_bytes, base.bytes);
-        m.bases.insert(
-            base.manifest.generation,
-            (Arc::downgrade(&base._lease), base.bytes, Instant::now()),
-        );
-    }
+
     m.last_checkpoint = Instant::now();
     m.checkpoint_retry.success();
     if m.requested <= c {
@@ -732,7 +704,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
     if let Some(error) = failure {
         // These permits are known temporary competition, not a static capacity failure.
         let quota = matches!(&error, EngineError::ReservationRejected(e)
-            if matches!(e.dimension, "resident base" | "resident histories" | "index handoff" | "exact memory layers"));
+            if matches!(e.dimension, "index handoff" | "exact memory layers"));
         if quota {
             let available = match &error {
                 EngineError::ReservationRejected(e) if e.dimension == "exact memory layers" => {
@@ -744,9 +716,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
                             .is_ok_and(|requested| !requested)
                     })
                 }
-                EngineError::ReservationRejected(e) if e.dimension == "resident histories" => {
-                    table.service.resident_bases.available_permits() > 0
-                }
+
                 EngineError::ReservationRejected(e) if e.dimension == "index handoff" => {
                     let pool = crate::resources::Pool::new(
                         table.service.resources.clone(),
@@ -756,7 +726,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
                     pool.available_permits() as u64
                         >= table.service.config.write.index_handoff_bytes
                 }
-                _ => table.service.resident_space.available_permits() >= cfg.memory_bytes as usize,
+                _ => false,
             };
             if !available {
                 let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
@@ -851,10 +821,9 @@ pub(super) fn admission_sample(table: &Table) -> MaintenanceSample {
     MaintenanceSample {
         uncheckpointed_bytes: p.runs.total_raw_bytes - p.index.checkpoint_raw_bytes,
         index_backlog_bytes: p.runs.total_raw_bytes - p.index.queryable_raw_bytes,
-        result_records: p.runs.results.len(),
+        result_records: result_records(&p.runs, &p.index.view),
         result_bytes: p.runs.result_bytes,
-        retained_view_bytes: m.retained_bytes.load(Ordering::Acquire)
-            + m.retired_raw_bytes.load(Ordering::Acquire),
+        retained_view_bytes: m.retired_raw_bytes.load(Ordering::Acquire),
         ..MaintenanceSample::default()
     }
 }
@@ -905,4 +874,20 @@ pub(super) fn file_count(view: &super::ReadView) -> u64 {
     view.directories()
         .and_then(|directory| directory.files.as_ref())
         .map_or(0, |files| files.directory.len() as u64)
+}
+
+fn result_records(runs: &super::RunStore, view: &super::ReadView) -> usize {
+    let persisted = view
+        .directories()
+        .and_then(|snapshot| snapshot.operations.as_ref())
+        .map_or(0, |root| match root.summary() {
+            crate::storage::analytics::SubtreeSummary::Count(count) => *count as usize,
+            _ => 0,
+        });
+    persisted.saturating_add(
+        runs.results
+            .values()
+            .filter(|result| result.result.original.revision > view.checkpoint())
+            .count(),
+    )
 }

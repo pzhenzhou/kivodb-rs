@@ -78,12 +78,16 @@ impl ServiceLifecycle for WriteTable {
                     }
                 }
                 let compaction_failure = compaction::close_work(&table).await.err();
-                let owners: Vec<_> = table
+                let mut owners: Vec<_> = table
                     .file_writers
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
                 let mut file_failures: Vec<_> = compaction_failure.into_iter().collect();
+                match table.checkpoint_writers.lock() {
+                    Ok(checkpoint_owners) => owners.extend(checkpoint_owners.iter().cloned()),
+                    Err(_) => file_failures.push(failed()),
+                }
                 if let Err(error) = table.gc_owner.close().await {
                     file_failures.push(error);
                 }

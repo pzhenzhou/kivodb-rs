@@ -115,10 +115,6 @@ pub(crate) struct Pool {
     limit: u64,
 }
 impl Pool {
-    pub fn try_acquire_owned(&self) -> Result<Lease, EngineError> {
-        self.try_acquire_many_owned(1)
-    }
-
     pub fn new(ledger: Arc<Ledger>, dimension: &'static str, limit: u64) -> Self {
         Self {
             ledger,
@@ -138,14 +134,6 @@ impl Pool {
             .copied()
             .unwrap_or(0);
         self.limit.saturating_sub(used) as usize
-    }
-
-    pub fn try_acquire_many_owned(&self, amount: u32) -> Result<Lease, EngineError> {
-        self.ledger.reserve(
-            &mut self.ledger.lock(),
-            vec![Claim::global(self.dimension, amount as u64, self.limit)],
-            "pool acquisition",
-        )
     }
 }
 impl Lease {
@@ -266,17 +254,30 @@ impl Drop for Lease {
 
 /// A service completion reservation divided among actual workers. Its lease is
 /// the only counter; borrowing does not reserve the same bytes a second time.
+#[derive(Debug)]
 pub(crate) struct ReservedPool {
     lease: Mutex<Lease>,
     dimension: &'static str,
     capacity: u64,
     changed: tokio::sync::watch::Sender<u64>,
 }
+#[must_use]
+#[derive(Debug)]
 pub(crate) struct Loan {
     lease: Option<Lease>,
     pool: Arc<ReservedPool>,
 }
 impl ReservedPool {
+    pub(crate) fn available_bytes(&self) -> Result<u64, EngineError> {
+        self.lease
+            .lock()
+            .map(|lease| lease.amount(self.dimension))
+            .map_err(|_| EngineError::ComponentFailed {
+                component: "reserved pool",
+                reason: "poisoned capacity".into(),
+            })
+    }
+
     pub fn try_borrow(self: &Arc<Self>, bytes: u64) -> Result<Loan, EngineError> {
         let mut lease = self.lease.lock().unwrap_or_else(|e| e.into_inner());
         if lease.amount(self.dimension) < bytes {

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::storage::analytics::{DirectoryKind, page};
+use crate::storage::analytics::DirectoryKind;
 
 #[test]
 fn conditional_apply_checks_each_expected_value_and_keeps_matching_changes() {
@@ -74,54 +74,6 @@ fn conditional_apply_checks_each_expected_value_and_keeps_matching_changes() {
         .unwrap();
     assert_eq!(empty.mismatches.len(), 1);
     assert!(empty.tree.root().is_none());
-}
-
-#[test]
-fn conditional_primary_expectation_compares_file_ordinal_and_stamp() {
-    let value = page::PrimaryValue {
-        revision: 7,
-        mutation_ordinal: 9,
-        location: (FileKey::new(vec![1], "old".into()).unwrap(), 4),
-    };
-    let mut tree = tree();
-    tree.binding.directory = DirectoryKind::Primary;
-    let base = tree
-        .apply(
-            &[Mutation {
-                key: vec![1],
-                expected: Expectation::Absent,
-                value: Some(LeafValue::Primary(value.clone())),
-            }],
-            &PageSet::default(),
-            1 << 30,
-        )
-        .unwrap();
-    for field in 0..4 {
-        let mut wrong = value.clone();
-        match field {
-            0 => wrong.revision += 1,
-            1 => wrong.mutation_ordinal += 1,
-            2 => wrong.location.1 += 1,
-            _ => wrong.location.0 = FileKey::new(vec![1], "other".into()).unwrap(),
-        }
-        let result = base
-            .tree
-            .apply(
-                &[Mutation {
-                    key: vec![1],
-                    expected: Expectation::Value(LeafValue::Primary(wrong)),
-                    value: None,
-                }],
-                &PageSet::default(),
-                1 << 30,
-            )
-            .unwrap();
-        assert_eq!(result.mismatches, vec![Mismatch { key: vec![1] }]);
-        assert_eq!(
-            result.tree.lookup(&[1], &PageSet::default()).unwrap(),
-            Some(LeafValue::Primary(value.clone()))
-        );
-    }
 }
 
 #[test]

@@ -23,7 +23,7 @@ async fn analytics_checkpoint_unavailable_result_reader_cannot_authorize_reclama
     let dir = tempfile::tempdir().unwrap();
     let c = publication_tests::configured(&dir);
     let (_service, table, _) = analytics_tests::fixture(&c).await;
-    let memory = publication_tests::bind(&table, &c).await;
+    let memory = publication_tests::bind_authority(&table, &c).await;
     let reader = Arc::new(Reader {
         objects: memory.clone(),
         definition: table.inner.definition.clone(),
@@ -454,7 +454,7 @@ async fn analytics_checkpoint_schema_result_only_and_delete_have_complete_covera
         },
     )
     .await;
-    let memory = publication_tests::bind(&table, &c).await;
+    let memory = publication_tests::bind_authority(&table, &c).await;
     let reader = Arc::new(Reader {
         objects: memory.clone(),
         definition: def,
@@ -485,7 +485,7 @@ async fn analytics_checkpoint_schema_result_only_and_delete_have_complete_covera
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     let view = table.read_view().unwrap();
     let snapshot = view.directories().unwrap();
-    assert!(snapshot.primary.is_none());
+    assert!(snapshot.exact.is_some());
     assert!(snapshot.files.as_ref().unwrap().directory.is_empty());
     assert!(
         matches!(snapshot.revisions.as_ref().unwrap().summary(),SubtreeSummary::Revisions(c) if c.fields()==[1,4,4,3,1])

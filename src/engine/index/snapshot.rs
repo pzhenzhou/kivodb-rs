@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use arrow_buffer::{BooleanBufferBuilder, bit_util};
 use imbl::OrdMap;
 
-use super::{EncodedKey, KeyCodec, PostingPage, RowKeys};
+use super::{EncodedKey, KeyCodec, LivePage, RowKeys};
 use crate::api::EngineError;
 use crate::common::config::WriteConfig;
 use crate::common::identity::VersionStamp;
@@ -53,7 +53,7 @@ pub struct IndexSnapshot {
     charges: imbl::Vector<Arc<crate::resources::Lease>>,
     pub(crate) handoff: Option<Arc<crate::resources::Lease>>,
     pub(crate) primary: OrdMap<EncodedKey, Arc<TailVersion>>,
-    live: OrdMap<MemPageId, Arc<PostingPage>>,
+    live: OrdMap<MemPageId, Arc<LivePage>>,
     pub(crate) overlay: OrdMap<crate::storage::analytics::page::FileKey, FileOverlay>,
     pub(crate) estimated_bytes: u64,
 }
@@ -260,14 +260,14 @@ impl IndexSnapshot {
     }
 
     /// Live raw-run positions at this complete Q prefix. No predicate postings.
-    pub fn live(&self) -> &OrdMap<MemPageId, Arc<PostingPage>> {
+    pub fn live(&self) -> &OrdMap<MemPageId, Arc<LivePage>> {
         &self.live
     }
 }
 
 struct Builder {
     roots: IndexSnapshot,
-    dirty: HashMap<MemPageId, PostingPage>,
+    dirty: HashMap<MemPageId, LivePage>,
     work: u64,
     limit: u64,
 }
@@ -293,13 +293,10 @@ impl Builder {
         };
         if !self.dirty.contains_key(&id) {
             let old = self.roots.live.get(&id).cloned();
-            self.charge(
-                old.as_ref()
-                    .map_or(256, |p| (p.cardinality() * 4 + 256).min(16640)),
-            )?;
+            self.charge(LivePage::allocation_bytes(version.rows, id.page)? + 256)?;
             let page = match old {
                 Some(p) => p.as_ref().clone(),
-                None => PostingPage::empty_for(version.rows, id.page).map_err(index_error)?,
+                None => LivePage::empty_for(version.rows, id.page).map_err(index_error)?,
             };
             self.dirty.insert(id, page);
         }
@@ -313,9 +310,14 @@ impl Builder {
 
     fn finish(mut self) -> IndexSnapshot {
         for (id, page) in self.dirty {
+            if let Some(old) = self.roots.live.get(&id) {
+                self.roots.estimated_bytes = self.roots.estimated_bytes.saturating_sub(old.bytes());
+            }
             if page.cardinality() == 0 {
                 self.roots.live.remove(&id);
             } else {
+                self.roots.estimated_bytes =
+                    self.roots.estimated_bytes.saturating_add(page.bytes());
                 self.roots.live.insert(id, Arc::new(page));
             }
         }
@@ -474,7 +476,7 @@ fn build_mode(
                                     .sum::<u64>()
                         });
                     // Persistent path allocations consume the revision lease.
-                    // Temporary key and posting buffers remain in workspace.
+                    // Temporary key and bitmap buffers remain in workspace.
                     builder.charge(mutation.primary_key.len() as u64)?;
                     if let Some(old) = builder.roots.primary.get(&primary).cloned() {
                         if stamp <= old.stamp {

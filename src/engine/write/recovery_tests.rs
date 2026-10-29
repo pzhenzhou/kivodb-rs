@@ -2,13 +2,13 @@
 //! process restart behavior, not power-loss durability of the test object store.
 use std::sync::Mutex;
 
+use super::analytics_checkpoint_tests::database::Database;
 use super::publication_tests::configured;
 use super::tests::{batch, until};
 use super::*;
 use crate::api::{CheckpointTracker, OperationState, OperationTracker, QueryableTracker, Writer};
 use crate::catalog::{CreateOptions, MetadataObjects, TableSpec};
 use crate::common::config::KivoConfig;
-use crate::database::Database;
 use crate::object_store::*;
 use crate::wal::LogIdentity;
 
@@ -215,5 +215,37 @@ async fn process_restart_windows_preserve_remote_baseline_full_results_and_tail(
             p.ingested().revision + 1
         );
         reopened.close().await.unwrap();
+    }
+}
+
+impl crate::storage::analytics::file_write::DataObjects for Disk {
+    async fn put_data(
+        &self,
+        key: ObjectKey,
+        bytes: crate::object_store::VerifiedBytes,
+    ) -> Result<ObjectIdentity, ObjectError> {
+        self.put(
+            key,
+            ObjectBytes::new(bytes.bytes().as_slice().to_vec(), usize::MAX)?,
+            WriteCondition::IfAbsent,
+        )
+        .await
+    }
+
+    async fn verify_data(
+        &self,
+        key: ObjectKey,
+        length: u64,
+        sha256: [u8; 32],
+    ) -> Result<ObjectIdentity, ObjectError> {
+        let object = self.read(ReadTarget::Latest(key), usize::MAX).await?;
+        if object.identity.length != length || object.identity.sha256 != sha256 {
+            return Err(ObjectError::Corruption("fixture data identity".into()));
+        }
+        Ok(object.identity)
+    }
+
+    fn version_bytes(&self) -> usize {
+        32
     }
 }

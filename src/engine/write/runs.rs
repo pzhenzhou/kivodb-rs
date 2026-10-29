@@ -86,57 +86,6 @@ pub(super) struct RunStore {
     covered_raw_bytes: u64,
 }
 impl RunStore {
-    pub fn restore_results(
-        &mut self,
-        base: &crate::checkpoint::BaseState,
-        budget: u64,
-        ledger: &Arc<crate::resources::Ledger>,
-    ) -> Result<(), EngineError> {
-        for record in &base.results.records {
-            if let crate::checkpoint::ResultRecord::Data {
-                operation,
-                digest,
-                original,
-                ..
-            } = record
-            {
-                let id = OperationId::new(operation.clone()).map_err(crate::checkpoint::corrupt)?;
-                let lease = ledger.reserve(
-                    &mut ledger.lock(),
-                    vec![crate::resources::Claim::history(
-                        "raw retained",
-                        &base.manifest.history,
-                        operation.len() as u64 + 512,
-                        budget,
-                    )],
-                    "restore original results",
-                )?;
-                self.result_leases.insert(id.clone(), Arc::new(lease));
-                self.results.insert(
-                    id.clone(),
-                    RetainedResult {
-                        result: crate::api::CommitResult {
-                            identity: base.manifest.history.clone(),
-                            operation: id,
-                            original: original.clone(),
-                        },
-                        request_digest: *digest,
-                    },
-                );
-                self.bytes = self.bytes.saturating_add(operation.len() as u64 + 256);
-                self.result_bytes += operation.len() as u64 + 256;
-            }
-        }
-        if self.bytes > budget {
-            return Err(EngineError::ResourceExhausted {
-                resource: "restored result history",
-            });
-        }
-        self.ingested = base.manifest.target;
-        self.covered = base.manifest.target;
-        Ok(())
-    }
-
     /// Readers own their interval roots; removing covered entries cannot revoke a pin.
     pub fn trim(&mut self, covered: u64) -> Vec<Arc<RawRecord>> {
         let removed: Vec<_> = self

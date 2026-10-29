@@ -316,10 +316,7 @@ async fn competing_histories_use_the_highest_score_after_slot_release() {
         let view = tables[index].read_view().unwrap();
         Queued {
             table: tables[index].inner.clone(),
-            input: checkpoint::build::Input {
-                records: tables[index].pin_ingested(0, 0).unwrap(),
-                view,
-            },
+            input: checkpoint::build::Input { view },
             score,
         }
     };

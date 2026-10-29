@@ -149,24 +149,12 @@ impl PackProposal {
             // Each retained reference holds its object strings, its summary
             // tuples and fixed fields. New pages use the planned pack key and
             // version bounds; replaced pages use their actual strings.
-            let summary_bytes = |summary: &SubtreeSummary| match summary {
-                SubtreeSummary::Files {
-                    cluster_min,
-                    cluster_max,
-                    ..
-                } => cluster_min.len() + cluster_max.len(),
-                _ => 0,
-            };
             let reference = self.candidate.tree.reference_bound();
             let planned = key_bytes + reference.version_bytes() + 2048;
-            let new = self
-                .candidate
-                .pages
-                .iter()
-                .map(|n| planned + summary_bytes(n.summary()));
+            let new = self.candidate.pages.iter().map(|_| planned);
             let old = self.candidate.replaced.iter().map(|r| {
                 let object = r.pack().object();
-                object.key().len() + object.version().len() + summary_bytes(r.summary()) + 2048
+                object.key().len() + object.version().len() + 2048
             });
             let bytes = new
                 .chain(old)

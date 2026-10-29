@@ -4,10 +4,10 @@ use std::sync::Arc;
 use arrow_array::Array;
 
 use super::{
-    ChildEntry, Entries, FileKey, LeafEntry, LeafValue, PrimaryValue, gc_graph, gc_graph_job,
-    gc_source, gc_sweep, gc_work, values,
+    ChildEntry, Entries, LeafEntry, LeafValue, gc_graph, gc_graph_job, gc_source, gc_sweep,
+    gc_work, values,
 };
-use crate::storage::analytics::{DirectoryKind, FileState, FormatError, PageSchema, ResultKind};
+use crate::storage::analytics::{DirectoryKind, FormatError, PageSchema, ResultKind};
 
 /// Typed columns of one decoded page. `entry` and `child` decode a single
 /// row; full materialization uses the same row decoders.
@@ -19,7 +19,6 @@ pub(super) enum Columns<'a> {
         children: values::PageRefs<'a>,
     },
     Leaf {
-        binding: &'a PageSchema,
         keys: &'a arrow_array::BinaryArray,
         values: LeafColumns<'a>,
     },
@@ -31,11 +30,6 @@ pub(super) enum LeafColumns<'a> {
     GcGraph(gc_graph::Columns<'a>),
     GcGraphJob(gc_graph_job::Columns<'a>),
     GcSweep(gc_sweep::Columns<'a>),
-    Primary(values::Primaries<'a>),
-    File {
-        data: values::DataFiles<'a>,
-        deleted: values::Selections<'a>,
-    },
     Operation {
         segment: values::Objects<'a>,
         record: &'a arrow_array::UInt64Array,
@@ -46,12 +40,6 @@ pub(super) enum LeafColumns<'a> {
         record: &'a arrow_array::UInt64Array,
         kind: &'a arrow_array::UInt8Array,
         schema: &'a arrow_array::FixedSizeBinaryArray,
-    },
-    Selection {
-        page: values::Objects<'a>,
-        start: &'a arrow_array::UInt64Array,
-        end: &'a arrow_array::UInt64Array,
-        cardinality: &'a arrow_array::UInt64Array,
     },
 }
 impl<'a> Columns<'a> {
@@ -81,15 +69,6 @@ impl<'a> Columns<'a> {
             DirectoryKind::GcGraph => LeafColumns::GcGraph(gc_graph::Columns::new(s)?),
             DirectoryKind::GcGraphJob => LeafColumns::GcGraphJob(gc_graph_job::Columns::new(s)?),
             DirectoryKind::GcSweep => LeafColumns::GcSweep(gc_sweep::Columns::new(s)?),
-            DirectoryKind::Primary => LeafColumns::Primary(values::Primaries::new(
-                nested(1)?,
-                nested(2)?,
-                column(s, 3, false)?,
-            )?),
-            DirectoryKind::File => LeafColumns::File {
-                data: values::DataFiles::new(nested(1)?)?,
-                deleted: values::Selections::new(nested(2)?)?,
-            },
             DirectoryKind::Operation => LeafColumns::Operation {
                 segment: values::Objects::new(nested(1)?)?,
                 record: column(s, 2, true)?,
@@ -101,22 +80,14 @@ impl<'a> Columns<'a> {
                 kind: column(s, 3, true)?,
                 schema: column(s, 4, true)?,
             },
-            DirectoryKind::Selection => LeafColumns::Selection {
-                page: values::Objects::new(nested(1)?)?,
-                start: column(s, 2, true)?,
-                end: column(s, 3, true)?,
-                cardinality: column(s, 4, true)?,
-            },
         };
         Ok(Self::Leaf {
-            binding,
             keys: column(s, 0, true)?,
             values,
         })
     }
 
-    /// Decode every row. Primary leaves parse and check their file-key table
-    /// once and require every table entry to be used.
+    /// Decode every row through the same typed accessors.
     pub(super) fn entries(&self, key_cap: usize) -> Result<Entries, FormatError> {
         match self {
             Self::Internal { lower, children } => (0..lower.len())
@@ -128,44 +99,15 @@ impl<'a> Columns<'a> {
                 })
                 .collect::<Result<_, FormatError>>()
                 .map(Entries::Internal),
-            Self::Leaf { keys, values, .. } => {
-                let files = match values {
-                    LeafColumns::Primary(p) => Some(p.table()?),
-                    _ => None,
-                };
-                let mut used = vec![false; files.as_ref().map_or(0, Vec::len)];
-                let entries = (0..keys.len())
-                    .map(|r| {
-                        if let LeafColumns::Primary(p) = values
-                            && let Some(slot) = used.get_mut(p.location(r).0 as usize)
-                        {
-                            *slot = true;
-                        }
-                        self.entry(r, key_cap, files.as_deref())
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                if used.contains(&false) {
-                    return Err(FormatError::Corruption("unused file reference"));
-                }
-                Ok(Entries::Leaf(entries))
-            }
+            Self::Leaf { keys, .. } => (0..keys.len())
+                .map(|r| self.entry(r, key_cap))
+                .collect::<Result<Vec<_>, _>>()
+                .map(Entries::Leaf),
         }
     }
 
-    /// Decode one leaf row. `files` is the parsed PK file-key table when the
-    /// whole page is materialized; a single-row read resolves only its key.
-    pub(super) fn entry(
-        &self,
-        r: usize,
-        key_cap: usize,
-        files: Option<&[FileKey]>,
-    ) -> Result<LeafEntry, FormatError> {
-        let Self::Leaf {
-            binding,
-            keys,
-            values,
-        } = self
-        else {
+    pub(super) fn entry(&self, r: usize, _key_cap: usize) -> Result<LeafEntry, FormatError> {
+        let Self::Leaf { keys, values } = self else {
             return Err(FormatError::Corruption("entry of an internal page"));
         };
         let value = match values {
@@ -174,28 +116,6 @@ impl<'a> Columns<'a> {
             LeafColumns::GcGraph(v) => LeafValue::GcGraph(Arc::new(v.get(r)?)),
             LeafColumns::GcGraphJob(v) => LeafValue::GcGraphJob(Arc::new(v.get(r)?)),
             LeafColumns::GcSweep(v) => LeafValue::GcSweep(Arc::new(v.get(r)?)),
-            LeafColumns::Primary(p) => {
-                let (revision, mutation_ordinal) = p.stamp(r);
-                let (index, ordinal) = p.location(r);
-                let file = match files {
-                    Some(files) => files
-                        .get(index as usize)
-                        .cloned()
-                        .ok_or(FormatError::Corruption("file index"))?,
-                    None => p.file(index as usize)?,
-                };
-                LeafValue::Primary(PrimaryValue {
-                    revision,
-                    mutation_ordinal,
-                    location: (file, ordinal),
-                })
-            }
-            LeafColumns::File { data, deleted } => LeafValue::File(FileState::new(
-                &binding.table,
-                &binding.history,
-                data.get(r, key_cap)?,
-                deleted.get(r)?,
-            )?),
             LeafColumns::Operation {
                 segment,
                 record,
@@ -219,17 +139,6 @@ impl<'a> Columns<'a> {
                     _ => return Err(FormatError::Corruption("result kind")),
                 },
                 schema: values::hash_at(schema, r)?,
-            },
-            LeafColumns::Selection {
-                page,
-                start,
-                end,
-                cardinality,
-            } => LeafValue::Selection {
-                page: page.get(r)?,
-                span_start: start.value(r),
-                span_end: end.value(r),
-                cardinality: cardinality.value(r),
             },
         };
         Ok(LeafEntry {

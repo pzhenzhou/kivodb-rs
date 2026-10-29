@@ -5,7 +5,7 @@ use crate::object_store;
 
 #[test]
 fn valid_digest_does_not_authorize_malformed_offsets_or_allocations() {
-    let schema = page_schema(&binding(DirectoryKind::Primary, 0)).unwrap();
+    let schema = page_schema(&binding(DirectoryKind::Operation, 0)).unwrap();
     let shape = PageShape {
         rows: 1,
         file_keys: 1,

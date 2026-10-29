@@ -2,78 +2,18 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use tokio::task;
 use tokio::time::Instant;
 
 use super::super::compaction;
 use super::install::{remote_error, unpause};
-use super::{FenceAttempt, Pending, Remote, block, cpu, error, install, phase, unknown};
+use super::{FenceAttempt, Pending, Remote, block, error, install, phase, unknown};
 use crate::api::{CheckpointPhase, EngineError, RemotePhase, RetryClass, RevisionToken};
 use crate::authority::{Current, Head};
 use crate::catalog::persistence as io;
-use crate::index::{IndexSnapshot, snapshot};
-use crate::object_store::{ObjectError, ObjectIdentity, ObjectKey, ReadTarget, WriteCondition};
-use crate::resources::Lease;
-use crate::write::{ReadView, Table};
+use crate::object_store::{ObjectError, ObjectKey, ReadTarget, WriteCondition};
+use crate::write::Table;
 use crate::{checkpoint, common};
 
-pub(super) async fn prepare(
-    table: &Arc<Table>,
-    previous: Arc<ReadView>,
-    base: Arc<checkpoint::BaseState>,
-    manifest: ObjectIdentity,
-    pause: &str,
-    handoff: Lease,
-) -> Result<Arc<ReadView>, EngineError> {
-    let mut idle = table.index_idle.subscribe();
-    while !*idle.borrow_and_update() {
-        idle.changed().await.map_err(error)?;
-    }
-    let pin = {
-        let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-        if p.index.pause.as_deref() != Some(pause) {
-            return Err(checkpoint::corrupt("lost Q pause"));
-        }
-        p.runs.pin(
-            table.definition.identity().clone(),
-            base.manifest.target,
-            previous.queryable,
-        )?
-    };
-    let permit = cpu(table).await?;
-    let config = table.service.config.write.clone();
-    let definition = table.definition.clone();
-    task::spawn_blocking(move || {
-        let _permit = permit;
-        let mut roots = IndexSnapshot::empty(&definition);
-        let mut through = pin.interval().0;
-        while through < pin.interval().1 {
-            let next = pin.subinterval(through, pin.interval().1)?;
-            let built = snapshot::build(&roots, &definition, &next, &config, || false)?;
-            if built.through <= through {
-                return Err(checkpoint::corrupt("survivor build made no progress"));
-            }
-            through = built.through;
-            roots = built.roots;
-        }
-        roots.adopt_handoff(handoff)?;
-        Ok(Arc::new(ReadView {
-            protection: previous.protection.clone(),
-            history_format: previous.history_format.clone(),
-            directories: previous.directories.clone(),
-            reader: None,
-            schema: previous.schema.clone(),
-            base: Some(manifest),
-            resident: Some(base),
-            epoch: previous.epoch + 1,
-            queryable: previous.queryable,
-            roots: Arc::new(roots),
-            tail: pin,
-        }))
-    })
-    .await
-    .map_err(error)?
-}
 pub(super) async fn resolve(
     table: &Arc<Table>,
     remote: &Remote,
@@ -235,6 +175,7 @@ pub(super) async fn fenced(
     remote: &Remote,
     pending: Arc<Pending>,
 ) -> Result<RevisionToken, EngineError> {
+    super::install::hook(table, CheckpointPhase::Resolve).await;
     let deadline = Instant::now() + table.service.config.checkpoint.retry_round_timeout;
     let mut limits = remote.limits.clone();
     limits.objects.resolution_attempts = 1;

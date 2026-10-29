@@ -224,7 +224,7 @@ impl PkSnapshot for ExactPkSource {
                 match location.state.deleted().mode() {
                     SelectionMode::None => {}
                     SelectionMode::All => return Err(corrupt("exact PK references deleted row")),
-                    SelectionMode::Flat(_) | SelectionMode::Paged(_) => {
+                    SelectionMode::Flat(_) => {
                         let deleted = time::timeout_at(
                             deadline,
                             self.deletions.page(DeletionRequest {

@@ -76,7 +76,7 @@ impl<O: MetadataObjects> Database<O> {
             database_id,
             true,
             Arc::new(crate::write::recovery::UnavailableRecoverySource),
-            false,
+            true,
             None,
         )
         .await
@@ -95,7 +95,7 @@ impl<O: MetadataObjects> Database<O> {
             database_id,
             false,
             Arc::new(crate::write::recovery::UnavailableRecoverySource),
-            false,
+            true,
             None,
         )
         .await

@@ -56,27 +56,7 @@ pub(crate) fn entry(
     } else if deleted == rows {
         SelectionMode::All
     } else {
-        let pack_object = object(ObjectKind::DirectoryPack);
-        let pack = Arc::new(
-            crate::storage::analytics::PackRef::new(
-                pack_object,
-                crate::storage::analytics::ByteRange::new(1, 1, bytes.max(2)).unwrap(),
-                [0; 32],
-            )
-            .unwrap(),
-        );
-        SelectionMode::Paged(Arc::new(
-            crate::storage::analytics::PageRef::new(
-                pack,
-                crate::storage::analytics::ByteRange::new(0, 1, bytes.max(2)).unwrap(),
-                [0; 32],
-                [0; 32],
-                64,
-                1,
-                crate::storage::analytics::SubtreeSummary::Count(1),
-            )
-            .unwrap(),
-        ))
+        SelectionMode::Flat(object(ObjectKind::Selection))
     };
     let deleted = Arc::new(
         SelectionRoot::new("t".into(), "h".into(), id.into(), rows, deleted, mode).unwrap(),

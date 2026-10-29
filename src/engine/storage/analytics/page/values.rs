@@ -5,12 +5,10 @@ use std::sync::Arc;
 
 use Cell::{Bytes as B, Fields as F, Text as T, U};
 use arrow_array::{
-    Array, BinaryArray, FixedSizeBinaryArray, ListArray, StringArray, StructArray, UInt8Array,
-    UInt32Array, UInt64Array,
+    Array, BinaryArray, FixedSizeBinaryArray, StringArray, StructArray, UInt8Array, UInt64Array,
 };
 
 use super::super::*;
-use super::FileKey;
 use super::arrays::Cell;
 pub(crate) fn object(v: &ObjectRef) -> Cell {
     F(vec![
@@ -30,16 +28,6 @@ fn summary(v: &SubtreeSummary) -> Cell {
             F(c.fields().into_iter().map(U).collect()),
             Cell::Null,
             Cell::Null,
-        ]),
-        SubtreeSummary::Files {
-            count,
-            cluster_min,
-            cluster_max,
-        } => F(vec![
-            U(*count),
-            Cell::Null,
-            B(cluster_min.clone()),
-            B(cluster_max.clone()),
         ]),
     }
 }
@@ -72,25 +60,6 @@ pub(in crate::storage::analytics) fn file(v: &DataFileRef) -> Cell {
         B(hi.to_vec()),
         object(v.integrity()),
         object(v.metadata()),
-    ])
-}
-pub(in crate::storage::analytics) fn selection(v: &SelectionRoot) -> Cell {
-    let (t, h, id, rows) = v.domain();
-    let (mode, p, flat) = match v.mode() {
-        SelectionMode::All => (1, Cell::Null, Cell::Null),
-        SelectionMode::None => (2, Cell::Null, Cell::Null),
-        SelectionMode::Paged(p) => (3, page(p), Cell::Null),
-        SelectionMode::Flat(o) => (4, Cell::Null, object(o)),
-    };
-    F(vec![
-        T(t.into()),
-        T(h.into()),
-        T(id.into()),
-        U(rows),
-        U(v.cardinality()),
-        U(mode),
-        p,
-        flat,
     ])
 }
 
@@ -226,14 +195,8 @@ impl<'a> PageRefs<'a> {
             Ok(SubtreeSummary::Revisions(c))
         } else if self.cluster_min.is_null(row) && self.cluster_max.is_null(row) {
             Ok(SubtreeSummary::Count(n))
-        } else if self.cluster_min.is_null(row) || self.cluster_max.is_null(row) {
-            Err(bad())
         } else {
-            Ok(SubtreeSummary::Files {
-                count: n,
-                cluster_min: self.cluster_min.value(row).to_vec(),
-                cluster_max: self.cluster_max.value(row).to_vec(),
-            })
+            Err(bad())
         }
     }
 
@@ -313,132 +276,5 @@ impl<'a> DataFiles<'a> {
             self.metadata.get(row)?,
             key_cap,
         )?))
-    }
-}
-/// Typed view of a `selection_root()` struct column.
-pub(in crate::storage::analytics) struct Selections<'a> {
-    table: &'a StringArray,
-    history: &'a StringArray,
-    file_id: &'a StringArray,
-    row_count: &'a UInt64Array,
-    cardinality: &'a UInt64Array,
-    mode: &'a UInt8Array,
-    pages_valid: &'a StructArray,
-    pages: PageRefs<'a>,
-    flat_valid: &'a StructArray,
-    flat: Objects<'a>,
-}
-impl<'a> Selections<'a> {
-    pub(in crate::storage::analytics) fn new(a: &'a StructArray) -> Result<Self, FormatError> {
-        let pages = structure(a.columns().get(6).ok_or_else(bad)?.as_ref(), false)?;
-        let flat = structure(a.columns().get(7).ok_or_else(bad)?.as_ref(), false)?;
-        Ok(Self {
-            table: column(a, 0, true)?,
-            history: column(a, 1, true)?,
-            file_id: column(a, 2, true)?,
-            row_count: column(a, 3, true)?,
-            cardinality: column(a, 4, true)?,
-            mode: column(a, 5, true)?,
-            pages_valid: pages,
-            pages: PageRefs::new(pages)?,
-            flat_valid: flat,
-            flat: Objects::new(flat)?,
-        })
-    }
-
-    pub(in crate::storage::analytics) fn get(
-        &self,
-        row: usize,
-    ) -> Result<Arc<SelectionRoot>, FormatError> {
-        let paged = !self.pages_valid.is_null(row);
-        let flat = !self.flat_valid.is_null(row);
-        let mode = match self.mode.value(row) {
-            1 if !paged && !flat => SelectionMode::All,
-            2 if !paged && !flat => SelectionMode::None,
-            3 if paged && !flat => SelectionMode::Paged(self.pages.get(row)?),
-            4 if !paged && flat => SelectionMode::Flat(self.flat.get(row)?),
-            _ => return Err(FormatError::Corruption("selection root mode")),
-        };
-        Ok(Arc::new(SelectionRoot::new(
-            self.table.value(row).into(),
-            self.history.value(row).into(),
-            self.file_id.value(row).into(),
-            self.row_count.value(row),
-            self.cardinality.value(row),
-            mode,
-        )?))
-    }
-}
-/// Typed primary-leaf columns: stamp, location, and the first-row file-key table.
-pub(super) struct Primaries<'a> {
-    revision: &'a UInt64Array,
-    ordinal: &'a UInt64Array,
-    file_key: &'a UInt32Array,
-    position: &'a UInt64Array,
-    file_keys: &'a ListArray,
-}
-impl<'a> Primaries<'a> {
-    pub(super) fn new(
-        stamp: &'a StructArray,
-        location: &'a StructArray,
-        file_keys: &'a ListArray,
-    ) -> Result<Self, FormatError> {
-        Ok(Self {
-            revision: column(stamp, 0, true)?,
-            ordinal: column(stamp, 1, true)?,
-            file_key: column(location, 0, true)?,
-            position: column(location, 1, true)?,
-            file_keys,
-        })
-    }
-
-    /// The complete page-local table from the first row; later rows are null.
-    pub(super) fn table(&self) -> Result<Vec<FileKey>, FormatError> {
-        if self.file_keys.is_empty()
-            || self.file_keys.is_null(0)
-            || (1..self.file_keys.len()).any(|r| !self.file_keys.is_null(r))
-        {
-            return Err(if self.file_keys.is_empty() {
-                FormatError::Corruption("empty PK page")
-            } else {
-                FormatError::Corruption("file table placement")
-            });
-        }
-        let first = self.file_keys.value(0);
-        let entries = structure(first.as_ref(), true)?;
-        let lows = column::<BinaryArray>(entries, 0, true)?;
-        let ids = column::<StringArray>(entries, 1, true)?;
-        let mut files = Vec::with_capacity(entries.len());
-        for i in 0..entries.len() {
-            let f = FileKey::new(lows.value(i).to_vec(), ids.value(i).into())?;
-            if files.contains(&f) {
-                return Err(FormatError::Corruption("duplicate file reference"));
-            }
-            files.push(f);
-        }
-        Ok(files)
-    }
-
-    /// One entry of the first-row table, without parsing the whole table.
-    pub(in crate::storage::analytics) fn file(&self, index: usize) -> Result<FileKey, FormatError> {
-        if self.file_keys.is_empty() || self.file_keys.is_null(0) {
-            return Err(FormatError::Corruption("file table placement"));
-        }
-        let first = self.file_keys.value(0);
-        let entries = structure(first.as_ref(), true)?;
-        if index >= entries.len() {
-            return Err(FormatError::Corruption("file index"));
-        }
-        let lows = column::<BinaryArray>(entries, 0, true)?;
-        let ids = column::<StringArray>(entries, 1, true)?;
-        FileKey::new(lows.value(index).to_vec(), ids.value(index).into())
-    }
-
-    pub(super) fn stamp(&self, row: usize) -> (u64, u64) {
-        (self.revision.value(row), self.ordinal.value(row))
-    }
-
-    pub(super) fn location(&self, row: usize) -> (u32, u64) {
-        (self.file_key.value(row), self.position.value(row))
     }
 }

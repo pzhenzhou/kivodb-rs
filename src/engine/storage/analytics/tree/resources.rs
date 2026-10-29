@@ -2,28 +2,48 @@
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::api::{EngineError, LogIdentity, ResourceRejection};
-use crate::resources::Lease;
+use crate::resources::{Lease, Loan, ReservedPool};
 
 /// Capacity reserved before a build starts. Failed private nodes return their
 /// charges to the same reservation so a NeedPages replay cannot lose capacity.
+#[must_use]
 #[derive(Debug)]
 pub struct NodeReservation {
     pub(super) identity: LogIdentity,
     node_bytes: u64,
-    lease: Arc<Mutex<Lease>>,
+    capacity: Capacity,
 }
 #[derive(Debug)]
-pub(super) struct NodeCharge {
-    lease: Option<Lease>,
-    reservation: Weak<Mutex<Lease>>,
+enum Capacity {
+    Retained(Arc<Mutex<Lease>>),
+    Workspace(Arc<ReservedPool>),
+}
+#[must_use]
+#[derive(Debug)]
+pub(super) enum NodeCharge {
+    Retained {
+        lease: Option<Lease>,
+        reservation: Weak<Mutex<Lease>>,
+    },
+    Workspace {
+        _loan: Loan,
+    },
 }
 impl Drop for NodeCharge {
     fn drop(&mut self) {
-        if let Some(pool) = self.reservation.upgrade() {
-            pool.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .merge(self.lease.take().unwrap());
+        if let Self::Retained { lease, reservation } = self
+            && let Some(pool) = reservation.upgrade()
+            && let Ok(mut pool) = pool.lock()
+            && let Some(lease) = lease.take()
+        {
+            pool.merge(lease);
         }
+    }
+}
+fn poisoned() -> EngineError {
+    EngineError::ComponentFailed {
+        component: "node reservation",
+        reason: "poisoned capacity".into(),
     }
 }
 impl NodeReservation {
@@ -31,15 +51,30 @@ impl NodeReservation {
         Self {
             identity,
             node_bytes,
-            lease: Arc::new(Mutex::new(lease)),
+            capacity: Capacity::Retained(Arc::new(Mutex::new(lease))),
         }
     }
 
-    pub fn remaining_bytes(&self) -> u64 {
-        self.lease
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .amount("Q retained")
+    pub(crate) fn checkpoint(
+        identity: LogIdentity,
+        node_bytes: u64,
+        pool: Arc<ReservedPool>,
+    ) -> Self {
+        Self {
+            identity,
+            node_bytes,
+            capacity: Capacity::Workspace(pool),
+        }
+    }
+
+    pub fn remaining_bytes(&self) -> Result<u64, EngineError> {
+        match &self.capacity {
+            Capacity::Retained(lease) => lease
+                .lock()
+                .map(|lease| lease.amount("Q retained"))
+                .map_err(|_| poisoned()),
+            Capacity::Workspace(pool) => pool.available_bytes(),
+        }
     }
 
     /// Charge one node its own decoded bound plus fixed node overhead, in
@@ -54,7 +89,15 @@ impl NodeReservation {
                 reason: "index node exceeds the configured node charge".into(),
             });
         }
-        let mut lease = self.lease.lock().unwrap_or_else(|e| e.into_inner());
+        let retained = match &self.capacity {
+            Capacity::Workspace(pool) => {
+                return Ok(Arc::new(NodeCharge::Workspace {
+                    _loan: pool.try_borrow(required)?,
+                }));
+            }
+            Capacity::Retained(lease) => lease,
+        };
+        let mut lease = retained.lock().map_err(|_| poisoned())?;
         let available = lease.amount("Q retained");
         if required > available {
             return Err(EngineError::ReservationRejected(Arc::new(
@@ -68,9 +111,9 @@ impl NodeReservation {
                 },
             )));
         }
-        Ok(Arc::new(NodeCharge {
+        Ok(Arc::new(NodeCharge::Retained {
             lease: Some(lease.split_amount("Q retained", required)),
-            reservation: Arc::downgrade(&self.lease),
+            reservation: Arc::downgrade(retained),
         }))
     }
 }

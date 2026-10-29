@@ -2,8 +2,6 @@ use arrow_buffer::BooleanBuffer;
 
 use super::*;
 use crate::common::config::AnalyticsFormatLimits;
-use crate::storage::analytics::tree::PageSet;
-use crate::storage::analytics::{ObjectKind, ObjectRef};
 fn domain(rows: u64) -> Domain {
     Domain::new("t".into(), "h".into(), DomainKind::File("f".into()), rows).unwrap()
 }
@@ -141,24 +139,9 @@ fn domain_algebra_and_page_boundaries_preserve_old_values() {
     assert!(RowSelection::new(domain(7), Membership::Bitmap(BooleanBuffer::new_unset(8))).is_err());
 }
 #[test]
-fn binary_page_choice_and_sparse_cow_directory() {
+fn binary_page_choice_and_sparse_flat_selection() {
     let limits = AnalyticsFormatLimits::correctness_profile();
     let d = domain(65536 * 100 + 7);
-    let mut directory = SelectionDirectory::empty(d.clone(), limits.clone()).unwrap();
-    let pages = PageSet::default();
-    let receipt = |page: &SelectionPage| {
-        let (bytes, _) = page.encode(limits.selection_page).unwrap();
-        Arc::new(
-            ObjectRef::new(
-                format!("rust-analytics-1/selection-{}", page.number()),
-                "v".into(),
-                bytes.len() as u64,
-                crate::object_store::digest(&bytes),
-                ObjectKind::Selection,
-            )
-            .unwrap(),
-        )
-    };
     for number in 0..100 {
         let value = RowSelection::new(
             d.clone(),
@@ -179,21 +162,7 @@ fn binary_page_choice_and_sparse_cow_directory() {
         )
         .unwrap();
         assert_eq!(p, decoded);
-        directory = directory
-            .with_page(number, Some((&p, receipt(&p))), &pages, 64 << 20)
-            .unwrap()
-            .0;
     }
-    assert_eq!(directory.cardinality(), 100);
-    let old = directory.clone();
-    let (next, candidate) = directory.with_page(50, None, &pages, 64 << 20).unwrap();
-    assert_eq!(next.cardinality(), 99);
-    assert!(next.page_ref(50, &pages).unwrap().is_none());
-    assert!(old.page_ref(50, &pages).unwrap().is_some());
-    assert_eq!(
-        candidate.tree.summary(),
-        Some(&crate::storage::analytics::SubtreeSummary::Count(99))
-    );
     for (rows, membership) in [
         (65536, Membership::All),
         (

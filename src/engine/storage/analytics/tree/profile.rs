@@ -16,9 +16,7 @@ use crate::resources::{Claim, Ledger};
 use crate::storage::analytics::file_write::{DataObjects, FileWriter};
 use crate::storage::analytics::fixtures::StoredPages;
 use crate::storage::analytics::pack::PackProposal;
-use crate::storage::analytics::page::{
-    ChildEntry, Entries, FileKey, LeafEntry, Page, PrimaryValue, VerifiedPage,
-};
+use crate::storage::analytics::page::{ChildEntry, Entries, LeafEntry, Page, VerifiedPage};
 use crate::storage::analytics::read::ReadCancellation;
 use crate::storage::analytics::{
     DirectoryKind, ObjectKind, ObjectRef, PageRef, PageSchema, ReferenceBound, SubtreeSummary,
@@ -64,11 +62,6 @@ pub(crate) struct Source {
     cache: Mutex<Cache>,
 }
 impl Source {
-    pub(crate) fn report(&self) -> (u64, u64) {
-        let c = self.cache.lock().unwrap();
-        (c.counts.gets, c.counts.bytes)
-    }
-
     pub(crate) fn reset(&self, limit: u64, decoded: bool) {
         *self.cache.lock().unwrap() = Cache {
             limit,
@@ -137,30 +130,21 @@ pub(crate) fn reference_bound() -> ReferenceBound {
     .unwrap()
 }
 fn value(n: u64, files: u64, revision: u64) -> LeafValue {
-    if files == 0 {
-        return LeafValue::Operation {
-            segment: Arc::new(
-                ObjectRef::new(
-                    "rust-analytics-1/f3/results".into(),
-                    "fixed".into(),
-                    100_000_000,
-                    [1; 32],
-                    ObjectKind::Results,
-                )
-                .unwrap(),
-            ),
-            record_index: n,
-            revision,
-        };
-    }
-    LeafValue::Primary(PrimaryValue {
-        revision,
-        mutation_ordinal: 0,
-        location: (
-            FileKey::new(vec![1], format!("file-{:08}", n % files)).unwrap(),
-            n / files,
+    assert_eq!(files, 0, "data directory tree profiles are retired");
+    LeafValue::Operation {
+        segment: Arc::new(
+            ObjectRef::new(
+                "rust-analytics-1/f3/results".into(),
+                "fixed".into(),
+                100_000_000,
+                [1; 32],
+                ObjectKind::Results,
+            )
+            .unwrap(),
         ),
-    })
+        record_index: n,
+        revision,
+    }
 }
 pub(crate) fn fixture(
     rows: u64,
@@ -170,11 +154,7 @@ pub(crate) fn fixture(
 ) -> (Tree, Arc<Source>) {
     let start = Instant::now();
     let binding = PageSchema {
-        directory: if files == 0 {
-            DirectoryKind::Operation
-        } else {
-            DirectoryKind::Primary
-        },
+        directory: DirectoryKind::Operation,
         level: 0,
         table: "f3".into(),
         history: "f3-history".into(),
@@ -384,17 +364,9 @@ async fn f3_directory_cost() {
         .unwrap_or_else(|_| "10000000".into())
         .parse::<u64>()
         .unwrap();
-    let variant = std::env::var("F3_VARIANT").unwrap_or_else(|_| "short".into());
+    let variant = std::env::var("F3_VARIANT").unwrap_or_else(|_| "operation".into());
     let (width, files, page_cap, fill, right, pack) = match variant.as_str() {
-        "short" => (16, 1, 256 << 10, 5000, 9500, 16 << 20),
-        "long" => (256, 64, 256 << 10, 5000, 9500, 16 << 20),
-        "small" => (16, 64, 128 << 10, 7000, 9000, 4 << 20),
         "operation" => (79, 0, 256 << 10, 5000, 9500, 16 << 20),
-        "page128" => (16, 1, 128 << 10, 5000, 9500, 16 << 20),
-        "fill70" => (16, 1, 256 << 10, 7000, 9500, 16 << 20),
-        "right70" => (16, 1, 256 << 10, 5000, 7000, 16 << 20),
-        "pack4" => (16, 1, 256 << 10, 5000, 9500, 4 << 20),
-        "multi" => (16, 64, 256 << 10, 5000, 9500, 16 << 20),
         _ => panic!("unknown variant"),
     };
     let limits = AnalyticsFormatLimits {

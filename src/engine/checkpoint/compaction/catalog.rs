@@ -10,9 +10,14 @@ use crate::checkpoint;
 use crate::common::config::CompactionConfig;
 use crate::index::base::{DescriptorRequest, DescriptorSource, DirectorySnapshot};
 use crate::resources::{Claim, Lease, Ledger};
-use crate::storage::analytics::page::{FileKey, LeafValue};
-use crate::storage::analytics::tree::Mutation;
+use crate::storage::analytics::page::FileKey;
 use crate::storage::analytics::{FileState, SelectionMode};
+
+/// One file insertion, replacement, or removal in a new metadata generation.
+pub(crate) struct FileChange {
+    pub key: FileKey,
+    pub value: Option<FileState>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Generation(pub u64);
@@ -69,11 +74,7 @@ impl Entry {
         if let SelectionMode::Flat(object) = state.deleted().mode() {
             charge += object.object_bytes() as u64 + 128;
         }
-        if let SelectionMode::Paged(page) = state.deleted().mode() {
-            charge += (page.pack().object().key().len()
-                + page.pack().object().version().len()
-                + 512) as u64;
-        }
+
         let lease = accounting.map(|a| a.reserve(charge)).transpose()?;
         Ok(Arc::new(Self {
             key,
@@ -157,7 +158,7 @@ impl Catalog {
     pub fn apply(
         &self,
         generation: Generation,
-        changes: &[Mutation],
+        changes: &[FileChange],
         limit: u64,
     ) -> Result<Self, EngineError> {
         if self.generation.0.checked_add(1) != Some(generation.0) {
@@ -166,14 +167,13 @@ impl Catalog {
         let mut next = self.clone();
         for change in changes {
             match &change.value {
-                Some(LeafValue::File(state)) => next.insert(state.clone(), limit)?,
+                Some(state) => next.insert(state.clone(), limit)?,
                 None => {
-                    let old = next.entries.remove(&change.key).ok_or_else(|| {
+                    let old = next.entries.remove(&change.key.encoded()).ok_or_else(|| {
                         checkpoint::corrupt("compaction catalog missing retirement")
                     })?;
                     next.bytes -= old.charge;
                 }
-                _ => return Err(checkpoint::corrupt("compaction catalog mutation kind")),
             }
         }
         next.generation = generation;
@@ -257,20 +257,17 @@ mod tests {
         let replacement = entry("b", 200, 300, 100, 100, 1000);
         let added = entry("c", 400, 500, 100, 0, 1000);
         let changes = vec![
-            Mutation {
-                expected: Default::default(),
-                key: first.key.encoded(),
+            FileChange {
+                key: first.key.clone(),
                 value: None,
             },
-            Mutation {
-                expected: Default::default(),
-                key: replacement.key.encoded(),
-                value: Some(LeafValue::File(replacement.state.clone())),
+            FileChange {
+                key: replacement.key.clone(),
+                value: Some(replacement.state.clone()),
             },
-            Mutation {
-                expected: Default::default(),
-                key: added.key.encoded(),
-                value: Some(LeafValue::File(added.state.clone())),
+            FileChange {
+                key: added.key.clone(),
+                value: Some(added.state.clone()),
             },
         ];
         let new = old.apply(Generation(2), &changes, u64::MAX).unwrap();

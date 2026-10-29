@@ -380,7 +380,8 @@ pub struct CheckpointConfig {
     pub workers: usize,
     pub directory: String,
     pub memory_bytes: u64,
-    /// Global resident checkpoint budget, retained by prepared installs and readers.
+    /// Accepted for configuration compatibility; the removed resident path used it.
+    /// Analytics checkpoint accounting does not use this value.
     pub resident_bytes: u64,
     pub temp_bytes: u64,
     pub max_rows: usize,
@@ -443,10 +444,6 @@ impl CheckpointConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        ensure(
-            self.resident_bytes / 2 >= self.memory_bytes && self.resident_bytes <= u32::MAX as u64,
-            "checkpoint resident_bytes must cover two memory_bytes reservations and fit u32",
-        )?;
         ensure(!self.base_bloom, "checkpoint.base_bloom is unsupported")?;
         ensure(
             self.max_artifacts > 0

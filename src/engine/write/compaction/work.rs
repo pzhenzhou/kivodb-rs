@@ -77,7 +77,6 @@ pub(in crate::write) fn request(writer: &WriteTable) -> Result<CheckpointTicket,
         )?;
         view.roots = Arc::new(IndexSnapshot::empty(&table.definition));
         checkpoint::build::Input {
-            records: view.tail.clone(),
             view: Arc::new(view),
         }
     };
@@ -144,15 +143,6 @@ pub(super) async fn turn(
             complete_check(table, Err(super::super::failed()));
             return;
         }
-    };
-    let Some(backend) = backend else {
-        complete_check(
-            table,
-            Err(EngineError::Unsupported {
-                operation: "analytics compaction writer",
-            }),
-        );
-        return;
     };
     let mut config = table.service.config.checkpoint.clone();
     config.memory_bytes = table.service.config.compaction.memory_bytes;

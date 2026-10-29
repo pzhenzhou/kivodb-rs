@@ -22,7 +22,6 @@ pub struct ReadView {
     pub(crate) base: Option<ObjectIdentity>,
     pub(crate) protection: Option<Arc<crate::gc::Root>>,
     pub(crate) directories: Option<Arc<crate::index::base::DirectorySnapshot>>,
-    pub(crate) resident: Option<Arc<crate::checkpoint::BaseState>>,
     pub(crate) epoch: u64,
     pub(crate) queryable: u64,
     pub(crate) roots: Arc<IndexSnapshot>,
@@ -51,14 +50,9 @@ impl ReadView {
     }
 
     pub fn checkpoint(&self) -> u64 {
-        self.directories.as_ref().map_or_else(
-            || self.resident.as_ref().map_or(0, |b| b.manifest.target),
-            |d| d.checkpoint,
-        )
-    }
-
-    pub(crate) fn resident_base(&self) -> Option<&Arc<crate::checkpoint::BaseState>> {
-        self.resident.as_ref()
+        self.directories
+            .as_ref()
+            .map_or(0, |directory| directory.checkpoint)
     }
 
     pub fn queryable(&self) -> u64 {
@@ -141,7 +135,6 @@ impl State {
                         manifest: None,
                         generation: 0,
                         checkpoint: 0,
-                        primary: None,
                         exact: None,
                         files: None,
                         operations: None,
@@ -153,7 +146,6 @@ impl State {
                 history_format,
                 schema,
                 base: None,
-                resident: None,
                 epoch: 0,
                 queryable: 0,
                 roots,
@@ -335,6 +327,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
         .await
         {
             Ok(resolved) => built = resolved,
+            Err(EngineError::Closed) if table.index_stopped.load(Ordering::Acquire) => return,
             Err(error) => {
                 fail_at(table, error, Some(&previous), "Q lookup");
                 return;
@@ -382,6 +375,9 @@ pub(super) async fn resolve_base(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    if snapshot.checkpoint == 0 && !source.available() {
+        return Ok(built);
+    }
     let limit = table.service.config.write.index_workspace_bytes;
     let schema = previous.schema.clone();
     let prior = previous.roots.clone();
@@ -515,7 +511,6 @@ fn publish(
             history_format: previous.history_format.clone(),
             base: previous.base.clone(),
             directories: previous.directories.clone(),
-            resident: previous.resident.clone(),
             epoch: previous.epoch + 1,
             queryable: built.through,
             roots: Arc::new(built.roots),
@@ -631,7 +626,7 @@ impl super::WriteTable {
             }
             if let Some(error) = &p.index.failure {
                 if matches!(error, EngineError::Unsupported { .. })
-                    && p.index.view.directories.is_some()
+                    && p.index.view.checkpoint() > 0
                     && !self
                         .inner
                         .pk_source

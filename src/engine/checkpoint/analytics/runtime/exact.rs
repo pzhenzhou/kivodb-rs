@@ -9,14 +9,11 @@ use super::{FreezeState, Ready, RetirementCandidates};
 use crate::api::EngineError;
 use crate::checkpoint;
 use crate::common::config::ArtifactCaps;
-use crate::common::identity::VersionStamp;
 use crate::index::EncodedKey;
 use crate::index::base::DirectorySnapshot;
 use crate::index::exact::{ExactDirectory, ExactLocation, ExactMutation, Generation};
 use crate::storage::analytics::exact::{BbtreeDirectory, persist};
 use crate::storage::analytics::file_write::{ArtifactBytes, DataObjects};
-use crate::storage::analytics::page::LeafValue;
-use crate::storage::analytics::tree::Expectation;
 use crate::storage::analytics::{ObjectKind, ObjectRef, references};
 
 impl<S: DataObjects + 'static> Ready<S> {
@@ -25,7 +22,7 @@ impl<S: DataObjects + 'static> Ready<S> {
     pub(super) fn check_exact_origins(
         &self,
         previous: &DirectorySnapshot,
-        expectations: &BTreeMap<Vec<u8>, Expectation>,
+        expectations: &BTreeMap<Vec<u8>, ExactLocation>,
         expected_skips: &BTreeSet<Vec<u8>>,
     ) -> Result<(), EngineError> {
         if expectations.is_empty() {
@@ -47,15 +44,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 return Err(checkpoint::corrupt("compaction PK result association"));
             }
             for ((key, expected), value) in batch.into_iter().zip(values) {
-                let Expectation::Value(LeafValue::Primary(expected)) = expected else {
-                    return Err(checkpoint::corrupt("compaction PK expectation kind"));
-                };
-                let matches = value.as_ref().is_some_and(|value| {
-                    value.stamp.revision == expected.revision
-                        && value.stamp.mutation_ordinal == expected.mutation_ordinal
-                        && value.file == expected.location.0
-                        && value.ordinal == expected.location.1
-                });
+                let matches = value.as_ref() == Some(expected);
                 if matches == expected_skips.contains(key) {
                     return Err(checkpoint::corrupt(
                         "compaction exact PK mismatch outside D_new",
@@ -71,7 +60,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         state: &mut FreezeState,
         previous: &DirectorySnapshot,
         checkpoint: u64,
-        changes: &BTreeMap<Vec<u8>, Option<LeafValue>>,
+        changes: &BTreeMap<Vec<u8>, Option<ExactLocation>>,
         retired: &mut RetirementCandidates,
     ) -> Result<Arc<BbtreeDirectory>, EngineError> {
         let generation = Generation(
@@ -83,21 +72,9 @@ impl<S: DataObjects + 'static> Ready<S> {
         let parent = Generation(previous.generation);
         let mut mutations = Vec::with_capacity(changes.len());
         for (key, value) in changes {
-            let value = match value {
-                Some(LeafValue::Primary(value)) => Some(ExactLocation {
-                    stamp: VersionStamp {
-                        revision: value.revision,
-                        mutation_ordinal: value.mutation_ordinal,
-                    },
-                    file: value.location.0.clone(),
-                    ordinal: value.location.1,
-                }),
-                None => None,
-                _ => return Err(checkpoint::corrupt("PK mutation kind")),
-            };
             mutations.push(ExactMutation {
                 key: EncodedKey::from_record(key)?,
-                value,
+                value: value.clone(),
             });
         }
         let base = match &previous.exact {

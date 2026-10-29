@@ -207,11 +207,6 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                 "legacy table in analytics composition".into(),
             ));
         }
-        if definition.history_format_control().is_some() && !self.require_analytics {
-            return Err(CatalogError::Unsupported(
-                "analytics checkpoint initialization is not installed".into(),
-            ));
-        }
         let initial = schema(&definition)?;
         let token = self.reserve(definition.clone(), operation)?;
         let id = definition.identity().clone();
@@ -273,25 +268,15 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
             let analytics = crate::storage::analytics::HistoryFormat::from_definition(&definition)
                 .map_err(|e| CatalogError::Unsupported(e.to_string()))?
                 .is_some();
-            let (recovered_base, recovered_position) = if analytics {
-                let position = token
+            let recovered_position = if analytics {
+                token
                     .runtime
                     .writer
                     .recover_analytics(self.recovery.as_ref())
                     .await
-                    .map_err(recovery_error)?;
-                (None, position)
+                    .map_err(recovery_error)?
             } else {
-                let base = token
-                    .runtime
-                    .writer
-                    .recover_base()
-                    .await
-                    .map_err(recovery_error)?;
-                let position = base
-                    .as_ref()
-                    .map_or((0, 1), |b| (b.manifest.target, b.manifest.generation));
-                (base, position)
+                return Err(CatalogError::Unsupported("legacy checkpoint format".into()));
             };
             let wal = self.wal.clone();
             let id = definition.identity().clone();
@@ -315,11 +300,6 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                     ));
                 }
                 let (checkpoint, generation) = recovered_position;
-                if let Some(base) = recovered_base {
-                    writer
-                        .restore_checkpoint(base)
-                        .map_err(|e| CatalogError::Corruption(e.to_string()))?;
-                }
                 let mut reader = wal
                     .recover(RecoveryBaseline {
                         checkpoint: RevisionToken {

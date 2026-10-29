@@ -220,8 +220,7 @@ async fn analytics_compaction_actual_no_benefit_cleans_output_and_is_not_rebuilt
         .lock()
         .unwrap()
         .analytics_backend
-        .clone()
-        .unwrap();
+        .clone();
     let path = directory.path().join("no-benefit-output");
     let permit = service
         .compaction_space
@@ -232,12 +231,7 @@ async fn analytics_compaction_actual_no_benefit_cleans_output_and_is_not_rebuilt
     let local = Directory::reserved(path.clone(), permit);
     let mut actual = config.checkpoint.clone();
     actual.rows_per_file = 4; // Force an encoding split that the estimate did not predict.
-    let input = Input {
-        records: table
-            .pin_ingested(view.checkpoint(), view.checkpoint())
-            .unwrap(),
-        view,
-    };
+    let input = Input { view };
     let result = backend
         .compact(input, local, actual, Some(readers.clone()))
         .await;
@@ -470,7 +464,7 @@ async fn analytics_compaction_partition_values_do_not_force_file_splits() {
         .unwrap();
     let table = WriteTable::prepared(definition, service.clone());
     table.activate().unwrap();
-    let objects = publication_tests::bind(&table, &config).await;
+    let objects = publication_tests::bind_authority(&table, &config).await;
     let reader = Arc::new(Reader {
         objects: objects.clone(),
         definition: table.inner.definition.clone(),
@@ -484,10 +478,7 @@ async fn analytics_compaction_partition_values_do_not_force_file_splits() {
             objects,
             reader.clone(),
             reader.clone(),
-            Arc::new(BatchPrimaryFixture {
-                reader: reader.clone(),
-                captured: Mutex::new(None),
-            }),
+            reader.clone(),
             reader.clone(),
         )
         .unwrap();

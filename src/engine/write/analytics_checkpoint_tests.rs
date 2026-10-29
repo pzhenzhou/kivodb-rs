@@ -97,9 +97,9 @@ pub(super) use reader::Reader;
 use reader::{ChunkedRowsFixture, RepeatedRowSource, WrongStampSource};
 mod fixtures;
 use fixtures::{
-    BadEndSource, BatchPrimaryFixture, FilesFixture, HeldCompactionSource, RecoveryFixture,
-    RowsStreamFixture, fixed_compaction, persist_and_replay, s3_setup, s3_setup_configured,
-    s3_store, setup_with_layout, setup_with_limits, wait_s3,
+    BadEndSource, FilesFixture, HeldCompactionSource, RecoveryFixture, RowsStreamFixture,
+    fixed_compaction, persist_and_replay, s3_setup, s3_setup_configured, s3_store,
+    setup_with_layout, setup_with_limits, wait_s3,
 };
 pub(super) use fixtures::{
     FilesStreamFixture, compaction_flush_values, compaction_potential, fixture_files, setup,
@@ -124,3 +124,7 @@ mod b10;
 mod pk_files;
 
 mod compaction_exact;
+
+pub(in crate::write) mod database;
+
+mod s3_database;

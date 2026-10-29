@@ -28,8 +28,8 @@ use crate::object_store::{
 use crate::storage::VortexCodec;
 use crate::storage::analytics::{
     DirectoryKind, FileState, HistoryFormat, ObjectKind, ObjectRef, OriginalResult, PageRef,
-    PageSchema, PageShape, ResultKind, RevisionRecord, SelectionMode, SelectionPayload,
-    page_schema, result_schema, row_selection, schema_identity, selection_span, status_from_tag,
+    PageSchema, ResultKind, RevisionRecord, SelectionMode, SelectionPayload, page_schema,
+    result_schema, row_selection, schema_identity, selection_span, status_from_tag,
 };
 use crate::wal::OperationResult;
 
@@ -78,12 +78,12 @@ impl DataObjects for Memory {
 }
 
 pub(in crate::write) struct Reader<S> {
-    pub(super) objects: Arc<S>,
-    pub(super) definition: Arc<TableDef>,
-    pub(super) format: Arc<HistoryFormat>,
-    pub(super) fail: AtomicBool,
-    pub(super) reads: Mutex<Vec<ObjectKind>>,
-    pub(super) pk_reads: AtomicUsize,
+    pub(in crate::write) objects: Arc<S>,
+    pub(in crate::write) definition: Arc<TableDef>,
+    pub(in crate::write) format: Arc<HistoryFormat>,
+    pub(in crate::write) fail: AtomicBool,
+    pub(in crate::write) reads: Mutex<Vec<ObjectKind>>,
+    pub(in crate::write) pk_reads: AtomicUsize,
 }
 
 impl<S: MetadataObjects> Reader<S> {
@@ -123,23 +123,8 @@ impl<S: MetadataObjects> Reader<S> {
             | DirectoryKind::GcSweep => {
                 return Err(checkpoint::corrupt("GC directory in table fixture"));
             }
-            DirectoryKind::Primary => self
-                .format
-                .layout()
-                .primary_comparator(&self.definition)
-                .unwrap()
-                .identity()
-                .unwrap(),
-            DirectoryKind::File => self
-                .format
-                .layout()
-                .cluster_comparator(&self.definition)
-                .unwrap()
-                .identity()
-                .unwrap(),
             DirectoryKind::Operation => digest(b"kivodb.operation-utf8/1"),
             DirectoryKind::Revision => digest(b"kivodb.revision-u64/1"),
-            DirectoryKind::Selection => digest(b"kivodb.selection-u64/1"),
         };
         for level in 0..32 {
             let b = PageSchema {
@@ -216,7 +201,7 @@ impl<S: MetadataObjects> Reader<S> {
         file: FileState,
         number: u64,
     ) -> Result<row_selection::RowSelection, EngineError> {
-        use row_selection::{Domain, DomainKind, Membership, RowSelection, SelectionPage};
+        use row_selection::{Domain, DomainKind, Membership, RowSelection};
         let domain = Domain::new(
             snapshot.identity.table_id.clone(),
             snapshot.identity.history_epoch.clone(),
@@ -244,7 +229,7 @@ impl<S: MetadataObjects> Reader<S> {
         } else {
             None
         };
-        let value = match file.deleted().mode() {
+        match file.deleted().mode() {
             SelectionMode::None => return Ok(RowSelection::new(domain, Membership::None).unwrap()),
             SelectionMode::All => {
                 return Ok(RowSelection::new(
@@ -253,46 +238,10 @@ impl<S: MetadataObjects> Reader<S> {
                 )
                 .unwrap());
             }
-            SelectionMode::Flat(_) => None,
-            SelectionMode::Paged(root) => {
-                self.lookup(
-                    DirectoryKind::Selection,
-                    Some(root.clone()),
-                    &number.to_be_bytes(),
-                )
-                .await?
-            }
-        };
-        let payload = if let Some(mut pages) = flat {
-            let Some(page) = pages.remove(&number) else {
-                return Ok(RowSelection::new(domain, Membership::None).unwrap());
-            };
-            page
-        } else {
-            let Some(LeafValue::Selection {
-                page, cardinality, ..
-            }) = value
-            else {
-                return Ok(RowSelection::new(domain, Membership::None).unwrap());
-            };
-            let object = self.object(&page).await?;
-            let payload = SelectionPage::decode(
-                object.bytes.as_slice(),
-                *page.digest(),
-                PageShape {
-                    rows: 1,
-                    file_keys: 0,
-                    key_bytes: 0,
-                    object_bytes: 4096,
-                    selection_items: 65536,
-                },
-                &domain,
-                number,
-                self.format.limits().selection_page,
-            )
-            .map_err(checkpoint::corrupt)?;
-            assert_eq!(payload.cardinality(), cardinality);
-            payload
+            SelectionMode::Flat(_) => {}
+        }
+        let Some(payload) = flat.and_then(|mut pages| pages.remove(&number)) else {
+            return Ok(RowSelection::new(domain, Membership::None).unwrap());
         };
         let local: Vec<u64> = match payload.payload() {
             SelectionPayload::All => (0..end - start).collect(),
@@ -333,79 +282,43 @@ impl<S: MetadataObjects> PkSnapshot for Reader<S> {
     fn lookup_batch(&self, r: PkRequest) -> BoxFuture<'_, Result<PkResults, EngineError>> {
         self.pk_reads.fetch_add(1, Ordering::Relaxed);
         Box::pin(async move {
-            use crate::storage::analytics::tree::{BuildError, PageSet, Tree};
-            let values = if let Some(root) = &r.snapshot.primary {
-                let tree = Tree::reopen(
-                    self.binding(DirectoryKind::Primary, root)?,
-                    root.clone(),
-                    self.format.limits().clone(),
-                )
-                .map_err(checkpoint::corrupt)?;
-                let keys = r
-                    .keys
-                    .iter()
-                    .map(|key| key.as_bytes().to_vec())
-                    .collect::<Vec<_>>();
-                let mut pages = PageSet::default();
-                loop {
-                    match tree.lookup_batch(&keys, &pages) {
-                        Ok(values) => break values,
-                        Err(BuildError::NeedPages(references)) => {
-                            let additional = references
-                                .iter()
-                                .map(|page| page.decoded_bytes())
-                                .sum::<u64>();
-                            checkpoint::bound(
-                                "fixture PK batch pages",
-                                pages
-                                    .decoded_bytes()
-                                    .map_err(checkpoint::corrupt)?
-                                    .saturating_add(additional),
-                                r.output_bytes,
-                            )?;
-                            for reference in references {
-                                pages.insert(self.page(DirectoryKind::Primary, reference).await?);
-                            }
-                        }
-                        Err(error) => {
-                            return Err(checkpoint::corrupt(format!(
-                                "fixture PK batch: {error:?}"
-                            )));
-                        }
-                    }
-                }
-            } else {
-                vec![None; r.keys.len()]
+            if self.fail.load(Ordering::Acquire) {
+                return Err(EngineError::Unsupported {
+                    operation: "injected analytics reader",
+                });
+            }
+
+            let values = match &r.snapshot.exact {
+                Some(exact) => exact.lookup_batch(&r.keys, r.output_bytes)?,
+                None if r.snapshot.checkpoint == 0 => vec![None; r.keys.len()],
+                None => return Err(checkpoint::corrupt("fixture missing exact directory")),
             };
             let mut results = Vec::new();
             for (key, value) in r.keys.into_iter().zip(values) {
-                let location = if let Some(LeafValue::Primary(value)) = value {
+                let location = if let Some(value) = value {
                     let state = r
                         .snapshot
                         .files
                         .as_ref()
                         .ok_or_else(|| checkpoint::corrupt("fixture missing file metadata"))?
-                        .file(&value.location.0)
+                        .file(&value.file)
                         .map_err(checkpoint::corrupt)?
                         .ok_or_else(|| checkpoint::corrupt("fixture missing PK file"))?;
-                    if FileKey::from_file(state.data()) != value.location.0
-                        || value.location.1 >= state.data().row_count()
+                    if FileKey::from_file(state.data()) != value.file
+                        || value.ordinal >= state.data().row_count()
                         || self
-                            .deleted(r.snapshot.clone(), state.clone(), value.location.1 / 65536)
+                            .deleted(r.snapshot.clone(), state.clone(), value.ordinal / 65536)
                             .await?
-                            .contains(value.location.1)
+                            .contains(value.ordinal)
                             .unwrap()
                     {
                         return Err(checkpoint::corrupt("fixture invalid live PK"));
                     }
                     Some(BaseLocation {
-                        stamp: VersionStamp {
-                            revision: value.revision,
-                            mutation_ordinal: value.mutation_ordinal,
-                        },
-                        file_key: value.location.0,
+                        stamp: value.stamp,
+                        file_key: value.file,
                         state,
-                        ordinal: value.location.1,
+                        ordinal: value.ordinal,
                     })
                 } else {
                     None

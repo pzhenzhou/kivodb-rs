@@ -32,8 +32,7 @@ use crate::storage::flat_probe;
 use crate::storage::flat_probe::FlatInput;
 
 impl<S: DataObjects> FileWriter<S> {
-    /// Encode one domain-bound selection page. Its confirmed ObjectRef can then
-    /// be supplied to SelectionDirectory::with_page before packing its ancestors.
+    /// Encode one domain-bound selection page for an immutable selection object.
     pub fn encode_selection(
         self: &Arc<Self>,
         page: SelectionPage,

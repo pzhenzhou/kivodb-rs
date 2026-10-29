@@ -189,7 +189,7 @@ impl MetadataObjects for Memory {
 
     async fn close(&self) {}
 }
-pub(super) async fn bind(table: &WriteTable, c: &KivoConfig) -> Arc<Memory> {
+pub(super) async fn bind_authority(table: &WriteTable, c: &KivoConfig) -> Arc<Memory> {
     let memory = Arc::new(Memory::default());
     let limits = Limits {
         catalog: c.catalog.clone(),
@@ -210,6 +210,27 @@ pub(super) async fn bind(table: &WriteTable, c: &KivoConfig) -> Arc<Memory> {
     );
     table.bind_base(&head).unwrap();
     table.bind_remote(memory.clone(), limits, head);
+    memory
+}
+pub(super) async fn bind(table: &WriteTable, c: &KivoConfig) -> Arc<Memory> {
+    let memory = bind_authority(table, c).await;
+    let reader = Arc::new(super::analytics_checkpoint_tests::Reader {
+        objects: memory.clone(),
+        definition: table.inner.definition.clone(),
+        format: table.inner.history_format.clone().unwrap(),
+        fail: AtomicBool::new(false),
+        reads: Mutex::new(Vec::new()),
+        pk_reads: std::sync::atomic::AtomicUsize::new(0),
+    });
+    table
+        .bind_analytics_checkpoint(
+            memory.clone(),
+            reader.clone(),
+            reader.clone(),
+            reader.clone(),
+            reader,
+        )
+        .unwrap();
     memory
 }
 pub(super) fn configured(dir: &tempfile::TempDir) -> KivoConfig {
@@ -238,11 +259,7 @@ async fn unknown_keeps_original_and_accepted_results_then_installs_survivors() {
     memory.mode.store(1, Ordering::Release);
     let publication = t.publish_checkpoint().unwrap();
     let result = publication.wait().await;
-    assert_eq!(service.resident_bases.available_permits(), 2);
-    assert_eq!(
-        service.resident_space.available_permits(),
-        (c.checkpoint.resident_bytes - c.checkpoint.memory_bytes) as usize
-    );
+    assert!(t.inner.checkpoint.lock().unwrap().pending.is_some());
     assert!(
         matches!(result, Err(EngineError::PublicationUnknown { .. })),
         "{result:?}"
@@ -303,12 +320,9 @@ async fn unknown_keeps_original_and_accepted_results_then_installs_survivors() {
     assert_eq!(view.checkpoint(), 1);
     assert_eq!(view.tail().interval(), (1, 3));
     assert_eq!(view.roots().primary().len(), 2);
-    let base = view.resident_base().unwrap();
-    assert_eq!(base.primary.len(), 1);
-    assert_eq!(
-        base.primary.values().next().unwrap().stamp.mutation_ordinal,
-        1
-    );
+    let base = super::tests::base_values(&view);
+    assert_eq!(base.len(), 1);
+    assert_eq!(base[0].stamp.mutation_ordinal, 1);
     assert_eq!(old.checkpoint(), 0);
     assert_eq!(old.roots().primary().len(), 2);
     {
@@ -325,17 +339,9 @@ async fn unknown_keeps_original_and_accepted_results_then_installs_survivors() {
     t.await_queryable(after_install.revision()).await.unwrap();
     let next = t.request_checkpoint().unwrap().wait().await.unwrap();
     assert_eq!(next.target, after_install.revision());
-    assert_eq!(t.checkpoint_sample().manifest.unwrap().generation, 3);
+    assert_eq!(t.read_view().unwrap().directories().unwrap().generation, 2);
     t.publish_checkpoint().unwrap().wait().await.unwrap();
-    assert_eq!(
-        t.read_view()
-            .unwrap()
-            .resident_base()
-            .unwrap()
-            .primary
-            .len(),
-        3
-    );
+    assert_eq!(super::tests::base_values(&t.read_view().unwrap()).len(), 3);
     t.discard_local_checkpoint().await.unwrap();
     assert!(
         t.request_checkpoint()
@@ -347,7 +353,7 @@ async fn unknown_keeps_original_and_accepted_results_then_installs_survivors() {
             .is_none()
     );
     close(&service, &tables).await;
-    assert_eq!(base.data.values().next().unwrap().num_rows(), 1);
+    assert_eq!(base.len(), 1);
     assert_eq!(old.roots().primary().len(), 2);
 }
 
@@ -466,7 +472,7 @@ async fn close_retains_unknown_sources_and_reports_original_identity() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pre_cas_resident_failure_never_publishes_and_stale_install_blocks() {
+async fn pre_cas_handoff_failure_never_publishes_and_stale_install_blocks() {
     let dir = tempfile::tempdir().unwrap();
     let c = configured(&dir);
     let (_, service, tables) = fixture(&c, &["handoff"]).await;
@@ -480,19 +486,23 @@ async fn pre_cas_resident_failure_never_publishes_and_stale_install_blocks() {
         .read(ReadTarget::Latest(key.clone()), 65536)
         .await
         .unwrap();
-    let object_count = memory.objects.lock().unwrap().len();
     let reservation = service
-        .resident_space
-        .clone()
-        .try_acquire_many_owned(c.checkpoint.resident_bytes as u32)
+        .resources
+        .reserve(
+            &mut service.resources.lock(),
+            vec![crate::resources::Claim::global(
+                "index handoff",
+                c.write.index_handoff_pool_bytes,
+                c.write.index_handoff_pool_bytes,
+            )],
+            "test handoff exhaustion",
+        )
         .unwrap();
     assert!(matches!(
         t.publish_checkpoint().unwrap().wait().await,
-        Err(EngineError::ReservationRejected(e)) if e.dimension == "resident base"
+        Err(EngineError::ReservationRejected(e)) if e.dimension == "index handoff"
     ));
     assert!(memory.attempts.lock().unwrap().is_empty());
-    assert_eq!(memory.objects.lock().unwrap().len(), object_count);
-    assert_eq!(service.resident_bases.available_permits(), 3);
     assert_eq!(
         memory
             .read(ReadTarget::Latest(key.clone()), 65536)
@@ -532,8 +542,8 @@ async fn pre_cas_resident_failure_never_publishes_and_stale_install_blocks() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn uploaded_orphans_do_not_change_fenced_restart_authority() {
+    use super::analytics_checkpoint_tests::database::Database;
     use crate::catalog::{CreateOptions, TableSpec};
-    use crate::database::Database;
     let dir = tempfile::tempdir().unwrap();
     let c = configured(&dir);
     let memory = Arc::new(Memory::default());
@@ -577,113 +587,6 @@ async fn uploaded_orphans_do_not_change_fenced_restart_authority() {
         matches!(recovered.resolve_operation(put.operation).await.unwrap().state, OperationState::Committed(r) if r.result.original.affected_rows == 2)
     );
     reopened.close().await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn concurrent_first_bases_reserve_handoff_and_slices_keep_byte_leases() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut c = configured(&dir);
-    c.checkpoint.workers = 4;
-    c.write.index_handoff_pool_bytes = c.write.index_handoff_bytes * 4;
-    c.write.maintenance_bytes = 512 << 20;
-    let (_, service, tables) = fixture(&c, &["a", "b", "c", "d"]).await;
-    let mut memories = Vec::new();
-    for t in &tables {
-        memories.push(bind(t, &c).await);
-        let result = t.put(batch(vec![1])).await.unwrap();
-        t.await_queryable(result.revision()).await.unwrap();
-        t.request_checkpoint().unwrap().wait().await.unwrap();
-    }
-    let mut tickets = Vec::new();
-    for t in &tables[..3] {
-        t.inner
-            .publication_hooks
-            .arm(CheckpointPhase::PrepareInstall);
-        tickets.push(t.publish_checkpoint().unwrap());
-    }
-    until(|| {
-        tables[..3]
-            .iter()
-            .all(|t| t.inner.publication_hooks.entered.load(Ordering::Acquire))
-    })
-    .await;
-    assert_eq!(service.resident_bases.available_permits(), 0);
-    assert_eq!(
-        service.resident_space.available_permits(),
-        c.checkpoint.memory_bytes as usize
-    );
-    let before = memories[3].objects.lock().unwrap().len();
-    assert!(matches!(
-        tables[3].publish_checkpoint().unwrap().wait().await,
-        Err(EngineError::ReservationRejected(e)) if e.dimension == "resident histories"
-    ));
-    assert_eq!(memories[3].objects.lock().unwrap().len(), before);
-    for t in &tables[..3] {
-        t.inner.publication_hooks.release.notify_one();
-    }
-    for ticket in tickets {
-        ticket.wait().await.unwrap();
-    }
-    for t in &tables {
-        t.discard_local_checkpoint().await.unwrap();
-    }
-
-    let old = tables[0].read_view().unwrap();
-    let slice = old
-        .resident_base()
-        .unwrap()
-        .data
-        .values()
-        .next()
-        .unwrap()
-        .column(0)
-        .slice(0, 1);
-    let put = tables[0].put(batch(vec![2])).await.unwrap();
-    tables[0].await_queryable(put.revision()).await.unwrap();
-    tables[0]
-        .request_checkpoint()
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
-    tables[0]
-        .publish_checkpoint()
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
-    tables[0].discard_local_checkpoint().await.unwrap();
-    drop(old);
-    let put = tables[1].put(batch(vec![2])).await.unwrap();
-    tables[1].await_queryable(put.revision()).await.unwrap();
-    tables[1]
-        .request_checkpoint()
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
-    let before = memories[1].objects.lock().unwrap().len();
-    assert!(matches!(
-        tables[1].publish_checkpoint().unwrap().wait().await,
-        Err(EngineError::ReservationRejected(e)) if e.dimension == "resident base"
-    ));
-    assert_eq!(memories[1].objects.lock().unwrap().len(), before);
-    assert_eq!(slice.len(), 1);
-    drop(slice);
-    tables[1].discard_local_checkpoint().await.unwrap();
-    tables[1]
-        .request_checkpoint()
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
-    tables[1]
-        .publish_checkpoint()
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
-    close(&service, &tables).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -750,16 +653,19 @@ async fn explicit_and_automatic_resolution_share_active_round_budget() {
     let put = t.put(batch(vec![1])).await.unwrap();
     t.await_queryable(put.revision()).await.unwrap();
     let local = t.request_checkpoint().unwrap().wait().await.unwrap();
+    t.inner.publication_hooks.arm(CheckpointPhase::Resolve);
     memory.mode.store(2, Ordering::Release);
     t.publish_checkpoint().unwrap().wait().await.unwrap_err();
     memory.delay_ms.store(100, Ordering::Release);
     let id = local.publication.unwrap();
+    until(|| t.inner.publication_hooks.entered.load(Ordering::Acquire)).await;
     let first = t.resume_publication(&id).unwrap();
     let before = memory.attempts.lock().unwrap().len();
     for _ in 0..20 {
         let joined = t.recover_publication(&id).unwrap();
         assert_eq!(first.publication_id, joined.publication_id);
     }
+    t.inner.publication_hooks.release.notify_one();
     first.wait().await.unwrap_err();
     assert!(memory.attempts.lock().unwrap().len() - before <= 2);
     assert!(

@@ -42,6 +42,11 @@ impl OperationTracker for WriteTable {
                 }
                 None
             };
+            // Close may release the object-store client. A missing memory result
+            // then requires reopening; it is never a negative commit verdict.
+            if state.is_none() && gate.closed {
+                return Err(EngineError::Closed);
+            }
             let snapshot = publication
                 .index
                 .view

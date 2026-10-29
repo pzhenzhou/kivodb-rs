@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::vec::IntoIter;
@@ -12,6 +11,7 @@ use super::super::recovery::{RecoveryRequest, RecoveryRoots, RecoverySource};
 use super::super::{analytics_tests, compaction, publication_tests};
 use super::*;
 use crate::api::{EngineError, QueryableTracker, Writer};
+use crate::authority;
 use crate::catalog::PhysicalLayoutSpec;
 use crate::catalog::persistence::Limits;
 use crate::checkpoint::LocalReady;
@@ -20,15 +20,12 @@ use crate::checkpoint::compaction::{
     CompactionBatch, CompactionInput, CompactionItem, CompactionRequest, CompactionSource,
 };
 use crate::common::config::{AnalyticsFormatLimits, KivoConfig};
-use crate::common::identity::VersionStamp;
 use crate::index::base::{
-    BaseLocation, DescriptorBatch, DescriptorRequest, DescriptorSource, DescriptorStream,
-    DirectorySnapshot, PkRequest, PkResults, PkSnapshot,
+    DescriptorBatch, DescriptorRequest, DescriptorSource, DescriptorStream, DirectorySnapshot,
 };
 use crate::object_store::{S3Credentials, S3Store};
 use crate::storage::analytics::{DirectoryKind, FileState, ObjectKind, ObjectRef};
 use crate::wal::{AppendGroup, DecidedRecord, SchemaDefinition};
-use crate::{authority, checkpoint};
 
 pub(in crate::write) async fn setup(
     c: &KivoConfig,
@@ -64,7 +61,7 @@ pub(super) async fn setup_with_layout(
     Arc<Reader<Memory>>,
 ) {
     let (service, table, _) = analytics_tests::fixture_with_layout(c, limits, layout).await;
-    let memory = publication_tests::bind(&table, c).await;
+    let memory = publication_tests::bind_authority(&table, c).await;
     let reader = Arc::new(Reader {
         objects: memory.clone(),
         definition: table.inner.definition.clone(),
@@ -215,7 +212,6 @@ impl<S: MetadataObjects + 'static> RecoverySource for RecoveryFixture<S> {
                 serde_json::to_value(request.schema.as_ref()).unwrap()
             );
             for (kind, root) in [
-                (DirectoryKind::Primary, &self.snapshot.primary),
                 (DirectoryKind::Operation, &self.snapshot.operations),
                 (DirectoryKind::Revision, &self.snapshot.revisions),
             ] {
@@ -463,89 +459,6 @@ pub(super) async fn fixed_compaction(table: &WriteTable, candidate: Candidate) -
     compaction::replace_candidate_for_test(&table.inner, candidate);
     drop(permit);
     completion.wait().await.unwrap()
-}
-
-/// A bounded fixture batch lookup for the large partition test. Each verified
-/// directory leaf is decoded once per request, rather than once per key.
-pub(super) struct BatchPrimaryFixture {
-    pub(super) reader: Arc<Reader<Memory>>,
-    pub(super) captured: Mutex<Option<Arc<BatchPrimaryCapture>>>,
-}
-
-pub(super) struct BatchPrimaryCapture {
-    pub(super) snapshot: Arc<DirectorySnapshot>,
-    pub(super) values: BTreeMap<Vec<u8>, BaseLocation>,
-}
-
-impl PkSnapshot for BatchPrimaryFixture {
-    fn lookup_batch(&self, request: PkRequest) -> BoxFuture<'_, Result<PkResults, EngineError>> {
-        Box::pin(async move {
-            let existing = self.captured.lock().unwrap().clone();
-            let captured = if let Some(captured) =
-                existing.filter(|capture| capture.snapshot.primary == request.snapshot.primary)
-            {
-                captured
-            } else {
-                let files = fixture_files(&self.reader, request.snapshot.clone()).await;
-                let mut pending: Vec<_> = request.snapshot.primary.iter().cloned().collect();
-                let mut values = BTreeMap::new();
-                while let Some(reference) = pending.pop() {
-                    let verified = self.reader.page(DirectoryKind::Primary, reference).await?;
-                    match verified.page().map_err(checkpoint::corrupt)?.entries() {
-                        Entries::Internal(children) => {
-                            pending.extend(children.iter().map(|child| child.page.clone()))
-                        }
-                        Entries::Leaf(entries) => {
-                            for entry in entries {
-                                let LeafValue::Primary(value) = &entry.value else {
-                                    return Err(checkpoint::corrupt("fixture primary type"));
-                                };
-                                let state = files
-                                    .iter()
-                                    .find(|file| {
-                                        FileKey::from_file(file.data()) == value.location.0
-                                    })
-                                    .unwrap();
-                                assert_eq!(
-                                    state.deleted().cardinality(),
-                                    0,
-                                    "partition fixture has no deleted rows"
-                                );
-                                assert!(value.location.1 < state.data().row_count());
-                                values.insert(
-                                    entry.key.clone(),
-                                    BaseLocation {
-                                        stamp: VersionStamp {
-                                            revision: value.revision,
-                                            mutation_ordinal: value.mutation_ordinal,
-                                        },
-                                        file_key: value.location.0.clone(),
-                                        state: state.clone(),
-                                        ordinal: value.location.1,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
-                let captured = Arc::new(BatchPrimaryCapture {
-                    snapshot: request.snapshot.clone(),
-                    values,
-                });
-                let old = self.captured.lock().unwrap().replace(captured.clone());
-                drop(old);
-                captured
-            };
-            Ok(request
-                .keys
-                .into_iter()
-                .map(|key| {
-                    let location = captured.values.get(key.as_bytes()).cloned();
-                    (key, location)
-                })
-                .collect())
-        })
-    }
 }
 
 pub(super) struct BatchWindow(pub(super) Arc<AtomicUsize>);

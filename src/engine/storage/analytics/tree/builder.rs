@@ -7,7 +7,7 @@ use super::resources::NodeReservation;
 use super::view::load;
 use crate::storage::analytics::page::LeafEntry;
 use crate::storage::analytics::{
-    FormatError, IpcBounds, PageRef, PageShape, ReferenceBound, SubtreeSummary, page, page_schema,
+    FormatError, IpcBounds, PageRef, PageShape, ReferenceBound, page, page_schema,
 };
 
 pub(super) struct Builder<'a> {
@@ -70,17 +70,7 @@ pub(super) fn merge_leaf(
     changed.then_some(out)
 }
 fn branch_key_bytes(e: &Branch) -> usize {
-    e.lower
-        .as_ref()
-        .map_or(0, Vec::len)
-        .max(match link_summary(&e.link) {
-            SubtreeSummary::Files {
-                cluster_min,
-                cluster_max,
-                ..
-            } => cluster_min.len().max(cluster_max.len()),
-            _ => 0,
-        })
+    e.lower.as_ref().map_or(0, Vec::len)
 }
 /// Longest object string of a child reference: actual for a remote child,
 /// planned for a local child that has no pack identity yet.

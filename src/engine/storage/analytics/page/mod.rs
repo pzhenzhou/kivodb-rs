@@ -57,13 +57,6 @@ impl FileKey {
         key
     }
 }
-/// Persisted PK leaves contain live entries only. Delete removes the key.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PrimaryValue {
-    pub revision: u64,
-    pub mutation_ordinal: u64,
-    pub location: (FileKey, u64),
-}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LeafValue {
     /// An unfinished GC task. Completed tasks are removed from the tree.
@@ -72,8 +65,6 @@ pub enum LeafValue {
     GcGraph(Arc<gc_graph::GraphRecord>),
     GcGraphJob(Arc<gc_graph_job::GraphJobRecord>),
     GcSweep(Arc<gc_sweep::SweepRecord>),
-    Primary(PrimaryValue),
-    File(FileState),
     Operation {
         segment: Arc<ObjectRef>,
         record_index: u64,
@@ -84,12 +75,6 @@ pub enum LeafValue {
         record_index: u64,
         kind: ResultKind,
         schema: [u8; 32],
-    },
-    Selection {
-        page: Arc<ObjectRef>,
-        span_start: u64,
-        span_end: u64,
-        cardinality: u64,
     },
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,7 +109,7 @@ impl Page {
         caps: ArtifactCaps,
     ) -> Result<Self, FormatError> {
         let schema = page_schema(&binding)?;
-        let directory_key_cap = directory_key_cap(&binding, key_cap)?;
+        let directory_key_cap = key_cap;
         let mut key_bytes = 0usize;
         let mut object_bytes = 0usize;
         let mut file_keys = 0usize;
@@ -145,7 +130,7 @@ impl Page {
                 }
                 key_bytes = layout.key_bytes;
                 object_bytes = layout.object_bytes;
-                file_keys = layout.files.len();
+                file_keys = 0;
                 rows.len()
             }
             Entries::Internal(rows) => {
@@ -171,14 +156,6 @@ impl Page {
                     object_bytes = object_bytes.max(e.page.pack().object().object_bytes());
                     if e.page.schema() != &child_schema {
                         return Err(FormatError::Corruption("child schema binding"));
-                    }
-                    if let SubtreeSummary::Files {
-                        cluster_min,
-                        cluster_max,
-                        ..
-                    } = e.page.summary()
-                    {
-                        key_bytes = key_bytes.max(cluster_min.len()).max(cluster_max.len());
                     }
                     summaries.push(e.page.summary().clone());
                 }
@@ -310,7 +287,7 @@ impl Page {
     }
 
     fn cells(&self) -> Result<Vec<Vec<Cell>>, FormatError> {
-        use Cell::{Bytes as B, Fields as F, List as L, U};
+        use Cell::{Bytes as B, U};
         match &self.entries {
             Entries::Internal(rows) => Ok(rows
                 .iter()
@@ -321,86 +298,36 @@ impl Page {
                     ]
                 })
                 .collect()),
-            Entries::Leaf(rows) => {
-                let mut files: Vec<FileKey> = Vec::new();
-                for row in rows {
-                    if let LeafValue::Primary(PrimaryValue {
-                        location: (f, _), ..
-                    }) = &row.value
-                        && !files.contains(f)
-                    {
-                        files.push(f.clone());
-                    }
-                }
-                rows.iter()
-                    .enumerate()
-                    .map(|(i, e)| {
-                        let mut row = vec![B(e.key.clone())];
-                        row.extend(match &e.value {
-                            LeafValue::GcWork(v) => v.cells(),
-                            LeafValue::GcSource(v) => v.cells(),
-                            LeafValue::GcGraph(v) => v.cells(),
-                            LeafValue::GcGraphJob(v) => v.cells(),
-                            LeafValue::GcSweep(v) => v.cells(),
-                            LeafValue::Primary(v) => vec![
-                                F(vec![U(v.revision), U(v.mutation_ordinal)]),
-                                F(vec![
-                                    U(files
-                                        .iter()
-                                        .position(|x| x == &v.location.0)
-                                        .ok_or(FormatError::Corruption("file key table"))?
-                                        as u64),
-                                    U(v.location.1),
-                                ]),
-                                if i == 0 {
-                                    L(files
-                                        .iter()
-                                        .map(|f| {
-                                            F(vec![
-                                                B(f.cluster_min.clone()),
-                                                Cell::Text(f.file_id.clone()),
-                                            ])
-                                        })
-                                        .collect())
-                                } else {
-                                    Cell::Null
-                                },
-                            ],
-                            LeafValue::File(v) => {
-                                vec![values::file(v.data()), values::selection(v.deleted())]
-                            }
-                            LeafValue::Operation {
-                                segment,
-                                record_index,
-                                revision,
-                            } => vec![values::object(segment), U(*record_index), U(*revision)],
-                            LeafValue::Revision {
-                                segment,
-                                record_index,
-                                kind,
-                                schema,
-                            } => vec![
-                                values::object(segment),
-                                U(*record_index),
-                                U(*kind as u64),
-                                B(schema.to_vec()),
-                            ],
-                            LeafValue::Selection {
-                                page,
-                                span_start,
-                                span_end,
-                                cardinality,
-                            } => vec![
-                                values::object(page),
-                                U(*span_start),
-                                U(*span_end),
-                                U(*cardinality),
-                            ],
-                        });
-                        Ok(row)
-                    })
-                    .collect()
-            }
+            Entries::Leaf(rows) => rows
+                .iter()
+                .map(|e| {
+                    let mut row = vec![B(e.key.clone())];
+                    row.extend(match &e.value {
+                        LeafValue::GcWork(v) => v.cells(),
+                        LeafValue::GcSource(v) => v.cells(),
+                        LeafValue::GcGraph(v) => v.cells(),
+                        LeafValue::GcGraphJob(v) => v.cells(),
+                        LeafValue::GcSweep(v) => v.cells(),
+                        LeafValue::Operation {
+                            segment,
+                            record_index,
+                            revision,
+                        } => vec![values::object(segment), U(*record_index), U(*revision)],
+                        LeafValue::Revision {
+                            segment,
+                            record_index,
+                            kind,
+                            schema,
+                        } => vec![
+                            values::object(segment),
+                            U(*record_index),
+                            U(*kind as u64),
+                            B(schema.to_vec()),
+                        ],
+                    });
+                    Ok(row)
+                })
+                .collect(),
         }
     }
 }
@@ -576,8 +503,7 @@ impl VerifiedPage {
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
                 std::cmp::Ordering::Equal => {
-                    let entry =
-                        Columns::new(&d.binding, &d.columns)?.entry(mid, d.key_cap, None)?;
+                    let entry = Columns::new(&d.binding, &d.columns)?.entry(mid, d.key_cap)?;
                     check_entry(&d.binding, &entry, d.key_cap)?;
                     return Ok(Some(entry.value));
                 }
@@ -658,16 +584,6 @@ fn numeric(key: &[u8]) -> Result<u64, FormatError> {
         FormatError::Corruption("numeric directory key")
     })?))
 }
-/// Leaf tuples may exceed the PK key cap only by a File directory identity.
-fn directory_key_cap(binding: &PageSchema, key_cap: usize) -> Result<usize, FormatError> {
-    key_cap
-        .checked_add(if binding.directory == DirectoryKind::File {
-            IDENTITY_CAP
-        } else {
-            0
-        })
-        .ok_or(FormatError::ResourceExhausted("directory key cap"))
-}
 /// Validate one leaf entry independently of its neighbors. A builder checks
 /// each new entry once; existing entries were checked when their page was built.
 pub(crate) fn check_entry(
@@ -675,18 +591,9 @@ pub(crate) fn check_entry(
     e: &LeafEntry,
     key_cap: usize,
 ) -> Result<(), FormatError> {
-    let directory_key_cap = directory_key_cap(binding, key_cap)?;
+    let directory_key_cap = key_cap;
     if e.key.is_empty() || e.key.len() > directory_key_cap {
         return Err(FormatError::Corruption("leaf key order or size"));
-    }
-    if let LeafValue::File(state) = &e.value {
-        let (lo, hi) = state.data().cluster_bounds();
-        if lo.len() > key_cap || hi.len() > key_cap {
-            return Err(FormatError::Corruption("file tuple cap"));
-        }
-    }
-    if value_key_bytes(e) > directory_key_cap {
-        return Err(FormatError::Corruption("page tuple cap"));
     }
     validate_value(binding, e)?;
     entry_summary(binding, e).map(|_| ())
@@ -699,24 +606,6 @@ fn validate_value(binding: &PageSchema, e: &LeafEntry) -> Result<(), FormatError
         (DirectoryKind::GcGraph, LeafValue::GcGraph(v)) => v.validate(&e.key),
         (DirectoryKind::GcGraphJob, LeafValue::GcGraphJob(v)) => v.validate(&e.key),
         (DirectoryKind::GcSweep, LeafValue::GcSweep(v)) => v.validate(&e.key),
-        (DirectoryKind::Primary, LeafValue::Primary(v)) => {
-            if v.revision == 0 {
-                return Err(bad());
-            }
-            Ok(())
-        }
-        (DirectoryKind::File, LeafValue::File(v)) => {
-            FileState::new(
-                &binding.table,
-                &binding.history,
-                v.data().clone(),
-                v.deleted().clone(),
-            )?;
-            if e.key != file_key(v.data()) {
-                return Err(FormatError::Corruption("file directory key"));
-            }
-            Ok(())
-        }
         (
             DirectoryKind::Operation,
             LeafValue::Operation {
@@ -738,27 +627,6 @@ fn validate_value(binding: &PageSchema, e: &LeafEntry) -> Result<(), FormatError
             }
             Ok(())
         }
-        (
-            DirectoryKind::Selection,
-            LeafValue::Selection {
-                page,
-                span_start,
-                span_end,
-                cardinality,
-            },
-        ) => {
-            let start = numeric(&e.key)?.checked_mul(65536).ok_or_else(bad)?;
-            if page.kind() != ObjectKind::Selection
-                || *span_start != start
-                || span_end <= span_start
-                || span_end - span_start > 65536
-                || *cardinality == 0
-                || *cardinality > span_end - span_start
-            {
-                return Err(bad());
-            }
-            Ok(())
-        }
         _ => Err(bad()),
     }
 }
@@ -770,16 +638,7 @@ fn entry_summary(binding: &PageSchema, e: &LeafEntry) -> Result<SubtreeSummary, 
         | (DirectoryKind::GcGraph, LeafValue::GcGraph(_))
         | (DirectoryKind::GcGraphJob, LeafValue::GcGraphJob(_))
         | (DirectoryKind::GcSweep, LeafValue::GcSweep(_))
-        | (DirectoryKind::Primary, LeafValue::Primary(_))
         | (DirectoryKind::Operation, LeafValue::Operation { .. }) => Ok(SubtreeSummary::Count(1)),
-        (DirectoryKind::File, LeafValue::File(v)) => {
-            let (lo, hi) = v.data().cluster_bounds();
-            Ok(SubtreeSummary::Files {
-                count: 1,
-                cluster_min: lo.to_vec(),
-                cluster_max: hi.to_vec(),
-            })
-        }
         (DirectoryKind::Revision, LeafValue::Revision { kind, .. }) => {
             let revision = numeric(&e.key)?;
             Ok(SubtreeSummary::Revisions(Coverage::new(
@@ -789,9 +648,6 @@ fn entry_summary(binding: &PageSchema, e: &LeafEntry) -> Result<SubtreeSummary, 
                 u64::from(*kind == ResultKind::Data),
                 u64::from(*kind == ResultKind::Schema),
             )?))
-        }
-        (DirectoryKind::Selection, LeafValue::Selection { cardinality, .. }) => {
-            Ok(SubtreeSummary::Count(*cardinality))
         }
         _ => Err(FormatError::Corruption("directory value binding")),
     }
@@ -809,17 +665,6 @@ pub(crate) fn leaf_summary(
             .collect::<Result<Vec<_>, _>>()?,
     )
 }
-/// Variable-width tuple bytes that a value adds to its page shape.
-fn value_key_bytes(e: &LeafEntry) -> usize {
-    match &e.value {
-        LeafValue::Primary(v) => v.location.0.cluster_min.len(),
-        LeafValue::File(v) => {
-            let (lo, hi) = v.data().cluster_bounds();
-            lo.len().max(hi.len())
-        }
-        _ => 0,
-    }
-}
 /// Longest object string that a value encodes (see `PageShape::object_bytes`).
 fn value_object_bytes(e: &LeafEntry) -> usize {
     match &e.value {
@@ -828,49 +673,30 @@ fn value_object_bytes(e: &LeafEntry) -> usize {
         LeafValue::GcGraph(v) => v.object_bytes(),
         LeafValue::GcGraphJob(v) => v.object_bytes(),
         LeafValue::GcSweep(v) => v.object_bytes(),
-        LeafValue::Primary(_) => 0,
-        LeafValue::File(v) => {
-            let data = v.data();
-            let pages = match v.deleted().mode() {
-                SelectionMode::Paged(p) => p.pack().object().object_bytes(),
-                SelectionMode::Flat(o) => o.object_bytes(),
-                SelectionMode::All | SelectionMode::None => 0,
-            };
-            data.data()
-                .object_bytes()
-                .max(data.integrity().object_bytes())
-                .max(data.metadata().object_bytes())
-                .max(pages)
-        }
         LeafValue::Operation { segment, .. } | LeafValue::Revision { segment, .. } => {
             segment.object_bytes()
         }
-        LeafValue::Selection { page, .. } => page.object_bytes(),
     }
 }
 /// Incremental leaf shape in key order. Split planning extends one prefix at
 /// a time instead of rebuilding and revalidating a page per boundary.
 #[derive(Clone, Default)]
-pub(crate) struct LeafShape<'a> {
+pub(crate) struct LeafShape {
     rows: u64,
     key_bytes: usize,
     object_bytes: usize,
-    files: std::collections::BTreeSet<&'a FileKey>,
 }
-impl<'a> LeafShape<'a> {
-    pub(crate) fn push(&mut self, e: &'a LeafEntry) {
+impl LeafShape {
+    pub(crate) fn push(&mut self, e: &LeafEntry) {
         self.rows += 1;
-        self.key_bytes = self.key_bytes.max(e.key.len()).max(value_key_bytes(e));
+        self.key_bytes = self.key_bytes.max(e.key.len());
         self.object_bytes = self.object_bytes.max(value_object_bytes(e));
-        if let LeafValue::Primary(v) = &e.value {
-            self.files.insert(&v.location.0);
-        }
     }
 
     pub(crate) fn shape(&self) -> PageShape {
         PageShape {
             rows: self.rows,
-            file_keys: self.files.len() as u64,
+            file_keys: 0,
             key_bytes: self.key_bytes as u64,
             object_bytes: self.object_bytes as u64,
             selection_items: 0,
@@ -889,12 +715,9 @@ pub fn combine(
         .ok_or(FormatError::Corruption("empty summary"))?;
     for v in std::iter::once(&out.clone()).chain(iter.clone()) {
         match (kind, v) {
-            (DirectoryKind::Revision, SubtreeSummary::Revisions(_))
-            | (DirectoryKind::File, SubtreeSummary::Files { .. }) => {}
+            (DirectoryKind::Revision, SubtreeSummary::Revisions(_)) => {}
             (
-                DirectoryKind::Primary
-                | DirectoryKind::Operation
-                | DirectoryKind::Selection
+                DirectoryKind::Operation
                 | DirectoryKind::GcWork
                 | DirectoryKind::GcSource
                 | DirectoryKind::GcGraph
@@ -913,22 +736,6 @@ pub fn combine(
             (SubtreeSummary::Revisions(a), SubtreeSummary::Revisions(b)) => {
                 SubtreeSummary::Revisions(a.append(*b)?)
             }
-            (
-                SubtreeSummary::Files {
-                    count,
-                    cluster_min,
-                    cluster_max,
-                },
-                SubtreeSummary::Files {
-                    count: b,
-                    cluster_min: lo,
-                    cluster_max: hi,
-                },
-            ) => SubtreeSummary::Files {
-                count: super::checked_sum(count, *b)?,
-                cluster_min: cluster_min.min(lo.clone()),
-                cluster_max: cluster_max.max(hi.clone()),
-            },
             _ => return Err(FormatError::Corruption("summary kind")),
         };
     }
@@ -980,10 +787,3 @@ fn materialize(
 }
 #[cfg(test)]
 mod tests;
-
-/// The typed cluster tuple is self-delimiting. FileID breaks equal minima.
-pub fn file_key(file: &DataFileRef) -> Vec<u8> {
-    let mut key = file.cluster_bounds().0.to_vec();
-    key.extend_from_slice(file.file_id().as_bytes());
-    key
-}

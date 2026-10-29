@@ -8,16 +8,18 @@ use super::{FreezeState, Frozen, Proposal, Ready, Relocation, RetirementCandidat
 use crate::api::EngineError;
 use crate::catalog::{CatalogError, persistence};
 use crate::checkpoint::analytics::{format_error, schedule_error};
+use crate::checkpoint::compaction::catalog::FileChange;
 use crate::checkpoint::compaction::fanout::Bounds;
 use crate::checkpoint::{bound, corrupt};
 use crate::common::config::AnalyticsFormatLimits;
+use crate::common::identity::VersionStamp;
 use crate::index::KeyCodec;
 use crate::index::base::{DeletionRequest, DirectorySnapshot};
+use crate::index::exact::ExactLocation;
 use crate::object_store::ObjectIdentity;
 use crate::storage::analytics::file_write::DataObjects;
-use crate::storage::analytics::page::{FileKey, LeafValue, PrimaryValue};
+use crate::storage::analytics::page::FileKey;
 use crate::storage::analytics::records::{OriginalResult, RevisionRecord};
-use crate::storage::analytics::tree::{Expectation, Mutation};
 use crate::storage::analytics::{
     Coverage, DataFileRef, DirectoryKind, FileState, ObjectKind, ObjectRef, PageRef, SelectionMode,
     SelectionRoot, SubtreeSummary, read, row_selection, selection_span,
@@ -296,10 +298,9 @@ impl<S: DataObjects + 'static> Ready<S> {
                 4096 + file_key.encoded().len() as u64,
                 self.config.memory_bytes,
             )?;
-            file_changes.push(Mutation {
-                expected: Default::default(),
-                key: file_key.encoded(),
-                value: Some(LeafValue::File(file_state)),
+            file_changes.push(FileChange {
+                key: file_key.clone(),
+                value: Some(file_state),
             });
             for ordinal in 0..file.data.rows() {
                 let row = sorted
@@ -320,14 +321,14 @@ impl<S: DataObjects + 'static> Ready<S> {
                         .ok_or_else(|| corrupt("missing output origin"))?;
                     expectations.insert(
                         row.primary.clone(),
-                        Expectation::Value(LeafValue::Primary(PrimaryValue {
-                            revision: row.revision,
-                            mutation_ordinal: row.mutation,
-                            location: (
-                                FileKey::from_file(mapping.inputs[origin.input].data()),
-                                origin.ordinal,
-                            ),
-                        })),
+                        ExactLocation {
+                            stamp: VersionStamp {
+                                revision: row.revision,
+                                mutation_ordinal: row.mutation,
+                            },
+                            file: FileKey::from_file(mapping.inputs[origin.input].data()),
+                            ordinal: origin.ordinal,
+                        },
                     );
                     if origin.deleted {
                         expected_skips.insert(row.primary.clone());
@@ -336,11 +337,14 @@ impl<S: DataObjects + 'static> Ready<S> {
                 if primary_changes
                     .insert(
                         row.primary,
-                        Some(LeafValue::Primary(PrimaryValue {
-                            revision: row.revision,
-                            mutation_ordinal: row.mutation,
-                            location: (file_key.clone(), ordinal),
-                        })),
+                        Some(ExactLocation {
+                            stamp: VersionStamp {
+                                revision: row.revision,
+                                mutation_ordinal: row.mutation,
+                            },
+                            file: file_key.clone(),
+                            ordinal,
+                        }),
                     )
                     .is_some()
                 {
@@ -371,9 +375,8 @@ impl<S: DataObjects + 'static> Ready<S> {
                 key.encoded().len() as u64 + 256,
                 self.config.memory_bytes,
             )?;
-            file_changes.push(Mutation {
-                expected: Default::default(),
-                key: key.encoded(),
+            file_changes.push(FileChange {
+                key: key.clone(),
                 value: None,
             });
         }
@@ -499,10 +502,9 @@ impl<S: DataObjects + 'static> Ready<S> {
                 key.encoded().len() as u64 + 4096,
                 self.config.memory_bytes,
             )?;
-            file_changes.push(Mutation {
-                expected: Default::default(),
-                key: key.encoded(),
-                value: Some(LeafValue::File(file)),
+            file_changes.push(FileChange {
+                key: key.clone(),
+                value: Some(file),
             });
         }
         let mut revision_changes = Vec::new();
@@ -597,30 +599,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             return Err(corrupt("operation already in base"));
         }
         self.check_exact_origins(&previous, &expectations, &expected_skips)?;
-        let primary = self
-            .directory(
-                state,
-                "primary",
-                self.tree(DirectoryKind::Primary, previous.primary.clone())?,
-                primary_changes
-                    .iter()
-                    .map(|(key, value)| Mutation {
-                        expected: expectations.remove(key).unwrap_or_default(),
-                        key: key.clone(),
-                        value: value.clone(),
-                    })
-                    .collect(),
-            )
-            .await?;
-        let skipped: BTreeSet<_> = state
-            .mismatches
-            .iter()
-            .map(|mismatch| mismatch.key.clone())
-            .collect();
-        if skipped != expected_skips || skipped.len() != state.mismatches.len() {
-            return Err(corrupt("compaction conditional PK mismatch outside D_new"));
-        }
-        for key in &skipped {
+        for key in &expected_skips {
             primary_changes.remove(key);
         }
         let exact = Some(
@@ -709,7 +688,6 @@ impl<S: DataObjects + 'static> Ready<S> {
             parent: Option<&'a ObjectIdentity>,
             retired: &'a [ObjectIdentity],
             schema: &'a ObjectRef,
-            primary: &'a Option<Arc<PageRef>>,
             pk: Option<&'a crate::storage::analytics::exact::persist::Remote>,
             zonemap_index: &'a ObjectRef,
             deletions: &'a ObjectRef,
@@ -729,7 +707,6 @@ impl<S: DataObjects + 'static> Ready<S> {
             parent: head.base_manifest(),
             retired: &retired.objects,
             schema: &schema,
-            primary: &primary,
             pk: exact.as_ref().map(|directory| &directory.remote),
             zonemap_index: &files.as_ref().expect("frozen file metadata").index,
             deletions: &files.as_ref().expect("frozen file metadata").deletions,
@@ -747,20 +724,11 @@ impl<S: DataObjects + 'static> Ready<S> {
             ),
             e => corrupt(e),
         })?;
-        let root_bytes = [&primary, &operations, &revisions]
+        let root_bytes = [&operations, &revisions]
             .into_iter()
             .flatten()
             .map(|p| {
-                let summary = match p.summary() {
-                    SubtreeSummary::Files {
-                        cluster_min,
-                        cluster_max,
-                        ..
-                    } => cluster_min.len() + cluster_max.len(),
-                    _ => 0,
-                };
-                (p.pack().object().key().len() + p.pack().object().version().len() + summary + 512)
-                    as u64
+                (p.pack().object().key().len() + p.pack().object().version().len() + 512) as u64
             })
             .sum::<u64>()
             + (64 << 10);
@@ -794,7 +762,6 @@ impl<S: DataObjects + 'static> Ready<S> {
                 manifest: None,
                 generation,
                 checkpoint: target,
-                primary,
                 exact: exact
                     .map(|directory| directory as Arc<dyn crate::index::exact::ExactDirectory>),
                 files,

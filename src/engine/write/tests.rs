@@ -449,20 +449,18 @@ async fn compiled_key_limit_rejects_before_durable_revision() {
     let accepted = table.put(put("abcd")).await.unwrap();
     assert_eq!(accepted.original.revision, 1);
     table.await_queryable(accepted.revision()).await.unwrap();
-    table.request_checkpoint().unwrap().wait().await.unwrap();
-    let manifest = table.checkpoint_sample().manifest.unwrap();
-    let restored = manifest.validate(&c.checkpoint, &limits).unwrap();
+    let encoded = serde_json::to_vec(table.read_view().unwrap().schema().as_ref()).unwrap();
+    let restored = TableDef::decode(&encoded, &limits).unwrap();
     assert_eq!(restored.limits(), &limits);
     assert!(
-        manifest
-            .validate(
-                &c.checkpoint,
-                &SchemaLimits {
-                    max_key_bytes: 3,
-                    ..limits.clone()
-                }
-            )
-            .is_err()
+        TableDef::decode(
+            &encoded,
+            &SchemaLimits {
+                max_key_bytes: 3,
+                ..limits.clone()
+            }
+        )
+        .is_err()
     );
     table.close().await.unwrap();
     close(&service, &tables).await;
@@ -527,3 +525,14 @@ mod recovery;
 mod fixtures;
 use fixtures::fixture_with_ids;
 pub(super) use fixtures::{Hooks, batch, close, config, definition, fixture, until};
+
+pub(super) fn base_values(view: &ReadView) -> Vec<crate::index::exact::ExactLocation> {
+    view.directories()
+        .unwrap()
+        .exact
+        .as_ref()
+        .unwrap()
+        .scan_prefix(&[], 64 << 20)
+        .map(|entry| entry.unwrap().value)
+        .collect()
+}

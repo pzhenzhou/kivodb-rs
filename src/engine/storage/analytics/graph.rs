@@ -60,11 +60,8 @@ pub(crate) fn children(
         None
     } else {
         let directory = match value("kivodb.directory")? {
-            "1" => DirectoryKind::Primary,
-            "2" => DirectoryKind::File,
             "3" => DirectoryKind::Operation,
             "4" => DirectoryKind::Revision,
-            "5" => DirectoryKind::Selection,
             _ => return Err(checkpoint::corrupt("graph directory kind")),
         };
         let text = value("kivodb.comparator")?;

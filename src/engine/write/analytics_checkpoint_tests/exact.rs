@@ -83,7 +83,7 @@ async fn exact_pk_source_pins_manifest_and_preserves_tail_duplicate_order() {
         .await
         .unwrap();
     let exact_gets = reader.reads.lock().unwrap().len() - before_reads;
-    assert!(legacy_gets > 0);
+    assert_eq!(legacy_gets, 0, "the fixture also uses the exact directory");
     assert_eq!(
         exact_gets, 0,
         "covered local lookup must not fetch primary pages"

@@ -42,11 +42,7 @@ WP2A acceptance gate. Those measurements remain required at their owning layers.
 Run the opt-in profile with the pinned release toolchain:
 
 ```sh
-F3_ROWS=10000000 F3_VARIANT=short cargo test --release --locked --lib f3_directory_cost -- --ignored --nocapture
-F3_ROWS=10000000 F3_VARIANT=long cargo test --release --locked --lib f3_directory_cost -- --ignored --nocapture
-F3_ROWS=10000000 F3_VARIANT=small cargo test --release --locked --lib f3_directory_cost -- --ignored --nocapture
 F3_ROWS=10000000 F3_VARIANT=operation cargo test --release --locked --lib f3_directory_cost -- --ignored --nocapture
-F3_ROWS=10000000 cargo test --release --locked --lib f3_q_cost -- --ignored --nocapture
 ```
 
 `F3_DISTRIBUTION` and `F3_DELTA` optionally select one workload and delta.
@@ -55,11 +51,10 @@ rows for the full matrix. The deterministic seed and key sequence are in
 `src/engine/storage/analytics/tree/profile.rs`.
 
 `F3_CHUNK` selects scheduler keys per chunk (default 32). `F3_LOOKUP=skip`
-disables the separate lookup passes. The individual parameter variants are
-`page128`, `fill70`, `right70`, `pack4`, and `multi`. They change one parameter
-relative to `short`: 128 KiB pages, 70% ordinary fill, 70% right-edge fill,
-4 MiB packs, or 64 file identities. `long` combines 256-byte keys with 64 file
-identities. `operation` uses the current 79-byte operation ID spelling.
+disables the separate lookup passes. Only `F3_VARIANT=operation` remains.
+It uses the 79-byte operation ID spelling. The Primary tree variants and
+`f3_q_cost` retired with the data-directory tree. These historical results do
+not measure the current bbtree PK directory.
 The S5 matrix and raw-log mapping are recorded in `tmp/f3-measurement.md`.
 The S5 filter and selection-representation experiments are retired. Their code
 is in commit `d8051e1`; their results are in `tmp/f3-measurement.md`.
@@ -87,13 +82,6 @@ The source fixture's complete backing bytes are outside the cache budget and
 inside process RSS. The cache is experimental; it is not the production cache.
 Cold means an empty experiment page cache. Warm means an immediate second pass,
 which can still miss when the working set exceeds the cache.
-
-`F3_Q` measures the production Put/Q owner through an explicit numeric-key
-adapter and the same fixed-base lookup experiment without filters. It reports elapsed time from the recorded ingestion marker to the observation
-of Q, plus Put-start and Put-return observation intervals. The ingestion marker
-precedes the final I publication. Observation includes waiter wakeup delay.
-These are timing proxies, not an exact I-to-Q timestamp or a Query latency. The controlled
-capture holds C fixed. Experimental resource limits are explicit in the test.
 
 These results cannot establish Query latency or production capacity. Query is
 not implemented. Real Range reads, the production cache, query planning, data

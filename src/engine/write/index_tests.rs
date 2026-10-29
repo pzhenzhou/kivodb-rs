@@ -214,8 +214,9 @@ fn roots_equal(a: &crate::index::IndexSnapshot, b: &crate::index::IndexSnapshot,
             .map(|(id, page)| {
                 (
                     *id,
-                    page.encode(&crate::common::config::PostingLimits::default())
-                        .unwrap(),
+                    (0..page.span())
+                        .filter(|offset| page.contains(*offset as u16))
+                        .collect::<Vec<_>>(),
                 )
             })
             .collect::<Vec<_>>()

@@ -73,19 +73,6 @@ impl VortexCodec {
         })
     }
 
-    /// Narrow known codec buffers to the checkpoint worker's remaining lease.
-    /// The session and its execution owner remain shared.
-    pub(crate) fn with_output_limit(&self, bytes: usize) -> Self {
-        let mut limits = self.limits.clone();
-        limits.max_file_bytes = limits.max_file_bytes.min(bytes);
-        limits.max_schema_bytes = limits.max_schema_bytes.min(bytes);
-        limits.max_input_bytes = limits.max_input_bytes.min(bytes);
-        Self {
-            session: self.session.clone(),
-            limits,
-        }
-    }
-
     /// Encode an already normalized physical batch in its supplied row order.
     /// The checkpoint owner chooses winners and final file ordinals beforehand.
     /// Dynamic columns must use unshredded Variant; this is not Put conversion.

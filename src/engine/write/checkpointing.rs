@@ -33,7 +33,6 @@ pub struct CheckpointSample {
     pub local_directory: Option<std::path::PathBuf>,
     pub cleanup_debt_bytes: u64,
     pub cleanup_failure: Option<EngineError>,
-    pub manifest: Option<checkpoint::Manifest>,
 }
 /// Cancellation drops only observation. Build and cleanup remain service-owned.
 #[derive(Clone)]
@@ -90,8 +89,7 @@ pub(super) struct State {
     pub(super) cleaning: bool,
     pub(super) target: Option<RevisionToken>,
     pub(super) completion: watch::Sender<Option<Result<LocalReady, EngineError>>>,
-    pub(super) bundle: Option<checkpoint::Bundle>,
-    pub(super) analytics_backend: Option<Arc<dyn checkpoint::analytics::Backend>>,
+    pub(super) analytics_backend: Arc<dyn checkpoint::analytics::Backend>,
     pub(super) analytics_bundle: Option<checkpoint::analytics::Bundle>,
     pub(super) debt: Option<checkpoint::build::Directory>,
     pub(super) failure: Option<EngineError>,
@@ -133,8 +131,7 @@ impl Default for State {
             cleaning: false,
             target: None,
             completion: watch::channel(None).0,
-            bundle: None,
-            analytics_backend: None,
+            analytics_backend: Arc::new(checkpoint::analytics::UnavailableBackend),
             analytics_bundle: None,
             debt: None,
             failure: None,
@@ -198,14 +195,14 @@ impl WriteTable {
         let input = {
             let publication = self.inner.publication.lock().map_err(|_| super::failed())?;
             let view = publication.index.view.clone();
-            let records = publication.runs.pin(
-                view.identity().clone(),
-                view.checkpoint(),
-                view.queryable(),
-            )?;
-            checkpoint::build::Input { view, records }
+            checkpoint::build::Input { view }
         };
         let view = &input.view;
+        checkpoint::bound(
+            "checkpoint revision coverage",
+            view.queryable(),
+            self.inner.service.config.checkpoint.max_result_records as u64,
+        )?;
         let mut state = self.inner.checkpoint.lock().map_err(|_| super::failed())?;
         if let Some(error) = state.capacity_failure() {
             return Err(error);
@@ -284,15 +281,9 @@ impl WriteTable {
             upload_cpu_queue: state.upload_cpu_queue,
             prepare_install_cpu_queue: state.prepare_install_cpu_queue,
             publication_id: state
-                .bundle
+                .analytics_bundle
                 .as_ref()
-                .map(|b| b.manifest.publication.clone())
-                .or_else(|| {
-                    state
-                        .analytics_bundle
-                        .as_ref()
-                        .and_then(|b| b.report.publication.clone())
-                }),
+                .and_then(|b| b.report.publication.clone()),
             publication_age: state.started.map(|s| s.elapsed()),
             pause_age: state.paused_at.map(|s| s.elapsed()),
             attempts: state.attempts,
@@ -301,17 +292,10 @@ impl WriteTable {
             utilization: state.utilization.clone(),
             failure: state.failure(),
             local_directory: state
-                .bundle
+                .analytics_bundle
                 .as_ref()
                 .map(|b| b.directory.path.clone())
-                .or_else(|| {
-                    state
-                        .analytics_bundle
-                        .as_ref()
-                        .map(|b| b.directory.path.clone())
-                })
                 .or_else(|| state.debt.as_ref().map(|d| d.path.clone())),
-            manifest: state.bundle.as_ref().map(|b| b.manifest.clone()),
             cleanup_failure: state.cleanup_failure.clone(),
             cleanup_debt_bytes: state.debt.as_ref().map_or(0, |d| d.bytes),
         }
@@ -438,8 +422,6 @@ pub(super) async fn turn(
     permit: OwnedSemaphorePermit,
 ) {
     let config = table.service.config.checkpoint.clone();
-    #[cfg(test)]
-    let hooks = table.clone();
     let cpu = table
         .service
         .checkpoint_cpu
@@ -454,85 +436,43 @@ pub(super) async fn turn(
             state.build_queue += queued.elapsed();
         }
     }
-    if input.view.history_format().is_some() {
-        let backend = table
-            .checkpoint
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .analytics_backend
-            .clone();
-        let directory = checkpoint::build::Directory::reserved(
-            std::path::PathBuf::from(&config.directory).join(crate::common::identity::fresh_id()),
-            permit,
-        );
-        let built = if let Some(backend) = backend {
-            drop(cpu);
-            backend.build(input, directory, config).await
-        } else {
-            drop(cpu);
-            Err(checkpoint::build::Failure {
-                error: EngineError::Unsupported {
-                    operation: "analytics checkpoint dependencies",
-                },
-                debt: None,
-                cleanup_failure: None,
-                utilization: Utilization::default(),
-            })
-        };
-        let mut state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        state.active = false;
-        match built {
-            Ok(bundle) => {
-                state.phase = CheckpointPhase::LocalReady;
-                state.utilization = bundle.report.utilization.clone();
-                state
-                    .completion
-                    .send_replace(Some(Ok(bundle.report.clone())));
-                state.analytics_bundle = Some(bundle);
-            }
-            Err(failure) => {
-                state.phase = CheckpointPhase::Idle;
-                state.failure = Some(failure.error.clone());
-                state.debt = failure.debt;
-                state.cleanup_failure = failure.cleanup_failure;
-                state.completion.send_replace(Some(Err(failure.error)));
-            }
-        }
-        table.checkpoint_idle.send_replace(true);
-        return;
+    let backend = table
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .analytics_backend
+        .clone();
+    let directory = checkpoint::build::Directory::reserved(
+        std::path::PathBuf::from(&config.directory).join(crate::common::identity::fresh_id()),
+        permit,
+    );
+    #[cfg(test)]
+    {
+        let hooks = table.clone();
+        tokio::task::spawn_blocking(move || hooks.checkpoint_hooks.before_build())
+            .await
+            .expect("checkpoint test hook");
     }
-    let built = tokio::task::spawn_blocking(move || {
-        let _cpu = cpu;
-        #[cfg(test)]
-        hooks.checkpoint_hooks.before_build();
-        checkpoint::build(input, config, permit)
-    })
-    .await;
+    drop(cpu);
+    let built = backend.build(input, directory, config).await;
     let mut state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
     state.active = false;
     match built {
-        Ok(Ok(bundle)) => {
+        Ok(bundle) => {
             state.phase = CheckpointPhase::LocalReady;
             state.utilization = bundle.report.utilization.clone();
             state
                 .completion
                 .send_replace(Some(Ok(bundle.report.clone())));
-            state.bundle = Some(bundle);
+            state.analytics_bundle = Some(bundle);
         }
-        Ok(Err(failure)) => {
+        Err(failure) => {
             state.phase = CheckpointPhase::Idle;
             state.utilization = failure.utilization;
             state.failure = Some(failure.error.clone());
             state.debt = failure.debt;
             state.cleanup_failure = failure.cleanup_failure;
             state.completion.send_replace(Some(Err(failure.error)));
-        }
-        Err(e) => {
-            let error = checkpoint::worker_error(format!("checkpoint worker lost: {e}"));
-            state.phase = CheckpointPhase::Idle;
-            state.failure = Some(error.clone());
-            state.completion.send_replace(Some(Err(error)));
-            table.service.mark_failed();
         }
     }
     table.checkpoint_idle.send_replace(true);
@@ -576,12 +516,7 @@ pub(super) fn take_cleanup(table: &Table, state: &mut State) -> Cleanup {
     let (analytics_directory, proposal) =
         analytics.map_or((None, None), |b| (Some(b.directory), Some(b.proposal)));
     Cleanup {
-        directory: state
-            .bundle
-            .take()
-            .map(|b| b.directory)
-            .or(analytics_directory)
-            .or_else(|| state.debt.take()),
+        directory: analytics_directory.or_else(|| state.debt.take()),
         proposal,
         compacting,
     }
@@ -612,11 +547,7 @@ pub(super) async fn finish_cleanup(
     let recaptured = if compacting || recapture {
         let publication = table.publication.lock().map_err(|_| super::failed())?;
         let view = publication.index.view.clone();
-        let records =
-            publication
-                .runs
-                .pin(view.identity().clone(), view.checkpoint(), view.queryable())?;
-        Some(checkpoint::build::Input { view, records })
+        Some(checkpoint::build::Input { view })
     } else {
         None
     };

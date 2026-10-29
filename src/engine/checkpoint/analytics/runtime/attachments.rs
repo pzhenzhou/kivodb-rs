@@ -7,7 +7,7 @@ use super::{
 };
 use crate::api::EngineError;
 use crate::catalog::persistence;
-use crate::checkpoint::analytics::{format_error, schedule_error};
+use crate::checkpoint::analytics::format_error;
 use crate::checkpoint::{bound, corrupt};
 use crate::index::base::DirectorySnapshot;
 use crate::storage::analytics;
@@ -16,8 +16,7 @@ use crate::storage::analytics::page::LeafValue;
 use crate::storage::analytics::records::{OriginalResult, RevisionRecord};
 use crate::storage::analytics::tree::Mutation;
 use crate::storage::analytics::{
-    DirectoryKind, FileState, ObjectKind, ObjectRef, SelectionMode, SelectionRoot, read,
-    references, row_selection,
+    FileState, ObjectKind, ObjectRef, SelectionMode, SelectionRoot, references, row_selection,
 };
 
 impl<S: DataObjects + 'static> Ready<S> {
@@ -103,51 +102,14 @@ impl<S: DataObjects + 'static> Ready<S> {
     /// all old spans in bounded chunks. Directory packs are never candidates.
     pub(super) async fn retire_selection(
         &self,
-        state: &FreezeState,
+        _state: &FreezeState,
         file: &FileState,
-        numbers: Option<&[u64]>,
+        _numbers: Option<&[u64]>,
         retired: &mut RetirementCandidates,
     ) -> Result<(), EngineError> {
         if let SelectionMode::Flat(object) = file.deleted().mode() {
             retired.push(self.writer.as_ref(), object)?;
             return Ok(());
-        }
-        let SelectionMode::Paged(root) = file.deleted().mode() else {
-            return Ok(());
-        };
-        let mut tree = self.tree(DirectoryKind::Selection, Some(root.clone()))?;
-        tree.work_limit = state.page_work.clone();
-        let count = numbers.map_or(file.data().row_count().div_ceil(65536), |n| n.len() as u64);
-        for start in (0..count).step_by(64) {
-            let keys: Vec<_> = (start..(start + 64).min(count))
-                .map(|index| {
-                    numbers
-                        .map_or(index, |n| n[index as usize])
-                        .to_be_bytes()
-                        .to_vec()
-                })
-                .collect();
-            let values = self
-                .scheduler
-                .lookup(
-                    &tree,
-                    &keys,
-                    state
-                        .deadline
-                        .ok_or_else(|| corrupt("missing retirement deadline"))?,
-                    &read::ReadCancellation::default(),
-                )
-                .await
-                .map_err(schedule_error)?;
-            for value in values {
-                match value {
-                    Some(LeafValue::Selection { page, .. }) => {
-                        retired.push(self.writer.as_ref(), &page)?
-                    }
-                    None => {}
-                    _ => return Err(corrupt("retired selection value")),
-                }
-            }
         }
         Ok(())
     }
@@ -264,7 +226,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 }
                 pages
             }
-            SelectionMode::All | SelectionMode::Paged(_) => {
+            SelectionMode::All => {
                 return Err(corrupt("unexpected selection format"));
             }
         };

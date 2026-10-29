@@ -4,64 +4,9 @@ use super::*;
 use crate::common::config::AnalyticsFormatLimits;
 use crate::object_store;
 #[test]
-fn typed_directories_roundtrip_and_pk_table_is_deduplicated() {
+fn protocol_directories_roundtrip_and_prefix_bounds_match() {
     let caps = AnalyticsFormatLimits::correctness_profile().directory_page;
-    let f = file();
     let cases = vec![
-        (
-            DirectoryKind::Primary,
-            vec![
-                LeafEntry {
-                    key: vec![1],
-                    value: LeafValue::Primary(PrimaryValue {
-                        revision: 1,
-                        mutation_ordinal: 0,
-                        location: (FileKey::from_file(&f.clone()), 0),
-                    }),
-                },
-                LeafEntry {
-                    key: vec![2],
-                    value: LeafValue::Primary(PrimaryValue {
-                        revision: 2,
-                        mutation_ordinal: 1,
-                        location: (FileKey::from_file(&f.clone()), 99),
-                    }),
-                },
-                LeafEntry {
-                    key: vec![3],
-                    value: LeafValue::Primary(PrimaryValue {
-                        revision: 3,
-                        mutation_ordinal: 0,
-                        location: (FileKey::from_file(&file()), 0),
-                    }),
-                },
-            ],
-        ),
-        (
-            DirectoryKind::File,
-            vec![LeafEntry {
-                key: file_key(&f),
-                value: LeafValue::File(
-                    FileState::new(
-                        "t",
-                        "h",
-                        f,
-                        Arc::new(
-                            SelectionRoot::new(
-                                "t".into(),
-                                "h".into(),
-                                "f".into(),
-                                100,
-                                0,
-                                SelectionMode::None,
-                            )
-                            .unwrap(),
-                        ),
-                    )
-                    .unwrap(),
-                ),
-            }],
-        ),
         (
             DirectoryKind::Operation,
             vec![LeafEntry {
@@ -91,31 +36,10 @@ fn typed_directories_roundtrip_and_pk_table_is_deduplicated() {
                 })
                 .collect(),
         ),
-        (
-            DirectoryKind::Selection,
-            vec![LeafEntry {
-                key: 0u64.to_be_bytes().to_vec(),
-                value: LeafValue::Selection {
-                    page: object(ObjectKind::Selection),
-                    span_start: 0,
-                    span_end: 65536,
-                    cardinality: 23,
-                },
-            }],
-        ),
     ];
     for (kind, rows) in cases {
         let page = Page::new(binding(kind, 0), Entries::Leaf(rows), 256, caps).unwrap();
-        if kind == DirectoryKind::Primary {
-            assert_eq!(page.shape().file_keys, 1);
-        }
-        // Object strings are sized by their actual length (4,096 here).
-        let objects = if kind == DirectoryKind::Primary {
-            0
-        } else {
-            4096
-        };
-        assert_eq!(page.shape().object_bytes, objects);
+        assert_eq!(page.shape().object_bytes, 4096);
         // Builders size and summarize prefixes incrementally; each prefix must
         // match a page constructed and validated from the same entries.
         let Entries::Leaf(entries) = page.entries() else {
@@ -144,54 +68,16 @@ fn typed_directories_roundtrip_and_pk_table_is_deduplicated() {
 fn key_alignment_maximum_and_four_child_pages() {
     let limits = AnalyticsFormatLimits::correctness_profile();
     let cap = derive_schema_limits(&limits).unwrap().max_key_bytes;
-    let maximal_file = Arc::new(
-        DataFileRef::new(
-            "f".repeat(IDENTITY_CAP),
-            object(ObjectKind::Data),
-            100,
-            [2; 32],
-            1,
-            [7; 32],
-            vec![1; cap],
-            vec![2; cap],
-            object(ObjectKind::Integrity),
-            object(ObjectKind::FileMetadata),
-            cap,
-        )
-        .unwrap(),
-    );
-    let deleted = Arc::new(
-        SelectionRoot::new(
-            "t".into(),
-            "h".into(),
-            maximal_file.file_id().into(),
-            100,
-            0,
-            SelectionMode::None,
-        )
-        .unwrap(),
-    );
-    let file_page = Page::new(
-        binding(DirectoryKind::File, 0),
-        Entries::Leaf(vec![LeafEntry {
-            key: file_key(&maximal_file),
-            value: LeafValue::File(FileState::new("t", "h", maximal_file, deleted).unwrap()),
-        }]),
-        cap,
-        limits.directory_page,
-    )
-    .unwrap();
-    roundtrip(&file_page, cap);
-    for width in [1, 7, 8, 63, 64, 65, 255, 256, cap] {
+    for width in [1, 7, 8, 63, 64, 65, 255, 256] {
         let page = Page::new(
-            binding(DirectoryKind::Primary, 0),
+            binding(DirectoryKind::Operation, 0),
             Entries::Leaf(vec![LeafEntry {
                 key: vec![1; width],
-                value: LeafValue::Primary(PrimaryValue {
+                value: LeafValue::Operation {
+                    segment: object(ObjectKind::Results),
+                    record_index: 0,
                     revision: u64::MAX,
-                    mutation_ordinal: u64::MAX,
-                    location: (FileKey::from_file(&file()), 99),
-                }),
+                },
             }]),
             cap,
             limits.directory_page,
@@ -199,7 +85,7 @@ fn key_alignment_maximum_and_four_child_pages() {
         .unwrap();
         roundtrip(&page, cap);
         let schema =
-            schema_identity(&page_schema(&binding(DirectoryKind::Primary, 0)).unwrap()).unwrap();
+            schema_identity(&page_schema(&binding(DirectoryKind::Operation, 0)).unwrap()).unwrap();
         let children = (0..4)
             .map(|i| {
                 let pack = Arc::new(
@@ -233,7 +119,7 @@ fn key_alignment_maximum_and_four_child_pages() {
             .collect();
         roundtrip(
             &Page::new(
-                binding(DirectoryKind::Primary, 1),
+                binding(DirectoryKind::Operation, 1),
                 Entries::Internal(children),
                 cap,
                 limits.directory_page,
@@ -248,13 +134,13 @@ fn malformed_semantics_identity_and_limits_fail() {
     let caps = AnalyticsFormatLimits::correctness_profile().directory_page;
     let row = LeafEntry {
         key: vec![1],
-        value: LeafValue::Primary(PrimaryValue {
+        value: LeafValue::Operation {
+            segment: object(ObjectKind::Results),
+            record_index: 0,
             revision: 1,
-            mutation_ordinal: 0,
-            location: (FileKey::from_file(&file()), 0),
-        }),
+        },
     };
-    let bind = binding(DirectoryKind::Primary, 0);
+    let bind = binding(DirectoryKind::Operation, 0);
     assert!(
         Page::new(
             bind.clone(),
@@ -326,16 +212,16 @@ fn malformed_semantics_identity_and_limits_fail() {
         .is_err()
     );
     let bad = LeafEntry {
-        key: vec![1],
-        value: LeafValue::Primary(PrimaryValue {
+        key: vec![1; 257],
+        value: LeafValue::Operation {
+            segment: object(ObjectKind::Results),
+            record_index: 0,
             revision: 1,
-            mutation_ordinal: 0,
-            location: (FileKey::new(vec![1; 257], "f".into()).unwrap(), 100),
-        }),
+        },
     };
     assert!(
         Page::new(
-            binding(DirectoryKind::Primary, 0),
+            binding(DirectoryKind::Operation, 0),
             Entries::Leaf(vec![bad]),
             256,
             caps
@@ -345,95 +231,16 @@ fn malformed_semantics_identity_and_limits_fail() {
 }
 
 #[test]
-fn pk_wire_rejects_duplicate_keys_bad_indices_null_locations_and_legacy_kind() {
-    use arrow_schema::{DataType, Field, Schema};
-    let caps = AnalyticsFormatLimits::correctness_profile().directory_page;
-    let bind = binding(DirectoryKind::Primary, 0);
-    let page = Page::new(
-        bind.clone(),
-        Entries::Leaf(vec![LeafEntry {
-            key: vec![1],
-            value: LeafValue::Primary(PrimaryValue {
-                revision: 1,
-                mutation_ordinal: 0,
-                location: (FileKey::from_file(&file()), u64::MAX),
-            }),
-        }]),
-        256,
-        caps,
-    )
-    .unwrap();
-    // Ordinal validation requires FileState and belongs to the same-manifest reader.
-    roundtrip(&page, 256);
-    let schema = page_schema(&bind).unwrap();
-    assert_eq!(schema.fields().len(), 4);
-    assert_eq!(schema.field(3).name(), "file_keys");
-    assert!(!schema.field(2).is_nullable());
-    for case in 0..4 {
-        let mut rows = page.cells().unwrap();
-        let mut shape = page.shape();
-        let mut wire_schema = schema.clone();
-        match case {
-            0 => {
-                let Cell::List(keys) = &mut rows[0][3] else {
-                    panic!()
-                };
-                keys.push(keys[0].clone());
-                shape.file_keys += 1;
-            }
-            1 => rows[0][2] = Cell::Fields(vec![Cell::U(1), Cell::U(0)]),
-            2 => {
-                rows[0][2] = Cell::Null;
-                let mut fields = schema.fields().to_vec();
-                fields[2] = Arc::new(fields[2].as_ref().clone().with_nullable(true));
-                wire_schema =
-                    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
-            }
-            3 => {
-                rows[0].insert(2, Cell::U(1));
-                let mut fields = schema.fields().to_vec();
-                fields.insert(2, Arc::new(Field::new("kind", DataType::UInt8, false)));
-                wire_schema =
-                    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
-            }
-            _ => unreachable!(),
-        }
-        let columns = wire_schema
-            .fields()
-            .iter()
-            .enumerate()
-            .map(|(i, f)| arrays::array(f, &[rows[0][i].clone()]).unwrap())
-            .collect();
-        let bytes = encode_batch(&RecordBatch::try_new(wire_schema, columns).unwrap()).unwrap();
-        assert!(
-            Page::decode(
-                &bytes,
-                object_store::digest(&bytes),
-                schema_identity(&schema).unwrap(),
-                bind.clone(),
-                PageExpectation {
-                    rows: shape.rows,
-                    decoded_bytes: u64::MAX,
-                },
-                256,
-                caps
-            )
-            .is_err(),
-            "case {case}"
-        );
-    }
-}
-#[test]
 fn verified_pages_check_order_eagerly_and_entries_lazily() {
     let caps = AnalyticsFormatLimits::correctness_profile().directory_page;
-    let bind = binding(DirectoryKind::Primary, 0);
+    let bind = binding(DirectoryKind::Operation, 0);
     let row = |key: u8| LeafEntry {
         key: vec![key],
-        value: LeafValue::Primary(PrimaryValue {
+        value: LeafValue::Operation {
+            segment: object(ObjectKind::Results),
+            record_index: 0,
             revision: 1,
-            mutation_ordinal: 0,
-            location: (FileKey::from_file(&file()), u64::from(key)),
-        }),
+        },
     };
     let page = Page::new(
         bind.clone(),
@@ -501,7 +308,7 @@ fn verified_pages_check_order_eagerly_and_entries_lazily() {
     // A semantically invalid entry is an error wherever it is read: a lookup
     // that hits it and full materialization. Other rows stay readable.
     let mut rows = page.cells().unwrap();
-    rows[1][1] = Cell::Fields(vec![Cell::U(0), Cell::U(0)]);
+    rows[1][3] = Cell::U(0);
     let lazy = verify(encode(&rows)).unwrap();
     assert_eq!(lazy.find(&[1]).unwrap(), Some(row(1).value));
     assert_eq!(lazy.find(&[4]).unwrap(), None);
@@ -518,4 +325,4 @@ fn verified_pages_check_order_eagerly_and_entries_lazily() {
 mod gc;
 
 mod fixtures;
-use fixtures::{binding, expect, file, object, roundtrip};
+use fixtures::{binding, expect, object, roundtrip};

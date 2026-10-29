@@ -40,7 +40,7 @@ pub struct ValueSpec {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TableSpec {
-    /// Explicit analytics history selection. None retains the current format.
+    /// Optional physical settings. Omission selects the default analytics format.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub analytics: Option<AnalyticsSpec>,
     pub name: String,
@@ -122,8 +122,13 @@ impl TableSpec {
         identity: LogIdentity,
         limits: &SchemaLimits,
     ) -> Result<TableDef, SchemaError> {
+        let analytics = self.analytics.clone().unwrap_or(AnalyticsSpec {
+            layout: super::PhysicalLayoutSpec::default(),
+            limits: crate::common::config::AnalyticsFormatLimits::correctness_profile(),
+        });
+        self.analytics = Some(analytics.clone());
         let mut effective = limits.clone();
-        if let Some(analytics) = &self.analytics {
+        {
             effective.max_key_bytes = effective
                 .max_key_bytes
                 .min(TableDef::analytics_schema_limits(&analytics.limits)?.max_key_bytes);
@@ -263,12 +268,8 @@ impl TableSpec {
             },
             limits,
         )?;
-        if let Some(analytics) = self.analytics {
-            let layout = analytics.layout.compile(&table)?;
-            table.bind_analytics_format(layout, analytics.limits)
-        } else {
-            Ok(table)
-        }
+        let layout = analytics.layout.compile(&table)?;
+        table.bind_analytics_format(layout, analytics.limits)
     }
 }
 
@@ -426,7 +427,7 @@ mod tests {
             type_name: "utf8".into(),
             ..ColumnSpec::default()
         };
-        for _ in 0..46 {
+        for _ in 0..usize::from(crate::common::config::MAX_ANALYTICS_DATA_DEPTH - 2) {
             nested = ColumnSpec {
                 type_name: "struct".into(),
                 fields: BTreeMap::from([("child".into(), nested)]),
@@ -435,9 +436,20 @@ mod tests {
         }
         let mut input = spec();
         input.value.fields = BTreeMap::from([("root".into(), nested)]);
-        let definition = input.compile(identity(), &limits).unwrap();
+        let definition = input.clone().compile(identity(), &limits).unwrap();
         let bytes = definition.encode(&limits).unwrap();
         assert_eq!(TableDef::decode(&bytes, &limits).unwrap(), definition);
+        let mut too_deep = input;
+        let child = too_deep.value.fields.remove("root").unwrap();
+        too_deep.value.fields.insert(
+            "root".into(),
+            ColumnSpec {
+                type_name: "struct".into(),
+                fields: BTreeMap::from([("child".into(), child)]),
+                ..ColumnSpec::default()
+            },
+        );
+        assert!(too_deep.compile(identity(), &limits).is_err());
     }
 
     #[test]

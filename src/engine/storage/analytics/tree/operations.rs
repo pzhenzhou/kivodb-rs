@@ -13,8 +13,8 @@ use crate::gc::Output;
 use crate::resources::WorkLimit;
 use crate::storage::analytics::page::{LeafEntry, LeafValue, VerifiedPage};
 use crate::storage::analytics::{
-    DirectoryKind, FormatError, IDENTITY_CAP, PageRef, PageSchema, ReferenceBound, SubtreeSummary,
-    derive_schema_limits, page, page_schema, schema_identity,
+    FormatError, PageRef, PageSchema, ReferenceBound, SubtreeSummary, derive_schema_limits, page,
+    page_schema, schema_identity,
 };
 
 /// An immutable tree snapshot. Every update returns a new snapshot in a
@@ -375,15 +375,7 @@ impl Tree {
         let mut leaf = self.binding.clone();
         leaf.level = 0;
         for mutation in mutations {
-            if mutation.key.is_empty()
-                || mutation.key.len()
-                    > self.key_cap
-                        + if self.binding.directory == DirectoryKind::File {
-                            IDENTITY_CAP
-                        } else {
-                            0
-                        }
-            {
+            if mutation.key.is_empty() || mutation.key.len() > self.key_cap {
                 return Err(FormatError::ResourceExhausted("mutation key").into());
             }
             // New values are validated once here; sizing does not revalidate.

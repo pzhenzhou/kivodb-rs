@@ -10,11 +10,8 @@ use super::FormatError;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum DirectoryKind {
-    Primary = 1,
-    File = 2,
     Operation = 3,
     Revision = 4,
-    Selection = 5,
     /// Durable GC work; this schema does not change analytics leaves.
     GcWork = 6,
     /// Durable retirement-source progress.
@@ -119,10 +116,6 @@ pub(super) fn selection_root() -> D {
         f("flat", object(), true),
     ])
 }
-fn stamp() -> D {
-    structure(vec![u("revision"), u("mutation_ordinal")])
-}
-
 pub fn page_schema(binding: &PageSchema) -> Result<SchemaRef, FormatError> {
     if binding.table.is_empty()
         || binding.history.is_empty()
@@ -142,28 +135,6 @@ pub fn page_schema(binding: &PageSchema) -> Result<SchemaRef, FormatError> {
             DirectoryKind::GcGraph => super::page::gc_graph::fields(),
             DirectoryKind::GcGraphJob => super::page::gc_graph_job::fields(),
             DirectoryKind::GcSweep => super::page::gc_sweep::fields(),
-            DirectoryKind::Primary => vec![
-                f("stamp", stamp(), false),
-                f(
-                    "location",
-                    structure(vec![f("file_key", D::UInt32, false), u("ordinal")]),
-                    false,
-                ),
-                // Exactly the first row holds the complete page-local table;
-                // subsequent rows are null. This is not an IPC dictionary.
-                f(
-                    "file_keys",
-                    list(structure(vec![
-                        f("cluster_min", D::Binary, false),
-                        f("file_id", D::Utf8, false),
-                    ])),
-                    true,
-                ),
-            ],
-            DirectoryKind::File => vec![
-                f("data_file", data_file(), false),
-                f("deleted", selection_root(), false),
-            ],
             DirectoryKind::Operation => vec![
                 f("segment", object(), false),
                 u("record_index"),
@@ -174,12 +145,6 @@ pub fn page_schema(binding: &PageSchema) -> Result<SchemaRef, FormatError> {
                 u("record_index"),
                 f("record_kind", D::UInt8, false),
                 hash("schema"),
-            ],
-            DirectoryKind::Selection => vec![
-                f("page", object(), false),
-                u("span_start"),
-                u("span_end"),
-                u("cardinality"),
             ],
         });
         fields

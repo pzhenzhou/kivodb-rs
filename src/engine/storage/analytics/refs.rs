@@ -233,11 +233,6 @@ impl PackRef {
 pub enum SubtreeSummary {
     Count(u64),
     Revisions(super::Coverage),
-    Files {
-        count: u64,
-        cluster_min: Vec<u8>,
-        cluster_max: Vec<u8>,
-    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -270,13 +265,6 @@ impl PageRef {
             }
             SubtreeSummary::Revisions(coverage) if coverage.fields()[2] < entries => {
                 return Err(FormatError::Corruption("page revision coverage"));
-            }
-            SubtreeSummary::Files {
-                count,
-                cluster_min,
-                cluster_max,
-            } if *count < entries || cluster_min.is_empty() || cluster_min > cluster_max => {
-                return Err(FormatError::Corruption("page file summary"));
             }
             _ => {}
         }
@@ -448,7 +436,6 @@ pub struct SelectionRoot {
 pub enum SelectionMode {
     All,
     None,
-    Paged(Arc<PageRef>),
     Flat(Arc<ObjectRef>),
 }
 impl SelectionRoot {
@@ -468,7 +455,6 @@ impl SelectionRoot {
             || match &mode {
                 SelectionMode::All => cardinality != rows,
                 SelectionMode::None => cardinality != 0,
-                SelectionMode::Paged(_) => cardinality == 0 || cardinality == rows,
                 SelectionMode::Flat(object) => {
                     cardinality == 0
                         || cardinality == rows
@@ -548,7 +534,7 @@ mod tests {
             .unwrap(),
         );
         let footer = ByteRange::new(3072, 1014, 4096).unwrap();
-        let pack = Arc::new(PackRef::new(object, footer, [2; 32]).unwrap());
+        let pack = Arc::new(PackRef::new(object.clone(), footer, [2; 32]).unwrap());
         let page = PageRef::new(
             pack.clone(),
             ByteRange::new(64, 1024, 4096).unwrap(),
@@ -611,7 +597,7 @@ mod tests {
                 "f".into(),
                 100,
                 0,
-                SelectionMode::Paged(Arc::new(page))
+                SelectionMode::Flat(object.clone())
             )
             .is_err()
         );
@@ -690,11 +676,6 @@ mod domain_tests {
         for summary in [
             SubtreeSummary::Count(0),
             SubtreeSummary::Revisions(super::super::Coverage::default()),
-            SubtreeSummary::Files {
-                count: 4,
-                cluster_min: vec![2],
-                cluster_max: vec![1],
-            },
         ] {
             assert!(
                 PageRef::new(

@@ -1846,7 +1846,6 @@ dependencies = [
  "protobuf-codegen-pure",
  "quick-xml",
  "raft-engine",
- "roaring",
  "serde",
  "serde_json",
  "sha2",

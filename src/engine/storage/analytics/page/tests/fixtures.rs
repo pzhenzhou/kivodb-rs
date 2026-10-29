@@ -22,24 +22,6 @@ pub(super) fn object(kind: ObjectKind) -> Arc<ObjectRef> {
         .unwrap(),
     )
 }
-pub(super) fn file() -> Arc<DataFileRef> {
-    Arc::new(
-        DataFileRef::new(
-            "f".into(),
-            object(ObjectKind::Data),
-            100,
-            [2; 32],
-            1,
-            [7; 32],
-            vec![0],
-            vec![255],
-            object(ObjectKind::Integrity),
-            object(ObjectKind::FileMetadata),
-            100,
-        )
-        .unwrap(),
-    )
-}
 /// What a parent reference records about this frozen page.
 pub(super) fn expect(f: &FrozenPage) -> PageExpectation {
     PageExpectation {

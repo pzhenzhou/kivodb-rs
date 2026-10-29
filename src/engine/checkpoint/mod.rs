@@ -2,11 +2,6 @@
 pub(crate) mod analytics;
 pub(crate) mod build;
 pub mod compaction;
-mod format;
-mod physical;
-pub use build::validate;
-pub(crate) use build::{Bundle, build};
-pub use format::{Artifact, ArtifactKind, KeyRange, Manifest, ResultRecord, ResultSegment};
 
 use crate::api::EngineError;
 pub(crate) fn corrupt(e: impl std::fmt::Display) -> EngineError {
@@ -60,14 +55,6 @@ pub struct LocalReady {
     pub utilization: Utilization,
     pub compaction: Option<compaction::plan::Evidence>,
 }
-
-#[cfg(test)]
-mod tests;
-
-mod resident;
-pub(crate) use build::read as read_local;
-pub(crate) use resident::load_resident;
-pub use resident::{BaseState, FileRow};
 
 /// A bounded codec refusal is capacity exhaustion, not corrupt input.
 pub(crate) fn key_error(error: crate::index::KeyError) -> EngineError {

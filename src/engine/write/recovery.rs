@@ -159,7 +159,6 @@ impl WriteTable {
             return Err(crate::checkpoint::corrupt("recovered root capture"));
         }
         for (name, root) in [
-            ("primary", &snapshot.primary),
             ("operations", &snapshot.operations),
             ("revisions", &snapshot.revisions),
         ] {

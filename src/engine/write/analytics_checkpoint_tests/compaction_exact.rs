@@ -1,12 +1,10 @@
 //! Process restart at the confirmed-remote/local-install boundary.
-use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use arrow_schema::{DataType, Field, Schema};
 use futures_util::future::BoxFuture;
 use tokio::time::Instant;
 
@@ -78,27 +76,20 @@ fn page(value: &serde_json::Value) -> Option<Arc<PageRef>> {
     ))
 }
 
-struct RemoteRoots(Arc<Reader<Memory>>);
-impl RecoverySource for RemoteRoots {
+pub(super) struct RemoteRoots<S = Memory>(pub(super) Arc<Reader<S>>);
+impl<S: crate::catalog::MetadataObjects + 'static> RecoverySource for RemoteRoots<S> {
     fn load(&self, request: RecoveryRequest) -> BoxFuture<'_, Result<RecoveryRoots, EngineError>> {
         Box::pin(async move {
             let value: serde_json::Value =
                 serde_json::from_slice(request.bytes.as_slice()).unwrap();
-            let id = self.0.definition.fields()[0].id;
-            let statistics = Arc::new(Schema::new_with_metadata(
-                vec![
-                    Field::new(format!("min_{id}"), DataType::Int64, true),
-                    Field::new(format!("max_{id}"), DataType::Int64, true),
-                    Field::new(format!("nulls_{id}"), DataType::UInt64, false),
-                ],
-                HashMap::from([("kivodb.format".into(), "analytics-statistics/2".into())]),
-            ));
+            let statistics =
+                crate::checkpoint::analytics::metadata::statistics_schema(&request.schema);
             let identity = request.schema.identity().clone();
             let layout = zonemap::Layout::new(
                 &identity.table_id,
                 &identity.history_epoch,
                 statistics,
-                Vec::new(),
+                self.0.format.layout().bloom_keys().to_vec(),
             )
             .unwrap();
             let (files, _) = zonemap::load(
@@ -127,7 +118,6 @@ impl RecoverySource for RemoteRoots {
                 )),
                 generation: request.generation,
                 checkpoint: request.checkpoint,
-                primary: page(&value["primary"]),
                 operations: page(&value["operations"]),
                 revisions: page(&value["revisions"]),
                 exact: None,

@@ -112,13 +112,7 @@ fn maximum_references_and_four_children_fit_derived_tuple_limit() {
     let limits = AnalyticsFormatLimits::correctness_profile();
     let derived = derive_schema_limits(&limits).unwrap();
     assert!(derived.max_key_bytes < SchemaLimits::default().max_key_bytes);
-    for directory in [
-        DirectoryKind::Primary,
-        DirectoryKind::File,
-        DirectoryKind::Operation,
-        DirectoryKind::Revision,
-        DirectoryKind::Selection,
-    ] {
+    for directory in [DirectoryKind::Operation, DirectoryKind::Revision] {
         for (level, rows, refs) in [(0, 1, 1), (1, 2, 0), (1, 4, 0)] {
             let schema = page_schema(&binding(directory, level)).unwrap();
             let shape = PageShape {
@@ -250,7 +244,7 @@ fn frozen_pack_authenticates_footer_and_single_page_without_reading_others() {
 #[test]
 fn ipc_alignment_and_bound_overflow_are_checked() {
     for width in [0, 1, 7, 8, 63, 64, 65, 255, 256, 4096] {
-        let schema = page_schema(&binding(DirectoryKind::Primary, 0)).unwrap();
+        let schema = page_schema(&binding(DirectoryKind::Operation, 0)).unwrap();
         let shape = PageShape {
             rows: 1,
             file_keys: 1,
@@ -287,7 +281,7 @@ fn ipc_alignment_and_bound_overflow_are_checked() {
 #[test]
 fn actual_pack_sections_fit_independently_reserved_caps() {
     let limits = AnalyticsFormatLimits::correctness_profile();
-    let schema = page_schema(&binding(DirectoryKind::Primary, 1)).unwrap();
+    let schema = page_schema(&binding(DirectoryKind::Operation, 1)).unwrap();
     let shape = PageShape {
         rows: 4,
         file_keys: 0,

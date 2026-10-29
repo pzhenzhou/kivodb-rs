@@ -6,7 +6,7 @@ use crate::catalog::PhysicalLayoutSpec;
 use crate::checkpoint::compaction::Readers;
 use crate::common::config::AnalyticsFormatLimits;
 use crate::object_store::{ObjectIdentity, ObjectVersion};
-use crate::storage::analytics::{DirectoryKind, FileState, ObjectRef, SelectionMode};
+use crate::storage::analytics::{FileState, ObjectRef, SelectionMode};
 
 pub(super) async fn retired_manifest(
     table: &WriteTable,
@@ -32,30 +32,13 @@ pub(super) fn retirement_identity(reference: &ObjectRef) -> ObjectIdentity {
 }
 
 pub(super) async fn retirement_selection(
-    reader: &Reader<Memory>,
+    _reader: &Reader<Memory>,
     file: &FileState,
 ) -> Vec<ObjectIdentity> {
     if let SelectionMode::Flat(object) = file.deleted().mode() {
         return vec![retirement_identity(object)];
     }
-    let SelectionMode::Paged(root) = file.deleted().mode() else {
-        return Vec::new();
-    };
-    let mut objects = Vec::new();
-    for number in 0..file.data().row_count().div_ceil(65536) {
-        if let Some(LeafValue::Selection { page, .. }) = reader
-            .lookup(
-                DirectoryKind::Selection,
-                Some(root.clone()),
-                &number.to_be_bytes(),
-            )
-            .await
-            .unwrap()
-        {
-            objects.push(retirement_identity(&page));
-        }
-    }
-    objects
+    Vec::new()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -97,7 +80,7 @@ async fn analytics_checkpoint_retired_objects_follow_flush_and_compaction() {
     assert_eq!(
         retired_manifest(&table, &reader).await,
         expected,
-        "All must retire the old paged selection"
+        "All must retire the old flat selection"
     );
     let snapshot = table.read_view().unwrap().directories().unwrap().clone();
     let before = fixture_files(&reader, snapshot.clone()).await;

@@ -1,11 +1,11 @@
 //! Write-side key encoding and index construction. Query execution is separate.
 
 mod keys;
-mod postings;
+mod live;
 
 pub(crate) use keys::scalar_value;
 pub use keys::{BoundKeys, EncodedKey, KeyCodec, KeyError, PrimaryRow, RowKeys};
-pub use postings::{PostingDirectory, PostingDomain, PostingError, PostingPage};
+pub use live::LivePage;
 
 #[cfg(test)]
 mod tests;

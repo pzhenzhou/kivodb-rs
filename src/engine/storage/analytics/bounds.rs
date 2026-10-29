@@ -110,37 +110,32 @@ fn field_bound(
     }
 }
 
-/// Derive one tuple cap that fits a PK leaf with a file key, a file leaf,
-/// and a four-child internal page. This also covers a two-child root. Complete
-/// cluster tuples and logical PKs both use this limit; no overflow keys exist.
+/// Preserve the history-bound tuple admission envelope after data trees retire.
+/// The envelope is a sizing model only. No page encoder accepts these layouts.
+/// Changing this bound requires a separate format/admission decision.
 pub fn derive_schema_limits(limits: &AnalyticsFormatLimits) -> Result<SchemaLimits, FormatError> {
     limits
         .validate()
         .map_err(|_| FormatError::ResourceExhausted("format limits"))?;
     let mut pages = Vec::new();
-    for (directory, level, rows, refs) in [
-        (DirectoryKind::Primary, 0, 1, 1),
-        (DirectoryKind::File, 0, 1, 0),
-        (DirectoryKind::Primary, 1, 4, 0),
-        (DirectoryKind::File, 1, 4, 0),
+    for (file, level, rows, refs) in [
+        (false, 0, 1, 1),
+        (true, 0, 1, 0),
+        (false, 1, 4, 0),
+        (true, 1, 4, 0),
     ] {
         let binding = PageSchema {
-            directory,
+            directory: DirectoryKind::Operation,
             level,
             table: "t".into(),
             history: "h".into(),
             comparator: [0; 32],
         };
-        let schema = page_schema(&binding)?;
+        let schema = tuple_envelope(&binding, file)?;
         let shape = PageShape {
             rows,
             file_keys: refs,
-            key_bytes: 64
-                + if directory == DirectoryKind::File {
-                    super::IDENTITY_CAP as u64
-                } else {
-                    0
-                },
+            key_bytes: 64 + if file { super::IDENTITY_CAP as u64 } else { 0 },
             // Key caps must hold for any adapter's references.
             object_bytes: super::OBJECT_STRING_CAP as u64,
             selection_items: 0,
@@ -211,4 +206,61 @@ pub(super) fn fixed_width(data_type: &D) -> Option<u64> {
         D::FixedSizeBinary(width) if *width > 0 => Some(*width as u64),
         _ => None,
     }
+}
+
+// These field shapes retain the previous tuple budget without retaining a
+// decoder, encoder, or directory kind for retired data trees.
+fn tuple_envelope(binding: &PageSchema, file: bool) -> Result<std::sync::Arc<Schema>, FormatError> {
+    use std::sync::Arc;
+
+    use super::schema::{data_file, selection_root};
+    fn f(name: &str, ty: D, nullable: bool) -> Field {
+        Field::new(name, ty, nullable)
+    }
+    fn u(name: &str) -> Field {
+        f(name, D::UInt64, false)
+    }
+    fn structure(fields: Vec<Field>) -> D {
+        D::Struct(fields.into())
+    }
+    fn list(ty: D) -> D {
+        D::List(Arc::new(f("item", ty, false)))
+    }
+    fn stamp() -> D {
+        structure(vec![u("revision"), u("mutation_ordinal")])
+    }
+    let base = page_schema(binding)?;
+    if binding.level != 0 {
+        return Ok(base);
+    }
+    let mut fields = vec![f("key", D::Binary, false)];
+    fields.extend(if file {
+        vec![
+            f("data_file", data_file(), false),
+            f("deleted", selection_root(), false),
+        ]
+    } else {
+        vec![
+            f("stamp", stamp(), false),
+            f(
+                "location",
+                structure(vec![f("file_key", D::UInt32, false), u("ordinal")]),
+                false,
+            ),
+            // Exactly the first row holds the complete page-local table;
+            // subsequent rows are null. This is not an IPC dictionary.
+            f(
+                "file_keys",
+                list(structure(vec![
+                    f("cluster_min", D::Binary, false),
+                    f("file_id", D::Utf8, false),
+                ])),
+                true,
+            ),
+        ]
+    });
+    Ok(Arc::new(Schema::new_with_metadata(
+        fields,
+        base.metadata().clone(),
+    )))
 }

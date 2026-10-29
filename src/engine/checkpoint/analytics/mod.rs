@@ -1,6 +1,6 @@
 //! Incremental analytics checkpoint construction on one captured ReadView.
 pub(crate) mod data;
-mod metadata;
+pub(crate) mod metadata;
 mod runtime;
 pub(crate) mod sort;
 pub(crate) use runtime::*;

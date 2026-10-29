@@ -115,7 +115,6 @@ impl MaintenanceLimits {
             .ok_or_else(fail)?;
         let total = indexes
             .checked_add(checkpoints)
-            .and_then(|n| n.checked_add(checkpoint.resident_bytes))
             .and_then(|n| {
                 n.checked_add(
                     write
@@ -241,11 +240,16 @@ mod tests {
         assert_eq!(limits.artifact.max_rows, checkpoint.rows_per_file);
         assert_eq!(
             limits.total_workspace_bytes,
-            write.index_workspace_bytes * 2 + checkpoint.memory_bytes + checkpoint.resident_bytes
+            write.index_workspace_bytes * 2 + checkpoint.memory_bytes
         );
-        let mut no_handoff = checkpoint.clone();
-        no_handoff.resident_bytes = no_handoff.memory_bytes;
-        assert!(MaintenanceLimits::derive(&write, &no_handoff, &dynamic).is_err());
+        let mut legacy_config = checkpoint.clone();
+        legacy_config.resident_bytes = 0;
+        assert_eq!(
+            MaintenanceLimits::derive(&write, &legacy_config, &dynamic)
+                .unwrap()
+                .total_workspace_bytes,
+            limits.total_workspace_bytes
+        );
         write.maintenance_bytes = write.index_workspace_bytes;
         assert!(MaintenanceLimits::derive(&write, &checkpoint, &dynamic).is_err());
     }

@@ -274,6 +274,7 @@ async fn recovered_schema_revision_consumes_coverage_headroom() {
     assert!(
         matches!(t.submit_put(batch(vec![2])), Err(EngineError::ReservationRejected(e)) if e.dimension == "revision coverage")
     );
+    super::publication_tests::bind(&t, &c).await;
     t.await_queryable(data.revision()).await.unwrap();
     let ready = t.request_checkpoint().unwrap().wait().await.unwrap();
     assert_eq!(ready.target.revision, 2);
@@ -369,7 +370,7 @@ async fn node_admission_uses_history_ledger_and_minimum_unit_returns_on_drop() {
     let (_, service, tables) = fixture(&c, &["nodes"]).await;
     let t = &tables[0];
     let owner = t.reserve_index_nodes(&limits, 1).unwrap();
-    assert_eq!(owner.remaining_bytes(), unit);
+    assert_eq!(owner.remaining_bytes().unwrap(), unit);
     assert!(matches!(t.reserve_index_nodes(&limits, 1),
         Err(EngineError::ReservationRejected(e)) if e.dimension == "Q retained"));
     assert_eq!(service.resources.used("Q retained"), unit);

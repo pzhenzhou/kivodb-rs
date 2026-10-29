@@ -260,6 +260,8 @@ pub(super) async fn start_analytics(
         .pending = Some(pending.clone());
     phase(table, CheckpointPhase::Publish);
     hook(table, CheckpointPhase::Publish).await;
+    #[cfg(test)]
+    super::super::recovery_crashpoint("before_cas");
     resolve(table, remote, pending, false, deadline, remaining).await
 }
 #[allow(clippy::too_many_arguments)]
@@ -354,7 +356,6 @@ pub(super) async fn prepare_analytics(
             history_format: previous.history_format.clone(),
             base: Some(manifest),
             directories: Some(snapshot),
-            resident: None,
             epoch: previous.epoch + 1,
             queryable: previous.queryable,
             roots: Arc::new(roots),
@@ -390,7 +391,6 @@ pub(super) async fn prepare_analytics(
             history_format: previous.history_format.clone(),
             base: Some(manifest.clone()),
             directories: Some(snapshot.clone()),
-            resident: None,
             epoch: previous.epoch,
             queryable: through,
             roots: old_roots,
@@ -421,7 +421,6 @@ pub(super) async fn prepare_analytics(
         history_format: previous.history_format.clone(),
         base: Some(manifest),
         directories: Some(snapshot),
-        resident: None,
         epoch: previous.epoch + 1,
         queryable: previous.queryable,
         roots: Arc::new(roots),

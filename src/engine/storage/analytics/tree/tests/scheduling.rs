@@ -75,7 +75,7 @@ async fn scheduler_batches_shared_paths_preserves_model_and_returns_failed_reser
     // An early mutation allocates nodes, then a later cold path requires a page.
     // The failed attempt must restore all precharged capacity for replay.
     let mut reserved = reserve();
-    let before = reserved.remaining_bytes();
+    let before = reserved.remaining_bytes().unwrap();
     let mut partial = PageSet::default();
     for reference in source.stored.references() {
         let page = source.stored.verified(reference).unwrap();
@@ -91,7 +91,7 @@ async fn scheduler_batches_shared_paths_preserves_model_and_returns_failed_reser
         &mut reserved,
     );
     assert!(matches!(failed, Err(BuildError::NeedPages(_))));
-    assert_eq!(reserved.remaining_bytes(), before);
+    assert_eq!(reserved.remaining_bytes().unwrap(), before);
     drop(reserved);
     let scheduler = Scheduler::new(
         ledger.clone(),

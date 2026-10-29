@@ -60,6 +60,7 @@ impl Hooks {
 pub(in crate::write) fn config(dir: &tempfile::TempDir) -> KivoConfig {
     let mut c = KivoConfig::default();
     c.wal.dir = dir.path().join("wal").to_string_lossy().into_owned();
+    c.checkpoint.directory = dir.path().join("checkpoint").to_string_lossy().into_owned();
     c.dynamic.max_input_bytes = 1 << 20;
     c.dynamic.max_output_bytes = 1 << 20;
     c.write.accepted_bytes = 512 << 20;

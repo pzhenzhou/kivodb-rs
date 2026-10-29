@@ -29,7 +29,6 @@ use crate::storage::analytics::file_write::{
     self, ArtifactBytes, DataObjects, EncodedFile, FileWriter,
 };
 use crate::storage::analytics::page::FileKey;
-use crate::storage::analytics::tree::Mismatch;
 use crate::storage::analytics::tree::scheduler::Scheduler;
 use crate::storage::analytics::{FileState, ObjectKind, ObjectRef, PageRef, pack};
 use crate::write::{ReadView, Table, WriteTable};
@@ -115,6 +114,9 @@ struct AttachmentReference {
 }
 
 pub(crate) trait Backend: Send + Sync {
+    fn available(&self) -> bool {
+        true
+    }
     fn compact(
         &self,
         input: Input,
@@ -129,6 +131,42 @@ pub(crate) trait Backend: Send + Sync {
         config: CheckpointConfig,
     ) -> BoxFuture<'_, Result<Bundle, Failure>>;
 }
+/// Missing composition dependencies fail explicitly; there is no legacy fallback.
+pub(crate) struct UnavailableBackend;
+impl Backend for UnavailableBackend {
+    fn available(&self) -> bool {
+        false
+    }
+
+    fn compact(
+        &self,
+        input: Input,
+        directory: Directory,
+        config: CheckpointConfig,
+        _: Option<Readers>,
+    ) -> BoxFuture<'_, Result<Bundle, Failure>> {
+        self.build(input, directory, config)
+    }
+
+    fn build(
+        &self,
+        _: Input,
+        _: Directory,
+        _: CheckpointConfig,
+    ) -> BoxFuture<'_, Result<Bundle, Failure>> {
+        Box::pin(async {
+            Err(Failure {
+                error: EngineError::Unsupported {
+                    operation: "analytics checkpoint dependencies",
+                },
+                debt: None,
+                cleanup_failure: None,
+                utilization: Default::default(),
+            })
+        })
+    }
+}
+
 pub(crate) trait Proposal: Send + Sync {
     fn physical_rewrite(&self) -> bool;
     fn view(&self) -> &Arc<ReadView>;
@@ -177,7 +215,6 @@ struct FreezeState {
     objects: BTreeMap<String, Arc<ObjectRef>>,
     packs: BTreeMap<String, pack::PackProposal>,
     roots: BTreeMap<String, Option<Arc<PageRef>>>,
-    mismatches: Vec<Mismatch>,
     frozen: Option<Frozen>,
     deadline: Option<Instant>,
     page_work: Option<Arc<WorkLimit>>,

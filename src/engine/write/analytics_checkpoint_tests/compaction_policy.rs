@@ -90,7 +90,7 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
     assert_eq!(compacted.generation, snapshot.generation + 1);
     assert_eq!(compacted.operations, snapshot.operations);
     assert_eq!(compacted.revisions, snapshot.revisions);
-    assert_ne!(compacted.primary, snapshot.primary);
+    assert_ne!(compacted.generation, snapshot.generation);
     assert_eq!(view.roots().base_overlay().len(), 1);
     assert_eq!(
         table.inner.analytics_full_rebases.load(Ordering::Relaxed),
@@ -216,7 +216,7 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
             .zip(&moved)
             .any(|(entry, moved)| entry.value.file != moved.as_ref().unwrap().file)
     );
-    assert_eq!(old.directories().unwrap().primary, snapshot.primary);
+    assert_eq!(old.directories().unwrap().generation, snapshot.generation);
     assert!(
         matches!(table.resolve_operation(first.operation.clone()).await.unwrap().state, OperationState::Committed(r) if r.result==first)
     );
@@ -281,7 +281,29 @@ async fn analytics_compaction_full_delete_requires_exact_eof() {
         view.directories().unwrap().generation,
         snapshot.generation + 1
     );
-    assert_eq!(view.directories().unwrap().primary, snapshot.primary);
+    let before = snapshot
+        .exact
+        .as_ref()
+        .unwrap()
+        .scan_prefix(&[], 1 << 20)
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (entry.key, entry.value)
+        })
+        .collect::<Vec<_>>();
+    let after = view
+        .directories()
+        .unwrap()
+        .exact
+        .as_ref()
+        .unwrap()
+        .scan_prefix(&[], 1 << 20)
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (entry.key, entry.value)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(before, after);
     assert_eq!(view.directories().unwrap().operations, snapshot.operations);
     assert_eq!(
         fixture_files(&reader, view.directories().unwrap().clone())

@@ -5,7 +5,6 @@ use super::{FreezeState, Ready};
 use crate::api::EngineError;
 use crate::checkpoint::analytics::{format_error, schedule_error};
 use crate::checkpoint::corrupt;
-use crate::common::config;
 use crate::object_store;
 use crate::storage::analytics::file_write::DataObjects;
 use crate::storage::analytics::tree::{Mutation, Tree};
@@ -15,11 +14,6 @@ use crate::storage::analytics::{
 
 impl<S: DataObjects + 'static> Ready<S> {
     pub(super) fn binding(&self, kind: DirectoryKind) -> Result<PageSchema, EngineError> {
-        let layout = self
-            .view
-            .history_format()
-            .ok_or_else(|| corrupt("checkpoint history format"))?
-            .layout();
         let comparator = match kind {
             DirectoryKind::GcWork
             | DirectoryKind::GcSource
@@ -28,17 +22,8 @@ impl<S: DataObjects + 'static> Ready<S> {
             | DirectoryKind::GcSweep => {
                 return Err(corrupt("GC directory in table checkpoint"));
             }
-            DirectoryKind::Primary => layout
-                .primary_comparator(self.view.schema())
-                .and_then(|c| c.identity())
-                .map_err(corrupt)?,
-            DirectoryKind::File => layout
-                .cluster_comparator(self.view.schema())
-                .and_then(|c| c.identity())
-                .map_err(corrupt)?,
             DirectoryKind::Operation => object_store::digest(b"kivodb.operation-utf8/1"),
             DirectoryKind::Revision => object_store::digest(b"kivodb.revision-u64/1"),
-            DirectoryKind::Selection => object_store::digest(b"kivodb.selection-u64/1"),
         };
         Ok(PageSchema {
             directory: kind,
@@ -93,11 +78,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 return Err(corrupt("duplicate directory mutation"));
             }
             let table = self.table()?;
-            let nodes = (self.config.memory_bytes
-                / config::index_node_charge(tree.limits().directory_page.decoded)
-                    .map_err(corrupt)?)
-            .max(1);
-            let reserved = table.reserve_index_nodes(tree.limits(), nodes)?;
+            let reserved = table.reserve_checkpoint_nodes(tree.limits())?;
             tree.work_limit = state.page_work.clone();
             tree.protection = Some(self.output.clone());
             let candidate = self
@@ -115,9 +96,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 .wait()
                 .await
                 .map_err(schedule_error)?;
-            if name == "primary" {
-                state.mismatches = candidate.mismatches.clone();
-            } else if !candidate.mismatches.is_empty() {
+            if !candidate.mismatches.is_empty() {
                 return Err(corrupt("unexpected directory mismatch"));
             }
             state.packs.insert(

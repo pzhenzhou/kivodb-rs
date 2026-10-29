@@ -9,7 +9,7 @@ use crate::admission::PutAdmission;
 use crate::api::EngineError;
 use crate::common::config::{KivoConfig, MaintenanceLimits};
 use crate::gc::Registry;
-use crate::resources::{Claim, Ledger, Pool, ReservedPool};
+use crate::resources::{Claim, Ledger, ReservedPool};
 use crate::storage::analytics::exact::ExactResources;
 use crate::wal::{WalExecutor, WalStore};
 use crate::write::{compaction, indexing, input, operation_id};
@@ -100,6 +100,10 @@ impl WriteService {
                 "compaction workspace",
             ),
             q_workspace: ReservedPool::new(completion.take("Q workspace"), "Q workspace"),
+            checkpoint_workspace: ReservedPool::new(
+                completion.take("checkpoint workspace"),
+                "checkpoint workspace",
+            ),
             _completion: completion,
             operation_ids,
             config: config.clone(),
@@ -112,18 +116,8 @@ impl WriteService {
             compaction_space: Arc::new(Semaphore::new(config.compaction.workers)),
             compaction_queue: Mutex::new(compaction::Queue::default()),
             protection: Arc::new(Registry::with_ledger(resources.clone(), config.gc.clone())),
-            resident_bases: Arc::new(Pool::new(
-                resources.clone(),
-                "resident histories",
-                config.checkpoint.resident_bytes / config.checkpoint.memory_bytes - 1,
-            )),
             maintenance_cpu: Arc::new(Semaphore::new(config.checkpoint.workers)),
             observation_slots: Arc::new(Semaphore::new(config.checkpoint.workers)),
-            resident_space: Arc::new(Pool::new(
-                resources.clone(),
-                "resident base",
-                config.checkpoint.resident_bytes,
-            )),
             resources: resources.clone(),
             cpu: Arc::new(Semaphore::new(config.write.prepare_workers)),
             finalizers: Arc::new(Semaphore::new(config.write.commit_workers)),

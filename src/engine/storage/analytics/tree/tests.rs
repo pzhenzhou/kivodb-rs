@@ -2,14 +2,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::super::fixtures::StoredPages;
-use super::super::page::FileKey;
 use super::*;
 use crate::api::LogIdentity;
 use crate::common::config;
 use crate::common::config::AnalyticsFormatLimits;
 use crate::storage::analytics::{
-    DataFileRef, DirectoryKind, FormatError, ObjectKind, ObjectRef, PageSchema, ReferenceBound,
-    page,
+    DirectoryKind, FormatError, ObjectKind, ObjectRef, PageSchema, ReferenceBound,
 };
 #[test]
 fn model_updates_splits_old_roots_and_cold_reopen() {
@@ -194,11 +192,11 @@ fn missing_pages_retry_and_workspace_failure_are_atomic() {
 }
 
 #[test]
-fn maximum_primary_keys_split_without_changing_retained_locations() {
+fn operation_pages_split_without_changing_retained_results() {
     let limits = AnalyticsFormatLimits::correctness_profile();
     let tree = Tree::empty(
         PageSchema {
-            directory: DirectoryKind::Primary,
+            directory: DirectoryKind::Operation,
             level: 0,
             table: "t".into(),
             history: "h".into(),
@@ -211,7 +209,7 @@ fn maximum_primary_keys_split_without_changing_retained_locations() {
         Arc::new(
             ObjectRef::new(
                 format!("rust-analytics-1/{}", kind as u8),
-                "v".into(),
+                "v".repeat(4096),
                 1024,
                 [1; 32],
                 kind,
@@ -219,34 +217,18 @@ fn maximum_primary_keys_split_without_changing_retained_locations() {
             .unwrap(),
         )
     };
-    let file = Arc::new(
-        DataFileRef::new(
-            "f".into(),
-            object(ObjectKind::Data),
-            100,
-            [1; 32],
-            1,
-            [8; 32],
-            vec![0],
-            vec![255],
-            object(ObjectKind::Integrity),
-            object(ObjectKind::FileMetadata),
-            256,
-        )
-        .unwrap(),
-    );
     let changes: Vec<_> = (0u64..80)
         .map(|i| {
-            let mut key = vec![1; tree.key_cap];
+            let mut key = vec![1; 256];
             key[..8].copy_from_slice(&i.to_be_bytes());
             Mutation {
                 expected: Default::default(),
                 key,
-                value: Some(LeafValue::Primary(page::PrimaryValue {
+                value: Some(LeafValue::Operation {
+                    segment: object(ObjectKind::Results),
+                    record_index: i,
                     revision: 1,
-                    mutation_ordinal: i,
-                    location: (FileKey::from_file(&file.clone()), i),
-                })),
+                }),
             }
         })
         .collect();
@@ -266,15 +248,12 @@ fn maximum_primary_keys_split_without_changing_retained_locations() {
         .unwrap();
     assert_eq!(entries(&cold, &pages), old);
     assert_eq!(entries(&updated.tree, &pages).len(), 79);
-    if let Some(LeafValue::Primary(v)) = base
-        .tree
-        .lookup(&changes[41].key, &PageSet::default())
-        .unwrap()
-    {
-        assert_eq!(v.location.0, FileKey::from_file(&file));
-    } else {
-        panic!("missing primary")
-    }
+    assert_eq!(
+        base.tree
+            .lookup(&changes[41].key, &PageSet::default())
+            .unwrap(),
+        changes[41].value
+    );
     assert!(updated.pages.len() < base.pages.len());
 }
 
