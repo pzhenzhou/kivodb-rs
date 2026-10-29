@@ -75,6 +75,9 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                         },
                     };
                     let proposal = Arc::new(Ready {
+                        exact_resources: self.exact_resources.clone(),
+                        exact_work: self.exact_work.clone(),
+                        exact_directory: self.exact_directory.clone(),
                         commit_lease: Some(built.commit_lease),
                         view,
                         removed,
@@ -87,6 +90,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                         table: self.table.clone(),
                         deletions: self.deletions.clone(),
                         state: Mutex::new(FreezeState {
+                            exact: None,
                             data,
                             artifacts: BTreeMap::new(),
                             objects: BTreeMap::new(),
@@ -200,6 +204,9 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                         report,
                         directory,
                         proposal: Arc::new(Ready {
+                            exact_resources: self.exact_resources.clone(),
+                            exact_work: self.exact_work.clone(),
+                            exact_directory: self.exact_directory.clone(),
                             commit_lease: None,
                             view,
                             removed: Vec::new(),
@@ -212,6 +219,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                             table: self.table.clone(),
                             deletions: self.deletions.clone(),
                             state: Mutex::new(FreezeState {
+                                exact: None,
                                 data,
                                 artifacts: BTreeMap::new(),
                                 objects: BTreeMap::new(),

@@ -157,6 +157,9 @@ impl<'a> Objects<'a> {
             8 => ObjectKind::Bloom,
             9 => ObjectKind::Sparse,
             10 => ObjectKind::Manifest,
+            11 => ObjectKind::PkDelta,
+            12 => ObjectKind::PkShard,
+            13 => ObjectKind::PkIndex,
             _ => return Err(FormatError::Corruption("object kind")),
         };
         Ok(Arc::new(ObjectRef::new(

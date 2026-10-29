@@ -13,7 +13,7 @@ use super::page::{arrays, values};
 use super::{DataFileRef, FormatError, ObjectRef, SelectionMode, SelectionRoot, schema};
 use crate::common::config::ArtifactCaps;
 
-mod codec;
+pub(in crate::storage::analytics) mod codec;
 pub(crate) mod graph;
 mod load;
 pub mod selection;

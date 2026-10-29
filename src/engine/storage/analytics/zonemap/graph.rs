@@ -115,6 +115,9 @@ pub(crate) fn children(
         "analytics-zonemap-index/1" => layout.index,
         "analytics-zonemap-shard/1" => layout.shard,
         "analytics-deletions/1" => layout.deletions,
+        "analytics-pk-index/1" => {
+            crate::storage::analytics::exact::persist::snapshot_schema(metadata.clone())
+        }
         _ => return Err(checkpoint::corrupt("zonemap graph format")),
     };
     let batch = codec::decode_authenticated(

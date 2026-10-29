@@ -1,0 +1,31 @@
+//! Local immutable bbtree components for the write-side exact PK directory.
+mod heap;
+mod layer;
+mod local_files;
+mod shard;
+mod variable;
+
+mod budget;
+mod directory;
+mod scan;
+#[cfg(test)]
+mod tests;
+mod value;
+pub use budget::ExactResources;
+pub use directory::BbtreeDirectory;
+
+mod rewrite;
+#[cfg(test)]
+mod rewrite_tests;
+
+pub use rewrite::{LocalRewrite, RewriteCounts};
+
+pub(crate) mod persist;
+
+pub(crate) mod local;
+
+mod decode;
+pub(crate) mod recover;
+
+#[cfg(test)]
+pub(crate) mod recovery_tests;

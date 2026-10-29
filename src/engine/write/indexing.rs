@@ -142,6 +142,7 @@ impl State {
                         generation: 0,
                         checkpoint: 0,
                         primary: None,
+                        exact: None,
                         files: None,
                         operations: None,
                         revisions: None,

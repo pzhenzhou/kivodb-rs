@@ -35,7 +35,12 @@ pub(super) async fn start_analytics(
         && (capture.base_manifest() != Some(&head.current.manifest)
             || capture.checkpoint() != head.current.checkpoint))
         || capture.queryable() < capture.checkpoint()
-        || (capture.queryable() == capture.checkpoint() && !proposal.physical_rewrite())
+        || (capture.queryable() == capture.checkpoint()
+            && !proposal.physical_rewrite()
+            && !table
+                .service
+                .exact_maintenance
+                .requested(capture.identity())?)
     {
         return Err(checkpoint::corrupt("analytics publication parent"));
     }

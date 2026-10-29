@@ -198,6 +198,17 @@ impl WriteTable {
             });
         }
         let mut snapshot = (**snapshot).clone();
+        snapshot.exact = Some(Arc::new(
+            super::exact::recover(
+                &self.inner,
+                remote.clone(),
+                &value["pk"],
+                head.current.generation,
+                head.current.checkpoint,
+                deadline,
+            )
+            .await?,
+        ));
         // Keep both source-owned decoded pages and the consumer's reservation.
         let pin = self
             .inner

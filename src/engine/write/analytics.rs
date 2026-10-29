@@ -115,6 +115,8 @@ impl WriteTable {
     /// Supply analytics checkpoint dependencies explicitly. This does not change
     /// a history's format or provide a production reader. The caller supplies
     /// readers that authenticate immutable captures, including newly built roots.
+    /// `ExactPkSource` accepts the exact version pinned in each directory capture;
+    /// its deletion reader must use that same capture.
     pub fn bind_analytics_checkpoint<
         S: crate::storage::analytics::file_write::DataObjects + 'static,
     >(
@@ -196,12 +198,19 @@ impl WriteTable {
             .operation_source
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(operations);
+        self.inner.service.exact_maintenance.register(&self.inner)?;
         state.analytics_backend = Some(Arc::new(crate::checkpoint::analytics::Builder {
             table: Arc::downgrade(&self.inner),
             writer,
             compaction_writer,
             scheduler,
             deletions,
+            exact_resources: self.inner.service.exact_resources.clone(),
+            exact_work: self.inner.service.exact_work.clone(),
+            exact_directory: crate::storage::analytics::exact::local::directory(
+                std::path::Path::new(&self.inner.service.config.checkpoint.directory),
+                self.identity(),
+            ),
         }));
         Ok(())
     }

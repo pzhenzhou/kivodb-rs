@@ -63,6 +63,9 @@ pub(super) type WriteClock = clock::MonotonicClock;
 pub(super) type WriteClock = clock::FakeRelativeClock;
 
 pub(crate) struct WriteService {
+    pub(super) exact_maintenance: super::exact::Coordinator,
+    pub(crate) exact_resources: Arc<crate::storage::analytics::exact::ExactResources>,
+    pub(crate) exact_work: Arc<Semaphore>,
     pub(super) operation_ids: Arc<dyn operation_id::OperationIds>,
     pub(super) config: KivoConfig,
     pub(super) admission: PutAdmission<WriteClock>,

@@ -37,6 +37,7 @@ pub(super) async fn install(
         .as_ref()
         .filter(|bundle| bundle.proposal.physical_rewrite())
         .map(|bundle| bundle.proposal.stats().attempt_bytes);
+    super::super::exact::install_local(table, &pending.prepared).await?;
     let old = {
         let mut publication = table.publication.lock().unwrap_or_else(|e| e.into_inner());
         if publication.index.pause.as_ref() != Some(&pending.pause)
@@ -80,6 +81,10 @@ pub(super) async fn install(
         // I, the complete result root, and accepted membership are untouched.
         old
     };
+    table
+        .service
+        .exact_maintenance
+        .installed(&pending.prepared)?;
     // Catalog is advisory: a capacity failure pauses compaction, never flush.
     super::super::compaction::installed(
         table,

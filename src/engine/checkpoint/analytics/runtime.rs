@@ -1,12 +1,13 @@
 //! Local proposal ownership and dependency-ordered analytics object construction.
 use std::collections::BTreeMap;
 use std::io::{Error, Write};
+use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::{io, mem};
 
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::time::Instant;
 
 use super::super::build::{Directory, Failure, Input};
@@ -23,6 +24,7 @@ use crate::gc::provenance::Construction;
 use crate::index::base::{DeletionSource, DirectorySnapshot};
 use crate::object_store::{ObjectBytes, ObjectIdentity, ObjectKey, ObjectVersion};
 use crate::resources::{Lease, WorkLimit};
+use crate::storage::analytics::exact::{BbtreeDirectory, ExactResources};
 use crate::storage::analytics::file_write::{
     self, ArtifactBytes, DataObjects, EncodedFile, FileWriter,
 };
@@ -159,6 +161,9 @@ pub(crate) struct Bundle {
     pub report: LocalReady,
 }
 pub(crate) struct Builder<S: DataObjects> {
+    pub exact_resources: Arc<ExactResources>,
+    pub exact_work: Arc<Semaphore>,
+    pub exact_directory: PathBuf,
     pub table: Weak<Table>,
     pub writer: Arc<FileWriter<S>>,
     pub compaction_writer: Arc<FileWriter<S>>,
@@ -166,6 +171,7 @@ pub(crate) struct Builder<S: DataObjects> {
     pub deletions: Arc<dyn DeletionSource>,
 }
 struct FreezeState {
+    exact: Option<Arc<BbtreeDirectory>>,
     data: LocalData,
     artifacts: BTreeMap<String, Arc<EncodedFile>>,
     objects: BTreeMap<String, Arc<ObjectRef>>,
@@ -178,6 +184,9 @@ struct FreezeState {
     upload_work: Option<Arc<WorkLimit>>,
 }
 struct Ready<S: DataObjects> {
+    exact_resources: Arc<ExactResources>,
+    exact_work: Arc<Semaphore>,
+    exact_directory: PathBuf,
     commit_lease: Option<Arc<Lease>>,
     view: Arc<ReadView>,
     removed: Vec<FileKey>,
@@ -414,3 +423,5 @@ mod directory;
 mod freeze;
 
 mod zonemap;
+
+mod exact;

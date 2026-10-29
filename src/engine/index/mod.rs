@@ -14,3 +14,9 @@ pub(crate) mod snapshot;
 pub use snapshot::{IndexSnapshot, MemPageId, MemRef, TailVersion};
 
 pub mod base;
+
+pub mod exact;
+pub mod exact_source;
+
+#[cfg(test)]
+pub(crate) mod exact_tests;

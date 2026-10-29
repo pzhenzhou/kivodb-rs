@@ -3,6 +3,7 @@ mod analytics;
 mod backlog;
 mod checkpointing;
 pub(crate) mod compaction;
+mod exact;
 pub use compaction::{PauseReason as CompactionPauseReason, Sample as CompactionSample};
 mod garbage;
 pub mod recovery;

@@ -32,6 +32,7 @@ pub struct KivoConfig {
     pub backlog: super::BacklogConfig,
     pub analytics_write: super::FileWriteConfig,
     pub analytics_tree: super::TreeBuildConfig,
+    pub exact: super::ExactConfig,
 }
 
 impl Default for KivoConfig {
@@ -51,6 +52,7 @@ impl Default for KivoConfig {
             backlog: super::BacklogConfig::default(),
             analytics_write: super::FileWriteConfig::default(),
             analytics_tree: super::TreeBuildConfig::default(),
+            exact: super::ExactConfig::default(),
         }
     }
 }
@@ -151,6 +153,7 @@ impl KivoConfig {
         self.backlog.validate()?;
         self.analytics_write.validate()?;
         self.analytics_tree.validate()?;
+        self.exact.validate()?;
         self.dynamic.validate()?;
         super::WalExecutionLimits::derive(&self.wal, &self.write)?;
         ensure(

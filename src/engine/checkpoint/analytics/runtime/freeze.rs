@@ -602,11 +602,11 @@ impl<S: DataObjects + 'static> Ready<S> {
                 "primary",
                 self.tree(DirectoryKind::Primary, previous.primary.clone())?,
                 primary_changes
-                    .into_iter()
+                    .iter()
                     .map(|(key, value)| Mutation {
-                        expected: expectations.remove(&key).unwrap_or_default(),
-                        key,
-                        value,
+                        expected: expectations.remove(key).unwrap_or_default(),
+                        key: key.clone(),
+                        value: value.clone(),
                     })
                     .collect(),
             )
@@ -619,6 +619,13 @@ impl<S: DataObjects + 'static> Ready<S> {
         if skipped != expected_skips || skipped.len() != state.mismatches.len() {
             return Err(corrupt("compaction conditional PK mismatch outside D_new"));
         }
+        for key in &skipped {
+            primary_changes.remove(key);
+        }
+        let exact = Some(
+            self.exact_directory(state, &previous, target, &primary_changes, &mut retired)
+                .await?,
+        );
         if let (Some(commit), Some(mapping), Some(evidence)) =
             (&commit, &self.mapping, &self.evidence)
         {
@@ -702,6 +709,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             retired: &'a [ObjectIdentity],
             schema: &'a ObjectRef,
             primary: &'a Option<Arc<PageRef>>,
+            pk: Option<&'a crate::storage::analytics::exact::persist::Remote>,
             zonemap_index: &'a ObjectRef,
             deletions: &'a ObjectRef,
             operations: &'a Option<Arc<PageRef>>,
@@ -721,6 +729,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             retired: &retired.objects,
             schema: &schema,
             primary: &primary,
+            pk: exact.as_ref().map(|directory| &directory.remote),
             zonemap_index: &files.as_ref().expect("frozen file metadata").index,
             deletions: &files.as_ref().expect("frozen file metadata").deletions,
             operations: &operations,
@@ -785,6 +794,8 @@ impl<S: DataObjects + 'static> Ready<S> {
                 generation,
                 checkpoint: target,
                 primary,
+                exact: exact
+                    .map(|directory| directory as Arc<dyn crate::index::exact::ExactDirectory>),
                 files,
                 operations,
                 revisions,

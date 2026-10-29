@@ -1,0 +1,192 @@
+//! Real publication owners, with deterministic resource and authority faults.
+use std::any::Any;
+use std::io::Cursor;
+use std::sync::atomic::Ordering;
+
+use arrow_ipc::reader::FileReader;
+
+use super::fixtures;
+use crate::api::{EngineError, QueryableTracker, ServiceLifecycle, Writer};
+use crate::storage::analytics::exact::BbtreeDirectory;
+use crate::write::{publication_tests, tests};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pk_generations_unknown_and_empty_rewrite_preserve_objects() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = publication_tests::configured(&directory);
+    let (service, table, objects, _) = fixtures::setup(&config).await;
+    let first = table.put(tests::batch(vec![1, 2])).await.unwrap();
+    table.await_queryable(first.revision()).await.unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    let before = table.read_view().unwrap();
+    objects.mode.store(1, Ordering::Release);
+    let ticket = table.publish_checkpoint().unwrap();
+    let id = ticket.publication_id.clone();
+    assert!(matches!(
+        ticket.wait().await,
+        Err(EngineError::PublicationUnknown { .. })
+    ));
+    assert_eq!(
+        table.read_view().unwrap().directories().unwrap().generation,
+        before.directories().unwrap().generation
+    );
+    let uploaded = table.checkpoint_sample().upload_attempt_bytes;
+    let deltas = objects
+        .objects
+        .lock()
+        .unwrap()
+        .keys()
+        .filter(|key| key.as_str().contains("/pk-delta-"))
+        .count();
+    assert_eq!(deltas, 1);
+    objects.mode.store(0, Ordering::Release);
+    table.resume_publication(&id).unwrap().wait().await.unwrap();
+    assert_eq!(table.checkpoint_sample().upload_attempt_bytes, uploaded);
+    table.discard_local_checkpoint().await.unwrap();
+    let pinned = table.read_view().unwrap();
+    let initial_generation = pinned.directories().unwrap().generation;
+    table.request_exact_rewrite(table.identity()).unwrap();
+    tests::until(|| {
+        assert!(
+            table.checkpoint_sample().failure.is_none(),
+            "{:?}",
+            table.checkpoint_sample().failure
+        );
+        table.read_view().unwrap().directories().unwrap().generation > initial_generation
+    })
+    .await;
+    let rewritten = table.read_view().unwrap();
+    let exact = (rewritten
+        .directories()
+        .unwrap()
+        .exact
+        .as_ref()
+        .unwrap()
+        .as_ref() as &dyn Any)
+        .downcast_ref::<BbtreeDirectory>()
+        .unwrap();
+    assert_eq!(exact.layer_counts(), (0, 0));
+    assert_eq!(exact.remote.shards.len(), 1);
+    let shard = exact.remote.shards[0].object.clone();
+    let snapshot = exact.remote.snapshot.as_ref().unwrap();
+    let bytes = objects
+        .objects
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(key, _)| key.as_str() == snapshot.key())
+        .unwrap()
+        .1
+        .bytes
+        .clone();
+    let mut reader = FileReader::try_new(Cursor::new(bytes.as_slice()), None).unwrap();
+    assert_eq!(
+        reader.schema().metadata()["kivodb.format"],
+        "analytics-pk-index/1"
+    );
+    assert_eq!(reader.next().unwrap().unwrap().num_rows(), 2);
+    drop(reader);
+    tests::until(|| table.checkpoint_sample().phase == crate::api::CheckpointPhase::Idle).await;
+    let generation = rewritten.directories().unwrap().generation;
+    table.request_exact_rewrite(table.identity()).unwrap();
+    tests::until(|| table.read_view().unwrap().directories().unwrap().generation > generation)
+        .await;
+    let current = table.read_view().unwrap();
+    let exact = (current
+        .directories()
+        .unwrap()
+        .exact
+        .as_ref()
+        .unwrap()
+        .as_ref() as &dyn Any)
+        .downcast_ref::<BbtreeDirectory>()
+        .unwrap();
+    assert_eq!(exact.remote.shards[0].object, shard);
+    let mut generations = Vec::new();
+    for (key, object) in objects.objects.lock().unwrap().iter() {
+        if !key.as_str().contains("/pk-delta-") {
+            continue;
+        }
+        let mut reader = FileReader::try_new(Cursor::new(object.bytes.as_slice()), None).unwrap();
+        let schema = reader.schema();
+        let generation: u64 = schema.metadata()["kivodb.generation"].parse().unwrap();
+        let parent: u64 = schema.metadata()["kivodb.parent_generation"]
+            .parse()
+            .unwrap();
+        assert_eq!(parent + 1, generation);
+        let batch = reader.next().unwrap().unwrap();
+        assert_eq!(
+            batch.num_rows(),
+            if generation == initial_generation {
+                2
+            } else {
+                0
+            }
+        );
+        generations.push(generation);
+    }
+    generations.sort();
+    assert_eq!(
+        generations,
+        vec![
+            initial_generation,
+            initial_generation + 1,
+            initial_generation + 2
+        ]
+    );
+    assert_eq!(
+        objects
+            .objects
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|key| key.as_str().contains("/pk-shard-"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        pinned
+            .directories()
+            .unwrap()
+            .exact
+            .as_ref()
+            .unwrap()
+            .scan_prefix(&[], 1 << 20)
+            .count(),
+        2
+    );
+    table.close().await.unwrap();
+    service.wal.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pk_disk_exhaustion_keeps_confirmed_view_and_checkpoint() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = publication_tests::configured(&directory);
+    config.exact.local_bytes = 1;
+    let (service, table, objects, _) = fixtures::setup(&config).await;
+    let first = table.put(tests::batch(vec![1])).await.unwrap();
+    table.await_queryable(first.revision()).await.unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    table.discard_local_checkpoint().await.unwrap();
+    let generation = table.read_view().unwrap().directories().unwrap().generation;
+    let attempts = objects.attempts.lock().unwrap().len();
+    table.request_exact_rewrite(table.identity()).unwrap();
+    tests::until(|| table.checkpoint_sample().failure.is_some()).await;
+    assert!(matches!(
+        table.checkpoint_sample().failure,
+        Some(EngineError::ReservationRejected(_)) | Some(EngineError::ResourceExhausted { .. })
+    ));
+    assert_eq!(
+        table.read_view().unwrap().directories().unwrap().generation,
+        generation
+    );
+    assert_eq!(
+        table.read_view().unwrap().checkpoint(),
+        first.revision().revision
+    );
+    assert_eq!(objects.attempts.lock().unwrap().len(), attempts);
+    table.close().await.unwrap();
+    service.wal.close().await.unwrap();
+}

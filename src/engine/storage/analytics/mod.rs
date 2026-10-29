@@ -71,3 +71,5 @@ pub(crate) mod ipc_schema;
 pub(crate) mod references;
 
 pub mod zonemap;
+
+pub mod exact;

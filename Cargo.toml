@@ -18,6 +18,8 @@ path = "test/bench/wal_prepare.rs"
 harness = false
 
 [dependencies]
+bbtree = { git = "https://github.com/XiangpengHao/bbtree", rev = "1c72bd27994ed0a38694b029618e80115e22644f", default-features = false, features = ["file"] }
+memmap2 = { version = "=0.9.12", default-features = false }
 object_store_client = { package = "object_store", version = "=0.13.1", default-features = false, features = ["aws", "tls-webpki-roots"] }
 bytes = "1"
 log = { version = "=0.4.34", features = ["kv"] }

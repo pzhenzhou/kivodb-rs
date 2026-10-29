@@ -45,6 +45,7 @@ pub(super) struct Memory {
     pub(super) upload_hold: Mutex<Option<Arc<UploadHold>>>,
     pub(super) delay_ms: std::sync::atomic::AtomicU64,
     pub(super) objects: Mutex<HashMap<ObjectKey, Object>>,
+    pub(super) reads: Mutex<Vec<ObjectKey>>,
     pub(super) mode: std::sync::atomic::AtomicU8,
     pub(super) upload_failure: Mutex<Option<ObjectError>>,
     pub(super) attempts: Mutex<Vec<(ObjectBytes, WriteCondition)>>,
@@ -103,6 +104,7 @@ impl Memory {
 }
 impl MetadataObjects for Memory {
     async fn read(&self, target: ReadTarget, limit: usize) -> Result<Object, ObjectError> {
+        self.reads.lock().unwrap().push(target.key().clone());
         if !target.key().as_str().ends_with("CURRENT.json")
             && self.upload_failure.lock().unwrap().is_some()
         {

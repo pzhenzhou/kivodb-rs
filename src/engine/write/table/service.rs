@@ -10,6 +10,7 @@ use crate::api::EngineError;
 use crate::common::config::{KivoConfig, MaintenanceLimits};
 use crate::gc::Registry;
 use crate::resources::{Claim, Ledger, Pool, ReservedPool};
+use crate::storage::analytics::exact::ExactResources;
 use crate::wal::{WalExecutor, WalStore};
 use crate::write::{compaction, indexing, input, operation_id};
 
@@ -91,6 +92,9 @@ impl WriteService {
             "service completion capacity",
         )?;
         Ok(Arc::new(Self {
+            exact_maintenance: Default::default(),
+            exact_resources: ExactResources::new(config.exact.clone())?,
+            exact_work: Arc::new(Semaphore::new(1)),
             compaction_workspace: ReservedPool::new(
                 completion.take("compaction workspace"),
                 "compaction workspace",

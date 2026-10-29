@@ -220,3 +220,155 @@ async fn analytics_recovery_database_startup_uses_injected_roots_and_retained_wa
         .collect::<HashMap<_, _>>();
     assert_eq!(before, after);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_restart_keeps_shards_and_recovery_gates_admission() {
+    use std::any::Any;
+
+    use tokio::sync::Semaphore;
+
+    use crate::storage::analytics::exact::{BbtreeDirectory, local};
+
+    struct Paused {
+        source: RecoveryFixture,
+        entered: Arc<Semaphore>,
+        release: Arc<Semaphore>,
+    }
+    impl super::super::recovery::RecoverySource for Paused {
+        fn load(
+            &self,
+            request: super::super::recovery::RecoveryRequest,
+        ) -> BoxFuture<'_, Result<super::super::recovery::RecoveryRoots, EngineError>> {
+            Box::pin(async move {
+                self.entered.add_permits(1);
+                self.release.acquire().await.unwrap().forget();
+                self.source.load(request).await
+            })
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let config = publication_tests::configured(&directory);
+    let (service, table, objects, reader) = setup(&config).await;
+    let put = table.put(batch(vec![1, 2, 3])).await.unwrap();
+    table.await_queryable(put.revision()).await.unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    table.discard_local_checkpoint().await.unwrap();
+    let generation = table.read_view().unwrap().directories().unwrap().generation;
+    table.request_exact_rewrite(table.identity()).unwrap();
+    super::super::tests::until(|| {
+        table.read_view().unwrap().directories().unwrap().generation > generation
+    })
+    .await;
+    super::super::tests::until(|| {
+        table.checkpoint_sample().phase == crate::api::CheckpointPhase::Idle
+    })
+    .await;
+    let view = table.read_view().unwrap();
+    let snapshot = view.directories().unwrap();
+    let exact = (snapshot.exact.as_ref().unwrap().as_ref() as &dyn Any)
+        .downcast_ref::<BbtreeDirectory>()
+        .unwrap();
+    let shard_key = exact.remote.shards[0].object.key().to_owned();
+    let mut roots = (**snapshot).clone();
+    roots.exact = None;
+    let expected: Vec<_> = snapshot
+        .exact
+        .as_ref()
+        .unwrap()
+        .scan_prefix(&[], 1 << 20)
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (entry.key, entry.value)
+        })
+        .collect();
+    drop(view);
+    assert!(table.close().await.unwrap().failures.is_empty());
+    assert!(
+        table
+            .inner
+            .publication
+            .lock()
+            .unwrap()
+            .index
+            .view
+            .directories()
+            .unwrap()
+            .exact
+            .is_none()
+    );
+    let path = local::directory(
+        std::path::Path::new(&config.checkpoint.directory),
+        table.identity(),
+    );
+    assert!(path.join("installed.json").exists());
+    std::fs::write(path.join("abandoned.bbtree"), [0; 128]).unwrap();
+    let limits = Limits {
+        catalog: config.catalog.clone(),
+        objects: config.objects.clone(),
+        schema: table.inner.definition.limits().clone(),
+    };
+    let head = authority::restore(objects.as_ref(), &table.inner.definition, &limits)
+        .await
+        .unwrap();
+    let recovered = WriteTable::prepared(table.inner.definition.clone(), service.clone());
+    recovered.bind_base(&head).unwrap();
+    recovered.bind_remote(objects.clone(), limits, head);
+    let entered = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let source = Paused {
+        source: RecoveryFixture {
+            reader,
+            snapshot: Arc::new(roots),
+        },
+        entered: entered.clone(),
+        release: release.clone(),
+    };
+    let owner = recovered.clone();
+    objects.reads.lock().unwrap().clear();
+    let recovery = tokio::spawn(async move { owner.recover_analytics(&source).await });
+    entered.acquire().await.unwrap().forget();
+    assert!(recovered.put(batch(vec![4])).await.is_err());
+    assert_eq!(
+        recovered
+            .inner
+            .publication
+            .lock()
+            .unwrap()
+            .index
+            .view
+            .queryable(),
+        0
+    );
+    release.add_permits(1);
+    recovery.await.unwrap().unwrap();
+    assert!(
+        !objects
+            .reads
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|key| key.as_str() == shard_key)
+    );
+    assert!(!path.join("abandoned.bbtree").exists());
+    recovered.activate().unwrap();
+    let view = recovered.read_view().unwrap();
+    let actual: Vec<_> = view
+        .directories()
+        .unwrap()
+        .exact
+        .as_ref()
+        .unwrap()
+        .scan_prefix(&[], 1 << 20)
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (entry.key, entry.value)
+        })
+        .collect();
+    assert_eq!(actual, expected);
+    drop(view);
+    assert!(recovered.close().await.unwrap().failures.is_empty());
+    service.retire_exact(table.identity()).await.unwrap();
+    assert!(!path.exists());
+    service.wal.close().await.unwrap();
+}

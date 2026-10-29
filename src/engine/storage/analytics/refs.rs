@@ -65,7 +65,7 @@ impl ReferenceBound {
 }
 
 /// Discriminants are part of the IPC wire contract, not Rust enum ordinals.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
 pub enum ObjectKind {
     Data = 1,
@@ -78,6 +78,9 @@ pub enum ObjectKind {
     Bloom = 8,
     Sparse = 9,
     Manifest = 10,
+    PkDelta = 11,
+    PkShard = 12,
+    PkIndex = 13,
 }
 
 /// Exact immutable object identity. Native pointers and local proposal IDs
@@ -89,6 +92,22 @@ pub struct ObjectRef {
     length: u64,
     sha256: [u8; 32],
     kind: ObjectKind,
+}
+impl<'de> serde::Deserialize<'de> for ObjectRef {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            key: String,
+            version: String,
+            length: u64,
+            sha256: [u8; 32],
+            kind: ObjectKind,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        Self::new(wire.key, wire.version, wire.length, wire.sha256, wire.kind)
+            .map_err(serde::de::Error::custom)
+    }
 }
 impl ObjectRef {
     pub fn new(

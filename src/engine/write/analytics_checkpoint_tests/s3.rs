@@ -307,3 +307,83 @@ async fn analytics_checkpoint_s3_gc_list_and_immutable_delete() {
     table.close().await.unwrap();
     store.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated real S3 fixture"]
+async fn analytics_checkpoint_s3_pk_artifacts_and_reused_shards() {
+    use std::any::Any;
+    use std::io::Cursor;
+
+    use arrow_ipc::reader::FileReader;
+
+    use crate::storage::analytics::exact::BbtreeDirectory;
+    use crate::storage::analytics::references;
+
+    let directory = tempfile::tempdir().unwrap();
+    let endpoint = format!("http://{}", env::var("KIVODB_E2E_S3_ADDR").unwrap());
+    let (_, table, store) = s3_setup(&endpoint, &directory).await;
+    let put = table.put(batch(vec![1, 2, 1])).await.unwrap();
+    table.await_queryable(put.revision()).await.unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    table.discard_local_checkpoint().await.unwrap();
+    let generation = table.read_view().unwrap().directories().unwrap().generation;
+    table.request_exact_rewrite(table.identity()).unwrap();
+    wait_s3(|| table.read_view().unwrap().directories().unwrap().generation > generation).await;
+    let view = table.read_view().unwrap();
+    let exact = (view.directories().unwrap().exact.as_ref().unwrap().as_ref() as &dyn Any)
+        .downcast_ref::<BbtreeDirectory>()
+        .unwrap();
+    assert_eq!(exact.remote.shards.len(), 1);
+    let shard = exact.remote.shards[0].object.clone();
+    let downloaded = store
+        .read(
+            ReadTarget::Pinned(references::identity(&shard).unwrap()),
+            shard.length() as usize,
+        )
+        .await
+        .unwrap();
+    assert_eq!(downloaded.bytes.as_slice(), exact.shard_payload(0));
+    for reference in exact
+        .remote
+        .snapshot
+        .iter()
+        .chain(&exact.remote.deltas)
+        .chain(&exact.remote.covered_delta)
+    {
+        let object = store
+            .read(
+                ReadTarget::Pinned(references::identity(reference).unwrap()),
+                reference.length() as usize,
+            )
+            .await
+            .unwrap();
+        let reader = FileReader::try_new(Cursor::new(object.bytes.as_slice()), None).unwrap();
+        assert_eq!(
+            reader.schema().metadata()["kivodb.generation"],
+            (generation + 1).to_string()
+        );
+    }
+    wait_s3(|| table.checkpoint_sample().phase == crate::api::CheckpointPhase::Idle).await;
+    table.request_exact_rewrite(table.identity()).unwrap();
+    wait_s3(|| table.read_view().unwrap().directories().unwrap().generation > generation + 1).await;
+    let next = table.read_view().unwrap();
+    let exact = (next.directories().unwrap().exact.as_ref().unwrap().as_ref() as &dyn Any)
+        .downcast_ref::<BbtreeDirectory>()
+        .unwrap();
+    assert_eq!(exact.remote.shards[0].object, shard);
+    table.close().await.unwrap();
+    store.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated real S3 fixture"]
+async fn analytics_checkpoint_s3_pk_volume_loss_recovery() {
+    super::b10::run(128).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "one B10 run on isolated S3 fixture; excluded from regular e2e"]
+async fn bbtree_b10_volume_loss_recovery() {
+    super::b10::run(10_000_000).await;
+}

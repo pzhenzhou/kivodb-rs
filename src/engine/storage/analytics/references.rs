@@ -24,6 +24,12 @@ pub(crate) fn role(key: &str) -> Result<ObjectKind, EngineError> {
         .ok_or_else(|| checkpoint::corrupt("graph artifact name"))?;
     let kind = if name == "manifest.json" {
         ObjectKind::Manifest
+    } else if name == "pk-index" {
+        ObjectKind::PkIndex
+    } else if name.starts_with("pk-delta-") {
+        ObjectKind::PkDelta
+    } else if name.starts_with("pk-shard-") {
+        ObjectKind::PkShard
     } else if name == "schema" || name.starts_with("schema-revision-") {
         ObjectKind::Schema
     } else if name.starts_with("data-") && name.ends_with(".integrity") {
@@ -181,6 +187,34 @@ pub(crate) fn manifest(bytes: &[u8]) -> Result<Vec<ObjectIdentity>, EngineError>
             let object = reference(&value[name])?;
             if role(object.key.as_str())? != ObjectKind::FileMetadata {
                 return Err(checkpoint::corrupt("file metadata role"));
+            }
+            objects.push(object);
+        }
+    }
+    if let Some(pk) = value.get("pk")
+        && !pk.is_null()
+    {
+        if !pk["snapshot"].is_null() {
+            let object = reference(&pk["snapshot"])?;
+            if role(object.key.as_str())? != ObjectKind::PkIndex {
+                return Err(checkpoint::corrupt("PK snapshot role"));
+            }
+            objects.push(object);
+        }
+        if let Some(delta) = pk.get("covered_delta").filter(|delta| !delta.is_null()) {
+            let object = reference(delta)?;
+            if role(object.key.as_str())? != ObjectKind::PkDelta {
+                return Err(checkpoint::corrupt("covered PK delta role"));
+            }
+            objects.push(object);
+        }
+        for delta in pk["deltas"]
+            .as_array()
+            .ok_or_else(|| checkpoint::corrupt("PK delta list"))?
+        {
+            let object = reference(delta)?;
+            if role(object.key.as_str())? != ObjectKind::PkDelta {
+                return Err(checkpoint::corrupt("PK delta role"));
             }
             objects.push(object);
         }

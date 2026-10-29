@@ -13,7 +13,10 @@ fn bad() -> FormatError {
     FormatError::Corruption("zonemap IPC file")
 }
 
-pub(super) fn encode(batch: &RecordBatch, caps: ArtifactCaps) -> Result<Vec<u8>, FormatError> {
+pub(in crate::storage::analytics) fn encode(
+    batch: &RecordBatch,
+    caps: ArtifactCaps,
+) -> Result<Vec<u8>, FormatError> {
     let message = page::encode_batch(batch)?;
     let expected = PageExpectation {
         rows: batch.num_rows() as u64,
@@ -39,7 +42,7 @@ pub(super) fn encode(batch: &RecordBatch, caps: ArtifactCaps) -> Result<Vec<u8>,
     Ok(bytes)
 }
 
-pub(super) fn decode(
+pub(in crate::storage::analytics) fn decode(
     bytes: Bytes,
     digest: &[u8; 32],
     schema: SchemaRef,
@@ -56,7 +59,7 @@ pub(super) fn decode(
 }
 
 /// The caller must hold an authenticated whole-object value.
-pub(super) fn decode_authenticated(
+pub(in crate::storage::analytics) fn decode_authenticated(
     bytes: Bytes,
     schema: SchemaRef,
     caps: ArtifactCaps,

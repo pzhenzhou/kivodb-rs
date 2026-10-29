@@ -184,12 +184,12 @@ pub(super) async fn persist_and_replay(table: &WriteTable, record: DecidedRecord
     table.replay(record).unwrap();
 }
 
-pub(super) struct RecoveryFixture {
-    pub(super) reader: Arc<Reader<Memory>>,
+pub(super) struct RecoveryFixture<S = Memory> {
+    pub(super) reader: Arc<Reader<S>>,
     pub(super) snapshot: Arc<DirectorySnapshot>,
 }
 
-impl RecoverySource for RecoveryFixture {
+impl<S: MetadataObjects + 'static> RecoverySource for RecoveryFixture<S> {
     fn load(&self, request: RecoveryRequest) -> BoxFuture<'_, Result<RecoveryRoots, EngineError>> {
         Box::pin(async move {
             assert_eq!(

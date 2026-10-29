@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use arrow_array::BooleanArray;
+
 use super::{Directory, Layout};
 use crate::storage::analytics::page::FileKey;
 use crate::storage::analytics::{FileState, FormatError, ObjectRef, SelectionRoot};
@@ -16,6 +18,22 @@ pub struct Snapshot {
     pub retention: Arc<dyn Send + Sync>,
 }
 impl Snapshot {
+    /// Missing exact-directory coverage requires reading the file's PK columns.
+    pub fn has_uncovered_files(&self) -> Result<bool, FormatError> {
+        for stored in &self.directory.shards {
+            let covered = stored
+                .shard
+                .batch()
+                .column_by_name("pk_covered")
+                .and_then(|array| array.as_any().downcast_ref::<BooleanArray>())
+                .ok_or_else(super::bad)?;
+            if covered.true_count() != covered.len() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn file(&self, key: &FileKey) -> Result<Option<FileState>, FormatError> {
         let Some(position) = self.directory.position(key.file_id()) else {
             return Ok(None);

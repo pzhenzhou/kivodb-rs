@@ -713,15 +713,31 @@ pub(super) async fn turn(table: &Arc<Table>) {
                         .elapsed()
                         >= table.service.config.compaction.interval))
     };
-    if !compacting && (!driving || c == q) {
+    let exact_rewrite = match writer.exact_rewrite_requested() {
+        Ok(requested) => requested,
+        Err(_) => {
+            table.service.mark_failed();
+            return;
+        }
+    };
+    if !compacting && !exact_rewrite && (!driving || c == q) {
         return;
     }
     if let Some(error) = failure {
         // These permits are known temporary competition, not a static capacity failure.
         let quota = matches!(&error, EngineError::ReservationRejected(e)
-            if matches!(e.dimension, "resident base" | "resident histories" | "index handoff"));
+            if matches!(e.dimension, "resident base" | "resident histories" | "index handoff" | "exact memory layers"));
         if quota {
             let available = match &error {
+                EngineError::ReservationRejected(e) if e.dimension == "exact memory layers" => {
+                    e.history.as_ref().is_some_and(|history| {
+                        table
+                            .service
+                            .exact_maintenance
+                            .requested(history)
+                            .is_ok_and(|requested| !requested)
+                    })
+                }
                 EngineError::ReservationRejected(e) if e.dimension == "resident histories" => {
                     table.service.resident_bases.available_permits() > 0
                 }

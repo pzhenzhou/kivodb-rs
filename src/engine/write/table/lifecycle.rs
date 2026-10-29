@@ -104,6 +104,9 @@ impl ServiceLifecycle for WriteTable {
                     }
                 }
                 let cleanup_failure = checkpointing::cleanup(&table).await.err();
+                if let Err(error) = crate::write::exact::close(&table).await {
+                    file_failures.push(error);
+                }
                 let checkpoint_failure = table
                     .checkpoint
                     .lock()

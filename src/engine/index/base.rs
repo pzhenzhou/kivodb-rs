@@ -18,6 +18,8 @@ pub struct DirectorySnapshot {
     pub generation: u64,
     pub checkpoint: u64,
     pub primary: Option<Arc<PageRef>>,
+    /// Pins the complete local PK version associated with this manifest.
+    pub exact: Option<Arc<dyn super::exact::ExactDirectory>>,
     pub files: Option<Arc<crate::storage::analytics::zonemap::Snapshot>>,
     pub operations: Option<Arc<PageRef>>,
     pub revisions: Option<Arc<PageRef>>,

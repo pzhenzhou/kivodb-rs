@@ -63,3 +63,9 @@ pub use compaction::{CompactionConfig, GcConfig, GcPersistenceConfig};
 
 /// Maximum simultaneous artifact uploads for one compaction build.
 pub(crate) const COMPACTION_UPLOADS: usize = 4;
+
+mod exact;
+pub use exact::{
+    EXACT_L0_BATCH_ENTRIES, EXACT_L0_LAYERS, EXACT_MIN_MEMORY_BYTES, EXACT_SHARD_ENTRIES,
+    ExactConfig,
+};

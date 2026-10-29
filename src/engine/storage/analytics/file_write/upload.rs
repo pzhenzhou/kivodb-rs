@@ -62,6 +62,9 @@ impl<S: DataObjects> FileWriter<S> {
                 | ObjectKind::FileMetadata
                 | ObjectKind::Bloom
                 | ObjectKind::Sparse
+                | ObjectKind::PkDelta
+                | ObjectKind::PkShard
+                | ObjectKind::PkIndex
         ) {
             return Err(invalid("unsupported directory artifact kind"));
         }
@@ -228,6 +231,7 @@ impl<S: DataObjects> FileWriter<S> {
                             let recorded = if let Some(output) = recording
                                 && !matches!(kind, ObjectKind::DirectoryPack | ObjectKind::Results)
                                 && !zonemap
+                                && kind != ObjectKind::PkIndex
                             {
                                 references::identity(&artifact.object)
                                     .and_then(|identity| output.confirmed(identity, children))

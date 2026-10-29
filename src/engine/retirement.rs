@@ -135,6 +135,12 @@ impl Owner {
                             }
                         }
                     }
+                    if !entry.failed
+                        && let Err(error) = self.writers.retire_exact(&entry.identity).await
+                    {
+                        failures.push(format!("DROP {:?} PK cleanup: {error}", entry.identity));
+                        entry.failed = true;
+                    }
                     entry.drained = true;
                 }
                 let now = std::time::SystemTime::now()
