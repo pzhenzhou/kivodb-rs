@@ -31,6 +31,13 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
     table.discard_local_checkpoint().await.unwrap();
     let old = table.read_view().unwrap();
     let snapshot = old.directories().unwrap().clone();
+    let old_entries: Vec<_> = snapshot
+        .exact
+        .as_ref()
+        .unwrap()
+        .scan_prefix(&[], 1 << 20)
+        .map(Result::unwrap)
+        .collect();
     let files = fixture_files(&reader, snapshot.clone()).await;
     assert_eq!(files.len(), 2);
     table
@@ -189,6 +196,26 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
             .is_err()
     );
 
+    let old_exact = snapshot.exact.as_ref().unwrap();
+    let entries = old_entries;
+    let keys: Vec<_> = entries.iter().map(|entry| entry.key.clone()).collect();
+    let old_locations = old_exact.lookup_batch(&keys, 1 << 20).unwrap();
+    let moved = compacted
+        .exact
+        .as_ref()
+        .unwrap()
+        .lookup_batch(&keys, 1 << 20)
+        .unwrap();
+    for ((entry, old), moved) in entries.iter().zip(&old_locations).zip(&moved) {
+        assert_eq!(old.as_ref(), Some(&entry.value));
+        assert_eq!(entry.value.stamp, moved.as_ref().unwrap().stamp);
+    }
+    assert!(
+        entries
+            .iter()
+            .zip(&moved)
+            .any(|(entry, moved)| entry.value.file != moved.as_ref().unwrap().file)
+    );
     assert_eq!(old.directories().unwrap().primary, snapshot.primary);
     assert!(
         matches!(table.resolve_operation(first.operation.clone()).await.unwrap().state, OperationState::Committed(r) if r.result==first)

@@ -37,6 +37,12 @@ pub(super) async fn start_analytics(
         || capture.queryable() < capture.checkpoint()
         || (capture.queryable() == capture.checkpoint()
             && !proposal.physical_rewrite()
+            && !capture
+                .directories()
+                .and_then(|snapshot| snapshot.files.as_ref())
+                .map_or(Ok(false), |files| {
+                    files.has_uncovered_files().map_err(checkpoint::corrupt)
+                })?
             && !table
                 .service
                 .exact_maintenance

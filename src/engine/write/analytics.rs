@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use super::*;
 use crate::api::{CheckpointPhase, EngineError};
 use crate::common::config::MaintenanceLimits;
-use crate::storage::analytics::file_write::FileWriter;
+use crate::index::exact_source::ExactPkSource;
+use crate::index::pk_files::{Binding, PkFiles};
+use crate::storage::analytics::file_write::{FileWriter, Registry};
 
 impl WriteTable {
     /// Create a directory builder on the service ledger. Table Close drains it.
@@ -164,6 +166,21 @@ impl WriteTable {
             PathBuf::from(&self.inner.service.config.checkpoint.directory).join("compaction-files"),
             self.identity().clone(),
         )?;
+        let pk_registry = Arc::new(Registry::default());
+        let pk_files = Arc::new(PkFiles {
+            objects: objects.clone(),
+            schema: self.inner.definition.clone(),
+            deletions: deletions.clone(),
+            ledger: self.inner.service.resources.clone(),
+            limits: self.inner.service.config.analytics_write.clone(),
+            work: self.inner.service.exact_work.clone(),
+            registry: pk_registry.clone(),
+        });
+        let primary = Arc::new(Binding {
+            initial: primary,
+            exact: ExactPkSource::new(deletions.clone(), self.inner.service.exact_work.clone())
+                .with_uncovered(pk_files),
+        });
         let writer = crate::storage::analytics::file_write::FileWriter::new(
             objects,
             self.inner.service.resources.clone(),
@@ -187,6 +204,7 @@ impl WriteTable {
                 writer.registry(),
                 compaction_writer.registry(),
                 scheduler.registry(),
+                pk_registry,
             ]);
         *self
             .inner

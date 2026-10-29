@@ -120,3 +120,7 @@ mod zonemap;
 mod pk_publish;
 
 mod b10;
+
+mod pk_files;
+
+mod compaction_exact;

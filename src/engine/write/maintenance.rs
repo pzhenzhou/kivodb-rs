@@ -713,7 +713,13 @@ pub(super) async fn turn(table: &Arc<Table>) {
                         .elapsed()
                         >= table.service.config.compaction.interval))
     };
-    let exact_rewrite = match writer.exact_rewrite_requested() {
+    let exact_rewrite = match table
+        .publication
+        .lock()
+        .map_err(|_| super::failed())
+        .map(|publication| publication.index.view.clone())
+        .and_then(|view| writer.index_metadata_requested(&view))
+    {
         Ok(requested) => requested,
         Err(_) => {
             table.service.mark_failed();

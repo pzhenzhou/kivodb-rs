@@ -7,7 +7,7 @@ use futures_util::future::BoxFuture;
 use tokio::time::Instant;
 
 use super::{FilesFixture, Reader, batch, fixture_files, proxy, s3_setup_configured};
-use crate::api::{EngineError, QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{CheckpointPhase, EngineError, QueryableTracker, ServiceLifecycle, Writer};
 use crate::checkpoint::compaction::Readers;
 use crate::common::config::AnalyticsFormatLimits;
 use crate::common::identity::LogIdentity;
@@ -84,6 +84,28 @@ async fn analytics_checkpoint_s3_compaction_gc_unknown_restart_and_reader_releas
         .await
         .unwrap();
     table.discard_local_checkpoint().await.unwrap();
+    // Coverage confirmation is a separate publication. Finish that owner before
+    // the GC fixture replaces compaction dependencies below.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let covered = !table
+                .read_view()
+                .unwrap()
+                .directories()
+                .unwrap()
+                .files
+                .as_ref()
+                .unwrap()
+                .has_uncovered_files()
+                .unwrap();
+            if covered && table.checkpoint_sample().phase == CheckpointPhase::Idle {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     assert!(table.read_view().unwrap().directories().unwrap().generation > snapshot.generation);
     let writer = FileWriter::new(
         store.clone(),

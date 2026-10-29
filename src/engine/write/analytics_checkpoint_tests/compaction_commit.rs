@@ -384,7 +384,7 @@ async fn analytics_compaction_non_d_new_pk_mismatch_is_corruption() {
     table.request_compaction().unwrap().wait().await.unwrap();
     memory.attempts.lock().unwrap().clear();
     assert!(matches!(table.publish_checkpoint().unwrap().wait().await,
-        Err(EngineError::Corruption { reason }) if reason.contains("conditional PK mismatch outside D_new")));
+        Err(EngineError::Corruption { reason }) if reason.contains("exact PK mismatch outside D_new")));
     assert!(memory.attempts.lock().unwrap().is_empty());
     assert_eq!(
         table.read_view().unwrap().directories().unwrap().generation,

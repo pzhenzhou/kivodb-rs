@@ -18,10 +18,21 @@ use crate::storage::analytics::{DataFileRef, ObjectRef, SELECTION_PAGE_ROWS, Sel
 pub struct ExactPkSource {
     deletions: Arc<dyn DeletionSource>,
     work: Arc<Semaphore>,
+    uncovered: Option<Arc<dyn PkSnapshot>>,
 }
 impl ExactPkSource {
     pub fn new(deletions: Arc<dyn DeletionSource>, work: Arc<Semaphore>) -> Self {
-        Self { deletions, work }
+        Self {
+            deletions,
+            work,
+            uncovered: None,
+        }
+    }
+}
+impl ExactPkSource {
+    pub(crate) fn with_uncovered(mut self, source: Arc<dyn PkSnapshot>) -> Self {
+        self.uncovered = Some(source);
+        self
     }
 }
 impl PkSnapshot for ExactPkSource {
@@ -31,7 +42,45 @@ impl PkSnapshot for ExactPkSource {
 
     fn lookup_batch(&self, request: PkRequest) -> BoxFuture<'_, Result<PkResults, EngineError>> {
         Box::pin(async move {
+            let mut request = request;
             let deadline = request.deadline;
+            let uncovered = request
+                .snapshot
+                .files
+                .as_ref()
+                .map(|files| files.has_uncovered_files())
+                .transpose()
+                .map_err(|_| corrupt("PK coverage column"))?
+                .unwrap_or(false);
+            if uncovered {
+                // Local and scanned result buffers coexist until the merge.
+                request.output_bytes /= 2;
+            }
+            let fallback = if uncovered {
+                let source = self.uncovered.as_ref().ok_or(EngineError::Unsupported {
+                    operation: "uncovered file PK lookup",
+                })?;
+                let values = source
+                    .lookup_batch(PkRequest {
+                        snapshot: request.snapshot.clone(),
+                        keys: request.keys.clone(),
+                        output_bytes: request.output_bytes,
+                        deadline,
+                        lease: request.lease.clone(),
+                    })
+                    .await?;
+                if values.len() != request.keys.len()
+                    || values
+                        .iter()
+                        .zip(&request.keys)
+                        .any(|((key, _), wanted)| key != wanted)
+                {
+                    return Err(corrupt("uncovered PK result association"));
+                }
+                Some(values)
+            } else {
+                None
+            };
             let permit = time::timeout_at(deadline, self.work.clone().acquire_owned())
                 .await
                 .map_err(|_| expired())?
@@ -58,17 +107,6 @@ impl PkSnapshot for ExactPkSource {
                 {
                     return Err(corrupt("exact PK version identity"));
                 }
-                // Until uncovered-file reads are supplied, missing coverage is
-                // unsupported, never evidence that a key does not exist.
-                if let Some(files) = &request.snapshot.files
-                    && files
-                        .has_uncovered_files()
-                        .map_err(|_| corrupt("PK coverage column"))?
-                {
-                    return Err(EngineError::Unsupported {
-                        operation: "uncovered file PK lookup",
-                    });
-                }
                 let bytes = request.keys.iter().try_fold(0u64, |bytes, key| {
                     bytes
                         .checked_add(
@@ -88,7 +126,8 @@ impl PkSnapshot for ExactPkSource {
                 }
                 let mut results = Vec::with_capacity(values.len());
                 let mut bytes = bytes;
-                for (key, value) in request.keys.into_iter().zip(values) {
+                for (index, (key, value)) in request.keys.into_iter().zip(values).enumerate() {
+                    let scanned = fallback.as_ref().and_then(|values| values[index].1.clone());
                     if Instant::now() >= deadline {
                         return Err(expired());
                     }
@@ -108,8 +147,16 @@ impl PkSnapshot for ExactPkSource {
                             .as_ref()
                             .ok_or_else(|| corrupt("exact PK files missing"))?
                             .file(&value.file)
-                            .map_err(|_| corrupt("exact PK file identity"))?
-                            .ok_or_else(|| corrupt("exact PK file missing from manifest"))?;
+                            .map_err(|_| corrupt("exact PK file identity"))?;
+                        let Some(state) = state else {
+                            let scanned = scanned
+                                .ok_or_else(|| corrupt("exact PK file missing from manifest"))?;
+                            if scanned.stamp < value.stamp {
+                                return Err(corrupt("uncovered PK lost newer stamp"));
+                            }
+                            results.push((key, Some(scanned)));
+                            continue;
+                        };
                         let file = state.data();
                         let descriptor_bytes = size_of::<DataFileRef>()
                             + 2 * size_of::<usize>()
@@ -144,6 +191,22 @@ impl PkSnapshot for ExactPkSource {
                         })
                     } else {
                         None
+                    };
+                    let location = match (location, scanned) {
+                        (Some(local), Some(scanned)) => {
+                            if local.stamp == scanned.stamp
+                                && (local.file_key != scanned.file_key
+                                    || local.ordinal != scanned.ordinal)
+                            {
+                                return Err(corrupt("conflicting exact/uncovered PK stamp"));
+                            }
+                            Some(if scanned.stamp > local.stamp {
+                                scanned
+                            } else {
+                                local
+                            })
+                        }
+                        (local, scanned) => local.or(scanned),
                     };
                     results.push((key, location));
                 }

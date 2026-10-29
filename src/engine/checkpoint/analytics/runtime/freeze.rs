@@ -287,7 +287,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                             .ok_or_else(|| corrupt("missing Bloom reference"))
                     })
                     .collect::<Result<_, _>>()?,
-                pk_covered: true,
+                pk_covered: !self.physical_rewrite(),
                 statistics: file.statistics.clone(),
             });
             output_states.push(file_state.clone());
@@ -596,6 +596,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         {
             return Err(corrupt("operation already in base"));
         }
+        self.check_exact_origins(&previous, &expectations, &expected_skips)?;
         let primary = self
             .directory(
                 state,

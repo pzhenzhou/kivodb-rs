@@ -330,6 +330,9 @@ async fn analytics_checkpoint_rebase_reader_failure_restores_owned_pause() {
     table.request_checkpoint().unwrap().wait().await.unwrap();
     let survivor = table.put(batch(vec![1])).await.unwrap();
     table.await_queryable(survivor.revision()).await.unwrap();
+    // Inject at the PK consumer boundary. Covered exact lookup no longer reads
+    // the legacy Primary page fixture, so its I/O flag alone cannot fail rebase.
+    let installed = std::mem::replace(&mut *table.inner.pk_source.lock().unwrap(), reader.clone());
     reader.fail.store(true, Ordering::Release);
     assert!(matches!(
         table.publish_checkpoint().unwrap().wait().await,
@@ -350,6 +353,7 @@ async fn analytics_checkpoint_rebase_reader_failure_restores_owned_pause() {
             .is_none()
     );
     reader.fail.store(false, Ordering::Release);
+    *table.inner.pk_source.lock().unwrap() = installed;
     table.discard_local_checkpoint().await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();

@@ -70,6 +70,39 @@ pub struct KeyCodec {
 }
 
 impl KeyCodec {
+    /// Bind only the projected scalar PK leaves, in physical PK order.
+    /// The storage reader resolves nested paths before calling this method.
+    pub(crate) fn bind_projected_primary<'a>(
+        &self,
+        definition: &TableDef,
+        layout: &PhysicalLayout,
+        columns: &'a [ArrayRef],
+        rows: usize,
+    ) -> Result<BoundKeys<'a>, KeyError> {
+        if !layout.matches(definition) || columns.len() != layout.primary_fields().len() {
+            return Err(KeyError::InvalidInput("projected PK shape"));
+        }
+        let mut bindings = Vec::with_capacity(columns.len());
+        for (path, array) in layout.primary_fields().iter().zip(columns) {
+            if array.len() != rows || array.null_count() != 0 {
+                return Err(KeyError::InvalidInput("projected PK validity"));
+            }
+            let (field, _) = definition.resolve(path)?;
+            bindings.push((
+                path.clone(),
+                BoundValue::new(array.as_ref(), &field.logical_type)?,
+            ));
+        }
+        Ok(BoundKeys {
+            bindings,
+            keys: BTreeMap::new(),
+            primary: (0..columns.len()).collect(),
+            timeline: Vec::new(),
+            rows,
+            max_bytes: self.max_bytes,
+        })
+    }
+
     /// Compose the persisted cluster order from already validated row keys.
     /// Each field tuple has one codec prefix; the composed tuple has one prefix.
     pub(crate) fn cluster_from_keys(
@@ -385,6 +418,13 @@ pub struct BoundKeys<'a> {
 }
 
 impl BoundKeys<'_> {
+    pub(crate) fn primary_at(&self, row: usize) -> Result<EncodedKey, KeyError> {
+        if row >= self.rows {
+            return Err(KeyError::InvalidInput("projected PK ordinal"));
+        }
+        self.tuple(&self.primary, row)
+    }
+
     /// Preserve all input rows and input order, including repeated full PKs.
     pub fn encode_primary(&self) -> Result<Vec<PrimaryRow>, KeyError> {
         (0..self.rows)

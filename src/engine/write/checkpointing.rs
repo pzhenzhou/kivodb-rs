@@ -245,7 +245,7 @@ impl WriteTable {
         let ticket = CheckpointTicket {
             completion: state.completion.subscribe(),
         };
-        if target.revision == view.checkpoint() && !self.exact_rewrite_requested()? {
+        if target.revision == view.checkpoint() && !self.index_metadata_requested(view)? {
             state.completion.send_replace(Some(Ok(LocalReady {
                 compaction: None,
                 target,

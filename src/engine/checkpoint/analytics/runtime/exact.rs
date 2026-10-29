@@ -1,6 +1,6 @@
 //! PK artifacts use the same output identity, receipt cache and CAS as data.
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use tokio::task;
@@ -12,13 +12,60 @@ use crate::common::config::ArtifactCaps;
 use crate::common::identity::VersionStamp;
 use crate::index::EncodedKey;
 use crate::index::base::DirectorySnapshot;
-use crate::index::exact::{ExactLocation, ExactMutation, Generation};
+use crate::index::exact::{ExactDirectory, ExactLocation, ExactMutation, Generation};
 use crate::storage::analytics::exact::{BbtreeDirectory, persist};
 use crate::storage::analytics::file_write::{ArtifactBytes, DataObjects};
 use crate::storage::analytics::page::LeafValue;
+use crate::storage::analytics::tree::Expectation;
 use crate::storage::analytics::{ObjectKind, ObjectRef, references};
 
 impl<S: DataObjects + 'static> Ready<S> {
+    // Freeze runs under the publication CPU permit. Bound each lookup batch
+    // independently of the number of compaction output rows.
+    pub(super) fn check_exact_origins(
+        &self,
+        previous: &DirectorySnapshot,
+        expectations: &BTreeMap<Vec<u8>, Expectation>,
+        expected_skips: &BTreeSet<Vec<u8>>,
+    ) -> Result<(), EngineError> {
+        if expectations.is_empty() {
+            return Ok(());
+        }
+        let exact = previous
+            .exact
+            .as_ref()
+            .ok_or_else(|| checkpoint::corrupt("compaction exact directory absent"))?;
+        let mut inputs = expectations.iter().peekable();
+        while inputs.peek().is_some() {
+            let batch: Vec<_> = inputs.by_ref().take(128).collect();
+            let keys = batch
+                .iter()
+                .map(|(key, _)| EncodedKey::from_record(key))
+                .collect::<Result<Vec<_>, _>>()?;
+            let values = exact.lookup_batch(&keys, self.config.memory_bytes)?;
+            if values.len() != batch.len() {
+                return Err(checkpoint::corrupt("compaction PK result association"));
+            }
+            for ((key, expected), value) in batch.into_iter().zip(values) {
+                let Expectation::Value(LeafValue::Primary(expected)) = expected else {
+                    return Err(checkpoint::corrupt("compaction PK expectation kind"));
+                };
+                let matches = value.as_ref().is_some_and(|value| {
+                    value.stamp.revision == expected.revision
+                        && value.stamp.mutation_ordinal == expected.mutation_ordinal
+                        && value.file == expected.location.0
+                        && value.ordinal == expected.location.1
+                });
+                if matches == expected_skips.contains(key) {
+                    return Err(checkpoint::corrupt(
+                        "compaction exact PK mismatch outside D_new",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn exact_directory(
         &self,
         state: &mut FreezeState,
@@ -100,8 +147,11 @@ impl<S: DataObjects + 'static> Ready<S> {
                 let candidate = if over_download || requested {
                     base.rewrite_updated(generation, &mutations)?.directory
                 } else {
-                    match base.updated(generation, &mutations) {
-                        Ok(directory) => directory,
+                    match base.batch_upsert(generation, &mutations) {
+                        Ok(directory) => (directory.as_ref() as &dyn Any)
+                            .downcast_ref::<BbtreeDirectory>()
+                            .ok_or_else(|| checkpoint::corrupt("PK update backend changed"))?
+                            .clone(),
                         Err(EngineError::ReservationRejected(rejection))
                             if rejection.dimension == "exact memory layers"
                                 && rejection.history.as_ref() == Some(&identity) =>

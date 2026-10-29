@@ -20,3 +20,5 @@ pub mod exact_source;
 
 #[cfg(test)]
 pub(crate) mod exact_tests;
+
+pub(crate) mod pk_files;

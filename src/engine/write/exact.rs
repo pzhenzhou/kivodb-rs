@@ -82,6 +82,17 @@ impl Coordinator {
     }
 }
 impl WriteTable {
+    pub(crate) fn index_metadata_requested(&self, view: &ReadView) -> Result<bool, EngineError> {
+        if self.exact_rewrite_requested()? {
+            return Ok(true);
+        }
+        view.directories()
+            .and_then(|snapshot| snapshot.files.as_ref())
+            .map_or(Ok(false), |files| {
+                files.has_uncovered_files().map_err(checkpoint::corrupt)
+            })
+    }
+
     pub(crate) fn exact_rewrite_requested(&self) -> Result<bool, EngineError> {
         self.inner
             .service

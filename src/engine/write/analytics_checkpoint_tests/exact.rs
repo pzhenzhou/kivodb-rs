@@ -240,7 +240,7 @@ async fn exact_pk_source_pins_manifest_and_preserves_tail_duplicate_order() {
     service.wal.close().await.unwrap();
 }
 
-fn changed_files(
+pub(super) fn changed_files(
     snapshot: &DirectorySnapshot,
     covered: bool,
     delete_all: bool,
