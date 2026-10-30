@@ -6,22 +6,19 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 
 use super::*;
-use crate::catalog::MetadataObjects;
 use crate::common::config::{ArtifactCaps, FileWriteConfig};
 use crate::common::identity::LogIdentity;
-use crate::object_store::{
-    self, ListedObject, Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ObjectVersion,
-    ReadTarget, VerifiedBytes, WriteCondition,
-};
-use crate::resources::Ledger;
-use crate::storage::analytics::page::gc_graph::{
-    Coverage, EdgeOrdinal, GraphRecord, GraphValue, Node,
-};
-use crate::storage::analytics::page::gc_graph_job::{
+use crate::format::page::gc_graph::{Coverage, EdgeOrdinal, GraphRecord, GraphValue, Node};
+use crate::format::page::gc_graph_job::{
     ChunkSequence, GraphJobRecord, JobOrdinal, JobPhase, TransitionId,
 };
-use crate::storage::analytics::page::gc_work::{WorkRecord, WorkSource, WorkState};
-use crate::storage::analytics::page::{LeafEntry, LeafValue};
+use crate::format::page::gc_work::{WorkRecord, WorkSource, WorkState};
+use crate::format::page::{LeafEntry, LeafValue};
+use crate::object_store::{
+    self, ListedObject, MetadataObjects, Object, ObjectBytes, ObjectError, ObjectIdentity,
+    ObjectKey, ObjectVersion, ReadTarget, VerifiedBytes, WriteCondition,
+};
+use crate::resources::Ledger;
 use crate::storage::analytics::read::ReadCancellation;
 use crate::storage::analytics::tree::scheduler::{PageRequest, PageSource};
 use crate::storage::analytics::tree::{BuildError, Expectation, Mutation, PageSet};
@@ -761,9 +758,9 @@ async fn gc_snapshot_recovery_rejects_missing_or_corrupt_dependencies() {
     fixture.writer.close().await.unwrap();
 }
 
-fn source_record(ordinal: u64) -> crate::storage::analytics::page::gc_source::SourceRecord {
-    use crate::storage::analytics::page::gc_source::{SourceRecord, Traversal};
-    use crate::storage::analytics::page::gc_work::CandidateOrdinal;
+fn source_record(ordinal: u64) -> crate::format::page::gc_source::SourceRecord {
+    use crate::format::page::gc_source::{SourceRecord, Traversal};
+    use crate::format::page::gc_work::CandidateOrdinal;
     let manifest = ObjectIdentity {
         key: ObjectKey::new("rust-analytics-1/checkpoint/source").unwrap(),
         version: ObjectVersion("manifest-version".into()),

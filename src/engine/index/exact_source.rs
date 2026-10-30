@@ -10,7 +10,7 @@ use super::base::{
     BaseLocation, DeletionRequest, DeletionSource, PkRequest, PkResults, PkSnapshot,
 };
 use super::exact::{ExactLocation, Generation};
-use crate::api::EngineError;
+use crate::domain::error::EngineError;
 use crate::storage::analytics::{DataFileRef, ObjectRef, SELECTION_PAGE_ROWS, SelectionMode};
 
 /// Q adapter. Composition supplies deletion reads and a shared blocking-work limit.

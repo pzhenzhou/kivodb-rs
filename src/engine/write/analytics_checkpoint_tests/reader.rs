@@ -11,13 +11,13 @@ use vortex::io::runtime::tokio::TokioRuntime;
 use super::super::input;
 use super::super::publication_tests::Memory;
 use super::*;
-use crate::api::EngineError;
 use crate::checkpoint;
 use crate::checkpoint::compaction::{
     CompactionBatch, CompactionInput, CompactionRequest, CompactionSource,
 };
 use crate::common::config::StorageLimits;
 use crate::common::identity::VersionStamp;
+use crate::domain::error::EngineError;
 use crate::index::base::{
     BaseLocation, DeletionRequest, DeletionSource, DirectorySnapshot, OperationRequest,
     OperationSource, PkRequest, PkResults, PkSnapshot,

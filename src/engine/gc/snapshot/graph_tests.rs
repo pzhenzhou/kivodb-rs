@@ -5,12 +5,12 @@ use super::{
     ChunkSequence, Fixture, GraphValue, IndexCommit, changes, deadline, graph_changes,
     graph_job_record, loaded_tree, source_record,
 };
-use crate::api::EngineError;
 use crate::common::config::GcPersistenceConfig;
+use crate::domain::error::EngineError;
+use crate::format::page::LeafValue;
+use crate::format::page::gc_work::WorkSource;
 use crate::gc::snapshot::{self, Candidates, Commit, empty_graph, empty_graph_job, empty_source};
 use crate::object_store::ObjectVersion;
-use crate::storage::analytics::page::LeafValue;
-use crate::storage::analytics::page::gc_work::WorkSource;
 use crate::storage::analytics::read::ReadCancellation;
 use crate::storage::analytics::tree::scheduler::{PageRequest, PageSource};
 use crate::storage::analytics::tree::{Expectation, Link, Mutation, PageSet};
@@ -482,7 +482,7 @@ async fn gc_indexes_publish_atomically_across_failures() {
             };
             Arc::make_mut(work).source = WorkSource::Manifest {
                 manifest: record.traversal.as_ref().unwrap().current.clone(),
-                ordinal: crate::storage::analytics::page::gc_work::CandidateOrdinal(ordinal as u64),
+                ordinal: crate::format::page::gc_work::CandidateOrdinal(ordinal as u64),
             };
         }
         let work = work_tree

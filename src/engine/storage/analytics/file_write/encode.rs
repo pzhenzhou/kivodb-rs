@@ -19,15 +19,15 @@ use super::{
     ArtifactBytes, DataObjects, EncodedArtifact, EncodedFile, FileDigests, FileSink, FileTicket,
     FileWriter, TempPath, format_error, integrity_error, invalid, join_error, local, storage,
 };
-use crate::api::EngineError;
 use crate::common::config::{
     ANALYTICS_DATA_MAX_BYTES, ArtifactCaps, FlatEncodingBound, FlatWriteLimits,
 };
 use crate::common::identity;
+use crate::domain::error::EngineError;
+use crate::format::integrity::hash_encoded_file;
 use crate::object_store;
 use crate::resources::{Claim, Lease};
 use crate::storage::analytics::FormatError;
-use crate::storage::analytics::integrity::hash_encoded_file;
 use crate::storage::flat_probe;
 use crate::storage::flat_probe::FlatInput;
 

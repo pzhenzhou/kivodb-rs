@@ -1,5 +1,4 @@
 //! Coalesced cross-history requests reuse the checkpoint maintenance owner.
-use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::path::Path;
@@ -13,13 +12,14 @@ use tokio::time::Instant;
 
 use super::publication::{self, Remote};
 use super::{ReadView, Table, WriteService, WriteTable};
-use crate::api::{EngineError, LogIdentity};
 use crate::catalog::persistence;
 use crate::checkpoint;
 use crate::common::config::ArtifactCaps;
+use crate::common::identity::LogIdentity;
+use crate::directory::bbtree::{BbtreeDirectory, local, persist, recover};
+use crate::domain::error::EngineError;
 use crate::object_store::{self, ObjectBytes, ReadTarget};
 use crate::resources::{Claim, Lease};
-use crate::storage::analytics::exact::{BbtreeDirectory, local, persist, recover};
 use crate::storage::analytics::{ObjectRef, references};
 
 #[derive(Default)]
@@ -67,10 +67,9 @@ impl Coordinator {
         let rewritten = view
             .directories()
             .and_then(|snapshot| snapshot.exact.as_ref())
-            .and_then(|directory| {
-                (directory.as_ref() as &dyn Any).downcast_ref::<BbtreeDirectory>()
-            })
-            .is_some_and(|directory| directory.layer_counts() == (0, 0));
+            .is_some_and(|directory| {
+                crate::directory::checkpoint::fully_rewritten(directory.as_ref())
+            });
         if rewritten {
             self.0
                 .lock()
@@ -113,10 +112,7 @@ pub(super) async fn install_local(table: &Arc<Table>, view: &ReadView) -> Result
     else {
         return Ok(());
     };
-    let directory = (directory.as_ref() as &dyn Any)
-        .downcast_ref::<BbtreeDirectory>()
-        .ok_or_else(|| checkpoint::corrupt("installed exact backend"))?
-        .clone();
+    let install = crate::directory::checkpoint::installation(directory.as_ref())?;
     let permit = table
         .service
         .exact_work
@@ -126,7 +122,7 @@ pub(super) async fn install_local(table: &Arc<Table>, view: &ReadView) -> Result
         .map_err(|_| EngineError::Closed)?;
     task::spawn_blocking(move || {
         let _permit = permit;
-        directory.install_local()
+        install()
     })
     .await
     .map_err(checkpoint::worker_error)?
@@ -314,9 +310,9 @@ mod tests {
 
     use crate::api::ServiceLifecycle;
     use crate::catalog::DropOptions;
-    use crate::index::base::DirectorySnapshot;
-    use crate::storage::analytics::exact::release_tests::Fixture;
-    use crate::storage::analytics::exact::{local, release_tests};
+    use crate::directory::DirectorySnapshot;
+    use crate::directory::bbtree::release_tests::Fixture;
+    use crate::directory::bbtree::{local, release_tests};
     use crate::write::analytics_checkpoint_tests::database::Database;
     use crate::write::{analytics_checkpoint_tests, maintenance_tests, publication_tests};
 

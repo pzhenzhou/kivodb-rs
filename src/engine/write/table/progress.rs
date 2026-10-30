@@ -6,10 +6,11 @@ use tokio::time::Instant;
 
 use super::{WriteTable, failed};
 use crate::api::{
-    CheckpointTracker, CommitResult, EngineError, HealthSnapshot, OperationId, OperationResolution,
-    OperationState, OperationTracker, Progress, QueryableTracker, RetainedResult,
+    CheckpointTracker, CommitResult, HealthSnapshot, OperationResolution, OperationState,
+    OperationTracker, Progress, QueryableTracker, RetainedResult,
 };
-use crate::common::identity::RevisionToken;
+use crate::common::identity::{OperationId, RevisionToken};
+use crate::domain::error::EngineError;
 use crate::index::base::OperationRequest;
 use crate::resources::Claim;
 use crate::storage::analytics::OriginalResult;

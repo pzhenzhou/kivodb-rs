@@ -3,8 +3,9 @@ use std::sync::Arc;
 
 use super::measure_tests::LiveFiles;
 use super::{FilesFixture, batch, fixture_files, setup};
-use crate::api::{EngineError, QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
 use crate::checkpoint::compaction::Readers;
+use crate::domain::error::EngineError;
 
 /// The compaction writer caps every object at `compaction.target_bytes`,
 /// including index packs and control metadata, whose bounds are the format

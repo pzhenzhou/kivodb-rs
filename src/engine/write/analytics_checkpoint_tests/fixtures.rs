@@ -10,7 +10,7 @@ use super::super::publication_tests::Memory;
 use super::super::recovery::{RecoveryRequest, RecoveryRoots, RecoverySource};
 use super::super::{analytics_tests, compaction, publication_tests};
 use super::*;
-use crate::api::{EngineError, QueryableTracker, Writer};
+use crate::api::{QueryableTracker, Writer};
 use crate::authority;
 use crate::catalog::PhysicalLayoutSpec;
 use crate::catalog::persistence::Limits;
@@ -20,6 +20,7 @@ use crate::checkpoint::compaction::{
     CompactionBatch, CompactionInput, CompactionItem, CompactionRequest, CompactionSource,
 };
 use crate::common::config::{AnalyticsFormatLimits, KivoConfig};
+use crate::domain::error::EngineError;
 use crate::index::base::{
     DescriptorBatch, DescriptorRequest, DescriptorSource, DescriptorStream, DirectorySnapshot,
 };

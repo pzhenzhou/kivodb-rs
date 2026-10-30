@@ -2,7 +2,8 @@ use std::sync::Mutex;
 
 use super::tests::{batch, close, config, fixture, until};
 use super::*;
-use crate::api::{EngineError, QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
+use crate::domain::error::EngineError;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn impossible_result_history_blocks_only_new_work() {
@@ -181,6 +182,7 @@ async fn incremental_checkpoint_keeps_winners_and_original_results() {
     assert!(manifest.get("zonemap_index").is_some());
     assert!(manifest.get("deletions").is_some());
     use crate::api::{OperationState, OperationTracker};
+
     assert!(
         matches!(table.resolve_operation(first.operation).await.unwrap().state, OperationState::Committed(result) if result.result.original == first.original)
     );
@@ -215,6 +217,7 @@ async fn poisoned_checkpoint_owners_finish_close_with_failure() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closed_resolution_preserves_known_results_and_rejects_absence() {
     use crate::api::{OperationState, OperationTracker};
+
     let dir = tempfile::tempdir().unwrap();
     let c = config(&dir);
     let (_, service, tables) = fixture(&c, &["closed_resolution"]).await;

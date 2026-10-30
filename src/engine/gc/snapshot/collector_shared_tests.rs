@@ -5,11 +5,11 @@ use super::Fixture;
 use super::collector_budget_tests::change;
 use super::collector_tests::{config, initialize, object, run, transaction};
 use super::owner_tests::object as metadata;
+use crate::format::page::LeafValue;
+use crate::format::page::gc_graph_job::JobPhase;
 use crate::gc::collector::Collector;
 use crate::gc::{Registry, discovery, graph, source};
 use crate::storage::analytics::pack::PackProposal;
-use crate::storage::analytics::page::LeafValue;
-use crate::storage::analytics::page::gc_graph_job::JobPhase;
 use crate::storage::analytics::tree::{Expectation, Mutation, PageSet, Tree};
 use crate::storage::analytics::{DirectoryKind, PageSchema};
 
@@ -17,8 +17,7 @@ use crate::storage::analytics::{DirectoryKind, PageSchema};
 async fn legacy_manifest_sweep_preserves_shared_pack_until_last_root_release() {
     let fixture = Fixture::new();
     let schema = object(&fixture, "legacy/schema").await;
-    use crate::catalog::MetadataObjects;
-    use crate::object_store::{ObjectBytes, ObjectKey, WriteCondition};
+    use crate::object_store::{MetadataObjects, ObjectBytes, ObjectKey, WriteCondition};
     use crate::storage::analytics::{
         ObjectKind, ObjectRef, OriginalResult, RevisionRecord, records,
     };

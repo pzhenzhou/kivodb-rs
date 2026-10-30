@@ -3,8 +3,9 @@ use tokio::time;
 
 use super::super::{publication_tests, tests};
 use super::*;
-use crate::api::{CheckpointPhase, EngineError, QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{CheckpointPhase, QueryableTracker, ServiceLifecycle, Writer};
 use crate::checkpoint::compaction::Readers;
+use crate::domain::error::EngineError;
 use crate::object_store::ObjectError;
 
 #[tokio::test]

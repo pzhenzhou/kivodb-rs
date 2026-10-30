@@ -17,7 +17,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::api::{EngineError, OperationId};
+use crate::common::identity::OperationId;
+use crate::domain::error::EngineError;
+
 /// Consumer boundary injected by composition. Failure precedes WAL/revision work.
 pub(crate) trait OperationIds: Send + Sync {
     fn generate(&self) -> Result<OperationId, EngineError>;

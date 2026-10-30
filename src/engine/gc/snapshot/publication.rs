@@ -4,9 +4,9 @@ use std::sync::Arc;
 use tokio::time::Instant;
 
 use super::{Recovered, format};
-use crate::api::EngineError;
 use crate::common::config::GcPersistenceConfig;
 use crate::common::identity;
+use crate::domain::error::EngineError;
 use crate::gc::control::{ConfirmedRoot, Publication};
 use crate::object_store::ObjectKey;
 use crate::storage::analytics::ObjectRef;

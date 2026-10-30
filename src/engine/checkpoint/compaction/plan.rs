@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use super::catalog::Entry;
 use super::fanout::{self, Bounds};
-use crate::api::EngineError;
 use crate::common::config::CompactionConfig;
-use crate::storage::analytics::page::FileKey;
+use crate::domain::error::EngineError;
+use crate::format::page::FileKey;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reason {
@@ -78,14 +78,7 @@ pub(crate) struct ReferenceRange {
     pub weight: f64,
     pub open: bool,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-/// Exact input, split and neighborhood identity of one attempt. The policy
-/// configuration is fixed for the process, so it is not part of the identity.
-pub struct PlanIdentity {
-    pub inputs: Vec<FileKey>,
-    pub cuts: Vec<Vec<u8>>,
-    pub(crate) layout: Vec<Arc<Entry>>,
-}
+pub use crate::domain::plan::PlanIdentity;
 impl PlanIdentity {
     pub(crate) fn bytes(&self) -> u64 {
         // Layout entries retain their existing catalog leases. Charge only

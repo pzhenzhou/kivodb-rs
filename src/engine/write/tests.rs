@@ -7,12 +7,13 @@ use tokio::{task, time};
 
 use super::*;
 use crate::api::{
-    CheckpointTracker, EngineError, OperationState, OperationTracker, Put, QueryableTracker,
-    ServiceLifecycle, UnknownCause, Writer,
+    CheckpointTracker, OperationState, OperationTracker, Put, QueryableTracker, ServiceLifecycle,
+    Writer,
 };
 use crate::catalog::TableSpec;
 use crate::common::config::DynamicLimits;
 use crate::common::identity::OperationId;
+use crate::domain::error::{EngineError, UnknownCause};
 use crate::wal::{
     LogIdentity, RecordBody, RecoveryBaseline, RecoveryReader, RevisionToken, SchemaDefinition,
     WalStorage, WalStore,
@@ -526,7 +527,7 @@ mod fixtures;
 use fixtures::fixture_with_ids;
 pub(super) use fixtures::{Hooks, batch, close, config, definition, fixture, until};
 
-pub(super) fn base_values(view: &ReadView) -> Vec<crate::index::exact::ExactLocation> {
+pub(super) fn base_values(view: &ReadView) -> Vec<crate::directory::ExactLocation> {
     view.directories()
         .unwrap()
         .exact

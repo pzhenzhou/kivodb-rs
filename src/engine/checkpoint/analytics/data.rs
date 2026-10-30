@@ -4,9 +4,9 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 
-use crate::api::EngineError;
 use crate::common::config::{FileWriteConfig, FlatEncodingBound};
 use crate::common::schema::TableDef;
+use crate::domain::error::EngineError;
 use crate::index::KeyCodec;
 use crate::storage::analytics::HistoryFormat;
 use crate::storage::analytics::file_write::ArtifactBytes;
@@ -189,7 +189,7 @@ pub(crate) struct LocalData {
 }
 struct Materializer {
     reader: super::sort::Reader,
-    view: Arc<crate::write::ReadView>,
+    view: Arc<crate::visibility::ReadView>,
     pending: Option<(super::sort::Row, RecordBatch)>,
 }
 impl Materializer {
@@ -211,7 +211,7 @@ impl Materializer {
                         let raw = self.view.tail().record(row.revision).ok_or_else(|| {
                             super::super::corrupt("missing captured winner revision")
                         })?;
-                        let crate::wal::RecordBody::Data {
+                        let crate::domain::record::RecordBody::Data {
                             payload: Some(payload),
                             mutations,
                             ..
@@ -262,7 +262,7 @@ impl Materializer {
 /// The caller owns the checkpoint workspace and temporary directory until this
 /// operation and all encoding tickets finish. Files carry independent leases.
 pub(crate) async fn encode<S: crate::storage::analytics::file_write::DataObjects + 'static>(
-    view: Arc<crate::write::ReadView>,
+    view: Arc<crate::visibility::ReadView>,
     sorted: super::sort::Run,
     writer: Arc<crate::storage::analytics::file_write::FileWriter<S>>,
     config: crate::common::config::CheckpointConfig,
@@ -315,7 +315,7 @@ pub(crate) async fn encode<S: crate::storage::analytics::file_write::DataObjects
 pub(crate) async fn encode_block<
     S: crate::storage::analytics::file_write::DataObjects + 'static,
 >(
-    view: &Arc<crate::write::ReadView>,
+    view: &Arc<crate::visibility::ReadView>,
     writer: &Arc<crate::storage::analytics::file_write::FileWriter<S>>,
     config: &crate::common::config::CheckpointConfig,
     files: &mut Vec<LocalFile>,

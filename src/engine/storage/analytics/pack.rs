@@ -6,8 +6,8 @@ use super::file_write::{ArtifactBytes, DataObjects, EncodedArtifact, FileTicket,
 use super::page::Page;
 use super::tree::{Candidate, Link, LocalRef, Node};
 use super::*;
-use crate::api::EngineError;
 use crate::common::config::PackBudget;
+use crate::domain::error::EngineError;
 use crate::object_store::ObjectKey;
 
 struct Block {
@@ -130,7 +130,7 @@ impl PackProposal {
         &mut self,
         writer: &Arc<FileWriter<S>>,
         deadline: Option<tokio::time::Instant>,
-        protection: Option<&Arc<crate::gc::Output>>,
+        protection: Option<&Arc<crate::protection::Output>>,
     ) -> Result<PackedCandidate, EngineError> {
         let prefix = if matches!(
             self.candidate.tree.binding().directory,

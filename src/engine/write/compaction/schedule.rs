@@ -5,8 +5,9 @@ use std::sync::atomic::Ordering;
 use super::super::WriteService;
 use super::work::turn;
 use super::{prepare, settled, update, work};
-use crate::api::{CheckpointPhase, EngineError};
+use crate::api::CheckpointPhase;
 use crate::checkpoint;
+use crate::domain::error::EngineError;
 use crate::write::{Table, WriteTable};
 
 #[derive(Default)]

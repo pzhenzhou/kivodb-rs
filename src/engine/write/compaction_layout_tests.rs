@@ -11,9 +11,10 @@ use super::analytics_checkpoint_tests::{
     FilesStreamFixture, Reader, compaction_flush_values, compaction_potential, fixture_files, setup,
 };
 use super::publication_tests::Memory;
-use crate::api::{EngineError, ServiceLifecycle};
+use crate::api::ServiceLifecycle;
 use crate::checkpoint::compaction::sim::{self, FileShape, Mirror, RealFile, SplitPlan};
 use crate::checkpoint::compaction::{CompactionRequest, Cursor, Readers};
+use crate::domain::error::EngineError;
 use crate::index::base::{DescriptorRequest, DescriptorSource, DescriptorStream};
 
 /// Reads the file directory of each requested snapshot, so that repeated

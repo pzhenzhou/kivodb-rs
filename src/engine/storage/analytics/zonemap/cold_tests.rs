@@ -2,10 +2,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
-use crate::catalog::MetadataObjects;
 use crate::object_store::{
-    Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ObjectVersion, ReadTarget,
-    WriteCondition,
+    MetadataObjects, Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ObjectVersion,
+    ReadTarget, WriteCondition,
 };
 
 #[derive(Default)]

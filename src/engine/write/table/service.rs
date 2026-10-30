@@ -6,11 +6,11 @@ use tokio::sync::Semaphore;
 
 use super::{WriteClock, WriteService, wal_rejected};
 use crate::admission::PutAdmission;
-use crate::api::EngineError;
 use crate::common::config::{KivoConfig, MaintenanceLimits};
-use crate::gc::Registry;
+use crate::directory::bbtree::ExactResources;
+use crate::domain::error::EngineError;
+use crate::protection::Registry;
 use crate::resources::{Claim, Ledger, ReservedPool};
-use crate::storage::analytics::exact::ExactResources;
 use crate::wal::{WalExecutor, WalStore};
 use crate::write::{compaction, indexing, input, operation_id};
 
@@ -115,6 +115,7 @@ impl WriteService {
             checkpoint_cpu: Arc::new(Semaphore::new(config.checkpoint.workers)),
             compaction_space: Arc::new(Semaphore::new(config.compaction.workers)),
             compaction_queue: Mutex::new(compaction::Queue::default()),
+            gc_client: Arc::new(crate::gc::Client::default()),
             protection: Arc::new(Registry::with_ledger(resources.clone(), config.gc.clone())),
             maintenance_cpu: Arc::new(Semaphore::new(config.checkpoint.workers)),
             observation_slots: Arc::new(Semaphore::new(config.checkpoint.workers)),

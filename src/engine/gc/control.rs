@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::api::EngineError;
 use crate::catalog::{CatalogError, MetadataObjects, persistence};
-use crate::checkpoint;
+use crate::domain::error::EngineError;
+use crate::domain::failure;
 use crate::object_store::{
     self, Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ReadTarget, WriteCondition,
 };
@@ -68,7 +68,7 @@ impl Root {
             || self.snapshot.version.0.len() > 4096
             || self.snapshot.length == 0
         {
-            return Err(checkpoint::corrupt("GC control identity"));
+            return Err(failure::corrupt("GC control identity"));
         }
         Ok(())
     }
@@ -129,7 +129,7 @@ fn decode(object: Object, database: &str, max_bytes: usize) -> Result<ConfirmedR
         || object.identity.length != object.bytes.len() as u64
         || object.identity.sha256 != object_store::digest(object.bytes.as_slice())
     {
-        return Err(checkpoint::corrupt("GC control response identity"));
+        return Err(failure::corrupt("GC control response identity"));
     }
     #[derive(Deserialize)]
     struct Header {
@@ -155,7 +155,7 @@ fn metadata_error(error: CatalogError) -> EngineError {
         CatalogError::ResourceExhausted => EngineError::ResourceExhausted {
             resource: "GC control bytes",
         },
-        error => checkpoint::corrupt(error),
+        error => failure::corrupt(error),
     }
 }
 
@@ -294,7 +294,7 @@ impl<S: MetadataObjects> Publication<S> {
             || identity.version.0.is_empty()
             || identity.version.0.len() > 4096
         {
-            return Err(checkpoint::corrupt("GC control write receipt"));
+            return Err(failure::corrupt("GC control write receipt"));
         }
         let confirmed = ConfirmedRoot {
             root: self.root.clone(),

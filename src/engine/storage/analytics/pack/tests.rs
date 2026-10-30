@@ -3,8 +3,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
-use crate::catalog::MetadataObjects;
-use crate::object_store::*;
+use crate::object_store::{MetadataObjects, *};
 
 #[derive(Default)]
 struct Store {

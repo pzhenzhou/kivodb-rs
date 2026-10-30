@@ -2,14 +2,14 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::{Fixture, IndexCommit, changes, deadline, loaded_tree};
-use crate::api::EngineError;
 use crate::common::config::GcPersistenceConfig;
+use crate::domain::error::EngineError;
+use crate::format::page::LeafValue;
+use crate::format::page::gc_sweep::{SweepId, SweepPrefix, SweepRecord, SweepState};
+use crate::format::page::gc_work::{WorkRecord, WorkSource, WorkState};
 use crate::gc::snapshot::{self, Candidates, Commit, Recovered};
 use crate::gc::sweep;
 use crate::object_store::{ListedObject, ObjectKey, ObjectPage, ObjectVersion};
-use crate::storage::analytics::page::LeafValue;
-use crate::storage::analytics::page::gc_sweep::{SweepId, SweepPrefix, SweepRecord, SweepState};
-use crate::storage::analytics::page::gc_work::{WorkRecord, WorkSource, WorkState};
 use crate::storage::analytics::tree::{Expectation, Mutation, PageSet};
 
 pub(super) fn record() -> SweepRecord {

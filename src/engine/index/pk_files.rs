@@ -12,16 +12,15 @@ use super::KeyCodec;
 use super::base::{
     BaseLocation, DeletionRequest, DeletionSource, PkRequest, PkResults, PkSnapshot,
 };
-use crate::api::EngineError;
-use crate::catalog::MetadataObjects;
 use crate::common::config::FileWriteConfig;
 use crate::common::identity::VersionStamp;
 use crate::common::schema::TableDef;
-use crate::object_store::{ObjectIdentity, ObjectKey, ObjectVersion, ReadTarget};
+use crate::domain::error::EngineError;
+use crate::format::page::FileKey;
+use crate::object_store::{MetadataObjects, ObjectIdentity, ObjectKey, ObjectVersion, ReadTarget};
 use crate::resources::{Claim, Ledger};
 use crate::storage::analytics::SELECTION_PAGE_ROWS;
 use crate::storage::analytics::file_write::Registry;
-use crate::storage::analytics::page::FileKey;
 use crate::storage::pk_columns;
 
 /// Composition shares the ledger and blocking-work limit and drains the registry

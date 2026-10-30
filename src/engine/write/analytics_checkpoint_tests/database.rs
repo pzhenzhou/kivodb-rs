@@ -7,10 +7,10 @@ use futures_util::future::BoxFuture;
 
 use super::compaction_exact::RemoteRoots;
 use super::reader::Reader;
-use crate::api::EngineError;
 use crate::catalog::{CatalogError, MetadataObjects};
 use crate::common::config::KivoConfig;
 use crate::common::identity::LogIdentity;
+use crate::domain::error::EngineError;
 use crate::storage::analytics::HistoryFormat;
 use crate::storage::analytics::file_write::DataObjects;
 use crate::write::WriteTable;

@@ -9,14 +9,14 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, watch};
 
 use super::{ReadView, Table, WriteTable, checkpointing, compaction};
-use crate::api::{
-    CheckpointPhase, EngineError, LogIdentity, RemotePhase, RetryClass, RevisionToken,
-};
+use crate::api::CheckpointPhase;
 use crate::authority::{Current, Head};
 use crate::catalog::persistence::{self as io, Limits};
 use crate::catalog::{CatalogError, MetadataObjects};
 use crate::checkpoint::compaction::catalog::Catalog;
+use crate::common::identity::{LogIdentity, RevisionToken};
 use crate::common::metrics;
+use crate::domain::error::{EngineError, RemotePhase, RetryClass};
 use crate::object_store::{
     Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ObjectVersion, ReadTarget,
     WriteCondition,

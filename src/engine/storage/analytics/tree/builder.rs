@@ -5,7 +5,7 @@ use super::node::{Branch, Contents, Link, LocalRef, Node};
 use super::operations::{BuildError, Expectation, Mismatch, Mutation, PageSet, Tree, link_summary};
 use super::resources::NodeReservation;
 use super::view::load;
-use crate::storage::analytics::page::LeafEntry;
+use crate::format::page::LeafEntry;
 use crate::storage::analytics::{
     FormatError, IpcBounds, PageRef, PageShape, ReferenceBound, page, page_schema,
 };

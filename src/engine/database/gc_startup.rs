@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex};
 use futures_util::future::BoxFuture;
 use tokio::time::Instant;
 
-use crate::api::EngineError;
 use crate::catalog::{CatalogError, MetadataObjects};
 use crate::common::config::{AnalyticsFormatLimits, KivoConfig};
 use crate::common::identity::LogIdentity;
+use crate::domain::error::EngineError;
 use crate::gc::snapshot::Recovered;
 use crate::gc::snapshot::recovery::Recovery;
 use crate::object_store::ObjectError;
@@ -31,7 +31,8 @@ pub(super) struct Request<O: MetadataObjects> {
     pub mode: Mode,
     pub config: KivoConfig,
     pub ledger: Arc<Ledger>,
-    pub protection: Arc<crate::gc::Registry>,
+    pub client: Arc<crate::gc::Client>,
+    pub protection: Arc<crate::protection::Registry>,
 }
 
 /// Retains the confirmed five-index snapshot even when no WriteTable exists.
@@ -111,6 +112,7 @@ pub(super) fn start<S: DataObjects>(
                     writer.clone(),
                     request.objects,
                     request.protection,
+                    request.client,
                     config.gc.clone(),
                 )
                 .await

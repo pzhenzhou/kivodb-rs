@@ -5,13 +5,12 @@ use super::super::publication_tests;
 use super::super::publication_tests::Memory;
 use super::super::recovery::UnavailableRecoverySource;
 use super::*;
-use crate::api::{
-    EngineError, OperationState, OperationTracker, QueryableTracker, ServiceLifecycle, Writer,
-};
+use crate::api::{OperationState, OperationTracker, QueryableTracker, ServiceLifecycle, Writer};
 use crate::authority;
 use crate::catalog::persistence::Limits;
 use crate::catalog::{AnalyticsSpec, CatalogError};
 use crate::common::config::AnalyticsFormatLimits;
+use crate::domain::error::EngineError;
 use crate::storage::analytics::ObjectKind;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -227,7 +226,7 @@ async fn close_restart_keeps_shards_and_recovery_gates_admission() {
 
     use tokio::sync::Semaphore;
 
-    use crate::storage::analytics::exact::{BbtreeDirectory, local};
+    use crate::directory::bbtree::{BbtreeDirectory, local};
 
     struct Paused {
         source: RecoveryFixture,
@@ -269,7 +268,7 @@ async fn close_restart_keeps_shards_and_recovery_gates_admission() {
     let exact = (snapshot.exact.as_ref().unwrap().as_ref() as &dyn Any)
         .downcast_ref::<BbtreeDirectory>()
         .unwrap();
-    let shard_key = exact.remote.shards[0].object.key().to_owned();
+    let shard_key = exact.remote_for_test().shards[0].object.key().to_owned();
     let mut roots = (**snapshot).clone();
     roots.exact = None;
     let expected: Vec<_> = snapshot

@@ -6,9 +6,11 @@ use std::sync::Arc;
 use super::super::indexing::Scheduler;
 use super::super::maintenance;
 use super::{Pending, block, error, finish, phase};
-use crate::api::{CheckpointPhase, EngineError, RevisionToken};
+use crate::api::CheckpointPhase;
 use crate::authority::Head;
 use crate::catalog::CatalogError;
+use crate::common::identity::RevisionToken;
+use crate::domain::error::EngineError;
 use crate::object_store::ObjectError;
 use crate::write::Table;
 

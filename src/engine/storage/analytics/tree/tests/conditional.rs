@@ -78,8 +78,8 @@ fn conditional_apply_checks_each_expected_value_and_keeps_matching_changes() {
 
 #[test]
 fn gc_work_tree_cold_reopen_update_and_completion() {
+    use crate::format::page::gc_work::{WorkRecord, WorkSource, WorkState};
     use crate::object_store::{ListedObject, ObjectKey, ObjectVersion};
-    use crate::storage::analytics::page::gc_work::{WorkRecord, WorkSource, WorkState};
     let mut tree = tree();
     tree.binding.directory = DirectoryKind::GcWork;
     let changes: Vec<_> = (0..120)

@@ -3,13 +3,13 @@ use std::sync::Arc;
 
 use super::Fixture;
 use super::collector_tests::{config, initialize, object, run, transaction};
-use crate::api::EngineError;
-use crate::gc::Registry;
+use crate::domain::error::EngineError;
+use crate::format::page::LeafValue;
+use crate::format::page::gc_work::{WorkRecord, WorkSource, WorkState};
 use crate::gc::collector::Collector;
 use crate::gc::transaction::Changes;
 use crate::object_store::{ListedObject, ObjectIdentity};
-use crate::storage::analytics::page::LeafValue;
-use crate::storage::analytics::page::gc_work::{WorkRecord, WorkSource, WorkState};
+use crate::protection::Registry;
 use crate::storage::analytics::tree::{Expectation, Mutation};
 
 pub(super) fn change(object: &ObjectIdentity) -> Changes {

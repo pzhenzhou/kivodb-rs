@@ -233,7 +233,7 @@ impl Head {
 /// C=0 uses the existing create-only bootstrap. Nonempty analytics histories
 /// use a disjoint manifest prefix and cannot fall through to the legacy decoder.
 fn expected_manifest_key(def: &TableDef, current: &Current) -> Result<ObjectKey, CatalogError> {
-    let analytics = crate::storage::analytics::HistoryFormat::from_definition(def)
+    let analytics = crate::format::HistoryFormat::from_definition(def)
         .map_err(|e| CatalogError::Unsupported(e.to_string()))?
         .is_some();
     if analytics && current.checkpoint > 0 {

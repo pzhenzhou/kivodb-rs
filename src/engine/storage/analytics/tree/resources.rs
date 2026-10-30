@@ -1,7 +1,8 @@
 //! A revision's precharged node capacity. Shared nodes retain one charge.
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::api::{EngineError, LogIdentity, ResourceRejection};
+use crate::common::identity::LogIdentity;
+use crate::domain::error::{EngineError, ResourceRejection};
 use crate::resources::{Lease, Loan, ReservedPool};
 
 /// Capacity reserved before a build starts. Failed private nodes return their

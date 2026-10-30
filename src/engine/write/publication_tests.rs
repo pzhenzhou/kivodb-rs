@@ -4,13 +4,13 @@ use std::sync::atomic::AtomicBool;
 use super::tests::{batch, close, config, fixture, until};
 use super::*;
 use crate::api::{
-    CheckpointPhase, CheckpointTracker, EngineError, OperationState, OperationTracker,
-    QueryableTracker, ServiceLifecycle, Writer,
+    CheckpointPhase, CheckpointTracker, OperationState, OperationTracker, QueryableTracker,
+    ServiceLifecycle, Writer,
 };
-use crate::catalog::MetadataObjects;
 use crate::catalog::persistence::Limits;
 use crate::common::config::KivoConfig;
-use crate::object_store::*;
+use crate::domain::error::EngineError;
+use crate::object_store::{MetadataObjects, *};
 
 #[derive(Default)]
 pub(super) struct Hooks {

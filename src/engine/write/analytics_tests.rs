@@ -5,10 +5,11 @@ use std::sync::atomic::AtomicBool;
 
 use super::tests::{batch, config, until};
 use super::*;
-use crate::api::{EngineError, QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
 use crate::common::config::KivoConfig;
+use crate::domain::error::EngineError;
+use crate::format::page::FileKey;
 use crate::index::base::*;
-use crate::storage::analytics::page::FileKey;
 use crate::storage::analytics::*;
 use crate::wal::{LogIdentity, WalStorage, WalStore};
 

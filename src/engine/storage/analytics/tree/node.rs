@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use super::resources;
 use crate::common::config::AnalyticsFormatLimits;
-use crate::storage::analytics::page::{ChildEntry, Entries, LeafEntry, Page};
+use crate::format::page::{ChildEntry, Entries, LeafEntry, Page};
 use crate::storage::analytics::{FormatError, IpcBounds, PageRef, PageSchema, SubtreeSummary};
 
 /// Identity of a node that this process built and has not uploaded. A tree

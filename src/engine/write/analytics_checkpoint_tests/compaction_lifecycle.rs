@@ -8,9 +8,10 @@ use tokio::{task, time};
 use super::super::publication_tests::UploadHold;
 use super::super::{maintenance, publication_tests, tests};
 use super::*;
-use crate::api::{CheckpointPhase, EngineError, QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{CheckpointPhase, QueryableTracker, ServiceLifecycle, Writer};
 use crate::checkpoint::compaction::Readers;
 use crate::common::config::COMPACTION_UPLOADS;
+use crate::domain::error::EngineError;
 use crate::storage::analytics::{DataFileRef, SelectionMode, SelectionRoot};
 
 // The fixture replaces only the file-directory summary. Put admission must not

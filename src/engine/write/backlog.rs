@@ -1,7 +1,7 @@
 //! Admission hysteresis is independent of request rate limiting. Accepted work
 //! retains its reservation until actual completion and never rechecks this gate.
 use super::*;
-use crate::api::EngineError;
+use crate::domain::error::EngineError;
 #[derive(Clone, Debug, Default)]
 pub struct BacklogSample {
     pub paused: bool,

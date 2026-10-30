@@ -16,13 +16,12 @@ use super::{
 #[cfg(test)]
 use super::{checkpoint_tests, index_tests, publication_tests, tests};
 use crate::admission::PutAdmission;
-use crate::api::{
-    CloseReport, CommitResult, EngineError, LogIdentity, OperationId, ResourceRejection,
-    UnknownCause,
-};
+use crate::api::{CloseReport, CommitResult};
 use crate::authority::Head;
 use crate::common::config::KivoConfig;
+use crate::common::identity::{LogIdentity, OperationId};
 use crate::common::schema::TableDef;
+use crate::domain::error::{EngineError, ResourceRejection, UnknownCause};
 use crate::gc;
 use crate::index::base::{OperationSource, PkSnapshot, UnavailablePkSnapshot};
 use crate::resources::{Claim, Lease, Ledger, ReservedPool};
@@ -64,7 +63,7 @@ pub(super) type WriteClock = clock::FakeRelativeClock;
 
 pub(crate) struct WriteService {
     pub(super) exact_maintenance: super::exact::Coordinator,
-    pub(crate) exact_resources: Arc<crate::storage::analytics::exact::ExactResources>,
+    pub(crate) exact_resources: Arc<crate::directory::bbtree::ExactResources>,
     pub(crate) exact_work: Arc<Semaphore>,
     pub(super) operation_ids: Arc<dyn operation_id::OperationIds>,
     pub(super) config: KivoConfig,
@@ -77,6 +76,7 @@ pub(crate) struct WriteService {
     pub(super) compaction_queue: Mutex<compaction::Queue>,
     pub(super) compaction_workspace: Arc<ReservedPool>,
     pub(crate) protection: Arc<gc::Registry>,
+    pub(crate) gc_client: Arc<crate::gc::Client>,
     pub(super) maintenance_cpu: Arc<Semaphore>,
     pub(super) observation_slots: Arc<Semaphore>,
     pub(crate) resources: Arc<Ledger>,

@@ -7,9 +7,9 @@ use super::EncodedKey;
 use super::exact::{
     ExactDirectory, ExactEntries, ExactEntry, ExactLocation, ExactMutation, Generation,
 };
-use crate::api::{EngineError, LogIdentity};
-use crate::common::identity::VersionStamp;
-use crate::storage::analytics::page::FileKey;
+use crate::common::identity::{LogIdentity, VersionStamp};
+use crate::domain::error::EngineError;
+use crate::format::page::FileKey;
 
 pub(crate) struct MemoryExact {
     identity: LogIdentity,

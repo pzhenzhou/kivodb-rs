@@ -8,11 +8,11 @@ use super::{batch, s3_setup};
 use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
 use crate::common::config::AnalyticsFormatLimits;
 use crate::common::identity::LogIdentity;
+use crate::format::page::LeafValue;
+use crate::format::page::gc_graph::GraphValue;
 use crate::gc::owner;
 use crate::gc::snapshot::recovery::Recovery;
 use crate::storage::analytics::file_write::FileWriter;
-use crate::storage::analytics::page::LeafValue;
-use crate::storage::analytics::page::gc_graph::GraphValue;
 use crate::storage::analytics::read::ReadCancellation;
 use crate::storage::analytics::tree::scheduler::{PageRequest, PageSource};
 use crate::storage::analytics::tree::{BuildError, PageSet};
@@ -66,6 +66,7 @@ async fn analytics_checkpoint_s3_graph_covers_retained_views_and_recovers_releas
         writer.clone(),
         store.clone(),
         table.inner.service.protection.clone(),
+        table.inner.service.gc_client.clone(),
         config.gc.clone(),
     )
     .await
@@ -126,6 +127,7 @@ async fn analytics_checkpoint_s3_graph_covers_retained_views_and_recovers_releas
         writer.clone(),
         store.clone(),
         table.inner.service.protection.clone(),
+        table.inner.service.gc_client.clone(),
         config.gc.clone(),
     )
     .await
@@ -136,12 +138,12 @@ async fn analytics_checkpoint_s3_graph_covers_retained_views_and_recovers_releas
     let reader = current
         .reader(writer.clone(), config.gc.persistence.clone())
         .unwrap();
-    let key = crate::storage::analytics::page::gc_graph::GraphRecord {
+    let key = crate::format::page::gc_graph::GraphRecord {
         object: old_manifest.clone(),
-        value: GraphValue::Node(crate::storage::analytics::page::gc_graph::Node {
+        value: GraphValue::Node(crate::format::page::gc_graph::Node {
             incoming: 0,
             roots: 0,
-            coverage: crate::storage::analytics::page::gc_graph::Coverage::Complete { edges: 0 },
+            coverage: crate::format::page::gc_graph::Coverage::Complete { edges: 0 },
         }),
     }
     .key()

@@ -12,10 +12,10 @@ use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
 use super::super::{bound, corrupt, io};
-use crate::api::EngineError;
 use crate::common::config::CheckpointConfig;
+use crate::domain::error::EngineError;
 use crate::index::KeyCodec;
-use crate::write::ReadView;
+use crate::visibility::ReadView;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Row {
@@ -251,7 +251,7 @@ pub(crate) fn winners(
             .tail()
             .record(location.revision)
             .ok_or_else(|| corrupt("winner run absent"))?;
-        let crate::wal::RecordBody::Data { mutations, .. } = &raw.record.body else {
+        let crate::domain::record::RecordBody::Data { mutations, .. } = &raw.record.body else {
             return Err(corrupt("winner in schema record"));
         };
         let mutation = mutations
@@ -261,7 +261,7 @@ pub(crate) fn winners(
             || winner.stamp.revision != location.revision
             || mutation.payload_row != Some(location.row)
             || mutation.primary_key.as_slice() != primary.as_bytes()
-            || mutation.kind != crate::wal::MutationKind::Put
+            || mutation.kind != crate::domain::record::MutationKind::Put
         {
             return Err(corrupt("winner run or mutation identity"));
         }

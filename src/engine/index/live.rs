@@ -1,6 +1,6 @@
 //! Fixed bitmap for live positions in one immutable memory-run page.
-use crate::api::EngineError;
-use crate::storage::analytics::selection_span;
+use crate::domain::error::EngineError;
+use crate::format::selection_span;
 
 /// Private updates copy one bounded page. Published snapshots share the page.
 #[derive(Clone, Debug)]
@@ -11,12 +11,12 @@ pub struct LivePage {
 
 impl LivePage {
     pub(crate) fn allocation_bytes(rows: u64, page: u64) -> Result<u64, EngineError> {
-        let (start, end) = selection_span(rows, page).map_err(crate::checkpoint::corrupt)?;
+        let (start, end) = selection_span(rows, page).map_err(crate::domain::failure::corrupt)?;
         Ok((end - start).div_ceil(64) * 8)
     }
 
     pub(crate) fn empty_for(rows: u64, page: u64) -> Result<Self, EngineError> {
-        let (start, end) = selection_span(rows, page).map_err(crate::checkpoint::corrupt)?;
+        let (start, end) = selection_span(rows, page).map_err(crate::domain::failure::corrupt)?;
         Ok(Self {
             span: (end - start) as u32,
             words: vec![0; (end - start).div_ceil(64) as usize].into_boxed_slice(),
@@ -25,7 +25,7 @@ impl LivePage {
 
     pub(crate) fn set_member(&mut self, offset: u64, present: bool) -> Result<(), EngineError> {
         if offset >= u64::from(self.span) {
-            return Err(crate::checkpoint::corrupt(
+            return Err(crate::domain::failure::corrupt(
                 "live page position outside domain",
             ));
         }

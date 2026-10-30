@@ -38,8 +38,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-#[cfg(test)]
-use std::{env, process};
 
 use runs::RunStore;
 pub use runs::{RawRecord, RunPin};
@@ -69,11 +67,7 @@ mod maintenance_tests;
 #[cfg(test)]
 mod recovery_tests;
 #[cfg(test)]
-pub(crate) fn recovery_crashpoint(point: &str) {
-    if env::var("KIVO_RECOVERY_CRASH").as_deref() == Ok(point) {
-        process::exit(86);
-    }
-}
+pub(crate) use crate::common::test_support::recovery_crashpoint;
 
 #[cfg(test)]
 mod delivery_tests;
@@ -89,3 +83,5 @@ mod analytics_checkpoint_tests;
 
 #[cfg(test)]
 mod compaction_layout_tests;
+
+pub(crate) mod checkpoint_build;

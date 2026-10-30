@@ -2,8 +2,9 @@
 use std::path::PathBuf;
 
 use super::*;
-use crate::api::{CheckpointPhase, EngineError};
+use crate::api::CheckpointPhase;
 use crate::common::config::MaintenanceLimits;
+use crate::domain::error::EngineError;
 use crate::index::exact_source::ExactPkSource;
 use crate::index::pk_files::{Binding, PkFiles};
 use crate::storage::analytics::file_write::{FileWriter, Registry};
@@ -234,7 +235,7 @@ impl WriteTable {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(operations);
         self.inner.service.exact_maintenance.register(&self.inner)?;
-        state.analytics_backend = Arc::new(crate::checkpoint::analytics::Builder {
+        state.analytics_backend = Arc::new(crate::write::checkpoint_build::Builder {
             table: Arc::downgrade(&self.inner),
             writer,
             compaction_writer,
@@ -242,7 +243,7 @@ impl WriteTable {
             deletions,
             exact_resources: self.inner.service.exact_resources.clone(),
             exact_work: self.inner.service.exact_work.clone(),
-            exact_directory: crate::storage::analytics::exact::local::directory(
+            exact_directory: crate::directory::bbtree::local::directory(
                 std::path::Path::new(&self.inner.service.config.checkpoint.directory),
                 self.identity(),
             ),
@@ -325,7 +326,7 @@ impl WriteTable {
 impl WriteTable {
     /// The checkpoint scheduler has accepted this work. Close drains that owner;
     /// it must not revoke its ability to protect newly constructed artifacts.
-    pub(crate) fn new_output(&self) -> Result<Arc<crate::gc::Output>, EngineError> {
+    pub(crate) fn new_output(&self) -> Result<Arc<crate::protection::Output>, EngineError> {
         self.inner.service.protection.output()
     }
 }

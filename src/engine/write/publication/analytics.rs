@@ -11,14 +11,16 @@ use super::super::indexing;
 use super::current::resolve;
 use super::install::{hook, remote_error, unpause};
 use super::{OrphanDiagnostic, Pending, Remote, cpu, error, phase, upload};
-use crate::api::{CheckpointPhase, EngineError, RemotePhase, RevisionToken};
+use crate::api::CheckpointPhase;
 use crate::authority::{Current, Head};
 use crate::catalog::persistence as io;
+use crate::common::identity::RevisionToken;
+use crate::directory::DirectorySnapshot;
+use crate::domain::error::{EngineError, RemotePhase};
+use crate::format::page::FileKey;
 use crate::index::IndexSnapshot;
-use crate::index::base::DirectorySnapshot;
 use crate::object_store::{ObjectIdentity, ObjectKey};
 use crate::resources::{Claim, Lease, Loan};
-use crate::storage::analytics::page::FileKey;
 use crate::storage::analytics::{ObjectKind, ObjectRef};
 use crate::write::{ReadView, Table};
 use crate::{checkpoint, common};
@@ -28,7 +30,7 @@ pub(super) async fn start_analytics(
     remote: &Remote,
     head: Head,
     id: String,
-    proposal: Arc<dyn checkpoint::analytics::Proposal>,
+    proposal: Arc<dyn crate::write::checkpoint_build::Proposal>,
 ) -> Result<RevisionToken, EngineError> {
     let capture = proposal.view();
     if (!proposal.physical_rewrite()
@@ -274,7 +276,7 @@ pub(super) async fn prepare_analytics(
     handoff: Lease,
     workspace: Arc<Loan>,
     deadline: tokio::time::Instant,
-    relocation: Option<checkpoint::analytics::Relocation>,
+    relocation: Option<crate::write::checkpoint_build::Relocation>,
 ) -> Result<Arc<ReadView>, EngineError> {
     let mut idle = table.index_idle.subscribe();
     while !*idle.borrow_and_update() {

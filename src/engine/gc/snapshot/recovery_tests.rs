@@ -4,12 +4,12 @@ use std::sync::atomic::Ordering;
 use futures_util::poll;
 
 use super::{Fixture, IndexCommit, Store};
-use crate::api::EngineError;
 use crate::common::config::GcPersistenceConfig;
+use crate::domain::error::EngineError;
+use crate::format::page::LeafValue;
 use crate::gc::snapshot::recovery::Recovery;
 use crate::gc::snapshot::{self, Recovered};
 use crate::object_store::{self, ObjectBytes, ObjectError, ObjectKey};
-use crate::storage::analytics::page::LeafValue;
 use crate::storage::analytics::tree::{Expectation, Link, Mutation, PageSet};
 
 fn recovery(fixture: &Fixture) -> Recovery<Store> {

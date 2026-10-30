@@ -7,13 +7,14 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 
 use super::format;
-use crate::api::EngineError;
 use crate::common::config::{AnalyticsFormatLimits, GcPersistenceConfig};
+use crate::domain::error::EngineError;
+use crate::domain::failure;
+use crate::format::page::VerifiedPage;
+use crate::object_store;
 use crate::storage::analytics::file_write::{DataObjects, FileWriter, Registry};
-use crate::storage::analytics::page::VerifiedPage;
 use crate::storage::analytics::tree::scheduler::{PageRequest, PageSource};
 use crate::storage::analytics::{self, DirectoryKind, GC_PACK_KEY_PREFIX, PageRef};
-use crate::{checkpoint, object_store};
 
 /// Reader for the GC metadata namespace. Close joins admitted reads and CPU
 /// decode jobs. It does not close the shared object-store adapter or writer.
@@ -31,8 +32,8 @@ impl<S: DataObjects> PageReader<S> {
         limits: AnalyticsFormatLimits,
         config: GcPersistenceConfig,
     ) -> Result<Self, EngineError> {
-        config.validate().map_err(checkpoint::corrupt)?;
-        limits.validate().map_err(checkpoint::corrupt)?;
+        config.validate().map_err(failure::corrupt)?;
+        limits.validate().map_err(failure::corrupt)?;
         Ok(Self {
             writer,
             database,
@@ -58,7 +59,7 @@ impl<S: DataObjects> PageSource for PageReader<S> {
                         request.binding.level,
                     )?
             {
-                return Err(checkpoint::corrupt("GC page request binding or count"));
+                return Err(failure::corrupt("GC page request binding or count"));
             }
             let writer = self.writer.clone();
             let database = self.database.clone();
@@ -72,8 +73,8 @@ impl<S: DataObjects> PageSource for PageReader<S> {
                     .references
                     .iter()
                     .try_fold(0u64, |sum, page| sum.checked_add(page.decoded_bytes()))
-                    .ok_or_else(|| checkpoint::corrupt("GC page byte overflow"))?;
-                checkpoint::bound("GC decoded pages", required, request.decoded_bytes)?;
+                    .ok_or_else(|| failure::corrupt("GC page byte overflow"))?;
+                failure::bound("GC decoded pages", required, request.decoded_bytes)?;
                 let mut groups = BTreeMap::<String, Vec<(usize, Arc<PageRef>)>>::new();
                 for (index, reference) in request.references.into_iter().enumerate() {
                     groups
@@ -95,13 +96,13 @@ impl<S: DataObjects> PageSource for PageReader<S> {
                             .iter()
                             .any(|(_, page)| page.pack() != reference.pack())
                     {
-                        return Err(checkpoint::corrupt("GC pack scope or identity"));
+                        return Err(failure::corrupt("GC pack scope or identity"));
                     }
                     let bytes = object
                         .length()
                         .checked_add(limits.pack_footer.decoded)
-                        .ok_or_else(|| checkpoint::corrupt("GC pack allocation overflow"))?;
-                    checkpoint::bound("GC pack read", bytes, config.pack_read_bytes)?;
+                        .ok_or_else(|| failure::corrupt("GC pack allocation overflow"))?;
+                    failure::bound("GC pack read", bytes, config.pack_read_bytes)?;
                     let input_lease = writer.reserve_artifact_metadata(bytes)?;
                     let contents = writer
                         .read_metadata_before(
@@ -126,18 +127,18 @@ impl<S: DataObjects> PageSource for PageReader<S> {
                         )
                     })
                     .await
-                    .map_err(checkpoint::worker_error)??;
+                    .map_err(failure::worker_error)??;
                     for (index, page) in decoded {
                         output[index] = Some(page);
                     }
                 }
                 output
                     .into_iter()
-                    .map(|page| page.ok_or_else(|| checkpoint::corrupt("missing GC decoded page")))
+                    .map(|page| page.ok_or_else(|| failure::corrupt("missing GC decoded page")))
                     .collect()
             })
             .await
-            .map_err(checkpoint::worker_error)?
+            .map_err(failure::worker_error)?
         })
     }
 }
@@ -167,42 +168,42 @@ fn decode_group(
         || range.length() > limits.pack_footer.encoded
         || range.end() != (bytes.len() - 10) as u64
     {
-        return Err(checkpoint::corrupt("GC pack framing or footer bound"));
+        return Err(failure::corrupt("GC pack framing or footer bound"));
     }
     let footer_length = u32::from_le_bytes(
         bytes[bytes.len() - 10..bytes.len() - 6]
             .try_into()
-            .map_err(checkpoint::corrupt)?,
+            .map_err(failure::corrupt)?,
     );
     if u64::from(footer_length) != range.length() {
-        return Err(checkpoint::corrupt("GC footer length"));
+        return Err(failure::corrupt("GC footer length"));
     }
     let footer_bytes = bytes
         .get(range.offset() as usize..range.end() as usize)
-        .ok_or_else(|| checkpoint::corrupt("GC footer range"))?;
+        .ok_or_else(|| failure::corrupt("GC footer range"))?;
     if object_store::digest(footer_bytes) != *reference.pack().footer_digest() {
-        return Err(checkpoint::corrupt("GC footer digest"));
+        return Err(failure::corrupt("GC footer digest"));
     }
-    let footer = arrow_ipc::root_as_footer(footer_bytes).map_err(checkpoint::corrupt)?;
+    let footer = arrow_ipc::root_as_footer(footer_bytes).map_err(failure::corrupt)?;
     if footer.version() != arrow_ipc::MetadataVersion::V5
         || footer
             .dictionaries()
             .is_some_and(|dictionaries| !dictionaries.is_empty())
     {
-        return Err(checkpoint::corrupt("GC IPC version or dictionaries"));
+        return Err(failure::corrupt("GC IPC version or dictionaries"));
     }
     let schema = footer
         .schema()
-        .ok_or_else(|| checkpoint::corrupt("GC footer schema"))?;
+        .ok_or_else(|| failure::corrupt("GC footer schema"))?;
     let metadata = schema
         .custom_metadata()
-        .ok_or_else(|| checkpoint::corrupt("GC schema metadata"))?;
+        .ok_or_else(|| failure::corrupt("GC schema metadata"))?;
     let level_text = metadata
         .iter()
         .find(|item| item.key() == Some("kivodb.level"))
         .and_then(|item| item.value())
-        .ok_or_else(|| checkpoint::corrupt("GC schema level"))?;
-    let level: u8 = level_text.parse().map_err(checkpoint::corrupt)?;
+        .ok_or_else(|| failure::corrupt("GC schema level"))?;
+    let level: u8 = level_text.parse().map_err(failure::corrupt)?;
     let directory = match metadata
         .iter()
         .find(|item| item.key() == Some("kivodb.directory"))
@@ -213,26 +214,24 @@ fn decode_group(
         Some("8") => DirectoryKind::GcGraph,
         Some("9") => DirectoryKind::GcGraphJob,
         Some("10") => DirectoryKind::GcSweep,
-        _ => return Err(checkpoint::corrupt("GC schema directory")),
+        _ => return Err(failure::corrupt("GC schema directory")),
     };
     let binding = format::index_binding(database, directory, level)?;
     if directory != expected_directory {
-        return Err(checkpoint::corrupt(
-            "GC requested index does not match pack",
-        ));
+        return Err(failure::corrupt("GC requested index does not match pack"));
     }
-    let expected = analytics::page_schema(&binding).map_err(checkpoint::corrupt)?;
+    let expected = analytics::page_schema(&binding).map_err(failure::corrupt)?;
     analytics::ipc_schema::check_schema(schema, &expected)?;
     let records = footer
         .recordBatches()
-        .ok_or_else(|| checkpoint::corrupt("GC pack blocks"))?;
+        .ok_or_else(|| failure::corrupt("GC pack blocks"))?;
     if records.is_empty() || records.len() > limits.pack_pages as usize {
-        return Err(checkpoint::corrupt("GC pack block count"));
+        return Err(failure::corrupt("GC pack block count"));
     }
     let mut blocks = BTreeSet::new();
     let mut last_end = 8;
     for block in records {
-        let offset = u64::try_from(block.offset()).map_err(checkpoint::corrupt)?;
+        let offset = u64::try_from(block.offset()).map_err(failure::corrupt)?;
         let length = u64::try_from(block.bodyLength())
             .ok()
             .and_then(|body| {
@@ -240,33 +239,33 @@ fn decode_group(
                     .ok()
                     .and_then(|meta| body.checked_add(meta))
             })
-            .ok_or_else(|| checkpoint::corrupt("GC block length"))?;
+            .ok_or_else(|| failure::corrupt("GC block length"))?;
         let end = offset
             .checked_add(length)
-            .ok_or_else(|| checkpoint::corrupt("GC block overflow"))?;
+            .ok_or_else(|| failure::corrupt("GC block overflow"))?;
         if offset < last_end
             || length == 0
             || end > range.offset()
             || length > limits.directory_page.encoded
         {
-            return Err(checkpoint::corrupt("GC block range"));
+            return Err(failure::corrupt("GC block range"));
         }
         blocks.insert((offset, length));
         last_end = end;
     }
     let key_cap = analytics::derive_schema_limits(limits)
-        .map_err(checkpoint::corrupt)?
+        .map_err(failure::corrupt)?
         .max_key_bytes;
     group
         .iter()
         .map(|(index, reference)| {
             let range = reference.range();
             if !blocks.contains(&(range.offset(), range.length())) {
-                return Err(checkpoint::corrupt("GC page is not a footer block"));
+                return Err(failure::corrupt("GC page is not a footer block"));
             }
             let bytes = bytes
                 .get(range.offset() as usize..range.end() as usize)
-                .ok_or_else(|| checkpoint::corrupt("GC page range"))?
+                .ok_or_else(|| failure::corrupt("GC page range"))?
                 .to_vec();
             let bytes = bytes::Bytes::from_owner(PageBytes {
                 bytes,
@@ -279,7 +278,7 @@ fn decode_group(
                 key_cap,
                 limits.directory_page,
             )
-            .map_err(checkpoint::corrupt)?;
+            .map_err(failure::corrupt)?;
             Ok((*index, page))
         })
         .collect()

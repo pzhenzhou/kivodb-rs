@@ -5,9 +5,9 @@ use arrow_array::{Array, ArrayRef, BinaryArray, RecordBatch, StructArray, UInt64
 use arrow_schema::{DataType, Field, Schema};
 
 use super::super::{bound, corrupt};
-use crate::api::EngineError;
 use crate::common::config::ArtifactCaps;
 use crate::common::schema::{Field as DeclaredField, LogicalType, TableDef};
+use crate::domain::error::EngineError;
 
 /// One row per file, with original Arrow scalar types. Field identities, not
 /// display names, bind nested statistics across schema renames.

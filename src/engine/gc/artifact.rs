@@ -4,9 +4,9 @@ use std::sync::Arc;
 use tokio::time::Instant;
 
 use super::edges;
-use crate::api::EngineError;
-use crate::checkpoint;
 use crate::common::config::{AnalyticsFormatLimits, GcConfig};
+use crate::domain::error::EngineError;
+use crate::domain::failure;
 use crate::object_store::{ObjectIdentity, VerifiedBytes};
 use crate::resources::Lease;
 use crate::storage::analytics::file_write::{DataObjects, FileWriter};
@@ -18,7 +18,7 @@ pub(super) async fn bytes<S: DataObjects>(
     config: &GcConfig,
 ) -> Result<VerifiedBytes, EngineError> {
     let maximum = (config.scan_bytes / 4).min(config.persistence.pack_read_bytes);
-    checkpoint::bound("graph object read", object.length, maximum)?;
+    failure::bound("graph object read", object.length, maximum)?;
     writer
         .read_metadata_before(
             object.clone(),
@@ -55,7 +55,7 @@ pub(super) async fn children<S: DataObjects>(
     let bytes = bytes(writer, object, config).await?;
     let budget = config.scan_bytes / 4;
     if manifest || attachments {
-        checkpoint::bound(
+        failure::bound(
             "graph metadata decode",
             object.length.saturating_mul(32).saturating_add(4096),
             budget,
@@ -84,5 +84,5 @@ pub(super) async fn children<S: DataObjects>(
         }
     })
     .await
-    .map_err(checkpoint::worker_error)?
+    .map_err(failure::worker_error)?
 }

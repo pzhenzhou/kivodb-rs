@@ -244,6 +244,7 @@ impl<O: MetadataObjects> Database<O> {
                     config: config.clone(),
                     ledger: lifecycle.resources(),
                     protection: lifecycle.protection(),
+                    client: lifecycle.gc_client(),
                 };
                 match gc_start.expect("validated GC startup capability")(request).await {
                     Ok(owner) => gc = Some(owner),
@@ -291,9 +292,9 @@ impl<O: MetadataObjects> Database<O> {
     pub fn writer(
         &self,
         identity: &LogIdentity,
-    ) -> Result<crate::write::WriteTable, crate::api::EngineError> {
+    ) -> Result<crate::write::WriteTable, crate::domain::error::EngineError> {
         if *self.inner.closing.lock().unwrap_or_else(|e| e.into_inner()) {
-            return Err(crate::api::EngineError::Closed);
+            return Err(crate::domain::error::EngineError::Closed);
         }
         self.inner.lifecycle.writer(identity)
     }

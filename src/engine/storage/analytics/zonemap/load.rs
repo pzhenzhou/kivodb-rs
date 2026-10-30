@@ -5,11 +5,10 @@ use bytes::Bytes;
 use futures_util::future::try_join_all;
 
 use super::{Index, Layout, Shard, Snapshot};
-use crate::api::EngineError;
-use crate::catalog::MetadataObjects;
-use crate::checkpoint::{bound, corrupt};
 use crate::common::config::ArtifactCaps;
-use crate::object_store::{Object, ReadTarget};
+use crate::domain::error::EngineError;
+use crate::domain::failure::{bound, corrupt};
+use crate::object_store::{MetadataObjects, Object, ReadTarget};
 use crate::storage::analytics::{ObjectRef, references};
 
 /// Scheduling waves and dependency layers are different: independent shard

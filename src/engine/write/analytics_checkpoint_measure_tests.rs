@@ -22,17 +22,17 @@ use super::super::WriteTable;
 use super::super::compaction_layout_tests::cluster_id;
 use super::super::publication_tests::configured;
 use super::{FilesStreamFixture, Reader, batch, fixture_files};
-use crate::api::{EngineError, QueryableTracker, Writer};
-use crate::catalog::MetadataObjects;
+use crate::api::{QueryableTracker, Writer};
 use crate::catalog::persistence::Limits;
 use crate::checkpoint::compaction::fanout::Bounds;
 use crate::checkpoint::compaction::plan::Rejection;
 use crate::checkpoint::compaction::{CompactionRequest, Cursor, Readers, plan, sim};
 use crate::common::config::KivoConfig;
+use crate::domain::error::EngineError;
 use crate::index::base::{DescriptorRequest, DescriptorSource, DescriptorStream};
 use crate::object_store::{
-    Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ReadTarget, VerifiedBytes,
-    WriteCondition,
+    MetadataObjects, Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ReadTarget,
+    VerifiedBytes, WriteCondition,
 };
 use crate::storage::analytics::PACK_KEY_PREFIX;
 use crate::storage::analytics::file_write::DataObjects;

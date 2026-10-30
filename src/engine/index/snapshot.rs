@@ -8,12 +8,12 @@ use arrow_buffer::{BooleanBufferBuilder, bit_util};
 use imbl::OrdMap;
 
 use super::{EncodedKey, KeyCodec, LivePage, RowKeys};
-use crate::api::EngineError;
 use crate::common::config::WriteConfig;
 use crate::common::identity::VersionStamp;
 use crate::common::schema::TableDef;
-use crate::wal::{MutationKind, RecordBody};
-use crate::write::RunPin;
+use crate::domain::error::EngineError;
+use crate::domain::record::{MutationKind, RecordBody};
+use crate::storage::runs::RunPin;
 
 /// A memory location, meaningful only in the containing history. Never a file ordinal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,8 +43,8 @@ pub struct TailVersion {
 #[derive(Clone)]
 pub struct FileOverlay {
     remap_lease: Option<Arc<crate::resources::Lease>>,
-    pub domain: crate::storage::analytics::row_selection::Domain,
-    pub pages: OrdMap<u64, Arc<crate::storage::analytics::row_selection::RowSelection>>,
+    pub domain: crate::format::row_selection::Domain,
+    pub pages: OrdMap<u64, Arc<crate::format::row_selection::RowSelection>>,
 }
 
 /// Immutable roots. All access paths describe the same complete revision prefix.
@@ -54,7 +54,7 @@ pub struct IndexSnapshot {
     pub(crate) handoff: Option<Arc<crate::resources::Lease>>,
     pub(crate) primary: OrdMap<EncodedKey, Arc<TailVersion>>,
     live: OrdMap<MemPageId, Arc<LivePage>>,
-    pub(crate) overlay: OrdMap<crate::storage::analytics::page::FileKey, FileOverlay>,
+    pub(crate) overlay: OrdMap<crate::format::page::FileKey, FileOverlay>,
     pub(crate) estimated_bytes: u64,
 }
 impl IndexSnapshot {
@@ -79,7 +79,7 @@ impl IndexSnapshot {
         &self.primary
     }
 
-    pub fn base_overlay(&self) -> &OrdMap<crate::storage::analytics::page::FileKey, FileOverlay> {
+    pub fn base_overlay(&self) -> &OrdMap<crate::format::page::FileKey, FileOverlay> {
         &self.overlay
     }
 
@@ -88,11 +88,9 @@ impl IndexSnapshot {
         schema: &TableDef,
         location: &super::base::BaseLocation,
     ) -> Result<(), EngineError> {
-        use crate::storage::analytics::row_selection::{
-            Domain, DomainKind, Membership, RowSelection,
-        };
+        use crate::format::row_selection::{Domain, DomainKind, Membership, RowSelection};
         let file = location.state.data();
-        if location.file_key != crate::storage::analytics::page::FileKey::from_file(file)
+        if location.file_key != crate::format::page::FileKey::from_file(file)
             || location.ordinal >= file.row_count()
             || location.stamp.revision == 0
         {
@@ -155,10 +153,8 @@ impl IndexSnapshot {
         mut lease: crate::resources::Lease,
         limit: u64,
     ) -> Result<(Self, u64), EngineError> {
-        use crate::storage::analytics::page::FileKey;
-        use crate::storage::analytics::row_selection::{
-            Domain, DomainKind, Membership, RowSelection,
-        };
+        use crate::format::page::FileKey;
+        use crate::format::row_selection::{Domain, DomainKind, Membership, RowSelection};
         let mut roots = self.clone();
         let mut changed = std::collections::BTreeMap::<(usize, u64), BooleanBufferBuilder>::new();
         let mut rows = 0u64;

@@ -1,6 +1,7 @@
 use super::tests::{batch, close, config, fixture, until};
 use super::*;
-use crate::api::{EngineError, Put, QueryableTracker, Writer};
+use crate::api::{Put, QueryableTracker, Writer};
+use crate::domain::error::EngineError;
 use crate::wal::LogIdentity;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -108,7 +109,7 @@ async fn default_small_dynamic_requests_exceed_three_and_raw_slice_keeps_lease()
         dimension: "raw retained",
         history: Some(t.identity().clone()),
     };
-    let before = service.resources.lock()[&raw_key];
+    let before = *service.resources.lock().get(&raw_key).unwrap();
     drop(pin);
     close(&service, &tables).await;
     drop(tables);

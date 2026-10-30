@@ -14,12 +14,12 @@ use super::{
     UploadedArtifact, UploadedFile, VerifiedUpload, format_error, invalid, join_error, local,
     object_ref,
 };
-use crate::api::EngineError;
 use crate::common::config::{ANALYTICS_DATA_MAX_BYTES, COMPACTION_UPLOADS};
-use crate::gc::Output;
+use crate::domain::error::EngineError;
 use crate::object_store::{
     ObjectBytes, ObjectError, ObjectKey, ReadTarget, VerifiedBytes, WriteCondition,
 };
+use crate::protection::Output;
 use crate::resources::Claim;
 use crate::storage::analytics::{ObjectKind, ObjectRef, references};
 

@@ -7,7 +7,7 @@ use tokio::task;
 use tokio::time::Instant;
 
 use super::*;
-use crate::storage::analytics::page::Entries;
+use crate::format::page::Entries;
 use crate::storage::analytics::{PageRef, ReferenceBound};
 
 #[tokio::test]
@@ -19,8 +19,9 @@ async fn scheduler_batches_shared_paths_preserves_model_and_returns_failed_reser
         path_pages, shrink,
     };
 
-    use crate::api::{EngineError, LogIdentity};
     use crate::common::config::{TreeBuildConfig, index_node_charge};
+    use crate::common::identity::LogIdentity;
+    use crate::domain::error::EngineError;
     use crate::resources::{Claim, Ledger};
     use crate::storage::analytics::read::ReadCancellation;
     struct Source {
@@ -291,8 +292,9 @@ async fn scheduler_batches_shared_paths_preserves_model_and_returns_failed_reser
 async fn scheduler_cancelled_observer_keeps_io_lease_until_close_joins() {
     use scheduler::{PageRequest, PageSource, Scheduler};
 
-    use crate::api::{EngineError, LogIdentity};
     use crate::common::config::{TreeBuildConfig, index_node_charge};
+    use crate::common::identity::LogIdentity;
+    use crate::domain::error::EngineError;
     use crate::resources::{Claim, Ledger};
     use crate::storage::analytics::read::ReadCancellation;
     struct Paused {

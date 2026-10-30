@@ -6,8 +6,8 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use super::*;
-use crate::api::EngineError;
 use crate::common::config::TreeBuildConfig;
+use crate::domain::error::EngineError;
 use crate::resources::{Claim, Ledger};
 use crate::storage::analytics::file_write::Registry;
 use crate::storage::analytics::read::ReadCancellation;

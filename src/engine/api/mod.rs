@@ -3,7 +3,7 @@
 //! Query capabilities declare interfaces only. Service implementations must
 //! check availability, then reject SQL with Unsupported before write admission.
 
-mod error;
+use crate::domain::error;
 mod ticket;
 mod tracking;
 
@@ -19,7 +19,7 @@ pub use self::tracking::{
     UnresolvedPublication,
 };
 pub use crate::common::identity::{LogIdentity, OperationId, RevisionToken};
-pub use crate::wal::OperationResult;
+pub use crate::domain::record::OperationResult;
 
 /// One complete atomic batch. Input order includes repeated primary keys.
 #[derive(Debug)]

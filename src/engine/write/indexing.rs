@@ -7,85 +7,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 use super::{RunPin, Table};
-use crate::api::{EngineError, LogIdentity};
-use crate::common::identity::VersionStamp;
 use crate::common::schema::TableDef;
-use crate::index::{EncodedKey, IndexSnapshot, MemRef};
-use crate::object_store::ObjectIdentity;
-
-/// Fixed relation ownership at Q. Accessors expose contracts, not query execution.
-#[derive(Clone)]
-pub struct ReadView {
-    pub(super) reader: Option<Arc<super::runs::ReaderLease>>,
-    pub(crate) schema: Arc<TableDef>,
-    pub(crate) history_format: Option<Arc<crate::storage::analytics::HistoryFormat>>,
-    pub(crate) base: Option<ObjectIdentity>,
-    pub(crate) protection: Option<Arc<crate::gc::Root>>,
-    pub(crate) directories: Option<Arc<crate::index::base::DirectorySnapshot>>,
-    pub(crate) epoch: u64,
-    pub(crate) queryable: u64,
-    pub(crate) roots: Arc<IndexSnapshot>,
-    pub(crate) tail: RunPin,
-}
-impl ReadView {
-    pub fn identity(&self) -> &LogIdentity {
-        self.schema.identity()
-    }
-
-    pub fn directories(&self) -> Option<&Arc<crate::index::base::DirectorySnapshot>> {
-        self.directories.as_ref()
-    }
-
-    pub fn history_format(&self) -> Option<&Arc<crate::storage::analytics::HistoryFormat>> {
-        self.history_format.as_ref()
-    }
-
-    pub fn schema(&self) -> &Arc<TableDef> {
-        &self.schema
-    }
-
-    /// The confirmed installed manifest. None only for a private, unbound runtime.
-    pub fn base_manifest(&self) -> Option<&ObjectIdentity> {
-        self.base.as_ref()
-    }
-
-    pub fn checkpoint(&self) -> u64 {
-        self.directories
-            .as_ref()
-            .map_or(0, |directory| directory.checkpoint)
-    }
-
-    pub fn queryable(&self) -> u64 {
-        self.queryable
-    }
-
-    pub fn roots(&self) -> &IndexSnapshot {
-        &self.roots
-    }
-
-    pub fn tail(&self) -> &RunPin {
-        &self.tail
-    }
-
-    /// A base candidate is hidden by any tail mutation, including a tombstone.
-    pub fn screens_base(&self, primary: &EncodedKey) -> bool {
-        self.roots.primary().contains_key(primary)
-    }
-
-    /// Candidate screening uses this view only. Raw ingestion after Q is ineligible.
-    pub fn contains_tail(
-        &self,
-        primary: &EncodedKey,
-        stamp: VersionStamp,
-        location: MemRef,
-    ) -> bool {
-        self.roots.primary().get(primary).is_some_and(|v| {
-            v.stamp == stamp
-                && v.location == Some(location)
-                && v.kind == crate::wal::MutationKind::Put
-        })
-    }
-}
+use crate::domain::error::EngineError;
+use crate::index::IndexSnapshot;
+pub use crate::visibility::ReadView;
 #[derive(Clone, Debug, Default)]
 pub struct IndexSample {
     pub failure_epoch: u64,
@@ -130,7 +55,7 @@ impl State {
                 protection: None,
                 reader: None,
                 directories: history_format.as_ref().map(|format| {
-                    Arc::new(crate::index::base::DirectorySnapshot {
+                    Arc::new(crate::directory::DirectorySnapshot {
                         identity: schema.identity().clone(),
                         manifest: None,
                         generation: 0,
@@ -363,7 +288,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
 pub(super) async fn resolve_base(
     table: &Arc<Table>,
     previous: &ReadView,
-    snapshot: Arc<crate::index::base::DirectorySnapshot>,
+    snapshot: Arc<crate::directory::DirectorySnapshot>,
     mut built: crate::index::snapshot::Built,
     workspace: Arc<crate::resources::Loan>,
     deadline: Instant,

@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::api::{EngineError, LogIdentity, ResourceRejection};
+use crate::common::identity::LogIdentity;
+use crate::domain::error::{EngineError, ResourceRejection};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Key {
@@ -48,18 +49,38 @@ impl Claim {
 pub(crate) struct Ledger {
     state: Mutex<HashMap<Key, u64>>,
 }
+/// A counter transaction. Callers can inspect usage and reserve atomically,
+/// but cannot insert, remove, or change counters directly.
+#[must_use]
+pub(crate) struct Transaction<'a> {
+    ledger: &'a Ledger,
+    state: MutexGuard<'a, HashMap<Key, u64>>,
+}
+impl Transaction<'_> {
+    pub fn get(&self, key: &Key) -> Option<&u64> {
+        self.state.get(key)
+    }
+}
 impl Ledger {
     /// Acquire before a history gate. The guard only checks or moves counters.
-    pub fn lock(&self) -> MutexGuard<'_, HashMap<Key, u64>> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    pub fn lock(&self) -> Transaction<'_> {
+        Transaction {
+            ledger: self,
+            state: self.state.lock().unwrap_or_else(|e| e.into_inner()),
+        }
     }
 
     pub fn reserve(
         self: &Arc<Self>,
-        state: &mut HashMap<Key, u64>,
+        transaction: &mut Transaction<'_>,
         claims: Vec<Claim>,
         phase: &'static str,
     ) -> Result<Lease, EngineError> {
+        assert!(
+            std::ptr::eq(self.as_ref(), transaction.ledger),
+            "reservation ledger mismatch"
+        );
+        let state = &mut transaction.state;
         // Validate the whole vector before modifying any counter. Callers use
         // one claim per key so a dimension is never sold twice in one vector.
         for (index, claim) in claims.iter().enumerate() {
@@ -102,6 +123,7 @@ impl Ledger {
             .unwrap_or(0)
     }
 }
+#[must_use]
 #[derive(Debug)]
 pub(crate) struct Lease {
     ledger: Arc<Ledger>,
@@ -207,7 +229,8 @@ impl Lease {
         amount: u64,
         phase: &'static str,
     ) -> Result<(), EngineError> {
-        let mut state = self.ledger.lock();
+        let mut transaction = self.ledger.lock();
+        let state = &mut transaction.state;
         for claim in self.claims.iter().filter(|c| c.key.dimension == dimension) {
             let used = state.get(&claim.key).copied().unwrap_or(0);
             let available = claim.limit.saturating_sub(used - claim.amount);
@@ -238,7 +261,8 @@ impl Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut state = self.ledger.lock();
+        let mut transaction = self.ledger.lock();
+        let state = &mut transaction.state;
         for claim in &self.claims {
             if claim.amount == 0 {
                 continue;

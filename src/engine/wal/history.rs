@@ -519,7 +519,7 @@ impl WalStorage for HistoryLog {
             &self.shared.config,
         )?;
         #[cfg(test)]
-        crate::write::recovery_crashpoint("before_reclaim");
+        crate::common::test_support::recovery_crashpoint("before_reclaim");
         if let Err(e) = resources.write(&mut batch) {
             // A returned write error can follow application. Reopen validates the
             // atomic command/metadata pair; never retry with stale in-memory state.
@@ -527,7 +527,7 @@ impl WalStorage for HistoryLog {
             return Err(e);
         }
         #[cfg(test)]
-        crate::write::recovery_crashpoint("after_reclaim");
+        crate::common::test_support::recovery_crashpoint("after_reclaim");
         resources
             .history
             .as_mut()

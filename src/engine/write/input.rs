@@ -6,9 +6,9 @@ use arrow_array::*;
 use arrow_schema::{DataType, Field as ArrowField, TimeUnit};
 use sha2::{Digest, Sha256};
 
-use crate::api::EngineError;
 use crate::common::config::DynamicLimits;
 use crate::common::schema::{Field, LogicalType, TableDef, ValueMode};
+use crate::domain::error::EngineError;
 use crate::index::KeyCodec;
 use crate::wal::{Mutation, MutationKind};
 

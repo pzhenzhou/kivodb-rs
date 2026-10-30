@@ -7,9 +7,10 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use super::fixtures;
-use crate::api::{EngineError, QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
+use crate::directory::{ExactDirectory, ExactLocation, ExactMutation, Generation};
+use crate::domain::error::EngineError;
 use crate::index::base::{DirectorySnapshot, PkRequest, PkSnapshot};
-use crate::index::exact::{ExactDirectory, ExactLocation, ExactMutation, Generation};
 use crate::index::exact_source::ExactPkSource;
 use crate::index::exact_tests::{LookupHold, MemoryExact};
 use crate::storage::analytics::zonemap::{Directory, Shard, Snapshot, StoredShard};

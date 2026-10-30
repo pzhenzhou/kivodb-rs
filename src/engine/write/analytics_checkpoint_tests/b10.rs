@@ -8,13 +8,12 @@ use super::fixtures::{RecoveryFixture, s3_setup_configured};
 use super::{Reader, batch};
 use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
 use crate::authority;
-use crate::catalog::MetadataObjects;
 use crate::catalog::persistence::Limits;
+use crate::directory::bbtree::{local, recovery_tests};
 use crate::object_store::{
-    Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ReadTarget, S3Store,
-    WriteCondition,
+    MetadataObjects, Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ReadTarget,
+    S3Store, WriteCondition,
 };
-use crate::storage::analytics::exact::{local, recovery_tests};
 use crate::storage::analytics::{ObjectKind, ObjectRef};
 use crate::write::WriteTable;
 

@@ -14,14 +14,15 @@ use vortex::io::{IoBuf, VortexWrite};
 
 use super::integrity::{DataDigests, IntegrityFileError, IntegrityRef};
 use super::{FormatError, ObjectKind, ObjectRef};
-use crate::api::{EngineError, LogIdentity};
-use crate::catalog::MetadataObjects;
-use crate::checkpoint;
 use crate::common::config::FileWriteConfig;
-use crate::gc::Output;
+use crate::common::identity::LogIdentity;
+use crate::domain::error::EngineError;
+use crate::domain::failure;
 use crate::object_store::{
-    MaintenanceObjects, ObjectError, ObjectIdentity, ObjectKey, ReadTarget, S3Store, VerifiedBytes,
+    MaintenanceObjects, MetadataObjects, ObjectError, ObjectIdentity, ObjectKey, ReadTarget,
+    S3Store, VerifiedBytes,
 };
+use crate::protection::Output;
 use crate::resources::{Claim, Lease, Ledger, WorkLimit};
 use crate::storage::StorageError;
 
@@ -408,13 +409,13 @@ impl<S: DataObjects> FileWriter<S> {
             phase: "retirement metadata read",
         })??;
         if object.identity != identity || object.bytes.as_slice().len() as u64 != identity.length {
-            return Err(checkpoint::corrupt("retirement metadata identity"));
+            return Err(failure::corrupt("retirement metadata identity"));
         }
         task::spawn_blocking(move || {
             let _active = _active;
             let bytes = VerifiedBytes::hash(object.bytes);
             if bytes.sha256() != identity.sha256 {
-                return Err(checkpoint::corrupt("retirement metadata digest"));
+                return Err(failure::corrupt("retirement metadata digest"));
             }
             Ok(bytes)
         })

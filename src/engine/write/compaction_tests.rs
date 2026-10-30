@@ -4,13 +4,14 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::{DEAD_WAIT_ROUNDS, PauseReason, Queue, Queued, State};
-use crate::api::{EngineError, ServiceLifecycle};
+use crate::api::ServiceLifecycle;
 use crate::checkpoint;
 use crate::checkpoint::compaction::catalog::{Catalog, Generation};
 use crate::checkpoint::compaction::plan::{Candidate, Reason};
 use crate::checkpoint::compaction::select;
 use crate::checkpoint::compaction::tests::entry;
 use crate::common::config::CompactionConfig;
+use crate::domain::error::EngineError;
 
 fn candidate(config: &CompactionConfig) -> Candidate {
     let files = vec![entry("a", 1, 2, 2, 0, 200), entry("b", 5, 6, 2, 0, 200)];

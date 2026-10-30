@@ -3,11 +3,9 @@ use std::env;
 use tokio::time::Instant;
 
 use super::*;
-use crate::api::{
-    EngineError, OperationState, OperationTracker, QueryableTracker, RemotePhase, RetryClass,
-    ServiceLifecycle, Writer,
-};
+use crate::api::{OperationState, OperationTracker, QueryableTracker, ServiceLifecycle, Writer};
 use crate::authority;
+use crate::domain::error::{EngineError, RemotePhase, RetryClass};
 use crate::object_store::{ListedObject, MaintenanceObjects, ObjectError, ReadTarget};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -316,8 +314,8 @@ async fn analytics_checkpoint_s3_pk_artifacts_and_reused_shards() {
 
     use arrow_ipc::reader::FileReader;
 
-    use crate::storage::analytics::exact::BbtreeDirectory;
-    use crate::storage::analytics::references;
+    use crate::directory::bbtree::BbtreeDirectory;
+    use crate::format::references;
 
     let directory = tempfile::tempdir().unwrap();
     let endpoint = format!("http://{}", env::var("KIVODB_E2E_S3_ADDR").unwrap());
@@ -334,8 +332,8 @@ async fn analytics_checkpoint_s3_pk_artifacts_and_reused_shards() {
     let exact = (view.directories().unwrap().exact.as_ref().unwrap().as_ref() as &dyn Any)
         .downcast_ref::<BbtreeDirectory>()
         .unwrap();
-    assert_eq!(exact.remote.shards.len(), 1);
-    let shard = exact.remote.shards[0].object.clone();
+    assert_eq!(exact.remote_for_test().shards.len(), 1);
+    let shard = exact.remote_for_test().shards[0].object.clone();
     let downloaded = store
         .read(
             ReadTarget::Pinned(references::identity(&shard).unwrap()),
@@ -345,11 +343,11 @@ async fn analytics_checkpoint_s3_pk_artifacts_and_reused_shards() {
         .unwrap();
     assert_eq!(downloaded.bytes.as_slice(), exact.shard_payload(0));
     for reference in exact
-        .remote
+        .remote_for_test()
         .snapshot
         .iter()
-        .chain(&exact.remote.deltas)
-        .chain(&exact.remote.covered_delta)
+        .chain(&exact.remote_for_test().deltas)
+        .chain(&exact.remote_for_test().covered_delta)
     {
         let object = store
             .read(
@@ -371,7 +369,7 @@ async fn analytics_checkpoint_s3_pk_artifacts_and_reused_shards() {
     let exact = (next.directories().unwrap().exact.as_ref().unwrap().as_ref() as &dyn Any)
         .downcast_ref::<BbtreeDirectory>()
         .unwrap();
-    assert_eq!(exact.remote.shards[0].object, shard);
+    assert_eq!(exact.remote_for_test().shards[0].object, shard);
     table.close().await.unwrap();
     store.close().await;
 }

@@ -7,9 +7,10 @@ use std::time::Instant;
 use tokio::sync::watch;
 
 use super::{Accepted, WriteTable, check_available, failed};
-use crate::api::{CommitResult, EngineError, Put, PutTicket, ResourceRejection, Writer};
+use crate::api::{CommitResult, Put, PutTicket, Writer};
 use crate::common::config;
 use crate::common::schema::ValueMode;
+use crate::domain::error::{EngineError, ResourceRejection};
 use crate::resources::Claim;
 use crate::write::{backlog, input, worker};
 

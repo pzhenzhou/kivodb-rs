@@ -5,7 +5,7 @@ use futures_util::future::BoxFuture;
 use serde::Deserialize;
 
 use super::*;
-use crate::api::EngineError;
+use crate::domain::error::EngineError;
 use crate::index::base::{DirectorySnapshot, OperationSource, PkSnapshot};
 use crate::object_store::{ObjectBytes, ObjectIdentity};
 use crate::storage::analytics::{Coverage, ObjectKind, ObjectRef, SubtreeSummary};

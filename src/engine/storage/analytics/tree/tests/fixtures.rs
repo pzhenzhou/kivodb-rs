@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::*;
-use crate::api::EngineError;
 use crate::common::config::{AnalyticsFormatLimits, ArtifactCaps};
+use crate::domain::error::EngineError;
 use crate::storage::analytics::{
     DirectoryKind, FormatError, ObjectKind, ObjectRef, PageRef, PageSchema,
 };

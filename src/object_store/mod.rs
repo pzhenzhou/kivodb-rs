@@ -232,3 +232,6 @@ pub trait MaintenanceObjects: Send + Sync + 'static {
         deadline: tokio::time::Instant,
     ) -> futures_util::future::BoxFuture<'static, Result<(), ObjectError>>;
 }
+
+mod metadata;
+pub use metadata::MetadataObjects;

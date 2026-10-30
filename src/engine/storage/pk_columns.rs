@@ -14,8 +14,8 @@ use vortex::io::runtime::tokio::TokioRuntime;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::session::VortexSession;
 
-use crate::api::EngineError;
 use crate::common::schema::{FieldPath, PhysicalLayout, TableDef};
+use crate::domain::error::EngineError;
 
 pub(crate) const REVISION: &str = "__kivo_revision";
 pub(crate) const MUTATION: &str = "__kivo_mutation_ordinal";

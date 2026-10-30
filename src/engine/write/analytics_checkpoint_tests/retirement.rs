@@ -1,10 +1,11 @@
 use super::super::publication_tests;
 use super::super::publication_tests::Memory;
 use super::*;
-use crate::api::{EngineError, ServiceLifecycle};
+use crate::api::ServiceLifecycle;
 use crate::catalog::PhysicalLayoutSpec;
 use crate::checkpoint::compaction::Readers;
 use crate::common::config::AnalyticsFormatLimits;
+use crate::domain::error::EngineError;
 use crate::object_store::{ObjectIdentity, ObjectVersion};
 use crate::storage::analytics::{FileState, ObjectRef, SelectionMode};
 

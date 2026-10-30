@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use super::indexing::Scheduler;
 use super::retry::Retry;
 use super::{RawRecord, Table, WriteTable};
-use crate::api::{CheckpointPhase, EngineError, RetryClass, RevisionToken};
+use crate::api::CheckpointPhase;
+use crate::common::identity::RevisionToken;
+use crate::domain::error::{EngineError, RetryClass};
 use crate::wal::ReclaimBoundary;
 
 #[derive(Clone, Debug, Default)]

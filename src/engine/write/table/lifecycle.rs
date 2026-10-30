@@ -5,7 +5,9 @@ use std::{iter, mem};
 use tokio::task;
 
 use super::{PublicationState, WriteSample, WriteTable, failed};
-use crate::api::{CloseReport, EngineError, LogIdentity, Reader, ServiceLifecycle, TableHandle};
+use crate::api::{CloseReport, Reader, ServiceLifecycle, TableHandle};
+use crate::common::identity::LogIdentity;
+use crate::domain::error::EngineError;
 use crate::write::runs::RunStore;
 use crate::write::{checkpointing, compaction, indexing, input, maintenance};
 

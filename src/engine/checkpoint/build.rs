@@ -5,8 +5,8 @@ use std::sync::Arc;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::{Utilization, io};
-use crate::api::EngineError;
-use crate::write::ReadView;
+use crate::domain::error::EngineError;
+use crate::visibility::ReadView;
 
 /// A reservation follows files through success and failed cleanup, not observers.
 pub(crate) struct Directory {

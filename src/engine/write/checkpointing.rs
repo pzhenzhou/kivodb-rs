@@ -8,8 +8,10 @@ use tokio::sync::{OwnedSemaphorePermit, watch};
 
 use super::indexing::Scheduler;
 use super::{Table, WriteTable};
-use crate::api::{CheckpointPhase, EngineError, RevisionToken};
+use crate::api::CheckpointPhase;
 use crate::checkpoint::{self, LocalReady, Utilization};
+use crate::common::identity::RevisionToken;
+use crate::domain::error::EngineError;
 
 #[derive(Clone, Debug)]
 pub struct CheckpointSample {
@@ -89,8 +91,8 @@ pub(super) struct State {
     pub(super) cleaning: bool,
     pub(super) target: Option<RevisionToken>,
     pub(super) completion: watch::Sender<Option<Result<LocalReady, EngineError>>>,
-    pub(super) analytics_backend: Arc<dyn checkpoint::analytics::Backend>,
-    pub(super) analytics_bundle: Option<checkpoint::analytics::Bundle>,
+    pub(super) analytics_backend: Arc<dyn crate::write::checkpoint_build::Backend>,
+    pub(super) analytics_bundle: Option<crate::write::checkpoint_build::Bundle>,
     pub(super) debt: Option<checkpoint::build::Directory>,
     pub(super) failure: Option<EngineError>,
     pub(super) cleanup_failure: Option<EngineError>,
@@ -131,7 +133,7 @@ impl Default for State {
             cleaning: false,
             target: None,
             completion: watch::channel(None).0,
-            analytics_backend: Arc::new(checkpoint::analytics::UnavailableBackend),
+            analytics_backend: Arc::new(crate::write::checkpoint_build::UnavailableBackend),
             analytics_bundle: None,
             debt: None,
             failure: None,
@@ -483,7 +485,7 @@ pub(super) async fn cleanup(table: &Arc<Table>) -> Result<(), EngineError> {
 }
 pub(super) struct Cleanup {
     directory: Option<checkpoint::build::Directory>,
-    proposal: Option<Arc<dyn checkpoint::analytics::Proposal>>,
+    proposal: Option<Arc<dyn crate::write::checkpoint_build::Proposal>>,
     compacting: bool,
 }
 fn begin_cleanup(table: &Table) -> Result<Cleanup, EngineError> {

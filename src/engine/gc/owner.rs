@@ -9,90 +9,17 @@ use tokio::sync::{mpsc, oneshot, watch};
 use super::collector::Collector;
 use super::snapshot::Recovered;
 use super::transaction::{Changes, Transaction};
-use super::{GcReport, Protection, Registry, discovery, graph, output, source};
-use crate::api::EngineError;
-use crate::checkpoint;
+use super::{GcReport, Registry, discovery, graph, output, source};
 use crate::common::config::GcConfig;
+use crate::domain::error::EngineError;
+use crate::domain::failure;
+use crate::format::page::LeafValue;
+use crate::format::page::gc_graph::{Coverage, GraphValue};
+use crate::format::page::gc_graph_job::JobPhase;
 use crate::object_store::{MaintenanceObjects, ObjectIdentity};
 use crate::storage::analytics::file_write::{DataObjects, FileWriter};
-use crate::storage::analytics::page::LeafValue;
-use crate::storage::analytics::page::gc_graph::{Coverage, GraphValue};
-use crate::storage::analytics::page::gc_graph_job::JobPhase;
 use crate::storage::analytics::tree::{Expectation, Mutation};
 
-struct Capture {
-    epoch: u64,
-    roots: BTreeMap<String, ObjectIdentity>,
-    heads: BTreeMap<String, ObjectIdentity>,
-}
-enum Captured {
-    Head(Arc<ObjectIdentity>),
-    Pin(Arc<ObjectIdentity>),
-}
-impl Registry {
-    fn capture(&self) -> Result<Capture, EngineError> {
-        for _ in 0..3 {
-            let count = {
-                let state = self.state.lock().map_err(output::poisoned)?;
-                state.authorities.len().saturating_add(state.pins.len())
-            };
-            checkpoint::bound(
-                "GC capture handles",
-                count as u64,
-                self.limits.max_objects as u64,
-            )?;
-            let mut captured = Vec::with_capacity(count);
-            let epoch;
-            {
-                let state = self.state.lock().map_err(output::poisoned)?;
-                epoch = state.epoch;
-                if state.authorities.len().saturating_add(state.pins.len()) > captured.capacity() {
-                    continue;
-                }
-                let mut bytes = 0u64;
-                for object in state.authorities.values() {
-                    bytes = bytes.saturating_add(super::identity_bytes(object) + 256);
-                    captured.push(Captured::Head(object.clone()));
-                }
-                for pin in state.pins.values() {
-                    if let Protection::Root(object) = pin {
-                        bytes = bytes.saturating_add(super::identity_bytes(object) + 256);
-                        captured.push(Captured::Pin(object.clone()));
-                    }
-                }
-                checkpoint::bound("GC root capture", bytes, self.limits.scan_bytes / 4)?;
-            }
-            let mut roots = BTreeMap::new();
-            let mut heads = BTreeMap::new();
-            for captured in captured {
-                let object = match captured {
-                    Captured::Head(object) => {
-                        if object.key.as_str().starts_with("rust-analytics-1/") {
-                            heads.insert(object.key.as_str().to_owned(), object.as_ref().clone());
-                        }
-                        object
-                    }
-                    Captured::Pin(object) => object,
-                };
-                if object.key.as_str().starts_with("rust-analytics-1/")
-                    && let Some(old) =
-                        roots.insert(object.key.as_str().to_owned(), object.as_ref().clone())
-                    && old != *object
-                {
-                    return Err(checkpoint::corrupt("captured root identity conflict"));
-                }
-            }
-            return Ok(Capture {
-                epoch,
-                roots,
-                heads,
-            });
-        }
-        Err(EngineError::ResourceExhausted {
-            resource: "GC root capture changed",
-        })
-    }
-}
 struct Transition {
     root: ObjectIdentity,
     phase: JobPhase,
@@ -154,7 +81,7 @@ impl<S: DataObjects> Driver<S> {
             }
             for row in &rows {
                 let LeafValue::GcGraph(record) = &row.value else {
-                    return Err(checkpoint::corrupt("recovered graph row"));
+                    return Err(failure::corrupt("recovered graph row"));
                 };
                 match &record.value {
                     GraphValue::Node(node) => {
@@ -162,14 +89,12 @@ impl<S: DataObjects> Driver<S> {
                             && (previous.expected != previous.observed
                                 || previous.object.key == record.object.key)
                         {
-                            return Err(checkpoint::corrupt(
+                            return Err(failure::corrupt(
                                 "recovered graph coverage or conflicting identity",
                             ));
                         }
                         let Coverage::Complete { edges } = node.coverage else {
-                            return Err(checkpoint::corrupt(
-                                "recovered graph lacks completion job",
-                            ));
+                            return Err(failure::corrupt("recovered graph lacks completion job"));
                         };
                         if node.roots > 1
                             || node
@@ -177,7 +102,7 @@ impl<S: DataObjects> Driver<S> {
                                 .checked_add(node.roots)
                                 .is_none_or(|count| count == 0)
                         {
-                            return Err(checkpoint::corrupt("recovered graph root or count"));
+                            return Err(failure::corrupt("recovered graph root or count"));
                         }
                         coverage = Some(RecoveredCoverage {
                             object: record.object.clone(),
@@ -191,13 +116,13 @@ impl<S: DataObjects> Driver<S> {
                     }
                     GraphValue::Edge { ordinal, child } => {
                         let Some(parent) = &mut coverage else {
-                            return Err(checkpoint::corrupt("edge without graph node"));
+                            return Err(failure::corrupt("edge without graph node"));
                         };
                         if parent.object != record.object
                             || ordinal.0 != parent.observed
                             || parent.observed >= parent.expected
                         {
-                            return Err(checkpoint::corrupt("recovered edge coverage"));
+                            return Err(failure::corrupt("recovered edge coverage"));
                         }
                         graph::check_child(&self.transaction, child).await?;
                         parent.observed += 1;
@@ -209,7 +134,7 @@ impl<S: DataObjects> Driver<S> {
             cursor = Some(next);
         }
         if coverage.is_some_and(|coverage| coverage.expected != coverage.observed) {
-            return Err(checkpoint::corrupt("recovered graph missing final edges"));
+            return Err(failure::corrupt("recovered graph missing final edges"));
         }
         match self.reconcile().await {
             Err(EngineError::CheckpointCapacity {
@@ -241,7 +166,7 @@ impl<S: DataObjects> Driver<S> {
             }
             for row in &rows {
                 let LeafValue::GcSource(record) = &row.value else {
-                    return Err(checkpoint::corrupt("recovered source row"));
+                    return Err(failure::corrupt("recovered source row"));
                 };
                 if let Some(active) = &record.traversal {
                     source::import(&mut self.transaction, &active.target_head).await?;
@@ -278,7 +203,7 @@ impl<S: DataObjects> Driver<S> {
             let mut changes = Changes::default();
             for row in &rows {
                 let LeafValue::GcSource(source) = &row.value else {
-                    return Err(checkpoint::corrupt("source cleanup row"));
+                    return Err(failure::corrupt("source cleanup row"));
                 };
                 if source.traversal.is_none()
                     && source
@@ -322,10 +247,10 @@ impl<S: DataObjects> Driver<S> {
         for (key, root) in &capture.roots {
             if let Some(old) = self.roots.get(key) {
                 if old != root {
-                    return Err(checkpoint::corrupt("root identity changed"));
+                    return Err(failure::corrupt("root identity changed"));
                 }
             } else {
-                checkpoint::bound(
+                failure::bound(
                     "GC retained roots",
                     self.roots.len() as u64 + 1,
                     self.transaction.config.max_objects as u64,
@@ -389,7 +314,7 @@ impl<S: DataObjects> Driver<S> {
                 &self.registry,
                 objects.clone(),
                 self.epoch
-                    .ok_or_else(|| checkpoint::corrupt("missing GC capture"))?,
+                    .ok_or_else(|| failure::corrupt("missing GC capture"))?,
             )
             .await;
         // Resolve all accepted completion work before running metadata discovery.
@@ -434,7 +359,7 @@ impl Owner {
                 completed
                     .changed()
                     .await
-                    .map_err(|_| checkpoint::corrupt("GC owner completion lost"))?;
+                    .map_err(|_| failure::corrupt("GC owner completion lost"))?;
             }
         })
     }
@@ -444,6 +369,7 @@ pub(crate) async fn start<S: DataObjects>(
     writer: Arc<FileWriter<S>>,
     objects: Arc<S>,
     registry: Arc<Registry>,
+    client: Arc<super::Client>,
     config: GcConfig,
 ) -> Result<Owner, EngineError> {
     let interval = config.interval;
@@ -473,7 +399,7 @@ pub(crate) async fn start<S: DataObjects>(
         return Err(error);
     }
     let (requests, mut requested) = mpsc::channel::<Request>(1);
-    *driver.registry.collector.lock().map_err(output::poisoned)? = Some(requests);
+    *client.sender.lock().map_err(output::poisoned)? = Some(requests);
     driver.registry.recovered();
     let current = Arc::new(Mutex::new(Some(driver.transaction.current.clone())));
     let published = current.clone();
@@ -503,7 +429,7 @@ pub(crate) async fn start<S: DataObjects>(
                             drop(current);
                             drop(old);
                         }
-                        Err(_) => break Err(checkpoint::corrupt("GC snapshot retention poisoned")),
+                        Err(_) => break Err(failure::corrupt("GC snapshot retention poisoned")),
                     }
                     break resolved.and(joined);
                 },
@@ -526,10 +452,10 @@ pub(crate) async fn start<S: DataObjects>(
                     drop(current);
                     drop(old);
                 }
-                Err(_) => break Err(checkpoint::corrupt("GC snapshot retention poisoned")),
+                Err(_) => break Err(failure::corrupt("GC snapshot retention poisoned")),
             }
         };
-        if let Ok(mut sender) = driver.registry.collector.lock() {
+        if let Ok(mut sender) = client.sender.lock() {
             sender.take();
         }
         drop(driver);

@@ -4,41 +4,11 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 
 use super::EncodedKey;
-use crate::api::{EngineError, LogIdentity};
 use crate::common::identity::VersionStamp;
-use crate::common::schema::TableDef;
-use crate::storage::analytics::page::FileKey;
-use crate::storage::analytics::{FileState, HistoryFormat, ObjectRef, PageRef};
-
-/// Directory roots are one capture. No consumer can substitute a newer root.
-#[derive(Clone)]
-pub struct DirectorySnapshot {
-    pub identity: LogIdentity,
-    pub manifest: Option<Arc<ObjectRef>>,
-    pub generation: u64,
-    pub checkpoint: u64,
-    /// Pins the complete local PK version associated with this manifest.
-    pub exact: Option<Arc<dyn super::exact::ExactDirectory>>,
-    pub files: Option<Arc<crate::storage::analytics::zonemap::Snapshot>>,
-    pub operations: Option<Arc<PageRef>>,
-    pub revisions: Option<Arc<PageRef>>,
-    pub format: Arc<HistoryFormat>,
-    /// The snapshot retains its root-reference allocation charge.
-    pub lease: Option<Arc<dyn Send + Sync>>,
-}
-impl DirectorySnapshot {
-    pub fn validate(&self, schema: &TableDef) -> Result<(), EngineError> {
-        if self.identity != *schema.identity()
-            || !self.format.layout().matches(schema)
-            || (self.checkpoint > 0 && self.manifest.is_none())
-        {
-            return Err(EngineError::Corruption {
-                reason: "directory capture identity".into(),
-            });
-        }
-        Ok(())
-    }
-}
+pub use crate::directory::DirectorySnapshot;
+use crate::domain::error::EngineError;
+use crate::format::page::FileKey;
+use crate::storage::analytics::FileState;
 /// A live result includes the same-manifest FileState needed for domain checks.
 #[derive(Clone)]
 pub struct BaseLocation {
@@ -135,7 +105,7 @@ pub trait DeletionSource: Send + Sync {
     fn page(
         &self,
         request: DeletionRequest,
-    ) -> BoxFuture<'_, Result<crate::storage::analytics::row_selection::RowSelection, EngineError>>;
+    ) -> BoxFuture<'_, Result<crate::format::row_selection::RowSelection, EngineError>>;
 }
 pub struct UnavailableDeletionSource;
 impl DeletionSource for UnavailableDeletionSource {
@@ -146,8 +116,7 @@ impl DeletionSource for UnavailableDeletionSource {
     fn page(
         &self,
         _: DeletionRequest,
-    ) -> BoxFuture<'_, Result<crate::storage::analytics::row_selection::RowSelection, EngineError>>
-    {
+    ) -> BoxFuture<'_, Result<crate::format::row_selection::RowSelection, EngineError>> {
         Box::pin(async {
             Err(EngineError::Unsupported {
                 operation: "analytics deletion reader",

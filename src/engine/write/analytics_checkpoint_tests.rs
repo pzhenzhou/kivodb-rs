@@ -5,10 +5,9 @@ use futures_util::future::BoxFuture;
 
 use super::tests::batch;
 use super::*;
-use crate::catalog::MetadataObjects;
-use crate::object_store::{ObjectBytes, ObjectKey, WriteCondition};
+use crate::format::page::{Entries, FileKey, LeafValue, VerifiedPage};
+use crate::object_store::{MetadataObjects, ObjectBytes, ObjectKey, WriteCondition};
 use crate::storage::analytics::file_write::DataObjects;
-use crate::storage::analytics::page::{Entries, FileKey, LeafValue, VerifiedPage};
 use crate::storage::analytics::tree::scheduler::{PageRequest, PageSource};
 use crate::storage::analytics::{StoreRole, encode_marker};
 
@@ -30,8 +29,10 @@ mod startup_format_tests {
         fn load(
             &self,
             _: RecoveryRequest,
-        ) -> futures_util::future::BoxFuture<'_, Result<RecoveryRoots, crate::api::EngineError>>
-        {
+        ) -> futures_util::future::BoxFuture<
+            '_,
+            Result<RecoveryRoots, crate::domain::error::EngineError>,
+        > {
             panic!("format rejection must precede the reader")
         }
     }

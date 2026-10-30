@@ -90,7 +90,11 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
         self.writers.protection.recovered();
     }
 
-    pub(crate) fn protection(&self) -> Arc<crate::gc::Registry> {
+    pub(crate) fn gc_client(&self) -> Arc<crate::gc::Client> {
+        self.writers.gc_client.clone()
+    }
+
+    pub(crate) fn protection(&self) -> Arc<crate::protection::Registry> {
         self.writers.protection.clone()
     }
 
@@ -107,16 +111,19 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
         }
     }
 
-    pub fn writer(&self, identity: &LogIdentity) -> Result<WriteTable, crate::api::EngineError> {
+    pub fn writer(
+        &self,
+        identity: &LogIdentity,
+    ) -> Result<WriteTable, crate::domain::error::EngineError> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(crate::api::EngineError::Closed);
+            return Err(crate::domain::error::EngineError::Closed);
         }
         let tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
         let runtime = tables
             .get(identity)
-            .ok_or(crate::api::EngineError::NotFound)?;
+            .ok_or(crate::domain::error::EngineError::NotFound)?;
         if runtime.state.load(Ordering::Acquire) != ACTIVE {
-            return Err(crate::api::EngineError::NotFound);
+            return Err(crate::domain::error::EngineError::NotFound);
         }
         Ok(runtime.writer.clone())
     }
@@ -315,10 +322,10 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                     .map_err(wal_error)?;
                 while let Some(record) = reader.next().map_err(wal_error)? {
                     writer.replay(record).map_err(|e| match e {
-                        crate::api::EngineError::Unsupported { operation } => {
+                        crate::domain::error::EngineError::Unsupported { operation } => {
                             CatalogError::Unsupported(operation.into())
                         }
-                        crate::api::EngineError::ResourceExhausted { .. } => {
+                        crate::domain::error::EngineError::ResourceExhausted { .. } => {
                             CatalogError::ResourceExhausted
                         }
                         e => CatalogError::Corruption(e.to_string()),
@@ -557,14 +564,18 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
     }
 }
 
-fn recovery_error(error: crate::api::EngineError) -> CatalogError {
+fn recovery_error(error: crate::domain::error::EngineError) -> CatalogError {
     match error {
-        crate::api::EngineError::Unsupported { operation } => {
+        crate::domain::error::EngineError::Unsupported { operation } => {
             CatalogError::Unsupported(operation.into())
         }
-        crate::api::EngineError::ResourceExhausted { .. }
-        | crate::api::EngineError::CheckpointCapacity { .. } => CatalogError::ResourceExhausted,
-        crate::api::EngineError::Corruption { reason } => CatalogError::Corruption(reason),
+        crate::domain::error::EngineError::ResourceExhausted { .. }
+        | crate::domain::error::EngineError::CheckpointCapacity { .. } => {
+            CatalogError::ResourceExhausted
+        }
+        crate::domain::error::EngineError::Corruption { reason } => {
+            CatalogError::Corruption(reason)
+        }
         error => CatalogError::RecoveryRequired(error.to_string()),
     }
 }

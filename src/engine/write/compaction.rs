@@ -8,13 +8,14 @@ use tokio::task;
 use tokio::time::Instant;
 
 use super::{Table, WriteTable};
-use crate::api::{CheckpointPhase, EngineError};
+use crate::api::CheckpointPhase;
 use crate::checkpoint;
 use crate::checkpoint::compaction::catalog::{Accounting, Catalog, FileChange, Generation};
 use crate::checkpoint::compaction::plan::{Candidate, PlanIdentity, Reason, Rejections};
 use crate::checkpoint::compaction::{Readers, select};
 use crate::common::config::{CompactionConfig, MaintenanceLimits};
-use crate::index::base::DirectorySnapshot;
+use crate::directory::DirectorySnapshot;
+use crate::domain::error::EngineError;
 use crate::resources::Lease;
 
 const DEAD_WAIT_ROUNDS: usize = 8;

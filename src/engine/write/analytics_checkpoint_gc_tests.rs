@@ -7,10 +7,11 @@ use futures_util::future::BoxFuture;
 use tokio::time::Instant;
 
 use super::{FilesFixture, Reader, batch, fixture_files, proxy, s3_setup_configured};
-use crate::api::{CheckpointPhase, EngineError, QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{CheckpointPhase, QueryableTracker, ServiceLifecycle, Writer};
 use crate::checkpoint::compaction::Readers;
 use crate::common::config::AnalyticsFormatLimits;
 use crate::common::identity::LogIdentity;
+use crate::domain::error::EngineError;
 use crate::gc::snapshot::recovery::Recovery;
 use crate::gc::{GraphRequest, GraphSource, owner};
 use crate::object_store::{ObjectError, ObjectIdentity, ReadTarget};
@@ -138,6 +139,7 @@ async fn analytics_checkpoint_s3_compaction_gc_unknown_restart_and_reader_releas
         writer.clone(),
         store.clone(),
         table.inner.service.protection.clone(),
+        table.inner.service.gc_client.clone(),
         config.gc.clone(),
     )
     .await
@@ -212,6 +214,7 @@ async fn analytics_checkpoint_s3_compaction_gc_unknown_restart_and_reader_releas
         writer.clone(),
         store.clone(),
         table.inner.service.protection.clone(),
+        table.inner.service.gc_client.clone(),
         config.gc.clone(),
     )
     .await
@@ -252,6 +255,7 @@ async fn analytics_checkpoint_s3_compaction_gc_unknown_restart_and_reader_releas
         writer.clone(),
         store.clone(),
         table.inner.service.protection.clone(),
+        table.inner.service.gc_client.clone(),
         config.gc.clone(),
     )
     .await

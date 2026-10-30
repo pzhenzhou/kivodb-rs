@@ -8,9 +8,9 @@ use super::fanout::{self, Bounds};
 use super::plan::{
     self, Candidate, Evaluation, PlanIdentity, Reason, ReferenceRange, Rejection, Rejections,
 };
-use crate::api::EngineError;
 use crate::checkpoint;
 use crate::common::config::CompactionConfig;
+use crate::domain::error::EngineError;
 
 pub(crate) struct Selection {
     pub candidate: Option<Candidate>,

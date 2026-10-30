@@ -315,7 +315,7 @@ impl WalExecutor {
                 "WAL admission",
             )
             .map_err(|error| match error {
-                crate::api::EngineError::ReservationRejected(rejected) => {
+                crate::domain::error::EngineError::ReservationRejected(rejected) => {
                     capacity(rejected.dimension, rejected.required, rejected.limit)
                 }
                 _ => WalError::Failed,

@@ -2,18 +2,16 @@
 use std::sync::Arc;
 
 use super::transaction::{Changes, Transaction};
-use crate::api::EngineError;
-use crate::checkpoint;
 use crate::common::identity;
-use crate::object_store::ObjectIdentity;
-use crate::storage::analytics::file_write::DataObjects;
-use crate::storage::analytics::page::LeafValue;
-use crate::storage::analytics::page::gc_graph::{
-    Coverage, EdgeOrdinal, GraphRecord, GraphValue, Node,
-};
-use crate::storage::analytics::page::gc_graph_job::{
+use crate::domain::error::EngineError;
+use crate::domain::failure;
+use crate::format::page::LeafValue;
+use crate::format::page::gc_graph::{Coverage, EdgeOrdinal, GraphRecord, GraphValue, Node};
+use crate::format::page::gc_graph_job::{
     ChunkSequence, GraphJobRecord, JobOrdinal, JobPhase, TransitionId,
 };
+use crate::object_store::ObjectIdentity;
+use crate::storage::analytics::file_write::DataObjects;
 use crate::storage::analytics::tree::{Expectation, Mutation};
 
 fn node_key(object: &ObjectIdentity) -> Result<Vec<u8>, EngineError> {
@@ -28,11 +26,11 @@ fn node_key(object: &ObjectIdentity) -> Result<Vec<u8>, EngineError> {
         }),
     }
     .key()
-    .map_err(checkpoint::corrupt)
+    .map_err(failure::corrupt)
 }
 fn graph_change(record: GraphRecord, previous: Option<LeafValue>) -> Result<Mutation, EngineError> {
     Ok(Mutation {
-        key: record.key().map_err(checkpoint::corrupt)?,
+        key: record.key().map_err(failure::corrupt)?,
         expected: previous.map_or(Expectation::Absent, Expectation::Value),
         value: Some(LeafValue::GcGraph(Arc::new(record))),
     })
@@ -58,11 +56,9 @@ pub(super) async fn check_child<S: DataObjects>(
             {
                 Ok(())
             }
-            _ => Err(checkpoint::corrupt("recovered child coverage")),
+            _ => Err(failure::corrupt("recovered child coverage")),
         },
-        _ => Err(checkpoint::corrupt(
-            "recovered child missing or conflicting",
-        )),
+        _ => Err(failure::corrupt("recovered child missing or conflicting")),
     }
 }
 pub(super) async fn begin<S: DataObjects>(
@@ -71,7 +67,7 @@ pub(super) async fn begin<S: DataObjects>(
     phase: JobPhase,
 ) -> Result<(), EngineError> {
     let job = GraphJobRecord {
-        transition: TransitionId::new(identity::fresh_id()).map_err(checkpoint::corrupt)?,
+        transition: TransitionId::new(identity::fresh_id()).map_err(failure::corrupt)?,
         job: JobOrdinal(0),
         phase,
         root: root.clone(),
@@ -104,15 +100,15 @@ pub(super) async fn step<S: DataObjects>(
         return Ok(false);
     };
     let LeafValue::GcGraphJob(job) = &row.value else {
-        return Err(checkpoint::corrupt("graph job row"));
+        return Err(failure::corrupt("graph job row"));
     };
     if job.job.0 as usize + 1 != stack.len() {
-        return Err(checkpoint::corrupt("graph job stack gap"));
+        return Err(failure::corrupt("graph job stack gap"));
     }
     for (depth, row) in stack.iter().enumerate() {
         if !matches!(&row.value, LeafValue::GcGraphJob(ancestor) if ancestor.transition == job.transition && ancestor.root == job.root && ancestor.phase == job.phase && ancestor.job.0 == depth as u64)
         {
-            return Err(checkpoint::corrupt("mixed graph transition stack"));
+            return Err(failure::corrupt("mixed graph transition stack"));
         }
     }
     let mut next = (**job).clone();
@@ -128,7 +124,7 @@ pub(super) async fn step<S: DataObjects>(
             .scan(transaction.current.graph(), Some(prefix.clone()), 1)
             .await?;
         if rows.first().is_some_and(|row| row.key.starts_with(&prefix)) {
-            return Err(checkpoint::corrupt(
+            return Err(failure::corrupt(
                 "immutable graph key has conflicting identity",
             ));
         }
@@ -136,7 +132,7 @@ pub(super) async fn step<S: DataObjects>(
     let mut node = match &old {
         Some(LeafValue::GcGraph(record)) if record.object == job.object => match &record.value {
             GraphValue::Node(node) => node.clone(),
-            _ => return Err(checkpoint::corrupt("graph node role")),
+            _ => return Err(failure::corrupt("graph node role")),
         },
         None if job.phase == JobPhase::Add && job.applied_chunk.0 == 0 => Node {
             incoming: 0,
@@ -145,14 +141,14 @@ pub(super) async fn step<S: DataObjects>(
                 next: EdgeOrdinal(0),
             },
         },
-        _ => return Err(checkpoint::corrupt("graph missing or conflicting node")),
+        _ => return Err(failure::corrupt("graph missing or conflicting node")),
     };
     let mut changes = Changes::default();
     if job.applied_chunk.0 == 0 {
         let live = node
             .incoming
             .checked_add(node.roots)
-            .ok_or_else(|| checkpoint::corrupt("graph count overflow"))?;
+            .ok_or_else(|| failure::corrupt("graph count overflow"))?;
         let count = if job.job.0 == 0 {
             &mut node.roots
         } else {
@@ -162,10 +158,10 @@ pub(super) async fn step<S: DataObjects>(
             JobPhase::Add => count.checked_add(1),
             JobPhase::Remove => count.checked_sub(1),
         }
-        .ok_or_else(|| checkpoint::corrupt("graph count transition"))?;
+        .ok_or_else(|| failure::corrupt("graph count transition"))?;
         if (job.phase == JobPhase::Add && live > 0) || (job.phase == JobPhase::Remove && live > 1) {
             if !matches!(node.coverage, Coverage::Complete { .. }) {
-                return Err(checkpoint::corrupt("cycle or incomplete shared graph"));
+                return Err(failure::corrupt("cycle or incomplete shared graph"));
             }
             changes.graph.push(graph_change(
                 GraphRecord {
@@ -198,7 +194,7 @@ pub(super) async fn step<S: DataObjects>(
         JobPhase::Add => {
             let children = transaction.children(&job.object).await?;
             if job.next_edge.0 > children.len() as u64 {
-                return Err(checkpoint::corrupt("graph child cursor"));
+                return Err(failure::corrupt("graph child cursor"));
             }
             children.get(job.next_edge.0 as usize).cloned()
         }
@@ -214,7 +210,7 @@ pub(super) async fn step<S: DataObjects>(
                 match transaction
                     .lookup(
                         transaction.current.graph(),
-                        probe.key().map_err(checkpoint::corrupt)?,
+                        probe.key().map_err(failure::corrupt)?,
                     )
                     .await?
                 {
@@ -223,19 +219,19 @@ pub(super) async fn step<S: DataObjects>(
                             GraphValue::Edge { ordinal, child } if ordinal == &job.next_edge => {
                                 Some(child.clone())
                             }
-                            _ => return Err(checkpoint::corrupt("graph edge cursor")),
+                            _ => return Err(failure::corrupt("graph edge cursor")),
                         }
                     }
-                    _ => return Err(checkpoint::corrupt("missing covered graph edge")),
+                    _ => return Err(failure::corrupt("missing covered graph edge")),
                 }
             }
             Coverage::Complete { edges } if job.next_edge.0 == edges => None,
-            _ => return Err(checkpoint::corrupt("remove incomplete graph")),
+            _ => return Err(failure::corrupt("remove incomplete graph")),
         },
     };
     if let Some(child) = child {
         if stack.iter().any(|row| matches!(&row.value, LeafValue::GcGraphJob(ancestor) if ancestor.object.key == child.key)) {
-            return Err(checkpoint::corrupt("graph cycle"));
+            return Err(failure::corrupt("graph cycle"));
         }
         let edge = GraphRecord {
             object: job.object.clone(),
@@ -244,14 +240,14 @@ pub(super) async fn step<S: DataObjects>(
                 child: child.clone(),
             },
         };
-        let edge_key = edge.key().map_err(checkpoint::corrupt)?;
+        let edge_key = edge.key().map_err(failure::corrupt)?;
         let previous_edge = transaction
             .lookup(transaction.current.graph(), edge_key.clone())
             .await?;
         match job.phase {
             JobPhase::Add => {
                 if previous_edge.is_some() {
-                    return Err(checkpoint::corrupt("graph edge replay without marker"));
+                    return Err(failure::corrupt("graph edge replay without marker"));
                 }
                 changes.graph.push(graph_change(edge, None)?);
                 node.coverage = Coverage::Prefix {
@@ -276,13 +272,13 @@ pub(super) async fn step<S: DataObjects>(
             job.next_edge
                 .0
                 .checked_add(1)
-                .ok_or_else(|| checkpoint::corrupt("graph ordinal overflow"))?,
+                .ok_or_else(|| failure::corrupt("graph ordinal overflow"))?,
         );
         next.applied_chunk = ChunkSequence(
             job.applied_chunk
                 .0
                 .checked_add(1)
-                .ok_or_else(|| checkpoint::corrupt("graph chunk overflow"))?,
+                .ok_or_else(|| failure::corrupt("graph chunk overflow"))?,
         );
         changes.jobs.push(job_change(next, Some(row.value.clone())));
         changes.graph.push(graph_change(
@@ -307,7 +303,7 @@ pub(super) async fn step<S: DataObjects>(
             )?);
         } else {
             if node.roots != 0 || node.incoming != 0 {
-                return Err(checkpoint::corrupt("live graph removal"));
+                return Err(failure::corrupt("live graph removal"));
             }
             changes.graph.push(Mutation {
                 key,

@@ -6,10 +6,10 @@ use tokio::time::Instant;
 
 use super::publication::SnapshotPublication;
 use super::{Recovered, format};
-use crate::api::EngineError;
-use crate::checkpoint;
 use crate::common::config::{AnalyticsFormatLimits, GcPersistenceConfig};
 use crate::common::identity;
+use crate::domain::error::EngineError;
+use crate::domain::failure;
 use crate::gc::control::GcRevision;
 use crate::storage::analytics::file_write::{DataObjects, FileWriter};
 
@@ -194,7 +194,7 @@ impl<S: DataObjects> Recovery<S> {
         if let Some(loading) = self.loading.as_mut() {
             let result = loading.await;
             self.loading = None;
-            self.loaded = Some(result.map_err(checkpoint::worker_error)??);
+            self.loaded = Some(result.map_err(failure::worker_error)??);
         }
         Ok(())
     }

@@ -1,8 +1,8 @@
 //! Lexical discovery progress. Persistence and deletion remain owner operations.
-use crate::api::EngineError;
-use crate::checkpoint;
+use crate::domain::error::EngineError;
+use crate::domain::failure;
+use crate::format::page::gc_sweep::{SweepRecord, SweepState};
 use crate::object_store::ObjectPage;
-use crate::storage::analytics::page::gc_sweep::{SweepRecord, SweepState};
 
 /// Propose a cursor after admitting a contiguous prefix of one LIST response.
 /// The response must come from a request using this record's prefix and key.
@@ -21,13 +21,13 @@ pub fn advance(
     }
     let mut previous = record.after_key.as_ref();
     if previous.is_some_and(|key| !record.prefix.contains(key)) {
-        return Err(checkpoint::corrupt("GC sweep cursor scope"));
+        return Err(failure::corrupt("GC sweep cursor scope"));
     }
     for object in &page.objects {
         if !record.prefix.contains(&object.key)
             || previous.is_some_and(|key| key.as_str() >= object.key.as_str())
         {
-            return Err(checkpoint::corrupt("GC sweep response scope or order"));
+            return Err(failure::corrupt("GC sweep response scope or order"));
         }
         previous = Some(&object.key);
     }
@@ -37,7 +37,7 @@ pub fn advance(
             .last()
             .is_none_or(|object| &object.key != after)
     {
-        return Err(checkpoint::corrupt("GC sweep response continuation"));
+        return Err(failure::corrupt("GC sweep response continuation"));
     }
     let mut next = record.clone();
     if admitted > 0 {

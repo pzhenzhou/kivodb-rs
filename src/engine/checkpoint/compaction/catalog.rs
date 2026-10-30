@@ -5,12 +5,13 @@ use std::sync::Arc;
 use imbl::OrdMap;
 use tokio::time::{self, Instant};
 
-use crate::api::{EngineError, LogIdentity};
 use crate::checkpoint;
 use crate::common::config::CompactionConfig;
+use crate::common::identity::LogIdentity;
+use crate::domain::error::EngineError;
+use crate::format::page::FileKey;
 use crate::index::base::{DescriptorRequest, DescriptorSource, DirectorySnapshot};
 use crate::resources::{Claim, Lease, Ledger};
-use crate::storage::analytics::page::FileKey;
 use crate::storage::analytics::{FileState, SelectionMode};
 
 /// One file insertion, replacement, or removal in a new metadata generation.
@@ -38,19 +39,7 @@ impl Accounting {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct Entry {
-    pub key: FileKey,
-    pub state: FileState,
-    pub charge: u64,
-    _lease: Option<Arc<Lease>>,
-}
-impl PartialEq for Entry {
-    fn eq(&self, other: &Self) -> bool {
-        self.key == other.key && self.state == other.state
-    }
-}
-impl Eq for Entry {}
+pub(crate) use crate::domain::plan::Entry;
 impl Entry {
     pub fn new(
         state: FileState,
@@ -80,7 +69,7 @@ impl Entry {
             key,
             state,
             charge,
-            _lease: lease,
+            _lease: lease.map(|lease| lease as Arc<dyn crate::domain::plan::RetainedResource>),
         }))
     }
 
@@ -249,6 +238,35 @@ impl Catalog {
 mod tests {
     use super::super::tests::{catalog, entry};
     use super::*;
+
+    #[test]
+    fn rejected_plan_retains_catalog_lease_until_last_error_is_released() {
+        use crate::domain::plan::PlanIdentity;
+
+        let ledger = Arc::new(Ledger::default());
+        let accounting = Accounting {
+            ledger: ledger.clone(),
+            limit: u64::MAX,
+        };
+        let file = entry("a", 1, 100, 100, 0, 1000);
+        let retained = Entry::new(file.state.clone(), Some(&accounting)).unwrap();
+        assert_eq!(retained.as_ref(), file.as_ref());
+        let charge = retained.charge;
+        let error = EngineError::CompactionNoBenefit {
+            plan: Arc::new(PlanIdentity {
+                inputs: vec![retained.key.clone()],
+                cuts: Vec::new(),
+                layout: vec![retained.clone()],
+            }),
+        };
+        let observer = error.clone();
+        drop(retained);
+        drop(error);
+        assert_eq!(ledger.used("compaction state"), charge);
+        drop(observer);
+        assert_eq!(ledger.used("compaction state"), 0);
+    }
+
     #[test]
     fn catalog_applies_changes_without_mutating_old_generation() {
         let first = entry("a", 1, 100, 100, 0, 1000);

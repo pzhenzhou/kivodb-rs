@@ -10,8 +10,10 @@ use tokio::time::Instant;
 use super::super::checkpointing::{CheckpointTicket, State};
 use super::schedule::{check_and_queue, complete_check};
 use super::{finished, lock};
-use crate::api::{CheckpointPhase, EngineError, RevisionToken};
+use crate::api::CheckpointPhase;
 use crate::checkpoint::compaction::Readers;
+use crate::common::identity::RevisionToken;
+use crate::domain::error::EngineError;
 use crate::index::IndexSnapshot;
 use crate::write::{Table, WriteTable};
 use crate::{checkpoint, common};
@@ -25,7 +27,7 @@ pub(crate) struct Work {
     pub target: Option<RevisionToken>,
     pub completion: watch::Sender<Option<Result<checkpoint::LocalReady, EngineError>>>,
     pub idle: watch::Sender<bool>,
-    pub bundle: Option<checkpoint::analytics::Bundle>,
+    pub bundle: Option<crate::write::checkpoint_build::Bundle>,
     pub debt: Option<checkpoint::build::Directory>,
     pub failure: Option<EngineError>,
     pub builds: u64,

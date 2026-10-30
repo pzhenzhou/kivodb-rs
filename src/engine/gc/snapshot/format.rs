@@ -3,10 +3,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::api::EngineError;
 use crate::catalog::{CatalogError, persistence};
-use crate::checkpoint;
 use crate::common::config::{AnalyticsFormatLimits, GcPersistenceConfig};
+use crate::domain::error::EngineError;
+use crate::domain::failure;
 use crate::gc::control::{GcRevision, decimal};
 use crate::object_store::{self, ObjectBytes, ObjectIdentity, ObjectKey, ObjectVersion};
 use crate::storage::analytics::tree::Tree;
@@ -84,7 +84,7 @@ impl Root {
     pub fn new(level: u8, page: &PageRef) -> Result<Self, EngineError> {
         let object = page.pack().object();
         let SubtreeSummary::Count(count) = page.summary() else {
-            return Err(checkpoint::corrupt("GC root summary"));
+            return Err(failure::corrupt("GC root summary"));
         };
         Ok(Self {
             level: u64::from(level),
@@ -115,7 +115,7 @@ impl Root {
             || self.length > limits.directory_page.encoded
             || self.decoded_bytes > limits.directory_page.decoded
         {
-            return Err(checkpoint::corrupt("GC root scope or bounds"));
+            return Err(failure::corrupt("GC root scope or bounds"));
         }
         let object = Arc::new(
             ObjectRef::new(
@@ -125,15 +125,14 @@ impl Root {
                 self.object.sha256,
                 ObjectKind::DirectoryPack,
             )
-            .map_err(checkpoint::corrupt)?,
+            .map_err(failure::corrupt)?,
         );
         let footer = ByteRange::new(self.footer_offset, self.footer_length, object.length())
-            .map_err(checkpoint::corrupt)?;
-        let range = ByteRange::new(self.offset, self.length, object.length())
-            .map_err(checkpoint::corrupt)?;
-        let pack = Arc::new(
-            PackRef::new(object, footer, self.footer_sha256).map_err(checkpoint::corrupt)?,
-        );
+            .map_err(failure::corrupt)?;
+        let range =
+            ByteRange::new(self.offset, self.length, object.length()).map_err(failure::corrupt)?;
+        let pack =
+            Arc::new(PackRef::new(object, footer, self.footer_sha256).map_err(failure::corrupt)?);
         PageRef::new(
             pack,
             range,
@@ -144,7 +143,7 @@ impl Root {
             SubtreeSummary::Count(self.count),
         )
         .map(Arc::new)
-        .map_err(checkpoint::corrupt)
+        .map_err(failure::corrupt)
     }
 }
 impl Snapshot {
@@ -195,33 +194,33 @@ impl Snapshot {
             || self.fence.is_empty()
             || self.fence.len() > 256
         {
-            return Err(checkpoint::corrupt("GC snapshot identity"));
+            return Err(failure::corrupt("GC snapshot identity"));
         }
-        self.limits.validate().map_err(checkpoint::corrupt)?;
+        self.limits.validate().map_err(failure::corrupt)?;
         let root = match directory {
             DirectoryKind::GcWork => &self.work,
             DirectoryKind::GcSource => &self.source,
             DirectoryKind::GcGraph => &self.graph,
             DirectoryKind::GcGraphJob => &self.graph_job,
             DirectoryKind::GcSweep => &self.sweep,
-            _ => return Err(checkpoint::corrupt("non-GC snapshot index")),
+            _ => return Err(failure::corrupt("non-GC snapshot index")),
         };
         match root {
             None => Tree::empty(
                 index_binding(&self.database, directory, 0)?,
                 self.limits.clone(),
             )
-            .map_err(checkpoint::corrupt),
+            .map_err(failure::corrupt),
             Some(root) => Tree::reopen(
                 index_binding(
                     &self.database,
                     directory,
-                    u8::try_from(root.level).map_err(checkpoint::corrupt)?,
+                    u8::try_from(root.level).map_err(failure::corrupt)?,
                 )?,
                 root.page(&self.limits)?,
                 self.limits.clone(),
             )
-            .map_err(checkpoint::corrupt),
+            .map_err(failure::corrupt),
         }
     }
 
@@ -302,7 +301,7 @@ pub(super) fn index_binding(
             "gc-sweep",
             b"kivodb.gc-sweep-prefix-key/1",
         )),
-        _ => Err(checkpoint::corrupt("non-GC snapshot index")),
+        _ => Err(failure::corrupt("non-GC snapshot index")),
     }
 }
 fn gc_binding(
@@ -333,7 +332,7 @@ fn metadata_error(error: CatalogError) -> EngineError {
         CatalogError::ResourceExhausted => EngineError::ResourceExhausted {
             resource: "GC snapshot metadata",
         },
-        error => checkpoint::corrupt(error),
+        error => failure::corrupt(error),
     }
 }
 mod hex {

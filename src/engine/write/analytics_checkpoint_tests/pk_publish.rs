@@ -6,8 +6,9 @@ use std::sync::atomic::Ordering;
 use arrow_ipc::reader::FileReader;
 
 use super::fixtures;
-use crate::api::{EngineError, QueryableTracker, ServiceLifecycle, Writer};
-use crate::storage::analytics::exact::BbtreeDirectory;
+use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
+use crate::directory::bbtree::BbtreeDirectory;
+use crate::domain::error::EngineError;
 use crate::write::{publication_tests, tests};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -66,9 +67,9 @@ async fn pk_generations_unknown_and_empty_rewrite_preserve_objects() {
         .downcast_ref::<BbtreeDirectory>()
         .unwrap();
     assert_eq!(exact.layer_counts(), (0, 0));
-    assert_eq!(exact.remote.shards.len(), 1);
-    let shard = exact.remote.shards[0].object.clone();
-    let snapshot = exact.remote.snapshot.as_ref().unwrap();
+    assert_eq!(exact.remote_for_test().shards.len(), 1);
+    let shard = exact.remote_for_test().shards[0].object.clone();
+    let snapshot = exact.remote_for_test().snapshot.as_ref().unwrap();
     let bytes = objects
         .objects
         .lock()
@@ -101,7 +102,7 @@ async fn pk_generations_unknown_and_empty_rewrite_preserve_objects() {
         .as_ref() as &dyn Any)
         .downcast_ref::<BbtreeDirectory>()
         .unwrap();
-    assert_eq!(exact.remote.shards[0].object, shard);
+    assert_eq!(exact.remote_for_test().shards[0].object, shard);
     let mut generations = Vec::new();
     for (key, object) in objects.objects.lock().unwrap().iter() {
         if !key.as_str().contains("/pk-delta-") {

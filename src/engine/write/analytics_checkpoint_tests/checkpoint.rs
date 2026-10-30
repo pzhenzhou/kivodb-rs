@@ -5,11 +5,10 @@ use vortex::io::runtime::tokio::TokioRuntime;
 
 use super::super::{analytics_tests, input, publication_tests};
 use super::*;
-use crate::api::{
-    EngineError, OperationState, OperationTracker, QueryableTracker, ServiceLifecycle, Writer,
-};
+use crate::api::{OperationState, OperationTracker, QueryableTracker, ServiceLifecycle, Writer};
 use crate::common::config::{AnalyticsFormatLimits, ArtifactCaps, StorageLimits};
 use crate::common::identity::OperationId;
+use crate::domain::error::EngineError;
 use crate::index::base::UnavailableOperationSource;
 use crate::object_store::ReadTarget;
 use crate::storage::VortexCodec;

@@ -8,9 +8,9 @@ use super::catalog::{Catalog, Generation};
 use super::fanout::Bounds;
 use super::mapping::Mapping;
 use super::plan::{Candidate, Reason};
-use crate::api::EngineError;
 use crate::checkpoint;
 use crate::common::config::CompactionConfig;
+use crate::domain::error::EngineError;
 use crate::index::base::{DeletionRequest, DeletionSource, DirectorySnapshot};
 use crate::storage::analytics::{FileState, SelectionMode};
 
@@ -59,7 +59,7 @@ pub(crate) async fn prepare(
     let mut old_deleted = Vec::new();
     let mut deletion_bytes = 0u64;
     for old in &mapping.inputs {
-        let key = crate::storage::analytics::page::FileKey::from_file(old.data());
+        let key = crate::format::page::FileKey::from_file(old.data());
         let current = catalog.entries.get(&key.encoded()).ok_or_else(reject)?;
         if current.state.data() != old.data() {
             return Err(reject());
@@ -305,12 +305,10 @@ async fn deleted(
                 lease: lease.clone(),
             })
             .await?;
-        let domain = crate::storage::analytics::row_selection::Domain::new(
+        let domain = crate::format::row_selection::Domain::new(
             snapshot.identity.table_id.clone(),
             snapshot.identity.history_epoch.clone(),
-            crate::storage::analytics::row_selection::DomainKind::File(
-                file.data().file_id().into(),
-            ),
+            crate::format::row_selection::DomainKind::File(file.data().file_id().into()),
             rows,
         )
         .map_err(checkpoint::corrupt)?;

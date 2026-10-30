@@ -3,13 +3,12 @@ use tokio::time::Instant;
 use super::super::compaction::PauseReason;
 use super::super::publication_tests;
 use super::*;
-use crate::api::{
-    EngineError, OperationState, OperationTracker, QueryableTracker, ServiceLifecycle, Writer,
-};
+use crate::api::{OperationState, OperationTracker, QueryableTracker, ServiceLifecycle, Writer};
 use crate::checkpoint;
 use crate::checkpoint::compaction::{
     CompactionRequest, Cursor, Readers, UnavailableCompactionSource,
 };
+use crate::domain::error::EngineError;
 use crate::resources::Claim;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

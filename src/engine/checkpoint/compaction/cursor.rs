@@ -2,7 +2,7 @@
 use super::{
     CompactionBatch, CompactionInput, CompactionItem, CompactionRequest, CompactionSource,
 };
-use crate::api::EngineError;
+use crate::domain::error::EngineError;
 /// Consumer validation spans batch boundaries. EOF is a checked coverage claim,
 /// including for a fully deleted file. Partial reads never authorize removal.
 pub(crate) struct Cursor {

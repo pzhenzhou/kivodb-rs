@@ -4,10 +4,10 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use futures_util::future::BoxFuture;
 
-use crate::api::EngineError;
 use crate::common::identity::VersionStamp;
 use crate::common::schema::TableDef;
-use crate::index::base::DirectorySnapshot;
+use crate::directory::DirectorySnapshot;
+use crate::domain::error::EngineError;
 use crate::storage::analytics::FileState;
 
 pub struct CompactionRequest {
@@ -106,3 +106,5 @@ pub(crate) async fn select(
         c.inputs.iter().map(|e| e.state.clone()).collect()
     }))
 }
+
+pub(crate) use build::Input as BuildInput;

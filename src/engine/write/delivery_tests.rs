@@ -4,10 +4,11 @@ use super::publication_tests::{Memory, configured};
 use super::tests::{batch, until};
 use super::*;
 use crate::api::{
-    CheckpointTracker, EngineError, OperationState, OperationTracker, Put, QueryableTracker,
-    ServiceLifecycle, Writer,
+    CheckpointTracker, OperationState, OperationTracker, Put, QueryableTracker, ServiceLifecycle,
+    Writer,
 };
 use crate::catalog::{CatalogError, DropOptions};
+use crate::domain::error::EngineError;
 use crate::wal::RevisionToken;
 fn drop_options(id: &str) -> DropOptions {
     DropOptions {

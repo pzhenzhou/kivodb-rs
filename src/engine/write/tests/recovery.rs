@@ -3,8 +3,9 @@ use arrow_schema::{TimeUnit, UnionFields};
 use tokio::task;
 
 use super::*;
-use crate::api::{EngineError, OperationState, OperationTracker, Put, QueryableTracker, Writer};
+use crate::api::{OperationState, OperationTracker, Put, QueryableTracker, Writer};
 use crate::common::identity::OperationId;
+use crate::domain::error::EngineError;
 use crate::wal::{RevisionToken, WalStore};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

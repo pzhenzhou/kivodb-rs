@@ -6,12 +6,13 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use super::{exact, fixtures};
-use crate::api::{EngineError, QueryableTracker, ServiceLifecycle, Writer};
-use crate::catalog::MetadataObjects;
+use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
+use crate::domain::error::EngineError;
 use crate::index::base::{DirectorySnapshot, PkRequest, PkSnapshot};
 use crate::index::pk_files::PkFiles;
 use crate::object_store::{
-    Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ReadTarget, WriteCondition,
+    MetadataObjects, Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ReadTarget,
+    WriteCondition,
 };
 use crate::storage::analytics::file_write::Registry;
 use crate::write::{publication_tests, tests};

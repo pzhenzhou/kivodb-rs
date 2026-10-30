@@ -7,16 +7,17 @@ use std::time::{Duration, Instant};
 use scheduler::{PageRequest, PageSource, Scheduler};
 
 use super::*;
-use crate::api::{EngineError, LogIdentity};
 use crate::common::config::{
     AnalyticsFormatLimits, ArtifactCaps, FileWriteConfig, TreeBuildConfig,
 };
+use crate::common::identity::LogIdentity;
+use crate::domain::error::EngineError;
+use crate::format::page::{ChildEntry, Entries, LeafEntry, Page, VerifiedPage};
 use crate::object_store::{ObjectError, ObjectIdentity, ObjectKey, VerifiedBytes};
 use crate::resources::{Claim, Ledger};
 use crate::storage::analytics::file_write::{DataObjects, FileWriter};
 use crate::storage::analytics::fixtures::StoredPages;
 use crate::storage::analytics::pack::PackProposal;
-use crate::storage::analytics::page::{ChildEntry, Entries, LeafEntry, Page, VerifiedPage};
 use crate::storage::analytics::read::ReadCancellation;
 use crate::storage::analytics::{
     DirectoryKind, ObjectKind, ObjectRef, PageRef, PageSchema, ReferenceBound, SubtreeSummary,

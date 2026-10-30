@@ -8,9 +8,9 @@ use tokio::sync::{Semaphore, watch};
 use tokio::time::Instant;
 
 use super::Database;
-use crate::api::EngineError;
 use crate::catalog::{CatalogError, MetadataObjects};
 use crate::common::config::KivoConfig;
+use crate::domain::error::EngineError;
 use crate::gc::{GraphRequest, GraphSource, control};
 use crate::object_store::{
     self, ListedObject, MaintenanceObjects, Object, ObjectBytes, ObjectError, ObjectIdentity,

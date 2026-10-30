@@ -5,17 +5,15 @@ use serde::Deserialize;
 
 use super::artifact;
 use super::transaction::{Changes, Transaction};
-use crate::api::EngineError;
-use crate::checkpoint;
 use crate::common::identity::LogIdentity;
+use crate::domain::error::EngineError;
+use crate::domain::failure;
+use crate::format::page::LeafValue;
+use crate::format::page::gc_source::{SourceRecord, Traversal};
+use crate::format::page::gc_work::{CandidateOrdinal, WorkRecord, WorkSource, WorkState};
 use crate::object_store::{ListedObject, ObjectIdentity};
 use crate::storage::analytics::SubtreeSummary;
 use crate::storage::analytics::file_write::DataObjects;
-use crate::storage::analytics::page::LeafValue;
-use crate::storage::analytics::page::gc_source::{SourceRecord, Traversal};
-use crate::storage::analytics::page::gc_work::{
-    CandidateOrdinal, WorkRecord, WorkSource, WorkState,
-};
 use crate::storage::analytics::tree::{Expectation, Mutation};
 
 #[derive(Deserialize)]
@@ -48,7 +46,7 @@ impl Manifest {
                     self.publication
                 )
         {
-            return Err(checkpoint::corrupt("source manifest binding"));
+            return Err(failure::corrupt("source manifest binding"));
         }
         Ok(())
     }
@@ -58,7 +56,7 @@ async fn manifest<S: DataObjects>(
     object: &ObjectIdentity,
 ) -> Result<Manifest, EngineError> {
     let bytes = artifact::bytes(&transaction.writer, object, &transaction.config).await?;
-    checkpoint::bound(
+    failure::bound(
         "source manifest decode",
         object.length.saturating_mul(32).saturating_add(4096),
         transaction.config.scan_bytes / 4,
@@ -66,10 +64,10 @@ async fn manifest<S: DataObjects>(
     let lease = transaction.lease.clone();
     let value: Manifest = tokio::task::spawn_blocking(move || {
         let _lease = lease;
-        serde_json::from_slice(bytes.bytes().as_slice()).map_err(checkpoint::corrupt)
+        serde_json::from_slice(bytes.bytes().as_slice()).map_err(failure::corrupt)
     })
     .await
-    .map_err(checkpoint::worker_error)??;
+    .map_err(failure::worker_error)??;
     value.validate(object)?;
     Ok(value)
 }
@@ -85,7 +83,7 @@ pub(super) async fn import<S: DataObjects>(
         completed_through: None,
         traversal: None,
     };
-    let key = empty.key().map_err(checkpoint::corrupt)?;
+    let key = empty.key().map_err(failure::corrupt)?;
     let mut loaded = (head.clone(), current);
     let mut validated = None;
     loop {
@@ -97,7 +95,7 @@ pub(super) async fn import<S: DataObjects>(
                 (**record).clone()
             }
             None => empty.clone(),
-            _ => return Err(checkpoint::corrupt("source history binding")),
+            _ => return Err(failure::corrupt("source history binding")),
         };
         if source.completed_through.as_ref() == Some(head) && source.traversal.is_none() {
             return Ok(());
@@ -123,19 +121,19 @@ pub(super) async fn import<S: DataObjects>(
         }
         let current = &loaded.1;
         if current.identity() != source.history {
-            return Err(checkpoint::corrupt("source lineage history"));
+            return Err(failure::corrupt("source lineage history"));
         }
         let parent = current
             .parent
             .as_ref()
-            .ok_or_else(|| checkpoint::corrupt("missing source parent"))?;
+            .ok_or_else(|| failure::corrupt("missing source parent"))?;
         let initial = parent.key.as_str().starts_with("rust-v1/");
         if validated.as_ref() != Some(&active.current) {
             if initial {
                 let bytes =
                     artifact::bytes(&transaction.writer, parent, &transaction.config).await?;
-                let value: serde_json::Value = serde_json::from_slice(bytes.bytes().as_slice())
-                    .map_err(checkpoint::corrupt)?;
+                let value: serde_json::Value =
+                    serde_json::from_slice(bytes.bytes().as_slice()).map_err(failure::corrupt)?;
                 if current.generation != 2
                     || value["format"].as_u64() != Some(1)
                     || value["generation"].as_u64() != Some(1)
@@ -146,14 +144,14 @@ pub(super) async fn import<S: DataObjects>(
                     || value["data"].as_array().is_none_or(|v| !v.is_empty())
                     || value["indexes"].as_array().is_none_or(|v| !v.is_empty())
                 {
-                    return Err(checkpoint::corrupt("initial source parent"));
+                    return Err(failure::corrupt("initial source parent"));
                 }
             } else {
                 let previous = manifest(transaction, parent).await?;
                 if previous.identity() != source.history
                     || previous.generation.checked_add(1) != Some(current.generation)
                 {
-                    return Err(checkpoint::corrupt("source parent generation or history"));
+                    return Err(failure::corrupt("source parent generation or history"));
                 }
             }
             validated = Some(active.current.clone());
@@ -163,11 +161,11 @@ pub(super) async fn import<S: DataObjects>(
             .as_ref()
             .is_some_and(|saved| saved != parent)
         {
-            return Err(checkpoint::corrupt("source parent changed"));
+            return Err(failure::corrupt("source parent changed"));
         }
-        let first = usize::try_from(active.next_candidate.0).map_err(checkpoint::corrupt)?;
+        let first = usize::try_from(active.next_candidate.0).map_err(failure::corrupt)?;
         if first > current.retired.len() {
-            return Err(checkpoint::corrupt("source candidate cursor"));
+            return Err(failure::corrupt("source candidate cursor"));
         }
         let end = current
             .retired
@@ -183,7 +181,7 @@ pub(super) async fn import<S: DataObjects>(
                 .starts_with("rust-analytics-1/checkpoint/")
                 || object.key.as_str().starts_with("rust-analytics-1/pack/"))
             {
-                return Err(checkpoint::corrupt("retirement candidate namespace"));
+                return Err(failure::corrupt("retirement candidate namespace"));
             }
             match transaction
                 .lookup(transaction.current.work(), key.clone())
@@ -217,13 +215,13 @@ pub(super) async fn import<S: DataObjects>(
                         }))),
                     });
                 }
-                _ => return Err(checkpoint::corrupt("retirement work identity conflict")),
+                _ => return Err(failure::corrupt("retirement work identity conflict")),
             }
         }
         if end == current.retired.len() {
             if initial || source.completed_through.as_ref() == Some(parent) {
                 if initial && source.completed_through.is_some() {
-                    return Err(checkpoint::corrupt(
+                    return Err(failure::corrupt(
                         "source completed boundary missing from lineage",
                     ));
                 }
@@ -247,9 +245,9 @@ pub(super) async fn import<S: DataObjects>(
         let count = match transaction.current.work().summary() {
             Some(SubtreeSummary::Count(count)) => *count,
             None => 0,
-            _ => return Err(checkpoint::corrupt("work count summary")),
+            _ => return Err(failure::corrupt("work count summary")),
         };
-        checkpoint::bound(
+        failure::bound(
             "GC retirement candidates",
             count.saturating_add(admitted),
             transaction.config.durable_objects as u64,

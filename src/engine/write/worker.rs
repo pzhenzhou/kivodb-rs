@@ -3,7 +3,8 @@ use std::collections::VecDeque;
 use arrow_array::RecordBatch;
 
 use super::*;
-use crate::api::{CommitResult, EngineError, UnknownCause};
+use crate::api::CommitResult;
+use crate::domain::error::{EngineError, UnknownCause};
 use crate::wal::{
     AppendError, DecidedRecord, EncodedPut, ExecutionError, OperationResult, OperationStatus,
     PutPayload, RecordBody,

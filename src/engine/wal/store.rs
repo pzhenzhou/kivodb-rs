@@ -372,12 +372,12 @@ impl WalStore {
         result?;
         closed?;
         #[cfg(test)]
-        crate::write::recovery_crashpoint("before_history_publish");
+        crate::common::test_support::recovery_crashpoint("before_history_publish");
         fs::rename(&temporary, &destination)
             .map_err(|e| io_error("publish history directory", e))?;
         sync_directory(&parent)?;
         #[cfg(test)]
-        crate::write::recovery_crashpoint("after_history_publish");
+        crate::common::test_support::recovery_crashpoint("after_history_publish");
         let log = Arc::new(HistoryLog::open(
             self.history_config(&destination),
             self.shared.database_id.clone(),

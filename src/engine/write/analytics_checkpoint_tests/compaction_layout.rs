@@ -6,12 +6,13 @@ use tokio::{task, time};
 
 use super::super::{analytics_tests, publication_tests};
 use super::*;
-use crate::api::{EngineError, QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
 use crate::catalog::{AnalyticsSpec, TableSpec};
 use crate::checkpoint;
 use crate::checkpoint::build::{Directory, Input};
 use crate::checkpoint::compaction::Readers;
 use crate::common::config::AnalyticsFormatLimits;
+use crate::domain::error::EngineError;
 use crate::wal::{LogIdentity, SchemaDefinition};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

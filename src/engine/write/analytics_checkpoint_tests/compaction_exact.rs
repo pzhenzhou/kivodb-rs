@@ -10,14 +10,15 @@ use tokio::time::Instant;
 
 use super::fixtures::{self, FilesFixture, RecoveryFixture};
 use super::reader::Reader;
-use crate::api::{CheckpointPhase, EngineError, QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{CheckpointPhase, QueryableTracker, ServiceLifecycle, Writer};
 use crate::authority;
 use crate::catalog::persistence::Limits;
 use crate::checkpoint::compaction::Readers;
+use crate::directory::ExactLocation;
+use crate::directory::bbtree::local;
+use crate::domain::error::EngineError;
 use crate::index::base::{DirectorySnapshot, PkRequest};
-use crate::index::exact::ExactLocation;
 use crate::object_store::{Object, ObjectBytes, ObjectIdentity};
-use crate::storage::analytics::exact::local;
 use crate::storage::analytics::{
     ByteRange, Coverage, ObjectKind, ObjectRef, PackRef, PageRef, SubtreeSummary, zonemap,
 };

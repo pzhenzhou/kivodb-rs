@@ -7,11 +7,11 @@ use super::node::{Contents, Link, LocalRef, Node};
 use super::resources::NodeReservation;
 use super::view;
 use super::view::{ScanLimit, View, scan};
-use crate::api::EngineError;
 use crate::common::config::AnalyticsFormatLimits;
-use crate::gc::Output;
+use crate::domain::error::EngineError;
+use crate::format::page::{LeafEntry, LeafValue, VerifiedPage};
+use crate::protection::Output;
 use crate::resources::WorkLimit;
-use crate::storage::analytics::page::{LeafEntry, LeafValue, VerifiedPage};
 use crate::storage::analytics::{
     FormatError, PageRef, PageSchema, ReferenceBound, SubtreeSummary, derive_schema_limits, page,
     page_schema, schema_identity,

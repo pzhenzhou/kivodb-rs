@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use super::retry::Retry;
 use super::{WriteTable, check_available};
-use crate::api::EngineError;
+use crate::domain::error::EngineError;
 use crate::gc::{GcReport, GraphSource};
 use crate::object_store::MaintenanceObjects;
 
@@ -122,12 +122,19 @@ impl WriteTable {
         state.last = Some(Instant::now());
         let table = self.inner.clone();
         let registry = table.service.protection.clone();
+        let client = table.service.gc_client.clone();
         let (send, receive) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let _active = active;
             let work = tokio::spawn(async move {
-                registry
-                    .collect(readers.objects, readers.graph, config, Arc::new(()))
+                client
+                    .collect(
+                        &registry,
+                        readers.objects,
+                        readers.graph,
+                        config,
+                        Arc::new(()),
+                    )
                     .await
             })
             .await;

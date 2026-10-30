@@ -3,11 +3,11 @@ use super::publication_tests::{Memory, bind, configured};
 use super::tests::{batch, close, fixture, until};
 use super::*;
 use crate::api::{
-    CheckpointPhase, CheckpointTracker, EngineError, OperationState, OperationTracker,
-    QueryableTracker, Writer,
+    CheckpointPhase, CheckpointTracker, OperationState, OperationTracker, QueryableTracker, Writer,
 };
 use crate::catalog::{CreateOptions, TableSpec};
 use crate::common::identity::OperationId;
+use crate::domain::error::EngineError;
 use crate::wal::{RevisionToken, WalStore};
 
 pub(super) async fn create(db: &Database<Memory>, name: &str) -> WriteTable {
@@ -529,7 +529,7 @@ async fn profile_admission_result_history() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upload_rounds_recover_and_terminal_sources_stay_stopped() {
-    use crate::api::{RemotePhase, RetryClass};
+    use crate::domain::error::{RemotePhase, RetryClass};
     use crate::object_store::ObjectError;
     for terminal in [false, true] {
         let dir = tempfile::tempdir().unwrap();

@@ -169,7 +169,7 @@ async fn source_lost_reply_and_restart_import_each_candidate_once() {
     assert!(source::import(&mut transaction, &head).await.is_err());
     assert!(matches!(
         transaction.close().await,
-        Err(crate::api::EngineError::Object(
+        Err(crate::domain::error::EngineError::Object(
             ObjectError::OutcomeUnknown(_)
         ))
     ));
@@ -255,7 +255,7 @@ async fn graph_rejects_conflicting_immutable_identity_without_losing_pending_job
         .unwrap();
     assert!(matches!(
         graph::step(&mut transaction).await,
-        Err(crate::api::EngineError::Corruption { .. })
+        Err(crate::domain::error::EngineError::Corruption { .. })
     ));
     assert!(transaction.current.graph_job().root().is_some());
     transaction.close().await.unwrap();
@@ -381,7 +381,7 @@ async fn retirement_capacity_preserves_cursor_and_resumes_without_losing_candida
     assert!(
         matches!(
             result,
-            Err(crate::api::EngineError::CheckpointCapacity { .. })
+            Err(crate::domain::error::EngineError::CheckpointCapacity { .. })
         ),
         "{result:?}"
     );
@@ -489,7 +489,7 @@ async fn bootstrap_rejects_missing_covered_edges() {
     let current = transaction.current.clone();
     transaction.close().await.unwrap();
     drop(transaction);
-    let registry = Arc::new(crate::gc::Registry::with_ledger(
+    let registry = Arc::new(crate::protection::Registry::with_ledger(
         fixture.ledger.clone(),
         GcConfig::default(),
     ));
@@ -499,21 +499,22 @@ async fn bootstrap_rejects_missing_covered_edges() {
             fixture.writer.clone(),
             fixture.store.clone(),
             registry,
+            Arc::new(crate::gc::Client::default()),
             GcConfig::default()
         )
         .await,
-        Err(crate::api::EngineError::Corruption { .. })
+        Err(crate::domain::error::EngineError::Corruption { .. })
     ));
     assert_eq!(fixture.ledger.used("GC graph workspace"), 0);
 }
 
 #[tokio::test]
 async fn cyclic_persisted_graph_stops_release_with_recoverable_jobs() {
-    use crate::gc::transaction::Changes;
-    use crate::storage::analytics::page::gc_graph::EdgeOrdinal;
-    use crate::storage::analytics::page::gc_graph_job::{
+    use crate::format::page::gc_graph::EdgeOrdinal;
+    use crate::format::page::gc_graph_job::{
         ChunkSequence, GraphJobRecord, JobOrdinal, TransitionId,
     };
+    use crate::gc::transaction::Changes;
     let fixture = Fixture::new();
     let initial = initialize(&fixture).await;
     let first = object(
@@ -594,7 +595,7 @@ async fn cyclic_persisted_graph_stops_release_with_recoverable_jobs() {
     assert!(graph::step(&mut transaction).await.unwrap());
     assert!(matches!(
         graph::step(&mut transaction).await,
-        Err(crate::api::EngineError::Corruption { .. })
+        Err(crate::domain::error::EngineError::Corruption { .. })
     ));
     assert!(transaction.current.graph_job().root().is_some());
     transaction.close().await.unwrap();
@@ -644,7 +645,7 @@ async fn every_source_chunk_restarts_before_and_after_current_commit() {
                 joined.is_ok()
                     || matches!(
                         joined,
-                        Err(crate::api::EngineError::Object(
+                        Err(crate::domain::error::EngineError::Object(
                             ObjectError::OutcomeUnknown(_)
                         ))
                     )

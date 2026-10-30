@@ -1,6 +1,6 @@
 //! Write-side key encoding and index construction. Query execution is separate.
 
-mod keys;
+use crate::domain::key as keys;
 mod live;
 
 pub(crate) use keys::scalar_value;
