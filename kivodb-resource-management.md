@@ -1,6 +1,6 @@
 # kivodb-rs 资源管理决定
 
-状态：决定记录，2026 年 10 月 25 日。本文记录 read path 重新设计过程中确定的全局资源决定。本文不是详细设计，也不描述已实现的行为。当前代码中的资源配置与本文不同，第 9 节列出差异。
+状态：决定记录，2026 年 10 月 25 日。2026 年 10 月 30 日增加 3.6 节（执行模型）。本文记录 read path 重新设计过程中确定的全局资源决定。本文不是详细设计，也不描述已实现的行为。当前代码中的资源配置与本文不同，第 9 节列出差异。
 
 ## 1 范围和前提
 
@@ -46,9 +46,10 @@ kivodb 不提供分别配置读线程数和写线程数的方式。原因：两�
 ### 3.3 规则
 
 1. 5 组线程的总和不超过线程总数。所以线程总数至少为 5。
-2. 主要等待 I/O 的线程（fsync、S3 请求）不计入线程总数。各自的并发配置限制这些线程的数量。
+2. 等待 I/O 不占用 CPU。S3 请求由各线程组自己的 runtime poll，不使用单独的线程（见 3.6 节）。fsync 在写 runtime 的 blocking pool 中执行。这些 blocking 线程不计入线程总数，`max_blocking_threads` 限制它们的数量。
 3. 线程总数增加时，前台读线程和前台写线程按读写比例增加。后台线程池不增加。
 4. kivodb 使用线程池，不使用 thread-per-core（TPC）架构。线程不绑定 CPU 核。
+5. 线程总数的默认值不超过 CPU 核数。线程总数超过核数时，各线程组通过 OS 的时间片竞争 CPU，分开的线程组不再能保护延迟。
 
 ### 3.4 后台线程池分开的原因
 
@@ -70,6 +71,57 @@ RocksDB 用同样的理由把 flush（HIGH 线程池）和 compaction（LOW 线�
 | 前后台隔离 | Tokio 没有 scheduling group 和 share | TPC 需要自己实现 Seastar 那样的调度器 |
 | 写入 | 每张表只有一个逻辑提交顺序 | 同一张表的写入不能分到多个核 |
 | 绑定核 | kivodb 是嵌入式的 | 绑定核与宿主应用冲突，而且只有 Linux 能硬绑定 |
+
+### 3.6 执行模型：每个线程组一个 Tokio runtime
+
+决定：kivodb 为 3.2 节的 5 个线程组各创建一个 Tokio runtime。每个 runtime 的 worker 数等于该线程组的线程数。
+
+| runtime | worker 数 | 运行的工作 |
+| --- | --- | --- |
+| 读 | 前台读的线程数 | 查询：DataFusion plan，以及查询的 S3 读取 |
+| 写 | 前台写的线程数 | Put：WAL 准备、编码、提交。fsync 在本 runtime 的 blocking pool 中执行 |
+| 索引 | 1 | 索引构建和 Q 的发布 |
+| checkpoint | 1 | artifact 构建、S3 上传、CURRENT CAS、本地安装 |
+| compaction | 1 | compaction 的读取、合并和上传；GC 删除 S3 对象 |
+
+规则：
+
+1. 一个 task 在一个 runtime 中完成全部工作，包括它的 S3 I/O。task 不把工作交给其他 runtime。
+2. runtime 之间只有两种交互：提交 job；job 完成后通过 `watch` 或 atomic 发布结果。每个 job 各发生一次。
+3. 每个 runtime 使用自己的 `S3Store` 实例。所有实例共用同一组全局并发和字节限制（`Semaphore`）。原因：HTTP 连接的后台 task 运行在建立连接的 runtime 上。如果多个 runtime 共用一个连接池，一个 runtime 的请求就依赖另一个 runtime 的线程。
+4. 在同一个 runtime 中，CPU 片段不与该 runtime 正在进行的 S3 I/O 重叠。只有 1 个 worker 的 runtime 执行 CPU 片段时，不能 poll 自己的 I/O。所以 checkpoint 按“先构建，后上传”的顺序执行。
+5. fsync 使用写 runtime 自己的 blocking pool。`max_blocking_threads` 限制 blocking 线程的数量。
+6. kivodb 不在调用方的 runtime 上运行自己的工作。API 入口把请求提交给对应的 runtime。
+7. Close 先 drain 并 join 已接受的工作，然后在一个不属于任何 runtime 的线程上 shutdown 各个 runtime。原因：在 async context 中 drop `Runtime` 会 panic。
+
+被比较的方案：
+
+| 方案 | 结论 | 原因 |
+| --- | --- | --- |
+| 所有线程组共用一个 runtime | 不采用 | Tokio 的 work stealing 在一个 runtime 的全部 worker 之间进行。task 不能绑定到部分 worker，所以一个 runtime 内不能分组 |
+| 读 runtime，加一个内部 runtime；内部 runtime 用 semaphore 给各组分配线程 | 不采用 | 线程数与 5 个 runtime 相同，但隔离依赖三条代码纪律：每个 CPU task 在整个运行期间持有 permit；task 不 spawn 不持有 permit 的子 task，依赖库内部的 spawn 也算；task 唤醒其他 task 后不紧接着执行长的 CPU 片段。第三条的原因：被唤醒的 task 放在当前 worker 的 LIFO slot 中，其他 worker 不能 steal 它。关闭 LIFO slot 的 `disable_lifo_slot` 需要 `tokio_unstable`。5 个 runtime 由结构保证隔离，后续修改不会无意中破坏它 |
+| 后台使用 OS thread，不使用 runtime | 不采用 | 后台工作包含 S3 I/O，需要 async。用 runtime 包装线程后，同一个线程既能执行 CPU 工作，也能 await I/O |
+| 其他 async runtime（glommio、monoio 等） | 不采用 | DataFusion、object_store 和 Vortex 依赖 Tokio。glommio 和 monoio 是 TPC 架构，与 3.5 节冲突 |
+| 用 `spawn_blocking` 执行 CPU 工作 | 不采用 | 所有线程组共用一个 blocking pool，默认上限是 512 个线程。它不能隔离线程组，也不受线程总数限制。DataFusion 文档说明 `spawn_blocking` 是为 blocking I/O 设计的，不适合 CPU 密集型工作 |
+| 读路径单独使用一个 IO runtime | 暂不采用 | 规则 1 让读 runtime 自己 poll S3 I/O。这个风险记录在第 8 节 |
+
+成本（测量）：
+
+环境：Apple M4（10 核），tokio 1.53.2，release 构建。两个 `multi_thread` runtime A 和 B，各 4 个 worker。每个场景 200,000 次操作，运行 3 次。源码和输出在 `tmp/runtime-isolation/`。
+
+| 场景 | 3 次结果 |
+| --- | --- |
+| 同一个 runtime：spawn 后 await `JoinHandle` | 182 / 191 / 190 ns |
+| 跨 runtime：A 在 B 上 spawn，然后 await | 7,296 / 7,514 / 7,687 ns |
+| B 的 4 个 worker 被 CPU 循环占满时，A 在自己内部 spawn | 337 / 386 / 343 ns |
+| B 被占满时，A 向 B 提交一个 task | 3 次都在 2 s 内没有完成 |
+| 8 个空闲 runtime（共 32 个 worker）在 2 s 内消耗的进程 CPU 时间 | 0.064 / 0.029 / 0.040 ms |
+
+从测量得到的结论：
+
+- runtime 的数量不增加线程数。线程总数由 3.1 节的配置决定。空闲 runtime 的 CPU 开销可以忽略。
+- 一次跨 runtime 的往返约 7.5 µs，是 runtime 内部的约 40 倍。所以规则 2 把跨 runtime 的交互限制为每个 job 一次。测量时目标 worker 大部分时间已经 park，所以这个值是上限。目标 worker 正在运行的情况没有测量。
+- B 被占满时，A 仍然正常运行，这说明 runtime 之间的调度是隔离的。A 的 spawn 从约 185 ns 增加到约 340 ns，当时总线程数没有超过核数。这部分干扰来自共享的硬件，原因没有验证。
 
 ## 4 内存
 
@@ -167,6 +219,8 @@ DataFusion 以外、由 kivodb 决定的扩展因素：
 | 多张表的索引构建和 checkpoint 排队执行 | 后台线程池只有 1 个线程 |
 | 实际内存会超过记账的字节 | DataFusion 不计量 `DataSourceExec` 的内部内存和算子之间的 batch |
 | 本地磁盘有 5 个使用者 | WAL、checkpoint 临时文件、compaction 临时文件、spill 文件、精确目录分片文件 |
+| 后台空闲时，查询不能使用后台的 3 个线程 | 每个线程组一个 runtime（3.6 节），work stealing 不跨 runtime |
+| 负载高时，查询的 p99 延迟可能升高 | 读 runtime 同时执行 CPU 处理和 S3 I/O（3.6 节规则 1）。DataFusion 文档说明了这个风险。出现这个问题时，给读路径增加一个 IO runtime |
 
 ## 9 与当前实现的差异
 
@@ -174,7 +228,9 @@ DataFusion 以外、由 kivodb 决定的扩展因素：
 
 | 当前实现 | 本文的决定 |
 | --- | --- |
-| kivodb 的 task 运行在调用方的 Tokio runtime 上（`src/engine/wal/executor.rs` 调用 `Handle::try_current()`） | kivodb 自己管理线程 |
+| kivodb 的 task 运行在调用方的 Tokio runtime 上（`src/engine/wal/executor.rs` 调用 `Handle::try_current()`） | kivodb 自己创建 5 个 Tokio runtime（3.6 节） |
+| CPU 工作通过调用方 runtime 的 `spawn_blocking` 执行，例如 `src/engine/write/worker.rs`、`src/engine/write/indexing.rs`、`src/engine/write/checkpointing.rs` | CPU 工作在所属线程组的 runtime worker 上执行；`spawn_blocking` 只用于 fsync 等 blocking I/O |
+| 所有组件共用一个 `S3Store`，它持有一个 `HttpClient`（`src/object_store/s3.rs`） | 每个 runtime 一个 `S3Store` 实例，共用全局并发和字节限制 |
 | 各组件有独立的 worker 数配置：`write.prepare_workers`、`commit_workers`、`wal_workers`、`index_workers`、`checkpoint.workers`、`compaction.workers` | 线程总数 + 读写比例；后台 3 个池各 1 个线程 |
 | 约 10 个按组件划分的内存配置，例如 `wal.max_buffer_bytes`、`write.accepted_bytes`、`checkpoint.resident_bytes`、`compaction.memory_bytes` | 内存大小 + 3 类比例；组件额度由 kivodb 推导 |
 | 写入反压默认关闭（`backlog.enabled = false`），限速默认关闭（`max_rps = 0`） | 写入超过额度时反压 |
@@ -186,6 +242,8 @@ DataFusion 以外、由 kivodb 决定的扩展因素：
 | 预留空间的固定比例 | 详细设计 |
 | 读写比例和 3 类内存比例的默认值 | 详细设计 |
 | GC 不被饿死的具体方法 | 详细设计 |
+| 单个 CPU 片段的长度上限（3.6 节规则 4，以及 GC 不被饿死） | 详细设计 |
+| 写 runtime 的 `max_blocking_threads` 默认值 | 详细设计 |
 | vortex-datafusion 0.88 能否把一个文件拆成多个 partition | 核对源码 |
 | 查询扩展的效率目标 | 第一次建立基线之后 |
 
@@ -212,4 +270,6 @@ DataFusion 以外、由 kivodb 决定的扩展因素：
 - Seastar Tutorial, Isolation of application components：https://docs.seastar.io/master/tutorial.html
 - DataFusion MemoryPool（55.2.0）：https://docs.rs/datafusion-execution/55.2.0/datafusion_execution/memory_pool/trait.MemoryPool.html
 - DataFusion disk_manager.rs（55.2.0）：https://docs.rs/datafusion-execution/55.2.0/src/datafusion_execution/disk_manager.rs.html
+- DataFusion crate 文档（55.2.0），“Thread Scheduling, CPU / IO Thread Pools, and Tokio Runtimes” 一节：https://docs.rs/datafusion/55.2.0/datafusion/index.html
+- Tokio runtime Builder（1.53.2）：https://docs.rs/tokio/1.53.2/tokio/runtime/struct.Builder.html
 - Yang et al., "FIFO queues are all you need for cache eviction", SOSP 2023
