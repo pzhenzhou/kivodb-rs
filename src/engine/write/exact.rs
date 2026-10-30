@@ -303,3 +303,122 @@ impl WriteService {
         .map_err(checkpoint::worker_error)?
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio::{task, time};
+
+    use crate::api::ServiceLifecycle;
+    use crate::catalog::DropOptions;
+    use crate::index::base::DirectorySnapshot;
+    use crate::storage::analytics::exact::release_tests::Fixture;
+    use crate::storage::analytics::exact::{local, release_tests};
+    use crate::write::analytics_checkpoint_tests::database::Database;
+    use crate::write::{analytics_checkpoint_tests, maintenance_tests, publication_tests};
+
+    #[tokio::test]
+    async fn close_releases_exact_layers_maps_and_private_files() {
+        let temporary = tempfile::tempdir().unwrap();
+        let config = publication_tests::configured(&temporary);
+        let (service, table, _, _) = analytics_checkpoint_tests::setup(&config).await;
+        let path = local::directory(Path::new(&config.checkpoint.directory), table.identity());
+        let Fixture {
+            directory: exact,
+            probe,
+        } = release_tests::fixture(
+            &path,
+            table.identity().clone(),
+            service.exact_resources.clone(),
+        );
+        let mut view = (*table.inner.publication.lock().unwrap().index.view).clone();
+        view.directories = Some(Arc::new(DirectorySnapshot {
+            identity: table.identity().clone(),
+            manifest: None,
+            generation: 6,
+            checkpoint: 0,
+            exact: Some(Arc::new(exact)),
+            files: None,
+            operations: None,
+            revisions: None,
+            format: table.inner.history_format.clone().unwrap(),
+            lease: None,
+        }));
+        table.inner.publication.lock().unwrap().index.view = Arc::new(view);
+        assert!(table.close().await.unwrap().failures.is_empty());
+        probe.assert_released();
+        probe.assert_installed_retained();
+        // Repeated Close must not delete the retained installed files.
+        assert!(table.close().await.unwrap().failures.is_empty());
+        probe.assert_installed_retained();
+        service.retire_exact(table.identity()).await.unwrap();
+        probe.assert_disk_released();
+        service.wal.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn drop_releases_exact_layers_maps_and_local_directory() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut config = publication_tests::configured(&temporary);
+        config.catalog.drop_retention = Duration::ZERO;
+        let database = Database::initialize(
+            Arc::new(publication_tests::Memory::default()),
+            config.clone(),
+            "exact-release".into(),
+        )
+        .await
+        .unwrap();
+        let table = maintenance_tests::create(&database, "records").await;
+        let service = table.inner.service.clone();
+        let path = local::directory(Path::new(&config.checkpoint.directory), table.identity());
+        let Fixture {
+            directory: exact,
+            probe,
+        } = release_tests::fixture(
+            &path,
+            table.identity().clone(),
+            service.exact_resources.clone(),
+        );
+        let mut view = (*table.inner.publication.lock().unwrap().index.view).clone();
+        view.directories = Some(Arc::new(DirectorySnapshot {
+            identity: table.identity().clone(),
+            manifest: None,
+            generation: 6,
+            checkpoint: 0,
+            exact: Some(Arc::new(exact)),
+            files: None,
+            operations: None,
+            revisions: None,
+            format: table.inner.history_format.clone().unwrap(),
+            lease: None,
+        }));
+        table.inner.publication.lock().unwrap().index.view = Arc::new(view);
+        database
+            .catalog()
+            .drop_table(
+                "records",
+                DropOptions {
+                    operation_id: "drop-records".into(),
+                    if_exists: false,
+                },
+            )
+            .await
+            .unwrap();
+        // The directory removal is a completion condition, not a timed delay.
+        time::timeout(Duration::from_secs(10), async {
+            while path.exists() {
+                task::yield_now().await;
+            }
+        })
+        .await
+        .expect("retirement must finish exact cleanup");
+        probe.assert_released();
+        probe.assert_disk_released();
+        assert!(!path.exists());
+        assert!(table.retirement_ready());
+        database.close().await.unwrap();
+    }
+}

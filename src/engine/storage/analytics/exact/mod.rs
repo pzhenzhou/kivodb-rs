@@ -29,3 +29,8 @@ pub(crate) mod recover;
 
 #[cfg(test)]
 pub(crate) mod recovery_tests;
+
+#[cfg(test)]
+mod crash_tests;
+#[cfg(test)]
+pub(crate) mod release_tests;

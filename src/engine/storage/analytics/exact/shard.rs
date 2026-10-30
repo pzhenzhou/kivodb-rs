@@ -3,6 +3,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Weak;
 
 use bbtree::WithInlineKey;
 use bbtree::file::{FileMap, FileWriter};
@@ -35,6 +37,11 @@ pub(super) struct Shard {
     _file: OwnedFile,
 }
 impl Shard {
+    #[cfg(test)]
+    pub(super) fn mapping_probe(&self) -> Weak<Mmap> {
+        Arc::downgrade(&self.mapping)
+    }
+
     pub(super) fn bytes(&self) -> &[u8] {
         &self.mapping
     }

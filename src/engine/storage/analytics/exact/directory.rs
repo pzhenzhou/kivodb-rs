@@ -118,7 +118,14 @@ impl BbtreeDirectory {
         };
         let bound = Layer::build_bound(layout, count, key_bytes)?;
         let reservation = self.resources.reserve(&self.identity, bound, kind)?;
-        let map = Layer::build(layout, entries());
+        let input = entries();
+        #[cfg(test)]
+        let input = input.inspect(|_| {
+            if kind == LayerKind::Tier {
+                super::crash_tests::tier_entry();
+            }
+        });
+        let map = Layer::build(layout, input);
         if map.construction_peak() > bound {
             return Err(corrupt(
                 "exact construction allocation exceeded reservation",
