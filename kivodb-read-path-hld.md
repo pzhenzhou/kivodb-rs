@@ -4,6 +4,8 @@
 
 2026 年 10 月 30 日修正：第 0、1 部分和 2.1 按当前代码修正。读路径的代码还没有开始实现。修正的依据是 write path、index、checkpoint 和 compaction 已经产出的结构，读路径将读取这些结构。
 
+2026 年 10 月 30 日接口决定：采用 KivoDB `TableProvider` 作为表边界，采用 vortex-datafusion v2 作为 base 扫描的集成方向。第 1.5 部分规定这个决定及其验证边界。这个决定不表示生产读路径已经实现。
+
 需求来源：
 
 - `kivodb-read-path-performance-requirements.md`：场景 S1–S3，目标 G1–G6。
@@ -15,11 +17,11 @@
 
 | 前提 | 原因 |
 | --- | --- |
-| 查询以 Q 为可见边界。查询不读取内存中 (Q, I] 的数据 | (Q, I] 中的行还没有完成 PK 去重，查询不能确定它们覆盖了哪些旧行。是否读取 (Q, I]，测试之后再决定；这个决定不影响本设计的组件结构 |
+| 查询以 Q 为可见边界，同时读取可见的 base 和内存 Tail。查询不要求先完成 checkpoint | Q 发布完整的已索引前缀。查询读取 (C, Q] 中的存活 Tail 行，排除 (Q, I] 的数据；后者也不能遮蔽旧行。这个边界由可见性决定，不由数据位于内存还是文件决定 |
 | 暂不支持近似聚合（近似去重计数、近似分位数） | 产品决定 |
 | 一个查询只针对一张表，本设计不支持跨表 join | S1–S3 都是单表场景。版本不能跨表比较，所以跨表没有一致的快照 |
 | base 只有 analytics 格式，由 `DirectorySnapshot` 描述 | 这是代码中唯一的 base 格式。旧的 resident 格式（`BaseState`）已经在 commit `32a9207` 中删除 |
-| 内存表（数据存放在索引中，写入时完成去重）不在本设计中 | 它是另一种索引或表格式，是另一种实现 |
+| 内存表（数据存放在索引中，写入时完成去重）不在本设计中。这里的内存表不指现有的内存 Tail | 内存表是另一种索引或表格式；现有内存 Tail 属于本设计的读取范围 |
 
 ## 1 总体结构
 
@@ -74,6 +76,8 @@ query(sql)
      （4、5 的 I/O 经过 7 缓存 → 8 对象读取 → S3）
 ```
 
+没有 checkpoint 时，base 为空，查询从内存 Tail 返回截至 Q 的可见数据。checkpoint 改变数据的存储位置，不是数据可查询的前提。
+
 查询时不去重的原因：upsert 使用 merge-on-write。代码在三个地方保证 base 和 Tail 中的存活行不重叠：
 
 - Q 发布时，index 为这一批写入的每个 PK 查找它在 base 中的位置，然后调用 `IndexSnapshot::hide_base`，把这一行加入该文件的 `FileOverlay`（`src/engine/write/indexing.rs:415-465`）。
@@ -88,6 +92,36 @@ query(sql)
 | DataFusion（Lamb 等，SIGMOD 2024） | DataFusion 提供十多个扩展 API。嵌入方通过 `TableProvider` 和 `ExecutionPlan` 提供自己的数据源 | 采用：组件 3、4、5 是 kivodb 的扩展 |
 | InfluxDB 3（IOx） | 不同的 Parquet 文件之间、文件与 ingester 中未持久化的数据之间可能有重复。querier 在计划中加入 `DeduplicateExec`，在查询时去重 | 不采用查询时去重。kivodb 在写入时（merge-on-write）去重 |
 | Delta Lake deletion vectors | DELETE、UPDATE、MERGE 标记被删除的行，不重写数据文件；读取时过滤这些行 | 采用相同的思路：deletion selection |
+
+### 1.5 表边界和 Vortex 集成路线
+
+KivoDB 的 `TableProvider` 表示一个固定 ReadView 下的逻辑表。KivoDB 负责 schema、访问路径和 base/Tail 的组织。DataFusion 对这个表提供的可见关系执行查询。
+
+base 扫描采用 vortex-datafusion v2 数据源接口。上游 `v2::VortexTable` 是把已有 Vortex `DataSourceRef` 注册为 DataFusion 表的通用 `TableProvider`。KivoDB 需要自己的表逻辑，因此 KivoDB 的 `TableProvider` 复用 `v2::VortexDataSource`，而不是把上游 `VortexTable` 当作 KivoDB 表的完整实现。
+
+```text
+KivoDB TableProvider（固定 ReadView）
+  ├─ base：v2::VortexDataSource → KivoDB 提供的 Vortex 数据源 → Vortex 扫描
+  └─ Tail：Arrow 批次扫描，只返回 live 行
+→ DataFusion 在合并后的可见关系上执行查询
+```
+
+KivoDB 提供的 Vortex 数据源必须在扫描中落实持久 deletion selection 和 FileOverlay。KivoDB 必须保持原始文件行号与选择集合的对应关系。扫描不得因为 projection、filter、LIMIT 或 partition 划分而漏用可见性约束。
+
+统计信息必须描述同一个可见关系。KivoDB 不能把文件物理行数作为可见行数提供给 DataFusion。KivoDB 无法证明统计值精确时，适配器必须按接口语义提供估计值或未知值。详细设计必须验证 `COUNT(*)` 等优化不会绕过可见性。
+
+`VortexSource` 是另一条文件扫描路线。它通过 `FileScanConfig`、读取工厂和每文件 `VortexAccessPlan` 接入 DataFusion。本文不选它作为主要集成路线。该路线上的验证结果只能证明对应接口的能力，不能直接证明 v2 已经满足同一条件。
+
+| 已明确的事项 | 依据 | 尚未证明的事项 |
+| --- | --- | --- |
+| KivoDB 使用自己的 `TableProvider`，base 复用 v2 扫描适配器 | 职责边界决定；上游 v2 将表入口与扫描适配器分开 | KivoDB ReadView、base/Tail 和 v2 的完整组合 |
+| v2 可以返回本次夹具中的 Variant 整值 | flat 和默认布局的整值读取均通过，保留扩展元数据和 NULL 区别 | Dynamic SQL 函数、路径下推和所有类型转换 |
+| Vortex 可以组合行选择、非零行范围、投影和过滤 | 直接扫描验证通过；文件适配器的 SQL 对照验证通过 | v2 中的可见行选择、可见统计和下推组合 |
+| 扫描接口可以使用 KivoDB 控制的定位读取 | 文件适配器注入读取器的验证通过；读取错误没有变成 EOF | v2 的 I/O 接线、真实 S3、重试、取消和资源持有 |
+
+验证版本为 vortex-datafusion 0.88.0、DataFusion 55.2.0 和 Arrow 59.3.0。主项目尚未引入 DataFusion。集成前需要解决主项目 `object_store = 0.13.1` 与 DataFusion 所需 `^0.13.2` 的约束冲突。Variant 文件适配器的 schema 转换失败属于另一条路线的问题，不是 v2 主线的前置修复项。
+
+验证记录见 [依赖能力验证报告](tmp/vortex-datafusion-probe-progress.md)。该记录保存执行结果和限制；本文规定设计决定。
 
 ## 2 SQL 接口和 Dynamic 列
 
@@ -175,7 +209,9 @@ Dynamic 指 `value`、`variant_get` 和 `try_variant_get`。
 ### 2.8 下推和已知缺口
 
 - SQL 的语义与物理存储无关。一个路径无论是否单独成列，查询结果都相同。
-- 表提供者把查询访问的路径集合和 Dynamic 过滤条件下推给扫描。
+- 表提供者在计划时收集查询访问的路径集合。扫描适配器仅下推已经支持且语义一致的表达式；DataFusion 保留其余表达式的计算和过滤。Dynamic 路径下推是待实现的能力。
+- 当前验证配置没有注册 SQL `variant_get`。KivoDB 负责接入第 2.4–2.7 部分规定的函数和计划检查。Arrow 的提取函数可复用，但它不会自动注册 DataFusion SQL 函数。
+- v2 的 Variant 整值读取通过，不证明 Variant 比较、路径语义或物理子字段隐藏已经实现。
 - 是否以及怎样把路径拆成独立的列（shredding），在第 4 部分决定。
 - 已知缺口：在实现 shredding 之前，Dynamic 路径不满足 G1 和 G4（F2）。
 
@@ -209,7 +245,9 @@ Dynamic 指 `value`、`variant_get` 和 `try_variant_get`。
 
 | 事项 | 影响的部分 |
 | --- | --- |
-| vortex-datafusion 0.88 能否把一个文件拆成多个 partition | 4、7 |
+| v2 在可见行选择下如何划分 partition，以及统计信息、filter 和 LIMIT 如何保持结果一致。文件适配器已在单文件上执行四个 partition，但该结果不证明 v2 的行为 | 3、4、7 |
+| v2 扫描如何接入对象身份固定、读取预算、取消和输出缓冲区持有 | 3、7、8 |
+| 当前 FlatLayoutStrategy 下窄投影仍读取大段数据。需要确定布局、压缩和统计信息对读取字节数的影响；不能仅凭接口支持 projection 判定满足 G1、G4 | 4 |
 | DataFusion 点查询计划开销的数据来源 | 5 |
 
 ## 11 参考
