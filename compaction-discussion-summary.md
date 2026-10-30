@@ -2,7 +2,7 @@
 
 日期：2026-10-21。
 
-本文总结 compaction 的目标、可参考的实现和算法，以及适合 KivoDB 的方案。当前实现以工作区代码为准。本文中的方案建议尚未实现。原始材料是 [算法提议](tmp/compaction-unified-design.md) 和 [调研记录](tmp/compaction-research.md)。两份材料中的部分判断需要按本文修正。
+本文总结 compaction 的目标、可参考的实现和算法，以及适合 KivoDB 的方案。当前实现以工作区代码为准。本文中的方案建议尚未实现。原始材料是 [算法提议](tmp/compaction/research/compaction-unified-design.md) 和 [调研记录](tmp/compaction/research/compaction-research.md)。两份材料中的部分判断需要按本文修正。
 
 **核心判断：KivoDB 应保留 COW B+tree 目录，通过有收益门槛、有资源预算的文件整理来改善读取。选择器应优先考虑范围扫描、文件管理成本和删除空间。系统必须先修复 F1–F7。新算法不能用未经证明的重写上界代替这些修复。**
 
@@ -212,7 +212,7 @@ GC 状态必须覆盖删除结果未知、重启、迟到上传和重复删除�
 
 ## 6 最新提议仍需修正的论证
 
-以下问题来自 [统一算法提议](tmp/compaction-unified-design.md)。这些缺口不否定采用收益门槛和有界任务的方向，但阻止我们把该提议当作完整修复。
+以下问题来自 [统一算法提议](tmp/compaction/research/compaction-unified-design.md)。这些缺口不否定采用收益门槛和有界任务的方向，但阻止我们把该提议当作完整修复。
 
 | 提议中的结论 | 缺少的条件或反例 | 需要修正的内容 |
 |---|---|---|

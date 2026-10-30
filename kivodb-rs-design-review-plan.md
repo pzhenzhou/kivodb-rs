@@ -111,7 +111,7 @@ v4 到达后先重算 SHA-256，再逐项对照此表、全部原始 ID 及新�
 
 ### 3.1 F1 统一多维预留合同
 
-**实施状态（2026-10-18）。** F1 已完成。统一多维账本、输入成本预留与收紧、覆盖/Q/完成容量转交、WAL FIFO、取消和 Close 已有测试证据。见 [F1 progress](tmp/f1-progress.md)、[S3 progress](tmp/ir-s3-progress.md)。以下合同不变。
+**实施状态（2026-10-18）。** F1 已完成。统一多维账本、输入成本预留与收紧、覆盖/Q/完成容量转交、WAL FIFO、取消和 Close 已有测试证据。见 [F1 progress](tmp/index-refactor/evidence/f1-progress.md)、[S3 progress](tmp/index-refactor/s3/ir-s3-progress.md)。以下合同不变。
 
 W-01/W-02/W-03/W-05/W-06/W-07 使用同一个预留合同和资源维度定义。一个 Accepted lease 聚合该请求的输入/转换字节、accepted 槽、prepared 完成容量、revision/result 覆盖额度、Q retained-state 增量及构建完成容量。WAL 执行和维护 handoff 使用同一合同下的派生 lease，不建立独立拒绝口径或重复出售共享额度。retained-state 与 workspace 保持独立数值维度，不合成一份模糊总量；F2 只增加维度、成本模型和转交点，不新增平行的准入账本。
 
@@ -181,7 +181,7 @@ prepare 完成后根据真实 payload、mutation 和 buffer 容量收紧预留�
 
 ### W-05：Q 容量准入与按原因恢复
 
-**实施状态（2026-10-18）。** F2a 的 W-03/W-05/W-06 已在当前格式上实施；覆盖准入、Q retained/workspace、typed 自动/显式恢复、独立 handoff 和旧 pins 的证据见 [F2a progress](tmp/f2a-progress.md) 与 [S3 验收](tmp/ir-s3-progress.md)。新格式 survivors 增长移交 IR-P3-03，真实冷读取联合恢复移交 F4/F5。以下问题证据描述实施前基线。
+**实施状态（2026-10-18）。** F2a 的 W-03/W-05/W-06 已在当前格式上实施；覆盖准入、Q retained/workspace、typed 自动/显式恢复、独立 handoff 和旧 pins 的证据见 [F2a progress](tmp/index-refactor/evidence/f2a-progress.md) 与 [S3 验收](tmp/index-refactor/s3/ir-s3-progress.md)。新格式 survivors 增长移交 IR-P3-03，真实冷读取联合恢复移交 F4/F5。以下问题证据描述实施前基线。
 
 **证据。** [index builder](src/engine/index/snapshot.rs) 从旧 `estimated_bytes` 开始计算 work；[fail](src/engine/write/indexing.rs) 将错误字符串封装为 ComponentFailed，没有正常在线清除路径。已运行的 index failure 测试证明失败后拒绝新 Put、已有 I 和结果保留，但注入的是构建失败，不是 review 的完整资源耗尽负载。
 
@@ -242,7 +242,7 @@ SchemaLimits 类型本来就在 `common::config`；问题是多个消费者直�
 <a id="w12"></a>
 ### W-12：维护活性、分阶段错误与统一重试合同
 
-**实施状态（2026-10-18）。** W-12 与 S2 退出验收已完成；真实 S3 的 7 个持续上传/endpoint 故障场景通过，每轮成本已记录。Q 接线移交 S3 F2a / S4 IR-P2-04，生产退避取值移交生产启用 gate。证据：[W12 progress](tmp/w12-progress.md)、[S2 验收](tmp/ir-s2-progress.md)。以下问题证据描述实施前基线。
+**实施状态（2026-10-18）。** W-12 与 S2 退出验收已完成；真实 S3 的 7 个持续上传/endpoint 故障场景通过，每轮成本已记录。Q 接线移交 S3 F2a / S4 IR-P2-04，生产退避取值移交生产启用 gate。证据：[W12 progress](tmp/write-path/w12-progress.md)、[S2 验收](tmp/index-refactor/s2/ir-s2-progress.md)。以下问题证据描述实施前基线。
 
 **依赖与交付。** 这是当前 checkpoint/reclaim 的可用性修复，作为 F2b 独立于 F1 的预留重构，可先行或并行实施。共用分类、轮次调度、pre-CAS typed Unknown、配置/测试迁移及下述 fixture 是其交付。Q 容量依赖留在 W-05；CURRENT 自动恢复独立为 W-13。
 
@@ -317,7 +317,7 @@ F2 调整 remote_error 的调用与结果合同，保留 typed OutcomeUnknown，
 <a id="w13"></a>
 ### W-13：CURRENT 自动解析与受限 fence
 
-**实施状态（2026-10-18）。** 已完成；自动解析、受限 fence、跨轮身份保留及 owner/lifecycle 边界已验收，真实 CURRENT 竞争矩阵与全部 8 项 S3 测试通过。证据：[W13 progress](tmp/w13-progress.md)、[S2 验收](tmp/ir-s2-progress.md)。以下问题证据描述实施前基线。
+**实施状态（2026-10-18）。** 已完成；自动解析、受限 fence、跨轮身份保留及 owner/lifecycle 边界已验收，真实 CURRENT 竞争矩阵与全部 8 项 S3 测试通过。证据：[W13 progress](tmp/write-path/w13-progress.md)、[S2 验收](tmp/index-refactor/s2/ir-s2-progress.md)。以下问题证据描述实施前基线。
 
 **依赖与交付。** F2c 消费 W-12 的 typed 分类、有界轮次及 fixture，可与 W-12 按接口并行准备；不依赖 F1、Q 新格式或远端 GC。完成顺序允许 F2b/F2c 早于 F1/F2a。
 

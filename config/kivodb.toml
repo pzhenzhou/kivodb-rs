@@ -153,3 +153,9 @@ warn_fanout = 16
 deleted_percent = 30
 # Interval between candidate checks.
 interval = "1m"
+
+# Immutable exact PK directory. Memory is global across active tables.
+[exact]
+memory_bytes = 512000000
+# Local immutable shard files, including files pinned by older views.
+local_bytes = 8589934592

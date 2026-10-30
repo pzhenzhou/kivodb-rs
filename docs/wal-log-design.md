@@ -8,7 +8,7 @@ New appends use envelope v2. Recovery accepts v1 and v2 records in the new local
 layout. Old shared-backend directories are unsupported; no migration is provided.
 Put success still requires ingestion publication at I after WAL durability.
 
-The types, errors, WalStorage trait, RecoveryReader trait, WalStore, and WalRecoveryReader are available in `kivodb::wal`. Record implementation progress in `tmp/wal-log-progress.md`. Do not update design documents merely because a build or test succeeds.
+The types, errors, WalStorage trait, RecoveryReader trait, WalStore, and WalRecoveryReader are available in `kivodb::wal`. Record implementation progress in `tmp/wal/wal-log-progress.md`. Do not update design documents merely because a build or test succeeds.
 
 This design follows [the development tasks](wal-dev-tasks.md) and treats WAL as an independent synchronous component. It replaces the broader plan requirements for Inventory and an additional recovery protection protocol in this phase.
 

@@ -2,6 +2,8 @@
 
 状态：设计草稿，2026 年 10 月 25 日。第 1–2 部分已完成，第 3–9 部分待写。本文从读路径需求出发，规定读路径由哪些组件组成、组件之间的边界和数据流。本文不规定接口签名和数据结构细节，它们在详细设计中确定。
 
+2026 年 10 月 30 日修正：第 0、1 部分和 2.1 按当前代码修正。读路径的代码还没有开始实现。修正的依据是 write path、index、checkpoint 和 compaction 已经产出的结构，读路径将读取这些结构。
+
 需求来源：
 
 - `kivodb-read-path-performance-requirements.md`：场景 S1–S3，目标 G1–G6。
@@ -16,7 +18,7 @@
 | 查询以 Q 为可见边界。查询不读取内存中 (Q, I] 的数据 | (Q, I] 中的行还没有完成 PK 去重，查询不能确定它们覆盖了哪些旧行。是否读取 (Q, I]，测试之后再决定；这个决定不影响本设计的组件结构 |
 | 暂不支持近似聚合（近似去重计数、近似分位数） | 产品决定 |
 | 一个查询只针对一张表，本设计不支持跨表 join | S1–S3 都是单表场景。版本不能跨表比较，所以跨表没有一致的快照 |
-| base 只读新的 analytics 格式（`DirectorySnapshot`）。resident 格式（`BaseState` 把整个 checkpoint 放在内存中）不在本设计中 | G1 和 G2 需要用文件目录剪枝，resident 格式没有文件目录 |
+| base 只有 analytics 格式，由 `DirectorySnapshot` 描述 | 这是代码中唯一的 base 格式。旧的 resident 格式（`BaseState`）已经在 commit `32a9207` 中删除 |
 | 内存表（数据存放在索引中，写入时完成去重）不在本设计中 | 它是另一种索引或表格式，是另一种实现 |
 
 ## 1 总体结构
@@ -36,37 +38,53 @@
 | # | 组件 | 作用 | 覆盖的需求 |
 | --- | --- | --- | --- |
 | 1 | 查询入口 | 检查表的状态，登记查询，创建取消标记，把查询放到读线程池中执行 | R8b、R8c、M1、M2 |
-| 2 | 快照 | 获取固定在 Q 的 ReadView。只使用本地已经安装的状态。ReadView 一直保留到结果流被释放 | R2a、R4、R8a、R9 |
+| 2 | 快照 | 获取固定在 Q 的 ReadView。ReadView 包括 schema、`DirectorySnapshot`（C 处安装的 manifest、zonemap 和 exact PK directory）和 `IndexSnapshot`（(C, Q] 的索引）。只使用本地已经安装的状态。ReadView 一直保留到结果流被释放 | R2a、R4、R8a、R9 |
 | 3 | 表提供者（DataFusion `TableProvider`） | 提供 schema（包括 Dynamic 列），把 ReadView 变为可见关系，接收下推的 projection 和 filter | FR1、S3 |
-| 4 | base 扫描 | 用文件目录（files 树中的 `cluster_min` / `cluster_max`）选出候选文件；读取 Vortex 文件；应用 deletion selection | G1、G2、G4 |
-| 5 | Tail 扫描 | 读取 (C, Q] 中的 Arrow 数据，只返回索引确定的存活行 | FR2 |
-| 6 | PK 路径 | 先查 Tail 的 primary 映射，再查 base 的 primary 树，不经过完整的扫描计划 | G3 |
-| 7 | 缓存 | 缓存 B+tree 页、Vortex footer 和数据段。大扫描不把热数据挤出缓存 | G5、R3 |
+| 4 | base 扫描 | 用 zonemap 的文件统计信息选出候选文件；读取 Vortex 文件；去掉两类被删除的行：文件持久的 deletion selection，以及 C 之后的 `FileOverlay` | G1、G2、G4 |
+| 5 | Tail 扫描 | 读取 (C, Q] 中的 Arrow 数据，只返回 `IndexSnapshot` 的 `live` bitmap 标记为存活的行 | FR2 |
+| 6 | PK 路径 | 先查 Tail 的 `primary` 映射，再查 exact PK directory（内存层和本地 SSD 上的 shard）。exact PK directory 没有覆盖的文件（`pk_covered = false`），读取文件的 PK 列。这条路径不经过完整的扫描计划 | G3 |
+| 7 | 缓存 | 缓存 Vortex footer 和数据段、S3 上的 deletion selection 页、未覆盖文件的 PK 列。zonemap 和 exact PK directory 的内存层本来就常驻内存；exact PK directory 的 shard 通过 mmap 读取，由 OS page cache 管理。它们都不进入这个缓存。大扫描不把热数据挤出缓存 | G5、R3 |
 | 8 | 对象读取 | 唯一负责回源重试的组件。重试次数和总时间都有上限 | R1、R2 |
 | 9 | 执行资源 | 读线程池；DataFusion `MemoryPool` 使用查询类内存；spill 目录 | G6、R5、R6、R10 |
+
+### 1.2a 读路径读取的现有结构
+
+读路径的代码还没有实现。下表中的结构由 write path、index、checkpoint 和 compaction 产出，读路径读取它们。
+
+| 结构 | 内容 | 证据 |
+| --- | --- | --- |
+| `DirectorySnapshot` | 一次 manifest 安装的固定 capture：`manifest`、`generation`、`checkpoint`（C）、`files`（zonemap）、`exact`（exact PK directory）、`format` | `src/engine/index/base.rs:13-28` |
+| zonemap（`zonemap::Snapshot`） | 每个文件一行。数据在内存中是 Arrow shard，在 S3 上是 Arrow IPC 对象。每行包括文件描述（其中有 `cluster_min` 和 `cluster_max`）、`sparse`、`pk_covered`、`bloom_*`，以及每个有类型的标量字段的 `min_*`、`max_*` 和 `nulls_*`。Struct 字段按子字段统计。Dynamic 字段没有统计信息 | `src/engine/storage/analytics/zonemap/mod.rs:30-100`、`src/engine/storage/analytics/schema.rs:93-105`、`src/engine/checkpoint/analytics/metadata.rs:445-480` |
+| 持久的 deletion selection | 每个文件有一个 `SelectionRoot`，mode 是 `All`、`None` 或 `Flat(ObjectRef)`。`Flat` 的页是 S3 对象，通过 `DeletionSource` 读取。生产代码中只有 `UnavailableDeletionSource`，可以读取的实现只在测试中，所以读路径要提供这个实现 | `src/engine/storage/analytics/refs.rs:436-440`、`src/engine/index/base.rs:118-160`、`src/engine/write/analytics_checkpoint_tests/reader.rs:333` |
+| exact PK directory | 最多 3 个 L0 内存层和 1 个 T 内存层，加上本地 SSD 上的 bbtree shard（通过 mmap 读取）。S3 保存 shard，用于恢复。`lookup_batch` 返回 `None` 时，只证明 exact PK directory 覆盖的文件中没有这个 key | `src/engine/index/exact.rs:43-68`、`docs/index-structure-decision.md` Decision 1–7 |
+| `IndexSnapshot` | Q 发布的 (C, Q] 索引：`primary`（PK 到最新 `TailVersion` 的映射；Delete 版本没有行位置）、`live`（每个内存页的存活 bitmap）、`overlay`（C 之后被覆盖的 base 行，按文件存放为 `FileOverlay`） | `src/engine/index/snapshot.rs:41-59`、`src/engine/wal/mod.rs:173-178` |
 
 ### 1.3 一个查询的数据流
 
 ```
 query(sql)
   → 1 查询入口：准入、登记、取消标记
-  → 2 快照：ReadView @ Q（本地，不访问 S3）
+  → 2 快照：ReadView @ Q = schema + DirectorySnapshot + IndexSnapshot（本地，不访问 S3）
   → 3 表提供者：DataFusion 生成计划，下推 projection 和 filter
-       ├─ 4 base 扫描：文件目录剪枝 → 候选文件 → Vortex 读取 − deletion selection
-       └─ 5 Tail 扫描：(C, Q] 的 Arrow 数据 − 被覆盖的行
+       ├─ 4 base 扫描：zonemap 剪枝 → 候选文件 → Vortex 读取 − 持久的 deletion selection − FileOverlay
+       └─ 5 Tail 扫描：(C, Q] 的 Arrow 数据，只保留 live bitmap 中的行
      两部分合并为一个可见关系（两部分不重叠，查询时不去重）
   → DataFusion 算子（聚合 / 排序 / spill）
   → RecordCursor 返回结果；结果流被释放时，释放 ReadView 和资源
      （4、5 的 I/O 经过 7 缓存 → 8 对象读取 → S3）
 ```
 
-查询时不去重的原因：upsert 使用 merge-on-write。Q 发布之前，索引已经把被覆盖的 base 行放进 deletion selection。所以 base 和 Tail 中的存活行不重叠。
+查询时不去重的原因：upsert 使用 merge-on-write。代码在三个地方保证 base 和 Tail 中的存活行不重叠：
+
+- Q 发布时，index 为这一批写入的每个 PK 查找它在 base 中的位置，然后调用 `IndexSnapshot::hide_base`，把这一行加入该文件的 `FileOverlay`（`src/engine/write/indexing.rs:415-465`）。
+- Tail 中被后来的版本覆盖的行，index 在 `live` bitmap 中清除它。
+- checkpoint 把 `FileOverlay` 的页合并进文件持久的 deletion selection（`src/engine/checkpoint/analytics/runtime/freeze.rs:393-415`）。compaction 替换文件时，`IndexSnapshot::remap_overlay` 把 overlay 映射到新文件（`src/engine/write/publication/analytics.rs:298-318`）。
 
 ### 1.4 业界做法
 
 | 来源 | 做法 | kivodb 的取舍 |
 | --- | --- | --- |
-| ClickHouse（Schulze 等，PVLDB 2024） | 积极使用剪枝，避免计算与查询无关的数据 | 采用这个原则：组件 4 先用文件目录剪枝，再读取数据（G1、G2） |
+| ClickHouse（Schulze 等，PVLDB 2024） | 积极使用剪枝，避免计算与查询无关的数据 | 采用这个原则：组件 4 先用 zonemap 剪枝，再读取数据（G1、G2） |
 | DataFusion（Lamb 等，SIGMOD 2024） | DataFusion 提供十多个扩展 API。嵌入方通过 `TableProvider` 和 `ExecutionPlan` 提供自己的数据源 | 采用：组件 3、4、5 是 kivodb 的扩展 |
 | InfluxDB 3（IOx） | 不同的 Parquet 文件之间、文件与 ingester 中未持久化的数据之间可能有重复。querier 在计划中加入 `DeduplicateExec`，在查询时去重 | 不采用查询时去重。kivodb 在写入时（merge-on-write）去重 |
 | Delta Lake deletion vectors | DELETE、UPDATE、MERGE 标记被删除的行，不重写数据文件；读取时过滤这些行 | 采用相同的思路：deletion selection |
@@ -83,7 +101,8 @@ query(sql)
 | Dynamic 按 unshredded 方式存储：Arrow 扩展类型 `arrow.parquet.variant`，物理上是 `Struct{metadata: Binary, value: Binary}` | `src/engine/storage/variant.rs:9-30` |
 | arrow-rs 59.3 的 `variant_get` 可以指定目标类型，也可以设置转换失败时报错还是返回 NULL。路径已经单独成列时，它直接返回这一列 | `parquet-variant-compute-59.3.0/src/variant_get.rs:383-441` |
 | arrow-rs 59.3 的 `VariantPath::try_from` 解析 `a['b.c'].d[2]` 这样的路径 | `parquet-variant-59.3.0/src/path.rs:79-87` |
-| 查询入口 `TableHandle::query(sql)` 返回结果流。`RecordCursor` 规定：失败不能变成成功的结束 | `src/engine/api/mod.rs:75-89` |
+| 查询入口是预留的 `Reader::query(sql)`（`TableHandle` 包含 `Reader`）。它现在检查表的状态之后返回 Unsupported。它的输出类型要持有快照。`RecordCursor` 规定：失败不能变成成功的结束 | `src/engine/api/mod.rs:75-89` |
+| `Cargo.toml` 中还没有 DataFusion 和 vortex-datafusion。本文中的 DataFusion 55.2 和 vortex-datafusion 0.88 是计划使用的版本。vortex 0.88 和 arrow 59.3 已经是依赖 | `Cargo.toml:29-52`、`Cargo.lock` |
 
 ### 2.2 分析发现
 

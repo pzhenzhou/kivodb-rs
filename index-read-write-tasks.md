@@ -1,6 +1,6 @@
 # KivoDB 索引重构阶段与任务
 
-状态：现存任务记录将 S0—S5 标为已完成；S5 的结构结论为“保留 COW B+tree”。S6 已于 2026-10-19 完成受控读依赖下的增量 checkpoint 验收，后续任务按第 2 节的 S7—S9 执行。S6 的本次实现、检查日志和移交项见 [S6 进度](tmp/ir-s6-progress.md)。阶段记录见 [S0](tmp/ir-p0-progress.md)、[S1](tmp/ir-s1-progress.md)、[S2](tmp/ir-s2-progress.md)、[S3](tmp/ir-s3-progress.md)、[S4](tmp/ir-s4-progress.md)、[S5](tmp/ir-s5-progress.md)。这些记录于 2026-10-19 根据现存文档、提交和测试源码重建；原始验收日志未恢复，该次证据重建未重跑代码测试或测量。证据来源、缺失项和复核范围见 [证据索引](tmp/index-refactor-evidence-progress.md)。新格式尚未在生产 composition 启用；捕获后 survivors 增长已在 IR-P3-03 验收，真实 reader 和生产参数仍属于后续集成及生产启用 gate。read path 只列设计任务及写侧所需的接口骨架，不列详细读取实现。分阶段执行 prompt 见 [阶段 prompts](index-refactor-stage-prompts.md)。
+状态：现存任务记录将 S0—S5 标为已完成；S5 的结构结论为“保留 COW B+tree”。S6 已于 2026-10-19 完成受控读依赖下的增量 checkpoint 验收，后续任务按第 2 节的 S7—S9 执行。S6 的本次实现、检查日志和移交项见 [S6 进度](tmp/index-refactor/s6/ir-s6-progress.md)。阶段记录见 [S0](tmp/index-refactor/p0/ir-p0-progress.md)、[S1](tmp/index-refactor/s1/ir-s1-progress.md)、[S2](tmp/index-refactor/s2/ir-s2-progress.md)、[S3](tmp/index-refactor/s3/ir-s3-progress.md)、[S4](tmp/index-refactor/s4/ir-s4-progress.md)、[S5](tmp/index-refactor/s5/ir-s5-progress.md)。这些记录于 2026-10-19 根据现存文档、提交和测试源码重建；原始验收日志未恢复，该次证据重建未重跑代码测试或测量。证据来源、缺失项和复核范围见 [证据索引](tmp/index-refactor/evidence/index-refactor-evidence-progress.md)。新格式尚未在生产 composition 启用；捕获后 survivors 增长已在 IR-P3-03 验收，真实 reader 和生产参数仍属于后续集成及生产启用 gate。read path 只列设计任务及写侧所需的接口骨架，不列详细读取实现。分阶段执行 prompt 见 [阶段 prompts](index-refactor-stage-prompts.md)。
 
 主设计：[索引、Write Path 与 Read Path 重构设计](index-read-write-design.md)。
 
@@ -75,7 +75,7 @@ read path 的直接任务是 IR-P5-01（扫描与 PK 路径设计）、IR-P5-02�
 
 ### IR-P0-01 — 固定协议修订和实现基线
 
-- 状态：完成。证据：[协议基线进度](tmp/ir-p0-01-progress.md)。
+- 状态：完成。证据：[协议基线进度](tmp/index-refactor/p0/ir-p0-01-progress.md)。
 - 前置依赖：无。
 - 设计依据：[D01](index-read-write-design.md#d01)、[D02](index-read-write-design.md#d02)、[D03](index-read-write-design.md#d03)。
 - 工作：核对当前代码及测试清单；同步适用的 write/index/checkpoint 合同，明确 Q 新含义、无历史兼容、移除派生二级索引、compaction 独立。保留 WAL、原结果和 Catalog 权威合同。
@@ -84,7 +84,7 @@ read path 的直接任务是 IR-P5-01（扫描与 PK 路径设计）、IR-P5-02�
 
 ### IR-P0-02 — 验证写出依赖并固定读取边界
 
-- 状态：完成 P0 受限单 chunk 写出验证；已固定源码分配模型、scratch/footer 上界、编码前容量检查及失败/取消 owner fixture。生产 sink 属于 IR-P1-04。见 [依赖验证进度](tmp/ir-p0-02-progress.md)。
+- 状态：完成 P0 受限单 chunk 写出验证；已固定源码分配模型、scratch/footer 上界、编码前容量检查及失败/取消 owner fixture。生产 sink 属于 IR-P1-04。见 [依赖验证进度](tmp/index-refactor/p0/ir-p0-02-progress.md)。
 - 前置依赖：IR-P0-01。
 - 设计依据：[D06](index-read-write-design.md#d06)、[D11](index-read-write-design.md#d11)、[D17](index-read-write-design.md#d17)。
 - 工作：W 验证已有 Vortex 0.88、Arrow 59.3 与 object_store 的写出组合；B 固定写侧需要的 page source、PK lookup、固定身份 batch stream 的类型边界；R 记录未来 DataFusion/扫描适配风险。
@@ -94,7 +94,7 @@ read path 的直接任务是 IR-P5-01（扫描与 PK 路径设计）、IR-P5-02�
 
 ### IR-P0-03 — 定义物理布局与新格式判别
 
-- 状态：完成 P0 布局、判别、共享不可变类型、history 控制记录、配置和格式 fixture；现有 Put/checkpoint 限额传递已修复。生产 IPC 页 codec、树、pack writer 和新格式启动切换不在本项交付中。见 [布局进度](tmp/ir-p0-03-progress.md)。
+- 状态：完成 P0 布局、判别、共享不可变类型、history 控制记录、配置和格式 fixture；现有 Put/checkpoint 限额传递已修复。生产 IPC 页 codec、树、pack writer 和新格式启动切换不在本项交付中。见 [布局进度](tmp/index-refactor/p0/ir-p0-03-progress.md)。
 - 前置依赖：IR-P0-01、IR-P0-02、IR-P0-04。
 - 设计依据：[D04](index-read-write-design.md#d04)、[D05](index-read-write-design.md#d05)、[D14](index-read-write-design.md#d14)。
 - 工作：编译 PhysicalLayoutSpec；固定 cluster_by 默认顺序与 Bloom opt-in；定义新 Catalog/table/local-store 判别和独立对象前缀；定义对象图、DataFileRef/FileState、页 header 和 comparator identity。PK 目录 key 固定为按声明顺序去重的 partition 字段、属于 PK 的 sort 字段、PK 其余字段；按稳定 FieldID path 映射，每个 PK 字段恰好一次，不引入非 PK 字段。按共享格式规范固定 Arrow IPC 页 schema、typed 值、同 schema/level pack、PageRef、受认证 footer、空树、coverage 及解码分配合同。JSON 仅用于控制元数据，禁止目录、selection、Bloom、稀疏条目和原结果 payload 的 JSON 包装。
@@ -105,7 +105,7 @@ read path 的直接任务是 IR-P5-01（扫描与 PK 路径设计）、IR-P5-02�
 
 ### IR-P0-04 — 定义 Kivo 树抽象与算法参考基线
 
-- 状态：完成设计交付；本项不实现树，后续同步树交付见 IR-P2-06。证据：[参考设计进度](tmp/ir-p0-04-progress.md)。
+- 状态：完成设计交付；本项不实现树，后续同步树交付见 IR-P2-06。证据：[参考设计进度](tmp/index-refactor/p0/ir-p0-04-progress.md)。
 - 前置依赖：IR-P0-01。
 - 设计依据：[D05.2.1](index-read-write-design.md#d0521-bbolt-树算法的六处适配)。
 - 工作：固定 bbolt 的算法参考 commit、来源路径、MIT 许可信息及适用边界；从 Kivo 的 pinned root、已验证页、私有状态、lease 和候选输出设计核心抽象。划分异步预取、同步树构建、IPC codec、pack 写出和 publication 的职责，不照搬 Bucket/Tx/node、parent 指针或 freelist，不机械翻译 Go 代码，也不引入没有消费者的通用抽象。
@@ -119,7 +119,7 @@ read path 的直接任务是 IR-P5-01（扫描与 PK 路径设计）、IR-P5-02�
 
 ### IR-P1-01 — 定义固定身份读取抽象与骨架
 
-- 状态：完成接口/骨架及受控 fixture；真实 HTTP、远端读取和消费者运行时接入不在本项完成声明中。见 [P1-01 记录](tmp/ir-p1-01-progress.md)。
+- 状态：完成接口/骨架及受控 fixture；真实 HTTP、远端读取和消费者运行时接入不在本项完成声明中。见 [P1-01 记录](tmp/index-refactor/p1/ir-p1-01-progress.md)。
 - 前置依赖：IR-P0-03。
 - 设计依据：[D06](index-read-write-design.md#d06)、[D13](index-read-write-design.md#d13)。
 - 工作：B 定义 object identity、半开 range、预算、取消和错误合同；只为写侧真实依赖提供可注入骨架。R 记录 HTTP inclusive end、版本、Content-Range、短读及重试设计。
@@ -128,7 +128,7 @@ read path 的直接任务是 IR-P5-01（扫描与 PK 路径设计）、IR-P5-02�
 
 ### IR-P1-02 — 实现校验描述符写出并定义消费边界
 
-- 状态：S1 范围完成。已复核流式摘要、IPC 描述符、receipt 和 DataFileRef 引用校验；4 项 focused tests 通过。上传 owner、目录 writer、manifest 发布分别移交 IR-P1-04、IR-P2-07、IR-P3-02。见 [P1-02 记录](tmp/ir-p1-02-progress.md)。
+- 状态：S1 范围完成。已复核流式摘要、IPC 描述符、receipt 和 DataFileRef 引用校验；4 项 focused tests 通过。上传 owner、目录 writer、manifest 发布分别移交 IR-P1-04、IR-P2-07、IR-P3-02。见 [P1-02 记录](tmp/index-refactor/p1/ir-p1-02-progress.md)。
 - 阶段：S1。
 - 前置依赖：IR-P1-01。
 - 移交：上传 owner 调用描述符生成 → IR-P1-04；目录 writer 调用 → IR-P2-07；manifest 引用发布 → IR-P3-02。
@@ -139,7 +139,7 @@ read path 的直接任务是 IR-P5-01（扫描与 PK 路径设计）、IR-P5-02�
 
 ### IR-P1-03 — 实现写侧配额并设计读取资源合同
 
-- 状态：S3 范围完成。统一账本、节点收费、R/handoff 关系、前台拒绝、最小额度推进和旧 owner 保留已有证据；捕获后 survivors 增长移交 IR-P3-03。见 [P1-03 记录](tmp/ir-p1-03-progress.md)。
+- 状态：S3 范围完成。统一账本、节点收费、R/handoff 关系、前台拒绝、最小额度推进和旧 owner 保留已有证据；捕获后 survivors 增长移交 IR-P3-03。见 [P1-03 记录](tmp/index-refactor/p1/ir-p1-03-progress.md)。
 - 阶段：S3。
 - 前置依赖：IR-P1-02；review 计划的 F1（统一多维预留）和 F2a（Q 容量维度与 handoff），均为 S3 中排在本任务之前的正式任务。
 - 移交：捕获后 survivors 增长仍在预留内 → IR-P3-03。
@@ -151,7 +151,7 @@ read path 的直接任务是 IR-P5-01（扫描与 PK 路径设计）、IR-P5-02�
 
 ### IR-P1-04 — 实现有界文件编码与整对象上传适配
 
-- 状态：完成。有配额 Vortex 文件 sink、切分、独立 256 MiB 上传 owner、完整性描述符、取消/Close 和清理债务已交付；V23/V24 真实 adapter 验收通过。pack writer 与 manifest 发布分别移交 IR-P2-07、IR-P3-02。见 [P1-04 记录](tmp/ir-p1-04-progress.md)。
+- 状态：完成。有配额 Vortex 文件 sink、切分、独立 256 MiB 上传 owner、完整性描述符、取消/Close 和清理债务已交付；V23/V24 真实 adapter 验收通过。pack writer 与 manifest 发布分别移交 IR-P2-07、IR-P3-02。见 [P1-04 记录](tmp/index-refactor/p1/ir-p1-04-progress.md)。
 - 阶段：S3。
 - 前置依赖：IR-P1-03、IR-P0-02、IR-P1-02。
 - 承接：IR-P1-02 的描述符生成接入上传 owner。
@@ -169,7 +169,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 ### IR-P2-01 — 实现 Arrow IPC 页 codec 与字节上界
 
-- 状态：本地 codec 范围完成；typed 页、PK 引用表、语义校验和字节上界已实现，3 项 codec 与 10 项格式 fixture 通过。阶段总检查见 S1 记录。证据：[P2-01](tmp/ir-p2-01-progress.md)。2026-10-18 设计修订：PK 叶页改为文件 key 表并删除 kind 列，返工由 IR-P2-09 承担。
+- 状态：本地 codec 范围完成；typed 页、PK 引用表、语义校验和字节上界已实现，3 项 codec 与 10 项格式 fixture 通过。阶段总检查见 S1 记录。证据：[P2-01](tmp/index-refactor/p2/ir-p2-01-progress.md)。2026-10-18 设计修订：PK 叶页改为文件 key 表并删除 kind 列，返工由 IR-P2-09 承担。
 - 阶段：S1。
 - 前置依赖：IR-P0-03、IR-P0-04。页字节上限作为显式参数输入，不依赖运行时账本。
 - 设计依据：[D05](index-read-write-design.md#d05)。
@@ -179,7 +179,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 ### IR-P2-05 — 实现有界逐层预取与构建调度
 
-- 状态：S4 范围完成。有界预取、补页重做、CPU/lease owner、失败节点额度归还及 B 接口已通过受控测试；真实远端 reader 保留后续集成。证据：[P2-05](tmp/ir-p2-05-progress.md)。
+- 状态：S4 范围完成。有界预取、补页重做、CPU/lease owner、失败节点额度归还及 B 接口已通过受控测试；真实远端 reader 保留后续集成。证据：[P2-05](tmp/index-refactor/p2/ir-p2-05-progress.md)。
 - 阶段：S4。
 - 前置依赖：IR-P2-06、IR-P2-01、IR-P1-01、IR-P1-03。
 - 承接：IR-P2-06 的异步补页重做、lease 和 CPU owner 生命周期。
@@ -190,7 +190,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 ### IR-P2-06 — 基于参考算法实现 Kivo 同步 COW 构建
 
-- 状态：S1 同步树范围完成，3 项模型/冷页/资源故障测试通过；异步补页、lease、CPU owner 移交 IR-P2-05，阶段总检查见 S1。证据：[P2-06](tmp/ir-p2-06-progress.md)。
+- 状态：S1 同步树范围完成，3 项模型/冷页/资源故障测试通过；异步补页、lease、CPU owner 移交 IR-P2-05，阶段总检查见 S1。证据：[P2-06](tmp/index-refactor/p2/ir-p2-06-progress.md)。
 - 阶段：S1。
 - 前置依赖：IR-P0-04、IR-P2-01。输入是调用方提供的已验证不可变页集合（测试中用内存页表）；所需页缺失时返回 typed 补页需求，不修改状态、不应用部分 mutation。workspace 上限是显式数值参数，超出返回 typed ResourceExhausted。
 - 移交：异步补页调度、lease 和 CPU owner → IR-P2-05。本任务在树层验证补页重做：补齐页后重跑，结果与一次提供全部页相同，mutation 不重复应用。
@@ -201,7 +201,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 ### IR-P2-07 — 实现依赖有序的 pack 写出与候选交接
 
-- 状态：S4 范围完成。依赖有序 pack、selection 写出、原上传身份重试及冷页重开验证通过；候选安装移交 IR-P3-03，保护 registry/GC 移交 IR-P4-03。证据：[P2-07](tmp/ir-p2-07-progress.md)。
+- 状态：S4 范围完成。依赖有序 pack、selection 写出、原上传身份重试及冷页重开验证通过；候选安装移交 IR-P3-03，保护 registry/GC 移交 IR-P4-03。证据：[P2-07](tmp/index-refactor/p2/ir-p2-07-progress.md)。
 - 阶段：S4。
 - 前置依赖：IR-P2-06、IR-P1-04、IR-P1-02。
 - 承接：IR-P1-02 的目录对象描述符生成；IR-P2-02 的 selection 页 pack 写出。
@@ -212,7 +212,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 ### IR-P2-02 — 实现位置集合和资源 ownership
 
-- 状态：S1 本地位置集合、二进制页和稀疏 COW 目录完成，2 项 focused tests 通过；lease、pack 写出、FileState/PK 一致性分别移交 IR-P2-04、IR-P2-07、IR-P3-02。证据：[P2-02](tmp/ir-p2-02-progress.md)。
+- 状态：S1 本地位置集合、二进制页和稀疏 COW 目录完成，2 项 focused tests 通过；lease、pack 写出、FileState/PK 一致性分别移交 IR-P2-04、IR-P2-07、IR-P3-02。证据：[P2-02](tmp/index-refactor/p2/ir-p2-02-progress.md)。
 - 阶段：S1。
 - 前置依赖：IR-P0-03、IR-P0-02；IR-P2-06 只用于稀疏 COW selection 目录。
 - 移交：selection 缓冲的运行时 lease 计费 → IR-P2-04；selection 页的 pack 写出 → IR-P2-07；与 FileState/PK 文件 key 的一致性 → IR-P3-02。
@@ -224,7 +224,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 ### IR-P2-03 — 移除自动派生索引并重构 ReadView
 
-- 状态：S4 范围完成。派生索引已移除，ReadView 固定 live selections/overlay/history；Catalog 权威绑定和重开测试通过。生产新格式启动仍待后续恢复集成。证据：[P2-03](tmp/ir-p2-03-progress.md)。
+- 状态：S4 范围完成。派生索引已移除，ReadView 固定 live selections/overlay/history；Catalog 权威绑定和重开测试通过。生产新格式启动仍待后续恢复集成。证据：[P2-03](tmp/index-refactor/p2/ir-p2-03-progress.md)。
 - 阶段：S4。
 - 前置依赖：IR-P2-01、IR-P2-02。
 - 承接：IR-P0-03 的 HistoryFormat/PhysicalLayout 接入 Catalog 表创建与 history 绑定，使 ReadView 固定 history format；验证其与 Catalog 权威一致、重开后不变。不把新格式设为生产默认。
@@ -235,7 +235,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 ### IR-P2-04 — 实现批量旧位置解析和 Q 原子发布
 
-- 状态：S4 范围完成。批量物理 PK lookup、Q 原子发布、失败区间与显式恢复已实现；受控模型、旧 pin、读取竞争和 Close 测试通过。不宣称真实冷 base Q 可用。证据：[P2-04](tmp/ir-p2-04-progress.md)。
+- 状态：S4 范围完成。批量物理 PK lookup、Q 原子发布、失败区间与显式恢复已实现；受控模型、旧 pin、读取竞争和 Close 测试通过。不宣称真实冷 base Q 可用。证据：[P2-04](tmp/index-refactor/p2/ir-p2-04-progress.md)。
 - 阶段：S4。
 - 前置依赖：IR-P2-03、IR-P2-05；W-12 的共用分类（S2）；F2a 的 Q 容量维度（S3）。
 - 承接：IR-P0-03 的 Q lookup 完整物理 PK 身份（与点查、删除一致）；IR-P2-02 的 selection 缓冲 lease 计费。
@@ -247,7 +247,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 ### IR-P2-08 — 实现独立的时间有序 operation ID 生成器
 
-- 状态：S1 生成器与 composition 接入完成；生成器/Accepted 失败测试 2 项及乱序 prepare 测试 1 项通过。持久化 operation 目录解析移交 IR-P3-02。证据：[P2-08](tmp/ir-p2-08-progress.md)。
+- 状态：S1 生成器与 composition 接入完成；生成器/Accepted 失败测试 2 项及乱序 prepare 测试 1 项通过。持久化 operation 目录解析移交 IR-P3-02。证据：[P2-08](tmp/index-refactor/p2/ir-p2-08-progress.md)。
 - 阶段：S1。
 - 前置依赖：IR-P0-03。生成失败使用现有 Accepted 的显式完成路径。
 - 移交：持久化 operation 目录中的精确解析 → IR-P3-02。
@@ -258,7 +258,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 ### IR-P2-09 — 精简 PK 叶页条目与文件引用表
 
-- 状态：S4 范围完成。PK live-only 叶页、FileKey 表、字节上界与负向 fixture 已通过；同一 manifest 文件成员校验由 PK reader 合同及 IR-P3-02 承接。证据：[P2-09](tmp/ir-p2-09-progress.md)。
+- 状态：S4 范围完成。PK live-only 叶页、FileKey 表、字节上界与负向 fixture 已通过；同一 manifest 文件成员校验由 PK reader 合同及 IR-P3-02 承接。证据：[P2-09](tmp/index-refactor/p2/ir-p2-09-progress.md)。
 - 阶段：S4（首项）。
 - 前置依赖：IR-P2-01、IR-P0-03。
 - 设计依据：[D05.3](index-read-write-design.md#d05)、[格式规范](docs/index-persistence-format.md) §3 和 §8。
@@ -270,7 +270,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 **S5 结构验证（F3）。** [review 修复计划](kivodb-rs-design-review-plan.md) 的 F3 是 S4 之后、S6 之前的独立阶段。S1/S4 用多组显式参数完成正确性原型，供 F3 测量。缓存及过滤器对照是测量条件；新增持久化字段不属于参数调整。F3 交付成本曲线和结构决策，结论按以下规则给出：
 
-状态（2026-10-18）：S5 范围已完成。16 组最终实验及退出检查通过，结构结论为“保留 B+tree”。目标 profile 未确认，因此不宣称性能通过。测量包含 1000 万条基线及 1 亿条单更新扩展；Q、cache 和过滤器使用受控 fixture，不代表真实 Query 性能。证据见 [S5 进度](tmp/ir-s5-progress.md)、[测量报告](tmp/f3-measurement.md) 和 [结构决策](docs/index-structure-decision.md)。S6 已完成；证据见 [S6 进度](tmp/ir-s6-progress.md)。
+状态（2026-10-18）：S5 范围已完成。16 组最终实验及退出检查通过，结构结论为“保留 B+tree”。目标 profile 未确认，因此不宣称性能通过。测量包含 1000 万条基线及 1 亿条单更新扩展；Q、cache 和过滤器使用受控 fixture，不代表真实 Query 性能。证据见 [S5 进度](tmp/index-refactor/s5/ir-s5-progress.md)、[测量报告](tmp/index-refactor/evidence/f3-measurement.md) 和 [结构决策](docs/index-structure-decision.md)。S6 已完成；证据见 [S6 进度](tmp/index-refactor/s6/ir-s6-progress.md)。
 
 - 目标 profile 已确认时，按其预算判断结构。
 - 目标 profile 未确认时，只判断当前 B+tree 是否被正确性问题或明显失控的成本排除。未被排除即“保留”，S6 可以开始；不宣称性能通过。
@@ -282,7 +282,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 ### IR-P3-01 — 构建增量列式文件和裁剪元数据
 
-- 状态：S6 范围完成。增量 winner 排序、Vortex 文件、裁剪元数据和 durable decision 前单行检查已验收。证据：[P3-01](tmp/ir-p3-01-progress.md)。
+- 状态：S6 范围完成。增量 winner 排序、Vortex 文件、裁剪元数据和 durable decision 前单行检查已验收。证据：[P3-01](tmp/index-refactor/p3/ir-p3-01-progress.md)。
 - 阶段：S6。
 - 前置依赖：IR-P2-04、IR-P1-02、IR-P1-04。
 - 承接：IR-P0-03 的新格式整行可表示性检查接入 Put，在 durable decision 前拒绝，使用持久化的 history 参数。
@@ -294,7 +294,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 ### IR-P3-02 — 持久化 PK、删除集合和原结果覆盖
 
-- 状态：S6 范围完成。受控 reader 下的 COW 目录、累计删除集合、全部原结果和连续 coverage 已验收。证据：[P3-02](tmp/ir-p3-02-progress.md)。
+- 状态：S6 范围完成。受控 reader 下的 COW 目录、累计删除集合、全部原结果和连续 coverage 已验收。证据：[P3-02](tmp/index-refactor/p3/ir-p3-02-progress.md)。
 - 阶段：S6。
 - 前置依赖：IR-P3-01、IR-P2-02、IR-P2-07、IR-P2-08；S5 结构结论为“保留”。不需要生产参数定值。
 - 承接：IR-P1-02 的 manifest 引用发布；IR-P2-02 的 PK 文件 key 在同一 manifest 的文件目录中存在，并且 FileID 一致；IR-P2-08 的持久化 operation 目录精确解析。
@@ -306,7 +306,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 ### IR-P3-03 — 接入完整发布、Q rebase 和安装
 
-- 状态：S6 范围完成。共享 publication owner、survivor rebase、原子安装和新格式真实 S3 故障恢复已验收；真实冷恢复与联合读取仍待后续集成。证据：[P3-03](tmp/ir-p3-03-progress.md)。
+- 状态：S6 范围完成。共享 publication owner、survivor rebase、原子安装和新格式真实 S3 故障恢复已验收；真实冷恢复与联合读取仍待后续集成。证据：[P3-03](tmp/index-refactor/p3/ir-p3-03-progress.md)。
 - 阶段：S6。
 - 前置依赖：IR-P3-02；W-12、W-13（S2）；F2a 的 handoff（S3）。
 - 承接：IR-P1-03 的“捕获后 survivors 增长仍在预留内”。
@@ -320,7 +320,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 ### IR-P3-04 — 对齐 WAL、结果和内存回收
 
-- 状态：S6 范围完成。installed C、consumer floors、原结果根交接和旧 ReadView 资源保留已验收；原结果 reader 保持接口与明确失败的骨架。证据：[P3-04](tmp/ir-p3-04-progress.md)。
+- 状态：S6 范围完成。installed C、consumer floors、原结果根交接和旧 ReadView 资源保留已验收；原结果 reader 保持接口与明确失败的骨架。证据：[P3-04](tmp/index-refactor/p3/ir-p3-04-progress.md)。
 - 阶段：S6。
 - 前置依赖：IR-P3-03。
 - 设计依据：[D05](index-read-write-design.md#d05)、[D09](index-read-write-design.md#d09)、[D13](index-read-write-design.md#d13)。
@@ -335,7 +335,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 ### IR-P4-01 — 重构恢复与原结果状态机并注入读取合同
 
-- 状态：完成写侧恢复和 B 读取接口的受控验收。Database 已验证新格式标记、必要根/coverage、WAL Tail 和原结果；真实冷恢复按 S7 prompt 移交 F5。证据：[S7 任务记录](tmp/ir-p4-01-progress.md)。
+- 状态：完成写侧恢复和 B 读取接口的受控验收。Database 已验证新格式标记、必要根/coverage、WAL Tail 和原结果；真实冷恢复按 S7 prompt 移交 F5。证据：[S7 任务记录](tmp/index-refactor/p4/ir-p4-01-progress.md)。
 - 阶段：S7。
 - 前置依赖：IR-P3-04。
 - 承接：IR-P0-03 的 Database 启动路径新格式判别、旧/未知格式在数据 decoder 前拒绝、非覆盖初始化，以及恢复使用完整物理 PK 身份。不把新格式设为生产默认。
@@ -347,7 +347,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 ### IR-P4-02 — 实现独立物理 compaction
 
-- 状态：完成固定 C 的独立 compaction 写侧实现和受控验收。验证 live-row 归并、EOF/原位置、Tail rebase、Unknown 原身份和小文件债务；真实输入 reader 待后续集成。证据：[S7 任务记录](tmp/ir-p4-02-progress.md)。
+- 状态：完成固定 C 的独立 compaction 写侧实现和受控验收。验证 live-row 归并、EOF/原位置、Tail rebase、Unknown 原身份和小文件债务；真实输入 reader 待后续集成。证据：[S7 任务记录](tmp/index-refactor/p4/ir-p4-02-progress.md)。
 - 阶段：S7。
 - 前置依赖：IR-P4-01。
 - 设计依据：[D10](index-read-write-design.md#d10)。
@@ -358,7 +358,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 ### IR-P4-03 — 实现保护 registry 和统一远端 GC
 
-- 状态：完成保护 registry、受控图回收协议和真实 S3 list/delete adapter 的分别验收。真实冷图 reader 未实现，不宣称端到端 GC 可用。证据：[S7 任务记录](tmp/ir-p4-03-progress.md)。
+- 状态：完成保护 registry、受控图回收协议和真实 S3 list/delete adapter 的分别验收。真实冷图 reader 未实现，不宣称端到端 GC 可用。证据：[S7 任务记录](tmp/index-refactor/p4/ir-p4-03-progress.md)。
 - 阶段：S7。
 - 前置依赖：IR-P4-02、IR-P2-07。
 - 设计依据：[D10](index-read-write-design.md#d10)、[D13](index-read-write-design.md#d13)。
@@ -371,7 +371,7 @@ P2 保留既有任务编号，分属两个阶段：S1 执行 `IR-P2-01 → IR-P2
 
 ### IR-P4-04 — 接入维护债务与显式 Close
 
-- 状态：完成维护容量、文件债务、自动重试、显式能力恢复和 Close owner 验收。compaction/GC 默认关闭；真实性能尚未测量。证据：[S7 任务记录](tmp/ir-p4-04-progress.md)。
+- 状态：完成维护容量、文件债务、自动重试、显式能力恢复和 Close owner 验收。compaction/GC 默认关闭；真实性能尚未测量。证据：[S7 任务记录](tmp/index-refactor/p4/ir-p4-04-progress.md)。
 - 阶段：S7。
 - 前置依赖：IR-P4-03。
 - 设计依据：[D08](index-read-write-design.md#d08)、[D13](index-read-write-design.md#d13)。

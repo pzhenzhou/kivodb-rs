@@ -1,156 +1,167 @@
-# Directory tree ownership and algorithm reference
+# Exact directory contract and retained protocol trees
 
-This is the design boundary for the [six adaptations](../index-read-write-design.md#d0521-bbolt-树算法的六处适配).
-It does not implement a tree or authorize publication. The
-[persistence format](index-persistence-format.md) owns IPC schemas and identities.
+Status: the former data-directory tree contract is retired (S6, 2026-10-30).
+The write-side exact PK directory is implemented with immutable bbtree shards
+and memory layers. Primary, File and Selection IPC trees are removed. Operation,
+Revision and GC retain IPC trees and packs under the approved S6 exception.
+Query execution and DataFusion integration remain planned.
 
-## Reference and maintenance
+The [index design](../index-read-write-design.md#d05) owns business visibility.
+The [persistence format](index-persistence-format.md) defines wire schemas.
+This document defines ownership, failure and lifecycle boundaries. It does not
+change publication authority or claim performance results.
 
-The primary algorithm reference is bbolt v1.4.3, commit
-`68e6b96e6b74ebc396ac1aa7186c92e616960bd1`.
-The local Go module download record `go.etcd.io/bbolt/@v/v1.4.3.info` records
-that tag and commit. Reference sources are
-[node.go](https://github.com/etcd-io/bbolt/blob/68e6b96e6b74ebc396ac1aa7186c92e616960bd1/node.go),
-[cursor.go](https://github.com/etcd-io/bbolt/blob/68e6b96e6b74ebc396ac1aa7186c92e616960bd1/cursor.go),
-[node_test.go](https://github.com/etcd-io/bbolt/blob/68e6b96e6b74ebc396ac1aa7186c92e616960bd1/node_test.go), and
-[bucket_test.go](https://github.com/etcd-io/bbolt/blob/68e6b96e6b74ebc396ac1aa7186c92e616960bd1/bucket_test.go).
-The upstream [MIT license](https://github.com/etcd-io/bbolt/blob/68e6b96e6b74ebc396ac1aa7186c92e616960bd1/LICENSE)
-credits Copyright (c) 2013 Ben Johnson. These sources were inspected from the
-local module cache. No upstream source is copied by this design.
-Kivo must implement its own tree. Use bbolt to study algorithms and edge cases;
-do not copy source verbatim or translate its object model. Rebuild the logical
-tests at Kivo boundaries. No source adaptation is planned. A later proposal to
-copy source would need a separate decision and attribution review.
+## Exact-directory boundary
 
-Maintenance belongs to the Kivo Engine directory-module maintainer, not bbolt.
-The implementation author of IR-P2-05/06/07 must own the adaptation record and
-its regression tests. No individual maintainer is assigned by this document.
-Before changing the reference revision, compare search, split, rebalance, and
-spill fixes against the table below. Re-run affected Kivo tests. Upstream fixes
-do not automatically apply to Kivo publication or resource semantics.
+The consumer contract is
+[`index/exact.rs`](../src/engine/index/exact.rs).
+The implementation is
+[`storage/analytics/exact/`](../src/engine/storage/analytics/exact/mod.rs).
+Composition injects the implementation. The directory does not allocate logical
+revisions, advance I/Q/C, CAS CURRENT or decide WAL reclamation.
 
-redb is an optional Rust style reference only. No redb source or algorithm is
-adopted here; there is no redb version dependency or frozen reference claim.
-Do not mix redb separator conventions into the bbolt algorithm family.
+A directory generation fixes one history and one immutable mapping. A live entry
+maps a complete physical PK to VersionStamp and FileRow. The version stamp is
+revision plus mutation ordinal. The location uses a stable file dictionary and
+a UInt64 ordinal. The pinned zonemap and deletion state must validate the
+returned location. Errors and uncovered files cannot become absent results.
 
-## Responsibilities and ownership
+The write-side resolver checks the Tail locator first. It then uses the fixed
+base directory and resolves uncovered files. The real uncovered-file reader
+charges and downloads the full encoded flat segment, then projects PK and
+required system columns. It must finish all required files before proving
+absence. It is not a query scan or a remote column-only reader.
 
-```mermaid
-flowchart LR
-    O[Q or checkpoint owner] --> P[Pinned input root and ordered mutations]
-    P --> A[Async page prefetch]
-    A --> V[Verified pages with leases]
-    V --> S[Bounded synchronous private build]
-    S --> N[NeedPages without partial mutation]
-    N --> A
-    S --> D[Candidate root and dependency sequence]
-    D --> C[IPC codec and child pack writer]
-    C --> R[Confirmed remote identities]
-    R --> O
-    S --> G[Replaced page candidates]
-    G --> M[Protected graph GC owner]
-```
-
-The following signatures describe contracts, not compiled interfaces:
-
-```text
-prefetch(root_pin, comparator, ordered_key_window, read_budget)
-    -> VerifiedPageSet with object pins and decoded leases
-build(private_candidate, ordered_mutations, verified_pages, workspace)
-    -> Applied(candidate, dependency_cursor, replaced_cursor)
-     | NeedPages(bounded_page_requests)
-     | Error
-encode(logical_page_with_remote_children, history_limits)
-    -> FrozenPage(bytes, digest, schema_identity, summary, lease)
-write_pack(compatible_frozen_pages, upload_owner)
-    -> ConfirmedPackIdentity and bounded PageRefs
-```
-
-Only the async scheduler requests I/O. It deduplicates paths by level and loads
-siblings needed for deletion and rebalance. It reserves CPU and workspace
-before dispatch. A synchronous build never awaits, calls block_on, or fetches
-remote data. NeedPages rolls back the current sub-batch; replay cannot apply a
-mutation twice. Earlier private sub-batches remain private. Leases stay alive
-until actual completion, including canceled observers.
-
-A build applies each sub-batch as one key-ordered batch. An internal node
-partitions the batch by child interval and descends once into each touched
-child. The build copies and rebuilds each touched node once per sub-batch, not
-once per mutation. A leaf applies its part of the batch in one merge. Equal keys
-apply in input order, so the last mutation of a key decides its final state.
-Sizing uses incremental page shapes; it does not copy or revalidate existing
-entries. The build validates each new value once, before it changes a node. A
-byte split evaluates every boundary with prefix shapes in one pass (compare
-PostgreSQL `_bt_findsplitloc`).
-
-A verified page keeps its authenticated Arrow columns. Construction checks
-the digest, the IPC layout, the row count and strict key order. Read-only
-routing and lookup read single rows from the columns and validate the entry
-that they return. The builder materializes a page that it rewrites, once, with
-full page validation.
-
-The scheduler halves a sub-batch that exceeds its workspace. It keeps the
-verified pages that the smaller sub-batch still uses. After a successful
-sub-batch, the next length doubles, up to the configured maximum.
-
-The tree receives one pinned history/comparator. Private nodes have no pointers
-into mutable published state. A stable LocalRef identifies each reachable new
-page. The candidate returns a bounded dependency cursor in child-before-parent
-order. It excludes superseded private pages. Replaced PageRefs are deduplicated
-GC candidates only. The tree cannot advance I/Q/C, CAS CURRENT, install roots,
-reclaim WAL, delete packs, or release another owner's pins.
-
-The pack writer groups only the same directory, schema, role, level, and
-comparator. It orders new pages by level, children first, so each level fills
-packs up to the pack budget. It confirms child remote versions before freezing parent bytes.
-An unchanged child keeps its original PageRef. A failure leaves authority intact.
-A pack remains protected while any protected root references any page in it.
-
-## Separator convention
-
-bbolt stores one minimum key per child. Kivo stores complete lower bounds,
-with the first bound inherited from its parent interval. At the root it is
-null (negative infinity). Later lower bounds are child minima. The next lower
-bound is the previous child's exclusive upper bound. The final upper bound is
-inherited, or positive infinity at the root. For separators null, B, D, F,
-the four root intervals are `[-inf,B)`, `[B,D)`, `[D,F)`, `[F,+inf)`.
-Equality with B selects the second child. No shortened key prefixes are used.
-Changing the first live key need not shrink the inherited search interval.
-File cluster envelopes may overlap even though directory intervals do not.
-
-## Six adaptation responsibilities
-
-| Adaptation | Upstream basis | Kivo difference and owner |
-| --- | --- | --- |
-| Page loading | `childAt`, sibling access and cursor descent materialize local pages. | IR-P2-05 owns async path/sibling prefetch and bounded retry of a sub-batch. IR-P2-06 consumes verified pages only. |
-| Byte splits | `size`, `splitTwo`, `splitIndex` use native page sizes; few keys can bypass splitting. | IR-P2-01 owns IPC upper bounds; IR-P0-03 owns input representability. IR-P2-06 splits within hard caps, including maximal references and four-child pages. Never copy overflow-page or small-node bypass behavior. |
-| Merge then split | `rebalance` merges siblings; `spill` splits later. | IR-P2-06 charges temporary merged nodes, then enforces legal final pages and minimum children. A failed reservation preserves the input root. |
-| Fill targets | Bucket FillPercent guides split positions. | `common::config` owns ordinary/right-edge targets. IR-P2-06 proves right-edge append under the comparator. F3 chooses production values. |
-| Candidate outputs | `spill` writes children first and updates parents; `free` returns native pages. | IR-P2-06 returns LocalRefs and replaced candidates; IR-P2-07 freezes packs; publication and GC remain outside the tree. |
-| Reference tests | Node and randomized bucket tests. | IR-P2-06 rebuilds logical tests against an independent BTreeMap; IR-P2-07 verifies remote freeze ordering. P6 combines failures and old pins. |
-
-Fill targets use integer basis points in `1..=10000`. Both ordinary and
-right-edge targets must be explicit for a production history; right-edge must
-be at least ordinary. A correctness fixture may use 5000 and 9500. Those are
-not production defaults or measured optima. Target bytes use checked integer
-arithmetic and round down. Hard encoded/decoded caps and minimum two children
-always override the fill target. F3 records both targets and page/pack limits
-in the history. Reopen cannot silently substitute process defaults.
-
-## Upstream scenarios to rebuild
-
-| Upstream scenario | Kivo acceptance owner and additions |
+| Operation | Contract |
 | --- | --- |
-| `TestNode_put` | IR-P2-06: sorted insertion and replacement, independent BTreeMap oracle. |
-| `TestNode_read_LeafPage`, `TestNode_write_LeafPage` | IR-P2-01: IPC roundtrip and authenticated schema/page rejection, not native bytes. |
-| `TestNode_split`, `TestNode_split_SinglePage` | IR-P2-06: legal byte split, parent chain split, root growth, exact encoded bound. |
-| `TestNode_split_MinKeys` | IR-P0-03/IR-P2-06: reject unrepresentable keys; never preserve an oversized page because it has few entries. |
-| `TestBucket_Put_Repeat`, `TestBucket_Put_Multiple` | IR-P2-06: random insert/overwrite windows, retained roots and ordered iteration. |
-| `TestBucket_Delete_Quick`, `TestBucket_Delete_Large`, `TestBucket_Delete_NonExisting` | IR-P2-06: deletion, sibling merge/re-split, root collapse and absence. Deleting a PK removes its entry; persisted PK leaves hold no tombstones. |
+| Batch lookup | Preserve request association; return live or proven absent for each key. |
+| Prefix/export scan | Use one fixed comparator and generation; preserve order and propagate errors. |
+| Batch upsert | Build a private candidate from sorted final changes; publish no partial batch. |
+| Pin | Keep immutable shards, layers, file dictionary and leases alive for the view. |
+| Rewrite | Produce a private candidate and reuse unaffected shard identities; publication remains with its owner. |
 
-Every new root and failed build must leave old roots readable, including a cold
-fixture reopen. Every frozen page must satisfy actual bytes <= proved upper
-bound <= history cap. Every parent freezes after all child identities. Missing
-pages are errors, never absence. These future scenarios are not reported as
-already ported or passing. They do not replace Unknown, cancellation, recovery,
-or publication fault tests.
+Kivo resolves ordered batch winners before constructing final changes. Sorting
+PK changes does not change input mutation order or original operation results.
+A component map insertion is not proof of batch atomicity.
+
+## Immutable view and budgets
+
+A view holds a shard list, at most three L0 maps and at most one cumulative T
+map. Lookup checks newest L0 first, then T, then one routed shard. Tombstones
+in memory suppress old shard entries. A T rebuild merges old memory layers
+without changing an already published view.
+
+Each shard has at most 1,000,000 live entries. A rewrite processes one shard
+at a time. It merges changed entries with the old ordered iterator and omits
+tombstones. It splits oversized output into balanced shards. Two adjacent
+shards can merge only when both receive changes, one has fewer than 250,000
+entries and the combined result fits the shard limit. A shard without changes
+keeps its bytes and ObjectRef. Empty output removes that shard; adjacent routing
+ranges extend without rewriting an unchanged neighbor.
+
+The global `exact.memory_bytes` default is 512,000,000 B. Reservations include
+retained memory layers and rebuild work. The rebuild allowance uses the measured
+construction bound plus margin in `exact/layer.rs` and `exact/budget.rs`; it is not a proof based
+on the earlier `2 * T + L0` estimate. Pressure selects the largest T for rewrite.
+File-map pages use OS page cache and are outside that layer quota. The quota
+is not a process RSS limit. Local disk charges use `exact.local_bytes`.
+
+The owner admits CPU and blocking work before dispatch. Published maps never
+have overlapping readers and writers. An observer's cancellation cannot release
+buffers, files or permits still used by accepted work. File deletion failure
+retains the path and disk charge for retry.
+
+## Publication, recovery and lifecycle
+
+Every manifest generation confirms a PK delta, even for no PK changes or
+fixed-C compaction. A snapshot is a shard directory plus its referenced shards.
+After a rewrite, `covered_delta` retains the delta already included in that
+snapshot; recovery replays only later `deltas`. The current recovery-chain byte
+cap is 775,926,618 B. It excludes covered evidence and includes the snapshot
+and every replayed delta. Memory pressure can trigger an earlier rewrite.
+
+The publication owner freezes child references, confirms the manifest CAS,
+and then installs the coherent local generation. Upload failure leaves the
+old view authoritative. Unknown CAS outcomes retain the original publication
+identity and prepared state until resolved. Retrying does not create a new
+logical publication. Compaction relocation must be complete in remote PK
+artifacts before its manifest becomes authoritative.
+
+Recovery validates table/history, generation continuity, object identities,
+file-map layout and values. Normal restart reuses valid installed shards but
+still reads remote snapshot metadata and deltas. Volume loss additionally
+requires shard downloads. Q waits and write admission stays closed until full
+recovery and installation succeed. A local file is a recoverable representation,
+not the authority for an unpublished generation.
+
+Close releases owner references, retains installed shard files and installation
+metadata, and cleans unpublished temporary files. DROP retires local files.
+Old pinned views retain their immutable mappings and leases until release.
+Startup removes files absent from the installed record. Neither unlinking a
+file nor dropping a request proves that all mapped consumers have finished.
+
+## Upstream boundary and maintenance
+
+The dependency is bbtree 0.1.6 at revision
+`1c72bd27994ed0a38694b029618e80115e22644f`, licensed MIT OR Apache-2.0.
+Kivo uses completed immutable maps and `FileWriter::from_ascending`.
+It validates file bytes before `FileMap::open_unchecked`. The backing mmap must
+remain unchanged for every borrowed lookup. A version or layout change needs
+an explicit shard rewrite and compatibility decision.
+
+The variable-key slot and heap adaptation is local to
+[`variable.rs`](../src/engine/storage/analytics/exact/variable.rs) and
+[`heap.rs`](../src/engine/storage/analytics/exact/heap.rs).
+Those files record the upstream revision and safety obligations. The retained
+license is
+[`UPSTREAM-LICENSE.txt`](../src/engine/storage/analytics/exact/UPSTREAM-LICENSE.txt).
+Kivo's exact-directory maintainer owns these adaptations, their regression
+checks and compatibility review. This work does not fork or modify bbtree.
+
+## Retained Operation, Revision and GC trees
+
+These trees still use
+[`tree/`](../src/engine/storage/analytics/tree/mod.rs),
+[`pack/`](../src/engine/storage/analytics/pack.rs) and
+[`schema.rs`](../src/engine/storage/analytics/schema.rs).
+Their directory tags and IPC bindings are in persistence-format section 7.
+They are not PK lookup fallbacks and do not contain File or Selection leaves.
+
+The algorithm reference remains bbolt v1.4.3, revision
+`68e6b96e6b74ebc396ac1aa7186c92e616960bd1`, MIT license, Copyright 2013
+Ben Johnson. Kivo uses its algorithms and test scenarios as references; it does
+not use bbolt native page bytes, mmap ownership or freelist reclamation.
+The original reference record names `node.go`, `cursor.go`, `node_test.go`
+and `bucket_test.go`. Kivo's protocol-tree maintainer owns the implementation
+and checks applicable upstream fixes. No new source adaptation occurs here.
+
+The retained contract has these six parts:
+
+1. The async owner prefetches verified pages and reserves workspace. The
+   synchronous builder does not perform I/O. Missing pages request a bounded
+   retry; they do not mean absence.
+2. Splits obey actual IPC encoded/decoded caps, complete keys and bounded
+   references. There are no overflow pages or oversized-node exceptions.
+3. Temporary merge state is charged before construction. Final pages obey
+   minimum child counts and depth limits. Failure preserves the old root.
+4. History-bound fill targets guide splits. Hard bounds take precedence.
+   Reopen does not substitute process defaults.
+5. Private candidates expose child-before-parent dependencies. Confirmed child
+   pack identities precede parent encoding. Unchanged PageRefs retain their
+   packs; GC candidates alone do not authorize deletion.
+6. Logical-model, encoding-bound, publication and old-view tests protect
+   separate contracts. A tree model alone cannot prove Unknown resolution,
+   cancellation or recovery behavior.
+
+Internal separators are complete lower bounds. The first bound inherits the
+parent interval; null at the root means negative infinity. The next lower bound
+is the current child's exclusive upper bound. Equality routes to the next
+child. Internal pages have 2–128 children and at most 32 levels. A pack is
+retained while any protected root references any page in it.
+
+## Evidence boundary
+
+S3/S5 and IX-S6-01 task records contain executed correctness checks. This prose
+rewrite does not rerun them or establish new performance results. The S6
+checklist validates source/schema correspondence and document scope. It does
+not claim that all read-path or later crash/release acceptance is complete.

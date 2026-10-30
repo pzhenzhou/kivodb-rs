@@ -1,6 +1,6 @@
 # KivoDB 索引、Write Path 与 Read Path 重构设计
 
-状态：待实现的设计规格。本文不是当前实现清单，也不是性能测试报告。
+状态：写侧三类目录、checkpoint、恢复及 compaction 接线已实现（S6，2026-10-30）。查询 read path、候选执行和 DataFusion 接入仍为计划。本文不是性能测试报告。Operation、Revision 和 GC 按已批准例外保留 IPC 树与 pack。
 
 配套任务：[阶段与任务清单](index-read-write-tasks.md)。本文按用户要求保存在项目根目录，使用中文。现有 `docs/` 文件的英文规则保持不变。
 
@@ -17,7 +17,9 @@ KivoDB 是面向结构化记录和事件分析的嵌入式数据库。持久化�
 
 本次确认的决定如下。
 
-任务拆分遵循以下边界：write path 规划完整代码重构；read path 只重构设计并修改设计文档；write path 依赖的 read path 接口只规划抽象和代码骨架，不展开详细读取逻辑。
+当前分阶段重构以 `tmp/index-review/index-refactor-tasks.md` 为执行清单。S3 和 S5 已完成三类写侧目录。S6 已删除 Primary、File、Selection 树、resident base 和 posting 路径。候选算法、访问单位和读取单元成本仍属于 read path 待办。D05.2.1 只保留 Operation、Revision 和 GC 的 IPC 树合同。
+
+任务拆分遵循以下边界：write path 包含实现与验证；read path 只保留设计。下表规定责任范围，不替代本文件的实现状态行。IX-S5-05 的真实 PK reader 属于写侧交付。
 
 | 任务类别 | 后续交付范围 | 不得混入的工作 |
 | --- | --- | --- |
@@ -27,7 +29,7 @@ KivoDB 是面向结构化记录和事件分析的嵌入式数据库。持久化�
 
 后文描述完整目标架构，不能将其中的“必须”或“首轮”自动解释为本轮编码范围。D06 的读取与缓存、D11 的查询执行及 D13 的查询资源条款属于 R；校验描述符、统计、Bloom 等写出逻辑属于 W。接口归属见 D14，阶段任务见配套清单。
 
-**依赖的完成边界：** Q 查旧 PK、目录路径更新、冷恢复和 compaction 输入可能需要尚未实现的 reader。W 实现其自身算法和状态机，通过 B 接口注入输入；测试使用受控 fixture 或 fake，不能据此声称生产远端读取已经可用。骨架被调用时明确返回 Unsupported 或依赖未就绪错误，不能返回空数据、absent、成功 EOF，也不能据此推进 Q/C、发布 manifest 或授权回收。需要真实 reader 的端到端验证留待后续 read path 实现；W 代码验收与整体可运行性分别记录。
+**依赖的完成边界：** 当前写侧已经接入精确目录、zonemap、恢复和 compaction。IX-S5-05 的真实 PK reader 已通过真实 S3 fixture 验收，读取成本见 D05.3。查询 reader 仍待实现。未注入依赖的 `Unavailable*` 组合明确返回错误，不能返回空数据、absent 或成功 EOF，也不能据此推进 Q/C 或授权回收。测试 fake 不证明生产读取能力。
 
 | 决定 | 具体含义 |
 | --- | --- |
@@ -46,7 +48,7 @@ KivoDB 是面向结构化记录和事件分析的嵌入式数据库。持久化�
 | 现有设计假设 | 本设计决定 |
 | --- | --- |
 | Q 必须包含全部 named ordered roots 和字段 postings | Q 必须包含完整可见关系；首轮没有可延迟补建的二级索引 |
-| base 数据和 PK 映射完整驻留 | 只保留有界根和缓存；数据、目录页和原结果按需读取 |
+| base 数据和 PK 映射完整驻留 | zonemap 元数据常驻；PK 使用本地 mmap 分片和有界内存层；数据与原结果按需读取 |
 | 增量 checkpoint 追加多个 version runs，查询选择 winner | 持久化精确 PK 目录；Q 后台准备位置屏蔽，扫描不做版本合并 |
 | 保留 v1 并提供转换 | 使用独立新格式，不保留兼容路径 |
 | partition/sort 声明直接决定全部物理索引 | 逻辑声明与物理布局分离，不自动派生字段 postings |
@@ -58,29 +60,26 @@ KivoDB 是面向结构化记录和事件分析的嵌入式数据库。持久化�
 
 当前代码提供以下事实。
 
-- [IndexSnapshot](src/engine/index/snapshot.rs) 维护 Tail PK locator、ordered roots 和组成字段的 postings。
-- [PostingPage](src/engine/index/postings.rs) 内部固定使用 Roaring，每个页面最多覆盖 65,536 行。
-- [checkpoint physical encoding](src/engine/checkpoint/physical.rs) 在数组、区间和 portable Roaring 中选择较小的落盘表示；读取数组和区间时又重建 Roaring。
-- [BaseState](src/engine/checkpoint/resident.rs) 保存完整数据批次和 PK 映射；恢复会解码历史数据并重建映射。
-- [VortexCodec](src/engine/storage/vortex_file.rs) 提供完整文件恢复，关闭了文件级统计；这不等于 Vortex 的所有布局统计都被关闭。
-- [S3 adapter](src/object_store/s3.rs) 当前整对象读取并校验 SHA-256。
-- [配置](src/common/config/kivo_config.rs) 当前拒绝 `base_bloom=true`。Bloom 尚未实现。
-- [Cargo.toml](Cargo.toml) 当前锁定 Vortex 0.88.0、Arrow 59.3.0，没有 DataFusion 依赖。
+- [IndexSnapshot](src/engine/index/snapshot.rs) 保存 Tail PK locator、live selections 和 base overlay。旧 ordered roots 和字段 postings 已删除。
+- [zonemap](src/engine/storage/analytics/zonemap/mod.rs) 保存文件元数据、带类型统计和独立 deletions 表。
+- [exact](src/engine/storage/analytics/exact/mod.rs) 使用本地 bbtree 分片、L0/T 内存层及远端 snapshot/delta。
+- [checkpoint freeze](src/engine/checkpoint/analytics/runtime/freeze.rs) 发布新对象图。旧 resident base 和 physical posting writer 已删除。
+- [真实 PK reader](src/engine/storage/pk_columns.rs) 下载完整 flat segment 后投影 PK 与系统列。该 reader 不提供远端按列读取。
+- [S3 adapter](src/object_store/s3.rs) 提供整对象读取与校验。查询 Range reader 仍是计划。
+- [metadata writer](src/engine/checkpoint/analytics/metadata.rs) 写出按表 opt-in Bloom。默认 `bloom_keys` 为空；旧 `base_bloom` 开关不能启用该能力。
+- [Cargo.toml](Cargo.toml) 锁定 Vortex 0.88.0、Arrow 59.3.0 和 bbtree revision。项目没有 DataFusion 依赖。
 
-| 结构或策略 | 决定 | 原因与替代方式 |
+| 结构或策略 | 当前决定 | 替代方式或边界 |
 | --- | --- | --- |
-| Tail PK `imbl::OrdMap` | 保留 | 不可变快照共享、typed PK 精确查找仍适合此职责 |
-| base 全量 `BTreeMap<PK, FileRow>` | 移除 | 改为持久化分页 PK 目录，不随总行数占用常驻内存 |
-| resident Arrow base | 移除 | 改为 pinned 文件引用、Vortex 批量扫描和有界缓存 |
-| 自动 named/timeline ordered roots | 首轮移除 | 用聚簇文件与稀疏边界裁剪；全局排序交给 DataFusion |
-| 自动字段字典和 postings | 首轮移除 | 建立和维护成本不能默认由所有写入承担 |
-| 全 checkpoint 字典编号 | 移除 | Vortex 编码字典属于文件布局；不引入跨文件倒排字典 |
-| Roaring 依赖 | 保留 | 用于位置集合编码和集合计算，不负责版本判定或 tuple 排序 |
-| 统一转换到 Roaring | 移除 | 区间、位置数组和执行器选择集应能直接消费 |
-| 内存有序树直接序列化 | 不采用 | 持久化格式使用独立页面和逻辑条目，禁止存指针或库内部布局 |
-| 全局 Bloom 开关 | 替换 | 按表、按完整 key 显式启用，默认关闭 |
+| Tail PK `imbl::OrdMap` | 保留 | 不可变快照共享、typed PK 精确查找 |
+| base 全量 `BTreeMap<PK, FileRow>` | 已移除 | bbtree 本地分片和有界 L0/T |
+| resident Arrow base | 已移除 | 固定文件引用；查询扫描仍待实现 |
+| 自动 ordered roots、字段 postings、跨文件倒排字典 | 已移除 | 聚簇元数据、统计、显式 Bloom；查询执行仍待实现 |
+| Kivo 直接 Roaring 依赖 | 已移除 | 删除集合使用区间、位置数组和定长位图；Vortex 的间接依赖按批准例外保留 |
+| PK 持久化 | 已实现 | bbtree 定义的 file map 字节；内存指针不能进入持久化对象 |
+| 协议和 GC 树 | 保留最小子集 | Operation、Revision、GC 继续使用 IPC page/pack |
 
-Roaring 本身没有因 S3 失去适用性。首轮移除的是字段倒排策略。Roaring 仍可表示删除位置和稀疏成员。Bloom 只能提供保守排除，不能替代 PK 目录或精确可见性。B+tree 只服务于有序目录，不扩展为新的通用数据库引擎。
+删除集合的每页最多覆盖 65,536 个位置。Bitmap payload 固定为 8,192 字节。运行时整文件删除集合使用排序且无重复的 `Vec<u64>`。Bloom 只提供保守排除，不能替代 PK 目录或精确可见性。
 
 <a id="d03"></a>
 ## D03 责任、权威与不变量
@@ -120,7 +119,7 @@ flowchart LR
     W --> I[Publish I]
     I --> A[Complete Put]
     I --> QW[Background Q preparation]
-    K[Persistent PK pages] --> QW
+    K[Local exact PK shards and layers] --> QW
     QW --> Q[Publish immutable ReadView]
     Q --> S[Snapshot scan]
     Q --> F[Incremental flush]
@@ -136,6 +135,17 @@ flowchart LR
 ### D04.1 逻辑声明和物理声明
 
 保留现有 `keys`、`primary_key`、`partition_key` 和 `sort_key` 的类型与标识约束。移除物理索引不放宽 Put 的字段、NULL 和 key 类型校验。声明的非前缀条件仍可通过扫描完整执行，但不再承诺专用 postings。
+
+本设计区分四个键概念。主键（PK）确定记录身份。访问键表示声明的定位能力，不等同于记录身份或物理排序。
+
+| 概念 | 合同 |
+| --- | --- |
+| `partition_key` | 用户声明的逻辑分区字段，必须是 PK 的子集；声明本身不要求独立目录或文件。 |
+| PK | 记录身份和 upsert 对象。物理编码顺序为 partition 字段、属于 PK 的 sort 字段、其余 PK 字段，按稳定字段路径去重。 |
+| 聚簇键 | `cluster_by` 指定的数据文件排序字段。默认顺序为 sort、partition、PK，去重后补齐完整 PK。该默认值不代表所有分析场景的最佳布局。 |
+| 访问键 | 首轮专用访问键为 PK 和聚簇前缀。其他声明 key 不自动生成精确索引，只能使用适用的统计、显式 Bloom 和后续扫描能力；这些 key 不在首轮专用访问键覆盖范围内。 |
+
+本节只定义键的含义和写出要求。访问键的候选组合和查询执行算法属于 read path 待办。
 
 新增表级 `PhysicalLayoutSpec`，仅由 Catalog 编译为稳定字段路径：
 
@@ -165,7 +175,7 @@ Dynamic 保留 unshredded Variant 和原 Arrow extension metadata。不得将其
 
 构建 owner 在创建临时文件前预留空间，在接受上传前取得缓冲许可。冻结文件以固定 length/digest 重开并校验，任何内容变化都失败。取消观察不删除实际编码、哈希或上传仍使用的文件。失败重切分先等待旧 I/O 结束；输出重新分配 FileID，旧 ordinal 不复用。重试仍使用原 key、字节和条件；未知输出身份按 D09.2 解析。临时文件及许可在实际工作结束且不再承担重试/恢复责任后释放。单个超限值不通过无限重切分处理。
 
-文件目录保存 `FileState = (DataFileRef, deleted_selection)`。`DataFileRef` 固定文件身份、大小、行数、schema/layout、聚簇最小最大 tuple、列统计引用、聚簇稀疏边界引用、可选 Bloom 和校验描述符引用。它不含删除集合，也不含 manifest generation。`FileState` 的删除集合属于固定 manifest 的 C；只有数据重写才分配新 FileID。
+`FileState = (DataFileRef, deleted_selection)` 是同一 manifest 下的数据描述与删除集合的逻辑组合，不要求两者存入同一目录行。`DataFileRef` 固定文件身份、大小、行数、schema/layout、聚簇范围、稀疏边界、可选 Bloom 和校验描述符。D05.2 的 zonemap 分片保存文件字段及带类型的列统计；独立 `deletions` 表保存删除集合引用。删除集合属于固定 manifest 的 C。只有数据重写才分配新 FileID。
 
 首轮对可排序标量列保存保守 min/max、null count 和物理 row count。Float64、Dynamic、复杂容器的 min/max 暂不用于排除。统计缺失意味着不能据此裁剪。删除行仍在物理统计内，因此统计可以过宽，但不能把物理 count/min/max 直接当成可见关系的精确聚合结果。
 
@@ -176,93 +186,91 @@ Dynamic 保留 unshredded Variant 和原 Arrow extension metadata。不得将其
 <a id="d05"></a>
 ## D05 新对象图与持久化目录
 
+本节定义三类目录。**zonemap 分片**是按聚簇最小值排序的文件元数据数组。**`deletions` 表**按 FileID 关联累计删除集合。**精确目录**把完整 typed PK 解析为唯一 live 文件位置，或证明该 PK 不存在。分片包络是分片内所有文件聚簇范围的保守并集边界。`pk_covered` 表示同一发布版本的精确目录是否完整覆盖某文件。
+
 ```mermaid
 flowchart TD
     C[Table CURRENT] --> R[Complete manifest root]
-    R --> F[File directory]
-    R --> P[Exact PK directory]
+    R --> Z[Zonemap index and shards]
+    R --> V[Deletions table]
+    R --> P[Exact directory recovery references]
     R --> O[Operation directory]
     R --> H[Revision and schema coverage]
-    F --> D[Vortex data]
-    F --> V[Delete selections]
-    F --> S[Statistics and sparse boundaries]
-    F --> B[Optional file Bloom]
-    F --> K[Integrity descriptors]
-    O --> E[Original result segments]
-    H --> E
+    Z --> D[Vortex data]
+    Z --> S[Sparse boundaries and optional Bloom]
+    Z --> K[Integrity descriptors]
+    V --> E[Per-file delete selections]
+    O --> X[Original result segments]
+    H --> X
 ```
+
+Operation 和 Revision 是协议目录。它们与 GC 继续使用 IPC 树和 pack。该例外不适用于 PK、文件元数据或删除集合。
 
 ### D05.1 格式与身份
 
-新 manifest 使用独立 discriminator，例如 `kivodb.manifest/analytics-1`。对象使用独立 `rust-analytics-1` 前缀和不可复用的对象 key。启动先检查 Catalog、table CURRENT 和本地 store 格式，再打开任何数据解码器。不兼容目录返回 Unsupported；不自动重新初始化，不替换现有权威。
+当前 manifest 使用 discriminator `kivodb.manifest/analytics-1`。对象使用独立 `rust-analytics-1` 前缀和不可复用的对象 key。启动先检查 Catalog、table CURRENT 和本地 store 格式，再打开任何数据解码器。不兼容目录返回 Unsupported；不自动重新初始化，不替换现有权威。
 
 manifest 是完整快照根，不是需要重放历代 manifest 的 delta。根记录 table/history、generation、C、schema 引用、各目录根和总计数。generation 与 C 独立，允许相同 C 下多次 compaction 发布。
 
-每个对象引用具有 key、opaque version、length、SHA-256、对象种类和格式版本。目录引用额外包含已编码/解码大小上限及计数。描述符不能将某个旧文件的 ordinal 重新解释成新文件位置。
+每个对象引用具有 key、opaque version、length、SHA-256、对象种类和格式版本。保留的协议树 PageRef 额外包含页范围、解码大小上限及计数。zonemap 和 PK 对象使用各自 schema，不套用 PageRef。描述符不能将某个旧文件的 ordinal 重新解释成新文件位置。
 
-### D05.2 页面和查找
+### D05.2 三类目录的存储、更新与权威
 
-PK、文件、operation、revision 和 selection 目录使用独立的不可变 COW B+tree 页面。页编码只采用 Arrow IPC，不序列化 `BTreeMap` 或 `OrdMap` 的内部结构，也不保留 JSON 页候选。每页是一个 RecordBatch；叶页使用有序 Binary key 和 typed value 列，PK value 包含 stamp 和位置。内部页使用 Binary separator 和 child `(pack, offset, length, digest)`，同时保留子树摘要。树算法以 bbolt 为主要算法与边界参考，不逐行移植其代码；redb 只作为 Rust 写法参考，不借用其 separator、分裂或合并边界规则。核心抽象、模块结构、所有权和编码风格按 Kivo 的合同设计。Arrow IPC 只负责冻结页的编码；发布、可见性和资源协议仍由 Kivo 负责。具体适配边界见 D05.2.1。
+| 目录 | 表示与更新 | 权威与生命周期 |
+| --- | --- | --- |
+| zonemap | 内存 Arrow array，S3 单批 IPC。分片行按 `(cluster_min, file_id)` 排序，含带类型统计、sparse、可空 `bloom_<KeyID>` 和 `pk_covered`。 | manifest 固定 index 与分片。旧视图保留旧数组和对象引用。 |
+| `deletions` | 按 FileID 排序的完整 IPC 表。每行保存 row_count、cardinality、mode 和可空 selection 引用。Flat 指向一个完整单文件删除对象。 | 删除状态属于同一 manifest。它不是需要重放的历史删除链。 |
+| 精确目录 | 本地 bbtree 不可变 mmap 分片，加最多三个 L0 和一个累计 T。S3 保存 PK 分片目录、分片和每 generation 的 delta。 | S3 已发布状态是恢复权威。本地版本固定 history、generation 和 C。 |
 
-pack 是不可变 Arrow IPC file。同一 pack 的 batches 必须使用相同 schema；按目录种类、页角色、level 和 comparator 分组，叶页与内部页不混装。父子页不放在同一 pack，避免父引用依赖自身 pack 的 digest/version。变更只生成含变化页和祖先的新 pack，未变页面保留旧 PageRef，不因 pack 内一页更新而重写整份旧 pack。PageRef 固定完整 pack ObjectRef、页 byte range、页 SHA-256、schema identity 和计数；范围包括 IPC message metadata、body 及 padding。受认证的有界 footer 提供 schema 和 block 位置，不能把单独 RecordBatch 当作自描述文件，也不能为点查读取整个 pack。精确合同见 [格式规范](docs/index-persistence-format.md)。
+zonemap 默认每片最多 4,096 行。分片更新可以切分和合并。未变化分片复用 ObjectRef。仅改变删除成员时，构建器不修改对应 zonemap 行。加载器建立一项对应一个 FileID 的 `HashMap<FileID, FilePosition>`。包络保存分片的最小 cluster_min 和最大 cluster_max；文件范围重叠时，范围筛选必须保留所有重叠文件。
 
-JSON 只允许用于 CURRENT、manifest root、schema 定义和对象描述符等控制元数据；数据及索引内容不得用 JSON 或 hex/字符串包装的 JSON。业务数据使用 Vortex；删除集合 payload 和原操作结果使用二进制编码，不能因被称为 control object 而保留 JSON。构建器冻结实际编码字节后再计算摘要，不依赖重新序列化得到同一身份。带后端 version 的父引用只能在子 pack 身份确定后冻结，见 D09.2。
+PK 分片最多 1,000,000 条。查找先查由新到旧的 L0，再查 T，最后查一个候选分片。内存层 tombstone 屏蔽旧分片位置；分片只含 live 条目。T 重建与分片重写构建私有新版本。旧 ReadView 保留旧版本。分片重写只改收到条目的分片；相邻小分片只有同时收到更新且满足合并规则时才合并。重写并行度为 1。
 
-正确性原型使用编码页上限 256 KiB、解码预算上限 1 MiB；生产页字节上限由 F3 在最终格式冻结前确定。页字节上限、普通/右边界 fillPercent 和 pack 上限记录到每个 history，启用后不静默改变。内部 fanout 上限 128，深度上限 32。pack 总字节、页数、footer 和上传缓冲另有上限，不能用单页上限代替。批量更新先按键排序，按访问路径分组；只复制变化页面和祖先。页分裂后再确定父 separator。首轮不支持 overflow key。有效 key 上限从叶条目及四 child 内部页的最坏编码/解码开销共同推导，包含 Arrow offsets、validity、IPC metadata/padding、PK 页内文件 key 表、separator 和完整 pack 引用。至少一个叶条目和四个 child 必须能装入，否则拒绝配置或输入；这同时保证双 child 根和分裂后至少双 child 的内部页可表示，不能仅保证单个叶条目能装入。默认 1 MiB KeyCodec 上限不能原样沿用到新格式。
+`exact.memory_bytes` 默认 512,000,000 B，全局共享。账本包括保留的内存层和构建预留；T 重建预留按已测构建峰值加余量计算，不使用旧方案的 `2 × T + L0` 公式作为证明。内存压力选择 T 最大的表请求重写。mmap 页属于 OS page cache，不计入该内存层额度。`exact.local_bytes` 默认 8 GiB；删除失败的文件继续占用磁盘账本。完整资源口径见 [资源设计](kivodb-resource-management.md)。
 
-hex 会使 key 本身的表示字节翻倍，但不能据此断言整个页容量减半或每次更新写块数翻倍。实际收益取决于 value 大小、页填充率、fanout、更新分布和 pack 开销；随机批量更新需要测量不同叶页数、祖先复制及实际上传字节。Arrow IPC 移除了 JSON/hex 解析路径，CPU 和容量收益仍须用实际页样本验证。
+每次 manifest 发布产生一个 PK delta run，包括 C 不变的 compaction 和没有 PK 变化的发布。delta 固定 table/history、parent generation、generation 和 checkpoint。无变化时写零行批次。恢复拒绝 generation 缺口、错 history 和冲突重复。
 
-每个 PK、完整 cluster tuple（含 PK tie-break）、目录键、结果和 schema 记录都受前台可表示性校验约束，见 D08.1。目录增长引起的总容量或深度耗尽仍是显式资源错误。单值本来无法编码与总容量耗尽必须区分，不能把前者留到 Put 成功之后发现。
+PK snapshot 是分片目录及其引用的全部分片。分片目录先存分片行，再存稳定文件编号字典。分片 value 是 32 字节的 stamp、文件编号、ordinal 和标记。分片重写完成后，manifest 的 `pk.snapshot` 和 `snapshot_generation` 指向新 snapshot，`deltas` 清空。本 generation 的 delta 保存在 `covered_delta`，作为已被 snapshot 覆盖的发布证据，恢复不重放它。其他发布追加 `deltas`。
 
-PK/operation 使用精确键查找。内部 separator 定义无重叠的半开区间，末区间允许无上界。文件目录按 `(cluster_min, FileID)` 排序；同一层的数据文件范围可以重叠。内部页保存子树聚簇范围包络，不能假设每个 key 只命中一个文件。其他列统计在文件描述符阶段使用，首轮不额外建立多维目录。
+当前恢复链字节上限为 775,926,618 B，代码常量为 `exact::persist::RECOVERY_BYTES`。恢复链大小等于 snapshot 分片目录、全部分片和之后全部 delta 的字节和，不含不重放的 `covered_delta`。发布器在下一个 delta 会超限时先重写分片；内存压力可以更早触发。发布器再次检查重写后的总量；单独 snapshot 超限时返回资源错误。系统没有固定 generation 数上限。
 
-读取检查页身份、种类、history、排序、child range、计数、大小、重复引用和深度。I/O 失败、缺页或解码失败不是 negative lookup。恢复可以有界遍历权威元数据，不能声称启动必然为常数时间。
+该上限来自 IX-S0-01(b) 的 B10 修订。原验收阈值为 1 GiB 和 60 s。本地 SeaweedFS 单次 10M fixture 测得 517,284,412 B 和 5.359 s；后续预算按 1.5 倍修订为 775,926,618 B 和 8.039 s。时间值只用于同类 fixture，不是生产超时或真实 S3 保证。决定和日志见 `tmp/index-review/ix-s0-01-decisions.md`。本任务没有重测。
 
-#### D05.2.1 bbolt 树算法的六处适配
+正常重启校验本地安装记录与远端权威，读取 snapshot 元数据和 delta，复用有效本地分片；分片 GET 为零不表示全部 S3 GET 为零。卷丢失时恢复器下载分片并重建内存层。整个索引恢复期间 Q 等待，写入准入关闭。恢复器完成校验和安装后才能开放准入。
 
-参考 [bbolt 的节点算法](https://github.com/etcd-io/bbolt/blob/main/node.go)，采用一致的查找、子节点最小 key、分裂、合并及根增长/收缩约定。内部 separator 与本格式的半开 child interval 按同一约定映射。修改中的节点是私有逻辑节点，不要求每次 mutation 后都生成 RecordBatch。以下是目标实现合同，不表示实现或测试已经完成。
+Close 释放 owner 持有的内存层与 mmap，保留已安装分片及安装记录，并清理未发布临时文件。DROP 退休本地分片；旧视图仍持有的映射和 lease 继续有效。启动清理未被安装记录引用的遗留文件。索引恢复不扩大 WAL 对永久卷丢失的 durability 承诺。
 
-这是基于 Kivo 的设计借鉴，不是 bbolt 源码移植项目。核心抽象从 pinned root、已验证页、私有构建状态、资源 lease 和候选输出的职责出发；不照搬 bbolt 的 `Bucket/Tx/node` 对象关系、parent 指针、mmap 生命周期或 freelist。只在实际消费边界定义必要接口，不为兼容上游类型建立转发层或通用树框架。实现遵守本仓库 Rust 风格：明确 ownership、私有可变状态、窄可见性、RAII 和 typed errors；不机械翻译 Go 的指针组织或 panic 路径。redb 的写法也须服从这些约束。
+三类目录使用的格式标识、字段顺序和可空性见 [格式规范](docs/index-persistence-format.md)。JSON 仅保存控制描述符，不保存 PK、删除成员或统计值。发布器先确认子对象身份，再冻结父对象。Unknown 解析和保护 registry 遵守 D09。
 
-**1. 页加载与同步树算法分离。** Kivo 不沿用本地 mmap 页同步物化的调用方式。异步预取阶段固定输入 root、history 和 comparator，拿已排序的 key 批次从 root 开始，按层合并重复路径并批量读取、验证页面。读集合不仅覆盖命中叶页和祖先，还须覆盖删除、合并和 rebalance 所需的兄弟页。每次 CPU 调用前，所需页面及其 lease 必须已经就绪。
+#### D05.2.1 保留的协议与 GC 树
 
-预取集合受解码页、私有节点和 scratch 预算限制。大批次按访问路径划分为有界子批次，逐步构建同一个私有候选根，不发布中间根，也不要求整个 checkpoint 的涉及页同时常驻。先取得 CPU/工作集额度，再在 `spawn_blocking` 中执行同步树算法；算法内部没有 `await`，不得通过 `block_on` 或同步网络请求补页。若发现遗漏的依赖页，本次 CPU 调用返回明确的补页需求，调度器在异步阶段扩展读集合后重做当前子批次；不把缺页当 absent，不修改已发布根，也不在重做时重复应用 mutation。实际任务结束前不能释放其页面和预算。
+Operation、Revision 和 GC 继续使用 `storage/analytics/tree/`、`pack.rs` 和共享 page codec。这是 S6 已批准的保留子集。Primary、File 和 Selection 树已退役；系统不把它们当作 fallback。
 
-**2. 分裂以 IPC 编码字节上限为准。** 将 bbolt 的 `size()` 和相关容量判断替换为可证明的 IPC 字节上界。上界覆盖 key/value 数据、offsets、validity、对齐填充、IPC metadata、PK 页内文件 key 表、separator 和有界子引用。尚未得到的 opaque version 等引用字段按格式最大值计入，不能用临时 LocalRef 的短表示估算最终父页。页内不启用 IPC 压缩；一个树页只能编码为一个有界 RecordBatch，不能用多个页面或 overflow 链容纳超大节点。
+协议树的同步算法只消费已验证页。异步 owner 负责预取、额度和实际工作完成责任。构建器按有序批次复制受影响节点，失败不改变已发布根。IPC 字节上限、完整 separator、至少两个 child、四 child 可表示性和深度上限继续约束这些树。算法返回私有候选及子对象在前的依赖顺序；发布 owner 确认子 pack 身份后才编码父页。旧 PageRef 继续保护整个 pack。
 
-`fillPercent` 是目标填充比例，不能覆盖硬上限、最小 child 数或可表示性约束。先按上界选取合法分裂点，再编码验证。测试必须对实际冻结后的字节断言 `encoded_bytes <= ipc_size_upper_bound <= page_encoded_limit`，并覆盖最长 key、最大引用、页内去重表及对齐边界。实际编码突破上界属于预算模型缺陷，必须阻止该候选发布，不能静默扩大页面。
+bbolt v1.4.3、revision `68e6b96e6b74ebc396ac1aa7186c92e616960bd1` 是保留树的算法参考，不是 bbtree 的格式依据。Kivo 维护自己的协议树实现。PK 的 ownership、故障语义及协议树例外见 [精确目录合同](docs/index-tree-contract.md)。
 
-**3. 合并后必须能重新分裂到上限以内。** 保留 bbolt 在私有节点中先合并、再由 spill 阶段分裂的约定。合并后的临时逻辑节点可以大于单页编码上限，但必须计入 workspace；不能作为持久页写出。分裂需要同时满足字节上限和每个输出节点的最低条目/child 数。D05.2 的单条及四 child 可表示性约束是此前提，不照搬允许超大节点占多物理页的行为。
+### D05.3 与存储无关的精确目录合同
 
-验收覆盖兄弟合并后重新分裂、变长 key、父节点连锁分裂、根增长和单 child 根收缩。每个最终输出页都满足上述编码上界断言，条目不丢失、不重复，child interval 连续且有序。临时合并所需预算不足时保持旧根，不得输出部分变更。
+精确目录使用 D04.1 定义的完整 PK 编码。字段顺序、类型和 codec 共同组成 comparator identity，并随 history 固定。点查、前缀扫描、删除、后台 Q 批量解析和恢复使用同一映射。字段重命名不改变稳定 FieldID；不能把不同 comparator 的条目混入同一版本。
 
-**4. 按写入方式配置填充比例。** 对按该目录 comparator 确认的右边界追加，采用接近满页的填充目标，避免持续追加留下大量半满页。随机插入、旧 key 覆盖和非右边界写入使用分别评估的普通目标；不能因为业务数据含时间字段，就假定所有 PK、operation 或其他目录都有时间局部性。
+逻辑 live 条目为 `(typed PK, VersionStamp, FileRow)`，其中 `FileRow = (FileID, ordinal)`。每个固定版本内，每个 PK 最多有一个 live 位置。FileID 通过 D05.2 的内存映射解析为当前生成的文件元数据，分片中的文件编号通过 snapshot 的稳定文件字典解析，不再使用原型叶页的文件 key 表。解析结果必须验证文件成员、ordinal 范围和同一 C 的删除集合。旧快照不能使用新 generation 的删除状态。
 
-普通与右边界 `fillPercent` 的类型、校验、默认值及派生限制统一进入 `common::config`，具体数值由 F3 的顺序追加、随机写和热点覆盖实验确定。记录页填充率、分裂次数、上传字节及内存峰值；右边界策略改变不能影响键顺序、旧快照或硬页上限。
+写侧消费者定义行为 trait，composition 注入实现。以下是行为要求，不固定 Rust 方法名或磁盘格式；组件已确定为 bbtree 分片 file map。
 
-**5. 输出候选根、新页列表和被替换页列表。** 树构建输出三部分：私有候选根；按 spill 先子后父排序的新页列表；相对输入树被替换或移除的旧 PageRef 列表。新页列表包含稳定 LocalRef、level、依赖引用和待冻结的逻辑页描述。它是上传依赖顺序，不承诺所有父页在本地树算法结束时已有最终编码字节。
+| 操作 | 输入与输出 | 合同 |
+| --- | --- | --- |
+| 点查与批量点查 | 固定版本、完整 typed PK → live 或已证明的 absent | 保留请求关联；Tail locator 优先；错误、未覆盖及未恢复状态都不是 absent。 |
+| 前缀扫描 | 固定版本、typed PK 前缀与输出预算 → 有序位置流 | 只按同一 comparator 的前缀解释；完整输出范围；I/O 或解码错误不能成为成功 EOF。此处不实现查询候选算法。 |
+| 批量 upsert | 私有候选版本、按 PK 有序的最终变化 → 候选版本 | checkpoint 和 compaction 均按最终变化接受逻辑批次。Kivo 先按原 mutation 顺序选 winner，再排序构建目录。构建失败不发布部分批次。P3 覆盖批次中途失败、CAS 前失败、Unknown 和旧视图释放；Unknown 先按原发布身份解析，不能让旧视图看到候选位置。 |
+| 版本 pin | ReadView 的 history、generation、覆盖 C → 固定目录版本 | 新版本发布后旧 pin 仍返回旧位置；最后一个 pin 释放前不得回收对应状态。组件没有原生版本能力时，适配层必须证明该合同。 |
+| 导出 | 固定覆盖点与版本 → 完整有序条目流及覆盖描述 | 输出受字节预算约束，失败明确传播。导出只描述已固定状态；它不能代替 Kivo 的 manifest 发布。 |
 
-上传器按该顺序将兼容页组成 pack。旧 PageRef 原样复用；新子 pack 上传确认完整 RemoteIdentity 后，才替换父描述中的 LocalRef 并冻结父页。无依赖的页面可并发，但不能倒置依赖边。多子批次产生后又被替换的私有中间页不进入最终可达新页集合；列表去重并允许分页暂存，不能形成无界内存数组。
+目录实现必须支持条目总量大于内存容量。Kivo 按 D05.2 分别核算内存层、构建工作区、本地磁盘和元数据。旧视图保留其 lease。OS page cache 不属于内存层 quota，因此该 quota 不是进程 RSS 上限。配置与容量错误归 `common::config` 和 Kivo 的资源合同。
 
-被替换页列表只是 GC 候选，不授权立即删除。旧 ReadView、其他根、未决发布及实际 I/O 的 pin 仍可能保护这些页面；一个页面失去引用也不意味着整个 pack 可删除。回收仍走 D09 的权威安装与统一 GC 协议，不能移植 bbolt freelist 的即时页复用。候选构建失败不改变当前权威根。
+delete winner 从新版本的 live 映射中删除该 PK，并把旧行加入累计删除集合。用于恢复的 delta 和内存 L0/T 保留删除标记。在线查找只按固定视图检查这些有界层，不读取远端 delta 历史。Tail locator 仍保存自己的 tombstone。
 
-**6. 固定参考出处并重建适用测试。** 实现前登记所参考 bbolt 的完整 commit SHA、来源路径、MIT 许可证信息、算法与 Kivo 合同的差异清单和 Kivo 模块维护负责人。不得仅记录浮动 `main` 链接。记录借鉴的设计依据，不要求与上游文件、函数或对象结构一一对应；只有实际复用源码片段时才另行标明复用范围并保留所需版权及许可声明。后续上游修复需按参考关系和差异清单判断是否适用。redb 的写法参考另记出处，不混入另一套树边界规则。
-
-借鉴 bbolt 节点测试和随机操作测试的场景，在 Kivo 接口上重建 Rust 测试，以 `BTreeMap` 作为独立逻辑结果模型，比较插入、覆盖、删除、点查和有序范围遍历。物理布局不以 bbolt 字节或页面编号为 golden。增加三类持续断言：新根构建及失败均不改变旧根的内容和可读性；每个冻结页都满足 IPC 字节上界；新页依赖始终先子后父，父字节只在子身份确认后冻结。旧根验证包含保留快照和冷重新读取，不能只检查 root 指针未变。树测试不能代替 Kivo 的 publication、Unknown、恢复及资源故障测试。
-
-### D05.3 精确 PK 叶条目
-
-PK 目录物理 key 固定为 `dedup(partition 字段, 属于 PK 的 sort 字段, PK 其余字段)`。每组保持其声明顺序，按稳定 FieldID path 去重。partition 必须是 PK 的子集；非 PK 的 sort 字段不进入目录 key。每个 PK 字段恰好出现一次，只重排完整 typed PK，不改变逻辑 PK 身份、唯一性或 WAL 中的原 mutation。点查、删除、Q lookup 和恢复都通过同一个 layout 映射编码。
-
-字段顺序、类型和 codec 纳入 comparator identity，并随 history 固定。字段重命名不改变 FieldID 映射；改变该映射的 schema 变更不得在线混入原树，须另行设计重建协议。该顺序优先保留分区和排序局部性，不保证所有 workload 都是右边界写入；随机 PK、多分区交错与迟到事件仍进入 F3 成本测试。
-
-叶条目逻辑内容为 `(typed PK, VersionStamp, location)`。持久化 PK 目录只保存 live 条目，每个条目指向唯一 `(FileID, ordinal)`。一个 root 下每个 PK 最多有一个条目，不形成需要查询合并的 version-run 链。
-
-location 通过叶页内的文件 key 表引用文件目录条目。文件 key 为 `(cluster_min, FileID)`，等于该文件在文件目录中的有序 key。表内去重，每个 PK 条目只保存表下标和 ordinal。文件 key 不含对象引用、统计或删除状态。不能只保存 FileID，因为只有 FileID 时，点查需要遍历按 cluster 排序的文件目录。删除集合变化只更新该 manifest 的 FileState 和 selection 路径，不改写 PK 页。
-
-点查必须在同一 pinned manifest 下，用条目的文件 key 找到 FileState，验证 FileID 相同、ordinal 小于 DataFileRef 的行数，并且不在该 C 的删除集合中。缺少成员或 FileID 不一致是 Corruption。Tail 覆盖由同一 ReadView 的 locator 优先处理。旧快照继续使用自己的 FileState，不能混入新 generation 的删除状态。
-
-持久化 PK 目录不保存 tombstone。delete winner 从新根中删除该 PK 条目，并把旧行位置写入删除集合。在 base 中，tombstone 和 absent 对 Q、点查和恢复的作用相同，所以省略 tombstone 不改变可见关系。Tail locator 仍然保存 tombstone。后台批量 lookup 返回逐 PK 的 live 或经精确查找证明的 absent。
+若 `pk_covered=false`，精确解析仍须覆盖这些文件后才能证明 absent。IX-S5-05 已实现真实 reader，固定 manifest、文件身份、schema、行域和删除集合。当前文件使用单个 flat segment；reader 在 I/O 前按完整编码对象预留额度，下载完整 segment，再投影 PK 及必要系统列。该实现不承诺网络只传输 PK 列。该任务属于写侧，不属于查询 read path。所有未覆盖候选文件解析完成后才能证明 absent。目录命中必须验证当前 manifest 成员及 live 状态。远端 delta 在 compaction 发布前必须完整记录搬迁；pk_covered=false 只允许本地目录安装滞后，不能让恢复链滞后。标记翻转也发布新 generation。能力未就绪时返回明确错误，不推进 Q/C。组件只读 map 本身不能证明 Kivo 的版本 pin 或批量原子发布合同；Kivo 的发布和生命周期验收负责这些边界。
 
 ### D05.4 原操作结果
 
@@ -322,22 +330,24 @@ footer、schema、布局和数据段执行同一规则。块 hash 没有校验�
 - `MemRef = (history, RunID, revision, row)`，只引用该 run 的 Arrow 数据。
 - `FileRow = (history, immutable FileID, ordinal)`，只引用排序完成的物理文件。
 
-位置集合携带完整域和 span。row ordinal 为 u64；不能因 Roaring 使用 u32 而截断。需要 bitmap 时以最多 65,536 个位置分一页，页号为 u64。布局重写后分配新 FileID，所有旧位置仍归旧快照所有。
+位置集合携带完整域和 span。row ordinal 为 u64，不能截断为 u32。需要 bitmap 时以最多 65,536 个位置分一页，页号为 u64。布局重写后分配新 FileID，所有旧位置仍归旧快照所有。
 
-拟议 `RowSelection` 支持 `All`、`None`、`Ranges`、`Positions` 和 `Bitmap`。Ranges 是有序、不重叠半开区间；Positions 严格递增。持久化对象固定 domain、span、cardinality、encoding 和 encoding version。bitmap 的解码先检查分配驱动字段，再调用库。
+当前 `RowSelection` 支持 `All`、`None`、`Ranges`、`Positions` 和 `Bitmap`。Ranges 是有序、不重叠半开区间；Positions 严格递增。内存 Bitmap 复用 Arrow 位图。持久化对象固定 domain、span、cardinality、encoding 和 encoding version。持久化 Bitmap 的 Binary payload 恰为 8,192 字节。局部位置 `p` 对应字节 `p / 8` 的第 `p % 8` 位，最低有效位为第 0 位。末页 span 外的位必须为零。解码必须检查长度、span 外的位和 cardinality。
 
 构建结束时比较可用表示的大小，保持确定性 tie-break。查询不得为统一接口将所有表示先展开或转成 Roaring。交集只有在相同 row domain 中才有意义。扫描批次内部可以使用 Arrow mask，但它不是业务列的 NULL validity。
 
-持久化累计删除集合使用 `SelectionRoot(domain, span, cardinality, mode)`。mode 为整域 All、None 或 Paged。Paged 使用按 u64 page number 排序的 COW B+tree，不使用无界页面引用数组。page number 为 `ordinal / 65536`；末页 span 截断到文件行数。每页独立选择 All、Ranges、Positions 或 Bitmap，允许混合编码；空页省略。精确目录查找证明 page key 不存在才表示该页 None；应有对象读取失败或缺失必须报错。
+持久化累计删除集合使用 `SelectionRoot(domain, span, cardinality, mode)`。当前 mode 为 All、None 或 Flat。All 表示整文件删除；None 表示没有删除。两者没有 payload 引用。Flat 指向一个 `analytics-file-selection/1` 对象。跨文件 `analytics-deletions/1` 表保存该引用与计数。
 
-根 All/None 没有页面引用。Paged 页存局部 offset，必须与 page number 及完整 domain 一起解释。每次更新只复制变化页及目录祖先；父摘要 checked-sum 子 cardinality，根总数不得超过 span。完整选中可收敛为 All，零选中收敛为 None。每页和目录节点均受 D05.2 限制。内存 Tail selection 使用同一域规则，但不序列化 MemRef 为持久文件位置。精确字段与编码见 [格式规范](docs/index-persistence-format.md)。
+Flat 对象按 page number 排序，列为 `number: UInt64` 和 `payload: Binary`。payload 内嵌一条 `analytics-selection/1` 页消息。page number 为 `ordinal / 65536`；末页 span 截断到文件行数。每页独立选择 All、Ranges、Positions 或 Bitmap；空页省略。完整对象成功解码后，缺少页号表示该页没有删除。引用对象缺失或解码失败必须报错。
+
+Flat 不使用 Selection 树、PageRef 或跨对象页引用。文件删除状态变化时，writer 写出该文件的完整新对象；未变化文件复用旧引用。解码器验证完整 domain、严格页序、payload、cardinality 和对象字节上限；对象最多含 65,536 个非空页。根 cardinality 等于各页计数的 checked-sum。完整选中收敛为 All，零选中收敛为 None。内存 Tail selection 保持独立 MemRef 域。字段与编码见 [格式规范](docs/index-persistence-format.md)。
 
 ### D07.2 ReadView 组成
 
 ReadView 固定以下不可变值：
 
 - table/history、schema、manifest identity/generation、C 和 Q；
-- 持久化 PK、文件和原结果目录引用；
+- 精确目录不可变版本（分片、T、L0）、zonemap 和原结果目录引用；
 - base 文件在 C 时的删除集合引用；
 - `(C,Q]` 对 base 的删除位置增量 `base_overlay`；
 - Tail 最新 PK locator，以及每个 raw run 的 live 位置集合；
@@ -354,7 +364,7 @@ ReadView 固定以下不可变值：
 
 保留现有 Put acceptance、typed 校验、Dynamic 转换、digest、revision 分配、WAL durable receipt 和 I 发布合同。准备阶段必须验证布局字段、完整 cluster tuple、key 和单行/原结果的持久化可表示性，但不访问 base，也不构建持久化索引。使用 common::config 派生的同一组限制，不能另取 SchemaLimits 默认值。格式超限在 durable decision 前整批拒绝，返回可匹配的输入或资源错误；不能写成成功 WAL 后交给 checkpoint 拒绝。
 
-页面检查覆盖 D05.2 的最小叶页、双 child 根和四 child 内部页。原结果检查覆盖最大 revision/observed C 数字宽度和完整 outcome；schema-only 记录在 Catalog 接受定义前检查。单行数据及必需元数据必须有已验证的最坏编码上界；无法证明时，在本地有界预检实际编码该行，保留该编码方案作为单行文件 fallback。预检必须覆盖尚未分配的 revision 等系统列的最坏开销，不能把当前测试编码大小当作未来上界。文件 footer/schema、Dynamic 和编码 scratch 也计入限制，不假定压缩会缩小。P0 必须以边界 fixture 证明这些检查覆盖 writer；未证明的类型/大小不能放行。单个 revision 的 Q 状态上界同样在决定前检查，见 D08.2。
+保留的协议与 GC 树页面检查覆盖最小叶页、双 child 根和四 child 内部页。新的三类目录在选型及格式实现时分别证明单值可表示性，不能把该原型约束扩展为统一树格式要求。原结果检查覆盖最大 revision/observed C 数字宽度和完整 outcome；schema-only 记录在 Catalog 接受定义前检查。单行数据及必需元数据必须有已验证的最坏编码上界；无法证明时，在本地有界预检实际编码该行，保留该编码方案作为单行文件 fallback。预检必须覆盖尚未分配的 revision 等系统列的最坏开销，不能把当前测试编码大小当作未来上界。文件 footer/schema、Dynamic 和编码 scratch 也计入限制，不假定压缩会缩小。P0 必须以边界 fixture 证明这些检查覆盖 writer；未证明的类型/大小不能放行。单个 revision 的 Q 状态上界同样在决定前检查，见 D08.2。
 
 同一批次允许重复 PK，WAL 保存原 mutation 顺序。最后 mutation 决定该批次后的可见值；原 affected_rows 仍是原操作结果，不改成 winner 数量。无效但后来被覆盖的输入行仍使整个批次失败。
 
@@ -366,7 +376,7 @@ accepted work 的取消只撤销观察。Q 的速度不会改变已经成功的 
 
 1. 按完整 revision 边界选取有界 microbatch。
 2. 对本轮 mutation 按 PK 找到最终状态。为此前 locator 中的旧 Tail live 位置清除 live 标记。
-3. 对本轮首次进入当前 Tail locator 的 PK，批量查持久化 PK 目录。按叶页合并请求，不能为每行发独立 GET。
+3. 对本轮首次进入当前 Tail locator 的 PK，批量查持久化 PK 目录。按所选实现的访问单位合并请求，不能为每行发独立 GET。
 4. 如果 base 条目为 live，将其精确 FileRow 加入 `base_overlay`。absent 不增加位置。
 5. locator 写入本轮最终 stamp、kind 和可选 MemRef；live winner 的位置加入相应 Tail selection。
 6. 已存在于 Tail locator 的 PK 不重复查询 base。第一次覆盖时记录的 base 屏蔽持续有效，即使后续 mutation 变成 delete。
@@ -406,14 +416,14 @@ checkpoint 捕获当前 ReadView，并令 `T = captured Q`。它只拥有 `(C,T]
 3. 按 schema/layout 分组，执行有界排序；超过内存预算时使用显式 spill。
 4. 按 cluster tuple 和 PK 排序后构建 Vortex 文件，分配 FileID 与最终 ordinal。
 5. 生成文件统计、稀疏边界、可选 Bloom 和完整性描述符。
-6. 将 captured `base_overlay` 合并到旧文件的持久化删除集合，只重写发生变化的集合页面。新文件初始为 AllVisible。
+6. 将 captured `base_overlay` 合并到旧文件的持久化删除集合，写出发生变化文件的完整 Flat 对象。新文件初始为 AllVisible。
 7. 对变化的 PK 批量更新精确目录；live 指向新文件，delete winner 删除该 PK 条目。
 8. 写入 `(C,T]` 的全部原结果及 schema/revision 覆盖，不只保存 live winners 的结果。
-9. 路径复制更新目录并完成本地逻辑 proposal；按 D09.2 自底向上冻结远端引用和完整 manifest。
+9. 构建变化的 zonemap 分片、完整 deletions 表、精确目录候选、本 generation 的 PK delta（需要时含 snapshot）及协议目录，并完成本地逻辑 proposal；按 D09.2 自底向上冻结远端引用和完整 manifest。
 
-常规 flush 不读取全部 base 数据来寻找旧位置。Q 已提供这些位置；目录页、受影响删除集合和原结果元数据可以按需读取。未变化的数据文件和目录子树复用原对象身份。
+常规 flush 不读取全部 base 数据来寻找旧位置。Q 已提供这些位置；本地精确目录、受影响删除集合和原结果元数据参与维护。未变化的数据文件、zonemap 分片和可复用目录对象保留原对象身份。
 
-同一文件多次 checkpoint 的删除集合是该 manifest 下的累计精确集合，不形成每次查询都要重放的无界 delta 链。其物理页面可以 COW 复用。原结果也不串成必须遍历全部历史的查找链。
+同一文件多次 checkpoint 的删除集合是该 manifest 下的累计精确集合，不形成每次查询都要重放的无界 delta 链。文件间可复用未变化的对象；单文件 Flat 对象整体重写。原结果也不串成必须遍历全部历史的查找链。
 
 ### D09.2 发布与安装状态
 
@@ -439,7 +449,9 @@ stateDiagram-v2
 
 上传前取得构建、临时文件和安装 handoff 预算；每次上传另取 D04.3 的整对象缓冲。上传使用 immutable create-only key。LocalReady ticket 只表示固定输入的本地 DAG 和不含远端引用的叶产物已完成，owner 持有源文件、预算、parent identity 和逻辑引用；它不是最终 remote manifest，也不保证尚未得到的 opaque version。LocalReady 分配稳定 publication ID，本地引用不能伪装成 ObjectIdentity。票据是观察，不取得文件生命周期所有权。
 
-上传按依赖 DAG 自底向上进行：先 data/result/selection 等叶对象；data identity 确定后冻结完整性和文件描述符；再冻结引用它们的目录叶页 pack、逐层内部页 pack，最后是 manifest root。pack 内只含同 schema、同 level 且无相互引用的页面；先完成 footer 和整包身份，再取得远端 version，之后才冻结父页。无依赖对象可以在预算内并发。每个父对象都等待全部子引用得到完整 key/version/length/digest 后才编码、计算摘要并上传。循环依赖必须拒绝。只有 Uploaded 状态含完整且不可变的 manifest identity。本地 DAG 和 journal 可分页保存到预留临时空间，不能将全部页面或上传结果长期物化在一个无界内存表中。
+上传按依赖 DAG 自底向上进行。data identity 确认后，writer 冻结完整性描述符。sparse、Bloom 和文件描述符确认后，writer 冻结 zonemap 分片，再冻结 zonemap index。单文件删除对象先于 deletions 表。PK 分片先于 snapshot 分片目录。每个 generation 的 PK delta 必须在 manifest CAS 前确认。Operation、Revision 仍按子 pack、父 pack 的顺序冻结；该 pack 规则不适用于三类数据索引。
+
+每个父对象等待全部子引用获得完整 key/version/length/digest 后才冻结并上传。无依赖对象可以在预算内并发；循环依赖必须拒绝。只有 Uploaded 状态持有完整且不可变的 manifest identity。本地 DAG、journal 和上传结果必须受工作集及临时空间额度限制。
 
 proposal journal 区分 LocalRef、FrozenBytes 和 RemoteIdentity，保存已确认子对象与每个已发出请求的原 key/bytes/condition。中途失败复用已确认对象；冻结过的父字节不得按新子版本重编码后覆盖原 key。create-only 响应未知时，固定 key 读取并校验原 length/digest，获得精确后端 version，或重试原请求；无法解析就停止该分支，不能猜 version 后继续。未开始 CURRENT CAS 的 proposal 可放弃，但实际 I/O 必须收尾，未知输出继续受保护，不能当成确定不存在。CURRENT CAS 一旦开始，只能解析原 publication。
 
@@ -486,11 +498,11 @@ Q 准备逻辑可见性，checkpoint 将新状态持久化，compaction 改善�
 4. 构建器用实际输出复核文件数、规模比例、读取收益和严格进度。输出文件数不能增加。元数据边界交叠不能替代 live 行的 ordinal 证据。
 5. 没有合格候选时，系统不进入构建。静默只降低扇出初筛阈值，不豁免其他门槛。失败状态、有限尝试和恢复规则遵循 §3.6.2。
 
-compaction 固定 `(manifest generation, C)`，读取该 base 的持久化删除集合，不把当前 Tail overlay 写入 C。它流式扫描 base 的 live rows，按相同 cluster order 有界归并，生成新文件和位置。由于 C 的可见性已经准备完成，这里不从历史版本链重新选择 winner。
+compaction 安装即使不推进 C，也必须发布新 generation 及完整 PK 搬迁 delta（D05.2）。compaction 固定 `(manifest generation, C)`，读取该 base 的持久化删除集合，不把当前 Tail overlay 写入 C。它流式扫描 base 的 live rows，按相同 cluster order 有界归并，生成新文件和位置。由于 C 的可见性已经准备完成，这里不从历史版本链重新选择 winner。
 
 B 输入合同为每文件独立的 CompactionInput 流，固定 manifest、DataFileRef、FileState、schema/layout 和 comparator identity。流已应用该 C 的累计删除集合，不应用 Tail overlay，不做业务谓词过滤。每个 batch 包含完整业务列、typed PK、VersionStamp，以及与每行一一对应的原 FileID/u64 ordinal；它保留系统列，不能用过滤后的行号代替原 ordinal。每个文件按完整 cluster tuple 加 PK 非递减输出，ordinal 严格递增。流和逃逸 batch 都持有对象 pin 与 buffer lease，缺页/解码错误不是 EOF。
 
-写侧归并这些有序流，校验输入身份、顺序、边界、stamp 及 PK 目录中的原位置后更新目录。reader 骨架未就绪则停止任务。零 live 文件仍须证明完整消费和 `live_count = physical_rows - deleted_cardinality`，才可从新文件目录移除；不生成空数据文件、不提前删除输入对象。该接口在 P0 固定，在 P4-02 前验证，不能等待 P5 才定义。
+写侧归并这些有序流，校验输入身份、顺序、边界、stamp 及 PK 目录中的原位置后更新目录。composition 未注入真实输入能力时，reader 返回明确错误并停止任务。零 live 文件仍须证明完整消费和 `live_count = physical_rows - deleted_cardinality`，才可从新文件目录移除；不生成空数据文件、不提前删除输入对象。写侧接口已经接线；该合同不表示查询扫描已经实现。
 
 只对被搬迁的 live PK 更新目录位置，检查原条目仍指向输入位置和 stamp。删除集合可以在输出文件中归零。原操作结果不因数据 compaction 改写。
 
@@ -512,7 +524,7 @@ root pin 保护整个可达子图，包括尚未冷加载的页面和数据。co
 
 确定删除后标记 Deleted，原 key 永不复用。删除失败或响应未知时保留 Retiring，固定身份解析或重试；不能重新开放 pin，也不能先退还仍占用的资源。崩溃后若丢失 retirement 证明则先保守保留，不根据旧候选列表继续删除；完成 fenced recovery、重建权威根和未决发布保护后，重新枚举并生成新的引用与 retirement 证明。没有版本保护能力时，仅在唯一 immutable key 和相同不可达/retirement 证明下删除。延迟一段时间本身不是安全证明。
 
-引用扫描从 CURRENT、完整 manifest、活跃发布/Unknown 和全部 registry 保护根出发。缺少来源记录不等于不可达；无法重建保护或完整遍历时保留候选并报告限制。先前未发现或延迟 PUT 后才出现的对象由后续扫描发现，不能把一次枚举视为完整历史。仍有任一可达页面的 pack 整体保留；unknown publication 未解析前禁止清理其可能引用对象。
+引用扫描从 CURRENT、完整 manifest、活跃发布/Unknown 和全部 registry 保护根出发。缺少来源记录不等于不可达；无法重建保护或完整遍历时保留候选并报告限制。先前未发现或延迟 PUT 后才出现的对象由后续扫描发现，不能把一次枚举视为完整历史。协议或 GC pack 只要仍有任一可达页面就整体保留；unknown publication 未解析前禁止清理其可能引用对象。
 
 首轮不实现独立进程 collector 或远端无 pin 的读者。真实图读取能力未就绪时，只验收受控输入下的回收协议，不执行无证明删除。GC 不是 F2 或 checkpoint 继续推进的前置条件，孤儿诊断不设阻断推进的债务上限。统一容量门只能在 GC 实现和垃圾增长率测量后另行决策。
 
@@ -538,15 +550,15 @@ root pin 保护整个可达子图，包括尚未冷加载的页面和数据。co
 | 条件 | 路径 |
 | --- | --- |
 | 所有 PK 字段均有受支持的 typed 等值常量 | 先查 pinned Tail locator，未覆盖时查 base PK 目录 |
-| 聚簇前缀等值或范围 | 目录范围与稀疏边界缩小文件及行区间 |
+| 聚簇前缀等值或范围 | zonemap 分片包络、行范围与稀疏边界缩小文件及行区间 |
 | 其他受支持标量条件 | 文件统计、显式 Bloom 和 Vortex 扫描 |
 | 不支持下推的 SQL 表达式 | 保留 DataFusion residual，不猜测等价转换 |
 
 PK 路径只是定位当前快照的唯一位置，不进行多个版本归并；其余谓词仍在该位置求值。首轮不对 PK 的大 IN 列表建立独立索引执行器，走普通扫描下推。显式声明的 key 非前缀条件通过扫描保证完整结果。
 
-base PK 点查使用 PK 叶页文件 key 中的 cluster_min 和 FileID，精确验证同一 manifest 的 FileState、FileID 及 ordinal/schema 边界。如果 live PK 条目与同一 base 的删除集合冲突，返回 Corruption，不能静默返回空结果。PK lookup 的这些有界元数据检查不等同于扫描时逐行版本合并。
+未来查询的 base PK 点查使用固定精确目录返回的 FileKey（cluster_min 和 FileID），精确验证同一 manifest 的 FileState、FileID 及 ordinal/schema 边界。如果 live PK 条目与同一 base 的删除集合冲突，返回 Corruption，不能静默返回空结果。PK lookup 的这些有界元数据检查不等同于扫描时逐行版本合并。
 
-TableProvider 的 planning 读取已固定的 schema 与根摘要，不做大规模冷文件读取。目录遍历、PK 页 lookup、footer 与扫描 I/O 留在 ExecutionPlan 的 execute/stream 阶段。不会将所有文件预展开成常驻数组；执行分区通过有界文件任务队列供给。
+未来 TableProvider 的 planning 使用固定 schema 和已加载的 zonemap Arrow arrays。分片包络先排除不重叠范围；分片内筛选同时检查 cluster_min 和 cluster_max。元数据常驻不表示数据文件常驻。执行器通过有界队列调度候选文件、footer 和扫描 I/O。PK 路径 pin 相同 generation 的本地精确目录；未覆盖文件仍需完整解析。查询不得读取每代远端 PK delta 进行在线版本合并。DataFusion `PruningStatistics` 的接线仍未实现。
 
 ### D11.3 扫描数据流
 
@@ -597,7 +609,7 @@ Bloom 作为有界独立对象，manifest 固定完整身份和适用 key。payl
 <a id="d12"></a>
 ## D12 启动、原结果恢复与 schema 生命周期
 
-启动沿用现有单 writer 的 Catalog/table fencing；本地 WAL 锁不是分布式选主。先判别新格式，再验证 CURRENT、必要根、schema 及已认证的连续 revision/result 覆盖摘要。深层目录页在访问时校验，不为启动遍历所有 PK 叶页。完整目录图审计属于单独的验证操作。启动不能宣称已检查尚未读取的子页。
+启动沿用现有单 writer 的 Catalog/table fencing；本地 WAL 锁不是分布式选主。先判别新格式，再验证 CURRENT、必要根、schema 及已认证的连续 revision/result 覆盖摘要。协议目录深层页在访问时校验。PK 恢复校验本地或下载的分片，并回放 snapshot 之后的连续 delta。完整目录图审计属于单独的验证操作。启动不能宣称已检查尚未读取的子页。
 
 初始恢复状态为 `Q=C`，base PK 和可见性都来自同一 manifest。WAL 只回放 `(C,L]` 到 I；随后后台 Q 发布器准备新可见性。必须保留 `reclaimed_through <= C <= last_revision` 等本地 WAL 完整性检查。缺失 active WAL 不是空 history。
 
@@ -622,7 +634,8 @@ DROP 由 Catalog tombstone 协议决定名字释放。新建同名表分配新 h
 | 上传缓冲 | 全局 256 MiB；最大文件一次占满 | 与编码/Range 分账，重试共享同一 bytes |
 | 完整性块 | 256 KiB | 写入时固定在 descriptor，后续不能重解释 |
 | Range | 单请求最多 8 MiB；合并间隔 256 KiB | 实际同时受全局 I/O 字节预算约束 |
-| 目录页 | 原型 encoded 256 KiB、decoded 1 MiB；生产字节上限经 F3 定案并随 history 固定；fanout 128；depth 32 | 溢出、循环和异常计数必须拒绝 |
+| 保留的协议/GC 目录页 | correctness profile encoded 256 KiB、decoded 1 MiB；实际限制随 history 固定；fanout 128；depth 32 | 不适用于 PK 分片、zonemap 或 Flat 删除对象 |
+| PK 精确目录 | 内存层默认 512,000,000 B，全局；本地分片默认 8 GiB | mmap page cache 不计入内存层 quota；具体口径见 D05.2 |
 | sparse 边界 | 每 8,192 行 | 最终 file ordinal 域 |
 | 元数据缓存 | 全局 64 MiB | 必要 root 与安装 handoff 独立预留 |
 | verified data/segment 缓存 | 全局 256 MiB，共用总账 | 同一底层 buffer 不重复收费 |
@@ -652,12 +665,12 @@ Close 必须 join 已接受写入、Q/维护任务和 publication resolution 窗
 | 接口/类型 | 输入和输出 | 必须保证 |
 | --- | --- | --- |
 | `PhysicalLayoutSpec` | cluster paths、Bloom KeyID → compiled layout | Catalog 绑定稳定字段，不持 runtime |
-| `DataFileRef` / `FileState` | 稳定数据描述 / 当前 manifest 的删除集合 | PK 页只保存文件目录 key，不引用 DataFileRef 或可变删除状态；同根验证成员 |
+| `DataFileRef` / `FileState` | 稳定数据描述 / 当前 manifest 的删除集合 | 精确目录只保存 FileID 与 ordinal，通过当前生成的映射解析文件；同根验证成员与删除状态 |
 | `LocalProposal` / upload owner | 本地 DAG、固定源文件 → 自底向上的 remote identities | LocalReady 不含虚构 version；冻结父字节后不变更引用 |
 | `CompactionInput` | 固定每文件有序 live batches、系统列、原位置和 lease | 只应用 C 的删除集合；错误不是 EOF，零 live 仍证明完整消费 |
 | `PinnedRangeReader` | ObjectIdentity、u64 range、budget → pinned bytes | 不换版本、不越界、不声称整对象已校验 |
 | `IntegrityDescriptor` / `VerifiedReadAt` | 固定对象与块摘要 → Vortex aligned buffer | 先校验后解码，lease 跟随共享 buffer |
-| `PkSnapshot::lookup_batch` | pinned root、typed PK 集合 → live/absent | 分页批量查询、无版本链合并、缺页不是 absent |
+| `PkSnapshot::lookup_batch` | pinned root、typed PK 集合 → live/absent | 按实现批量解析、无版本链合并、未恢复或未覆盖不是 absent |
 | `FileDirectory::scan` | root、typed pruning → 有界 descriptor stream | 范围重叠完整，不提前物化所有文件 |
 | `VisibilitySnapshot` | pinned file domain → 删除集合；run → live 集合 | schema/history/domain 匹配，根不可变 |
 | `RowSelection` | All/None/ranges/positions/bitmap | 保留 u64 row domain，不强制统一转 Roaring |
@@ -671,7 +684,7 @@ Close 必须 join 已接受写入、Q/维护任务和 publication resolution 窗
 | 边界 | 任务类别与落实方式 |
 | --- | --- |
 | layout、索引/selection 构建、ReadView 发布、校验描述符写出 | W：实现写侧算法、格式和不可变状态 |
-| Q 的 `PkSnapshot::lookup_batch`、COW 更新的 page source | B：定义有界批量读取及 absent/error 区分；真实冷读取只留骨架 |
+| Q 的 `ExactDirectory::lookup_batch` 与未覆盖文件 reader | W：已实现有界查找、完整 absent 证明及真实 flat segment 读取；查询 reader 另行交付 |
 | recovery/result 的元数据读取、compaction 的输入 batch stream | B：只定义固定身份与 coverage/domain 合同；W 实现消费、发布及错误处理 |
 | 新 `PinnedRangeReader` / `VerifiedReadAt` 消费端 | R：详细设计；确实被 W 引用的边界按 B 提供最小骨架，不实现传输或缓存逻辑 |
 | `Database::query`、`QueryStream`、`KivoTableProvider` / `KivoScanExec` | R：仅文档；W 不依赖 SQL，因此不为了占位增加这些具体代码或依赖 |
@@ -730,17 +743,19 @@ PutTicket、revision token、operation resolution 和业务错误的已有意义
 
 ### D16.1 必须证明的结构性结果
 
-以下是完整架构的最终门槛。后续 W 代码验收直接检查第 1、4 项；第 3 项检查恢复算法的读取请求范围，真实远端冷恢复另记待集成。第 2、5、6、7 项的查询执行部分属于 R 的未来验收；W 只验证对应元数据、可见关系和有界生产者行为。当前文档不报告任何性能结果。
+以下条款保留完整架构的最终门槛。第 1、3、4、7 项由写侧功能和计数器验收提供证据；第 7 项已由 S3 检查，第 3 项已有 S5 恢复检查。S7 的 IX-S7-03 性能基线及计数汇总按 2026-10-30 决定暂缓。第 2、5、6 项的查询执行部分尚未验收。当前任务不运行性能测量，也不把功能测试当作吞吐量或延迟证据。
 
 1. Put 完成路径没有旧 base 的 S3 lookup。
 2. 扫描没有逐行 PK version lookup 或查询时版本合并；PK 等值定位本身允许有界目录读取。
-3. 重启没有全量下载历史 data，也没有逐行重建历史 PK。
-4. 小 delta checkpoint 不重写全部旧 data；元数据路径复制与受影响集合单独计量。
+3. 重启不全量下载历史 data 来逐行重建 PK。本地精确目录丢失时，可以从已发布的索引 snapshot 和 delta 重建；恢复对象、字节和时间单独计量。
+4. 小 delta checkpoint 不重写全部旧 data；zonemap、deletions、PK delta、分片重写和协议目录字节分别计量。
 5. 冷缓存窄投影 fixture 的实际下载字节小于完整对象，包括校验块和元数据开销。
 6. 关闭 compaction、缓存全失和 Bloom 未启用时，查询结果保持完整正确。
-7. 文件数增加时，目录和 file task queue 仍有界，planning 不生成完整文件列表。
+7. 在固定 manifest、文件元数据未缓存的条件下，文件数从 100 增至 10,000，文件元数据加载的串行依赖保持两轮：index 一轮，分片并发一轮。总 GET 数允许随分片数增长。计数器分别记录依赖层数、GET 数、字节及有界并发下的调度波次；该合同不承诺耗时不变。PK 恢复对象、未覆盖文件 PK 列和 compaction 数据读取另计。该条不改变第 2 条的 PK 等值定位；读取队列和工作集仍须有界。
 
 ### D16.2 指标
+
+下表是观测目标，不表示全部生产指标已经注册。
 
 | 分组 | 指标 |
 | --- | --- |
@@ -756,6 +771,8 @@ PutTicket、revision token、operation resolution 和业务错误的已有意义
 
 ### D16.3 工作负载与对照
 
+本节是后续性能工作的要求。本轮不执行；查询负载还依赖未实现的 read path。
+
 固定环境、版本、数据 schema、数据量、分布、更新比例和并发。每个负载同时测冷缓存与暖缓存：跨用户时间聚合、用户 timeline、完整 PK 点查、多维过滤、频繁更新删除、大 base 小 delta、固定 live PK 下长原结果历史，以及 held old views。
 
 在同一新实现中提供测试专用对照：关闭裁剪的完整可见关系扫描、整对象下载、开启 Range。对照不得关闭 durability 或可见性。当前旧实现没有 SQL，不能宣称与旧 SQL 做了端到端对比。
@@ -765,11 +782,11 @@ PutTicket、revision token、operation resolution 和业务错误的已有意义
 <a id="d17"></a>
 ## D17 实施边界、兼容性验证与后续工作
 
-后续首个 W 编码阶段验证已有 Vortex 0.88.0、Arrow 59.3 和 object_store 的写出能力与必要类型边界。仅为 W 的具体需求调整依赖。若必须改变 patch 版本或 feature，应记录 Cargo.lock、`cargo tree -d` 与最小集成证据。本次不修改依赖或编译代码。
+S3/S5 已验证 Vortex 0.88.0、Arrow 59.3 和对象存储的写侧接线。S6 删除了旧数据索引路径；Operation、Revision 和 GC 树按例外保留。后续若改变依赖版本或 feature，必须重新验证类型与格式边界。本次只修改文档，不修改依赖或编译代码。
 
 对应 vortex-datafusion、DataFusion 55 的兼容性和扫描桥接属于 R 的设计及未来实现验证。保留四个风险：带版本/校验的 Vortex positioned reader；原始 row ordinal selection；标量投影与过滤；Dynamic 整体值的无损 Arrow 导出。当前不通过引入 SQL 代码来解决这些风险，也不将文档分析写成编译或运行证据。
 
-任务顺序为先固定合同和 B 接口，再重构 Q、增量持久化、恢复和 compaction 的 W 代码；P5 细化 R 设计及检查所需骨架，P6 验收 W/B 并列明真实读实现的集成缺口。没有 SQL 编码阶段。切换期间可保留旧实现作为参考，但不发布混合格式；依赖骨架的新路径不得被描述为可生产使用。移除替代路径前必须明确缺失 reader 时的拒绝行为，不能靠隐藏回退通过验收。
+历史 P0–P6 编号保留原设计的责任划分。当前执行与验收以 `tmp/index-review/index-refactor-tasks.md` 的 IX-Sx 任务为准。S6 只收口旧路径删除和文档。S7 的崩溃与释放验收尚待执行；性能基线暂缓。本轮没有 SQL 编码阶段，也没有旧数据目录 fallback。
 
 后续独立设计包括字段倒排、额外 ordered index、自动索引选择、在线物理布局变更、动态路径提取、物化聚合、跨进程读 pin 和通用远端 orphan GC。不能将这些能力作为首轮完成条件，也不能在实现中暗中引入未经定义的兼容协议。
 
@@ -778,7 +795,7 @@ PutTicket、revision token、operation resolution 和业务错误的已有意义
 
 ### 本地依据
 
-- [当前索引实现](src/engine/index/snapshot.rs)、[posting 页](src/engine/index/postings.rs)、[物理 checkpoint 编码](src/engine/checkpoint/physical.rs)。
+- [当前 Tail 索引](src/engine/index/snapshot.rs)、[精确目录](src/engine/storage/analytics/exact/mod.rs)、[checkpoint freeze](src/engine/checkpoint/analytics/runtime/freeze.rs)。旧 posting 和 physical writer 已删除。
 - [Put ingestion](docs/put-ingestion.md)、[checkpoint 发布](docs/checkpoint-publication.md)、[恢复与维护](docs/recovery-maintenance.md)。
 - [Catalog authority](docs/catalog-authority.md)、[WAL 合同](docs/wal-log-design.md)、[既有增量提案](docs/incremental-checkpoint-design.md)。
 - Go reference 的 `docs/write-path-design.md`、`docs/write-path-index-design.md`、`docs/catalog.md`、`docs/dynamic-value-contract.md` 只提供业务参考。Go 的批内重复 PK 拒绝规则不覆盖 Rust 已明确采用的有序批次 upsert。
@@ -792,7 +809,7 @@ PutTicket、revision token、operation resolution 和业务错误的已有意义
 | [Vortex 文件格式](https://docs.vortex.dev/specs/file-format) | footer、layout 与 segment 的定位；不将未验证 footer 作为校验信任根 |
 | [Vortex DataFusion integration](https://docs.vortex.dev/developer-guide/integrations/datafusion) | 复用扫描和表达式转换；复杂嵌套投影与动态 Top-K 不作为已具备能力 |
 | [DataFusion TableProvider 55](https://docs.rs/datafusion/55.0.0/datafusion/datasource/trait.TableProvider.html) | projection/filter/limit、Exact/Inexact 及流式执行合同 |
-| [roaring 0.11.5](https://docs.rs/roaring/0.11.5/roaring/bitmap/struct.RoaringBitmap.html) | 复用集合编码和运算，不自行实现 Roaring |
+| Arrow 位图 | 内存 selection 复用 `BooleanBuffer`；持久化使用定长 Binary payload，不嵌入 Roaring 格式 |
 | [ClickHouse，VLDB 2024](https://www.vldb.org/pvldb/vol17/p3731-schulze.pdf) | 聚簇、稀疏索引和分层裁剪；不照搬其更新、删除或 durability 语义 |
 | [The FastLanes File Format，VLDB 2025](https://www.vldb.org/pvldb/vol18/p4629-afroozeh.pdf) | 细粒度访问和部分解码的方向；不为此另写文件格式 |
 

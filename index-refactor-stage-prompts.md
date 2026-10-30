@@ -38,8 +38,8 @@ S2 排在 S3 前，原因是 F2a（W-05）的 Q 瞬时恢复消费 W-12 的共�
 5. 验收需要的外部环境不可用（例如 Docker/S3 fixture）：记录“未运行”，不用 fake 代替，继续不依赖该证据的后续任务。
 6. 保持 C <= Q <= I、ordered batch upsert、batch atomicity、原结果身份、Unknown 解析和旧快照保护。JSON 只用于控制元数据。W 交付实际逻辑；B 只交付合同、骨架和受控 fixture；R 只交付设计。骨架返回明确错误，不返回 absent、空数据或成功 EOF；fake 不进入生产 composition。
 7. 新配置放在 common::config。不添加 DataFusion。依赖变更时检查 Cargo.lock diff、cargo tree -d 和 features。
-8. 每项任务运行 focused tests，并记录到 tmp/ir-<任务号小写>-progress.md：改动边界、实际命令和结果、故障用例、移交项、未解决问题、版本。证据齐全后才更新 index-read-write-tasks.md 中该任务的状态行，状态中写明移交项。
-9. 阶段结束运行 cargo build --locked、cargo fmt --check、cargo test --locked、cargo clippy --locked --all-targets -- -D warnings、git diff --check，汇总到 tmp/ir-s1-progress.md。不提交 commit。docs/ 下文档使用英文。
+8. 每项任务运行 focused tests，并记录到 tmp/index-refactor/<任务组小写>/ir-<任务号小写>-progress.md（例如 p2/ir-p2-01-progress.md）：改动边界、实际命令和结果、故障用例、移交项、未解决问题、版本。证据齐全后才更新 index-read-write-tasks.md 中该任务的状态行，状态中写明移交项。
+9. 阶段结束运行 cargo build --locked、cargo fmt --check、cargo test --locked、cargo clippy --locked --all-targets -- -D warnings、git diff --check，汇总到 tmp/index-refactor/s1/ir-s1-progress.md。不提交 commit。docs/ 下文档使用英文。
 
 阶段目标：实现不依赖运行时资源账本、远端读取和 publication 的本地组件。预算只用显式数值参数（history 参数或 correctness_profile），不接入运行时账本。
 
@@ -68,8 +68,8 @@ S2 排在 S3 前，原因是 F2a（W-05）的 Q 瞬时恢复消费 W-12 的共�
 4. 某条验收需要后续阶段的交付物，而本 prompt 没有列出移交：不要停滞。把它记为计划缺陷，写明建议的接收任务，继续不依赖它的工作，并在阶段报告中汇总。不得修改验收标准迁就实现。
 5. Docker/S3 fixture 不可用时，记录“未运行”，不用 fake Transient 代替 e2e，继续不依赖该证据的工作。
 6. 保持 C <= Q <= I、原 publication 身份、Unknown 解析、服务 fail-stop 和旧快照保护。不修改 AGENTS.md 的重试原则（单轮有界次数和总时长）。新配置放在 common::config。
-7. 每项任务运行 focused tests，记录到 tmp/w12-progress.md 或 tmp/w13-progress.md：改动边界、实际命令和结果、故障用例、移交项、未解决问题、版本。在 review plan 对应条目附实施状态和证据链接，只写证据，不改合同。
-8. 阶段结束运行 cargo build --locked、cargo fmt --check、cargo test --locked、cargo clippy --locked --all-targets -- -D warnings、git diff --check，以及 make e2e（或 make e2e-up 后执行 KIVODB_E2E_S3_ADDR=127.0.0.1:18334 cargo test --locked --test s3_catalog -- --ignored --test-threads=1），汇总到 tmp/ir-s2-progress.md。不提交 commit。docs/ 下文档使用英文。
+7. 每项任务运行 focused tests，记录到 tmp/write-path/w12-progress.md 或 tmp/write-path/w13-progress.md：改动边界、实际命令和结果、故障用例、移交项、未解决问题、版本。在 review plan 对应条目附实施状态和证据链接，只写证据，不改合同。
+8. 阶段结束运行 cargo build --locked、cargo fmt --check、cargo test --locked、cargo clippy --locked --all-targets -- -D warnings、git diff --check，以及 make e2e（或 make e2e-up 后执行 KIVODB_E2E_S3_ADDR=127.0.0.1:18334 cargo test --locked --test s3_catalog -- --ignored --test-threads=1），汇总到 tmp/index-refactor/s2/ir-s2-progress.md。不提交 commit。docs/ 下文档使用英文。
 
 任务：
 1. W-12（F2b）维护活性、分阶段错误与统一重试合同。依赖：F0 的 D08.3 与共用分类合同（已在文档中同步，开工时核对）。范围：review plan W-12 全节，包括保留 typed source；共用分类函数；remote_error 保留 typed OutcomeUnknown、阶段和身份；记录 CAS 是否可能已发起的可信状态；做法 A 的有界轮次和跨轮退避；checkpoint 与 reclaim 分开记录失败；health 字段；pre-CAS 孤儿只做诊断；retry_attempts 语义迁移；改写 automatic_retry_budget_stops_and_explicit_request_can_resume；审计 S3 adapter 错误映射；扩展 proxy fixture（持续故障窗口、pre-dispatch hold/release、命中/转发计数、endpoint 级连接故障）。移交：生产退避取值和默认值的目标 profile 判断 → 生产启用 gate；本阶段交付每轮成本测量报告和可配置的正确性退避参数。Q 自动恢复接入 → S3 的 F2a 和 S4 的 IR-P2-04。验收：RV-B 第 3 条和第 5 条，经真实 classify → immutable → remote_error；第 5 条的成本项只报告，不判定生产取值。
@@ -87,14 +87,14 @@ S2 排在 S3 前，原因是 F2a（W-05）的 Q 瞬时恢复消费 W-12 的共�
 请执行索引重构阶段 S3「资源底座」：review plan 的 F1、F2a，以及 IR-P1-03 剩余部分和 IR-P1-04。按顺序完成；一项完成并记录后自动开始下一项，不需要等待确认。
 
 通用规则：
-1. 阅读 AGENTS.md、kivodb-rs-design-review-plan.md 第 3.1 节、W-01、W-02、W-03、W-05、W-06、W-07、RV-A、RV-B，index-read-write-tasks.md 的 IR-P1-03、IR-P1-04，index-read-write-design.md D06、D08.2、D09.2、D13，以及 tmp/ir-p1-03-progress.md、tmp/ir-p1-04-progress.md。核对代码、测试和工作树，保留已有修改。
+1. 阅读 AGENTS.md、kivodb-rs-design-review-plan.md 第 3.1 节、W-01、W-02、W-03、W-05、W-06、W-07、RV-A、RV-B，index-read-write-tasks.md 的 IR-P1-03、IR-P1-04，index-read-write-design.md D06、D08.2、D09.2、D13，以及 tmp/index-refactor/p1/ir-p1-03-progress.md、tmp/index-refactor/p1/ir-p1-04-progress.md。核对代码、测试和工作树，保留已有修改。
 2. 依赖覆盖：本 prompt 的“依赖”和“移交”取代 index-read-write-tasks.md 中对应任务的旧“前置依赖”。IR-P1-03 和 IR-P1-04 原先受 F1 阻断；F1 现在是本阶段的正式任务，由本阶段实施。
 3. 只有以下情况才停止整个阶段：本 prompt 列出的依赖实际缺失；合同冲突需要用户决定；本范围内无法修复的检查失败。停止时报告证据和建议。
 4. 某条验收需要后续阶段的交付物，而本 prompt 没有列出移交：不要停滞。把它记为计划缺陷，写明建议的接收任务，继续不依赖它的工作，并在阶段报告中汇总。不得修改验收标准迁就实现。
 5. Docker/S3 fixture 不可用时，记录“未运行”，不用 fake 代替，继续不依赖该证据的工作。
 6. 保持 C <= Q <= I、ordered batch upsert、batch atomicity、原结果身份、Unknown 解析和旧快照保护。只建立一个预留账本；不得建立平行账本或各自独立的拒绝口径。限流不能冒充硬内存保证。新配置放在 common::config。
-7. 每项任务运行 focused tests，记录到 tmp/f1-progress.md、tmp/f2a-progress.md、tmp/ir-p1-03-progress.md、tmp/ir-p1-04-progress.md：改动边界、实际命令和结果、故障用例、移交项、未解决问题、版本。证据齐全后更新 index-read-write-tasks.md 中 IR 任务的状态行，并在 review plan 对应条目附证据链接。
-8. 阶段结束运行 cargo build --locked、cargo fmt --check、cargo test --locked、cargo clippy --locked --all-targets -- -D warnings、git diff --check 和 S3 e2e，汇总到 tmp/ir-s3-progress.md。不提交 commit。docs/ 下文档使用英文。
+7. 每项任务运行 focused tests，记录到 tmp/index-refactor/evidence/f1-progress.md、tmp/index-refactor/evidence/f2a-progress.md、tmp/index-refactor/p1/ir-p1-03-progress.md、tmp/index-refactor/p1/ir-p1-04-progress.md：改动边界、实际命令和结果、故障用例、移交项、未解决问题、版本。证据齐全后更新 index-read-write-tasks.md 中 IR 任务的状态行，并在 review plan 对应条目附证据链接。
+8. 阶段结束运行 cargo build --locked、cargo fmt --check、cargo test --locked、cargo clippy --locked --all-targets -- -D warnings、git diff --check 和 S3 e2e，汇总到 tmp/index-refactor/s3/ir-s3-progress.md。不提交 commit。docs/ 下文档使用英文。
 
 任务：
 1. F1 统一多维预留。依赖：无（合同见 review plan 第 3.1 节）。范围：W-01、W-02、W-07：多维 Accepted lease；全有或全无预留与回滚；prepare 后按实际编码收紧；WAL 和 Q 派生 lease 的短临界区转交；结构化拒绝维度；获取/释放依赖图；wal_started 交接与 Accepted 完成责任；Close 和取消所有权。验收：RV-A 全部。
@@ -120,8 +120,8 @@ S2 排在 S3 前，原因是 F2a（W-05）的 Q 瞬时恢复消费 W-12 的共�
 4. 某条验收需要后续阶段的交付物，而本 prompt 没有列出移交：不要停滞。把它记为计划缺陷，写明建议的接收任务，继续不依赖它的工作。该任务保持 partial，在阶段报告中汇总。不得修改验收标准迁就实现。
 5. Docker/S3 fixture 不可用时，记录“未运行”，不用 fake 代替，继续不依赖该证据的工作。
 6. 保持 C <= Q <= I、ordered batch upsert、batch atomicity、原结果身份、Unknown 解析和旧快照保护。JSON 只用于控制元数据。远端 page source 和 PK lookup 仍是 B 骨架与受控 fixture；骨架返回明确错误，不返回 absent、空数据或成功 EOF；fake 不进入生产 composition。资源使用 S3 阶段的统一账本，不另建账本。
-7. 每项任务运行 focused tests，记录到 tmp/ir-<任务号小写>-progress.md：改动边界、实际命令和结果、故障用例、移交项、未解决问题、版本。证据齐全后更新 index-read-write-tasks.md 中该任务的状态行。
-8. 阶段结束运行 cargo build --locked、cargo fmt --check、cargo test --locked、cargo clippy --locked --all-targets -- -D warnings、git diff --check，汇总到 tmp/ir-s4-progress.md。不提交 commit。docs/ 下文档使用英文。
+7. 每项任务运行 focused tests，记录到 tmp/index-refactor/<任务组小写>/ir-<任务号小写>-progress.md（例如 p2/ir-p2-01-progress.md）：改动边界、实际命令和结果、故障用例、移交项、未解决问题、版本。证据齐全后更新 index-read-write-tasks.md 中该任务的状态行。
+8. 阶段结束运行 cargo build --locked、cargo fmt --check、cargo test --locked、cargo clippy --locked --all-targets -- -D warnings、git diff --check，汇总到 tmp/index-refactor/s4/ir-s4-progress.md。不提交 commit。docs/ 下文档使用英文。
 
 任务：
 0. IR-P2-09 精简 PK 叶页条目与文件引用表。依赖：IR-P2-01、IR-P0-03。范围：按 D05.3 和格式规范 §3、§8 修订 PK 叶页：删除 kind 列，location 改为非空，file_refs 改为 file_keys（cluster_min, FileID）；更新 storage::analytics 的 schema、page codec、bounds/preflight、fixtures，以及 IR-P2-01 页测试和 IR-P2-06 树测试中构造 PK 条目的部分。后续任务读取 PK 叶页时使用修订后的格式。验收：原条款全部，覆盖 V23、V29。
@@ -150,14 +150,14 @@ S2 排在 S3 前，原因是 F2a（W-05）的 Q 瞬时恢复消费 W-12 的共�
 - 数据参数：1,000 万 PK，资源允许时做 1 亿 PK 的放大验证；delta 为 1、1K、32K；分布为均匀随机、时间有序、热点覆盖、唯一插入；包括长 key 和单个叶页引用多个文件的分布。
 - 对照：页目标大小、普通/右边界 fillPercent、pack 上限、内部页缓存、批量路径合并、encoded/decoded 缓存账本；过滤器三组对照（无过滤器、内部页过滤器、仅全局过滤器）。
 - 输出：每个 delta 的 GET/PUT 次数、目录读写字节、I→Q、CPU、RSS 和 lease 峰值、实际页样本与填充率、split 次数、pack 上传字节、预取页数、工作集峰值；operation 目录的 touched leaves（I-02）；hash CPU 占比（I-06）。
-- 交付：测量报告 tmp/f3-measurement.md；结构决策 docs/index-structure-decision.md（英文）。
+- 交付：测量报告 tmp/index-refactor/evidence/f3-measurement.md；结构决策 docs/index-structure-decision.md（英文）。
 
 结论规则：
 - docs/target-environment.md 存在且字段已确认时，按目标 profile 判断结构。
 - 目标 profile 不存在或未确认时，只判断当前 B+tree 是否被正确性问题或明显失控的成本排除。未被排除就保留结构，S6 可以开始。页字节上限、fillPercent、pack 上限保持每 history 配置；生产定值移到生产启用 gate。不宣称性能通过。
 - 结构被排除时停止。提出设计修订和 P2/P3 任务修订，不静默更换结构。
 
-阶段退出：测量报告和结构决策完成；结论明确属于“保留”或“排除”。运行 cargo build --locked、cargo fmt --check、git diff --check；修改了代码时再运行 cargo test --locked 和 cargo clippy --locked --all-targets -- -D warnings。汇总到 tmp/ir-s5-progress.md。
+阶段退出：测量报告和结构决策完成；结论明确属于“保留”或“排除”。运行 cargo build --locked、cargo fmt --check、git diff --check；修改了代码时再运行 cargo test --locked 和 cargo clippy --locked --all-targets -- -D warnings。汇总到 tmp/index-refactor/s5/ir-s5-progress.md。
 ```
 
 <a id="s6"></a>
@@ -173,8 +173,8 @@ S2 排在 S3 前，原因是 F2a（W-05）的 Q 瞬时恢复消费 W-12 的共�
 4. 某条验收需要后续阶段的交付物，而本 prompt 没有列出移交：不要停滞。把它记为计划缺陷，写明建议的接收任务，继续不依赖它的工作。该任务保持 partial，在阶段报告中汇总。不得修改验收标准迁就实现。
 5. Docker/S3 fixture 不可用时，记录“未运行”，不用 fake 代替，继续不依赖该证据的工作。
 6. 保持 C <= Q <= I、ordered batch upsert、batch atomicity、原结果身份、Unknown 解析、单 publication owner 和旧快照保护。JSON 只用于控制元数据。新增 reader 骨架失败时不伪造准备完成，不推进 C。
-7. 每项任务运行 focused tests，记录到 tmp/ir-<任务号小写>-progress.md：改动边界、实际命令和结果、故障用例、移交项、未解决问题、版本。证据齐全后更新 index-read-write-tasks.md 中该任务的状态行。
-8. 阶段结束运行 cargo build --locked、cargo fmt --check、cargo test --locked、cargo clippy --locked --all-targets -- -D warnings、git diff --check 和 S3 e2e，汇总到 tmp/ir-s6-progress.md。不提交 commit。docs/ 下文档使用英文。
+7. 每项任务运行 focused tests，记录到 tmp/index-refactor/<任务组小写>/ir-<任务号小写>-progress.md（例如 p2/ir-p2-01-progress.md）：改动边界、实际命令和结果、故障用例、移交项、未解决问题、版本。证据齐全后更新 index-read-write-tasks.md 中该任务的状态行。
+8. 阶段结束运行 cargo build --locked、cargo fmt --check、cargo test --locked、cargo clippy --locked --all-targets -- -D warnings、git diff --check 和 S3 e2e，汇总到 tmp/index-refactor/s6/ir-s6-progress.md。不提交 commit。docs/ 下文档使用英文。
 
 任务：
 1. IR-P3-01 增量列式文件和裁剪元数据。依赖：IR-P2-04、IR-P1-02、IR-P1-04。从 IR-P0-03 移交：新格式整行可表示性检查接入 Put，在 durable decision 前拒绝，使用持久化的 history 参数。验收：原条款全部，覆盖 V01、V06、V15、V21、V23、V24。
@@ -198,8 +198,8 @@ S2 排在 S3 前，原因是 F2a（W-05）的 Q 瞬时恢复消费 W-12 的共�
 4. 某条验收需要后续阶段的交付物，而本 prompt 没有列出移交：不要停滞。把它记为计划缺陷，写明建议的接收任务，继续不依赖它的工作。该任务保持 partial，在阶段报告中汇总。不得修改验收标准迁就实现。
 5. Docker/S3 fixture 不可用时，记录“未运行”，不用 fake 代替，继续不依赖该证据的工作。
 6. 保持 C <= Q <= I、原结果身份、Unknown 解析、单 publication owner 和旧快照保护。reader 骨架未就绪时不发布、不回收、不授权删除，也不把它当作空库初始化。GC 不是 checkpoint 推进条件。
-7. 每项任务运行 focused tests，记录到 tmp/ir-<任务号小写>-progress.md：改动边界、实际命令和结果、故障用例、移交项、未解决问题、版本。证据齐全后更新 index-read-write-tasks.md 中该任务的状态行。
-8. 阶段结束运行 cargo build --locked、cargo fmt --check、cargo test --locked、cargo clippy --locked --all-targets -- -D warnings、git diff --check 和 S3 e2e，汇总到 tmp/ir-s7-progress.md。不提交 commit。docs/ 下文档使用英文。
+7. 每项任务运行 focused tests，记录到 tmp/index-refactor/<任务组小写>/ir-<任务号小写>-progress.md（例如 p2/ir-p2-01-progress.md）：改动边界、实际命令和结果、故障用例、移交项、未解决问题、版本。证据齐全后更新 index-read-write-tasks.md 中该任务的状态行。
+8. 阶段结束运行 cargo build --locked、cargo fmt --check、cargo test --locked、cargo clippy --locked --all-targets -- -D warnings、git diff --check 和 S3 e2e，汇总到 tmp/index-refactor/s7/ir-s7-progress.md。不提交 commit。docs/ 下文档使用英文。
 
 任务：
 1. IR-P4-01 恢复与原结果状态机。依赖：IR-P3-04。从 IR-P0-03 移交：Database 启动路径识别新格式 discriminator；旧格式和未知格式在数据 decoder 前拒绝；初始化不覆盖已有权威；恢复使用完整物理 PK 身份。不把新格式设为生产默认。验收：原条款全部，覆盖 V29；V03、V10、V12、V19、V20 的真实冷恢复记为待 F5 集成。
@@ -221,8 +221,8 @@ S2 排在 S3 前，原因是 F2a（W-05）的 Q 瞬时恢复消费 W-12 的共�
 2. 依赖覆盖：IR-P5-01 只依赖 IR-P0-02，已移除旧依赖 IR-P4-04。IR-P5-03 依赖 S7 完成。
 3. R 任务只交付设计文档，不实现 SnapshotScan、KivoScanExec、TableProvider、SQL 入口、缓存或查询执行器，不新增 DataFusion 依赖。B 任务只交付抽象、可编译骨架和测试 fake。
 4. 某条验收需要后续阶段的交付物：记为计划缺陷，写明建议的接收任务，继续其他工作。不得修改验收标准迁就实现。
-5. 每项任务记录到 tmp/ir-<任务号小写>-progress.md。证据齐全后更新 index-read-write-tasks.md 中该任务的状态行。设计文档放在 docs/，使用英文。
-6. 阶段结束：只修改文档时检查引用、术语、合同一致性和 git diff --check；修改了骨架代码时再运行 cargo build --locked、cargo fmt --check、cargo test --locked、cargo clippy --locked --all-targets -- -D warnings。汇总到 tmp/ir-s8-progress.md。不提交 commit。
+5. 每项任务记录到 tmp/index-refactor/<任务组小写>/ir-<任务号小写>-progress.md（例如 p2/ir-p2-01-progress.md）。证据齐全后更新 index-read-write-tasks.md 中该任务的状态行。设计文档放在 docs/，使用英文。
+6. 阶段结束：只修改文档时检查引用、术语、合同一致性和 git diff --check；修改了骨架代码时再运行 cargo build --locked、cargo fmt --check、cargo test --locked、cargo clippy --locked --all-targets -- -D warnings。汇总到 tmp/index-refactor/s8/ir-s8-progress.md。不提交 commit。
 
 任务：
 1. IR-P5-01 快照扫描与 PK 路径设计。依赖：IR-P0-02。验收：原条款全部。
@@ -243,8 +243,8 @@ S2 排在 S3 前，原因是 F2a（W-05）的 Q 瞬时恢复消费 W-12 的共�
 2. 依赖覆盖：本 prompt 的“依赖”和“移交”取代 index-read-write-tasks.md 中对应任务的旧“前置依赖”。D16 的性能通过判定移到生产启用 gate。
 3. 只有以下情况才停止整个阶段：本 prompt 列出的依赖实际缺失；合同冲突需要用户决定；本范围内无法修复的检查失败。停止时报告证据和建议。
 4. 不实现查询执行器来完成测试。未执行的 SQL、Range、cache 用例不标为通过。受控 reader 测量不当作真实 S3 或端到端查询性能。
-5. 每项任务记录到 tmp/ir-<任务号小写>-progress.md。证据齐全后更新 index-read-write-tasks.md 中该任务的状态行。
-6. 阶段结束运行 cargo build --locked、cargo fmt --check、cargo test --locked、cargo clippy --locked --all-targets -- -D warnings、git diff --check 和 S3 e2e；依赖有变化时检查 Cargo.lock diff 和 cargo tree -d。汇总到 tmp/ir-s9-progress.md。不提交 commit。docs/ 下文档使用英文。
+5. 每项任务记录到 tmp/index-refactor/<任务组小写>/ir-<任务号小写>-progress.md（例如 p2/ir-p2-01-progress.md）。证据齐全后更新 index-read-write-tasks.md 中该任务的状态行。
+6. 阶段结束运行 cargo build --locked、cargo fmt --check、cargo test --locked、cargo clippy --locked --all-targets -- -D warnings、git diff --check 和 S3 e2e；依赖有变化时检查 Cargo.lock diff 和 cargo tree -d。汇总到 tmp/index-refactor/s9/ir-s9-progress.md。不提交 commit。docs/ 下文档使用英文。
 
 任务：
 1. IR-P6-01 模型与故障矩阵。依赖：S8。按第 10 节区分实际测试、合同评审和待 F5 集成项，汇总 S1–S7 中全部移交项是否已在接收任务中验收。验收：原条款全部。

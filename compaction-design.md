@@ -11,7 +11,7 @@
 | C3 | 以 table 为单位。 | 选择、构建、提交以一个 history 为单位。逻辑 partition 不自动成为独立文件域（§5.5）。不同 table 共享有界 worker。 |
 | C4 | 可以 enable、disable。 | 开关控制新任务和安全取消点。文件属性可重建 catalog；失败记录是进程内状态，不能声称重启保留所有选择状态（§5.4）。 |
 
-本文的输入是 [讨论总结](compaction-discussion-summary.md)、[算法提议](tmp/compaction-unified-design.md)、[调研记录](tmp/compaction-research.md) 和当前工作区代码。当前代码以 `src/engine/checkpoint/compaction.rs`、`src/engine/write/checkpointing.rs`、`src/engine/write/publication.rs`、`src/engine/write/backlog.rs`、`src/engine/gc.rs` 和 `src/catalog/layout.rs` 为准。
+本文的输入是 [讨论总结](compaction-discussion-summary.md)、[算法提议](tmp/compaction/research/compaction-unified-design.md)、[调研记录](tmp/compaction/research/compaction-research.md) 和当前工作区代码。当前代码以 `src/engine/checkpoint/compaction.rs`、`src/engine/write/checkpointing.rs`、`src/engine/write/publication.rs`、`src/engine/write/backlog.rs`、`src/engine/gc.rs` 和 `src/catalog/layout.rs` 为准。
 
 文中数值分三类。标为"事实"的来自代码或文档。标为"估计"的来自模型，需要测量。其余是提议的默认值。
 

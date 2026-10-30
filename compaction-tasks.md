@@ -19,7 +19,7 @@
 ### 1.3 执行规则
 
 - 每个任务开始前重新检查工作树，保留用户未提交的修改。当前工作树有大量未提交改动（见 `git status`），任务只触碰"范围"列出的文件。
-- 每个任务在 `tmp/cp-<阶段小写>-<序号>-progress.md` 记录任务契约、基线、改动边界、实际运行的检查命令和输出、失败用例、未解决问题。
+- 每个任务在 `tmp/compaction/phase-<阶段小写>/cp-<阶段小写>-<序号>-progress.md` 记录任务契约、基线、改动边界、实际运行的检查命令和输出、失败用例、未解决问题。
 - 每个代码任务至少运行 `cargo build --locked`、`cargo fmt --check` 和任务列出的焦点测试。阶段 gate 运行 `cargo test --locked` 和 `cargo clippy --locked --all-targets -- -D warnings`。
 - 守护修复的测试必须先在修复前失败，再在修复后通过，两次结果都记录。
 - 不削弱验收条件、不跳过测试、不放宽容差来换取通过。
@@ -60,7 +60,7 @@ flowchart LR
 
 ## 2 CP-A：策略与选择器
 
-退出 gate：§8.1 的全部场景作为测试通过；F1、F2、F7 的回归测试在修复前失败、修复后通过；`cargo test --locked` 和 clippy 通过；`tmp/cp-a-gate-progress.md` 记录全部命令和输出。阶段 A 不宣称提交协议、GC 或在线延迟问题已解决。
+退出 gate：§8.1 的全部场景作为测试通过；F1、F2、F7 的回归测试在修复前失败、修复后通过；`cargo test --locked` 和 clippy 通过；`tmp/compaction/phase-a/cp-a-gate-progress.md` 记录全部命令和输出。阶段 A 不宣称提交协议、GC 或在线延迟问题已解决。
 
 ### CP-A-01 — 配置、输出容量与能力报告
 
@@ -74,7 +74,7 @@ flowchart LR
 - 验收：
   - `cargo test --locked --lib common::config::` 通过，新增测试覆盖：超出硬上限的目标被拒绝；`merge_base`、`fan_in`、`min_budget_bytes` 的边界；等容量配置合法但能力标志为"不能清理夹心小文件"；两倍配置能力标志为真。
   - `cargo build --locked` 通过，`grep -rn "target_file_bytes\|file_debt_limit" src/` 没有结果。
-  - `tmp/cp-a-01-progress.md` 记录每个新键的默认值和校验条件。
+  - `tmp/compaction/phase-a/cp-a-01-progress.md` 记录每个新键的默认值和校验条件。
 - 不做：不改变 flush 的 `rows_per_file`、`max_object_bytes`；不实现选择逻辑。
 
 ### CP-A-02 — 删除文件数准入（F2）
@@ -196,7 +196,7 @@ flowchart LR
 
 ## 3 CP-B：构建与提交协议
 
-退出 gate：§8.2 的全部场景作为测试通过；构建期间 flush 不返回 `Conflict`；`cargo test --locked` 和 clippy 通过；`tmp/cp-b-gate-progress.md` 记录。阶段 B 完成后提交仍有已定义的等待和资源影响，不宣称零影响。
+退出 gate：§8.2 的全部场景作为测试通过；构建期间 flush 不返回 `Conflict`；`cargo test --locked` 和 clippy 通过；`tmp/compaction/phase-b/cp-b-gate-progress.md` 记录。阶段 B 完成后提交仍有已定义的等待和资源影响，不宣称零影响。
 
 ### CP-B-01 — 独立 compaction 状态
 
@@ -290,7 +290,7 @@ flowchart LR
 
 ## 4 CP-C：GC 集成
 
-退出 gate：§7.1 的六项验收条件全部有测试证据；`make e2e` 通过；`tmp/cp-c-gate-progress.md` 记录。F3、F4 只在本阶段 gate 通过后关闭。
+退出 gate：§7.1 的六项验收条件全部有测试证据；`make e2e` 通过；`tmp/compaction/phase-c/cp-c-gate-progress.md` 记录。F3、F4 只在本阶段 gate 通过后关闭。
 
 ### CP-C-01 — manifest 退休候选列表
 
