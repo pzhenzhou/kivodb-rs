@@ -93,7 +93,7 @@ pub(crate) fn children(
     let mut stats = Vec::new();
     let mut blooms = Vec::new();
     if kind == "analytics-zonemap-shard/1" {
-        for field in actual.fields().iter().skip(12) {
+        for field in actual.fields().iter().skip(super::BLOOMS) {
             if let Some(key) = field.name().strip_prefix("bloom_") {
                 if !stats.is_empty() {
                     return Err(failure::corrupt("zonemap graph field order"));

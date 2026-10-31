@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use arrow_array::{Array, RecordBatch, StructArray};
-use vortex::VortexSessionDefault;
 use vortex::array::dtype::Nullability;
 use vortex::array::stream::ArrayStreamExt;
 use vortex::array::{VortexSessionExecute, expr};
@@ -11,9 +10,8 @@ use vortex::arrow::ArrowSessionExt;
 use vortex::buffer::ByteBuffer;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::io::runtime::tokio::TokioRuntime;
-use vortex::io::session::RuntimeSessionExt;
-use vortex::session::VortexSession;
 
+use super::segment_checksum;
 use crate::common::schema::{FieldPath, PhysicalLayout, TableDef};
 use crate::domain::error::EngineError;
 
@@ -29,11 +27,12 @@ pub(crate) async fn decode(
     rows: u64,
     decoded_bytes: u64,
 ) -> Result<RecordBatch, EngineError> {
-    let session = VortexSession::default().with_handle(TokioRuntime::current());
+    let session = segment_checksum::vortex_session(TokioRuntime::current());
     let file = session
         .open_options()
         .open_buffer(ByteBuffer::from(bytes))
         .map_err(corrupt)?;
+    segment_checksum::require_checksums(&file).map_err(corrupt)?;
     if file.row_count() != rows || rows == 0 || !layout.matches(definition) {
         return Err(corrupt("PK file row/schema identity"));
     }

@@ -163,7 +163,7 @@ impl PkSnapshot for ExactPkSource {
                             + file.file_id().len()
                             + file.cluster_bounds().0.len()
                             + file.cluster_bounds().1.len()
-                            + [file.data(), file.integrity(), file.metadata()]
+                            + [file.data(), file.metadata()]
                                 .iter()
                                 .map(|object| {
                                     size_of::<ObjectRef>()

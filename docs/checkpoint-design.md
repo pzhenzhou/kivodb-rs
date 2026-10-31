@@ -286,7 +286,7 @@ It exports arrays with the explicit Arrow target schema. Default inferred export
 can discard field metadata and is not sufficient for field identity or Variant.
 
 An empty file still requires descriptor, schema, and dtype validation. Recovery
-then constructs an empty Arrow batch directly. Vortex 0.88.0 cannot materialize
+then constructs an empty Arrow batch directly. Vortex 0.90.0 cannot materialize
 an empty canonical Variant. This branch preserves empty checkpoint semantics
 without treating an I/O or decoding error as an empty relation.
 

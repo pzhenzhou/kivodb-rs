@@ -46,7 +46,6 @@ fn entry(id: u64, lo: u64, hi: u64) -> Entry {
                 [3; 32],
                 lo.to_be_bytes().to_vec(),
                 hi.to_be_bytes().to_vec(),
-                object("integrity", ObjectKind::Integrity),
                 object("metadata", ObjectKind::FileMetadata),
                 64,
             )

@@ -32,8 +32,6 @@ pub(crate) fn role(key: &str) -> Result<ObjectKind, EngineError> {
         ObjectKind::PkShard
     } else if name == "schema" || name.starts_with("schema-revision-") {
         ObjectKind::Schema
-    } else if name.starts_with("data-") && name.ends_with(".integrity") {
-        ObjectKind::Integrity
     } else if name.starts_with("data-") {
         ObjectKind::Data
     } else if name.starts_with("metadata-")

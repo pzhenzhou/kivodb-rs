@@ -107,11 +107,7 @@ async fn analytics_checkpoint_retired_objects_follow_flush_and_compaction() {
         {
             continue;
         }
-        for reference in [
-            file.data().data(),
-            file.data().integrity(),
-            file.data().metadata(),
-        ] {
+        for reference in [file.data().data(), file.data().metadata()] {
             expected.push(retirement_identity(reference));
         }
         let object = reader.object(file.data().metadata()).await.unwrap();
@@ -139,7 +135,7 @@ async fn analytics_checkpoint_retired_objects_follow_flush_and_compaction() {
 async fn analytics_checkpoint_retired_manifest_limit_keeps_head() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = publication_tests::configured(&dir);
-    config.checkpoint.max_manifest_bytes = 10_000;
+    config.checkpoint.max_manifest_bytes = 8_000;
     config.compaction.enabled = true;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
     let (_service, table, memory, reader) = setup(&config).await;

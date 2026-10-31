@@ -70,7 +70,6 @@ impl ReferenceBound {
 pub enum ObjectKind {
     Data = 1,
     DirectoryPack = 2,
-    Integrity = 3,
     FileMetadata = 4,
     Selection = 5,
     Results = 6,
@@ -327,7 +326,6 @@ pub struct DataFileRef {
     comparator: [u8; 32],
     cluster_min: Vec<u8>,
     cluster_max: Vec<u8>,
-    integrity: Arc<ObjectRef>,
     metadata: Arc<ObjectRef>,
 }
 impl DataFileRef {
@@ -341,7 +339,6 @@ impl DataFileRef {
         comparator: [u8; 32],
         cluster_min: Vec<u8>,
         cluster_max: Vec<u8>,
-        integrity: Arc<ObjectRef>,
         metadata: Arc<ObjectRef>,
         key_cap: usize,
     ) -> Result<Self, FormatError> {
@@ -350,7 +347,6 @@ impl DataFileRef {
             || rows == 0
             || layout_version != 1
             || data.kind != ObjectKind::Data
-            || integrity.kind != ObjectKind::Integrity
             || metadata.kind != ObjectKind::FileMetadata
             || cluster_min.is_empty()
             || cluster_min > cluster_max
@@ -368,7 +364,6 @@ impl DataFileRef {
             comparator,
             cluster_min,
             cluster_max,
-            integrity,
             metadata,
         })
     }
@@ -395,10 +390,6 @@ impl DataFileRef {
 
     pub fn comparator(&self) -> &[u8; 32] {
         &self.comparator
-    }
-
-    pub fn integrity(&self) -> &Arc<ObjectRef> {
-        &self.integrity
     }
 
     pub fn metadata(&self) -> &Arc<ObjectRef> {
@@ -630,7 +621,6 @@ mod domain_tests {
                 [3; 32],
                 vec![1],
                 vec![2],
-                object(ObjectKind::Integrity),
                 object(ObjectKind::FileMetadata),
                 64,
             )

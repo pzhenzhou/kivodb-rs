@@ -58,7 +58,6 @@ pub(crate) fn file(v: &DataFileRef) -> Cell {
         B(v.comparator().to_vec()),
         B(lo.to_vec()),
         B(hi.to_vec()),
-        object(v.integrity()),
         object(v.metadata()),
     ])
 }
@@ -115,7 +114,6 @@ impl<'a> Objects<'a> {
         let kind = match self.kind.value(row) {
             1 => ObjectKind::Data,
             2 => ObjectKind::DirectoryPack,
-            3 => ObjectKind::Integrity,
             4 => ObjectKind::FileMetadata,
             5 => ObjectKind::Selection,
             6 => ObjectKind::Results,
@@ -230,7 +228,6 @@ pub(crate) struct DataFiles<'a> {
     comparator: &'a FixedSizeBinaryArray,
     cluster_min: &'a BinaryArray,
     cluster_max: &'a BinaryArray,
-    integrity: Objects<'a>,
     metadata: Objects<'a>,
 }
 impl<'a> DataFiles<'a> {
@@ -250,8 +247,7 @@ impl<'a> DataFiles<'a> {
             comparator: column(a, 5, true)?,
             cluster_min: column(a, 6, true)?,
             cluster_max: column(a, 7, true)?,
-            integrity: object(8)?,
-            metadata: object(9)?,
+            metadata: object(8)?,
         })
     }
 
@@ -265,7 +261,6 @@ impl<'a> DataFiles<'a> {
             hash_at(self.comparator, row)?,
             self.cluster_min.value(row).to_vec(),
             self.cluster_max.value(row).to_vec(),
-            self.integrity.get(row)?,
             self.metadata.get(row)?,
             key_cap,
         )?))

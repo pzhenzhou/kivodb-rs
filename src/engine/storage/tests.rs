@@ -154,8 +154,9 @@ fn analytics_physical_columns_preserve_stamps_row_order_and_variant() {
     });
 }
 
+mod checksum;
+mod data_write;
 mod dynamic;
-mod flat;
 
 mod fixtures;
 use fixtures::{assert_values, physical_batch, variant_at};

@@ -143,12 +143,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                         let entry = shard
                             .entry(&layout, row, self.view.schema().limits().max_key_bytes)
                             .map_err(format_error)?;
-                        for object in [
-                            entry.file.data(),
-                            entry.file.integrity(),
-                            entry.file.metadata(),
-                            &entry.sparse,
-                        ] {
+                        for object in [entry.file.data(), entry.file.metadata(), &entry.sparse] {
                             children.push(references::identity(object)?);
                         }
                         for bloom in entry.blooms.values() {

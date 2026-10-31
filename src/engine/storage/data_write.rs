@@ -1,30 +1,30 @@
-//! Minimal uncompressed Vortex writer experiment. No production format switch.
+//! Segmented, compressed Vortex data file writer with per-segment CRC32C.
+//! Admission and resource claims: docs/index-flat-write-bound.md.
 use std::sync::Arc;
 
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::DataType;
 use vortex::arrow::ArrowSessionExt;
-use vortex::file::WriteOptionsSessionExt;
-use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+use vortex::file::{WriteOptionsSessionExt, WriteStrategyBuilder, WriteSummary};
 use vortex::session::VortexSession;
 
 use super::StorageError;
+use super::segment_checksum::ChecksumStrategy;
 
-/// Structural input bounds for the single-chunk strategy. This tracks byte
-/// components separately; it is not a quota or a process RSS estimate.
+/// Physical shape of one input batch. Admission compares it with configured
+/// caps; it is not a quota or a process RSS estimate.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct FlatInput {
+pub(crate) struct DataInput {
     pub retained_input: u64,
     pub array_nodes: u64,
     pub array_elements: u64,
-    pub schema_bytes: u64,
     pub depth: u64,
 }
-impl FlatInput {
+impl DataInput {
     pub fn inspect(batch: &RecordBatch) -> Result<Self, StorageError> {
         if batch.num_rows() == 0 || batch.num_columns() == 0 {
             return Err(StorageError::Unsupported(
-                "flat probe requires a nonempty batch".into(),
+                "data write requires a nonempty batch".into(),
             ));
         }
         fn visit(
@@ -36,7 +36,7 @@ impl FlatInput {
         ) -> Result<(), StorageError> {
             *maximum_depth = (*maximum_depth).max(depth);
             if depth > u64::from(crate::common::config::MAX_ANALYTICS_DATA_DEPTH) {
-                return Err(StorageError::Unsupported("flat probe depth".into()));
+                return Err(StorageError::Unsupported("data write depth".into()));
             }
             match data.data_type() {
                 DataType::Null
@@ -55,17 +55,17 @@ impl FlatInput {
                 | DataType::Timestamp(_, _)
                 | DataType::Struct(_)
                 | DataType::List(_) => {}
-                _ => return Err(StorageError::Unsupported("flat probe input type".into())),
+                _ => return Err(StorageError::Unsupported("data write input type".into())),
             }
             *nodes = nodes
                 .checked_add(1)
                 .ok_or(StorageError::ResourceExhausted {
-                    resource: "flat array nodes",
+                    resource: "data array nodes",
                     limit: usize::MAX,
                 })?;
             if *nodes > 4096 {
                 return Err(StorageError::ResourceExhausted {
-                    resource: "flat physical nodes",
+                    resource: "data physical nodes",
                     limit: 4096,
                 });
             }
@@ -73,7 +73,7 @@ impl FlatInput {
                 elements
                     .checked_add(data.len() as u64)
                     .ok_or(StorageError::ResourceExhausted {
-                        resource: "flat elements",
+                        resource: "data elements",
                         limit: usize::MAX,
                     })?;
             for child in data.child_data() {
@@ -83,14 +83,14 @@ impl FlatInput {
         }
         fn extensions(field: &arrow_schema::Field, depth: u16) -> Result<(), StorageError> {
             if depth > crate::common::config::MAX_ANALYTICS_DATA_DEPTH {
-                return Err(StorageError::Unsupported("flat probe schema depth".into()));
+                return Err(StorageError::Unsupported("data write schema depth".into()));
             }
             if let Some(name) = field.metadata().get("ARROW:extension:name") {
                 if name != "arrow.parquet.variant" {
-                    return Err(StorageError::Unsupported("flat probe extension".into()));
+                    return Err(StorageError::Unsupported("data write extension".into()));
                 }
                 let DataType::Struct(fields) = field.data_type() else {
-                    return Err(StorageError::Unsupported("flat Variant storage".into()));
+                    return Err(StorageError::Unsupported("data Variant storage".into()));
                 };
                 if fields.len() != 2
                     || fields[0].name() != "metadata"
@@ -98,7 +98,7 @@ impl FlatInput {
                     || fields.iter().any(|f| *f.data_type() != DataType::Binary)
                 {
                     return Err(StorageError::Unsupported(
-                        "flat probe requires unshredded Variant".into(),
+                        "data write requires unshredded Variant".into(),
                     ));
                 }
             }
@@ -121,26 +121,21 @@ impl FlatInput {
         for array in batch.columns() {
             visit(&array.to_data(), &mut nodes, &mut elements, 1, &mut depth)?;
         }
-        // Bound schema serialization before building an IPC buffer. Arrow's
-        // field size includes nested types, names and metadata capacities.
-        let mut schema_memory = batch.schema_ref().fields().size() as u64;
-        for (key, value) in batch.schema_ref().metadata() {
-            schema_memory = schema_memory
-                .checked_add((key.capacity() + value.capacity() + 64) as u64)
-                .ok_or_else(|| StorageError::Encoding("schema size overflow".into()))?;
-        }
-        let schema_bytes = schema_memory
-            .checked_mul(4)
-            .and_then(|v| v.checked_add(nodes * 256))
-            .and_then(|v| v.checked_add(4096))
-            .ok_or_else(|| StorageError::Encoding("schema bound overflow".into()))?;
         Ok(Self {
             retained_input: batch.get_array_memory_size() as u64,
             array_nodes: nodes,
             array_elements: elements,
-            schema_bytes,
             depth,
         })
+    }
+
+    /// Upper bound of the canonical Vortex form of this input. Vortex strings
+    /// use 16-byte views where Arrow uses offsets. The encoded output is never
+    /// larger than the canonical form, because the compressor keeps a scheme
+    /// only when its result is smaller.
+    pub fn canonical_bytes(&self) -> u64 {
+        self.retained_input
+            .saturating_add(self.array_elements.saturating_mul(16))
     }
 }
 
@@ -159,36 +154,19 @@ pub(super) async fn encode_into<W: vortex::io::VortexWrite>(
     session: &VortexSession,
     batch: RecordBatch,
     output: &mut W,
-) -> Result<vortex::file::WriteSummary, StorageError> {
-    encode_bounded(
-        session,
-        batch,
-        output,
-        crate::common::config::FlatWriteLimits::correctness_profile(),
-    )
-    .await
+) -> Result<WriteSummary, StorageError> {
+    encode_bounded(session, batch, output, 64 << 20).await
 }
 
+/// Write `batch` as one data file. `output` enforces the file byte cap; this
+/// function checks the written footer against `footer_bytes`.
 pub(super) async fn encode_bounded<W: vortex::io::VortexWrite>(
     session: &VortexSession,
     batch: RecordBatch,
     output: &mut W,
-    limits: crate::common::config::FlatWriteLimits,
-) -> Result<vortex::file::WriteSummary, StorageError> {
-    let input = FlatInput::inspect(&batch)?;
-    let bound = crate::common::config::FlatEncodingBound::derive(
-        input.retained_input,
-        input.array_nodes,
-        input.schema_bytes,
-        input.depth,
-    )
-    .map_err(|e| StorageError::Encoding(e.to_string()))?;
-    if !limits.admits(bound) {
-        return Err(StorageError::ResourceExhausted {
-            resource: "flat write admission",
-            limit: limits.file_bytes.min(usize::MAX as u64) as usize,
-        });
-    }
+    footer_bytes: u64,
+) -> Result<WriteSummary, StorageError> {
+    DataInput::inspect(&batch)?;
     let schema = batch.schema();
     let mut metadata = Vec::new();
     let mut writer = arrow_ipc::writer::StreamWriter::try_new(&mut metadata, &schema)
@@ -197,36 +175,26 @@ pub(super) async fn encode_bounded<W: vortex::io::VortexWrite>(
         .finish()
         .map_err(|e| StorageError::Encoding(e.to_string()))?;
     drop(writer);
-    if metadata.len() as u64 > input.schema_bytes {
-        return Err(StorageError::Encoding(
-            "IPC schema exceeds structural bound".into(),
-        ));
-    }
     let array = session
         .arrow()
         .from_arrow_record_batch(batch, &schema)
         .map_err(|e| StorageError::Encoding(e.to_string()))?;
-    let audited = audit_array(session, &array, 0)?;
-    if audited.nodes > bound.canonical_nodes
-        || audited.buffers > 65535
-        || audited.buffer_bytes > input.retained_input + bound.canonical_nodes * 128
-    {
-        return Err(StorageError::Unsupported(
-            "flat serialization shape exceeds audited model".into(),
-        ));
-    }
     let mut draining = DrainSink {
         inner: output,
         first_error: None,
     };
     let result = session
         .write_options()
+        // Nested Variant has no min/max builder in Vortex 0.90. Zone maps
+        // inside the layout keep per-block statistics.
         .with_file_statistics(Vec::new())
         .with_metadata_segment(
             "kivodb.arrow-schema/1",
             vortex::buffer::ByteBuffer::from(metadata),
         )
-        .with_strategy(Arc::new(FlatLayoutStrategy::default()))
+        .with_strategy(Arc::new(ChecksumStrategy::new(
+            WriteStrategyBuilder::from_session(session).build(),
+        )))
         .write(&mut draining, array.to_array_stream())
         .await;
     // Every sink failure is deferred until Vortex has awaited its layout task.
@@ -235,112 +203,24 @@ pub(super) async fn encode_bounded<W: vortex::io::VortexWrite>(
         return Err(StorageError::Encoding(error.to_string()));
     }
     let summary = result.map_err(|e| StorageError::Encoding(e.to_string()))?;
-    if summary.footer().segment_map().len() != 1 || summary.size() > bound.file_bytes {
-        return Err(StorageError::Encoding(
-            "flat file exceeds structural model".into(),
-        ));
-    }
-    let segment = &summary.footer().segment_map()[0];
-    let footer_bytes = summary.size() - segment.offset - u64::from(segment.length);
-    if footer_bytes > bound.footer_bytes {
-        return Err(StorageError::Encoding(
-            "flat footer exceeds structural model".into(),
-        ));
+    let data_end = summary
+        .footer()
+        .segment_map()
+        .iter()
+        .map(|segment| segment.offset + u64::from(segment.length))
+        .max()
+        .unwrap_or(0);
+    if summary.size().saturating_sub(data_end) > footer_bytes {
+        return Err(StorageError::ResourceExhausted {
+            resource: "data file footer",
+            limit: footer_bytes.min(usize::MAX as u64) as usize,
+        });
     }
     Ok(summary)
 }
 
-#[derive(Default)]
-struct AuditedArray {
-    nodes: u64,
-    buffers: u64,
-    buffer_bytes: u64,
-}
-fn audit_array(
-    session: &VortexSession,
-    array: &vortex::array::ArrayRef,
-    depth: u64,
-) -> Result<AuditedArray, StorageError> {
-    use vortex::array::session::ArraySessionExt;
-    use vortex::expr::stats::Stat;
-    let id = array.encoding_id();
-    if depth > 128
-        || !matches!(
-            id.as_str(),
-            "vortex.struct"
-                | "vortex.primitive"
-                | "vortex.bool"
-                | "vortex.varbin"
-                | "vortex.list"
-                | "vortex.ext"
-                | "vortex.decimal"
-                | "vortex.null"
-                | "vortex.variant"
-                | "vortex.parquet.variant"
-                | "vortex.constant"
-        )
-    {
-        return Err(StorageError::Unsupported(format!(
-            "unaudited flat encoding {id}"
-        )));
-    }
-    if id.as_str() == "vortex.constant" && !matches!(array.dtype(), vortex::dtype::DType::Bool(_)) {
-        return Err(StorageError::Unsupported(
-            "only boolean validity constants are audited".into(),
-        ));
-    }
-    // Fresh imports belong exclusively to this experiment. Remove import-time
-    // stats so arbitrary ScalarValue payloads cannot enter array serialization.
-    for stat in [
-        Stat::IsConstant,
-        Stat::IsSorted,
-        Stat::IsStrictSorted,
-        Stat::Max,
-        Stat::Min,
-        Stat::Sum,
-        Stat::NullCount,
-        Stat::UncompressedSizeInBytes,
-        Stat::NaNCount,
-    ] {
-        array.statistics().clear(stat);
-    }
-    let wire = session
-        .array_serialize(array)
-        .map_err(|e| StorageError::Encoding(e.to_string()))?
-        .ok_or_else(|| StorageError::Unsupported("flat array serializer".into()))?;
-    if wire.serialized_id != id || wire.metadata.len() > 32 || wire.buffers.len() > 2 {
-        return Err(StorageError::Unsupported(format!(
-            "unaudited flat wire representation {id}"
-        )));
-    }
-    let mut result = AuditedArray {
-        nodes: 1,
-        buffers: wire.buffers.len() as u64,
-        buffer_bytes: 0,
-    };
-    for buffer in wire.buffers {
-        if buffer.alignment().as_usize() > 64 {
-            return Err(StorageError::Unsupported("flat buffer alignment".into()));
-        }
-        result.buffer_bytes = result
-            .buffer_bytes
-            .checked_add(buffer.len() as u64)
-            .ok_or_else(|| StorageError::Encoding("flat buffer size overflow".into()))?;
-    }
-    for child in wire.children {
-        let child = audit_array(session, &child, depth + 1)?;
-        result.nodes += child.nodes;
-        result.buffers += child.buffers;
-        result.buffer_bytes = result
-            .buffer_bytes
-            .checked_add(child.buffer_bytes)
-            .ok_or_else(|| StorageError::Encoding("flat buffer size overflow".into()))?;
-    }
-    Ok(result)
-}
-
-/// Test prototype only. Deferred errors prevent early writer return while a
-/// layout task owns buffers. Callers must retain and join the outer task too.
+/// Deferred errors prevent early writer return while a layout task owns
+/// buffers. Callers must retain and join the outer task too.
 struct DrainSink<'a, W> {
     inner: &'a mut W,
     first_error: Option<std::io::Error>,

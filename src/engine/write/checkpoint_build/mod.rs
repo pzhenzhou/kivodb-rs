@@ -281,13 +281,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                                 )?
                                 .wait()
                                 .await?;
-                            Ok(vec![
-                                (
-                                    name.replacen("data-", "integrity-", 1),
-                                    uploaded.integrity.descriptor().clone(),
-                                ),
-                                (name, uploaded.data),
-                            ])
+                            Ok(vec![(name, uploaded.data)])
                         } else {
                             let object = self
                                 .writer

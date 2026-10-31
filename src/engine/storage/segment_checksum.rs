@@ -1,0 +1,280 @@
+//! CRC32C per Vortex segment, stored in the same file.
+//!
+//! `ChecksumStrategy` wraps the root write strategy. Every data segment passes
+//! through its sink, which records the CRC32C of the stored segment bytes. The
+//! returned root layout `kivodb.crc32c` holds these values as layout metadata
+//! in the footer. Its reader verifies each segment before the child decodes it.
+//! The footer and metadata segments do not pass through the sink.
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use vortex::VortexSessionDefault;
+use vortex::array::RawMetadata;
+use vortex::buffer::ByteBuffer;
+use vortex::dtype::DType;
+use vortex::editions::{
+    Edition, EditionDeclaration, EditionFamily, EditionId, EditionMember, EditionSessionExt,
+};
+use vortex::error::{VortexResult, vortex_bail, vortex_err};
+use vortex::file::VortexFile;
+use vortex::io::runtime::Handle;
+use vortex::io::session::RuntimeSessionExt;
+use vortex::layout::segments::{
+    SegmentFuture, SegmentId, SegmentSink, SegmentSinkRef, SegmentSource,
+};
+use vortex::layout::sequence::{SendableSequentialStream, SequenceId, SequencePointer};
+use vortex::layout::session::LayoutSessionExt;
+use vortex::layout::{
+    Layout, LayoutChildType, LayoutDeserializeArgs, LayoutEncoding, LayoutId, LayoutParts,
+    LayoutReaderContext, LayoutReaderRef, LayoutRef, LayoutStrategy, LayoutWriterContext, VTable,
+    layout_children,
+};
+use vortex::session::VortexSession;
+use vortex::session::registry::CachedId;
+
+const CHECKSUM_BYTES: usize = size_of::<u32>();
+const LAYOUT_ID: &str = "kivodb.crc32c";
+
+// Vortex writers emit only layouts of an enabled edition. KivoDB declares its
+// own edition family, as Vortex expects of crates with additional encodings.
+static FAMILY: EditionFamily = EditionFamily {
+    name: "kivodb",
+    origin: "kivodb",
+    doc: "Layouts that KivoDB writes into its own data files.",
+};
+static DECLARATION: EditionDeclaration = EditionDeclaration {
+    edition: Edition {
+        id: EditionId::new("kivodb", 2026, 10, 0),
+        min_library_version: None,
+    },
+    added: &[EditionMember::layout(&LAYOUT_ID)],
+};
+
+/// Return a session that can read and write checksummed data files. Every
+/// session that opens a data file comes from here.
+pub(crate) fn vortex_session(runtime: Handle) -> VortexSession {
+    let session = VortexSession::default().with_handle(runtime);
+    session
+        .layouts()
+        .register(&Checksummed as &dyn LayoutEncoding);
+    session
+        .editions()
+        .declare_family(&FAMILY)
+        .and_then(|()| session.register_edition(&DECLARATION))
+        .and_then(|()| session.enable_edition(DECLARATION.edition.id))
+        .expect("the static kivodb edition is valid in a fresh session");
+    session
+}
+
+/// Reject a data file whose root layout carries no segment checksums.
+pub(crate) fn require_checksums(file: &VortexFile) -> VortexResult<()> {
+    if file.footer().layout().encoding_id() != VTable::id(&Checksummed) {
+        vortex_bail!("data file has no segment checksums");
+    }
+    Ok(())
+}
+
+/// Write strategy that records the CRC32C of every segment written by `child`.
+pub(crate) struct ChecksumStrategy {
+    child: Arc<dyn LayoutStrategy>,
+}
+
+impl ChecksumStrategy {
+    pub(crate) fn new(child: Arc<dyn LayoutStrategy>) -> Self {
+        Self { child }
+    }
+}
+
+impl LayoutStrategy for ChecksumStrategy {
+    // Expanded form of the `#[async_trait]` signature declared by Vortex.
+    fn write_stream<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        ctx: LayoutWriterContext,
+        segment_sink: SegmentSinkRef,
+        stream: SendableSequentialStream,
+        eof: SequencePointer,
+        session: &'life1 VortexSession,
+    ) -> Pin<Box<dyn Future<Output = VortexResult<LayoutRef>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let sink = Arc::new(ChecksumSink {
+                inner: segment_sink,
+                checksums: Mutex::default(),
+            });
+            let child = self
+                .child
+                .write_stream(ctx, sink.clone(), stream, eof, session)
+                .await?;
+            let checksums = sink.finish()?;
+            let layout = LayoutParts::new(
+                Checksummed,
+                child.dtype().clone(),
+                child.row_count(),
+                Vec::new(),
+                layout_children(vec![child]),
+                ChecksumData { checksums },
+            )
+            .into_typed();
+            Ok(layout.into_layout())
+        })
+    }
+}
+
+/// Forwards segments and records their CRC32C under the assigned segment ID.
+struct ChecksumSink {
+    inner: SegmentSinkRef,
+    checksums: Mutex<BTreeMap<u32, u32>>,
+}
+
+impl ChecksumSink {
+    /// Return the checksums in segment ID order. The file sink assigns IDs
+    /// from zero without gaps; any other sequence is a writer bug.
+    fn finish(&self) -> VortexResult<Arc<[u32]>> {
+        let checksums = std::mem::take(
+            &mut *self
+                .checksums
+                .lock()
+                .map_err(|_| vortex_err!("segment checksum state poisoned"))?,
+        );
+        if checksums.keys().copied().ne(0..checksums.len() as u32) {
+            vortex_bail!("segment IDs are not contiguous from zero");
+        }
+        Ok(checksums.into_values().collect())
+    }
+}
+
+impl SegmentSink for ChecksumSink {
+    // Expanded form of the `#[async_trait]` signature declared by Vortex.
+    fn write<'life0, 'async_trait>(
+        &'life0 self,
+        sequence_id: SequenceId,
+        buffers: Vec<ByteBuffer>,
+    ) -> Pin<Box<dyn Future<Output = VortexResult<SegmentId>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            // The stored segment is the concatenation of `buffers`.
+            let checksum = buffers.iter().fold(0, |crc, buffer| {
+                crc32c::crc32c_append(crc, buffer.as_slice())
+            });
+            let id = self.inner.write(sequence_id, buffers).await?;
+            let previous = self
+                .checksums
+                .lock()
+                .map_err(|_| vortex_err!("segment checksum state poisoned"))?
+                .insert(*id, checksum);
+            if previous.is_some() {
+                vortex_bail!("segment {id} written twice");
+            }
+            Ok(id)
+        })
+    }
+}
+
+/// Root layout `kivodb.crc32c`: one transparent child and no own segments.
+#[derive(Clone, Debug)]
+pub(crate) struct Checksummed;
+
+/// CRC32C of every segment in the file, indexed by segment ID.
+#[derive(Clone, Debug)]
+pub(crate) struct ChecksumData {
+    checksums: Arc<[u32]>,
+}
+
+impl VTable for Checksummed {
+    type LayoutData = ChecksumData;
+    type Metadata = RawMetadata;
+
+    fn id(&self) -> LayoutId {
+        static ID: CachedId = CachedId::new(LAYOUT_ID);
+        *ID
+    }
+
+    fn metadata(layout: &Layout<Self>) -> Self::Metadata {
+        RawMetadata(
+            layout
+                .checksums
+                .iter()
+                .flat_map(|checksum| checksum.to_le_bytes())
+                .collect(),
+        )
+    }
+
+    fn deserialize(
+        &self,
+        args: &LayoutDeserializeArgs<'_>,
+        metadata: &Vec<u8>,
+    ) -> VortexResult<Self::LayoutData> {
+        if !args.segment_ids.is_empty() || args.children.nchildren() != 1 {
+            vortex_bail!("checksum layout must have one child and no segments");
+        }
+        if !metadata.len().is_multiple_of(CHECKSUM_BYTES) {
+            vortex_bail!("checksum layout metadata length");
+        }
+        let checksums = metadata
+            .chunks_exact(CHECKSUM_BYTES)
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().expect("exact chunk")))
+            .collect();
+        Ok(ChecksumData { checksums })
+    }
+
+    fn child_dtype(layout: &Layout<Self>, slot: usize) -> VortexResult<DType> {
+        if slot != 0 {
+            vortex_bail!("checksum layout has no child {slot}");
+        }
+        Ok(layout.dtype().clone())
+    }
+
+    fn child_type(_layout: &Layout<Self>, _slot: usize) -> LayoutChildType {
+        LayoutChildType::Transparent("data".into())
+    }
+
+    fn new_reader(
+        layout: &Layout<Self>,
+        name: Arc<str>,
+        segment_source: Arc<dyn SegmentSource>,
+        session: &VortexSession,
+        ctx: &LayoutReaderContext,
+    ) -> VortexResult<LayoutReaderRef> {
+        let child = layout
+            .slot(0)?
+            .ok_or_else(|| vortex_err!("checksum layout has no child"))?;
+        let source = Arc::new(VerifyingSource {
+            inner: segment_source,
+            checksums: layout.checksums.clone(),
+        });
+        child.new_reader(name, source, session, ctx)
+    }
+}
+
+/// Verifies the CRC32C of each requested segment before returning it.
+struct VerifyingSource {
+    inner: Arc<dyn SegmentSource>,
+    checksums: Arc<[u32]>,
+}
+
+impl SegmentSource for VerifyingSource {
+    fn request(&self, id: SegmentId) -> SegmentFuture {
+        let expected = self.checksums.get(*id as usize).copied();
+        let segment = self.inner.request(id);
+        Box::pin(async move {
+            let expected = expected.ok_or_else(|| vortex_err!("segment {id} has no checksum"))?;
+            let handle = segment.await?;
+            let bytes = handle
+                .as_host_opt()
+                .ok_or_else(|| vortex_err!("segment {id} is not in host memory"))?;
+            if crc32c::crc32c(bytes.as_slice()) != expected {
+                vortex_bail!("segment {id} checksum mismatch");
+            }
+            Ok(handle)
+        })
+    }
+}

@@ -10,22 +10,19 @@ use tokio::time::Instant;
 
 use super::super::ANALYTICS_PREFIX;
 use super::{
-    DataObjects, DescriptorOwner, EncodedFile, FileDigests, FileTicket, FileWriter, UploadOwner,
-    UploadedArtifact, UploadedFile, VerifiedUpload, format_error, invalid, join_error, local,
-    object_ref,
+    DataObjects, EncodedFile, FileTicket, FileWriter, UploadOwner, UploadedArtifact, UploadedFile,
+    VerifiedUpload, invalid, join_error, local, object_ref,
 };
 use crate::common::config::{ANALYTICS_DATA_MAX_BYTES, COMPACTION_UPLOADS};
 use crate::domain::error::EngineError;
-use crate::object_store::{
-    ObjectBytes, ObjectError, ObjectKey, ReadTarget, VerifiedBytes, WriteCondition,
-};
+use crate::object_store::{ObjectBytes, ObjectError, ObjectKey, VerifiedBytes};
 use crate::protection::Output;
 use crate::resources::Claim;
 use crate::storage::analytics::{ObjectKind, ObjectRef, references};
 
 impl<S: DataObjects> FileWriter<S> {
     /// Upload a data file to `key` create-only. The ticket returns the confirmed
-    /// object and its integrity descriptor. An unknown create outcome is
+    /// object. An unknown create outcome is
     /// resolved by reading the object back within the configured retry limits.
     pub fn upload(
         self: &Arc<Self>,
@@ -38,9 +35,6 @@ impl<S: DataObjects> FileWriter<S> {
                 Ok(UploadedFile {
                     data: artifact.object,
                     rows: artifact.rows,
-                    integrity: artifact
-                        .integrity
-                        .ok_or_else(|| invalid("missing data integrity"))?,
                 })
             }))
     }
@@ -87,9 +81,6 @@ impl<S: DataObjects> FileWriter<S> {
                 Ok(UploadedFile {
                     data: a.object,
                     rows: a.rows,
-                    integrity: a
-                        .integrity
-                        .ok_or_else(|| invalid("missing data integrity"))?,
                 })
             }))
     }
@@ -102,10 +93,7 @@ impl<S: DataObjects> FileWriter<S> {
         deadline: Option<Instant>,
         protection: Option<Arc<Output>>,
     ) -> Result<FileTicket<Arc<ObjectRef>>, EngineError> {
-        if matches!(
-            kind,
-            ObjectKind::Data | ObjectKind::Integrity | ObjectKind::Manifest
-        ) {
+        if matches!(kind, ObjectKind::Data | ObjectKind::Manifest) {
             return Err(invalid("unsupported binary artifact kind"));
         }
         Ok(self
@@ -235,15 +223,6 @@ impl<S: DataObjects> FileWriter<S> {
                             {
                                 references::identity(&artifact.object)
                                     .and_then(|identity| output.confirmed(identity, children))
-                                    .and_then(|()| {
-                                        if let Some(integrity) = &artifact.integrity {
-                                            output.confirmed(
-                                                references::identity(integrity.descriptor())?,
-                                                Vec::new(),
-                                            )?;
-                                        }
-                                        Ok(())
-                                    })
                             } else {
                                 Ok(())
                             };
@@ -318,100 +297,13 @@ impl<S: DataObjects> FileWriter<S> {
         {
             return Err(invalid("data upload receipt mismatch"));
         }
-        let data = object_ref(identity, kind)?;
-        if kind != ObjectKind::Data {
-            return Ok(UploadedArtifact {
-                object: data,
-                integrity: None,
-                rows: file.rows,
-            });
-        }
-        let FileDigests::Data(digests) = &file.digests else {
+        let object = object_ref(identity, kind)?;
+        // Directory and selection artifacts report zero rows.
+        if kind == ObjectKind::Data && file.rows == 0 {
             return Err(invalid("artifact uploaded as a data file"));
-        };
-        let digests = digests.clone();
-        let table = self.identity.table_id.clone();
-        let history = self.identity.history_epoch.clone();
-        let reference = data.clone();
-        let descriptor = task::spawn_blocking(move || digests.freeze(&table, &history, reference))
-            .await
-            .map_err(join_error)?
-            .map_err(format_error)?;
-        let descriptor_key = ObjectKey::new(format!("{}.integrity", key.as_str()))?;
-        let body = ObjectBytes::from_bytes(
-            Bytes::from_owner(DescriptorOwner {
-                bytes: descriptor.bytes().clone(),
-                _upload: bytes,
-            }),
-            1 << 20,
-        )?;
-        {
-            let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
-            stats.objects += 1;
-            stats.bytes += body.len() as u64;
-            stats.last_key = descriptor_key.as_str().into();
         }
-        let mut receipt = None;
-        for _ in 0..self.config.retry_attempts {
-            if Instant::now() >= deadline {
-                break;
-            }
-            self.charge_upload(body.len() as u64)?;
-            self.stats
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .attempt_bytes += body.len() as u64;
-            match self
-                .objects
-                .put(
-                    descriptor_key.clone(),
-                    body.clone(),
-                    WriteCondition::IfAbsent,
-                )
-                .await
-            {
-                Ok(identity) => {
-                    receipt = Some(identity);
-                    break;
-                }
-                Err(
-                    error @ (ObjectError::OutcomeUnknown(_)
-                    | ObjectError::PreconditionFailed
-                    | ObjectError::Transient(_)),
-                ) => {
-                    last = error;
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                    match self
-                        .objects
-                        .read(ReadTarget::Latest(descriptor_key.clone()), 1 << 20)
-                        .await
-                    {
-                        Ok(object) if object.bytes.as_slice() == body.as_slice() => {
-                            receipt = Some(object.identity);
-                            break;
-                        }
-                        Ok(_) => {
-                            return Err(
-                                ObjectError::Conflict("integrity descriptor bytes".into()).into()
-                            );
-                        }
-                        Err(ObjectError::NotFound | ObjectError::Transient(_)) => {}
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        let receipt = object_ref(
-            receipt.ok_or(EngineError::Object(last))?,
-            ObjectKind::Integrity,
-        )?;
-        let integrity = descriptor.confirm(receipt).map_err(format_error)?;
         Ok(UploadedArtifact {
-            object: data,
-            integrity: Some(integrity),
+            object,
             rows: file.rows,
         })
     }

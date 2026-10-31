@@ -49,7 +49,6 @@ async fn backlog_accepts_put_above_former_file_limit_with_compaction_disabled() 
                 *file.comparator(),
                 file.cluster_bounds().0.to_vec(),
                 file.cluster_bounds().1.to_vec(),
-                file.integrity().clone(),
                 file.metadata().clone(),
                 usize::MAX,
             )

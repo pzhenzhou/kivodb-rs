@@ -216,7 +216,7 @@ reader must prove end-of-stream coverage before marking edges complete. A page
 from a different version or a repeated/nonadvancing cursor is corruption.
 
 Exclude manifest `parent` and `retired` from owning edges. Schema, directory,
-file, integrity, statistics, sparse, Bloom, selection, and result dependencies
+file, statistics, sparse, Bloom, selection, and result dependencies
 remain owning edges. A PK's logical FileKey is not an independent bare-object
 pin. Treat each directory pack as a physical deletion unit.
 

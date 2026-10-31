@@ -55,7 +55,7 @@ impl Entry {
             + min.len()
             + max.len()
             + data.file_id().len()) as u64;
-        for object in [data.data(), data.metadata(), data.integrity()] {
+        for object in [data.data(), data.metadata()] {
             charge += (object.key().len() + object.version().len() + 128) as u64;
         }
         let (table, history, file, _) = state.deleted().domain();

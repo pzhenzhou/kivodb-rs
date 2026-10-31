@@ -49,7 +49,7 @@ authority. This stage does not implement orphan collection or a global disk quot
 
 All control formats use JSON with unknown fields rejected. Manifest, artifact,
 index, KeyCodec, result, and posting versions start at 1. Unknown versions fail
-explicitly. Row and index data use Vortex 0.88 with Arrow 59.3.0. Dependency
+explicitly. Row and index data use Vortex 0.90 with Arrow 59.3.0. Dependency
 upgrades must revalidate this physical contract.
 
 The manifest contains history, schema definition, T, a fresh publication ID,
@@ -114,7 +114,7 @@ writer chooses the smallest payload. The validator checks versions, counts,
 full input consumption, page arithmetic, span, cardinality, and offset bounds.
 File ordinals and page calculations stay u64.
 
-Vortex file-level min/max statistics are disabled. Vortex 0.88 attempts to create
+Vortex file-level min/max statistics are disabled. Vortex 0.90 attempts to create
 an unavailable Variant builder for a nested struct statistic. The checkpoint's
 own range and typed-key validation provide its index integrity checks. Bloom is
 not implemented; configuration rejects `base_bloom = true`.

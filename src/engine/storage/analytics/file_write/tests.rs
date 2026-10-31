@@ -1,10 +1,11 @@
 use std::fs;
 use std::fs::OpenOptions;
 
-use arrow_array::{BinaryArray, RecordBatch};
+use arrow_array::{ArrayRef, BinaryArray, Int64Array, RecordBatch};
 
 use super::{tests, *};
 use crate::object_store::{Object, ObjectBytes, WriteCondition};
+use crate::storage::data_write::DataInput;
 struct Unavailable;
 impl MetadataObjects for Unavailable {
     async fn read(&self, _: ReadTarget, _: usize) -> Result<Object, ObjectError> {
@@ -102,6 +103,53 @@ async fn retained_outputs_charge_actual_bytes_and_allow_next_encoding() {
     writer.close().await.unwrap();
 }
 
+/// One row in 1,000 columns. Each column has its own segments, so the file is
+/// larger than the canonical input plus the per-file metadata allowance.
+fn wide_row() -> RecordBatch {
+    RecordBatch::try_from_iter((0..1000).map(|c| {
+        (
+            format!("c{c}"),
+            Arc::new(Int64Array::from(vec![c])) as ArrayRef,
+        )
+    }))
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_sink_claims_bytes_beyond_admission_and_rejects_without_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(Ledger::default());
+    let c = FileWriteConfig {
+        target_bytes: 1 << 20,
+        file_bytes: 1 << 20,
+        temporary_bytes: 1 << 20,
+        max_files: 1,
+        ..Default::default()
+    };
+    let admitted =
+        DataInput::inspect(&wide_row()).unwrap().canonical_bytes() + encode::FILE_METADATA_BYTES;
+    let writer = writer(dir.path().join("files"), c, ledger.clone());
+    let first = writer.encode(wide_row()).unwrap().wait().await.unwrap();
+    let length = first[0].length();
+    assert!(length > admitted, "{length} <= {admitted}");
+    assert_eq!(ledger.used("file temporary"), length);
+
+    // The retained file leaves room for the admission claim but not for the
+    // whole second file.
+    assert!(admitted <= (1 << 20) - length && 2 * length > 1 << 20);
+    assert!(matches!(
+        writer.encode(wide_row()).unwrap().wait().await,
+        Err(EngineError::ResourceExhausted {
+            resource: "analytics temporary files"
+        })
+    ));
+    assert_eq!(ledger.used("file temporary"), length);
+    assert_eq!(fs::read_dir(dir.path().join("files")).unwrap().count(), 1);
+    drop(first);
+    assert_eq!(ledger.used("file temporary"), 0);
+    writer.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_local_cleanup_retains_quota_until_retry_succeeds() {
     let dir = tempfile::tempdir().unwrap();
@@ -171,7 +219,51 @@ async fn bounded_split_releases_scratch_but_retains_files_and_rejects_single_row
         writer.encode(batch(1, 8)),
         Err(EngineError::Closed)
     ));
+
+    // Incompressible rows pass the canonical check at full size, but the file
+    // adds segment structure, so the sink overflows and the rows are halved.
+    let input = noise_batch(4, 64 << 10);
+    let canonical = DataInput::inspect(&input).unwrap().canonical_bytes();
+    let c = FileWriteConfig {
+        target_bytes: canonical,
+        file_bytes: canonical,
+        ..Default::default()
+    };
+    let directory = dir.path().join("overflow");
+    let writer = tests::writer(directory.clone(), c, ledger.clone());
+    let files = writer.encode(input).unwrap().wait().await.unwrap();
+    assert_eq!(files.iter().map(|f| f.rows()).collect::<Vec<_>>(), [2, 2]);
+    assert!(files.iter().all(|f| f.length() <= canonical));
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+    assert_eq!(
+        ledger.used("file temporary"),
+        files.iter().map(|f| f.length()).sum::<u64>()
+    );
+    drop(files);
+    assert_eq!(ledger.used("file temporary"), 0);
+    writer.close().await.unwrap();
 }
+
+/// Rows of pseudo-random bytes that BtrBlocks cannot compress.
+fn noise_batch(rows: usize, size: usize) -> RecordBatch {
+    let mut state = 0_u64;
+    let values = (0..rows)
+        .map(|_| {
+            (0..size / 8)
+                .flat_map(|_| {
+                    state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                    let mut z = state;
+                    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                    (z ^ (z >> 31)).to_le_bytes()
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let array = BinaryArray::from_iter_values(values.iter().map(Vec::as_slice));
+    RecordBatch::try_from_iter([("value", Arc::new(array) as ArrayRef)]).unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancellation_drains_encoding_and_source_mutation_is_detected_before_network() {
     let dir = tempfile::tempdir().unwrap();

@@ -244,7 +244,7 @@ DataFusion 以外、由 kivodb 决定的扩展因素：
 | GC 不被饿死的具体方法 | 详细设计 |
 | 单个 CPU 片段的长度上限（3.6 节规则 4，以及 GC 不被饿死） | 详细设计 |
 | 写 runtime 的 `max_blocking_threads` 默认值 | 详细设计 |
-| vortex-datafusion 0.88 能否把一个文件拆成多个 partition | 核对源码 |
+| vortex-datafusion 0.90 能否把一个文件拆成多个 partition | 核对源码 |
 | 查询扩展的效率目标 | 第一次建立基线之后 |
 
 ## 11 参考

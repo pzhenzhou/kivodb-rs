@@ -178,7 +178,6 @@ fn location(def: &TableDef) -> BaseLocation {
             [1; 32],
             vec![1],
             vec![3],
-            object(ObjectKind::Integrity),
             object(ObjectKind::FileMetadata),
             def.limits().max_key_bytes,
         )

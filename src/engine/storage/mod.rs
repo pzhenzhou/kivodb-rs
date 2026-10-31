@@ -15,8 +15,10 @@ mod tests;
 mod ownership;
 pub(crate) use ownership::{Retention, retain_reservation};
 
-pub(crate) mod flat_probe;
+pub(crate) mod data_write;
 
 pub(crate) mod pk_columns;
+
+pub(crate) mod segment_checksum;
 
 pub mod runs;

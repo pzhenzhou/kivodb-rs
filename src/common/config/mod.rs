@@ -10,8 +10,7 @@ pub(crate) use analytics::{
 };
 pub use analytics::{AnalyticsFormatLimits, ArtifactCaps, MAX_ANALYTICS_DATA_DEPTH};
 pub use analytics_io::{
-    ANALYTICS_DATA_MAX_BYTES, AnalyticsIoLimits, INTEGRITY_BLOCK_BYTES, index_node_charge,
-    validate_analytics_handoff,
+    ANALYTICS_DATA_MAX_BYTES, AnalyticsIoLimits, index_node_charge, validate_analytics_handoff,
 };
 
 mod objects;
@@ -42,8 +41,6 @@ pub use backlog::BacklogConfig;
 mod tuple_budget;
 pub use tuple_budget::TuplePageBudget;
 
-mod flat_encoding;
-pub(crate) use flat_encoding::{FlatEncodingBound, FlatWriteLimits};
 mod file_write;
 pub use file_write::FileWriteConfig;
 

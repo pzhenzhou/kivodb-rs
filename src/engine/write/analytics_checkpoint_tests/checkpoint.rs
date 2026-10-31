@@ -260,7 +260,7 @@ async fn analytics_checkpoint_incremental_rebase_results_and_file_reuse() {
             .lock()
             .unwrap()
             .keys()
-            .filter(|k| k.as_str().contains("/data-") && !k.as_str().ends_with(".integrity"))
+            .filter(|k| k.as_str().contains("/data-"))
             .count(),
         3
     );

@@ -74,6 +74,8 @@ fn page_ref() -> D {
         f("summary", summary(), false),
     ])
 }
+/// Number of fields in [`data_file`]. Zonemap shards flatten these fields first.
+pub(super) const DATA_FILE_FIELDS: usize = 9;
 pub(super) fn data_file() -> D {
     structure(vec![
         f("file_id", D::Utf8, false),
@@ -84,7 +86,6 @@ pub(super) fn data_file() -> D {
         hash("comparator"),
         f("cluster_min", D::Binary, false),
         f("cluster_max", D::Binary, false),
-        f("integrity", object(), false),
         f("metadata", object(), false),
     ])
 }

@@ -21,6 +21,12 @@ pub mod selection;
 mod snapshot;
 pub use snapshot::Snapshot;
 
+// Shard columns: the data file descriptor fields, then sparse, pk_covered,
+// the Bloom references and the statistics.
+const SPARSE: usize = schema::DATA_FILE_FIELDS;
+const PK_COVERED: usize = SPARSE + 1;
+const BLOOMS: usize = SPARSE + 2;
+
 pub(crate) fn bad() -> FormatError {
     FormatError::Corruption("zonemap metadata")
 }
@@ -143,7 +149,7 @@ impl Shard {
             .iter()
             .map(|entry| values::file(&entry.file))
             .collect::<Vec<_>>();
-        for index in 0..10 {
+        for index in 0..schema::DATA_FILE_FIELDS {
             let fields = cells
                 .iter()
                 .map(|cell| cell.fields().map(|fields| fields[index].clone()))
@@ -151,7 +157,7 @@ impl Shard {
             columns.push(arrays::array(layout.shard.field(index), &fields)?);
         }
         columns.push(arrays::array(
-            layout.shard.field(10),
+            layout.shard.field(SPARSE),
             &entries
                 .iter()
                 .map(|entry| values::object(&entry.sparse))
@@ -165,7 +171,7 @@ impl Shard {
         )));
         for (offset, key) in layout.bloom_keys.iter().enumerate() {
             columns.push(arrays::array(
-                layout.shard.field(12 + offset),
+                layout.shard.field(BLOOMS + offset),
                 &entries
                     .iter()
                     .map(|entry| {
@@ -294,8 +300,12 @@ impl Shard {
         let DataType::Struct(fields) = schema::data_file() else {
             unreachable!("fixed descriptor schema")
         };
-        let descriptor = StructArray::try_new(fields, self.batch.columns()[..10].to_vec(), None)
-            .map_err(|_| bad())?;
+        let descriptor = StructArray::try_new(
+            fields,
+            self.batch.columns()[..schema::DATA_FILE_FIELDS].to_vec(),
+            None,
+        )
+        .map_err(|_| bad())?;
         let file = values::DataFiles::new(&descriptor)?.get(row, key_cap)?;
         let object = |column: usize| -> Result<Option<Arc<ObjectRef>>, FormatError> {
             let array = self
@@ -309,13 +319,13 @@ impl Shard {
             }
             values::Objects::new(&array.slice(row, 1))?.get(0).map(Some)
         };
-        let sparse = object(10)?.ok_or_else(bad)?;
+        let sparse = object(SPARSE)?.ok_or_else(bad)?;
         if sparse.kind() != super::ObjectKind::Sparse {
             return Err(bad());
         }
         let mut blooms = BTreeMap::new();
         for (offset, key) in layout.bloom_keys.iter().enumerate() {
-            if let Some(value) = object(12 + offset)? {
+            if let Some(value) = object(BLOOMS + offset)? {
                 if value.kind() != super::ObjectKind::Bloom {
                     return Err(bad());
                 }
@@ -324,7 +334,7 @@ impl Shard {
         }
         let covered = self
             .batch
-            .column(11)
+            .column(PK_COVERED)
             .as_any()
             .downcast_ref::<BooleanArray>()
             .ok_or_else(bad)?;
@@ -333,7 +343,7 @@ impl Shard {
         }
         let statistics = RecordBatch::try_new(
             layout.statistics.clone(),
-            self.batch.columns()[12 + layout.bloom_keys.len()..]
+            self.batch.columns()[BLOOMS + layout.bloom_keys.len()..]
                 .iter()
                 .map(|array| array.slice(row, 1))
                 .collect(),

@@ -1,35 +1,50 @@
 //! Owned encoding, file bounds, and scratch-resource lifetimes.
 use std::fs;
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use arrow_array::{RecordBatch, UInt64Array};
+use sha2::{Digest, Sha256};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio::task;
-use vortex::VortexSessionDefault;
 use vortex::io::runtime::tokio::TokioRuntime;
-use vortex::io::session::RuntimeSessionExt;
-use vortex::session::VortexSession;
 
 use super::super::row_selection::SelectionPage;
 use super::{
-    ArtifactBytes, DataObjects, EncodedArtifact, EncodedFile, FileDigests, FileSink, FileTicket,
-    FileWriter, TempPath, format_error, integrity_error, invalid, join_error, local, storage,
+    ArtifactBytes, DataObjects, EncodedArtifact, EncodedFile, FileDigest, FileSink, FileTicket,
+    FileWriter, TempPath, format_error, invalid, join_error, local, storage,
 };
-use crate::common::config::{
-    ANALYTICS_DATA_MAX_BYTES, ArtifactCaps, FlatEncodingBound, FlatWriteLimits,
-};
+use crate::common::config::{ANALYTICS_DATA_MAX_BYTES, ArtifactCaps, FileWriteConfig};
 use crate::common::identity;
 use crate::domain::error::EngineError;
-use crate::format::integrity::hash_encoded_file;
 use crate::object_store;
 use crate::resources::{Claim, Lease};
 use crate::storage::analytics::FormatError;
-use crate::storage::flat_probe;
-use crate::storage::flat_probe::FlatInput;
+use crate::storage::data_write::DataInput;
+use crate::storage::{data_write, segment_checksum};
+
+/// Per-file allowance for the footer, segment headers, zone maps and padding.
+pub(super) const FILE_METADATA_BYTES: u64 = 64 << 10;
+
+/// Temporary disk claimed for one batch at admission. Encoded arrays are never
+/// larger than their canonical form. Per-segment structure is not bounded by
+/// the input, so the file sink claims bytes beyond this amount as it writes.
+fn temporary_claim(shape: &DataInput, config: &FileWriteConfig) -> u64 {
+    shape
+        .canonical_bytes()
+        .saturating_add(config.max_files as u64 * FILE_METADATA_BYTES)
+}
+
+/// Return whether one encoding job can hold the input, one canonical copy with
+/// the encoded output (which is never larger), and the admission claim.
+pub(crate) fn admits(shape: &DataInput, config: &FileWriteConfig) -> bool {
+    shape.retained_input <= config.input_bytes
+        && shape.canonical_bytes().saturating_mul(2) <= config.scratch_bytes
+        && temporary_claim(shape, config) <= config.temporary_bytes
+}
 
 impl<S: DataObjects> FileWriter<S> {
     /// Encode one domain-bound selection page for an immutable selection object.
@@ -109,6 +124,7 @@ impl<S: DataObjects> FileWriter<S> {
                 let mut guard = TempPath {
                     path: path.clone(),
                     lease: temporary.clone(),
+                    growth: None,
                     registry: owner.registry.clone(),
                     armed: true,
                 };
@@ -119,7 +135,7 @@ impl<S: DataObjects> FileWriter<S> {
                         "encoded artifact length",
                     )));
                 }
-                let digests = FileDigests::Artifact {
+                let digest = FileDigest {
                     length: bytes.len() as u64,
                     whole: object_store::digest(&bytes),
                 };
@@ -137,7 +153,7 @@ impl<S: DataObjects> FileWriter<S> {
                 )?;
                 let artifact = Arc::new(EncodedFile {
                     path,
-                    digests,
+                    digest,
                     rows: 0,
                     lease: Arc::new(completed),
                     registry: owner.registry.clone(),
@@ -161,23 +177,9 @@ impl<S: DataObjects> FileWriter<S> {
         self: &Arc<Self>,
         batch: RecordBatch,
     ) -> Result<FileTicket<Vec<Arc<EncodedFile>>>, EngineError> {
-        let shape = FlatInput::inspect(&batch).map_err(storage)?;
-        let bound = FlatEncodingBound::derive(
-            shape.retained_input,
-            shape.array_nodes,
-            shape.schema_bytes,
-            shape.depth,
-        )
-        .map_err(invalid)?;
-        let scratch = bound
-            .scratch_bytes
-            .saturating_add(shape.retained_input)
-            .saturating_add(shape.array_elements.saturating_mul(16));
+        let shape = DataInput::inspect(&batch).map_err(storage)?;
         let config = &self.config;
-        if scratch > config.scratch_bytes
-            || bound.footer_bytes > config.footer_bytes
-            || shape.retained_input > config.input_bytes
-        {
+        if !admits(&shape, config) {
             return Err(EngineError::ResourceExhausted {
                 resource: "analytics encoding shape",
             });
@@ -193,25 +195,22 @@ impl<S: DataObjects> FileWriter<S> {
                 ),
                 Claim::global(
                     "file scratch",
-                    scratch,
+                    config.scratch_bytes,
                     config.scratch_bytes * config.jobs as u64,
                 ),
                 Claim::global(
                     "file footer",
-                    bound.footer_bytes,
+                    config.footer_bytes,
                     config.footer_bytes * config.jobs as u64,
                 ),
                 Claim::global(
                     "file temporary",
-                    bound
-                        .file_bytes
-                        .saturating_mul(config.max_files as u64)
-                        .min(config.temporary_bytes),
+                    temporary_claim(&shape, config),
                     config.temporary_bytes * config.jobs as u64,
                 ),
                 Claim::global(
                     "file metadata",
-                    config.max_files as u64 * (64 << 10),
+                    config.max_files as u64 * FILE_METADATA_BYTES,
                     config.footer_bytes * config.jobs as u64,
                 ),
             ],
@@ -242,8 +241,11 @@ impl<S: DataObjects> FileWriter<S> {
         runtime: &Handle,
     ) -> Result<Vec<Arc<EncodedFile>>, EngineError> {
         fs::create_dir_all(&self.directory).map_err(local)?;
-        let session = runtime
-            .block_on(async { VortexSession::default().with_handle(TokioRuntime::current()) });
+        let session =
+            runtime.block_on(async { segment_checksum::vortex_session(TokioRuntime::current()) });
+        // Growth leases drop after the files in `output`, so a removed file
+        // releases its bytes only after the removal.
+        let mut grown = Vec::new();
         let mut output = Vec::new();
         let mut offset = 0;
         let mut remaining = temporary.amount("file temporary");
@@ -260,20 +262,13 @@ impl<S: DataObjects> FileWriter<S> {
                     UInt64Array::from_iter_values((offset..offset + rows).map(|n| n as u64));
                 let compact =
                     arrow_select::take::take_record_batch(&batch, &indices).map_err(invalid)?;
-                let shape = FlatInput::inspect(&compact).map_err(storage)?;
-                let bound = FlatEncodingBound::derive(
-                    shape.retained_input,
-                    shape.array_nodes,
-                    shape.schema_bytes,
-                    shape.depth,
-                )
-                .map_err(invalid)?;
+                let shape = DataInput::inspect(&compact).map_err(storage)?;
                 let target = if rows == 1 {
                     self.config.file_bytes
                 } else {
                     self.config.target_bytes
                 };
-                if bound.file_bytes > target {
+                if shape.canonical_bytes() > target {
                     if rows == 1 {
                         return Err(EngineError::ResourceExhausted {
                             resource: "single analytics row",
@@ -281,11 +276,6 @@ impl<S: DataObjects> FileWriter<S> {
                     }
                     rows = rows.div_ceil(2);
                     continue;
-                }
-                if bound.file_bytes > remaining {
-                    return Err(EngineError::ResourceExhausted {
-                        resource: "analytics temporary files",
-                    });
                 }
                 let path = self
                     .directory
@@ -296,47 +286,80 @@ impl<S: DataObjects> FileWriter<S> {
                     .write(true)
                     .open(&path)
                     .map_err(local)?;
+                let growth = self.reserve(
+                    vec![Claim::global(
+                        "file temporary",
+                        0,
+                        self.config.temporary_bytes * self.config.jobs as u64,
+                    )],
+                    "file temporary growth",
+                )?;
                 let mut guard = TempPath {
                     path: path.clone(),
                     lease: temporary.clone(),
+                    growth: Some(growth),
                     registry: self.registry.clone(),
                     armed: true,
                 };
                 let mut sink = FileSink {
                     file,
                     bytes: 0,
-                    limit: bound.file_bytes.min(self.config.file_bytes),
+                    limit: self.config.file_bytes,
+                    reserved: remaining,
+                    growth: guard
+                        .growth
+                        .as_mut()
+                        .expect("a new temporary path owns its growth lease"),
                     failure: None,
                 };
-                runtime
-                    .block_on(flat_probe::encode_bounded(
-                        &session,
-                        compact,
-                        &mut sink,
-                        FlatWriteLimits {
-                            file_bytes: self.config.file_bytes,
-                            scratch_bytes: self.config.scratch_bytes,
-                            footer_bytes: self.config.footer_bytes,
-                        },
-                    ))
-                    .map_err(|error| sink.failure.take().unwrap_or_else(|| storage(error)))?;
+                let written = runtime.block_on(data_write::encode_bounded(
+                    &session,
+                    compact,
+                    &mut sink,
+                    self.config.footer_bytes,
+                ));
+                if let Err(error) = written {
+                    let failure = sink.failure.take();
+                    let over_limit = matches!(
+                        failure,
+                        Some(EngineError::ResourceExhausted {
+                            resource: "analytics file limit"
+                        })
+                    );
+                    if !over_limit {
+                        return Err(failure.unwrap_or_else(|| storage(error)));
+                    }
+                    if rows == 1 {
+                        return Err(EngineError::ResourceExhausted {
+                            resource: "single analytics row",
+                        });
+                    }
+                    // The encoded file exceeded the cap. Drop the partial
+                    // file through its armed guard and retry with half the rows.
+                    rows = rows.div_ceil(2);
+                    continue;
+                }
                 sink.file.sync_all().map_err(local)?;
                 let length = sink.bytes;
                 sink.file.seek(SeekFrom::Start(0)).map_err(local)?;
-                let digests = FileDigests::Data(
-                    hash_encoded_file(&mut sink.file, length).map_err(integrity_error)?,
-                );
+                let digest = digest_file(&mut sink.file, length)?;
                 drop(sink);
                 // The completed owner now has the same path and lease; disarm the temporary guard.
                 let artifact = Arc::new(EncodedFile {
                     path: guard.path.clone(),
-                    digests,
+                    digest,
                     rows: rows as u64,
                     lease: temporary.clone(),
                     registry: self.registry.clone(),
                 });
                 guard.armed = false;
-                remaining -= length;
+                grown.push(
+                    guard
+                        .growth
+                        .take()
+                        .expect("a temporary path keeps its growth lease until completion"),
+                );
+                remaining = remaining.saturating_sub(length);
                 output.push(artifact);
                 offset += rows;
                 break;
@@ -353,6 +376,9 @@ impl<S: DataObjects> FileWriter<S> {
         }
         let mut completed =
             Arc::try_unwrap(temporary).map_err(|_| invalid("escaped temporary reservation"))?;
+        for growth in grown {
+            completed.merge(growth);
+        }
         completed.resize(
             "file temporary",
             output.iter().map(|f| f.length()).sum(),
@@ -360,7 +386,7 @@ impl<S: DataObjects> FileWriter<S> {
         )?;
         completed.resize(
             "file metadata",
-            output.len() as u64 * (64 << 10),
+            output.len() as u64 * FILE_METADATA_BYTES,
             "completed file metadata",
         )?;
         let completed = Arc::new(completed);
@@ -397,7 +423,7 @@ impl<S: DataObjects> FileWriter<S> {
                 ),
                 Claim::global(
                     "file metadata",
-                    64 << 10,
+                    FILE_METADATA_BYTES,
                     self.config.footer_bytes * self.config.jobs as u64,
                 ),
                 Claim::global(
@@ -417,8 +443,8 @@ impl<S: DataObjects> FileWriter<S> {
                 let _active = work_active;
                 let _work = work;
                 let mut file = File::open(&source).map_err(local)?;
-                let digests = hash_encoded_file(&mut file, length).map_err(integrity_error)?;
-                if digests.whole_digest() != &digest {
+                let encoded = digest_file(&mut file, length)?;
+                if encoded.whole != digest {
                     return Err(EngineError::Corruption {
                         reason: "encoded source digest changed".into(),
                     });
@@ -431,7 +457,7 @@ impl<S: DataObjects> FileWriter<S> {
                 fs::rename(source, &path).map_err(local)?;
                 Ok(Arc::new(EncodedFile {
                     path,
-                    digests: FileDigests::Data(digests),
+                    digest: encoded,
                     rows,
                     lease,
                     registry: owner.registry.clone(),
@@ -442,5 +468,49 @@ impl<S: DataObjects> FileWriter<S> {
             drop(active);
         });
         Ok(FileTicket { result })
+    }
+}
+
+/// Hash a completed local encoding without buffering the whole file. The owner
+/// runs this blocking operation off async workers and retains its file lease.
+fn digest_file(source: &mut impl Read, expected_length: u64) -> Result<FileDigest, EngineError> {
+    if expected_length == 0 || expected_length > ANALYTICS_DATA_MAX_BYTES {
+        return Err(format_error(FormatError::ResourceExhausted(
+            "encoded data file length",
+        )));
+    }
+    let mut whole = Sha256::new();
+    let mut buffer = [0; 64 << 10];
+    let mut remaining = expected_length;
+    while remaining != 0 {
+        let length = remaining.min(buffer.len() as u64) as usize;
+        let n = read_retrying(source, &mut buffer[..length])?;
+        if n == 0 {
+            return Err(format_error(FormatError::Corruption(
+                "encoded data file shrank",
+            )));
+        }
+        #[cfg(test)]
+        let _span = crate::object_store::hash_probe::measure(n as u64);
+        whole.update(&buffer[..n]);
+        remaining -= n as u64;
+    }
+    if read_retrying(source, &mut buffer[..1])? != 0 {
+        return Err(format_error(FormatError::Corruption(
+            "encoded data file grew",
+        )));
+    }
+    Ok(FileDigest {
+        length: expected_length,
+        whole: whole.finalize().into(),
+    })
+}
+
+fn read_retrying(source: &mut impl Read, buffer: &mut [u8]) -> Result<usize, EngineError> {
+    loop {
+        match source.read(buffer) {
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            result => return result.map_err(local),
+        }
     }
 }

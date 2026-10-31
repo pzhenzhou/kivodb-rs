@@ -1,14 +1,29 @@
 use std::sync::Arc;
 
 use kivodb::database::Database;
-use kivodb::object_store::ReadTarget;
+use kivodb::object_store::{ObjectError, ReadTarget};
 
 use super::proxy::{Fault, Proxy};
 use super::{config, key, options, runtime, spec, store, upstream};
 
+/// Incompressible rows (splitmix64), so the encoded file keeps the input size.
 fn file_batch(rows: usize, bytes_per_row: usize) -> arrow_array::RecordBatch {
-    let value = vec![23_u8; bytes_per_row];
-    let array = arrow_array::BinaryArray::from_iter_values((0..rows).map(|_| value.as_slice()));
+    let mut state = 0_u64;
+    let values: Vec<Vec<u8>> = (0..rows)
+        .map(|_| {
+            (0..bytes_per_row.div_ceil(8))
+                .flat_map(|_| {
+                    state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                    let mut z = state;
+                    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                    (z ^ (z >> 31)).to_le_bytes()
+                })
+                .take(bytes_per_row)
+                .collect()
+        })
+        .collect();
+    let array = arrow_array::BinaryArray::from_iter_values(values.iter());
     arrow_array::RecordBatch::try_from_iter([("value", Arc::new(array) as arrow_array::ArrayRef)])
         .unwrap()
 }
@@ -65,17 +80,15 @@ fn analytics_files_above_64_mib_and_at_256_mib_use_independent_upload_capacity()
             .await
             .unwrap();
         assert_eq!(verified.length, length);
-        let descriptor = s3
-            .read(
-                ReadTarget::Latest(key(uploaded.integrity.descriptor().key())),
+        // A data upload creates one object; checksums live inside the file.
+        assert!(matches!(
+            s3.read(
+                ReadTarget::Latest(key("rust-analytics-1/large.vortex.integrity")),
                 1 << 20,
             )
-            .await
-            .unwrap();
-        assert_eq!(
-            descriptor.identity.sha256,
-            *uploaded.integrity.descriptor().digest()
-        );
+            .await,
+            Err(ObjectError::NotFound)
+        ));
         let path = file.path().to_owned();
         drop(file);
         assert!(!path.exists());

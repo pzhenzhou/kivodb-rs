@@ -1154,7 +1154,7 @@ features when their implementation stage starts.
 | Prepared IPC/envelopes and reusable encoding scratch | Standard `Vec<u8>` / `Arc<[u8]>`, existing Arrow and backend APIs | Sealed validation context; explicit serialized-buffer ownership. No unbounded buffer pool or assumed zero-copy backend. |
 | Payload and persistence | Existing Arrow 59.3.0 and synchronous raft-engine 0.4.2 | Preserve pinned types and WAL contract. |
 | Checkpoint row gathering | Upstream Arrow selection kernels compatible with Arrow 59.3.0 | Gather final winners during background file layout; no duplicate-driven foreground gather. |
-| Checkpoint encoding / Dynamic | Vortex 0.88.0 and parquet-variant 59.3.0 | Physical Arrow/Variant file round trips use the project codec. Dynamic input conversion has a separate admission gate. No native Go bridge. |
+| Checkpoint encoding / Dynamic | Vortex 0.90.0 and parquet-variant 59.3.0 | Physical Arrow/Variant file round trips use the project codec. Dynamic input conversion has a separate admission gate. No native Go bridge. |
 | Temporary files, digests, random identities | `tempfile`, RustCrypto `sha2`, `uuid` v4 APIs | Checked sizes; immutable content identity; persistent uniqueness. `tempfile` currently exists only as a dev dependency. |
 | Remote I/O | Upstream Rust S3-capable adapter with atomic conditions | Select at the object adapter stage; verify retry, range, multipart, and cancellation behavior. Do not implement HTTP/S3 from scratch. |
 | Bloom | Optional; deferred dependency choice | Use an established implementation only after hash/seed/format and no-false-negative tests. Disabled output remains a complete checkpoint. |
@@ -1181,7 +1181,7 @@ nonzero u32 rate or the disabled state before constructing its quota. The
 performs one immediate check per batch. The pinned crate also brings its std
 support dependencies; this adapter does not use governor asynchronous waits.
 Neither component proves accepted-work ownership or full Engine integration.
-`vortex = 0.88.0` disables defaults and enables files, parquet-variant, and tokio.
+`vortex = 0.90.0` disables defaults and enables files, parquet-variant, and tokio.
 `parquet-variant = 59.3.0` disables direct defaults. The Vortex Variant adapter
 enables its default simdutf8 feature transitively. All Arrow crates resolve to
 59.3.0. The file codec uses an injected execution handle. Composition must keep

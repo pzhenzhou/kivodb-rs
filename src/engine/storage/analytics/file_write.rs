@@ -12,7 +12,6 @@ use tokio::time::Instant;
 use tokio::{task, time};
 use vortex::io::{IoBuf, VortexWrite};
 
-use super::integrity::{DataDigests, IntegrityFileError, IntegrityRef};
 use super::{FormatError, ObjectKind, ObjectRef};
 use crate::common::config::FileWriteConfig;
 use crate::common::identity::LogIdentity;
@@ -109,6 +108,7 @@ impl Default for Registry {
 struct CleanupDebt {
     path: PathBuf,
     _lease: Arc<Lease>,
+    _growth: Option<Lease>,
 }
 #[must_use]
 pub(crate) struct Active(Arc<Registry>);
@@ -134,17 +134,17 @@ impl Registry {
     }
 }
 
-/// Data files publish integrity blocks. Directory and selection artifacts are
-/// authenticated by their whole digest and per-page digests, so they hash once.
-enum FileDigests {
-    Data(DataDigests),
-    Artifact { length: u64, whole: [u8; 32] },
+/// Length and SHA-256 of a whole local file. Data files carry CRC32C per
+/// segment inside the Vortex file; the whole digest confirms the upload.
+struct FileDigest {
+    length: u64,
+    whole: [u8; 32],
 }
 /// A completed local artifact. The last source or transport owner removes the file.
 #[must_use]
 pub struct EncodedFile {
     path: PathBuf,
-    digests: FileDigests,
+    digest: FileDigest,
     rows: u64,
     lease: Arc<Lease>,
     registry: Arc<Registry>,
@@ -157,10 +157,7 @@ impl EncodedFile {
 
     /// Encoded length in bytes.
     pub fn length(&self) -> u64 {
-        match &self.digests {
-            FileDigests::Data(d) => d.length(),
-            FileDigests::Artifact { length, .. } => *length,
-        }
+        self.digest.length
     }
 
     /// Number of data rows in the file. Directory and selection artifacts report zero.
@@ -170,10 +167,7 @@ impl EncodedFile {
 
     /// SHA-256 digest of the whole file.
     pub fn digest(&self) -> [u8; 32] {
-        match &self.digests {
-            FileDigests::Data(d) => *d.whole_digest(),
-            FileDigests::Artifact { whole, .. } => *whole,
-        }
+        self.digest.whole
     }
 }
 impl Drop for EncodedFile {
@@ -188,6 +182,7 @@ impl Drop for EncodedFile {
                 .push(CleanupDebt {
                     path: self.path.clone(),
                     _lease: self.lease.clone(),
+                    _growth: None,
                 });
         }
     }
@@ -196,6 +191,8 @@ impl Drop for EncodedFile {
 struct TempPath {
     path: PathBuf,
     lease: Arc<Lease>,
+    /// Temporary bytes claimed while the file was written, beyond `lease`.
+    growth: Option<Lease>,
     registry: Arc<Registry>,
     armed: bool,
 }
@@ -214,6 +211,7 @@ impl Drop for TempPath {
                 .push(CleanupDebt {
                     path: self.path.clone(),
                     _lease: self.lease.clone(),
+                    _growth: self.growth.take(),
                 });
         }
     }
@@ -269,19 +267,16 @@ pub(crate) struct EncodedArtifact<T> {
     pub file: Arc<EncodedFile>,
     pub metadata: T,
 }
-/// Confirmed data and its binary integrity descriptor. Publication remains the caller's responsibility.
+/// Confirmed data. Publication remains the caller's responsibility.
 pub struct UploadedFile {
     /// The confirmed data object.
     pub data: Arc<ObjectRef>,
-    /// Binary integrity descriptor of `data`.
-    pub integrity: IntegrityRef,
     /// Number of rows in `data`.
     pub rows: u64,
 }
 
 struct UploadedArtifact {
     object: Arc<ObjectRef>,
-    integrity: Option<IntegrityRef>,
     rows: u64,
 }
 
@@ -495,13 +490,17 @@ impl AsRef<[u8]> for UploadOwner {
         &self.bytes
     }
 }
-struct FileSink {
+/// Writes one local data file. Bytes up to `reserved` use the claim taken at
+/// admission; the sink claims further bytes in `growth` before it writes them.
+struct FileSink<'a> {
     file: File,
     bytes: u64,
     limit: u64,
+    reserved: u64,
+    growth: &'a mut Lease,
     failure: Option<EngineError>,
 }
-impl FileSink {
+impl FileSink<'_> {
     fn io_result(&mut self, result: io::Result<()>) -> io::Result<()> {
         result.map_err(|error| {
             let returned = Error::new(error.kind(), error.to_string());
@@ -510,13 +509,25 @@ impl FileSink {
         })
     }
 }
-impl VortexWrite for FileSink {
+impl VortexWrite for FileSink<'_> {
     async fn write_all<B: IoBuf>(&mut self, bytes: B) -> io::Result<B> {
         if bytes.as_slice().len() as u64 > self.limit.saturating_sub(self.bytes) {
             self.failure = Some(EngineError::ResourceExhausted {
                 resource: "analytics file limit",
             });
             return Err(Error::other("analytics file limit"));
+        }
+        let extra = (self.bytes + bytes.as_slice().len() as u64).saturating_sub(self.reserved);
+        if extra > self.growth.amount("file temporary")
+            && self
+                .growth
+                .resize("file temporary", extra, "file temporary growth")
+                .is_err()
+        {
+            self.failure = Some(EngineError::ResourceExhausted {
+                resource: "analytics temporary files",
+            });
+            return Err(Error::other("analytics temporary files"));
         }
         let result = self.file.write_all(bytes.as_slice());
         self.io_result(result)?;
@@ -572,12 +583,6 @@ fn storage(error: StorageError) -> EngineError {
         e => invalid(e),
     }
 }
-fn integrity_error(error: IntegrityFileError) -> EngineError {
-    match error {
-        IntegrityFileError::Io(e) => local(e),
-        IntegrityFileError::Format(e) => format_error(e),
-    }
-}
 fn object_ref(identity: ObjectIdentity, kind: ObjectKind) -> Result<Arc<ObjectRef>, EngineError> {
     ObjectRef::new(
         identity.key.as_str().into(),
@@ -590,18 +595,9 @@ fn object_ref(identity: ObjectIdentity, kind: ObjectKind) -> Result<Arc<ObjectRe
     .map_err(format_error)
 }
 
-struct DescriptorOwner {
-    bytes: bytes::Bytes,
-    _upload: VerifiedBytes,
-}
-impl AsRef<[u8]> for DescriptorOwner {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
 #[cfg(test)]
 mod tests;
 
 mod encode;
+pub(crate) use encode::admits;
 mod upload;

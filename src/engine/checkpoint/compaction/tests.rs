@@ -43,7 +43,6 @@ pub(crate) fn entry(
             [0; 32],
             min.to_be_bytes().to_vec(),
             max.to_be_bytes().to_vec(),
-            object(ObjectKind::Integrity),
             object(ObjectKind::FileMetadata),
             64,
         )

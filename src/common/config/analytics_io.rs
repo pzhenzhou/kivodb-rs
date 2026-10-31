@@ -1,6 +1,5 @@
 //! Fixed analytics transport sizes. These do not activate the new format.
 pub const ANALYTICS_DATA_MAX_BYTES: u64 = 256 << 20;
-pub const INTEGRITY_BLOCK_BYTES: u64 = 256 << 10;
 
 /// One directory node's owned decoded content plus Arc, bounds and root metadata.
 pub fn index_node_charge(decoded_page_cap: u64) -> Result<u64, ConfigError> {
@@ -50,7 +49,7 @@ impl AnalyticsIoLimits {
             || self.upload_bytes > ANALYTICS_DATA_MAX_BYTES
             || self.metadata_max_bytes == 0
             || self.metadata_max_bytes > self.upload_bytes
-            || self.range_request_bytes < INTEGRITY_BLOCK_BYTES
+            || self.range_request_bytes == 0
             || self.range_request_bytes > 8 << 20
             || self.maintenance_range_bytes < 16 << 20
             || self.maintenance_range_bytes > self.range_inflight_bytes

@@ -1,20 +1,20 @@
 use std::io::{self, Write};
+use std::sync::Arc;
 
 use arrow_array::{Array, RecordBatch, RecordBatchOptions, StructArray};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use thiserror::Error;
-use vortex::VortexSessionDefault;
 use vortex::array::VortexSessionExecute;
 use vortex::array::stream::ArrayStreamExt;
 use vortex::arrow::ArrowSessionExt;
 use vortex::buffer::ByteBuffer;
-use vortex::file::{OpenOptionsSessionExt, WriteOptionsSessionExt};
+use vortex::file::{OpenOptionsSessionExt, WriteOptionsSessionExt, WriteStrategyBuilder};
 use vortex::io::runtime::Handle;
-use vortex::io::session::RuntimeSessionExt;
 use vortex::io::{IoBuf, VortexWrite};
 use vortex::session::VortexSession;
 
+use super::segment_checksum::{self, ChecksumStrategy};
 use crate::common::config::StorageLimits;
 
 const SCHEMA_KEY: &str = "kivodb.arrow-schema/1";
@@ -68,7 +68,7 @@ impl VortexCodec {
     pub fn new(limits: StorageLimits, runtime: Handle) -> Result<Self, StorageError> {
         limits.validate().map_err(invalid)?;
         Ok(Self {
-            session: VortexSession::default().with_handle(runtime),
+            session: segment_checksum::vortex_session(runtime),
             limits,
         })
     }
@@ -89,10 +89,13 @@ impl VortexCodec {
         let result = self
             .session
             .write_options()
-            // Nested Variant has no min/max builder in Vortex 0.88. Business
+            // Nested Variant has no min/max builder in Vortex 0.90. Business
             // index ranges are validated separately by the checkpoint owner.
             .with_file_statistics(Vec::new())
             .with_metadata_segment(SCHEMA_KEY, ByteBuffer::from(metadata))
+            .with_strategy(Arc::new(ChecksumStrategy::new(
+                WriteStrategyBuilder::from_session(&self.session).build(),
+            )))
             .write(&mut sink, array.to_array_stream())
             .await;
         if sink.exceeded {
@@ -124,6 +127,7 @@ impl VortexCodec {
             .include_metadata()
             .open_buffer(ByteBuffer::from(bytes))
             .map_err(corrupt)?;
+        segment_checksum::require_checksums(&file).map_err(corrupt)?;
         let metadata = file
             .metadata_segment(SCHEMA_KEY)
             .ok_or_else(|| corrupt("missing physical schema"))?;
@@ -143,7 +147,7 @@ impl VortexCodec {
             return Err(corrupt("manifest rows or dtype mismatch"));
         }
         if rows == 0 {
-            // Vortex 0.88 cannot materialize Canonical::empty(Variant). The
+            // Vortex 0.90 cannot materialize Canonical::empty(Variant). The
             // verified empty relation is fully described by the pinned schema.
             return Ok(RecordBatch::new_empty(schema));
         }

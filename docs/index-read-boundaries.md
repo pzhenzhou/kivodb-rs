@@ -72,15 +72,12 @@ Dynamic stays unshredded Variant with Arrow extension metadata. Unsupported
 Variant values must not become NULL. Query projection can hide system columns;
 compaction cannot. Footer schema remains subordinate to pinned Catalog schema.
 
-## Restricted write experiment
+## Data write admission
 
-The [flat-write accounting contract](index-flat-write-bound.md) defines the
-supported single-chunk strategy and its separate file, footer, and scratch
-charges. The experiment checks all three capacities before schema serialization
-or Vortex import. It uses the library codec for data and a real local file sink
-for ownership and I/O failure tests. Its correctness profile is not a production
-resource configuration. Production quota acquisition and temporary-file/upload
-ownership remain obligations of IR-P1-04.
+[Data file write admission](index-flat-write-bound.md) defines the segmented
+write strategy and its input, scratch, footer, and temporary-file claims. The
+writer takes these claims before it converts the batch. The file sink claims
+per-segment structure bytes beyond the admission claim while it writes.
 
 ## Positioned transport contract
 
@@ -113,27 +110,15 @@ not establish whole-object SHA-256 or verified-block status. The unavailable
 source validates its request and returns Unsupported. It cannot yield an empty
 success. Its controlled test source is not part of production composition.
 
-## Integrity consumption and Vortex alignment
+## Segment checksum verification
 
-The [integrity descriptor format](index-persistence-format.md#10-integrity-descriptors)
-binds the confirmed data object version. First verify the descriptor's whole
-digest against its ObjectRef. Then validate its schema, table/history, data
-binding, ordered block lengths, row count, and allocation bounds. Never derive
-the descriptor location from an unverified Vortex footer.
-
-For `[start,end)`, expand start down to a 256 KiB boundary. Expand end up to a
-block boundary, capped at the pinned object length. Use checked arithmetic.
-Verify every complete block before returning the requested subslice. The final
-block has its recorded length. Footer, schema and data bytes follow this same
-rule. Alignments required by Vortex may require a charged aligned copy; neither
-a Bytes slice nor the hash block size proves buffer alignment.
+The data file reader verifies each segment as
+[segment checksums](index-persistence-format.md#10-segment-checksums) defines.
+Verification needs no second object and does not widen range requests.
 
 Vortex owns segment coalescing. The adapter supplies an 8 MiB request cap and a
-256 KiB allowed gap. Apply block expansion before testing the request budget.
-If expansion exceeds that budget, split at block boundaries. Do not construct a
-second prefetch queue. Keep overread bytes, request count, and copies observable.
-No VerifiedReadAt interface is added until a write-side Vortex consumer needs
-it. A name alone would not establish authenticated read behavior.
+256 KiB allowed gap. Do not construct a second prefetch queue. Keep overread
+bytes, request count, and copies observable.
 
 ## Resource and cache ownership
 

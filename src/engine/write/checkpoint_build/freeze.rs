@@ -155,11 +155,8 @@ impl<S: DataObjects + 'static> Ready<S> {
         for i in 0..state.data.files.len() {
             let file = state.data.files[i].clone();
             let data_name = format!("data-{}", file.id);
-            let (data, integrity) = if let (Some(data), Some(integrity)) = (
-                state.objects.get(&data_name),
-                state.objects.get(&format!("integrity-{}", file.id)),
-            ) {
-                (data.clone(), integrity.clone())
+            let data = if let Some(data) = state.objects.get(&data_name) {
+                data.clone()
             } else {
                 let uploaded = self
                     .writer
@@ -171,14 +168,10 @@ impl<S: DataObjects + 'static> Ready<S> {
                     )?
                     .wait()
                     .await?;
-                let integrity = uploaded.integrity.descriptor().clone();
                 state
                     .objects
                     .insert(data_name.clone(), uploaded.data.clone());
-                state
-                    .objects
-                    .insert(format!("integrity-{}", file.id), integrity.clone());
-                (uploaded.data, integrity)
+                uploaded.data
             };
             let mut refs = Vec::new();
             let mut artifacts = vec![(
@@ -240,7 +233,6 @@ impl<S: DataObjects + 'static> Ready<S> {
                         .map_err(corrupt)?,
                     file.cluster_min.clone(),
                     file.cluster_max.clone(),
-                    integrity,
                     metadata,
                     self.view.schema().limits().max_key_bytes,
                 )

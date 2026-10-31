@@ -5,39 +5,43 @@ use tokio::fs;
 use tokio::fs::File;
 use tokio::runtime::Builder;
 use tokio::sync::{Semaphore, oneshot};
-use vortex::session::VortexSession;
+use vortex::array::stream::ArrayStreamExt;
+use vortex::array::{ArrayRef as VortexArray, expr};
+use vortex::buffer::ByteBuffer;
+use vortex::error::VortexResult;
+use vortex::file::{OpenOptionsSessionExt, VortexFile, WriteSummary};
+use vortex::layout::{LayoutChildType, LayoutRef};
 
-use super::super::flat_probe;
-use super::super::flat_probe::FlatInput;
+use super::super::data_write;
+use super::super::data_write::DataInput;
+use super::super::segment_checksum::vortex_session;
 use super::*;
-use crate::common::config::FlatEncodingBound;
+
+/// Bytes of all data segments. The admission model requires that they fit the
+/// canonical bound of the input, because the compressor never grows an array.
+fn segment_bytes(summary: &WriteSummary) -> u64 {
+    summary
+        .footer()
+        .segment_map()
+        .iter()
+        .map(|segment| u64::from(segment.length))
+        .sum()
+}
 
 #[test]
-fn flat_vortex_probe_writes_nested_variant_without_default_compressor() {
-    use vortex::VortexSessionDefault;
-    use vortex::io::session::RuntimeSessionExt;
+fn data_write_round_trips_nested_variant_inside_the_canonical_bound() {
     let runtime = Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async {
-        let session = VortexSession::default().with_handle(TokioRuntime::current());
+        let session = vortex_session(TokioRuntime::current());
         let batch = physical_batch();
-        let input = FlatInput::inspect(&batch).unwrap();
-        assert!(
-            input.retained_input > 0
-                && input.array_nodes > 0
-                && input.array_elements > 0
-                && input.schema_bytes > 0
-        );
-        let bound = FlatEncodingBound::derive(
-            input.retained_input,
-            input.array_nodes,
-            input.schema_bytes,
-            input.depth,
-        )
-        .unwrap();
-        let (bytes, rows) = flat_probe::encode(&session, batch.clone()).await.unwrap();
-        assert_eq!(rows, batch.num_rows() as u64);
-        assert!(!bytes.is_empty());
-        assert!(bytes.len() as u64 <= bound.file_bytes);
+        let input = DataInput::inspect(&batch).unwrap();
+        assert!(input.retained_input > 0 && input.array_nodes > 0 && input.array_elements > 0);
+        let mut bytes = Vec::new();
+        let summary = data_write::encode_into(&session, batch.clone(), &mut bytes)
+            .await
+            .unwrap();
+        assert_eq!(summary.row_count(), batch.num_rows() as u64);
+        assert!(segment_bytes(&summary) <= input.canonical_bytes());
 
         let codec = VortexCodec::new(StorageLimits::default(), TokioRuntime::current()).unwrap();
         let restored = codec
@@ -49,16 +53,14 @@ fn flat_vortex_probe_writes_nested_variant_without_default_compressor() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn flat_file_probe_preserves_bytes_and_propagates_drained_io_failure() {
-    use vortex::VortexSessionDefault;
-    use vortex::io::session::RuntimeSessionExt;
+async fn data_write_preserves_bytes_and_propagates_drained_io_failure() {
     use vortex::io::{IoBuf, VortexWrite};
-    let session = VortexSession::default().with_handle(TokioRuntime::current());
+    let session = vortex_session(TokioRuntime::current());
     let batch = physical_batch();
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("probe.vortex");
+    let path = dir.path().join("data.vortex");
     let mut file = File::create(&path).await.unwrap();
-    let summary = flat_probe::encode_into(&session, batch.clone(), &mut file)
+    let summary = data_write::encode_into(&session, batch.clone(), &mut file)
         .await
         .unwrap();
     file.sync_all().await.unwrap();
@@ -93,7 +95,7 @@ async fn flat_file_probe_preserves_bytes_and_propagates_drained_io_failure() {
         }
     }
     let mut sink = Failing { writes: 0 };
-    let error = flat_probe::encode_into(&session, batch, &mut sink)
+    let error = data_write::encode_into(&session, batch, &mut sink)
         .await
         .err()
         .unwrap();
@@ -102,9 +104,7 @@ async fn flat_file_probe_preserves_bytes_and_propagates_drained_io_failure() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn flat_probe_owner_outlives_cancelled_observer_and_joins_file_io() {
-    use vortex::VortexSessionDefault;
-    use vortex::io::session::RuntimeSessionExt;
+async fn data_write_owner_outlives_cancelled_observer_and_joins_file_io() {
     use vortex::io::{IoBuf, VortexWrite};
     struct PausedFile {
         file: File,
@@ -144,10 +144,10 @@ async fn flat_probe_owner_outlives_cancelled_observer_and_joins_file_io() {
     let lease = Arc::new(());
     let retained = Arc::downgrade(&lease);
     let (reply, observer) = oneshot::channel();
-    let session = VortexSession::default().with_handle(TokioRuntime::current());
+    let session = vortex_session(TokioRuntime::current());
     let owner = tokio::spawn(async move {
         let _lease = lease;
-        let result = flat_probe::encode_into(&session, physical_batch(), &mut sink).await;
+        let result = data_write::encode_into(&session, physical_batch(), &mut sink).await;
         sink.file.sync_all().await.unwrap();
         drop(sink);
         let success = result.is_ok();
@@ -165,10 +165,8 @@ async fn flat_probe_owner_outlives_cancelled_observer_and_joins_file_io() {
 }
 
 #[tokio::test]
-async fn flat_probe_single_row_bound_covers_nulls_offsets_padding_and_max_stamps() {
-    use vortex::VortexSessionDefault;
-    use vortex::io::session::RuntimeSessionExt;
-    let session = VortexSession::default().with_handle(TokioRuntime::current());
+async fn data_write_single_rows_stay_inside_the_canonical_bound() {
+    let session = vortex_session(TokioRuntime::current());
     let codec = VortexCodec::new(StorageLimits::default(), TokioRuntime::current()).unwrap();
     for width in [0, 1, 7, 8, 63, 64, 65, 4095, 4096, 65535, 65536, 1 << 20] {
         let value = vec![255; width];
@@ -187,35 +185,29 @@ async fn flat_probe_single_row_bound_covers_nulls_offsets_padding_and_max_stamps
             ],
         )
         .unwrap();
-        let input = FlatInput::inspect(&batch).unwrap();
-        let bound = FlatEncodingBound::derive(
-            input.retained_input,
-            input.array_nodes,
-            input.schema_bytes,
-            input.depth,
-        )
-        .unwrap();
-        let (bytes, rows) = flat_probe::encode(&session, batch.clone()).await.unwrap();
-        assert_eq!(rows, 1);
-        assert!(bytes.len() as u64 <= bound.file_bytes);
+        // Per-segment metadata (about 1 KiB per file) can exceed the canonical
+        // bound of a tiny row; it belongs to the reserved headroom.
+        let mut bytes = Vec::new();
+        let summary = data_write::encode_into(&session, batch.clone(), &mut bytes)
+            .await
+            .unwrap();
+        assert_eq!(summary.row_count(), 1);
         let decoded = codec.restore(bytes, batch.schema(), 1).await.unwrap();
         assert_eq!(batch, decoded);
     }
     let physical = physical_batch();
     for row in 0..physical.num_rows() {
         let single = physical.slice(row, 1);
-        let (bytes, _) = flat_probe::encode(&session, single.clone()).await.unwrap();
+        let (bytes, _) = data_write::encode(&session, single.clone()).await.unwrap();
         let decoded = codec.restore(bytes, single.schema(), 1).await.unwrap();
         assert_values(&single, &decoded);
     }
 }
 
 #[tokio::test]
-async fn flat_probe_deep_schema_and_wide_names_remain_inside_structural_bounds() {
-    use vortex::VortexSessionDefault;
-    use vortex::io::session::RuntimeSessionExt;
+async fn data_write_deep_schema_and_wide_names_round_trip() {
     assert!(mem::size_of::<arrow_data::ArrayData>() <= 256);
-    let session = VortexSession::default().with_handle(TokioRuntime::current());
+    let session = vortex_session(TokioRuntime::current());
     let mut array: ArrayRef = Arc::new(Int64Array::from(vec![None, Some(7)]));
     for depth in 1..=15 {
         let field = Field::new(
@@ -231,7 +223,7 @@ async fn flat_probe_deep_schema_and_wide_names_remain_inside_structural_bounds()
         true,
     )]));
     let batch = RecordBatch::try_new(schema, vec![array]).unwrap();
-    let (bytes, rows) = flat_probe::encode(&session, batch.clone()).await.unwrap();
+    let (bytes, rows) = data_write::encode(&session, batch.clone()).await.unwrap();
     let codec = VortexCodec::new(StorageLimits::default(), TokioRuntime::current()).unwrap();
     let decoded = codec
         .restore(bytes, batch.schema(), rows as usize)
@@ -254,7 +246,7 @@ async fn flat_probe_deep_schema_and_wide_names_remain_inside_structural_bounds()
     )
     .unwrap();
     assert!(matches!(
-        FlatInput::inspect(&rejected),
+        DataInput::inspect(&rejected),
         Err(StorageError::Unsupported(_))
     ));
     let fields: Vec<_> = (0..128)
@@ -264,7 +256,7 @@ async fn flat_probe_deep_schema_and_wide_names_remain_inside_structural_bounds()
         .map(|_| Arc::new(BinaryArray::from(vec![Some(b"x".as_slice()), None])) as ArrayRef)
         .collect();
     let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
-    let (bytes, rows) = flat_probe::encode(&session, batch.clone()).await.unwrap();
+    let (bytes, rows) = data_write::encode(&session, batch.clone()).await.unwrap();
     let decoded = codec
         .restore(bytes, batch.schema(), rows as usize)
         .await
@@ -273,60 +265,127 @@ async fn flat_probe_deep_schema_and_wide_names_remain_inside_structural_bounds()
 }
 
 #[tokio::test]
-async fn flat_probe_checks_all_capacities_before_encoding_or_output() {
-    use vortex::VortexSessionDefault;
-    use vortex::io::session::RuntimeSessionExt;
-
-    use crate::common::config::FlatWriteLimits;
-    let session = VortexSession::default().with_handle(TokioRuntime::current());
+async fn data_write_rejects_empty_input_and_an_oversized_footer() {
+    let session = vortex_session(TokioRuntime::current());
     let batch = physical_batch().slice(0, 1);
-    assert!(FlatInput::inspect(&batch.slice(0, 0)).is_err());
-    let input = FlatInput::inspect(&batch).unwrap();
-    let bound = FlatEncodingBound::derive(
-        input.retained_input,
-        input.array_nodes,
-        input.schema_bytes,
-        input.depth,
-    )
-    .unwrap();
-    let exact = FlatWriteLimits {
-        file_bytes: bound.file_bytes,
-        scratch_bytes: bound.scratch_bytes,
-        footer_bytes: bound.footer_bytes,
-    };
-    for limits in [
-        FlatWriteLimits {
-            file_bytes: exact.file_bytes - 1,
-            ..exact
-        },
-        FlatWriteLimits {
-            scratch_bytes: exact.scratch_bytes - 1,
-            ..exact
-        },
-        FlatWriteLimits {
-            footer_bytes: exact.footer_bytes - 1,
-            ..exact
-        },
-    ] {
-        let mut output = Vec::new();
-        assert!(matches!(
-            flat_probe::encode_bounded(&session, batch.clone(), &mut output, limits).await,
-            Err(StorageError::ResourceExhausted { .. })
-        ));
-        assert!(output.is_empty());
-    }
+    assert!(DataInput::inspect(&batch.slice(0, 0)).is_err());
     let mut output = Vec::new();
-    let written = flat_probe::encode_bounded(&session, batch, &mut output, exact)
+    assert!(matches!(
+        data_write::encode_bounded(&session, batch.clone(), &mut output, 1).await,
+        Err(StorageError::ResourceExhausted {
+            resource: "data file footer",
+            ..
+        })
+    ));
+    let mut output = Vec::new();
+    let written = data_write::encode_bounded(&session, batch, &mut output, 64 << 20)
         .await
         .unwrap();
     assert_eq!(output.len() as u64, written.size());
-    assert!(written.size() <= exact.file_bytes);
-    for args in [
-        (u64::MAX, 1, 1, 1),
-        (1, u64::MAX, 1, 1),
-        (1, 1, u64::MAX, 1),
-        (1, 1, 1, 17),
-    ] {
-        assert!(FlatEncodingBound::derive(args.0, args.1, args.2, args.3).is_err());
+}
+
+fn two_column_batch(rows: usize, value: impl Fn(usize) -> Vec<u8>) -> RecordBatch {
+    let values: Vec<Vec<u8>> = (0..rows).map(&value).collect();
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Binary, false),
+        ])),
+        vec![
+            Arc::new(Int64Array::from_iter_values(
+                (0..rows as i64).map(|n| n * 7),
+            )),
+            Arc::new(BinaryArray::from_iter_values(values.iter())),
+        ],
+    )
+    .unwrap()
+}
+
+/// Deterministic incompressible bytes (splitmix64).
+fn noise(row: usize) -> Vec<u8> {
+    let mut state = row as u64;
+    (0..4)
+        .flat_map(|_| {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (z ^ (z >> 31)).to_le_bytes()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn incompressible_data_stays_inside_the_canonical_bound() {
+    let session = vortex_session(TokioRuntime::current());
+    let batch = two_column_batch(20_000, noise);
+    let input = DataInput::inspect(&batch).unwrap();
+    let mut bytes = Vec::new();
+    let summary = data_write::encode_into(&session, batch, &mut bytes)
+        .await
+        .unwrap();
+    assert!(summary.footer().segment_map().len() > 2);
+    assert!(segment_bytes(&summary) <= input.canonical_bytes());
+}
+
+fn collect_segments(layout: &LayoutRef, output: &mut Vec<usize>) {
+    output.extend(layout.segment_ids().iter().map(|id| **id as usize));
+    for child in layout.children().unwrap() {
+        collect_segments(&child, output);
     }
+}
+
+/// Segment IDs of one top-level column below the checksum root.
+fn column_segments(summary: &WriteSummary, column: &str) -> Vec<usize> {
+    let table = summary.footer().layout().children().unwrap().remove(0);
+    let (child, _) = table
+        .children()
+        .unwrap()
+        .into_iter()
+        .zip(table.child_types())
+        .find(|(_, kind)| {
+            matches!(kind, LayoutChildType::Field(_)) && kind.name().as_ref() == column
+        })
+        .unwrap();
+    let mut segments = Vec::new();
+    collect_segments(&child, &mut segments);
+    segments
+}
+
+async fn read_column(file: &VortexFile, column: &str) -> VortexResult<VortexArray> {
+    let projection = expr::get_item(column, expr::root())
+        .bind(file.dtype())?
+        .optimize_recursive()?;
+    file.scan()?
+        .with_projection(projection)
+        .into_array_stream()?
+        .read_all()
+        .await
+}
+
+#[tokio::test]
+async fn segmented_file_checks_each_segment_and_isolates_a_corrupt_column() {
+    let session = vortex_session(TokioRuntime::current());
+    let batch = two_column_batch(20_000, |row| format!("value-{}", row % 97).into_bytes());
+    let mut bytes = Vec::new();
+    let summary = data_write::encode_into(&session, batch, &mut bytes)
+        .await
+        .unwrap();
+    let segments = summary.footer().segment_map();
+    assert!(segments.len() > 2, "{} segments", segments.len());
+    assert_eq!(
+        summary.footer().layout().metadata().len(),
+        4 * segments.len()
+    );
+
+    let damaged = column_segments(&summary, "a")[0];
+    let segment = segments[damaged];
+    bytes[(segment.offset + u64::from(segment.length) - 1) as usize] ^= 0x01;
+    let file = session
+        .open_options()
+        .open_buffer(ByteBuffer::from(bytes))
+        .unwrap();
+    assert!(read_column(&file, "b").await.is_ok());
+    let error = read_column(&file, "a").await.unwrap_err();
+    assert!(error.to_string().contains("checksum mismatch"), "{error}");
 }

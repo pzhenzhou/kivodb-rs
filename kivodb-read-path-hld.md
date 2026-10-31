@@ -119,7 +119,7 @@ KivoDB 提供的 Vortex 数据源必须在扫描中落实持久 deletion selecti
 | Vortex 可以组合行选择、非零行范围、投影和过滤 | 直接扫描验证通过；文件适配器的 SQL 对照验证通过 | v2 中的可见行选择、可见统计和下推组合 |
 | 扫描接口可以使用 KivoDB 控制的定位读取 | 文件适配器注入读取器的验证通过；读取错误没有变成 EOF | v2 的 I/O 接线、真实 S3、重试、取消和资源持有 |
 
-验证版本为 vortex-datafusion 0.88.0、DataFusion 55.2.0 和 Arrow 59.3.0。主项目尚未引入 DataFusion。集成前需要解决主项目 `object_store = 0.13.1` 与 DataFusion 所需 `^0.13.2` 的约束冲突。Variant 文件适配器的 schema 转换失败属于另一条路线的问题，不是 v2 主线的前置修复项。
+验证版本为 vortex-datafusion 0.88.0、DataFusion 55.2.0 和 Arrow 59.3.0。vortex-datafusion 0.90.0 的 v2 `VortexTable` 在同样的 DataFusion 和 Arrow 版本上通过了 SQL 复核，复核文件使用 `kivodb.crc32c` 根 layout 和分段写入。主项目尚未引入 DataFusion。集成前需要解决主项目 `object_store = 0.13.1` 与 DataFusion 所需 `^0.13.2` 的约束冲突。Variant 文件适配器的 schema 转换失败属于另一条路线的问题，不是 v2 主线的前置修复项。
 
 验证记录见 [依赖能力验证报告](tmp/vortex-datafusion-probe-progress.md)。该记录保存执行结果和限制；本文规定设计决定。
 
@@ -136,7 +136,7 @@ KivoDB 提供的 Vortex 数据源必须在扫描中落实持久 deletion selecti
 | arrow-rs 59.3 的 `variant_get` 可以指定目标类型，也可以设置转换失败时报错还是返回 NULL。路径已经单独成列时，它直接返回这一列 | `parquet-variant-compute-59.3.0/src/variant_get.rs:383-441` |
 | arrow-rs 59.3 的 `VariantPath::try_from` 解析 `a['b.c'].d[2]` 这样的路径 | `parquet-variant-59.3.0/src/path.rs:79-87` |
 | 查询入口是预留的 `Reader::query(sql)`（`TableHandle` 包含 `Reader`）。它现在检查表的状态之后返回 Unsupported。它的输出类型要持有快照。`RecordCursor` 规定：失败不能变成成功的结束 | `src/engine/api/mod.rs:75-89` |
-| `Cargo.toml` 中还没有 DataFusion 和 vortex-datafusion。本文中的 DataFusion 55.2 和 vortex-datafusion 0.88 是计划使用的版本。vortex 0.88 和 arrow 59.3 已经是依赖 | `Cargo.toml:29-52`、`Cargo.lock` |
+| `Cargo.toml` 中还没有 DataFusion 和 vortex-datafusion。本文中的 DataFusion 55.2 和 vortex-datafusion 0.90 是计划使用的版本。vortex 0.90 和 arrow 59.3 已经是依赖 | `Cargo.toml:29-52`、`Cargo.lock` |
 
 ### 2.2 分析发现
 

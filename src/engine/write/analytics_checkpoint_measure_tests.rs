@@ -70,7 +70,6 @@ enum Request {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Class {
     Data,
-    Integrity,
     FileMetadata,
     Pack,
     Manifest,
@@ -86,8 +85,6 @@ impl Class {
             Self::Manifest
         } else if key.starts_with(PACK_KEY_PREFIX) {
             Self::Pack
-        } else if key.ends_with(".integrity") {
-            Self::Integrity
         } else if key.contains("/data-") {
             Self::Data
         } else if key.contains("/metadata-") {

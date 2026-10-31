@@ -20,7 +20,7 @@ length and SHA-256 digest. Retries reuse frozen bytes and original identities.
 
 | Object | Encoding | Source |
 | --- | --- | --- |
-| Data | Vortex | `storage/analytics/flat_probe.rs` |
+| Data | Vortex | `storage/data_write.rs` |
 | Zonemap index and shards | One-batch Arrow IPC files | `storage/analytics/zonemap/mod.rs` |
 | Deletions table | One-batch Arrow IPC file | `storage/analytics/zonemap/mod.rs` |
 | Per-file selection | One-batch Arrow IPC file with embedded binary selection pages | `storage/analytics/zonemap/selection.rs` |
@@ -52,7 +52,7 @@ An IPC `ObjectRef` is the Struct returned by `schema::object()`:
 | `kind` | UInt8 | No |
 | `format_version` | UInt64 | No |
 
-Object kind tags are Data=1, DirectoryPack=2, Integrity=3, FileMetadata=4,
+Object kind tags are Data=1, DirectoryPack=2, FileMetadata=4,
 Selection=5, Results=6, Schema=7, Bloom=8, Sparse=9, Manifest=10, PkDelta=11,
 PkShard=12 and PkIndex=13. The IPC format version is 1. The JSON ObjectRef
 uses its serde representation; do not infer JSON fields or numeric encodings
@@ -94,7 +94,7 @@ empty directory has an index with zero rows.
 
 ### Zonemap shard
 
-`kivodb.format=analytics-zonemap-shard/1`. The first ten fields come from
+`kivodb.format=analytics-zonemap-shard/1`. The first nine fields come from
 `schema::data_file()`:
 
 | Field | Arrow type | Nullable |
@@ -107,7 +107,6 @@ empty directory has an index with zero rows.
 | `comparator` | FixedSizeBinary(32) | No |
 | `cluster_min` | Binary | No |
 | `cluster_max` | Binary | No |
-| `integrity` | ObjectRef | No |
 | `metadata` | ObjectRef | No |
 | `sparse` | ObjectRef | No |
 | `pk_covered` | Boolean | No |
@@ -424,8 +423,7 @@ identities for this generation, not a cumulative history or deletion authority.
 GC must check current roots, old ReadViews, pending publications and output pins
 before deletion. Protocol packs remain live while any protected page uses them.
 
-Freeze follows object dependencies: data before its integrity descriptor;
-sparse/Bloom before their descriptor and zonemap shard; zonemap shards before
+Freeze follows object dependencies: sparse/Bloom before their descriptor and zonemap shard; zonemap shards before
 the index; per-file selections before deletions; PK shards before the snapshot
 directory. Every generation also confirms its PK delta. Operation/Revision
 child packs still precede their parent packs. Only after all required references
@@ -529,11 +527,11 @@ before payload interpretation. Missing limits do not receive process defaults.
 A reopen budget must cover every persisted hard limit. A lower budget returns
 ResourceExhausted. Preferred fill targets do not replace the stored targets.
 
-The initial restricted flat strategy also binds physical data depth and node
-limits. The supported depth cap is 16 and the node cap is 4096. These count
-physical Arrow children, including Variant storage. They are codec capability
-limits, not performance targets. See the [flat-write accounting contract](index-flat-write-bound.md)
-for the input restrictions and encoding charges. Catalog checks physical schema
+The data writer also binds physical data depth and node limits. The supported
+depth cap is 16 and the node cap is 4096. These count physical Arrow children,
+including Variant storage. They are codec capability limits, not performance
+targets. See [data file write admission](index-flat-write-bound.md) for the
+input shape and the resource claims. Catalog checks physical schema
 shape and single-result capacity before accepting a HistoryFormat. Schema limits
 also bound the minimum complete primary and cluster tuples.
 
@@ -543,47 +541,33 @@ limits, and format discriminator as one coherent history before admitting its
 writes. The current checkpoint validator accepts explicit compiled schema limits;
 it must not replace them with fresh defaults during validation or recovery.
 
-## 10. Integrity descriptors
+## 10. Segment checksums
 
-An integrity descriptor is an uncompressed Arrow IPC file with one RecordBatch.
-It has no dictionaries. Each row describes one consecutive raw data block.
-The schema has two nonnullable columns, in this order:
+A data file stores one CRC32C (Castagnoli) for each Vortex segment, in the
+same file. A data file has no companion checksum object.
 
-| Column | Arrow type | Meaning |
-| --- | --- | --- |
-| `length` | UInt32 | Actual block length in bytes. |
-| `sha256` | FixedSizeBinary(32) | SHA-256 of this complete raw block. |
+The root layout of every data file is `kivodb.crc32c`. This layout has one
+transparent child, the data layout. It has no segments of its own. Its metadata
+is the little-endian `u32` CRC32C of each segment, in segment ID order. The
+metadata length is 4 bytes times the number of segments.
 
-Schema metadata has exactly these UTF-8 entries: `format=kivodb.integrity`,
-`version=1`, `table_id`, `history`, `object_key`, `object_version`, `length`,
-`whole_sha256`, and `block_bytes=262144`. Integer values use canonical decimal
-strings. The whole digest uses lowercase hex as control metadata. Block hashes
-remain binary column values. Table/history and object strings obey the existing
-identity caps. The data object format is analytics version 1.
+The writer wraps the root write strategy. Every data segment passes through the
+wrapper's sink. The sink computes the CRC32C over the exact segment bytes,
+records it under the assigned segment ID, and forwards the bytes. Segment IDs
+start at zero and have no gaps; any other sequence fails the write. Alignment
+padding precedes a segment and is not part of it.
 
-Every block except the last has 262144 bytes. The last block has 1 through 262144
-bytes. The row count is `ceil(length / 262144)`. Length is positive and at most
-268435456 bytes, so the table has at most 1024 rows. Sum all lengths with checked
-arithmetic and require exact agreement with the pinned data length. There is no
-empty trailing block at an exact block boundary. Local digest computation defines
-empty input as zero blocks and standard SHA-256 of empty bytes, but the writer
-must not publish an empty data object or its descriptor.
+The reader requires the root layout `kivodb.crc32c`; a file without it is
+corrupt. The layout reader verifies the CRC32C of each requested segment before
+the child layout decodes it. A mismatch, or a segment without a checksum, is
+corruption.
 
-The encoded descriptor cap is 256 KiB. The two arrays contain at most 36864 bytes
-of values. The nine bounded metadata entries and two-field schema occur in the
-IPC header and footer. Together with framing and padding, they fit that cap.
-Readers must enforce encoded and decoded bounds before allocation. They reject
-extra batches, extra columns, wrong types/nullability, null values, unknown or
-missing metadata, invalid block lengths and trailing content.
+The layout belongs to the edition family `kivodb`, edition `kivodb 2026-10-0`.
+Vortex writers emit only layouts of an enabled edition. Every Vortex session
+that reads or writes data files declares and enables this edition, and
+registers the layout (`segment_checksum::vortex_session`).
 
-Freeze the descriptor only after the data ObjectRef is confirmed. Its key,
-version, length and whole digest must match the data bytes used for the block
-hashes. Freeze the IPC bytes once. All upload retries reuse those exact bytes;
-metadata map iteration order is not an identity rule. Confirm the descriptor
-receipt's kind, length and whole digest before using its ObjectRef. The file
-descriptor retains that reference beside the exact data reference. The manifest
-reaches both objects through its zonemap shards. A descriptor cannot use the
-data object's key. Publication of the parent waits for both child identities.
-
-This format does not require remote block retrieval in the write implementation.
-The local writer's digest and receipt tests do not validate a remote reader.
+The checksums do not cover the footer or the metadata segments (the Arrow
+schema). A damaged footer fails parsing or produces a checksum mismatch. The
+whole-object SHA-256 in the data ObjectRef confirms the upload; it does not
+verify a byte range.

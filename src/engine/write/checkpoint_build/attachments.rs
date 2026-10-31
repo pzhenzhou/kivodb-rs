@@ -26,11 +26,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         file: &FileState,
         retired: &mut RetirementCandidates,
     ) -> Result<(), EngineError> {
-        for reference in [
-            file.data().data(),
-            file.data().integrity(),
-            file.data().metadata(),
-        ] {
+        for reference in [file.data().data(), file.data().metadata()] {
             retired.push(self.writer.as_ref(), reference)?;
         }
         let metadata = file.data().metadata();

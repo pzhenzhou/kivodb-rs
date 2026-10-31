@@ -411,7 +411,6 @@ mod statistics_tests {
                     [3; 32],
                     vec![0],
                     vec![255],
-                    reference(ObjectKind::Integrity),
                     reference(ObjectKind::FileMetadata),
                     64,
                 )

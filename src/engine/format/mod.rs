@@ -1,8 +1,6 @@
 //! Immutable analytics format contracts. These types do not publish roots.
 //! IPC producers and readers must share the schemas and limits in this module.
 
-pub mod integrity;
-
 pub(crate) mod schema;
 
 pub use schema::{

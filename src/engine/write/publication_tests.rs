@@ -647,7 +647,10 @@ async fn explicit_and_automatic_resolution_share_active_round_budget() {
     let mut c = configured(&dir);
     c.checkpoint.retry_interval = Duration::from_millis(20);
     c.checkpoint.retry_attempts = 128;
-    c.checkpoint.retry_round_timeout = Duration::from_millis(250);
+    // The round must cover the artifact uploads under parallel test load, so
+    // the explicit publication reaches its CAS. A CURRENT write takes longer
+    // than half a round (below), so one round makes at most two CAS attempts.
+    c.checkpoint.retry_round_timeout = Duration::from_secs(2);
     let (_, service, tables) = fixture(&c, &["join_resolution"]).await;
     let t = &tables[0];
     let memory = bind(t, &c).await;
@@ -656,8 +659,12 @@ async fn explicit_and_automatic_resolution_share_active_round_budget() {
     let local = t.request_checkpoint().unwrap().wait().await.unwrap();
     t.inner.publication_hooks.arm(CheckpointPhase::Resolve);
     memory.mode.store(2, Ordering::Release);
-    t.publish_checkpoint().unwrap().wait().await.unwrap_err();
-    memory.delay_ms.store(100, Ordering::Release);
+    let error = t.publish_checkpoint().unwrap().wait().await.unwrap_err();
+    assert!(
+        matches!(error, EngineError::PublicationUnknown { .. }),
+        "the explicit CAS must be dispatched: {error:?}"
+    );
+    memory.delay_ms.store(1_000, Ordering::Release);
     let id = local.publication.unwrap();
     until(|| t.inner.publication_hooks.entered.load(Ordering::Acquire)).await;
     let first = t.resume_publication(&id).unwrap();

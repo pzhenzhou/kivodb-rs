@@ -4,13 +4,13 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 
-use crate::common::config::{FileWriteConfig, FlatEncodingBound};
+use crate::common::config::FileWriteConfig;
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
 use crate::index::KeyCodec;
 use crate::storage::analytics::HistoryFormat;
-use crate::storage::analytics::file_write::ArtifactBytes;
-use crate::storage::flat_probe::FlatInput;
+use crate::storage::analytics::file_write::{self, ArtifactBytes};
+use crate::storage::data_write::DataInput;
 
 /// Keep user arrays and their extension metadata. FieldID determines the
 /// physical top-level name; nested container names and types remain unchanged.
@@ -136,26 +136,12 @@ fn fits(
     format: &HistoryFormat,
     writer: &FileWriteConfig,
 ) -> Result<bool, EngineError> {
-    let shape = FlatInput::inspect(batch).map_err(storage)?;
-    let bound = FlatEncodingBound::derive(
-        shape.retained_input,
-        shape.array_nodes,
-        shape.schema_bytes,
-        shape.depth,
-    )
-    .map_err(|error| EngineError::InvalidInput {
-        reason: error.to_string(),
-    })?;
-    let scratch = bound
-        .scratch_bytes
-        .saturating_add(shape.retained_input)
-        .saturating_add(shape.array_elements.saturating_mul(16));
+    let shape = DataInput::inspect(batch).map_err(storage)?;
+    // The file sink enforces `file_bytes` while the file is written.
     Ok(shape.depth <= u64::from(format.limits().data_depth)
         && shape.array_nodes <= u64::from(format.limits().data_nodes)
-        && bound.file_bytes <= writer.file_bytes
-        && bound.footer_bytes <= writer.footer_bytes
-        && shape.retained_input <= writer.input_bytes
-        && scratch <= writer.scratch_bytes)
+        && shape.canonical_bytes() <= writer.file_bytes
+        && file_write::admits(&shape, writer))
 }
 
 fn storage(error: crate::storage::StorageError) -> EngineError {
