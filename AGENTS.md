@@ -7,8 +7,8 @@ sources below; read the one that a task needs before you act on it.
 
 | Need | Source |
 | --- | --- |
-| Binding structure, correctness, Rust, and performance contracts | [docs/engineering-contracts.md](docs/engineering-contracts.md). It has the same authority as this file. |
-| Commands, crate layout, architecture, and documentation map | [docs/repository-guide.md](docs/repository-guide.md) |
+| Binding structure, correctness, Rust, and performance contracts | [.agents/engineering-contracts.md](.agents/engineering-contracts.md). It has the same authority as this file. |
+| Commands, crate layout, architecture, and documentation map | [.agents/repository-guide.md](.agents/repository-guide.md) |
 | Design and implementation status of a component | `docs/` designs and the status line at the top of each one |
 | Rust style and concurrency rules | [`.agents/skills/kivodb-rust-style/`](.agents/skills/kivodb-rust-style/SKILL.md) |
 | Performance design and measurement | [`.agents/skills/kivodb-performance-design/`](.agents/skills/kivodb-performance-design/SKILL.md) |
@@ -54,7 +54,7 @@ This section adds to "Working agreement". "Correctness contracts", "Performance 
 ## Engineering principles
 
 These principles explain the contracts. The binding wording is in
-[docs/engineering-contracts.md](docs/engineering-contracts.md); read it before
+[.agents/engineering-contracts.md](.agents/engineering-contracts.md); read it before
 you change `src/`, `test/`, or `Cargo.toml`. A change to a contract is a design
 decision: propose it with evidence before you implement it.
 
@@ -84,6 +84,6 @@ Write these documents under the [primary ASD-STE100 principle](#primary-principl
 
 Current code and tests establish existing behavior; the latest applicable designs and task criteria establish the target contract. Surface conflicts rather than silently combining incompatible assumptions.
 
-Keep durable Rust designs in `docs/`, task notes and verification reports in root `tmp/`, and reusable agent workflows in `.agents/skills/` when needed. Keep AGENTS.md focused on durable shared rules. Write clear conclusions with supporting evidence, distinguish proposals from measured results, and explain the trigger and consequence of correctness findings.
+Keep durable Rust designs in `docs/`, task notes and verification reports in root `tmp/`, shared contributor references (contracts, repository guide) in `.agents/`, and reusable agent workflows in `.agents/skills/` when needed. Keep AGENTS.md focused on durable shared rules. Write clear conclusions with supporting evidence, distinguish proposals from measured results, and explain the trigger and consequence of correctness findings.
 
 Do not update design documents merely because implementation work or checks succeeded. Keep progress and verification evidence in task records. For complex tasks, record development progress, completed checks, and remaining work in `tmp/<task-name>-progress.md`. Simple tasks do not require a progress file.

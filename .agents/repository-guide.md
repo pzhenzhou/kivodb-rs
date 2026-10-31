@@ -86,12 +86,6 @@ its status line states what is implemented. The code under
   `index-persistence-format.md`, `index-tree-contract.md` and
   `index-structure-decision.md`. Status lines at the top of each doc state what
   is implemented and what is planned.
-- `index-read-write-design.md` and `index-read-write-tasks.md` at the repository
-  root hold the index/read-path refactor design and task list, in Chinese by
-  user request. Check their status lines against
-  `docs/index-structure-decision.md` before you rely on them.
-- `compaction-design.md` and `compaction-tasks.md` at the repository root are
-  the compaction redesign and its task list, in Chinese by user request.
 - `.agents/skills/` holds reusable agent workflows: `kivodb-rust-style` (coding
   style and concurrency rules) and `kivodb-performance-design` (performance
   design and measurement). Link a skill from `.claude/skills/` so that Claude

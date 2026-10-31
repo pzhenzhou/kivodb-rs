@@ -55,7 +55,7 @@ cargo test --locked --lib <test_name> -- --exact     # one test
 make e2e            # S3/Catalog acceptance (Docker); run when a change touches src/object_store/ or the upload path
 ```
 
-[docs/repository-guide.md](docs/repository-guide.md) holds the other commands, the profiles, the e2e fixture, the crate layout, the architecture and the documentation map. One layout fact often misleads: `src/engine/lib.rs` pulls in `src/catalog`, `src/common` and `src/object_store` with `#[path = "..."]`, so they resolve as `crate::catalog` and so on.
+[.agents/repository-guide.md](.agents/repository-guide.md) holds the other commands, the profiles, the e2e fixture, the crate layout, the architecture and the documentation map. One layout fact often misleads: `src/engine/lib.rs` pulls in `src/catalog`, `src/common` and `src/object_store` with `#[path = "..."]`, so they resolve as `crate::catalog` and so on.
 
 ## Maintaining these instructions
 
