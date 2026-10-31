@@ -33,22 +33,23 @@ fn data_write_round_trips_nested_variant_inside_the_canonical_bound() {
     let runtime = Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async {
         let session = vortex_session(TokioRuntime::current());
-        let batch = physical_batch();
-        let input = DataInput::inspect(&batch).unwrap();
-        assert!(input.retained_input > 0 && input.array_nodes > 0 && input.array_elements > 0);
-        let mut bytes = Vec::new();
-        let summary = data_write::encode_into(&session, batch.clone(), &mut bytes)
-            .await
-            .unwrap();
-        assert_eq!(summary.row_count(), batch.num_rows() as u64);
-        assert!(segment_bytes(&summary) <= input.canonical_bytes());
-
         let codec = VortexCodec::new(StorageLimits::default(), TokioRuntime::current()).unwrap();
-        let restored = codec
-            .restore(bytes, batch.schema(), batch.num_rows())
-            .await
-            .unwrap();
-        assert_values(&batch, &restored);
+        for batch in [physical_batch(), over_block_batch()] {
+            let input = DataInput::inspect(&batch).unwrap();
+            assert!(input.retained_input > 0 && input.array_nodes > 0 && input.array_elements > 0);
+            let mut bytes = Vec::new();
+            let summary = data_write::encode_into(&session, batch.clone(), &mut bytes)
+                .await
+                .unwrap();
+            assert_eq!(summary.row_count(), batch.num_rows() as u64);
+            assert!(segment_bytes(&summary) <= input.canonical_bytes());
+
+            let restored = codec
+                .restore(bytes, batch.schema(), batch.num_rows())
+                .await
+                .unwrap();
+            assert_values(&batch, &restored);
+        }
     });
 }
 

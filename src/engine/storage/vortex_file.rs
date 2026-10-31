@@ -83,7 +83,7 @@ impl VortexCodec {
         let array = self
             .session
             .arrow()
-            .from_arrow_record_batch(batch, &schema)
+            .from_arrow_record_batch(batch, &super::variant::storage_schema(&schema))
             .map_err(|e| StorageError::Encoding(e.to_string()))?;
         let mut sink = BoundedSink::new(self.limits.max_file_bytes);
         let result = self
@@ -138,17 +138,18 @@ impl VortexCodec {
         if metadata.as_slice() != self.encode_schema(&schema)?.as_slice() {
             return Err(corrupt("physical schema mismatch"));
         }
+        let storage = super::variant::storage_schema(&schema);
         let dtype = self
             .session
             .arrow()
-            .from_arrow_schema(&schema)
+            .from_arrow_schema(&storage)
             .map_err(corrupt)?;
         if file.row_count() != rows as u64 || file.dtype() != &dtype {
             return Err(corrupt("manifest rows or dtype mismatch"));
         }
         if rows == 0 {
-            // Vortex 0.90 cannot materialize Canonical::empty(Variant). The
-            // verified empty relation is fully described by the pinned schema.
+            // The verified empty relation is fully described by the pinned
+            // schema; no scan is needed.
             return Ok(RecordBatch::new_empty(schema));
         }
         let array = file
@@ -159,7 +160,9 @@ impl VortexCodec {
             .read_all()
             .await
             .map_err(corrupt)?;
-        let target = Field::new("", DataType::Struct(schema.fields().clone()), false);
+        // Export the plain storage struct; the batch below attaches the
+        // pinned schema, including the Variant extension, without a copy.
+        let target = Field::new("", DataType::Struct(storage.fields().clone()), false);
         let arrow = self
             .session
             .arrow()

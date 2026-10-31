@@ -24,7 +24,12 @@ fn checkpoint_codec_preserves_physical_schema_and_dynamic_nulls() {
     runtime.block_on(async {
         let codec = VortexCodec::new(StorageLimits::default(), TokioRuntime::current()).unwrap();
         let input = physical_batch();
-        for batch in [input.clone(), input.slice(1, 4), input.slice(0, 0)] {
+        for batch in [
+            input.clone(),
+            input.slice(1, 4),
+            input.slice(0, 0),
+            over_block_batch(),
+        ] {
             let bytes = codec.encode(batch.clone()).await.unwrap();
             let restored = codec
                 .restore(bytes, batch.schema(), batch.num_rows())
@@ -159,4 +164,4 @@ mod data_write;
 mod dynamic;
 
 mod fixtures;
-use fixtures::{assert_values, physical_batch, variant_at};
+use fixtures::{assert_values, over_block_batch, physical_batch, variant_at};

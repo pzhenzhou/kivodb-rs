@@ -177,7 +177,7 @@ pub(super) async fn encode_bounded<W: vortex::io::VortexWrite>(
     drop(writer);
     let array = session
         .arrow()
-        .from_arrow_record_batch(batch, &schema)
+        .from_arrow_record_batch(batch, &super::variant::storage_schema(&schema))
         .map_err(|e| StorageError::Encoding(e.to_string()))?;
     let mut draining = DrainSink {
         inner: output,

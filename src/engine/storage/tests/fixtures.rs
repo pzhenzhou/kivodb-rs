@@ -168,6 +168,14 @@ pub(super) fn physical_batch() -> RecordBatch {
     RecordBatch::try_new(Arc::new(schema), columns).unwrap()
 }
 
+/// `physical_batch` repeated past one Vortex row block (8192 rows by default),
+/// so every column spans more than one written chunk.
+pub(super) fn over_block_batch() -> RecordBatch {
+    let batch = physical_batch();
+    let copies = vec![batch.clone(); 1025];
+    arrow_select::concat::concat_batches(&batch.schema(), &copies).unwrap()
+}
+
 pub(super) fn assert_values(expected: &RecordBatch, actual: &RecordBatch) {
     assert_eq!(actual.schema(), expected.schema());
     assert_eq!(actual.num_rows(), expected.num_rows());

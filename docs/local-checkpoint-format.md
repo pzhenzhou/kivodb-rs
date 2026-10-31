@@ -86,7 +86,9 @@ their logical value types; field and schema metadata remain attached.
 
 Data files have three columns: `row struct`, `revision u64`, and
 `mutation_ordinal u64`. The descriptor also records the inner row schema.
-Dynamic values remain unshredded Variant. Nested NULL and empty container values
+Dynamic values remain unshredded Variant. The Vortex file stores a Dynamic
+column as a plain struct of its `metadata` and `value` bytes; the pinned Arrow
+schema carries the Variant extension. Nested NULL and empty container values
 retain the codec's existing contract. `AllVisible` declares the complete row
 domain of every winner-only file. Memory RunId and input row positions never
 become persisted RowRefs.

@@ -67,7 +67,9 @@ A future adapter must align its Arrow version with 59.3 or provide an explicit
 conversion boundary. Vortex file restore is not a fixed-snapshot query stream.
 The current full-file restore materializes the complete relation. It does not
 prove Range support, predicate pushdown, bounded scan memory, or cold PK lookup.
-Dynamic stays unshredded Variant with Arrow extension metadata. Unsupported
+Dynamic stays unshredded Variant with Arrow extension metadata.
+The Vortex file stores a Dynamic column as a plain struct of its `metadata` and
+`value` bytes; the pinned Arrow schema carries the Variant extension. Unsupported
 Variant values must not become NULL. Query projection can hide system columns;
 compaction cannot. Footer schema remains subordinate to pinned Catalog schema.
 

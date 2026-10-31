@@ -1,13 +1,50 @@
 //! Checks for the project's unshredded Variant physical representation.
 
+use std::sync::Arc;
+
 use arrow_array::{Array, ArrayRef, BinaryArray, ListArray, StructArray};
-use arrow_schema::{DataType, Field};
+use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
+use arrow_schema::{DataType, Field, Fields, Schema};
 use parquet_variant::{Variant, VariantMetadata};
 
 use super::vortex_file::{StorageError, bound, invalid};
 use crate::common::config::StorageLimits;
 
 pub(super) const EXTENSION: &str = "arrow.parquet.variant";
+
+/// The schema that Vortex receives for a pinned Arrow schema.
+///
+/// Vortex stores a field with the Variant extension as `DType::Variant`, and
+/// Vortex 0.90 cannot export that type to Arrow once a column spans more than
+/// one row block. This mapping removes the extension keys, so Vortex stores
+/// the same `metadata` and `value` bytes as a plain struct. The pinned schema,
+/// kept in the file metadata, still carries the extension; readers attach it
+/// again by building their batch with that schema.
+pub(super) fn storage_schema(schema: &Schema) -> Schema {
+    let fields: Fields = schema.fields().iter().map(|f| storage_field(f)).collect();
+    Schema::new_with_metadata(fields, schema.metadata().clone())
+}
+
+fn storage_field(field: &Field) -> Arc<Field> {
+    let data_type = match field.data_type() {
+        DataType::Struct(children) => {
+            DataType::Struct(children.iter().map(|c| storage_field(c)).collect())
+        }
+        DataType::List(child) => DataType::List(storage_field(child)),
+        other => other.clone(),
+    };
+    let mut metadata = field.metadata().clone();
+    if metadata.get(EXTENSION_TYPE_NAME_KEY).map(String::as_str) == Some(EXTENSION) {
+        metadata.remove(EXTENSION_TYPE_NAME_KEY);
+        metadata.remove(EXTENSION_TYPE_METADATA_KEY);
+    }
+    Arc::new(
+        field
+            .clone()
+            .with_data_type(data_type)
+            .with_metadata(metadata),
+    )
+}
 
 pub(super) fn validate_field(field: &Field, extension: &str) -> Result<(), StorageError> {
     if extension != EXTENSION {

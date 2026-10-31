@@ -473,7 +473,9 @@ PK index or checkpoint base is needed for unconditional Put.
 
 Dynamic is a value mode, not JSON or UTF8. It does not change table definitions or
 SchemaVersion when the observed field tree changes. The storage adapter uses
-standard unshredded Variant with explicit physical metadata. It preserves missing
+standard unshredded Variant with explicit physical metadata. The Vortex file
+stores a Dynamic column as a plain struct of its `metadata` and `value` bytes;
+the pinned Arrow schema carries the Variant extension. It preserves missing
 object keys, logical NULL, container NULL, and empty containers separately.
 The reference admitted scalar set is bool, signed integers, float32/64, UTF8,
 binary, Decimal128 precision 9/18/38 with scale 0..precision, and micro/nanosecond
