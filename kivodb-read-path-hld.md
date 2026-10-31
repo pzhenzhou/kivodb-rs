@@ -1,12 +1,14 @@
 # kivodb-rs 读路径高层设计
 
-状态：设计草稿，2026 年 10 月 25 日。第 1–3 部分已完成，第 4–9 部分待写。本文从读路径需求出发，规定读路径由哪些组件组成、组件之间的边界和数据流。本文不规定接口签名和数据结构细节，它们在详细设计中确定。
+状态：设计草稿，2026 年 10 月 25 日。第 1–3 部分和第 6 部分已完成，第 4、5、7–9 部分待写。本文从读路径需求出发，规定读路径由哪些组件组成、组件之间的边界和数据流。本文不规定接口签名和数据结构细节，它们在详细设计中确定。
 
 2026 年 10 月 30 日修正：第 0、1 部分和 2.1 按当前代码修正。读路径的代码还没有开始实现。修正的依据是 write path、index、checkpoint 和 compaction 已经产出的结构，读路径将读取这些结构。
 
 2026 年 10 月 30 日接口决定：采用 KivoDB `TableProvider` 作为表边界，采用 vortex-datafusion v2 作为 base 扫描的集成方向。第 1.5 部分规定这个决定及其验证边界。这个决定不表示生产读路径已经实现。
 
 2026 年 10 月 31 日可见性决定：查询有两种可见性模式，实时可见和已索引可见。第 3 部分规定这两种模式。第 0 部分、1.2 和 1.3 按这个决定修正。
+
+2026 年 10 月 31 日缓存决定：缓存以 Vortex segment 为粒度，使用 foyer，分为内存层和本地磁盘层，淘汰算法为 S3-FIFO。第 6 部分规定这个决定。
 
 需求来源：
 
@@ -60,8 +62,8 @@
 | 结构 | 内容 | 证据 |
 | --- | --- | --- |
 | `DirectorySnapshot` | 一次 manifest 安装的固定 capture：`manifest`、`generation`、`checkpoint`（C）、`files`（zonemap）、`exact`（exact PK directory）、`format` | `src/engine/index/base.rs:13-28` |
-| zonemap（`zonemap::Snapshot`） | 每个文件一行。数据在内存中是 Arrow shard，在 S3 上是 Arrow IPC 对象。每行包括文件描述（其中有 `cluster_min` 和 `cluster_max`）、`sparse`、`pk_covered`、`bloom_*`，以及每个有类型的标量字段的 `min_*`、`max_*` 和 `nulls_*`。Struct 字段按子字段统计。Dynamic 字段没有统计信息 | `src/engine/storage/analytics/zonemap/mod.rs:30-100`、`src/engine/storage/analytics/schema.rs:93-105`、`src/engine/checkpoint/analytics/metadata.rs:445-480` |
-| 持久的 deletion selection | 每个文件有一个 `SelectionRoot`，mode 是 `All`、`None` 或 `Flat(ObjectRef)`。`Flat` 的页是 S3 对象，通过 `DeletionSource` 读取。生产代码中只有 `UnavailableDeletionSource`，可以读取的实现只在测试中，所以读路径要提供这个实现 | `src/engine/storage/analytics/refs.rs:436-440`、`src/engine/index/base.rs:118-160`、`src/engine/write/analytics_checkpoint_tests/reader.rs:333` |
+| zonemap（`zonemap::Snapshot`） | 每个文件一行。数据在内存中是 Arrow shard，在 S3 上是 Arrow IPC 对象。每行包括文件描述（其中有 `cluster_min` 和 `cluster_max`）、`sparse`、`pk_covered`、`bloom_*`，以及每个有类型的标量字段的 `min_*`、`max_*` 和 `nulls_*`。Struct 字段按子字段统计。Dynamic 字段没有统计信息 | `src/engine/storage/analytics/zonemap/mod.rs:30-100`、`src/engine/checkpoint/analytics/metadata.rs:445-480` |
+| 持久的 deletion selection | 每个文件有一个 `SelectionRoot`，mode 是 `All`、`None` 或 `Flat(ObjectRef)`。`Flat` 的页是 S3 对象，通过 `DeletionSource` 读取。生产代码中只有 `UnavailableDeletionSource`，可以读取的实现只在测试中，所以读路径要提供这个实现 | `src/engine/domain/layout/refs.rs:406-419`、`src/engine/index/base.rs:118-160`、`src/engine/write/analytics_checkpoint_tests/reader.rs:333` |
 | exact PK directory | 最多 3 个 L0 内存层和 1 个 T 内存层，加上本地 SSD 上的 bbtree shard（通过 mmap 读取）。S3 保存 shard，用于恢复。`lookup_batch` 返回 `None` 时，只证明 exact PK directory 覆盖的文件中没有这个 key | `src/engine/index/exact.rs:43-68`、`docs/index-structure-decision.md` Decision 1–7 |
 | `IndexSnapshot` | Q 发布的 (C, Q] 索引：`primary`（PK 到最新 `TailVersion` 的映射；Delete 版本没有行位置）、`live`（每个内存页的存活 bitmap）、`overlay`（C 之后被覆盖的 base 行，按文件存放为 `FileOverlay`） | `src/engine/index/snapshot.rs:41-59`、`src/engine/wal/mod.rs:173-178` |
 
@@ -89,7 +91,7 @@ query(sql)
 
 - Q 发布时，index 为这一批写入的每个 PK 查找它在 base 中的位置，然后调用 `IndexSnapshot::hide_base`，把这一行加入该文件的 `FileOverlay`（`src/engine/write/indexing.rs:415-465`）。
 - Tail 中被后来的版本覆盖的行，index 在 `live` bitmap 中清除它。
-- checkpoint 把 `FileOverlay` 的页合并进文件持久的 deletion selection（`src/engine/checkpoint/analytics/runtime/freeze.rs:393-415`）。compaction 替换文件时，`IndexSnapshot::remap_overlay` 把 overlay 映射到新文件（`src/engine/write/publication/analytics.rs:298-318`）。
+- checkpoint 把 `FileOverlay` 的页合并进文件持久的 deletion selection（`src/engine/write/checkpoint_build/freeze.rs:386-480`）。compaction 替换文件时，`IndexSnapshot::remap_overlay` 把 overlay 映射到新文件（`src/engine/write/publication/analytics.rs:298-318`）。
 
 实时可见有一个例外：(Q, I] 的增量没有经过 index，所以查询在开始时解析它，并按 PK 隐藏旧行。解析的范围只有增量。见 3.3。
 
@@ -129,8 +131,6 @@ KivoDB 提供的 Vortex 数据源必须在扫描中落实持久 deletion selecti
 | 扫描接口可以使用 KivoDB 控制的定位读取 | 文件适配器注入读取器的验证通过；读取错误没有变成 EOF | v2 的 I/O 接线、真实 S3、重试、取消和资源持有 |
 
 验证版本为 vortex-datafusion 0.88.0、DataFusion 55.2.0 和 Arrow 59.3.0。vortex-datafusion 0.90.0 的 v2 `VortexTable` 在同样的 DataFusion 和 Arrow 版本上通过了 SQL 复核，复核文件使用 `kivodb.crc32c` 根 layout 和分段写入。主项目尚未引入 DataFusion。集成前需要解决主项目 `object_store = 0.13.1` 与 DataFusion 所需 `^0.13.2` 的约束冲突。Variant 文件适配器的 schema 转换失败属于另一条路线的问题，不是 v2 主线的前置修复项。
-
-验证记录见 [依赖能力验证报告](tmp/vortex-datafusion-probe-progress.md)。该记录保存执行结果和限制；本文规定设计决定。
 
 ## 2 SQL 接口和 Dynamic 列
 
@@ -255,7 +255,7 @@ Dynamic 指 `value`、`variant_get` 和 `try_variant_get`。
 | `RunPin` 持有自己的根。checkpoint 之后，`RunStore::trim` 删除条目，但不撤销已有的 pin。被 trim、仍被读者持有的字节计入 `retained_view_bytes`；backlog 启用时用它反压写入 | `src/engine/write/runs.rs:26-41`、`src/engine/write/maintenance.rs:828`、`src/engine/write/backlog.rs:52-71` |
 | Put 成功表示 WAL 已经持久，并且在 I 发布完成。Put 不等待 Q | `src/engine/api/mod.rs:32-41`、`:61-66` |
 | Q 的推进有两步。第一步在内存中建立 `primary` 和 `live`。第二步 `resolve_base` 通过 `pk_source.lookup_batch` 查找每个 PK 在 base 中的位置；它是异步的，可能读取未覆盖文件的 PK 列 | `src/engine/index/snapshot.rs:332-420`、`src/engine/write/indexing.rs:243-260`、`:288-300` |
-| 测量中，从 Put 到 queryable 的中位时间是 0.62–0.81 s（64 行 upsert） | `tmp/compaction/measurement/cp-d-02-report.md` §3.3 |
+| 测量中，从 Put 到 queryable 的中位时间是 0.62–0.81 s（64 行 upsert） | 测量（CP-D-02） |
 | index 失败时，Q 停止推进，I 继续推进 | `src/engine/write/indexing.rs:487-500` |
 | (C, I] 的原始记录总字节数不超过 `write.retained_bytes`（默认 512 MiB）。超过时，Put 返回 ResourceExhausted。backlog 反压默认关闭 | `config/kivodb.toml:81`、`:86-88`、`src/engine/write/runs.rs:155-163` |
 | 恢复从 C 开始：它把 I 和 Q 都设为 C，然后重放 WAL。恢复完成之前，表不是 active | `src/engine/write/recovery.rs:51-52`、`:225-260` |
@@ -360,16 +360,107 @@ Dynamic 指 `value`、`variant_get` 和 `try_variant_get`。
 | 增量大小与解析时间、base PK 检查 CPU 的关系。需要测量，才能确认 V1 的默认值 | V1 |
 | Close 等待读者计数的位置。代码中只确认了 DROP 的退役等待 | R8a |
 
-## 4–9 待写的部分
+## 4、5、7–9 待写的部分
 
 | 部分 | 覆盖的需求 |
 | --- | --- |
 | 4 Scan 和剪枝：Vortex 文件和 Tail | G1、G2、G4 |
 | 5 PK 查询路径 | G3 |
-| 6 缓存 | G5、R3 |
 | 7 并行执行和资源 | G6、R7、`kivodb-resource-management.md` |
 | 8 S3 回源读取的故障处理 | R1、R2；从 S3 读到损坏的数据 |
 | 9 运维 | M1–M3 |
+
+## 6 缓存
+
+覆盖的需求：G5、R3。
+
+### 6.1 决定
+
+| 决定 | 原因 |
+| --- | --- |
+| 缓存的粒度是 Vortex segment，键是文件身份加 `SegmentId` | 每个 segment 有自己的 CRC32C，可以单独校验，不需要第二个对象（`docs/index-persistence-format.md` §10）。窄投影只读取需要的 segment |
+| 缓存不需要失效协议 | data 对象不可变。`ObjectRef` 包括 `key`、`version`、`length` 和 `sha256`，同一个键永远对应同一份字节。compaction 产生新的文件身份；旧身份的条目不再被访问，由淘汰算法清除 |
+| 缓存对 DataFusion 透明 | 缓存位于 Vortex 的 `SegmentSource` 链中，DataFusion 和 Vortex 的解码都不知道它。命中和未命中返回相同的字节。kivodb 负责这一层 |
+| 缓存分为内存层和本地磁盘层（EBS） | 本地磁盘层和 S3 组成分层存储。本地磁盘层丢失后可以重建，只影响查询效率，不影响正确性（R3） |
+| 使用 foyer 实现缓存 | foyer 支持内存层和磁盘层，支持按字节计权，支持 FIFO、S3-FIFO、LRU、W-TinyLFU 和 SIEVE。SlateDB 和 RisingWave 使用它。许可证为 Apache-2.0 |
+| 淘汰算法为 S3-FIFO | 见 6.4 |
+| 内存层和磁盘层的容量固定 | 缓存有淘汰算法，容量由配置决定。内存层容量是 `kivodb-resource-management.md` 4.2 中"缓存"类的额度 |
+
+### 6.2 在调用链中的位置
+
+```text
+DataFusion：TableProvider（kivodb）→ DataSourceExec → VortexDataSource
+Vortex scan：DataSource::scan → Partition::execute（kivodb 提供 DataSource，并负责打开文件）
+Vortex layout：LayoutReader
+  → VerifyingSource（kivodb.crc32c，解码前校验 CRC32C）
+  → SegmentCacheSourceAdapter → SegmentCache（kivodb 提供，后端是 foyer）
+  → SharedSegmentSource → FileSegmentSource（合并相邻请求）
+  → VortexReadAt（kivodb 对象读取，组件 8）→ S3
+```
+
+kivodb 在打开文件时，用 `with_segment_cache()` 传入这个文件的缓存视图，用 `with_footer()` 传入已经缓存的 footer。footer 不经过 `SegmentCache`。
+
+### 6.3 缓存的对象
+
+| 对象 | 键 | 校验 |
+| --- | --- | --- |
+| 数据 segment（包括未覆盖文件的 PK 列） | 文件身份加 `SegmentId` | 每次读取时，`VerifyingSource` 校验 CRC32C |
+| Vortex footer | 文件身份 | footer 不在 CRC32C 的范围内。磁盘层的校验方式在详细设计中确定 |
+| S3 上的 deletion selection 页 | `ObjectRef` | 从 S3 读取时校验 SHA-256 |
+
+所有对象共用一个缓存和一个容量，按字节计权。zonemap 和 exact PK directory 的内存层常驻内存，不进入缓存。exact PK directory 的 shard 由 OS page cache 管理，不进入缓存。
+
+### 6.4 淘汰算法：S3-FIFO
+
+kivodb 的优势场景是：激进写入时，按时间范围、以任意 key 分组聚合，可以按 Dynamic 列过滤，PK 查询不弱于同类产品。这个场景对算法有以下要求：
+
+| 要求 | 来源 | S3-FIFO 的行为 |
+| --- | --- | --- |
+| 新对象没有访问历史，也能进入缓存 | checkpoint 不断产生新文件。查询按最近的时间范围过滤，新文件最热 | 新对象直接进入小队列，不比较访问频率 |
+| 不再被访问的条目很快被淘汰 | compaction 替换文件后，旧文件身份不再被访问 | 主队列中的条目没有新访问时，频率逐次降低，然后被淘汰 |
+| 只访问一次的对象不挤出热数据 | 覆盖整个历史的大范围查询（G5） | 只访问一次的对象留在小队列中，然后被淘汰 |
+| 重复查询的数据进入受保护的部分 | 同类聚合查询重复执行 | 从小队列淘汰的身份记录在 ghost 队列中；再次访问时直接进入主队列 |
+| 按字节计算容量 | segment 大小差别大，Variant 的 segment 较大 | foyer 的 weighter |
+
+不选的算法：
+
+| 算法 | 原因 |
+| --- | --- |
+| LRU | 大扫描挤出热数据 |
+| W-TinyLFU | 新对象要与被淘汰的对象比较访问频率，新文件处于劣势；旧文件过去的高频率保留到计数衰减 |
+| SIEVE | 论文评估的负载中很少有扫描，扫描下的行为没有被证明 |
+
+S3-FIFO 的风险：一次聚合查询读取的数据量超过 ghost 队列的容量时，重复查询的数据不能进入主队列。G5 评估器测量这个风险。
+
+### 6.5 规则
+
+- 缓存不是权威数据。缓存中的条目校验失败时，kivodb 把它当作未命中，删除这个条目，从 S3 重新读取。从 S3 读取的数据校验失败时，查询返回 `Corruption`（R3）。
+- 缓存条目不保护对象。GC 是否回收一个对象，只由快照和保留规则决定，不由缓存决定。
+- 同一个键的并发未命中只产生一次 S3 读取，每个等待者有自己的取消状态。
+- 缓存容量只限制缓存中的字节。正在运行的查询持有的 buffer 计入这个查询的内存；条目被淘汰后，buffer 在查询释放它时才释放。
+- 同一个 buffer 只记账一次。
+
+### 6.6 与其他产品的差异
+
+| 方面 | 其他产品 | kivodb |
+| --- | --- | --- |
+| 条目是否有效 | DataFusion 用路径、文件大小和 `last_modified` 判断 | 不可变的文件身份，不需要判断 |
+| 缓存单位 | SlateDB 缓存大小基本固定的 SST block | 大小差别很大的压缩 segment，必须按字节计权 |
+| 数据形态 | ClickHouse 另有解压后数据的缓存 | 只缓存编码后的 segment，每次命中都要解码 |
+| 内存归属 | ClickHouse userspace page cache 的内存不预留，服务器需要内存时释放 | 内存层容量是固定的额度 |
+
+### 6.7 详细设计中确定的事项
+
+| 事项 | 依据 |
+| --- | --- |
+| S3-FIFO 的参数：小队列比例、ghost 队列比例、进入主队列的频率阈值 | G5 评估器 |
+| 内存层和磁盘层的容量默认值 | `kivodb-resource-management.md` 4.1 |
+| 磁盘层的写入时机和写入速率上限，以及大扫描对磁盘写入的影响 | G5 评估器；磁盘写入计数 |
+| footer 和 deletion selection 页在磁盘层的校验方式 | R3 |
+| 校验失败的来源区分：`VerifyingSource` 现在不区分数据来自缓存还是 S3 | `src/engine/storage/segment_checksum.rs:258-279` |
+| checkpoint 写完新文件后，是否用本地临时文件预先填充缓存 | 新文件最热；需要测量首次查询的 S3 GET 次数 |
+
+G5 评估器回放一个 kivodb trace：持续写入，同时进行 checkpoint 和 compaction；重复执行最近时间范围的分组聚合；插入一次全历史扫描；混入 PK 点查。评估器比较 foyer 的 `S3Fifo`、`Lfu`、`Lru` 和 `Sieve`，测量扫描前后热查询的命中率、字节命中率和 S3 GET 次数。
 
 ## 10 设计前要核对的事实
 
@@ -377,7 +468,7 @@ Dynamic 指 `value`、`variant_get` 和 `try_variant_get`。
 | --- | --- |
 | v2 在可见行选择下如何划分 partition，以及统计信息、filter 和 LIMIT 如何保持结果一致。文件适配器已在单文件上执行四个 partition，但该结果不证明 v2 的行为 | 3、4、7 |
 | v2 扫描如何接入对象身份固定、读取预算、取消和输出缓冲区持有 | 3、7、8 |
-| 当前 FlatLayoutStrategy 下窄投影仍读取大段数据。需要确定布局、压缩和统计信息对读取字节数的影响；不能仅凭接口支持 projection 判定满足 G1、G4 | 4 |
+| 分段写入下，窄投影只读取需要的 segment。仍需测量布局、压缩和统计信息对读取字节数的影响；不能仅凭接口支持 projection 判定满足 G1、G4 | 4 |
 | DataFusion 点查询计划开销的数据来源 | 5 |
 
 ## 11 参考
@@ -390,3 +481,7 @@ Dynamic 指 `value`、`variant_get` 和 `try_variant_get`。
 - Andrew Lamb, Yijie Shen, Daniël Heres, Jayjeet Chakraborty, Mehmet Ozan Kabak, Liang-Chi Hsieh, Chao Sun. Apache Arrow DataFusion: A Fast, Embeddable, Modular Analytic Query Engine. SIGMOD 2024. DOI 10.1145/3626246.3653368。
 - InfluxDB 3 query plans（`DeduplicateExec`）：https://docs.influxdata.com/influxdb3/clustered/reference/internals/query-plan/
 - Delta Lake deletion vectors：https://docs.delta.io/3.1.0/delta-deletion-vectors.html
+- Juncheng Yang, Yazhuo Zhang, Ziyue Qiu, Yao Yue, K. V. Rashmi. FIFO queues are all you need for cache eviction. SOSP 2023。https://junchengyang.com/publication/sosp23-s3fifo.pdf
+- Yazhuo Zhang, Juncheng Yang, Yao Yue, Ymir Vigfusson, K. V. Rashmi. SIEVE is Simpler than LRU: an Efficient Turn-Key Eviction Algorithm for Web Caches. NSDI 2024。https://www.usenix.org/conference/nsdi24/presentation/zhang-yazhuo
+- foyer `EvictionConfig`：https://docs.rs/foyer-memory/latest/foyer_memory/enum.EvictionConfig.html
+- ClickHouse userspace page cache：https://clickhouse.com/docs/operations/userspace-page-cache

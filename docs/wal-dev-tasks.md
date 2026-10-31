@@ -30,7 +30,7 @@ Use raft-engine 0.4.2 and the minimal protobuf entry wrapper. Keep Arrow payload
 
 Put implementation code under `src/engine/wal/`. Keep `src/` free of source files at its root. Keep configuration in `src/common/config/kivo_config.rs`.
 
-Record development progress and test evidence in `tmp/wal/wal-log-progress.md`. Do not use design documents as progress logs. Mark a stage complete only after its acceptance criteria pass.
+Record development progress and test evidence in task records. Do not use design documents as progress logs. Mark a stage complete only after its acceptance criteria pass.
 
 ## 2. Milestone overview
 
@@ -82,11 +82,11 @@ M1 validates the contract. It does not claim that persistence or recovery alread
 ### Completion evidence
 
 - [Core types](../src/engine/wal/mod.rs) compile and expose records, results, recovery baselines, receipts, and maintenance values.
-- [Errors](../src/engine/wal/error.rs) use thiserror and preserve underlying sources. Append outcome classification requires an explicit choice.
+- [Errors](../src/engine/domain/wal_error.rs) use thiserror and preserve underlying sources. Append outcome classification requires an explicit choice.
 - [The design](wal-log-design.md) defines synchronous method signatures, operation contracts, reader ownership, concurrency, and close transitions.
 - [Storage contracts](../src/engine/wal/storage.rs) define WalStorage and RecoveryReader in code. Generic caller flows compile against the real traits without a mock backend. Reserved methods default to Unsupported.
 - Two documentation examples compile. The three existing configuration tests pass. No placeholder-method tests were added.
-- Build, format, clippy, and API documentation checks pass. Dependency and feature review is recorded in `tmp/wal/wal-log-progress.md`.
+- Build, format, clippy, and API documentation checks pass.
 
 M1 established the traits and compilable caller flows. M2 now provides the concrete storage and reader implementations described below.
 
@@ -132,7 +132,7 @@ A functional synchronous `WalStore`, record codec, and recovery reader. Include 
 - [Workflow fixtures](../src/engine/wal/tests.rs) preserve sliced Arrow values, dictionaries, NULLs, metadata, revisions, and original results after restart.
 - Storage tests cover unknown write completion, logical corruption, competing revisions, and concurrent close. The unknown-completion hook runs after a real synchronized write. It does not simulate physical fsync failure.
 - Backend fsync retains the upstream panic policy. Kivo does not catch it or convert it to a returned success or OutcomeUnknown.
-- Build, format, tests, clippy, API documentation, and dependency-feature review pass. Detailed evidence and remaining M3 cases are in `tmp/wal/wal-log-progress.md`.
+- Build, format, tests, clippy, API documentation, and dependency-feature review pass.
 
 Run the local workflow without S3 or an Engine implementation:
 
@@ -180,7 +180,6 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-- [x] `tmp/wal/wal-log-progress.md` records the tested dependency versions, commands, results, and remaining limitations.
 
 ### Completion evidence
 

@@ -1,7 +1,7 @@
 # Rust Checkpoint Design
 
 Scope: This document describes the full v1 checkpoint path, which remains active.
-The [index refactor](../index-read-write-design.md) and
+The [index refactor](index-structure-decision.md) and
 [persistence format](index-persistence-format.md) define its replacement.
 The [incremental checkpoint proposal](incremental-checkpoint-design.md) is
 historical. Its version-run merge and v1 conversion are not new-format requirements.

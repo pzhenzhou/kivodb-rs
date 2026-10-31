@@ -1,6 +1,6 @@
 # Index protocol baseline
 
-The new-format target is [the index refactor](../index-read-write-design.md).
+The new-format target is [the index refactor](index-structure-decision.md).
 The binary contract is [the persistence format](index-persistence-format.md).
 Current source and executable tests establish existing behavior. A design does
 not establish implementation or successful verification.

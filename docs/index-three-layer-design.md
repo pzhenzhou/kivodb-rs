@@ -1,7 +1,7 @@
 # Index structures and storage formats
 
 Superseded for the current index redesign by
-[the detailed index design](../index-refactor-detailed-design.md).
+[the index structure decision](index-structure-decision.md).
 The local native-page store and remote IPC choices below are historical proposals,
 not the current recommendation.
 
@@ -38,8 +38,7 @@ immutable node, and a sequential recovery artifact. They need not share one
 physical representation. An index node is not an analytical record batch
 just because both contain typed values.
 
-The current [repository contract](../AGENTS.md) and
-[persistence format](index-persistence-format.md) specify IPC for COW pages.
+The [persistence format](index-persistence-format.md) specifies IPC for COW pages.
 The native local page choice is an explicit proposed revision for the new
 local PK component. It does not change the encoding of an existing history,
 replace existing remote pages, or authorize a silent format conversion.
@@ -51,8 +50,8 @@ batch updates, deletion, retained read versions, and larger-than-memory
 storage. Updates occur during checkpoint and during physical row relocation.
 The file directory changes at file granularity. Tail lookups remain in memory.
 
-The [component review](../tmp/index-review/cow-btree-design-review-progress.md)
-records 10M base entries and 32K random PK changes replacing 4,123 of 4,126
+A component review
+recorded 10M base entries and 32K random PK changes replacing 4,123 of 4,126
 leaves, with 512.609 MiB of output. Its occupancy model predicts almost the
 same touched-leaf count. The result demonstrates the rewrite cost of that
 remote COW layout. It does not isolate the cost of Arrow IPC.
@@ -72,7 +71,7 @@ not make local write amplification disappear.
 
 The current source also distinguishes codec cost from implementation cost:
 
-- [`VerifiedPage`](../src/engine/storage/analytics/page/mod.rs) borrows Arrow
+- [`VerifiedPage`](../src/engine/format/page/mod.rs) borrows Arrow
   columns for read-only routing and materializes owned entries lazily.
 - `Page::to_batch` in the same module builds arrays through cell values. Its
   allocations are an implementation characteristic, not an Arrow requirement.
@@ -438,8 +437,8 @@ not replace the existing write-path designs.
 | [`DirectorySnapshot`](../src/engine/index/base.rs) | Represent the PK access state as a format-specific fixed root or local view; keep a single capture owner. |
 | `PkSnapshot::lookup_batch` in the same module | Inject the local adapter; preserve result association and same-manifest FileState/deletion validation. |
 | [`ReadView` and `resolve_base`](../src/engine/write/indexing.rs) | Carry the captured local handle; retain Tail and overlay behavior. |
-| [`Proposal::freeze` and `Frozen`](../src/engine/checkpoint/analytics/runtime.rs) | Carry completed local state and remote PK artifacts in the existing proposal. |
-| [`freeze_inner`](../src/engine/checkpoint/analytics/runtime/freeze.rs) | Replace PK tree output only; keep file, selection, operation, and revision updates. |
+| [`Proposal::freeze` and `Frozen`](../src/engine/write/checkpoint_build/mod.rs) | Carry completed local state and remote PK artifacts in the existing proposal. |
+| [`freeze_inner`](../src/engine/write/checkpoint_build/freeze.rs) | Replace PK tree output only; keep file, selection, operation, and revision updates. |
 | [`RecoverySource`](../src/engine/write/recovery.rs) | Restore the local handle for the authoritative recovery root. |
 | Existing format and GC decoders | Add new index object kinds and owning edges. |
 
@@ -561,14 +560,7 @@ The source baseline inspected for integration is
 behavior. This draft proposes new index behavior; it changes no Rust source,
 dependency, or enabled history format.
 
-- [Three layer proposal](../tmp/index-review/index-three-layer-design-proposal.md)
-- [COW component review](../tmp/index-review/cow-btree-design-review-progress.md)
-- [Index read and write design](../index-read-write-design.md)
-- [Index refactor tasks](../index-read-write-tasks.md)
 - [Index persistence format](index-persistence-format.md)
 - [Index tree contract](index-tree-contract.md)
 - [Index read boundaries](index-read-boundaries.md)
 - [Checkpoint publication](checkpoint-publication.md)
-- [Compaction design](../compaction-design.md)
-- [Read path performance requirements](../kivodb-read-path-performance-requirements.md)
-- [Design review and verification plan](../kivodb-rs-design-review-plan.md)

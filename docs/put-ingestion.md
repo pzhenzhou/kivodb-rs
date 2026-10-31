@@ -165,7 +165,6 @@ IPC and other-table IPC complete, drops observers, and confirms Close still
 joins. Release performs native filesystem sync. This is a backend sync-call
 barrier, not a kernel-syscall stall or power-loss certification.
 
-See tmp/stage4-put-to-i-report.md for measurements and
-tmp/write-path-implementation-progress.md for acceptance limits. DROP/recreate,
+DROP/recreate,
 checkpoint installation and sustained checkpoint workloads remain
 separate stage obligations.

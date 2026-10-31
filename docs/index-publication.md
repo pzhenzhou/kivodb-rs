@@ -2,7 +2,7 @@
 
 Scope: This document describes the current full-checkpoint implementation.
 For the new format, use the [protocol baseline](index-protocol-baseline.md)
-and [index refactor](../index-read-write-design.md). Existing behavior is not
+and [index refactor](index-structure-decision.md). Existing behavior is not
 proof that the replacement format or its readers are implemented.
 
 The Engine publishes immutable indexes and ReadViews at Q. Native Put still
@@ -145,4 +145,3 @@ the final mutation per PK within one complete revision. It still validates every
 row. Tests compare full PK, ordered, and field roots, including deletes and old
 views. The candidate is not enabled in production. Its duplicate benefit does
 not establish a benefit for unique keys, larger schema spans, or every workload.
-The stage report under `tmp/` records measured workloads and their limits.

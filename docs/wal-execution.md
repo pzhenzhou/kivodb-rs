@@ -102,9 +102,3 @@ omits Engine identity. max_open_logs bounds the number of active backends. No
 claim is made that executor byte reservations bound backend memory or process RSS.
 
 Reproduce component measurements with `cargo bench --locked --bench wal_prepare`.
-The stage report in `tmp/stage3-wal-execution-report.md` records the workload,
-environment, allocation comparison, latency observations, and their limits.
-
-The current parallel-history matrix and integrated maintenance measurements are in
-[the parallel WAL report](../tmp/multi-table-wal-verification.md). The stage 3
-report above is historical evidence for the earlier preparation boundary.

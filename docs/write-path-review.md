@@ -13,8 +13,7 @@ not a proof against all failures.
 ## Remediation status (2026-10-12)
 
 The findings below describe the reviewed implementation before the fixes. The
-current changes address all five paths. Verification evidence is recorded in
-[the fix report](../tmp/write-path-fixes-progress.md).
+current changes address all five paths.
 
 | Finding | Current behavior | Regression evidence |
 | --- | --- | --- |
@@ -289,7 +288,7 @@ not evidence that unsafe zero-copy code or a new format is justified.
 
 ## 5. Capacity and performance interpretation
 
-The previous [parallel WAL measurement report](../tmp/multi-table-wal-verification.md)
+An earlier parallel WAL measurement
 measured 1/4/16 histories with 1/2/4 foreground slots. Its 16-table component cases
 showed about 1.92x small-record throughput and 1.62x mixed-record throughput from
 one to four slots. Integrated checkpoint workloads gained less. These are earlier
@@ -320,9 +319,7 @@ Current Rust code takes precedence over historical skeleton descriptions.
 
 Four temporary probes passed by reproducing WP-R1 through WP-R4. They used the
 existing real backend sync fault and the Memory object adapter. The close probe's
-panic was expected. Probe source is retained as
-[a reproduction patch](../tmp/write-path-review/reproduction.patch), with
-[output](../tmp/write-path-review/probes-all.log). Temporary additions were removed
+panic was expected. Temporary additions were removed
 from source files after the run. WP-R5 is a static analysis finding.
 
 The unchanged implementation was then checked with

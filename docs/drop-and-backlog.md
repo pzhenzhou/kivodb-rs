@@ -95,9 +95,6 @@ are observations, not an exported monitoring service.
 
 ## Delivery boundary
 
-The acceptance and measurements are recorded in
-[the delivery audit](../tmp/stage9-acceptance-audit.md) and
-[the performance report](../tmp/stage9-performance.md).
 Full rewrites and complete resident result history define a finite envelope.
 The measured scenarios do not establish arbitrary table capacity, a hard RSS
 limit, remote-only disaster recovery, SQL execution, or unattended operation.

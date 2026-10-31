@@ -6,7 +6,6 @@ and memory layers. Primary, File and Selection IPC trees are removed. Operation,
 Revision and GC retain IPC trees and packs under the approved S6 exception.
 Query execution and DataFusion integration remain planned.
 
-The [index design](../index-read-write-design.md#d05) owns business visibility.
 The [persistence format](index-persistence-format.md) defines wire schemas.
 This document defines ownership, failure and lifecycle boundaries. It does not
 change publication authority or claim performance results.
@@ -16,7 +15,7 @@ change publication authority or claim performance results.
 The consumer contract is
 [`index/exact.rs`](../src/engine/index/exact.rs).
 The implementation is
-[`storage/analytics/exact/`](../src/engine/storage/analytics/exact/mod.rs).
+[`directory/bbtree/`](../src/engine/directory/bbtree/mod.rs).
 Composition injects the implementation. The directory does not allocate logical
 revisions, advance I/Q/C, CAS CURRENT or decide WAL reclamation.
 
@@ -110,11 +109,11 @@ remain unchanged for every borrowed lookup. A version or layout change needs
 an explicit shard rewrite and compatibility decision.
 
 The variable-key slot and heap adaptation is local to
-[`variable.rs`](../src/engine/storage/analytics/exact/variable.rs) and
-[`heap.rs`](../src/engine/storage/analytics/exact/heap.rs).
+[`variable.rs`](../src/engine/directory/bbtree/variable.rs) and
+[`heap.rs`](../src/engine/directory/bbtree/heap.rs).
 Those files record the upstream revision and safety obligations. The retained
 license is
-[`UPSTREAM-LICENSE.txt`](../src/engine/storage/analytics/exact/UPSTREAM-LICENSE.txt).
+[`UPSTREAM-LICENSE.txt`](../src/engine/directory/bbtree/UPSTREAM-LICENSE.txt).
 Kivo's exact-directory maintainer owns these adaptations, their regression
 checks and compatibility review. This work does not fork or modify bbtree.
 
@@ -123,7 +122,7 @@ checks and compatibility review. This work does not fork or modify bbtree.
 These trees still use
 [`tree/`](../src/engine/storage/analytics/tree/mod.rs),
 [`pack/`](../src/engine/storage/analytics/pack.rs) and
-[`schema.rs`](../src/engine/storage/analytics/schema.rs).
+[`format/schema.rs`](../src/engine/format/schema.rs).
 Their directory tags and IPC bindings are in persistence-format section 7.
 They are not PK lookup fallbacks and do not contain File or Selection leaves.
 

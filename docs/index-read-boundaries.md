@@ -2,7 +2,6 @@
 
 These are contracts for consumer-owned interfaces. They are not implemented
 remote readers. Existing whole-object reads retain their current behavior.
-The [index design](../index-read-write-design.md#d14) owns W/B/R scope.
 
 ## Common input and lifetime rules
 
@@ -106,7 +105,7 @@ and lease until actual completion. The owner must be joined by Close.
 
 ReadBytes retains its allocation, identity and supplied lease in the Bytes
 allocation owner. Clones and slices share that owner. A transport result does
-not establish whole-object SHA-256 or verified-block status. The unavailable
+not establish whole-object SHA-256 or segment checksum status. The unavailable
 source validates its request and returns Unsupported. It cannot yield an empty
 success. Its controlled test source is not part of production composition.
 
@@ -148,19 +147,22 @@ check of `handoff >= R + root_overhead` does not derive or enforce R by itself.
 Single-revision representability is checked before durable decision. A valid
 accepted request that cannot finish indicates an accounting defect.
 
-Metadata, verified data, Range in-flight bytes, and upload buffers have separate
-limits. A cache key includes object kind, format, key, opaque version, length and
-digest. Verified block keys also include block number. Segment keys include file
-and segment identities. Entries become visible only after verification. Concurrent
+Metadata, cached data, Range in-flight bytes, and upload buffers have separate
+limits. The cache stores encoded Vortex segments, Vortex footers, and deletion
+selection pages. A cache key includes object kind, format, key, opaque version,
+length and digest. A segment key also includes the segment ID. The reader
+verifies the CRC32C of a segment on every read, from the cache or from the
+object store. Other entries become visible only after verification. Concurrent
 misses share an actual owner; each waiter has its own cancellation state. Removing
 a cache entry does not release buffers retained by external slices. Do not charge
 the same buffer again when it enters a second cache. Reserve at least two Range
 slots and 16 MiB for Q/checkpoint work. Query readers cannot consume that reserve.
 
-The optional disk cache defaults to disabled and requires an explicit capacity.
-It stores complete immutable verified blocks. Load verifies the identity and
-digest again. Corrupt or incomplete cache files are discarded and refetched;
-remote corruption still fails the operation. Cache paths are derived from a safe
+The local disk tier of the cache has an explicit capacity. It stores complete
+immutable entries. A segment from the disk tier is verified by its CRC32C; other
+entries are verified again on load. An entry that fails verification is a miss:
+the cache discards it and the reader refetches the bytes. Corruption read from
+the object store still fails the operation. Cache paths are derived from a safe
 identity digest, not concatenated remote keys. Cache entries provide no authority
 or GC protection after their last actual I/O owner exits.
 

@@ -8,7 +8,7 @@ New appends use envelope v2. Recovery accepts v1 and v2 records in the new local
 layout. Old shared-backend directories are unsupported; no migration is provided.
 Put success still requires ingestion publication at I after WAL durability.
 
-The types, errors, WalStorage trait, RecoveryReader trait, WalStore, and WalRecoveryReader are available in `kivodb::wal`. Record implementation progress in `tmp/wal/wal-log-progress.md`. Do not update design documents merely because a build or test succeeds.
+The types, errors, WalStorage trait, RecoveryReader trait, WalStore, and WalRecoveryReader are available in `kivodb::wal`. Do not update design documents merely because a build or test succeeds.
 
 This design follows [the development tasks](wal-dev-tasks.md) and treats WAL as an independent synchronous component. It replaces the broader plan requirements for Inventory and an additional recovery protection protocol in this phase.
 
@@ -729,9 +729,6 @@ Acceptance excludes Inventory, S3 operations, Engine publication, request schedu
 
 ## 13. References
 
-- [Go write-path-design.md](/Users/pangzhenzhou/workspace/golang/src/kivodb/docs/write-path-design.md): I/Q/C, original operation results, checkpoints, and recovery responsibilities. Do not port the physical Go WAL protocol.
-- [Go write-path-index-design.md](/Users/pangzhenzhou/workspace/golang/src/kivodb/docs/write-path-index-design.md): checkpoint file/index identities and row domains. Index implementation is outside this task.
-- [Go dynamic-value-contract.md](/Users/pangzhenzhou/workspace/golang/src/kivodb/docs/dynamic-value-contract.md): independent Arrow IPC records and Dynamic value semantics.
 - [raft-engine 0.4.2 Engine](https://docs.rs/raft-engine/0.4.2/raft_engine/struct.Engine.html), [Config](https://docs.rs/raft-engine/0.4.2/raft_engine/struct.Config.html), and [LogBatch](https://docs.rs/raft-engine/0.4.2/raft_engine/struct.LogBatch.html): public backend interfaces. Kivo resource rules, state transitions, and formats are project requirements. They are not automatic backend guarantees.
 - [GreptimeDB entry definition](https://github.com/GreptimeTeam/greptimedb/blob/main/src/log-store/proto/logstore.proto): a reference for the minimal protobuf wrapper. Do not copy its commit or recovery protocol directly.
 

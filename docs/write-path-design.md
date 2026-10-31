@@ -6,16 +6,14 @@ See [Put ingestion](put-ingestion.md), [index publication](index-publication.md)
 [checkpoint publication](checkpoint-publication.md), and
 [recovery](recovery-maintenance.md) for implemented boundaries.
 
-For the new format, the [index refactor](../index-read-write-design.md)
+For the new format, the [index refactor](index-structure-decision.md)
 supersedes secondary-root requirements, resident-base storage, and per-row
 query version screening. Q must publish a complete visible relation, including
 Tail live selections and base deletion overlays. The new format has no v1
 conversion. Compaction is independent of query correctness and flush.
 The [protocol baseline](index-protocol-baseline.md) separates retained contracts
 from replacements. WAL decisions, original results, Catalog authority, batch
-upsert, and C <= Q <= I remain required. Resource reservation and retry changes
-in the [review plan](../kivodb-rs-design-review-plan.md) override earlier resource
-and recovery proposals below; those changes are not declared implemented here.
+upsert, and C <= Q <= I remain required.
 
 ## 1. Scope and authority
 
@@ -51,11 +49,9 @@ machines for one namespace through this design.
 
 ### Reference decisions
 
-The Go root is `/Users/pangzhenzhou/workspace/golang/src/kivodb`. Its
-`docs/write-path-design.md`, `docs/write-path-index-design.md`, `docs/catalog.md`,
-and `docs/dynamic-value-contract.md` supply the business reference. Current
-`internal/engine/write_scheduler.go`, `index_publication.go`, `checkpoint_install.go`,
-and `internal/catalog` establish actual behavior.
+The Go implementation of KivoDB supplies the business reference. Its current
+write scheduler, index publication, checkpoint installation and Catalog code
+establish actual behavior.
 
 - Go's KivoEngine is a future facade. Rust connects Catalog and runtime before
   claiming that create/open work.

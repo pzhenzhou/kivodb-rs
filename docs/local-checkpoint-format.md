@@ -2,7 +2,7 @@
 
 Scope: This document describes the current full-checkpoint implementation.
 For the new format, use the [protocol baseline](index-protocol-baseline.md)
-and [index refactor](../index-read-write-design.md). Existing behavior is not
+and [index refactor](index-structure-decision.md). Existing behavior is not
 proof that the replacement format or its readers are implemented.
 
 This document specifies the implemented local proposal format. See

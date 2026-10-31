@@ -1,7 +1,7 @@
 # Incremental checkpoint protocol
 
 Scope: This is a historical proposal. The
-[index refactor](../index-read-write-design.md) supersedes its version-run merge,
+[index refactor](index-structure-decision.md) supersedes its version-run merge,
 v1 conversion, secondary-index, tombstone-removal, and GC pin protocols for the
 new format. Use the refactor's exact PK directory, prepared Q visibility,
 no-compatibility rule, retained tombstones, and atomic retirement protocol.

@@ -115,8 +115,7 @@ attempt and duration limits.
 
 ## Evidence
 
-See [the fixture guide](../test/e2e/README.md) for real Rust S3 condition and
-response-loss tests. See [the implementation plan](write-path-implementation-plan.md)
+`make e2e` runs the real Rust S3 condition and response-loss tests. See [the implementation plan](write-path-implementation-plan.md)
 for later Put, Q, checkpoint, and lifecycle gates. Passing C=0 authority tests
 does not establish a complete write path.
 

@@ -8,10 +8,8 @@ Garbage collection (GC) reclaims immutable objects that no owner can reference.
 C is the installed checkpoint revision. CAS means compare-and-swap, implemented
 by a conditional object write. GC does not decide visibility, advance C, or
 complete a compaction publication.
-This design addresses F3 and F4 in the
-[compaction discussion](../compaction-discussion-summary.md#4-必须先修复-f1-至-f7).
-The six acceptance requirements come from
-[the compaction design](../compaction-design.md#71-gc-接口与启用前置条件).
+This design addresses compaction findings F3 and F4. Section 10 lists its
+acceptance requirements.
 
 The following facts describe the current code:
 

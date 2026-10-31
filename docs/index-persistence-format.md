@@ -5,7 +5,6 @@ PK snapshot/delta, checkpoint publication, recovery and compaction use this
 format. SQL reads, query candidate execution and DataFusion integration remain
 planned. This document does not report performance acceptance.
 
-The [index design](../index-read-write-design.md#d05) owns the object graph.
 The [exact-directory contract](index-tree-contract.md) owns lookup and lifecycle
 rules. Operation, Revision and GC retain IPC page trees and packs under the
 approved S6 exception. Primary, File and Selection directory trees are retired.
@@ -480,9 +479,9 @@ retention apply only to the retained protocol/GC trees.
 ## 8. Schema binding and admission
 
 The shared constructors are in
-[`schema.rs`](../src/engine/storage/analytics/schema.rs),
+[`format/schema.rs`](../src/engine/format/schema.rs),
 [`zonemap/mod.rs`](../src/engine/storage/analytics/zonemap/mod.rs) and
-[`exact/persist.rs`](../src/engine/storage/analytics/exact/persist.rs).
+[`bbtree/persist.rs`](../src/engine/directory/bbtree/persist.rs).
 Schema identity hashes the Arrow IPC schema stream including EOS. Arrow 59.3
 sorts metadata keys before serialization. Field order, types, nullability and
 metadata are part of the identity.

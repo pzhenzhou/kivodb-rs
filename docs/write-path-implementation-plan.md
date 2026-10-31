@@ -10,8 +10,7 @@ WAL v1/v2 and pre-lease preparation remain intact. [Put ingestion](put-ingestion
 implements submission through I and private C=0 replay. Q publication, nonempty
 checkpoint protocol, and query service remain unimplemented. WP0 integration
 with Q/checkpoint remains incomplete. WP2A component execution and its early performance gate
-are implemented; see [WAL execution](wal-execution.md). Stage evidence
-and remaining work are recorded in `tmp/write-path-implementation-progress.md`.
+are implemented; see [WAL execution](wal-execution.md).
 
 ## 1. Design inputs and scope
 
@@ -29,7 +28,7 @@ directories:
 
 The existing WAL v1 passed its recorded M1-M3 component checks. That evidence does
 not cover v2 or Engine integration. Reclaim, retirement, and purge remain
-Unsupported. The [local S3 fixture](../test/e2e/README.md) tests object-store
+Unsupported. The local S3 fixture (`make e2e`) tests object-store
 behavior; it is not a Rust object adapter or checkpoint implementation.
 The root migration plan is absent in this checkout and is not reconstructed here.
 

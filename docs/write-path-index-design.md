@@ -1,7 +1,7 @@
 # Rust Write Path Index Design
 
 Scope: This document describes the existing index model and its earlier design.
-For the new format, the [index refactor](../index-read-write-design.md) supersedes
+For the new format, the [index refactor](index-structure-decision.md) supersedes
 automatic secondary roots, resident base maps, and query-time version screening.
 The [persistence format](index-persistence-format.md) defines the new page
 contracts. The typed KeyCodec rules below remain applicable. These target
