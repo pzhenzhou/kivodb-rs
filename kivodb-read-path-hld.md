@@ -1,10 +1,12 @@
 # kivodb-rs 读路径高层设计
 
-状态：设计草稿，2026 年 10 月 25 日。第 1–2 部分已完成，第 3–9 部分待写。本文从读路径需求出发，规定读路径由哪些组件组成、组件之间的边界和数据流。本文不规定接口签名和数据结构细节，它们在详细设计中确定。
+状态：设计草稿，2026 年 10 月 25 日。第 1–3 部分已完成，第 4–9 部分待写。本文从读路径需求出发，规定读路径由哪些组件组成、组件之间的边界和数据流。本文不规定接口签名和数据结构细节，它们在详细设计中确定。
 
 2026 年 10 月 30 日修正：第 0、1 部分和 2.1 按当前代码修正。读路径的代码还没有开始实现。修正的依据是 write path、index、checkpoint 和 compaction 已经产出的结构，读路径将读取这些结构。
 
 2026 年 10 月 30 日接口决定：采用 KivoDB `TableProvider` 作为表边界，采用 vortex-datafusion v2 作为 base 扫描的集成方向。第 1.5 部分规定这个决定及其验证边界。这个决定不表示生产读路径已经实现。
+
+2026 年 10 月 31 日可见性决定：查询有两种可见性模式，实时可见和已索引可见。第 3 部分规定这两种模式。第 0 部分、1.2 和 1.3 按这个决定修正。
 
 需求来源：
 
@@ -17,7 +19,7 @@
 
 | 前提 | 原因 |
 | --- | --- |
-| 查询以 Q 为可见边界，同时读取可见的 base 和内存 Tail。查询不要求先完成 checkpoint | Q 发布完整的已索引前缀。查询读取 (C, Q] 中的存活 Tail 行，排除 (Q, I] 的数据；后者也不能遮蔽旧行。这个边界由可见性决定，不由数据位于内存还是文件决定 |
+| 查询有两种可见性模式。已索引可见以 Q 为边界；实时可见以 I 为边界，另外读取内存中 (Q, I] 的增量。两种模式都读取可见的 base 和内存 Tail，都不要求先完成 checkpoint | Q 发布完整的已索引前缀。Put 成功表示数据在 I 已经提交。可见边界由模式决定，不由数据位于内存还是文件决定。见第 3 部分 |
 | 暂不支持近似聚合（近似去重计数、近似分位数） | 产品决定 |
 | 一个查询只针对一张表，本设计不支持跨表 join | S1–S3 都是单表场景。版本不能跨表比较，所以跨表没有一致的快照 |
 | base 只有 analytics 格式，由 `DirectorySnapshot` 描述 | 这是代码中唯一的 base 格式。旧的 resident 格式（`BaseState`）已经在 commit `32a9207` 中删除 |
@@ -35,19 +37,21 @@
 
 规则：DataFusion 只在一个固定的可见关系上执行。DataFusion 不知道 Q、deletion selection 和 PK 的语义。这条规则来自 AGENTS.md 的 "Correctness contracts"。
 
+规则：查询失败时，结果流返回错误。部分结果不能作为成功返回。这条规则来自 `RecordCursor` 的约定（`src/engine/api/mod.rs:83`）。
+
 ### 1.2 组件
 
 | # | 组件 | 作用 | 覆盖的需求 |
 | --- | --- | --- | --- |
 | 1 | 查询入口 | 检查表的状态，登记查询，创建取消标记，把查询放到读线程池中执行 | R8b、R8c、M1、M2 |
-| 2 | 快照 | 获取固定在 Q 的 ReadView。ReadView 包括 schema、`DirectorySnapshot`（C 处安装的 manifest、zonemap 和 exact PK directory）和 `IndexSnapshot`（(C, Q] 的索引）。只使用本地已经安装的状态。ReadView 一直保留到结果流被释放 | R2a、R4、R8a、R9 |
-| 3 | 表提供者（DataFusion `TableProvider`） | 提供 schema（包括 Dynamic 列），把 ReadView 变为可见关系，接收下推的 projection 和 filter | FR1、S3 |
-| 4 | base 扫描 | 用 zonemap 的文件统计信息选出候选文件；读取 Vortex 文件；去掉两类被删除的行：文件持久的 deletion selection，以及 C 之后的 `FileOverlay` | G1、G2、G4 |
-| 5 | Tail 扫描 | 读取 (C, Q] 中的 Arrow 数据，只返回 `IndexSnapshot` 的 `live` bitmap 标记为存活的行 | FR2 |
+| 2 | 快照 | 获取 ReadView。ReadView 包括 schema、`DirectorySnapshot`（C 处安装的 manifest、zonemap 和 exact PK directory）和 `IndexSnapshot`（(C, Q] 的索引）。实时可见另外固定 (Q, I] 的增量，并在内存中解析它。只使用本地已经安装的状态。ReadView 一直保留到结果流被释放 | R2a、R4、R8、R8a、R9 |
+| 3 | 表提供者（DataFusion `TableProvider`） | 提供 schema（包括 Dynamic 列），把 ReadView 变为可见关系，接收下推的 projection 和 filter | S3 |
+| 4 | base 扫描 | 用 zonemap 的文件统计信息选出候选文件；读取 Vortex 文件；去掉两类被删除的行：文件持久的 deletion selection，以及 C 之后的 `FileOverlay`。实时可见另外去掉 PK 出现在增量中的行 | G1、G2、G4 |
+| 5 | Tail 扫描 | 读取 (C, Q] 中的 Arrow 数据，只返回 `live` bitmap 标记为存活的行。实时可见另外返回增量中每个 PK 的最新 Put | 第 3 部分 |
 | 6 | PK 路径 | 先查 Tail 的 `primary` 映射，再查 exact PK directory（内存层和本地 SSD 上的 shard）。exact PK directory 没有覆盖的文件（`pk_covered = false`），读取文件的 PK 列。这条路径不经过完整的扫描计划 | G3 |
 | 7 | 缓存 | 缓存 Vortex footer 和数据段、S3 上的 deletion selection 页、未覆盖文件的 PK 列。zonemap 和 exact PK directory 的内存层本来就常驻内存；exact PK directory 的 shard 通过 mmap 读取，由 OS page cache 管理。它们都不进入这个缓存。大扫描不把热数据挤出缓存 | G5、R3 |
 | 8 | 对象读取 | 唯一负责回源重试的组件。重试次数和总时间都有上限 | R1、R2 |
-| 9 | 执行资源 | 读线程池；DataFusion `MemoryPool` 使用查询类内存；spill 目录 | G6、R5、R6、R10 |
+| 9 | 执行资源 | 读线程池；DataFusion `MemoryPool` 使用查询类内存；spill 目录 | G6、R5、R6、R7、R10 |
 
 ### 1.2a 读路径读取的现有结构
 
@@ -67,9 +71,12 @@
 query(sql)
   → 1 查询入口：准入、登记、取消标记
   → 2 快照：ReadView @ Q = schema + DirectorySnapshot + IndexSnapshot（本地，不访问 S3）
+       实时可见：+ (Q, I] 增量，在内存中解析
   → 3 表提供者：DataFusion 生成计划，下推 projection 和 filter
        ├─ 4 base 扫描：zonemap 剪枝 → 候选文件 → Vortex 读取 − 持久的 deletion selection − FileOverlay
+       │              （实时可见：− PK 在增量中的行）
        └─ 5 Tail 扫描：(C, Q] 的 Arrow 数据，只保留 live bitmap 中的行
+                      （实时可见：+ 增量中每个 PK 的最新 Put）
      两部分合并为一个可见关系（两部分不重叠，查询时不去重）
   → DataFusion 算子（聚合 / 排序 / spill）
   → RecordCursor 返回结果；结果流被释放时，释放 ReadView 和资源
@@ -83,6 +90,8 @@ query(sql)
 - Q 发布时，index 为这一批写入的每个 PK 查找它在 base 中的位置，然后调用 `IndexSnapshot::hide_base`，把这一行加入该文件的 `FileOverlay`（`src/engine/write/indexing.rs:415-465`）。
 - Tail 中被后来的版本覆盖的行，index 在 `live` bitmap 中清除它。
 - checkpoint 把 `FileOverlay` 的页合并进文件持久的 deletion selection（`src/engine/checkpoint/analytics/runtime/freeze.rs:393-415`）。compaction 替换文件时，`IndexSnapshot::remap_overlay` 把 overlay 映射到新文件（`src/engine/write/publication/analytics.rs:298-318`）。
+
+实时可见有一个例外：(Q, I] 的增量没有经过 index，所以查询在开始时解析它，并按 PK 隐藏旧行。解析的范围只有增量。见 3.3。
 
 ### 1.4 业界做法
 
@@ -125,7 +134,7 @@ KivoDB 提供的 Vortex 数据源必须在扫描中落实持久 deletion selecti
 
 ## 2 SQL 接口和 Dynamic 列
 
-本部分规定查询接受哪些 SQL，以及 Dynamic 列在 SQL 中怎样表达。它覆盖 FR1 和 S3。
+本部分规定查询接受哪些 SQL，以及 Dynamic 列在 SQL 中怎样表达。它覆盖 S3。
 
 ### 2.1 现状
 
@@ -229,16 +238,137 @@ Dynamic 指 `value`、`variant_get` 和 `try_variant_get`。
 | kivodb 的计划检查怎样在 DataFusion 内置的 struct 字段访问之前拒绝对 `value` 的 `[]` 和点访问 | 2.4 |
 | `VariantPath::try_from` 对引号转义、空字段名、`$` 单独出现时的行为 | 2.4 |
 
-## 3–9 待写的部分
+## 3 快照和可见性
+
+本部分规定查询能看见哪些数据，以及查询怎样固定和释放它读取的状态。它覆盖 R2a、R4、R8 和 R9。
+
+可见性有两种模式：实时可见和已索引可见。两种模式的区别只有一点：ReadView 是否包括内存中 (Q, I] 的增量。
+
+### 3.1 现状
+
+| 事实 | 来源 |
+| --- | --- |
+| `ReadView` 已经存在。它固定 schema、`DirectorySnapshot`、`IndexSnapshot`（`roots`）、(C, Q] 的 `RunPin`（`tail`）、GC 保护根（`protection`）和读者计数（`ReaderLease`） | `src/engine/visibility/mod.rs:11-24` |
+| `Table::read_view` 检查表的状态，在 publication 锁内复制已发布的 ReadView，再附加 `ReaderLease`。它不做 I/O。表不是 active 时，它返回 NotFound | `src/engine/write/table.rs:333-358` |
+| (Q, I] 的数据是 `RunStore` 中的 `RawRecord`。每条记录包括按顺序排列的 mutation 和 Arrow payload。同一个 PK 可以重复出现；Delete 没有 payload 行 | `src/engine/storage/runs.rs:9-21`、`src/engine/domain/record.rs:19-33`、`:75-82` |
+| `pin_ingested` 可以固定任意 (after, through]。它的注释说明它不是查询能力 | `src/engine/write/table.rs:307-331` |
+| `RunPin` 持有自己的根。checkpoint 之后，`RunStore::trim` 删除条目，但不撤销已有的 pin。被 trim、仍被读者持有的字节计入 `retained_view_bytes`；backlog 启用时用它反压写入 | `src/engine/write/runs.rs:26-41`、`src/engine/write/maintenance.rs:828`、`src/engine/write/backlog.rs:52-71` |
+| Put 成功表示 WAL 已经持久，并且在 I 发布完成。Put 不等待 Q | `src/engine/api/mod.rs:32-41`、`:61-66` |
+| Q 的推进有两步。第一步在内存中建立 `primary` 和 `live`。第二步 `resolve_base` 通过 `pk_source.lookup_batch` 查找每个 PK 在 base 中的位置；它是异步的，可能读取未覆盖文件的 PK 列 | `src/engine/index/snapshot.rs:332-420`、`src/engine/write/indexing.rs:243-260`、`:288-300` |
+| 测量中，从 Put 到 queryable 的中位时间是 0.62–0.81 s（64 行 upsert） | `tmp/compaction/measurement/cp-d-02-report.md` §3.3 |
+| index 失败时，Q 停止推进，I 继续推进 | `src/engine/write/indexing.rs:487-500` |
+| (C, I] 的原始记录总字节数不超过 `write.retained_bytes`（默认 512 MiB）。超过时，Put 返回 ResourceExhausted。backlog 反压默认关闭 | `config/kivodb.toml:81`、`:86-88`、`src/engine/write/runs.rs:155-163` |
+| 恢复从 C 开始：它把 I 和 Q 都设为 C，然后重放 WAL。恢复完成之前，表不是 active | `src/engine/write/recovery.rs:51-52`、`:225-260` |
+| DROP 的退役等待读者计数变为 0 | `src/engine/write/table/lifecycle.rs:197-199` |
+
+### 3.2 分析发现
+
+| # | 触发条件 | 后果 | 证据 |
+| --- | --- | --- | --- |
+| F5 | 调用方 Put 成功后立即查询，查询以 Q 为边界 | 查询看不到这次写入。调用方要等待 I 到 Q 的延迟，测量中位数是 0.62–0.81 s | 3.1 |
+| F6 | 查询读取 (Q, I] 的原始记录，但不处理覆盖关系 | 同一个 PK 可能在 (Q, I]、(C, Q] 的 Tail 和 base 中都有行。结果出现重复行，或者出现已经删除的行 | `Mutation` 允许重复 PK |
+| F7 | 查询开始时，按位置隐藏被 (Q, I] 覆盖的 base 行 | 这一步与 `resolve_base` 相同。它可能访问 S3，违背 R2a；它的开销与 Q 的推进相同 | `resolve_base` |
+| F8 | index 失败，Q 停止推进 | 已索引可见的结果停在旧的 Q。实时可见的增量一直增长，直到 `write.retained_bytes`；每个查询解析增量的开销随之增长 | 3.1 |
+| F9 | 实时可见，增量不为空，DataFusion 用文件统计信息回答 `COUNT(*)` | 结果包括被增量覆盖的 base 行，结果错误 | 1.5 的统计规则 |
+
+### 3.3 两种可见性模式
+
+| 术语 | 定义 |
+| --- | --- |
+| 增量 | 一个 ReadView 固定的 (Q, I] 原始记录。增量在内存中，没有经过 index |
+| 已索引可见 | 可见边界是 Q。ReadView 不包括增量 |
+| 实时可见 | 可见边界是获取 ReadView 时的 I。ReadView 包括增量 |
+
+| | 已索引可见 | 实时可见 |
+| --- | --- | --- |
+| 可见关系 | base − 持久 deletion selection − FileOverlay，加上 Tail (C, Q] 的 live 行 | 已索引可见的关系，去掉 PK 出现在增量中的行，再加上增量中每个 PK 的最新 Put |
+| Put 成功后何时可见 | revision ≤ Q 后可见。调用方用 `QueryableTracker` 等待这个 revision | Put 返回之后开始的查询立即可见 |
+| 查询开始时的额外工作 | 无 | 解析增量 |
+| 扫描时的额外工作 | 无 | 增量不为空时，base 扫描读取 PK 列并检查 |
+| 额外工作的上限 | 无 | 增量不超过 `write.retained_bytes` |
+| 适合的场景 | 接受秒级延迟，要求查询开销稳定 | 写入后立即读取 |
+
+| # | 决定 | 原因 |
+| --- | --- | --- |
+| V1 | 每个查询选择一种模式。默认是实时可见 | Put 成功表示数据已经提交。调用方不需要另外等待，就能读到自己的写入（F5） |
+| V2 | 一个查询只有一个 ReadView，只有一种模式。所有表引用使用这个 ReadView（D2） | 结果一致 |
+| V3 | 实时可见在同一次 publication 锁内复制已发布的 ReadView，并固定 (Q, I] 的 `RunPin`。增量的下界等于这个 ReadView 的 Q | 两部分来自同一个切点，没有空隙，也没有重叠。锁内只复制 `Arc` 和持久化 map 的根，不做 I/O 和解码（R2a） |
+| V4 | 增量的解析在锁外、在读线程池中执行，只使用内存。它复用 index 在内存中建立 `primary` 和 `live` 的步骤，得到一个私有的 `IndexSnapshot`；它跳过 `resolve_base` | 版本胜出的规则（先按 revision，再按 mutation 顺序；Delete 也胜出）只有一份实现。跳过 base 位置查找，避免访问 S3（F7） |
+| V5 | base 按 PK 隐藏。增量的 PK 集合不为空时，base 扫描另外读取 PK 列，去掉 PK 在集合中的行 | base 在 C，比 (C, I] 中的每个版本都旧。所以 PK 出现在增量中的 base 行一定不可见。这个检查不需要位置查找；PK 列通过正常的扫描 I/O 读取 |
+| V6 | Tail (C, Q] 中被增量覆盖的行，由 V4 的私有 `live` 去掉 | 与 index 的规则相同 |
+| V7 | 增量为空时，实时可见的计划与已索引可见的计划相同，不读取额外的 PK 列 | 没有新写入时，实时可见没有额外开销 |
+| V8 | 增量中的 schema 记录与 ReadView 的 schema 不同时，查询返回错误 | 与 index 的规则相同（`src/engine/index/snapshot.rs:402`） |
+| V9 | 实时可见且增量不为空时，base 的行数统计只能作为上界提供给 DataFusion | F9 |
+| V10 | 实时可见的 PK 查询先查增量，再按第 5 部分的顺序查找 | 增量中的版本最新 |
+
+两个模式都满足 1.3 的不重叠条件：增量中出现的 PK，在 base 和 Tail (C, Q] 中都被去掉。所以三部分合并时不需要再去重。
+
+以下优化不在本部分决定，在第 4 部分评估：
+
+- 增量很小时，用 exact PK directory 查找增量 PK 在 base 中的位置，代替 V5 的 PK 列检查。
+- 用 zonemap 中 PK 字段的范围跳过不可能包含增量 PK 的文件。
+
+### 3.4 获取 ReadView
+
+1. 查询入口检查表的状态（DROP、Close、active）。
+2. 查询入口在 publication 锁内复制已发布的 ReadView。实时可见同时固定 (Q, I]。
+3. 查询入口附加 `ReaderLease`，然后释放锁。
+4. 实时可见在读线程池中解析增量（V4）。解析失败时，查询在执行前返回错误。
+
+步骤 1–3 只使用本地内存状态，不访问 S3（R2a）。步骤 4 也只使用内存。增量解析产生的私有结构计入查询类内存，详细规则在第 7 部分。
+
+恢复完成之前，表不是 active，查询被拒绝（R9）。恢复之后，Q 等于 C，I 等于 WAL 重放的终点。已索引可见在 index 追上之前只能看到 C。实时可见立即看到 I，但前几个查询要解析很大的增量（最大到 `write.retained_bytes`）。
+
+### 3.5 快照的保留和释放
+
+| ReadView 持有的对象 | 保护的内容 | 需求 |
+| --- | --- | --- |
+| `DirectorySnapshot` 和 GC 保护根 | manifest 引用的 S3 对象不被 GC 删除 | R4 |
+| `IndexSnapshot`（实时可见另外持有私有副本） | (C, Q] 的 `primary`、`live` 和 `overlay` | R8 |
+| `RunPin` | (C, Q] 的原始记录；实时可见是 (C, I]。checkpoint 的 trim 不撤销它 | R8 |
+| `ReaderLease` | 读者计数。DROP 和 Close 等待计数变为 0 | R8a |
+
+规则：
+
+- checkpoint 安装、compaction 和 GC 发布新的 ReadView。它们不修改已有的 ReadView。
+- 结果流（`RecordCursor`）持有 ReadView。结果流结束、失败、被取消或被释放时，ReadView 被释放。
+- 大结构的释放在 blocking 线程上执行，不在 async 线程上执行。现有 index 代码已经这样做。
+- 长查询保留的原始记录计入 `retained_view_bytes`。backlog 启用时，这些字节反压写入。
+
+### 3.6 业界做法
+
+| 来源 | 做法 | kivodb 的取舍 |
+| --- | --- | --- |
+| ClickHouse `ReplacingMergeTree` 和 `FINAL` | 后台合并之前，同一个排序 key 可能有多行。`FINAL` 在查询时按 key 合并，只保留最新的版本 | 实时可见对增量采用相同的按 key 处理，但范围只有 (Q, I]。已经索引的部分仍然在写入时去重 |
+
+### 3.7 已更新的规则
+
+实时可见与下面两条原有规则冲突。2026 年 10 月 31 日，两条规则已经按本部分修改。
+
+| 原规则 | 位置 | 冲突 | 修改后的规则 |
+| --- | --- | --- | --- |
+| "Queries pin a coherent ReadView at Q. Data in (Q, I] cannot participate in candidates or hide base rows. Reads requiring a returned revision first await queryability." | `AGENTS.md` "Correctness contracts" | 实时可见让 (Q, I] 的数据进入结果，并隐藏 base 行 | 已索引可见遵守原规则。实时可见从同一次 publication 捕获中固定 Q 处的 ReadView 和 (Q, I] 的增量，在内存中解析增量，并按 PK 替换旧行（V3–V6） |
+| R9 的第二句："查询不会看到 (Q, I] 中的数据" | `kivodb-read-path-reliability-requirements.md` 3.5 | 实时可见在恢复后看到 (Q, I] | 已索引可见的查询不会看到 (Q, I]；实时可见的查询看到截至 I 的数据 |
+
+### 3.8 设计前要核对的事实
+
+| 事项 | 影响 |
+| --- | --- |
+| `build_mode` 有 revision 数、输入字节和 CPU 的预算，达到预算时提前结束。增量解析必须覆盖整个 (Q, I]，需要确定怎样复用它 | V4 |
+| 增量解析的内存怎样计入查询类内存，与 `index_workspace_bytes` 是什么关系 | V4、第 7 部分 |
+| KivoDB 的 Vortex 数据源怎样在 projection 之外增加 PK 列并做检查，并且保证 LIMIT 和 partition 划分不漏掉检查 | V5、第 4 部分 |
+| 增量大小与解析时间、base PK 检查 CPU 的关系。需要测量，才能确认 V1 的默认值 | V1 |
+| Close 等待读者计数的位置。代码中只确认了 DROP 的退役等待 | R8a |
+
+## 4–9 待写的部分
 
 | 部分 | 覆盖的需求 |
 | --- | --- |
-| 3 快照和可见性 | FR2、R2a、R4、R8、R9 |
 | 4 Scan 和剪枝：Vortex 文件和 Tail | G1、G2、G4 |
 | 5 PK 查询路径 | G3 |
 | 6 缓存 | G5、R3 |
-| 7 并行执行和资源 | G6、`kivodb-resource-management.md` |
-| 8 S3 回源读取的故障处理 | R1、R2 |
+| 7 并行执行和资源 | G6、R7、`kivodb-resource-management.md` |
+| 8 S3 回源读取的故障处理 | R1、R2；从 S3 读到损坏的数据 |
 | 9 运维 | M1–M3 |
 
 ## 10 设计前要核对的事实
@@ -254,6 +384,7 @@ Dynamic 指 `value`、`variant_get` 和 `try_variant_get`。
 
 - Robert Schulze, Tom Schreiber, Ilya Yatsishin, Ryadh Dahimene, Alexey Milovidov. ClickHouse - Lightning Fast Analytics for Everyone. PVLDB 17(12), 2024. DOI 10.14778/3685800.3685802。https://vldb.org/pvldb/vol17/p3731-schulze.pdf
 - ClickHouse JSON 数据类型：https://clickhouse.com/docs/sql-reference/data-types/newjson
+- ClickHouse `ReplacingMergeTree`：https://clickhouse.com/docs/engines/table-engines/mergetree-family/replacingmergetree
 - Databricks `variant_get`：https://docs.databricks.com/aws/en/sql/language-manual/functions/variant_get
 - DataFusion 55.2 `SQLOptions`：https://docs.rs/datafusion/55.2.0/datafusion/execution/context/struct.SQLOptions.html
 - Andrew Lamb, Yijie Shen, Daniël Heres, Jayjeet Chakraborty, Mehmet Ozan Kabak, Liang-Chi Hsieh, Chao Sun. Apache Arrow DataFusion: A Fast, Embeddable, Modular Analytic Query Engine. SIGMOD 2024. DOI 10.1145/3626246.3653368。
