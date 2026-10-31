@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use super::checkpointing::{self, RoundSnapshot};
 use super::indexing::Scheduler;
 use super::retry::Retry;
 use super::{RawRecord, Table, WriteTable};
@@ -299,14 +300,12 @@ impl WriteTable {
             Ok(compaction) => sample.compaction = compaction,
             Err(error) => sample.failure = Some(error),
         }
-        sample.compaction_active = (s.compacting() && s.phase != CheckpointPhase::Idle)
-            || super::compaction::work(&self.inner).is_ok_and(|work| {
-                work.lock()
-                    .is_ok_and(|state| state.phase != CheckpointPhase::Idle)
-            });
-        sample.last_orphan = s.last_orphan.clone();
-        sample.orphan_rounds = s.orphan_rounds;
-        sample.possible_orphan_bytes = s.possible_orphan_bytes;
+        sample.compaction_active = s.compacting()
+            || super::compaction::work(&self.inner)
+                .is_ok_and(|work| work.lock().is_ok_and(|state| state.busy()));
+        sample.last_orphan = s.stats.last_orphan.clone();
+        sample.orphan_rounds = s.stats.orphan_rounds;
+        sample.possible_orphan_bytes = s.stats.possible_orphan_bytes;
         sample
     }
 }
@@ -491,7 +490,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
     // Pending authority resolution has priority over admission and reclaim debt.
     let pending = {
         let s = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        s.pending.as_ref().map(|p| (p.id.clone(), s.active))
+        s.pending.as_ref().map(|p| (p.id.clone(), s.active()))
     };
     if let Some((id, active)) = pending {
         if !active
@@ -604,41 +603,15 @@ pub(super) async fn turn(table: &Arc<Table>) {
     }
 
     let cfg = &table.service.config.checkpoint;
-    let (active, phase, pending, failure, used, bound, blocked, attempts) = {
-        let s = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            s.active || s.input.is_some() || s.cleaning,
-            s.phase,
-            s.pending.is_some(),
-            s.cleanup_failure.clone().or_else(|| s.failure.clone()),
-            s.used,
-            s.remote.is_some(),
-            s.blocked.is_some(),
-            s.attempts as usize,
-        )
-    };
-    if active || pending || blocked || !cfg.publish || !bound {
-        return;
-    }
-    let failed_compaction = {
-        let state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        state.compacting()
-            && phase == CheckpointPhase::Idle
-            && failure.is_some()
-            && state.debt.is_none()
-            && state.cleanup_failure.is_none()
-    };
-    if failed_compaction {
-        // Compaction owns its bounded retry policy. Its capacity cannot stop flush.
-        let mut state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        state.failure = None;
-        drop(state);
-        table
-            .maintenance
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .checkpoint_retry
-            .success();
+    let Capture {
+        round,
+        pending,
+        blocked,
+        bound,
+        attempts,
+        failure,
+    } = Capture::new(&table.checkpoint.lock().unwrap_or_else(|e| e.into_inner()));
+    if round.working || pending || blocked || !cfg.publish || !bound {
         return;
     }
     let backlog_driving = super::backlog::needs_checkpoint(table);
@@ -659,7 +632,11 @@ pub(super) async fn turn(table: &Arc<Table>) {
             return;
         }
     }
-    if phase == CheckpointPhase::Install {
+    // An installed round and a cleanup debt both own a directory whose cleanup is due.
+    if matches!(
+        round.phase,
+        CheckpointPhase::Install | CheckpointPhase::CleanupDebt
+    ) {
         if let Err(e) = writer.discard_local_checkpoint().await {
             table
                 .maintenance
@@ -671,8 +648,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
         return;
     }
     let compacting = {
-        let s = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        (s.compacting() && (phase != CheckpointPhase::Idle || failure.is_some()))
+        round.compacting
             || (!driving
                 && c > 0
                 && super::compaction::sample(table).is_ok_and(|s| s.enabled)
@@ -760,6 +736,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
                     .checkpoint
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
+                    .outcome
                     .failure = None;
                 if !quota && !matches!(error, EngineError::PublicationExcluded { .. }) {
                     table
@@ -779,15 +756,12 @@ pub(super) async fn turn(table: &Arc<Table>) {
         }
         return;
     }
-    let compaction_ready = super::compaction::work(table).is_ok_and(|work| {
-        work.lock()
-            .is_ok_and(|state| state.phase == CheckpointPhase::LocalReady)
-    });
-    let result = if (phase == CheckpointPhase::LocalReady && !used)
-        || (phase == CheckpointPhase::Idle && compaction_ready)
+    let compaction_ready = super::compaction::work(table)
+        .is_ok_and(|work| work.lock().is_ok_and(|state| state.ready()));
+    let result = if round.publishable || (round.phase == CheckpointPhase::Idle && compaction_ready)
     {
         writer.publish_checkpoint().map(|_| ())
-    } else if phase == CheckpointPhase::Idle {
+    } else if round.phase == CheckpointPhase::Idle {
         if compacting {
             writer.request_compaction().map(|_| ())
         } else {
@@ -805,6 +779,34 @@ pub(super) async fn turn(table: &Arc<Table>) {
             .fail(e, 1, cfg, Instant::now());
     }
     drop(slot);
+}
+
+/// One capture of the checkpoint owner for the automatic checkpoint decision.
+struct Capture {
+    round: RoundSnapshot,
+    pending: bool,
+    blocked: bool,
+    /// Checkpoint objects are bound.
+    bound: bool,
+    attempts: usize,
+    /// The cleanup failure first, then the last round failure.
+    failure: Option<EngineError>,
+}
+impl Capture {
+    fn new(state: &checkpointing::State) -> Self {
+        Self {
+            round: state.snapshot(),
+            pending: state.pending.is_some(),
+            blocked: state.blocked.is_some(),
+            bound: state.remote.is_some(),
+            attempts: state.attempts as usize,
+            failure: state
+                .outcome
+                .cleanup_failure
+                .clone()
+                .or_else(|| state.outcome.failure.clone()),
+        }
+    }
 }
 
 pub(super) fn retained_debt(table: &Table, _covered: u64) -> u64 {

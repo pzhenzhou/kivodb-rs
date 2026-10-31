@@ -143,6 +143,8 @@ pub(crate) struct Table {
     #[cfg(test)]
     pub(super) checkpoint_hooks: checkpoint_tests::Hooks,
     #[cfg(test)]
+    pub(super) cleanup_hooks: checkpoint_tests::Hooks,
+    #[cfg(test)]
     pub(super) publication_hooks: publication_tests::Hooks,
     #[cfg(test)]
     pub(super) index_hooks: index_tests::Hooks,
@@ -214,6 +216,8 @@ impl WriteTable {
             index_notifications: indexing::counter(),
             #[cfg(test)]
             checkpoint_hooks: checkpoint_tests::Hooks::default(),
+            #[cfg(test)]
+            cleanup_hooks: checkpoint_tests::Hooks::default(),
             #[cfg(test)]
             publication_hooks: publication_tests::Hooks::default(),
             #[cfg(test)]

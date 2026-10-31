@@ -12,6 +12,7 @@ use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::format::page::VerifiedPage;
 use crate::object_store;
+use crate::resources::Retained;
 use crate::storage::analytics::file_write::{DataObjects, FileWriter, Registry};
 use crate::storage::analytics::tree::scheduler::{PageRequest, PageSource};
 use crate::storage::analytics::{self, DirectoryKind, GC_PACK_KEY_PREFIX, PageRef};
@@ -144,7 +145,7 @@ impl<S: DataObjects> PageSource for PageReader<S> {
 }
 struct PageBytes {
     bytes: Vec<u8>,
-    _lease: Arc<dyn Send + Sync>,
+    _lease: Retained,
 }
 impl AsRef<[u8]> for PageBytes {
     fn as_ref(&self) -> &[u8] {
@@ -157,7 +158,7 @@ fn decode_group(
     database: &str,
     expected_directory: DirectoryKind,
     limits: &AnalyticsFormatLimits,
-    lease: Arc<dyn Send + Sync>,
+    lease: Retained,
 ) -> Result<Vec<(usize, VerifiedPage)>, EngineError> {
     let reference = &group[0].1;
     let bytes = contents.bytes().as_slice();

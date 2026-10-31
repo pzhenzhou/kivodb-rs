@@ -7,7 +7,8 @@ use serde::Deserialize;
 use super::*;
 use crate::domain::error::EngineError;
 use crate::index::base::{DirectorySnapshot, OperationSource, PkSnapshot};
-use crate::object_store::{ObjectBytes, ObjectIdentity};
+use crate::object_store::{ObjectBytes, ObjectIdentity, control};
+use crate::resources::Retained;
 use crate::storage::analytics::{Coverage, ObjectKind, ObjectRef, SubtreeSummary};
 #[cfg(test)]
 use crate::wal::LogIdentity;
@@ -23,7 +24,7 @@ pub struct RecoveryRequest {
     pub checkpoint: u64,
     pub deadline: tokio::time::Instant,
     pub output_bytes: u64,
-    pub lease: Arc<dyn Send + Sync>,
+    pub lease: Retained,
 }
 /// Same-capture root decoding and lazy lookup dependencies. A missing reader
 /// is Unsupported, never an empty history or a missing operation.
@@ -97,19 +98,17 @@ impl WriteTable {
             )],
             "analytics recovery roots",
         )?);
-        let deadline = remote.limits.deadline();
-        let object = crate::catalog::persistence::read(
+        let deadline = remote.bounds.deadline();
+        let object = control::read(
             remote.as_ref(),
             crate::object_store::ReadTarget::Pinned(head.current.manifest.clone()),
             max,
-            &remote.limits,
+            &remote.bounds.control,
             deadline,
         )
-        .await
-        .map_err(publication::remote_error)?;
+        .await?;
         let value: serde_json::Value =
-            crate::catalog::persistence::decode(object.bytes.as_slice(), max)
-                .map_err(publication::remote_error)?;
+            control::decode(object.bytes.as_slice(), max).map_err(publication::remote_error)?;
         check_header(&value, &head.current, format.limits())?;
         let coverage = coverage(&value["coverage"])?;
         let operations = value["operation_count"]
@@ -128,7 +127,7 @@ impl WriteTable {
                 checkpoint: head.current.checkpoint,
                 deadline,
                 output_bytes: root_budget,
-                lease: lease.clone(),
+                lease: Retained::from_arc(lease.clone()),
             }),
         )
         .await
@@ -220,7 +219,7 @@ impl WriteTable {
             .clone()
             .ok_or_else(|| crate::checkpoint::corrupt("missing recovered root capability"))?;
         pin.authenticate(object.bytes.as_slice())?;
-        snapshot.lease = Some(Arc::new((snapshot.lease.take(), lease, pin)));
+        snapshot.lease = Some(Retained::new((snapshot.lease.take(), lease, pin)));
         let snapshot = Arc::new(snapshot);
         let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
         if gate.active || gate.closed {

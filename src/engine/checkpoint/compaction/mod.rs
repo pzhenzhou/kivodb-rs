@@ -8,6 +8,7 @@ use crate::common::identity::VersionStamp;
 use crate::common::schema::TableDef;
 use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
+use crate::resources::Retained;
 use crate::storage::analytics::FileState;
 
 pub struct CompactionRequest {
@@ -16,7 +17,7 @@ pub struct CompactionRequest {
     pub schema: Arc<TableDef>,
     pub output_bytes: u64,
     pub deadline: tokio::time::Instant,
-    pub lease: Arc<dyn Send + Sync>,
+    pub lease: Retained,
 }
 /// Full logical fields with original position and stamp, after only C's deletes.
 /// The allocation lease and source pin must follow every escaped batch.
@@ -24,7 +25,7 @@ pub struct CompactionBatch {
     pub rows: RecordBatch,
     pub ordinals: Vec<u64>,
     pub stamps: Vec<VersionStamp>,
-    pub lease: Arc<dyn Send + Sync>,
+    pub lease: Retained,
 }
 pub enum CompactionItem {
     Batch(CompactionBatch),
@@ -82,7 +83,7 @@ pub(crate) async fn select(
     snapshot: Arc<DirectorySnapshot>,
     config: &crate::common::config::CompactionConfig,
     deadline: tokio::time::Instant,
-    lease: Arc<dyn Send + Sync>,
+    lease: Retained,
 ) -> Result<Vec<FileState>, EngineError> {
     let catalog = catalog::Catalog::load(
         readers.files.as_ref(),

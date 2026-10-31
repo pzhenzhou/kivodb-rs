@@ -5,13 +5,13 @@ use std::sync::Arc;
 use super::{
     AttachmentReference, FreezeState, Ready, RetirementCandidates, charge, object_identity,
 };
-use crate::catalog::persistence;
 use crate::checkpoint::analytics::format_error;
 use crate::checkpoint::{bound, corrupt};
 use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
 use crate::format::page::LeafValue;
 use crate::format::records::{OriginalResult, RevisionRecord};
+use crate::object_store::control;
 use crate::storage::analytics;
 use crate::storage::analytics::file_write::DataObjects;
 use crate::storage::analytics::tree::Mutation;
@@ -60,8 +60,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             )
             .await?;
         let attachments: Vec<(Option<u64>, AttachmentReference)> =
-            persistence::decode(bytes.bytes().as_slice(), caps.encoded as usize)
-                .map_err(corrupt)?;
+            control::decode(bytes.bytes().as_slice(), caps.encoded as usize).map_err(corrupt)?;
         let mut sparse = false;
         let mut blooms = BTreeSet::new();
         let expected_blooms = self

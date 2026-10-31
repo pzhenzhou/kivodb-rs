@@ -11,6 +11,7 @@ use crate::common::config::CompactionConfig;
 use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
 use crate::format::page::FileKey;
+use crate::resources::Retained;
 
 /// Fixed compaction selection and retained workspace. The live check preserves
 /// runtime disable semantics at each merge iteration.
@@ -18,7 +19,7 @@ pub(crate) struct Input<'a> {
     pub settings: CompactionConfig,
     pub deadline: tokio::time::Instant,
     pub snapshot: Arc<DirectorySnapshot>,
-    pub lease: Arc<dyn Send + Sync>,
+    pub lease: Retained,
     pub candidate: Arc<Candidate>,
     pub check_enabled: &'a (dyn Fn() -> Result<(), EngineError> + Send + Sync),
 }

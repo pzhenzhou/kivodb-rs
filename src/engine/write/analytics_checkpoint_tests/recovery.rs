@@ -6,12 +6,12 @@ use super::super::publication_tests::Memory;
 use super::super::recovery::UnavailableRecoverySource;
 use super::*;
 use crate::api::{OperationState, OperationTracker, QueryableTracker, ServiceLifecycle, Writer};
-use crate::authority;
 use crate::catalog::persistence::Limits;
 use crate::catalog::{AnalyticsSpec, CatalogError};
 use crate::common::config::AnalyticsFormatLimits;
 use crate::domain::error::EngineError;
 use crate::storage::analytics::ObjectKind;
+use crate::{authority, lifecycle};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_recovery_roots_only_then_tail_replay_and_original_result() {
@@ -43,7 +43,7 @@ async fn analytics_recovery_roots_only_then_tail_replay_and_original_result() {
         .unwrap();
     let recovered = WriteTable::prepared(table.inner.definition.clone(), service.clone());
     recovered.bind_base(&head).unwrap();
-    recovered.bind_remote(memory.clone(), limits, head);
+    recovered.bind_remote(memory.clone(), lifecycle::remote_bounds(&limits), head);
     assert!(matches!(
         recovered
             .recover_analytics(&UnavailableRecoverySource)
@@ -312,7 +312,7 @@ async fn close_restart_keeps_shards_and_recovery_gates_admission() {
         .unwrap();
     let recovered = WriteTable::prepared(table.inner.definition.clone(), service.clone());
     recovered.bind_base(&head).unwrap();
-    recovered.bind_remote(objects.clone(), limits, head);
+    recovered.bind_remote(objects.clone(), lifecycle::remote_bounds(&limits), head);
     let entered = Arc::new(Semaphore::new(0));
     let release = Arc::new(Semaphore::new(0));
     let source = Paused {

@@ -30,10 +30,12 @@ use crate::checkpoint::compaction::{CompactionRequest, Cursor, Readers, plan, si
 use crate::common::config::KivoConfig;
 use crate::domain::error::EngineError;
 use crate::index::base::{DescriptorRequest, DescriptorSource, DescriptorStream};
+use crate::lifecycle;
 use crate::object_store::{
     MetadataObjects, Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ReadTarget,
     VerifiedBytes, WriteCondition,
 };
+use crate::resources::Retained;
 use crate::storage::analytics::PACK_KEY_PREFIX;
 use crate::storage::analytics::file_write::DataObjects;
 
@@ -355,7 +357,7 @@ impl<S: DataObjects + 'static> Harness<S> {
             .await
             .unwrap();
         table.bind_base(&head).unwrap();
-        table.bind_remote(objects.clone(), limits, head);
+        table.bind_remote(objects.clone(), lifecycle::remote_bounds(&limits), head);
         let reader = reader(objects.clone(), &table);
         table
             .bind_analytics_checkpoint(
@@ -434,7 +436,7 @@ impl<S: DataObjects + 'static> Harness<S> {
                     schema: view.schema().clone(),
                     output_bytes: 4 << 20,
                     deadline: Instant::now() + Duration::from_secs(60),
-                    lease: Arc::new(()),
+                    lease: Retained::new(()),
                 },
             )
             .await

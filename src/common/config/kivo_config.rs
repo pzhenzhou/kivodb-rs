@@ -141,7 +141,7 @@ impl KivoConfig {
         self.objects.validate()?;
         self.catalog.validate()?;
         ensure(
-            self.objects.max_object_bytes >= 64 << 10
+            self.objects.max_object_bytes >= super::CURRENT_POINTER_BYTES
                 && self.catalog.max_snapshot_bytes <= self.objects.max_object_bytes as u64,
             "objects.max_object_bytes must cover Catalog snapshots and 64 KiB pointers",
         )?;

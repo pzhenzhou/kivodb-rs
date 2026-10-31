@@ -3,15 +3,16 @@ use std::future::Future;
 use std::mem;
 use std::sync::Arc;
 
+use super::super::checkpointing::Step;
 use super::super::indexing::Scheduler;
 use super::super::maintenance;
 use super::{Pending, block, error, finish, phase};
 use crate::api::CheckpointPhase;
 use crate::authority::Head;
-use crate::catalog::CatalogError;
 use crate::common::identity::RevisionToken;
 use crate::domain::error::EngineError;
 use crate::object_store::ObjectError;
+use crate::object_store::control::ControlError;
 use crate::write::Table;
 
 pub(super) async fn install(
@@ -21,7 +22,7 @@ pub(super) async fn install(
 ) -> Result<RevisionToken, EngineError> {
     #[cfg(test)]
     super::super::recovery_crashpoint("after_cas");
-    phase(table, CheckpointPhase::Install);
+    phase(table, Step::Install);
     hook(table, CheckpointPhase::Install).await;
     // Upload attempt bytes of this compaction publication; the writer resets
     // them when each build starts.
@@ -29,8 +30,7 @@ pub(super) async fn install(
         .checkpoint
         .lock()
         .map_err(|_| super::super::failed())?
-        .analytics_bundle
-        .as_ref()
+        .bundle()
         .filter(|bundle| bundle.proposal.physical_rewrite())
         .map(|bundle| bundle.proposal.stats().attempt_bytes);
     super::super::exact::install_local(table, &pending.prepared).await?;
@@ -119,22 +119,19 @@ pub(super) async fn hook(_table: &Table, _phase: CheckpointPhase) {
     _table.publication_hooks.at(_phase).await;
 }
 
-pub(in crate::write) fn remote_error(e: CatalogError) -> EngineError {
+/// Map a control-object outcome of checkpoint publication to `EngineError`.
+pub(in crate::write) fn remote_error(e: ControlError) -> EngineError {
     match e {
-        CatalogError::OutcomeUnknown { operation } => {
-            EngineError::Object(ObjectError::OutcomeUnknown(operation))
-        }
-        CatalogError::InvalidInput(reason) => EngineError::InvalidInput { reason },
-        CatalogError::Unsupported(_) => EngineError::Unsupported {
-            operation: "checkpoint remote metadata",
-        },
-        CatalogError::Object(e) => EngineError::Object(e),
-        CatalogError::Corruption(reason) => EngineError::Corruption { reason },
-        CatalogError::Conflict(reason) => EngineError::Conflict { reason },
-        CatalogError::ResourceExhausted => EngineError::ResourceExhausted {
+        ControlError::Object(e) => EngineError::Object(e),
+        ControlError::ResourceExhausted => EngineError::ResourceExhausted {
             resource: "checkpoint remote metadata",
         },
-        e => error(e),
+        ControlError::InvalidInput(reason) => EngineError::InvalidInput { reason },
+        ControlError::Corruption(reason) => EngineError::Corruption { reason },
+        ControlError::Conflict(reason) => EngineError::Conflict { reason },
+        ControlError::OutcomeUnknown { key } => {
+            EngineError::Object(ObjectError::OutcomeUnknown(key))
+        }
     }
 }
 

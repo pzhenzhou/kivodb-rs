@@ -13,6 +13,7 @@ use crate::domain::error::EngineError;
 use crate::index::base::{DirectorySnapshot, PkRequest, PkSnapshot};
 use crate::index::exact_source::ExactPkSource;
 use crate::index::exact_tests::{LookupHold, MemoryExact};
+use crate::resources::Retained;
 use crate::storage::analytics::zonemap::{Directory, Shard, Snapshot, StoredShard};
 use crate::storage::analytics::{SelectionMode, SelectionRoot};
 use crate::write::{publication_tests, tests};
@@ -41,7 +42,7 @@ async fn exact_pk_source_pins_manifest_and_preserves_tail_duplicate_order() {
         keys,
         output_bytes,
         deadline: Instant::now() + Duration::from_secs(30),
-        lease: Arc::new(()),
+        lease: Retained::new(()),
     };
     let before_reads = reader.reads.lock().unwrap().len();
     let expected = reader
@@ -226,7 +227,7 @@ async fn exact_pk_source_pins_manifest_and_preserves_tail_duplicate_order() {
     let lease = Arc::new(());
     let weak = Arc::downgrade(&lease);
     let mut blocked_request = request(Arc::new(blocked_snapshot), keys.clone(), 1 << 20);
-    blocked_request.lease = lease;
+    blocked_request.lease = Retained::from_arc(lease);
     let permits = Arc::new(Semaphore::new(1));
     let blocked_source = Arc::new(ExactPkSource::new(reader, permits.clone()));
     let task = tokio::spawn(async move { blocked_source.lookup_batch(blocked_request).await });

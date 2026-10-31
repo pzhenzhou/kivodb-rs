@@ -1,5 +1,4 @@
 //! Operation resolution and progress barriers.
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use tokio::time::Instant;
@@ -12,7 +11,7 @@ use crate::api::{
 use crate::common::identity::{OperationId, RevisionToken};
 use crate::domain::error::EngineError;
 use crate::index::base::OperationRequest;
-use crate::resources::Claim;
+use crate::resources::{Claim, Retained};
 use crate::storage::analytics::OriginalResult;
 use crate::write::{input, maintenance};
 
@@ -90,7 +89,7 @@ impl OperationTracker for WriteTable {
                 operation: id.as_str().into(),
                 output_bytes: bytes,
                 deadline: Instant::now() + self.inner.service.config.checkpoint.retry_round_timeout,
-                lease: Arc::new(lease),
+                lease: Retained::new(lease),
             })
             .await?;
         let state = if let Some(record) = record {

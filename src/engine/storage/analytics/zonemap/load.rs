@@ -9,6 +9,7 @@ use crate::common::config::ArtifactCaps;
 use crate::domain::error::EngineError;
 use crate::domain::failure::{bound, corrupt};
 use crate::object_store::{MetadataObjects, Object, ReadTarget};
+use crate::resources::Retained;
 use crate::storage::analytics::{ObjectRef, references};
 
 /// Scheduling waves and dependency layers are different: independent shard
@@ -27,7 +28,7 @@ pub struct LoadRequest {
     pub layout: Layout,
     pub caps: ArtifactCaps,
     pub budget: u64,
-    pub retention: Arc<dyn Send + Sync>,
+    pub retention: Retained,
 }
 
 async fn read<S: MetadataObjects>(

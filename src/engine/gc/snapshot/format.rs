@@ -3,12 +3,12 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::{CatalogError, persistence};
 use crate::common::config::{AnalyticsFormatLimits, GcPersistenceConfig};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
+use crate::gc;
 use crate::gc::control::{GcRevision, decimal};
-use crate::object_store::{self, ObjectBytes, ObjectIdentity, ObjectKey, ObjectVersion};
+use crate::object_store::{self, ObjectBytes, ObjectIdentity, ObjectKey, ObjectVersion, control};
 use crate::storage::analytics::tree::Tree;
 use crate::storage::analytics::{
     ByteRange, DirectoryKind, GC_PACK_KEY_PREFIX, ObjectKind, ObjectRef, PackRef, PageRef,
@@ -230,7 +230,8 @@ impl Snapshot {
         self.graph_tree()?;
         self.graph_job_tree()?;
         self.sweep_tree()?;
-        let bytes = persistence::encode(self, config.snapshot_bytes).map_err(metadata_error)?;
+        let bytes = control::encode(self, config.snapshot_bytes)
+            .map_err(|e| gc::metadata_error("GC snapshot metadata", e))?;
         Ok(bytes.as_slice().to_vec())
     }
 
@@ -239,15 +240,15 @@ impl Snapshot {
         struct Header {
             format: String,
         }
-        let header: Header =
-            persistence::decode(bytes.as_slice(), config.snapshot_bytes).map_err(metadata_error)?;
+        let header: Header = control::decode(bytes.as_slice(), config.snapshot_bytes)
+            .map_err(|e| gc::metadata_error("GC snapshot metadata", e))?;
         if header.format != FORMAT {
             return Err(EngineError::Unsupported {
                 operation: "GC snapshot format",
             });
         }
-        let snapshot: Self =
-            persistence::decode(bytes.as_slice(), config.snapshot_bytes).map_err(metadata_error)?;
+        let snapshot: Self = control::decode(bytes.as_slice(), config.snapshot_bytes)
+            .map_err(|e| gc::metadata_error("GC snapshot metadata", e))?;
         snapshot.tree()?;
         snapshot.source_tree()?;
         snapshot.graph_tree()?;
@@ -326,14 +327,6 @@ pub(super) fn identity(object: &ObjectRef) -> Result<ObjectIdentity, EngineError
         length: object.length(),
         sha256: *object.digest(),
     })
-}
-fn metadata_error(error: CatalogError) -> EngineError {
-    match error {
-        CatalogError::ResourceExhausted => EngineError::ResourceExhausted {
-            resource: "GC snapshot metadata",
-        },
-        error => failure::corrupt(error),
-    }
 }
 mod hex {
     use serde::{Deserialize, Deserializer, Serializer};

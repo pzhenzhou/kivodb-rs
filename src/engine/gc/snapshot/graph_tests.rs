@@ -11,6 +11,7 @@ use crate::format::page::LeafValue;
 use crate::format::page::gc_work::WorkSource;
 use crate::gc::snapshot::{self, Candidates, Commit, empty_graph, empty_graph_job, empty_source};
 use crate::object_store::ObjectVersion;
+use crate::resources::Retained;
 use crate::storage::analytics::read::ReadCancellation;
 use crate::storage::analytics::tree::scheduler::{PageRequest, PageSource};
 use crate::storage::analytics::tree::{Expectation, Link, Mutation, PageSet};
@@ -100,7 +101,7 @@ async fn gc_graph_job_chunk_effect_and_marker_commit_together() {
                 .unwrap(),
         },
         GcPersistenceConfig::default(),
-        Arc::new(()),
+        Retained::new(()),
     )
     .unwrap();
     commit
@@ -163,7 +164,7 @@ async fn gc_graph_job_chunk_effect_and_marker_commit_together() {
                 graph_job: replay,
             },
             GcPersistenceConfig::default(),
-            Arc::new(())
+            Retained::new(())
         ),
         Err(EngineError::Corruption { .. })
     ));
@@ -252,7 +253,7 @@ async fn gc_graph_job_multilevel_reopen_removal_and_old_root_retention() {
             graph_job,
         },
         GcPersistenceConfig::default(),
-        Arc::new(()),
+        Retained::new(()),
     )
     .unwrap();
     cleanup.finish(deadline()).await.unwrap();
@@ -317,7 +318,7 @@ async fn gc_graph_commit_rejects_wrong_binding_and_failed_expectations() {
                     graph,
                 },
                 GcPersistenceConfig::default(),
-                Arc::new(()),
+                Retained::new(()),
             ),
             Err(EngineError::Corruption { .. })
         ));
@@ -355,7 +356,7 @@ async fn gc_graph_multilevel_reopen_update_and_old_root_retention() {
             graph,
         },
         GcPersistenceConfig::default(),
-        Arc::new(()),
+        Retained::new(()),
     )
     .unwrap();
     commit.finish(deadline()).await.unwrap();
@@ -398,7 +399,7 @@ async fn gc_graph_multilevel_reopen_update_and_old_root_retention() {
             graph,
         },
         GcPersistenceConfig::default(),
-        Arc::new(()),
+        Retained::new(()),
     )
     .unwrap();
     cleanup.finish(deadline()).await.unwrap();
@@ -501,7 +502,7 @@ async fn gc_indexes_publish_atomically_across_failures() {
                 graph,
             },
             GcPersistenceConfig::default(),
-            Arc::new(()),
+            Retained::new(()),
         )
         .unwrap();
         if failed_phase >= 4 {
@@ -628,7 +629,7 @@ async fn gc_indexes_publish_atomically_across_failures() {
                 graph,
             },
             GcPersistenceConfig::default(),
-            Arc::new(()),
+            Retained::new(()),
         )
         .unwrap();
         let completed = completion.finish(deadline()).await.unwrap();
@@ -672,7 +673,7 @@ async fn gc_indexes_publish_atomically_across_failures() {
                     decoded_bytes: job_root.decoded_bytes(),
                     deadline: deadline(),
                     cancellation: ReadCancellation::default(),
-                    lease: Arc::new(()),
+                    lease: Retained::new(()),
                 })
                 .await
                 .is_err(),
@@ -686,7 +687,7 @@ async fn gc_indexes_publish_atomically_across_failures() {
                     decoded_bytes: graph_root.decoded_bytes(),
                     deadline: deadline(),
                     cancellation: ReadCancellation::default(),
-                    lease: Arc::new(()),
+                    lease: Retained::new(()),
                 })
                 .await
                 .is_err(),
@@ -702,7 +703,7 @@ async fn gc_indexes_publish_atomically_across_failures() {
                     decoded_bytes: reference.decoded_bytes(),
                     deadline: deadline(),
                     cancellation: ReadCancellation::default(),
-                    lease: Arc::new(()),
+                    lease: Retained::new(()),
                 })
                 .await
                 .is_err(),
@@ -770,7 +771,7 @@ async fn gc_source_multilevel_cold_reopen_uses_dedicated_packs() {
                 .unwrap(),
         },
         GcPersistenceConfig::default(),
-        Arc::new(()),
+        Retained::new(()),
     )
     .unwrap();
     commit.finish(deadline()).await.unwrap();

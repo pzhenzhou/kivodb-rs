@@ -14,6 +14,7 @@ pub use maintenance::{MaintenanceSample, WalRetention};
 pub use retry::RetrySample;
 mod publication;
 pub use publication::PublicationTicket;
+pub(crate) use publication::RemoteBounds;
 mod indexing;
 pub use checkpointing::{CheckpointSample, CheckpointTicket};
 mod input;

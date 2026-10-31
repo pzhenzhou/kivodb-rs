@@ -3,6 +3,7 @@ use super::{
     CompactionBatch, CompactionInput, CompactionItem, CompactionRequest, CompactionSource,
 };
 use crate::domain::error::EngineError;
+use crate::resources::Retained;
 /// Consumer validation spans batch boundaries. EOF is a checked coverage claim,
 /// including for a fully deleted file. Partial reads never authorize removal.
 pub(crate) struct Cursor {
@@ -208,7 +209,7 @@ pub(crate) fn prefetch(
                 let Some((mut batch, rows)) = cursor.next().await? else {
                     break;
                 };
-                batch.lease = std::sync::Arc::new((batch.lease, permit));
+                batch.lease = Retained::new((batch.lease, permit));
                 if send.send(Ok((batch, rows))).await.is_err() {
                     break;
                 }

@@ -10,6 +10,7 @@ use super::{RunPin, Table};
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
 use crate::index::IndexSnapshot;
+use crate::resources::Retained;
 pub use crate::visibility::ReadView;
 #[derive(Clone, Debug, Default)]
 pub struct IndexSample {
@@ -351,7 +352,7 @@ pub(super) async fn resolve_base(
                 keys: keys.to_vec(),
                 output_bytes: limit,
                 deadline: tokio::time::Instant::from_std(deadline),
-                lease: workspace.clone(),
+                lease: Retained::from_arc(workspace.clone()),
             })
             .await?;
         if results.len() != keys.len()

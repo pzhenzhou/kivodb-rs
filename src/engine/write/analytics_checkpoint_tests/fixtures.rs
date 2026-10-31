@@ -11,7 +11,6 @@ use super::super::recovery::{RecoveryRequest, RecoveryRoots, RecoverySource};
 use super::super::{analytics_tests, compaction, publication_tests};
 use super::*;
 use crate::api::{QueryableTracker, Writer};
-use crate::authority;
 use crate::catalog::PhysicalLayoutSpec;
 use crate::catalog::persistence::Limits;
 use crate::checkpoint::LocalReady;
@@ -25,8 +24,10 @@ use crate::index::base::{
     DescriptorBatch, DescriptorRequest, DescriptorSource, DescriptorStream, DirectorySnapshot,
 };
 use crate::object_store::{S3Credentials, S3Store};
+use crate::resources::Retained;
 use crate::storage::analytics::{DirectoryKind, FileState, ObjectKind, ObjectRef};
 use crate::wal::{AppendGroup, DecidedRecord, SchemaDefinition};
+use crate::{authority, lifecycle};
 
 pub(in crate::write) async fn setup(
     c: &KivoConfig,
@@ -135,7 +136,7 @@ pub(super) async fn s3_setup_configured(
         .await
         .unwrap();
     table.bind_base(&head).unwrap();
-    table.bind_remote(s3.clone(), limits, head);
+    table.bind_remote(s3.clone(), lifecycle::remote_bounds(&limits), head);
     let reader = Arc::new(Reader {
         objects: s3.clone(),
         definition: table.inner.definition.clone(),
@@ -247,7 +248,7 @@ pub(in crate::write) struct FilesStreamFixture {
     pub(in crate::write) snapshot: Arc<DirectorySnapshot>,
     pub(in crate::write) files: IntoIter<FileState>,
     pub(in crate::write) max: usize,
-    pub(in crate::write) lease: Arc<dyn Send + Sync>,
+    pub(in crate::write) lease: Retained,
 }
 
 impl DescriptorSource for FilesFixture {
@@ -388,7 +389,7 @@ pub(in crate::write) async fn compaction_potential(
                 schema: view.schema().clone(),
                 output_bytes: 4 << 20,
                 deadline: Instant::now() + Duration::from_secs(30),
-                lease: Arc::new(()),
+                lease: Retained::new(()),
             },
         )
         .await
@@ -519,7 +520,7 @@ impl CompactionInput for ChunkedRowsInput {
                 rows,
                 ordinals: pending.ordinals[self.offset..end].to_vec(),
                 stamps: pending.stamps[self.offset..end].to_vec(),
-                lease: Arc::new((pending.lease.clone(), BatchWindow(self.window.clone()))),
+                lease: Retained::new((pending.lease.clone(), BatchWindow(self.window.clone()))),
             };
             self.offset = end;
             if end == pending.rows.num_rows() {
@@ -579,6 +580,6 @@ pub(super) fn virtual_files(
         directory: Directory::new(shards).unwrap(),
         layout: source.layout.clone(),
         roots,
-        retention: Arc::new(()),
+        retention: Retained::new(()),
     })
 }

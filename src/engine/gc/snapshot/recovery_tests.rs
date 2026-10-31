@@ -10,6 +10,7 @@ use crate::format::page::LeafValue;
 use crate::gc::snapshot::recovery::Recovery;
 use crate::gc::snapshot::{self, Recovered};
 use crate::object_store::{self, ObjectBytes, ObjectError, ObjectKey};
+use crate::resources::Retained;
 use crate::storage::analytics::tree::{Expectation, Link, Mutation, PageSet};
 
 fn recovery(fixture: &Fixture) -> Recovery<Store> {
@@ -18,7 +19,7 @@ fn recovery(fixture: &Fixture) -> Recovery<Store> {
         fixture.writer.clone(),
         "database".into(),
         GcPersistenceConfig::default(),
-        Arc::new(()),
+        Retained::new(()),
     )
     .unwrap()
 }
@@ -252,7 +253,7 @@ async fn gc_recovery_cancelled_observer_joins_each_owned_stage() {
             fixture.writer.clone(),
             "database".into(),
             GcPersistenceConfig::default(),
-            lease,
+            Retained::from_arc(lease),
         )
         .unwrap();
         if stage == 1 {
@@ -497,7 +498,7 @@ async fn gc_recovery_initialization_never_adopts_existing_authority() {
         "database".into(),
         fixture.tree().limits().clone(),
         GcPersistenceConfig::default(),
-        Arc::new(()),
+        Retained::new(()),
     )
     .unwrap();
     assert!(matches!(

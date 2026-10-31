@@ -7,12 +7,14 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::catalog::{CatalogError, MetadataObjects, persistence};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
+use crate::gc;
 use crate::object_store::{
-    self, Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ReadTarget, WriteCondition,
+    self, MetadataObjects, Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ReadTarget,
+    WriteCondition, control,
 };
+use crate::resources::Retained;
 
 const CURRENT: &str = "rust-analytics-1/gc/CURRENT.json";
 const FORMAT: &str = "kivodb.gc-current/1";
@@ -135,28 +137,20 @@ fn decode(object: Object, database: &str, max_bytes: usize) -> Result<ConfirmedR
     struct Header {
         format: String,
     }
-    let header: Header =
-        persistence::decode(object.bytes.as_slice(), max_bytes).map_err(metadata_error)?;
+    let header: Header = control::decode(object.bytes.as_slice(), max_bytes)
+        .map_err(|e| gc::metadata_error("GC control bytes", e))?;
     if header.format != FORMAT {
         return Err(EngineError::Unsupported {
             operation: "GC control format",
         });
     }
-    let root: Root =
-        persistence::decode(object.bytes.as_slice(), max_bytes).map_err(metadata_error)?;
+    let root: Root = control::decode(object.bytes.as_slice(), max_bytes)
+        .map_err(|e| gc::metadata_error("GC control bytes", e))?;
     root.validate(database)?;
     Ok(ConfirmedRoot {
         root,
         identity: object.identity,
     })
-}
-fn metadata_error(error: CatalogError) -> EngineError {
-    match error {
-        CatalogError::ResourceExhausted => EngineError::ResourceExhausted {
-            resource: "GC control bytes",
-        },
-        error => failure::corrupt(error),
-    }
 }
 
 /// One original conditional request. A cancelled observer leaves its task and
@@ -174,7 +168,7 @@ pub struct Publication<S: MetadataObjects> {
     uncertain: bool,
     confirmed: Option<ConfirmedRoot>,
     max_bytes: usize,
-    lease: Arc<dyn Send + Sync>,
+    lease: Retained,
 }
 impl<S: MetadataObjects> Publication<S> {
     /// Explicit initialization uses IfAbsent. Replacement uses the exact loaded
@@ -187,7 +181,7 @@ impl<S: MetadataObjects> Publication<S> {
         fence: String,
         snapshot: ObjectIdentity,
         max_bytes: usize,
-        lease: Arc<dyn Send + Sync>,
+        lease: Retained,
     ) -> Result<Self, EngineError> {
         if let Some(parent) = parent {
             parent.root.validate(&database)?;
@@ -206,7 +200,8 @@ impl<S: MetadataObjects> Publication<S> {
             snapshot,
         };
         root.validate(&root.database)?;
-        let bytes = persistence::encode(&root, max_bytes).map_err(metadata_error)?;
+        let bytes = control::encode(&root, max_bytes)
+            .map_err(|e| gc::metadata_error("GC control bytes", e))?;
         let digest = object_store::digest(bytes.as_slice());
         Ok(Self {
             objects,

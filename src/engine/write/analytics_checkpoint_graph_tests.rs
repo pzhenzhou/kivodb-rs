@@ -1,5 +1,4 @@
 //! Real S3 publication, retained ReadView roots, graph recovery, and release.
-use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -12,6 +11,7 @@ use crate::format::page::LeafValue;
 use crate::format::page::gc_graph::GraphValue;
 use crate::gc::owner;
 use crate::gc::snapshot::recovery::Recovery;
+use crate::resources::Retained;
 use crate::storage::analytics::file_write::FileWriter;
 use crate::storage::analytics::read::ReadCancellation;
 use crate::storage::analytics::tree::scheduler::{PageRequest, PageSource};
@@ -52,7 +52,7 @@ async fn analytics_checkpoint_s3_graph_covers_retained_views_and_recovers_releas
         "graph".into(),
         AnalyticsFormatLimits::correctness_profile(),
         config.gc.persistence.clone(),
-        Arc::new(()),
+        Retained::new(()),
     )
     .unwrap();
     let current = recovery
@@ -94,7 +94,7 @@ async fn analytics_checkpoint_s3_graph_covers_retained_views_and_recovers_releas
                         decoded_bytes,
                         deadline: Instant::now() + Duration::from_secs(30),
                         cancellation: ReadCancellation::default(),
-                        lease: Arc::new(()),
+                        lease: Retained::new(()),
                     })
                     .await
                     .unwrap()
@@ -113,7 +113,7 @@ async fn analytics_checkpoint_s3_graph_covers_retained_views_and_recovers_releas
         writer.clone(),
         "graph".into(),
         config.gc.persistence.clone(),
-        Arc::new(()),
+        Retained::new(()),
     )
     .unwrap();
     let current = recovery
@@ -167,7 +167,7 @@ async fn analytics_checkpoint_s3_graph_covers_retained_views_and_recovers_releas
                         decoded_bytes,
                         deadline: Instant::now() + Duration::from_secs(30),
                         cancellation: ReadCancellation::default(),
-                        lease: Arc::new(()),
+                        lease: Retained::new(()),
                     })
                     .await
                     .unwrap()

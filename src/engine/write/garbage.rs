@@ -7,6 +7,7 @@ use super::{WriteTable, check_available};
 use crate::domain::error::EngineError;
 use crate::gc::{GcReport, GraphSource};
 use crate::object_store::MaintenanceObjects;
+use crate::resources::Retained;
 
 #[derive(Clone)]
 struct Readers {
@@ -133,7 +134,7 @@ impl WriteTable {
                         readers.objects,
                         readers.graph,
                         config,
-                        Arc::new(()),
+                        Retained::new(()),
                     )
                     .await
             })

@@ -12,6 +12,7 @@ use crate::checkpoint;
 use crate::common::config::CompactionConfig;
 use crate::domain::error::EngineError;
 use crate::index::base::{DeletionRequest, DeletionSource, DirectorySnapshot};
+use crate::resources::Retained;
 use crate::storage::analytics::{FileState, SelectionMode};
 
 pub(crate) struct Commit {
@@ -36,7 +37,7 @@ pub(crate) async fn prepare(
     source: &dyn DeletionSource,
     config: &CompactionConfig,
     deadline: Instant,
-    lease: Arc<dyn Send + Sync>,
+    lease: Retained,
     work: Arc<crate::resources::WorkLimit>,
 ) -> Result<Commit, EngineError> {
     if catalog.generation != Generation(head.generation)
@@ -280,7 +281,7 @@ async fn deleted(
     snapshot: Arc<DirectorySnapshot>,
     file: FileState,
     deadline: Instant,
-    lease: Arc<dyn Send + Sync>,
+    lease: Retained,
     work: &crate::resources::WorkLimit,
 ) -> Result<Vec<u64>, EngineError> {
     let mut result = Vec::new();

@@ -7,20 +7,21 @@ use std::sync::{Arc, Mutex};
 use tokio::runtime::Handle;
 use tokio::task;
 
+use super::super::checkpointing::Step;
 use super::super::indexing;
 use super::current::resolve;
 use super::install::{hook, remote_error, unpause};
 use super::{OrphanDiagnostic, Pending, Remote, cpu, error, phase, upload};
 use crate::api::CheckpointPhase;
 use crate::authority::{Current, Head};
-use crate::catalog::persistence as io;
+use crate::common::config::CURRENT_POINTER_BYTES;
 use crate::common::identity::RevisionToken;
 use crate::directory::DirectorySnapshot;
 use crate::domain::error::{EngineError, RemotePhase};
 use crate::format::page::FileKey;
 use crate::index::IndexSnapshot;
-use crate::object_store::{ObjectIdentity, ObjectKey};
-use crate::resources::{Claim, Lease, Loan};
+use crate::object_store::{ObjectIdentity, ObjectKey, control};
+use crate::resources::{Claim, Lease, Loan, Retained};
 use crate::storage::analytics::{ObjectKind, ObjectRef};
 use crate::write::{ReadView, Table};
 use crate::{checkpoint, common};
@@ -94,8 +95,8 @@ pub(super) async fn start_analytics(
     let stats = proposal.stats();
     {
         let mut state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        state.local_read_bytes += stats.read_bytes;
-        state.upload_attempt_bytes += stats.attempt_bytes;
+        state.stats.local_read_bytes += stats.read_bytes;
+        state.stats.upload_attempt_bytes += stats.attempt_bytes;
         state.upload_diagnostic = Some(OrphanDiagnostic {
             identity: head.current.history.clone(),
             publication_id: id.clone(),
@@ -128,8 +129,7 @@ pub(super) async fn start_analytics(
     {
         return Err(checkpoint::corrupt("analytics frozen capture"));
     }
-    let mut limits = remote.limits.clone();
-    limits.objects.resolution_attempts = 1;
+    let bounds = remote.bounds.single_attempt();
     let mut remaining = config.retry_attempts;
     let key =
         ObjectKey::new(format!("rust-analytics-1/checkpoint/{id}/manifest.json")).map_err(error)?;
@@ -138,7 +138,7 @@ pub(super) async fn start_analytics(
         remote,
         key,
         frozen.bytes,
-        &limits,
+        &bounds,
         deadline,
         &mut remaining,
         RemotePhase::RemoteManifest,
@@ -158,7 +158,7 @@ pub(super) async fn start_analytics(
     ));
     frozen.snapshot.validate(&table.definition)?;
     let pin = frozen.construction.adopt(manifest.clone())?;
-    frozen.snapshot.lease = Some(Arc::new((frozen.snapshot.lease.take(), pin.clone())));
+    frozen.snapshot.lease = Some(Retained::new((frozen.snapshot.lease.take(), pin.clone())));
     // The fixed reservation covers every admitted survivor, including work
     // accepted while artifact upload ran. Configuration proves R <= this cap.
     let handoff = table.service.resources.reserve(
@@ -203,7 +203,7 @@ pub(super) async fn start_analytics(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .paused_at = Some(std::time::Instant::now());
-    phase(table, CheckpointPhase::PrepareInstall);
+    phase(table, Step::PrepareInstall);
     hook(table, CheckpointPhase::PrepareInstall).await;
     let prepared = match prepare_analytics(
         table,
@@ -238,7 +238,7 @@ pub(super) async fn start_analytics(
         fence: head.current.fence.clone(),
         manifest,
     };
-    let bytes = match io::encode(&current, 64 << 10) {
+    let bytes = match control::encode(&current, CURRENT_POINTER_BYTES) {
         Ok(bytes) => bytes,
         Err(error) => {
             unpause(table, &pause);
@@ -260,7 +260,7 @@ pub(super) async fn start_analytics(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .pending = Some(pending.clone());
-    phase(table, CheckpointPhase::Publish);
+    phase(table, Step::Publish);
     hook(table, CheckpointPhase::Publish).await;
     #[cfg(test)]
     super::super::recovery_crashpoint("before_cas");

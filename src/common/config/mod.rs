@@ -16,7 +16,7 @@ pub use analytics_io::{
 
 mod objects;
 mod wal_execution;
-pub use objects::ObjectLimits;
+pub use objects::{CURRENT_POINTER_BYTES, ObjectLimits};
 pub use wal_execution::WalExecutionLimits;
 pub(crate) use wal_execution::encoded_wal_bytes;
 mod dynamic;

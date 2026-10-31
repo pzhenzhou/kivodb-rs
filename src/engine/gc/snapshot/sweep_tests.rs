@@ -10,6 +10,7 @@ use crate::format::page::gc_work::{WorkRecord, WorkSource, WorkState};
 use crate::gc::snapshot::{self, Candidates, Commit, Recovered};
 use crate::gc::sweep;
 use crate::object_store::{ListedObject, ObjectKey, ObjectPage, ObjectVersion};
+use crate::resources::Retained;
 use crate::storage::analytics::tree::{Expectation, Mutation, PageSet};
 
 pub(super) fn record() -> SweepRecord {
@@ -87,7 +88,7 @@ async fn admit(
                 .unwrap(),
         },
         GcPersistenceConfig::default(),
-        Arc::new(()),
+        Retained::new(()),
     )
     .unwrap();
     let recovered = commit.finish(deadline()).await.unwrap();
@@ -271,7 +272,7 @@ async fn gc_sweep_commit_rejects_foreign_binding_and_failed_expectations() {
                     sweep,
                 },
                 GcPersistenceConfig::default(),
-                Arc::new(())
+                Retained::new(())
             ),
             Err(EngineError::Corruption { .. })
         ));

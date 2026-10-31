@@ -23,7 +23,7 @@ pub mod write;
 
 pub mod checkpoint;
 
-mod resources;
+pub mod resources;
 
 pub(crate) mod visibility;
 

@@ -2,7 +2,7 @@ use std::sync::Mutex;
 
 use super::tests::{batch, close, config, fixture, until};
 use super::*;
-use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{CheckpointPhase, QueryableTracker, ServiceLifecycle, Writer};
 use crate::domain::error::EngineError;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -36,7 +36,8 @@ pub(super) struct Hooks {
     changed: std::sync::Condvar,
 }
 impl Hooks {
-    pub fn before_build(&self) {
+    /// Block the calling thread while the hook is held.
+    pub fn enter(&self) {
         let mut state = self.state.lock().unwrap();
         if !state.0 {
             return;
@@ -121,17 +122,38 @@ async fn checkpoint_close_joins_build_and_keeps_cleanup_debt() {
     let result = t.put(batch(vec![1])).await.unwrap();
     t.await_queryable(result.revision()).await.unwrap();
     t.request_checkpoint().unwrap().wait().await.unwrap();
+    assert_eq!(t.checkpoint_sample().phase, CheckpointPhase::LocalReady);
     let path = t.checkpoint_sample().local_directory.unwrap();
     let displaced = path.with_extension("held");
     std::fs::rename(&path, &displaced).unwrap();
     std::fs::write(&path, b"not a directory").unwrap();
-    assert!(t.discard_local_checkpoint().await.is_err());
-    assert!(t.checkpoint_sample().cleanup_debt_bytes > 0);
+    t.inner.cleanup_hooks.hold();
+    let observer = t.clone();
+    let discard = tokio::spawn(async move { observer.discard_local_checkpoint().await });
+    until(|| t.inner.cleanup_hooks.state.lock().unwrap().1).await;
+    assert_eq!(t.checkpoint_sample().phase, CheckpointPhase::Cleaning);
+    t.inner.cleanup_hooks.release();
+    assert!(discard.await.unwrap().is_err());
+    let sample = t.checkpoint_sample();
+    assert_eq!(sample.phase, CheckpointPhase::CleanupDebt);
+    assert!(sample.cleanup_debt_bytes > 0);
     assert_eq!(service.checkpoint_space.available_permits(), 0);
-    assert!(t.request_checkpoint().is_err());
+    // Debt rejects new work and publication with one error.
+    for rejected in [
+        t.request_checkpoint().map(|_| ()),
+        t.publish_checkpoint().map(|_| ()),
+    ] {
+        assert!(matches!(
+            rejected,
+            Err(EngineError::ResourceExhausted {
+                resource: "checkpoint cleanup debt"
+            })
+        ));
+    }
     std::fs::remove_file(&path).unwrap();
     std::fs::rename(displaced, &path).unwrap();
     t.discard_local_checkpoint().await.unwrap();
+    assert_eq!(t.checkpoint_sample().phase, CheckpointPhase::Idle);
     assert_eq!(service.checkpoint_space.available_permits(), 1);
     close(&service, &tables).await;
 }

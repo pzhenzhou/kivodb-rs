@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::common::identity::LogIdentity;
 use crate::common::schema::TableDef;
 pub use crate::object_store::MetadataObjects;
+use crate::object_store::control::ControlError;
 use crate::object_store::*;
 
 /// Caller-known ID survives cancellation before the CREATE reply. Reuse requires
@@ -190,4 +191,29 @@ pub enum CatalogError {
     Closed,
     #[error("table lifecycle failed: {0}")]
     Lifecycle(String),
+}
+impl CatalogError {
+    /// An authority object that must exist is missing or was replaced.
+    pub(crate) fn required(self) -> Self {
+        match self {
+            Self::Object(ObjectError::NotFound | ObjectError::PreconditionFailed) => {
+                Self::Corruption("required authority missing or replaced".into())
+            }
+            error => error,
+        }
+    }
+}
+/// Control-object codec outcomes keep the Catalog variants they always had;
+/// object-store outcomes stay wrapped in `Object`.
+impl From<ControlError> for CatalogError {
+    fn from(error: ControlError) -> Self {
+        match error {
+            ControlError::Object(error) => Self::Object(error),
+            ControlError::ResourceExhausted => Self::ResourceExhausted,
+            ControlError::InvalidInput(reason) => Self::InvalidInput(reason),
+            ControlError::Corruption(reason) => Self::Corruption(reason),
+            ControlError::Conflict(reason) => Self::Conflict(reason),
+            ControlError::OutcomeUnknown { key } => Self::OutcomeUnknown { operation: key },
+        }
+    }
 }

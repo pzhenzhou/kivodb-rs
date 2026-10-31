@@ -10,15 +10,14 @@ use tokio::sync::Semaphore;
 use tokio::task;
 use tokio::time::Instant;
 
-use super::publication::{self, Remote};
+use super::publication::Remote;
 use super::{ReadView, Table, WriteService, WriteTable};
-use crate::catalog::persistence;
 use crate::checkpoint;
 use crate::common::config::ArtifactCaps;
 use crate::common::identity::LogIdentity;
 use crate::directory::bbtree::{BbtreeDirectory, local, persist, recover};
 use crate::domain::error::EngineError;
-use crate::object_store::{self, ObjectBytes, ReadTarget};
+use crate::object_store::{self, ObjectBytes, ReadTarget, control};
 use crate::resources::{Claim, Lease};
 use crate::storage::analytics::{ObjectRef, references};
 
@@ -149,15 +148,14 @@ impl recover::Source for RemoteSource {
         Box::pin(async move {
             let identity = references::identity(&object)?;
             checkpoint::bound("PK recovery object", identity.length, self.limit as u64)?;
-            let value = persistence::read(
+            let value = control::read(
                 self.remote.as_ref(),
                 ReadTarget::Pinned(identity.clone()),
                 self.limit,
-                &self.remote.limits,
+                &self.remote.bounds.control,
                 self.deadline,
             )
-            .await
-            .map_err(publication::remote_error)?;
+            .await?;
             let lease = self.lease.clone();
             let permit = self
                 .work

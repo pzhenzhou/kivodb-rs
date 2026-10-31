@@ -58,66 +58,168 @@ pub(super) struct Deferred {
     input: checkpoint::build::Input,
     completion: watch::Sender<Option<Result<LocalReady, EngineError>>>,
 }
-pub(super) struct State {
-    deferred: Option<Deferred>,
-    compaction_cleanup: bool,
-    pub(super) last_remote_error: Option<EngineError>,
+/// Cumulative checkpoint counters and the last orphan diagnostic. Samples and
+/// logs read them; no protocol decision does.
+#[derive(Default)]
+pub(super) struct Stats {
     pub(super) builds: u64,
     pub(super) local_read_bytes: u64,
     pub(super) cleaned_bytes: u64,
     pub(super) upload_attempt_bytes: u64,
-    pub(super) round_deadline: Option<tokio::time::Instant>,
-    pub(super) queued_at: Option<std::time::Instant>,
     pub(super) build_queue: std::time::Duration,
     pub(super) upload_cpu_queue: std::time::Duration,
     pub(super) prepare_install_cpu_queue: std::time::Duration,
-    pub(super) used: bool,
-    pub(super) upload_diagnostic: Option<super::publication::OrphanDiagnostic>,
-    pub(super) last_orphan: Option<super::publication::OrphanDiagnostic>,
     pub(super) orphan_rounds: u64,
     pub(super) possible_orphan_bytes: u64,
+    pub(super) last_orphan: Option<super::publication::OrphanDiagnostic>,
+}
+/// Last outcome of each checkpoint activity. A new build round clears `failure`;
+/// a new cleanup replaces `cleanup_failure`.
+#[derive(Default)]
+pub(super) struct Outcome {
+    pub(super) failure: Option<EngineError>,
+    pub(super) cleanup_failure: Option<EngineError>,
+    pub(super) last_remote_error: Option<EngineError>,
+}
+/// Publication step of a retained local proposal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Step {
+    Upload,
+    PrepareInstall,
+    Publish,
+    Install,
+    Resolve,
+}
+impl Step {
+    fn phase(self) -> CheckpointPhase {
+        match self {
+            Step::Upload => CheckpointPhase::Upload,
+            Step::PrepareInstall => CheckpointPhase::PrepareInstall,
+            Step::Publish => CheckpointPhase::Publish,
+            Step::Install => CheckpointPhase::Install,
+            Step::Resolve => CheckpointPhase::Resolve,
+        }
+    }
+}
+/// One checkpoint round. A variant owns the local bundle or the directory of a
+/// failed cleanup, so no state holds both, and no task owns a finished round.
+/// Only the transition methods of `State` change it.
+enum Round {
+    Idle,
+    /// The input waits for a checkpoint worker and workspace.
+    Queued {
+        input: checkpoint::build::Input,
+    },
+    /// A checkpoint worker owns the input.
+    Building,
+    /// LocalReady. After a failed publication without a pending outcome,
+    /// `attempted` is true and only cleanup can follow.
+    Ready {
+        bundle: crate::write::checkpoint_build::Bundle,
+        attempted: bool,
+    },
+    /// A publication task owns the round.
+    Publishing {
+        bundle: crate::write::checkpoint_build::Bundle,
+        step: Step,
+    },
+    /// A publication ended with a retained pending outcome. Resume or recover
+    /// can follow.
+    Unresolved {
+        bundle: crate::write::checkpoint_build::Bundle,
+        step: Step,
+    },
+    /// The publication installed; local cleanup is due.
+    Installed {
+        bundle: crate::write::checkpoint_build::Bundle,
+    },
+    /// A cleanup task owns the local directory.
+    Cleaning {
+        compacting: bool,
+    },
+    /// The directory of a failed cleanup or a failed build. It keeps its
+    /// reservation.
+    Debt {
+        directory: checkpoint::build::Directory,
+    },
+}
+impl Round {
+    fn bundle(&self) -> Option<&crate::write::checkpoint_build::Bundle> {
+        match self {
+            Round::Ready { bundle, .. }
+            | Round::Publishing { bundle, .. }
+            | Round::Unresolved { bundle, .. }
+            | Round::Installed { bundle } => Some(bundle),
+            Round::Idle
+            | Round::Queued { .. }
+            | Round::Building
+            | Round::Cleaning { .. }
+            | Round::Debt { .. } => None,
+        }
+    }
+
+    /// A worker or a publication task runs.
+    fn active(&self) -> bool {
+        matches!(self, Round::Building | Round::Publishing { .. })
+    }
+
+    /// A build is queued or a task owns the round.
+    fn working(&self) -> bool {
+        matches!(
+            self,
+            Round::Queued { .. }
+                | Round::Building
+                | Round::Publishing { .. }
+                | Round::Cleaning { .. }
+        )
+    }
+
+    fn take(&mut self) -> Round {
+        std::mem::replace(self, Round::Idle)
+    }
+}
+/// One capture of the round for a maintenance decision.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RoundSnapshot {
+    pub(super) phase: CheckpointPhase,
+    /// A build is queued or a task owns the round.
+    pub(super) working: bool,
+    /// LocalReady and not yet attempted: a publication can start.
+    pub(super) publishable: bool,
+    pub(super) compacting: bool,
+}
+pub(super) struct State {
+    deferred: Option<Deferred>,
+    round: Round,
+    pub(super) stats: Stats,
+    pub(super) outcome: Outcome,
+    pub(super) round_deadline: Option<tokio::time::Instant>,
+    pub(super) queued_at: Option<std::time::Instant>,
+    pub(super) upload_diagnostic: Option<super::publication::OrphanDiagnostic>,
     pub(super) cas_may_have_started: bool,
     pub(super) paused_at: Option<std::time::Instant>,
-    pub(super) started: Option<std::time::Instant>,
+    started: Option<std::time::Instant>,
     pub(super) attempts: u64,
     pub(super) remote: Option<Arc<super::publication::Remote>>,
     pub(super) head: Option<crate::authority::Head>,
     pub(super) pending: Option<Arc<super::publication::Pending>>,
     pub(super) blocked: Option<EngineError>,
     pub(super) published: watch::Sender<Option<Result<RevisionToken, EngineError>>>,
-    pub(super) phase: CheckpointPhase,
-    pub(super) input: Option<checkpoint::build::Input>,
-    pub(super) active: bool,
-    pub(super) cleaning: bool,
-    pub(super) target: Option<RevisionToken>,
+    target: Option<RevisionToken>,
     pub(super) completion: watch::Sender<Option<Result<LocalReady, EngineError>>>,
     pub(super) analytics_backend: Arc<dyn crate::write::checkpoint_build::Backend>,
-    pub(super) analytics_bundle: Option<crate::write::checkpoint_build::Bundle>,
-    pub(super) debt: Option<checkpoint::build::Directory>,
-    pub(super) failure: Option<EngineError>,
-    pub(super) cleanup_failure: Option<EngineError>,
-    pub(super) utilization: Utilization,
+    utilization: Utilization,
 }
 impl Default for State {
     fn default() -> Self {
         Self {
             deferred: None,
-            compaction_cleanup: false,
-            last_remote_error: None,
-            builds: 0,
-            local_read_bytes: 0,
-            cleaned_bytes: 0,
-            upload_attempt_bytes: 0,
+            round: Round::Idle,
+            stats: Stats::default(),
+            outcome: Outcome::default(),
             round_deadline: None,
             queued_at: None,
-            build_queue: std::time::Duration::ZERO,
-            upload_cpu_queue: std::time::Duration::ZERO,
-            prepare_install_cpu_queue: std::time::Duration::ZERO,
-            used: false,
             upload_diagnostic: None,
-            last_orphan: None,
-            orphan_rounds: 0,
-            possible_orphan_bytes: 0,
             cas_may_have_started: false,
             started: None,
             paused_at: None,
@@ -127,33 +229,27 @@ impl Default for State {
             pending: None,
             blocked: None,
             published: watch::channel(None).0,
-            phase: CheckpointPhase::Idle,
-            input: None,
-            active: false,
-            cleaning: false,
             target: None,
             completion: watch::channel(None).0,
             analytics_backend: Arc::new(crate::write::checkpoint_build::UnavailableBackend),
-            analytics_bundle: None,
-            debt: None,
-            failure: None,
-            cleanup_failure: None,
             utilization: Utilization::default(),
         }
     }
 }
 impl State {
     pub(super) fn compacting(&self) -> bool {
-        self.compaction_cleanup
-            || self
-                .analytics_bundle
-                .as_ref()
-                .is_some_and(|bundle| bundle.proposal.physical_rewrite())
+        match &self.round {
+            Round::Cleaning { compacting } => *compacting,
+            round => round
+                .bundle()
+                .is_some_and(|bundle| bundle.proposal.physical_rewrite()),
+        }
     }
 
     pub fn capacity_failure(&self) -> Option<EngineError> {
         self.blocked.clone().or_else(|| {
-            self.failure
+            self.outcome
+                .failure
                 .as_ref()
                 .filter(|e| {
                     !self.compacting() && matches!(e, EngineError::CheckpointCapacity { .. })
@@ -162,15 +258,223 @@ impl State {
         })
     }
 
+    /// Public projection of the round.
     pub fn phase(&self) -> CheckpointPhase {
-        self.phase
+        match &self.round {
+            Round::Idle => CheckpointPhase::Idle,
+            Round::Queued { .. } | Round::Building => CheckpointPhase::Build,
+            Round::Ready { .. } => CheckpointPhase::LocalReady,
+            Round::Publishing { step, .. } | Round::Unresolved { step, .. } => step.phase(),
+            Round::Installed { .. } => CheckpointPhase::Install,
+            Round::Cleaning { .. } => CheckpointPhase::Cleaning,
+            Round::Debt { .. } => CheckpointPhase::CleanupDebt,
+        }
     }
 
     pub fn failure(&self) -> Option<EngineError> {
         self.blocked
             .clone()
-            .or_else(|| self.failure.clone())
-            .or_else(|| self.cleanup_failure.clone())
+            .or_else(|| self.outcome.failure.clone())
+            .or_else(|| self.outcome.cleanup_failure.clone())
+    }
+
+    pub(super) fn bundle(&self) -> Option<&crate::write::checkpoint_build::Bundle> {
+        self.round.bundle()
+    }
+
+    /// A worker or a publication task runs.
+    pub(super) fn active(&self) -> bool {
+        self.round.active()
+    }
+
+    /// No round exists: a new build or a handed-off proposal can start.
+    pub(super) fn idle(&self) -> bool {
+        matches!(self.round, Round::Idle)
+    }
+
+    /// Step of the running publication task.
+    pub(super) fn step(&self) -> Option<Step> {
+        match self.round {
+            Round::Publishing { step, .. } => Some(step),
+            _ => None,
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> RoundSnapshot {
+        RoundSnapshot {
+            phase: self.phase(),
+            working: self.round.working(),
+            publishable: matches!(
+                self.round,
+                Round::Ready {
+                    attempted: false,
+                    ..
+                }
+            ),
+            compacting: self.compacting(),
+        }
+    }
+
+    /// Replace the round and publish the derived idle signal. Each operation
+    /// calls this once with its final round, so Close never sees a transient
+    /// idle value.
+    fn enter(&mut self, table: &Table, round: Round) {
+        self.round = round;
+        table.checkpoint_idle.send_replace(!self.round.working());
+    }
+
+    /// Idle -> LocalReady with a proposal built by the compaction owner.
+    pub(super) fn accept_proposal(
+        &mut self,
+        table: &Table,
+        bundle: crate::write::checkpoint_build::Bundle,
+    ) {
+        debug_assert!(self.idle(), "proposal handoff needs an idle round");
+        self.target = Some(bundle.report.target.clone());
+        self.utilization = bundle.report.utilization.clone();
+        self.outcome.failure = None;
+        self.round_deadline =
+            Some(tokio::time::Instant::now() + table.service.config.checkpoint.retry_round_timeout);
+        self.enter(
+            table,
+            Round::Ready {
+                bundle,
+                attempted: false,
+            },
+        );
+    }
+
+    /// Check that an explicit publication can start from this round.
+    pub(super) fn check_publishable(&self) -> Result<(), EngineError> {
+        let owner = EngineError::ResourceExhausted {
+            resource: "checkpoint publication owner",
+        };
+        if self.pending.is_some() {
+            return Err(owner);
+        }
+        match self.round {
+            Round::Ready {
+                attempted: false, ..
+            } => Ok(()),
+            Round::Idle | Round::Queued { .. } => Err(EngineError::InvalidInput {
+                reason: "checkpoint is not LocalReady".into(),
+            }),
+            Round::Debt { .. } => Err(EngineError::ResourceExhausted {
+                resource: "checkpoint cleanup debt",
+            }),
+            Round::Ready {
+                attempted: true, ..
+            }
+            | Round::Building
+            | Round::Publishing { .. }
+            | Round::Unresolved { .. }
+            | Round::Installed { .. }
+            | Round::Cleaning { .. } => Err(owner),
+        }
+    }
+
+    /// Unattempted LocalReady -> Upload. The caller checked `check_publishable`
+    /// under the same guard.
+    pub(super) fn begin_publication(&mut self, table: &Table) -> Result<(), EngineError> {
+        match self.round.take() {
+            Round::Ready {
+                bundle,
+                attempted: false,
+            } => {
+                self.started = Some(std::time::Instant::now());
+                self.enter(
+                    table,
+                    Round::Publishing {
+                        bundle,
+                        step: Step::Upload,
+                    },
+                );
+                Ok(())
+            }
+            round => {
+                self.round = round;
+                Err(super::failed())
+            }
+        }
+    }
+
+    /// Unresolved -> Resolve. Only a publication task sets `pending`, and it
+    /// leaves the round Unresolved.
+    pub(super) fn begin_resolution(&mut self, table: &Table) -> Result<(), EngineError> {
+        match self.round.take() {
+            Round::Unresolved { bundle, .. } => {
+                self.enter(
+                    table,
+                    Round::Publishing {
+                        bundle,
+                        step: Step::Resolve,
+                    },
+                );
+                Ok(())
+            }
+            round => {
+                self.round = round;
+                Err(super::failed())
+            }
+        }
+    }
+
+    /// Record the step of the running publication task.
+    pub(super) fn set_step(&mut self, step: Step) {
+        if let Round::Publishing { step: current, .. } = &mut self.round {
+            *current = step;
+        }
+    }
+
+    /// End the publication task. A retained pending outcome leaves the round
+    /// Unresolved; a failure without it leaves an attempted LocalReady; success
+    /// leaves Installed. With `cleanup`, the round goes on to Cleaning and the
+    /// caller runs the returned cleanup.
+    pub(super) fn end_publication(
+        &mut self,
+        table: &Table,
+        failed: bool,
+        cleanup: bool,
+    ) -> Option<Cleanup> {
+        let round = match self.round.take() {
+            Round::Publishing { bundle, step } if self.pending.is_some() => {
+                Round::Unresolved { bundle, step }
+            }
+            Round::Publishing { bundle, .. } if failed => Round::Ready {
+                bundle,
+                attempted: true,
+            },
+            Round::Publishing { bundle, .. } => Round::Installed { bundle },
+            round => round,
+        };
+        if cleanup {
+            self.round = round;
+            Some(self.take_cleanup(table))
+        } else {
+            self.enter(table, round);
+            None
+        }
+    }
+
+    /// Move the local directory to a cleanup task: Cleaning.
+    fn take_cleanup(&mut self, table: &Table) -> Cleanup {
+        let compacting = self.compacting();
+        let (directory, proposal) = match self.round.take() {
+            Round::Ready { bundle, .. }
+            | Round::Publishing { bundle, .. }
+            | Round::Unresolved { bundle, .. }
+            | Round::Installed { bundle } => (Some(bundle.directory), Some(bundle.proposal)),
+            Round::Debt { directory } => (Some(directory), None),
+            Round::Idle | Round::Queued { .. } | Round::Building | Round::Cleaning { .. } => {
+                (None, None)
+            }
+        };
+        self.enter(table, Round::Cleaning { compacting });
+        Cleanup {
+            directory,
+            proposal,
+            compacting,
+        }
     }
 }
 #[derive(Default)]
@@ -209,7 +513,7 @@ impl WriteTable {
         if let Some(error) = state.capacity_failure() {
             return Err(error);
         }
-        if state.debt.is_some() {
+        if matches!(state.round, Round::Debt { .. }) {
             return Err(EngineError::ResourceExhausted {
                 resource: "checkpoint cleanup debt",
             });
@@ -223,12 +527,12 @@ impl WriteTable {
                 completion: deferred.completion.subscribe(),
             });
         }
-        if state.cleaning {
+        if matches!(state.round, Round::Cleaning { .. }) {
             return Err(EngineError::ResourceExhausted {
                 resource: "checkpoint cleanup in progress",
             });
         }
-        if state.phase != CheckpointPhase::Idle {
+        if !matches!(state.round, Round::Idle) {
             return Ok(CheckpointTicket {
                 completion: state.completion.subscribe(),
             });
@@ -238,7 +542,7 @@ impl WriteTable {
             revision: view.queryable(),
         };
         state.target = Some(target.clone());
-        state.failure = None;
+        state.outcome.failure = None;
         state.utilization = Utilization::default();
         state.completion = watch::channel(None).0;
         let ticket = CheckpointTicket {
@@ -257,9 +561,7 @@ impl WriteTable {
             tokio::time::Instant::now() + self.inner.service.config.checkpoint.retry_round_timeout,
         );
         state.queued_at = Some(std::time::Instant::now());
-        state.phase = CheckpointPhase::Build;
-        state.input = Some(input);
-        self.inner.checkpoint_idle.send_replace(false);
+        state.enter(&self.inner, Round::Queued { input });
         drop(state);
         drop(gate);
         self.inner.service.scheduler.request_checkpoint(&self.inner);
@@ -273,33 +575,35 @@ impl WriteTable {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         CheckpointSample {
-            last_remote_error: state.last_remote_error.clone(),
-            builds: state.builds,
-            local_read_bytes: state.local_read_bytes,
-            cleaned_bytes: state.cleaned_bytes,
-            upload_attempt_bytes: state.upload_attempt_bytes,
-            phase: state.phase,
-            build_queue: state.build_queue,
-            upload_cpu_queue: state.upload_cpu_queue,
-            prepare_install_cpu_queue: state.prepare_install_cpu_queue,
+            last_remote_error: state.outcome.last_remote_error.clone(),
+            builds: state.stats.builds,
+            local_read_bytes: state.stats.local_read_bytes,
+            cleaned_bytes: state.stats.cleaned_bytes,
+            upload_attempt_bytes: state.stats.upload_attempt_bytes,
+            phase: state.phase(),
+            build_queue: state.stats.build_queue,
+            upload_cpu_queue: state.stats.upload_cpu_queue,
+            prepare_install_cpu_queue: state.stats.prepare_install_cpu_queue,
             publication_id: state
-                .analytics_bundle
-                .as_ref()
+                .round
+                .bundle()
                 .and_then(|b| b.report.publication.clone()),
             publication_age: state.started.map(|s| s.elapsed()),
             pause_age: state.paused_at.map(|s| s.elapsed()),
             attempts: state.attempts,
             target: state.target.clone(),
-            waiting_for_workspace: state.input.is_some() && !state.active,
+            waiting_for_workspace: matches!(state.round, Round::Queued { .. }),
             utilization: state.utilization.clone(),
             failure: state.failure(),
-            local_directory: state
-                .analytics_bundle
-                .as_ref()
-                .map(|b| b.directory.path.clone())
-                .or_else(|| state.debt.as_ref().map(|d| d.path.clone())),
-            cleanup_failure: state.cleanup_failure.clone(),
-            cleanup_debt_bytes: state.debt.as_ref().map_or(0, |d| d.bytes),
+            local_directory: match &state.round {
+                Round::Debt { directory } => Some(directory.path.clone()),
+                round => round.bundle().map(|b| b.directory.path.clone()),
+            },
+            cleanup_failure: state.outcome.cleanup_failure.clone(),
+            cleanup_debt_bytes: match &state.round {
+                Round::Debt { directory } => directory.bytes,
+                _ => 0,
+            },
         }
     }
 
@@ -344,8 +648,8 @@ impl WriteTable {
                     .checkpoint
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if !s.cleaning {
-                    return s.cleanup_failure.clone().map_or(Ok(()), Err);
+                if !matches!(s.round, Round::Cleaning { .. }) {
+                    return s.outcome.cleanup_failure.clone().map_or(Ok(()), Err);
                 }
             }
             idle.changed().await.map_err(checkpoint::worker_error)?;
@@ -379,8 +683,11 @@ impl Scheduler {
             let table = queue.ready.pop_front().expect("queue front");
             let input = {
                 let mut state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-                state.active = true;
-                state.input.take().expect("queued input")
+                let Round::Queued { input } = state.round.take() else {
+                    panic!("queued input");
+                };
+                state.enter(&table, Round::Building);
+                input
             };
             queue.workers += 1;
             let scheduler = self.clone();
@@ -410,12 +717,11 @@ fn cancel_queued(table: &Table) {
             .completion
             .send_replace(Some(Err(EngineError::Closed)));
     }
-    if state.input.take().is_some() {
-        state.phase = CheckpointPhase::Idle;
+    if matches!(state.round, Round::Queued { .. }) {
+        state.enter(table, Round::Idle);
         state
             .completion
             .send_replace(Some(Err(EngineError::Closed)));
-        table.checkpoint_idle.send_replace(true);
     }
 }
 pub(super) async fn turn(
@@ -433,9 +739,9 @@ pub(super) async fn turn(
         .expect("checkpoint CPU pool open");
     {
         let mut state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        state.builds += 1;
+        state.stats.builds += 1;
         if let Some(queued) = state.queued_at.take() {
-            state.build_queue += queued.elapsed();
+            state.stats.build_queue += queued.elapsed();
         }
     }
     let backend = table
@@ -451,33 +757,35 @@ pub(super) async fn turn(
     #[cfg(test)]
     {
         let hooks = table.clone();
-        tokio::task::spawn_blocking(move || hooks.checkpoint_hooks.before_build())
+        tokio::task::spawn_blocking(move || hooks.checkpoint_hooks.enter())
             .await
             .expect("checkpoint test hook");
     }
     drop(cpu);
     let built = backend.build(input, directory, config).await;
     let mut state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-    state.active = false;
-    match built {
+    let round = match built {
         Ok(bundle) => {
-            state.phase = CheckpointPhase::LocalReady;
             state.utilization = bundle.report.utilization.clone();
             state
                 .completion
                 .send_replace(Some(Ok(bundle.report.clone())));
-            state.analytics_bundle = Some(bundle);
+            Round::Ready {
+                bundle,
+                attempted: false,
+            }
         }
         Err(failure) => {
-            state.phase = CheckpointPhase::Idle;
             state.utilization = failure.utilization;
-            state.failure = Some(failure.error.clone());
-            state.debt = failure.debt;
-            state.cleanup_failure = failure.cleanup_failure;
+            state.outcome.failure = Some(failure.error.clone());
+            state.outcome.cleanup_failure = failure.cleanup_failure;
             state.completion.send_replace(Some(Err(failure.error)));
+            failure
+                .debt
+                .map_or(Round::Idle, |directory| Round::Debt { directory })
         }
-    }
-    table.checkpoint_idle.send_replace(true);
+    };
+    state.enter(table, round);
 }
 pub(super) async fn cleanup(table: &Arc<Table>) -> Result<(), EngineError> {
     let directory = begin_cleanup(table)?;
@@ -496,32 +804,20 @@ fn begin_cleanup(table: &Table) -> Result<Cleanup, EngineError> {
             publication_id: pending.id.clone(),
         });
     }
-    if state.cleaning {
-        return Err(EngineError::ResourceExhausted {
-            resource: "checkpoint cleanup in progress",
-        });
+    match state.round {
+        Round::Cleaning { .. } => {
+            return Err(EngineError::ResourceExhausted {
+                resource: "checkpoint cleanup in progress",
+            });
+        }
+        Round::Queued { .. } | Round::Building | Round::Publishing { .. } => {
+            return Err(EngineError::ResourceExhausted {
+                resource: "checkpoint work in progress",
+            });
+        }
+        _ => {}
     }
-    if state.active || state.input.is_some() {
-        return Err(EngineError::ResourceExhausted {
-            resource: "checkpoint work in progress",
-        });
-    }
-    Ok(take_cleanup(table, &mut state))
-}
-
-pub(super) fn take_cleanup(table: &Table, state: &mut State) -> Cleanup {
-    state.cleaning = true;
-    table.checkpoint_idle.send_replace(false);
-    let compacting = state.compacting();
-    state.compaction_cleanup = compacting;
-    let analytics = state.analytics_bundle.take();
-    let (analytics_directory, proposal) =
-        analytics.map_or((None, None), |b| (Some(b.directory), Some(b.proposal)));
-    Cleanup {
-        directory: analytics_directory.or_else(|| state.debt.take()),
-        proposal,
-        compacting,
-    }
+    Ok(state.take_cleanup(table))
 }
 
 pub(super) async fn finish_cleanup(
@@ -534,7 +830,11 @@ pub(super) async fn finish_cleanup(
         compacting,
     } = cleanup;
     let cleanup_bytes = directory.as_ref().map_or(0, |d| d.bytes);
+    #[cfg(test)]
+    let hooks = table.clone();
     let result = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        hooks.cleanup_hooks.enter();
         drop(proposal);
         let outcome = directory.as_mut().map_or(Ok(()), |d| d.cleanup());
         (outcome, directory)
@@ -554,11 +854,11 @@ pub(super) async fn finish_cleanup(
         None
     };
     let mut state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-    state.cleaning = false;
+    let mut debt = None;
     let outcome = match result {
         Ok((outcome, directory)) => {
             if outcome.is_err() {
-                state.debt = directory;
+                debt = directory;
             }
             outcome
         }
@@ -567,15 +867,14 @@ pub(super) async fn finish_cleanup(
             Err(checkpoint::worker_error(e))
         }
     };
-    state.cleanup_failure = outcome.as_ref().err().cloned();
+    let mut round = debt.map_or(Round::Idle, |directory| Round::Debt { directory });
+    state.outcome.cleanup_failure = outcome.as_ref().err().cloned();
     if outcome.is_ok() {
-        state.cleaned_bytes = state.cleaned_bytes.saturating_add(cleanup_bytes);
-        state.phase = CheckpointPhase::Idle;
-        state.used = false;
+        state.stats.cleaned_bytes = state.stats.cleaned_bytes.saturating_add(cleanup_bytes);
         state.started = None;
         state.paused_at = None;
         if compacting {
-            state.failure = None;
+            state.outcome.failure = None;
         }
     }
     let deferred = if outcome.is_ok() {
@@ -613,9 +912,8 @@ pub(super) async fn finish_cleanup(
                 })));
                 false
             } else {
-                state.input = Some(input);
-                state.phase = CheckpointPhase::Build;
-                state.failure = None;
+                round = Round::Queued { input };
+                state.outcome.failure = None;
                 state.round_deadline = Some(
                     tokio::time::Instant::now()
                         + table.service.config.checkpoint.retry_round_timeout,
@@ -627,8 +925,7 @@ pub(super) async fn finish_cleanup(
     } else {
         false
     };
-    state.compaction_cleanup = false;
-    table.checkpoint_idle.send_replace(!enqueue);
+    state.enter(table, round);
     drop(state);
     if compacting && outcome.is_ok() {
         super::compaction::settled(table)?;

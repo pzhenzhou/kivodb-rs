@@ -6,6 +6,35 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::common::identity::LogIdentity;
 use crate::domain::error::{EngineError, ResourceRejection};
 
+/// Opaque ownership of a resource charge, such as a `Lease`, a `Loan` or a
+/// reservation. It exposes no ledger operation. Clones share the same charge,
+/// and the charge is released when the last clone drops.
+#[must_use]
+#[derive(Clone)]
+pub struct Retained {
+    _resource: Arc<dyn Send + Sync>,
+}
+impl Retained {
+    /// Take ownership of `resource` and share it from now on.
+    pub fn new<T: Send + Sync + 'static>(resource: T) -> Self {
+        Self {
+            _resource: Arc::new(resource),
+        }
+    }
+
+    /// Share a resource that other owners can already hold.
+    pub fn from_arc<T: Send + Sync + 'static>(resource: Arc<T>) -> Self {
+        Self {
+            _resource: resource,
+        }
+    }
+}
+impl std::fmt::Debug for Retained {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Retained")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Key {
     pub dimension: &'static str,

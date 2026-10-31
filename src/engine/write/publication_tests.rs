@@ -10,6 +10,7 @@ use crate::api::{
 use crate::catalog::persistence::Limits;
 use crate::common::config::KivoConfig;
 use crate::domain::error::EngineError;
+use crate::lifecycle;
 use crate::object_store::{MetadataObjects, *};
 
 #[derive(Default)]
@@ -209,7 +210,7 @@ pub(super) async fn bind_authority(table: &WriteTable, c: &KivoConfig) -> Arc<Me
             .unwrap(),
     );
     table.bind_base(&head).unwrap();
-    table.bind_remote(memory.clone(), limits, head);
+    table.bind_remote(memory.clone(), lifecycle::remote_bounds(&limits), head);
     memory
 }
 pub(super) async fn bind(table: &WriteTable, c: &KivoConfig) -> Arc<Memory> {
@@ -770,4 +771,39 @@ async fn deadline_before_first_cas_does_not_create_unknown_publication() {
     assert!(t.inner.publication.lock().unwrap().index.pause.is_none());
     assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
     close(&service, &tables).await;
+}
+
+/// Every control-object outcome keeps the `EngineError` category that the
+/// Catalog-error path produced before checkpoint publication used
+/// `object_store::control` directly.
+#[test]
+fn control_errors_keep_checkpoint_error_categories() {
+    use crate::object_store::control::ControlError;
+    let map = super::publication::remote_error;
+    assert!(matches!(
+        map(ControlError::Object(ObjectError::Transient("t".into()))),
+        EngineError::Object(ObjectError::Transient(reason)) if reason == "t"
+    ));
+    assert!(matches!(
+        map(ControlError::ResourceExhausted),
+        EngineError::ResourceExhausted {
+            resource: "checkpoint remote metadata"
+        }
+    ));
+    assert!(matches!(
+        map(ControlError::InvalidInput("i".into())),
+        EngineError::InvalidInput { reason } if reason == "i"
+    ));
+    assert!(matches!(
+        map(ControlError::Corruption("c".into())),
+        EngineError::Corruption { reason } if reason == "c"
+    ));
+    assert!(matches!(
+        map(ControlError::Conflict("x".into())),
+        EngineError::Conflict { reason } if reason == "x"
+    ));
+    assert!(matches!(
+        map(ControlError::OutcomeUnknown { key: "k".into() }),
+        EngineError::Object(ObjectError::OutcomeUnknown(key)) if key == "k"
+    ));
 }

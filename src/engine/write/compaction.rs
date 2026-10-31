@@ -8,7 +8,6 @@ use tokio::task;
 use tokio::time::Instant;
 
 use super::{Table, WriteTable};
-use crate::api::CheckpointPhase;
 use crate::checkpoint;
 use crate::checkpoint::compaction::catalog::{Accounting, Catalog, FileChange, Generation};
 use crate::checkpoint::compaction::plan::{Candidate, PlanIdentity, Reason, Rejections};
@@ -16,7 +15,7 @@ use crate::checkpoint::compaction::{Readers, select};
 use crate::common::config::{CompactionConfig, MaintenanceLimits};
 use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
-use crate::resources::Lease;
+use crate::resources::{Lease, Retained};
 
 const DEAD_WAIT_ROUNDS: usize = 8;
 
@@ -416,7 +415,7 @@ pub(super) async fn ensure_catalog(
                 snapshot.clone(),
                 config,
                 deadline,
-                scratch,
+                Retained::from_arc(scratch),
                 Some(account.clone()),
             )
             .await
@@ -752,7 +751,7 @@ pub(super) fn settled(table: &Table) -> Result<(), EngineError> {
         Ok(())
     })?;
     let work = work(table)?;
-    work.lock().map_err(|_| super::failed())?.phase = CheckpointPhase::Idle;
+    work.lock().map_err(|_| super::failed())?.settled();
     Ok(())
 }
 

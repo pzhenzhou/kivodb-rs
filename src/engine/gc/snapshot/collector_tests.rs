@@ -20,6 +20,7 @@ use crate::gc::collector::Collector;
 use crate::gc::transaction::{Changes, Transaction};
 use crate::gc::{Registry, discovery, graph};
 use crate::object_store::{ListedObject, MaintenanceObjects, ObjectPage, Presence};
+use crate::resources::Retained;
 use crate::storage::analytics::tree::{Expectation, Mutation};
 
 pub(super) struct Maintenance {
@@ -769,7 +770,7 @@ async fn cancelled_observer_queue_capacity_and_close_keep_actual_owner() {
                 store,
                 Arc::new(CachedGraph),
                 config(),
-                Arc::new(()),
+                Retained::new(()),
             )
             .await
     });
@@ -862,7 +863,7 @@ async fn static_history_final_reader_release_wakes_database_owner() {
             fixture.store.clone(),
             Arc::new(CachedGraph),
             config(),
-            Arc::new(()),
+            Retained::new(()),
         )
         .await
         .unwrap();
@@ -949,7 +950,7 @@ async fn dropped_history_retains_reader_then_service_finishes_without_table() {
             fixture.store.clone(),
             Arc::new(CachedGraph),
             config(),
-            Arc::new(()),
+            Retained::new(()),
         )
         .await
         .unwrap();
@@ -961,7 +962,7 @@ async fn dropped_history_retains_reader_then_service_finishes_without_table() {
             fixture.store.clone(),
             Arc::new(CachedGraph),
             config(),
-            Arc::new(()),
+            Retained::new(()),
         )
         .await
         .unwrap();

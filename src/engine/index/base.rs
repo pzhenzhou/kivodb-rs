@@ -8,6 +8,7 @@ use crate::common::identity::VersionStamp;
 pub use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
 use crate::format::page::FileKey;
+use crate::resources::Retained;
 use crate::storage::analytics::FileState;
 /// A live result includes the same-manifest FileState needed for domain checks.
 #[derive(Clone)]
@@ -22,7 +23,7 @@ pub struct PkRequest {
     pub keys: Vec<EncodedKey>,
     pub output_bytes: u64,
     pub deadline: tokio::time::Instant,
-    pub lease: Arc<dyn Send + Sync>,
+    pub lease: Retained,
 }
 /// Results associate exactly one live/absent value with each requested key.
 /// Implementations validate the persistent deletion set and same-manifest file
@@ -56,12 +57,12 @@ pub struct DescriptorRequest {
     pub max_files: usize,
     pub output_bytes: u64,
     pub deadline: tokio::time::Instant,
-    pub lease: Arc<dyn Send + Sync>,
+    pub lease: Retained,
 }
 pub struct DescriptorBatch {
     pub snapshot: Arc<DirectorySnapshot>,
     pub files: Vec<FileState>,
-    pub lease: Arc<dyn Send + Sync>,
+    pub lease: Retained,
 }
 /// None means authenticated end of the pinned directory. Errors never mean EOF.
 /// The cursor and every returned batch retain their input and allocation leases.
@@ -96,7 +97,7 @@ pub struct DeletionRequest {
     pub number: u64,
     pub output_bytes: u64,
     pub deadline: tokio::time::Instant,
-    pub lease: Arc<dyn Send + Sync>,
+    pub lease: Retained,
 }
 pub trait DeletionSource: Send + Sync {
     fn available(&self) -> bool {
@@ -131,7 +132,7 @@ pub struct OperationRequest {
     pub operation: String,
     pub output_bytes: u64,
     pub deadline: tokio::time::Instant,
-    pub lease: Arc<dyn Send + Sync>,
+    pub lease: Retained,
 }
 pub trait OperationSource: Send + Sync {
     fn available(&self) -> bool {

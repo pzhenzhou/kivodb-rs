@@ -7,6 +7,7 @@ use crate::api::{OperationState, OperationTracker, QueryableTracker, ServiceLife
 use crate::authority;
 use crate::domain::error::{EngineError, RemotePhase, RetryClass};
 use crate::object_store::{ListedObject, MaintenanceObjects, ObjectError, ReadTarget};
+use crate::resources::Retained;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires isolated real S3 fixture"]
@@ -85,7 +86,7 @@ async fn analytics_checkpoint_s3_pre_cas_windows_recover_automatically() {
                     pk_reads: std::sync::atomic::AtomicUsize::new(0),
                 };
                 let loaded = reader
-                    .file_metadata(source, c.write.index_handoff_pool_bytes, Arc::new(()))
+                    .file_metadata(source, c.write.index_handoff_pool_bytes, Retained::new(()))
                     .await
                     .unwrap();
                 assert_eq!(loaded.files().unwrap(), source.files().unwrap());

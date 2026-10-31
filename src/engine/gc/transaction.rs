@@ -11,7 +11,7 @@ use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::format::page::{Entries, LeafEntry, LeafValue};
 use crate::object_store::{ListedObject, ObjectIdentity};
-use crate::resources::{Claim, Lease, Ledger};
+use crate::resources::{Claim, Lease, Ledger, Retained};
 use crate::storage::analytics::FormatError;
 use crate::storage::analytics::file_write::{DataObjects, FileWriter};
 use crate::storage::analytics::read::ReadCancellation;
@@ -90,7 +90,7 @@ impl<S: DataObjects> Transaction<S> {
                         decoded_bytes: reference.decoded_bytes(),
                         deadline: Instant::now() + self.config.timeout,
                         cancellation: ReadCancellation::default(),
-                        lease: self.lease.clone(),
+                        lease: Retained::from_arc(self.lease.clone()),
                     })
                     .await?;
                 for page in pages {
@@ -188,7 +188,7 @@ impl<S: DataObjects> Transaction<S> {
                                 decoded_bytes: reference.decoded_bytes(),
                                 deadline,
                                 cancellation: ReadCancellation::default(),
-                                lease: lease.clone(),
+                                lease: Retained::from_arc(lease.clone()),
                             })
                             .await?;
                         if loaded.len() != 1 || loaded[0].reference() != &reference {
@@ -359,7 +359,7 @@ impl<S: DataObjects> Transaction<S> {
             self.current.current().fence().into(),
             candidates,
             self.config.persistence.clone(),
-            lease,
+            Retained::from_arc(lease),
         )?);
         self.pending_bytes = Some(next_bytes);
         self.resolve().await

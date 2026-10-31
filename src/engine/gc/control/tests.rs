@@ -97,7 +97,7 @@ fn prepare(store: Arc<Store>, parent: Option<&ConfirmedRoot>) -> Publication<Sto
         "owner".into(),
         snapshot(),
         8192,
-        Arc::new(()),
+        Retained::new(()),
     )
     .unwrap()
 }
@@ -152,7 +152,7 @@ async fn gc_control_lost_reply_restart_and_stale_condition() {
         "other-owner".into(),
         snapshot(),
         8192,
-        Arc::new(()),
+        Retained::new(()),
     )
     .unwrap();
     assert!(wrong_owner.finish(deadline()).await.is_err());
@@ -180,7 +180,7 @@ async fn gc_control_cancellation_retains_active_request_and_lease() {
         "owner".into(),
         snapshot(),
         8192,
-        lease,
+        Retained::from_arc(lease),
     )
     .unwrap();
     {
@@ -274,7 +274,7 @@ async fn gc_control_rejects_corruption_unknown_format_and_metadata_loss() {
             "owner".into(),
             snapshot(),
             8192,
-            Arc::new(())
+            Retained::new(())
         )
         .is_err()
     );
@@ -286,7 +286,7 @@ async fn gc_control_rejects_corruption_unknown_format_and_metadata_loss() {
             "owner".into(),
             snapshot(),
             1,
-            Arc::new(())
+            Retained::new(())
         )
         .is_err()
     );

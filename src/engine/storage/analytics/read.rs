@@ -8,6 +8,7 @@ use tokio::time::Instant;
 
 use super::{ByteRange, ObjectRef};
 use crate::object_store::ObjectError;
+use crate::resources::Retained;
 
 /// Cancellation stops new work. It does not revoke accepted I/O ownership.
 #[derive(Clone, Default)]
@@ -63,7 +64,7 @@ impl ReadRequest {
 struct ReadOwner {
     bytes: Bytes,
     _object: Arc<ObjectRef>,
-    _lease: Arc<dyn Send + Sync>,
+    _lease: Retained,
 }
 impl AsRef<[u8]> for ReadOwner {
     fn as_ref(&self) -> &[u8] {
@@ -75,11 +76,7 @@ impl AsRef<[u8]> for ReadOwner {
 /// This transport result does not assert whole-object or block verification.
 pub struct ReadBytes(Bytes);
 impl ReadBytes {
-    pub fn new(
-        request: &ReadRequest,
-        bytes: Bytes,
-        lease: Arc<dyn Send + Sync>,
-    ) -> Result<Self, ReadError> {
+    pub fn new(request: &ReadRequest, bytes: Bytes, lease: Retained) -> Result<Self, ReadError> {
         request.validate()?;
         if bytes.len() as u64 != request.range.length() {
             return Err(ObjectError::Corruption("short or oversized range body".into()).into());
@@ -176,8 +173,20 @@ mod tests {
         let lease = Arc::new(());
         let weak_lease = Arc::downgrade(&lease);
         let weak_pin = Arc::downgrade(&r.object);
-        assert!(ReadBytes::new(&r, Bytes::from_static(b"short"), lease.clone()).is_err());
-        let result = ReadBytes::new(&r, Bytes::from_static(b"01234567"), lease).unwrap();
+        assert!(
+            ReadBytes::new(
+                &r,
+                Bytes::from_static(b"short"),
+                Retained::from_arc(lease.clone())
+            )
+            .is_err()
+        );
+        let result = ReadBytes::new(
+            &r,
+            Bytes::from_static(b"01234567"),
+            Retained::from_arc(lease),
+        )
+        .unwrap();
         let slice = result.bytes().slice(2..4);
         drop(result);
         drop(r);
@@ -194,7 +203,7 @@ mod tests {
         entered: Arc<tokio::sync::Semaphore>,
         resume: Arc<tokio::sync::Semaphore>,
         finished: Arc<tokio::sync::Semaphore>,
-        lease: Arc<dyn Send + Sync>,
+        lease: Retained,
     }
     impl RangeSource for PausedSource {
         fn read(&self, request: ReadRequest) -> BoxFuture<'_, Result<ReadBytes, ReadError>> {
@@ -231,7 +240,7 @@ mod tests {
             entered: entered.clone(),
             resume: resume.clone(),
             finished: finished.clone(),
-            lease,
+            lease: Retained::from_arc(lease),
         };
         let observer = tokio::spawn(async move { source.read(request()).await });
         entered.acquire().await.unwrap().forget();

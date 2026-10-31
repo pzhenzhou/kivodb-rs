@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use kivodb::database::Database;
 use kivodb::object_store::{ListedObject, ObjectError, ReadTarget, WriteCondition};
+use kivodb::resources::Retained;
 
 use super::proxy::{Fault, Proxy};
 use super::{bytes, config, key, options, runtime, spec, store, upstream};
@@ -83,7 +84,7 @@ fn gc_control_s3_lost_response_and_reopen() {
             "first-owner".into(),
             snapshot.clone(),
             8192,
-            Arc::new(()),
+            Retained::new(()),
         )
         .unwrap();
         proxy.arm_object("rust-analytics-1/gc/CURRENT.json", Fault::LoseNextPut);
@@ -107,7 +108,7 @@ fn gc_control_s3_lost_response_and_reopen() {
             "second-owner".into(),
             snapshot.clone(),
             8192,
-            Arc::new(()),
+            Retained::new(()),
         )
         .unwrap();
         assert_eq!(
@@ -121,7 +122,7 @@ fn gc_control_s3_lost_response_and_reopen() {
             "first-owner".into(),
             snapshot,
             8192,
-            Arc::new(()),
+            Retained::new(()),
         )
         .unwrap();
         assert!(stale.finish(deadline()).await.is_err());
@@ -345,7 +346,7 @@ fn gc_work_snapshot_s3_publish_reopen_and_complete() {
                 .unwrap(),
             },
             settings.clone(),
-            Arc::new(()),
+            Retained::new(()),
         )
         .unwrap();
         let deadline = || Instant::now() + Duration::from_secs(30);
@@ -358,7 +359,7 @@ fn gc_work_snapshot_s3_publish_reopen_and_complete() {
             writer.clone(),
             "gc-fixture".into(),
             settings.clone(),
-            Arc::new(()),
+            Retained::new(()),
         )
         .unwrap();
         proxy.arm_object("rust-analytics-1/gc/CURRENT.json", Fault::LoseNextPut);
@@ -396,7 +397,7 @@ fn gc_work_snapshot_s3_publish_reopen_and_complete() {
                             decoded_bytes,
                             deadline: deadline(),
                             cancellation: ReadCancellation::default(),
-                            lease: Arc::new(()),
+                            lease: Retained::new(()),
                         })
                         .await
                         .unwrap();
@@ -429,7 +430,7 @@ fn gc_work_snapshot_s3_publish_reopen_and_complete() {
                                 decoded_bytes,
                                 deadline: deadline(),
                                 cancellation: ReadCancellation::default(),
-                                lease: Arc::new(()),
+                                lease: Retained::new(()),
                             })
                             .await
                             .unwrap()
@@ -466,7 +467,7 @@ fn gc_work_snapshot_s3_publish_reopen_and_complete() {
                 source: recovered.source().apply(&[], &pages, 16 << 20).unwrap(),
             },
             settings.clone(),
-            Arc::new(()),
+            Retained::new(()),
         )
         .unwrap();
         assert!(

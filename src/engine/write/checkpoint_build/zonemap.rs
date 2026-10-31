@@ -10,6 +10,7 @@ use crate::checkpoint::compaction::catalog::FileChange;
 use crate::checkpoint::corrupt;
 use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
+use crate::resources::Retained;
 use crate::storage::analytics::file_write::DataObjects;
 use crate::storage::analytics::{ObjectKind, references, zonemap};
 
@@ -160,7 +161,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                     )?;
                     shards.push(zonemap::StoredShard {
                         object,
-                        shard: Arc::new(shard.retain(retention)),
+                        shard: Arc::new(shard.retain(Retained::from_arc(retention))),
                     });
                 }
             }
@@ -238,7 +239,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             directory,
             layout,
             roots,
-            retention,
+            retention: Retained::from_arc(retention),
         }))
     }
 }

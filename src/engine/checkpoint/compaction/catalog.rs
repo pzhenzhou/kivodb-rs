@@ -11,7 +11,7 @@ use crate::common::identity::LogIdentity;
 use crate::domain::error::EngineError;
 use crate::format::page::FileKey;
 use crate::index::base::{DescriptorRequest, DescriptorSource, DirectorySnapshot};
-use crate::resources::{Claim, Lease, Ledger};
+use crate::resources::{Claim, Lease, Ledger, Retained};
 use crate::storage::analytics::{FileState, SelectionMode};
 
 /// One file insertion, replacement, or removal in a new metadata generation.
@@ -69,7 +69,7 @@ impl Entry {
             key,
             state,
             charge,
-            _lease: lease.map(|lease| lease as Arc<dyn crate::domain::plan::RetainedResource>),
+            _lease: lease.map(Retained::from_arc),
         }))
     }
 
@@ -174,7 +174,7 @@ impl Catalog {
         snapshot: Arc<DirectorySnapshot>,
         config: &CompactionConfig,
         deadline: Instant,
-        lease: Arc<dyn Send + Sync>,
+        lease: Retained,
         accounting: Option<Arc<Accounting>>,
     ) -> Result<Self, EngineError> {
         let expired = || EngineError::MaintenanceDeadline {

@@ -14,6 +14,7 @@ use crate::object_store::{
     MetadataObjects, Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ReadTarget,
     WriteCondition,
 };
+use crate::resources::Retained;
 use crate::storage::analytics::file_write::Registry;
 use crate::write::{publication_tests, tests};
 
@@ -23,7 +24,7 @@ fn request(snapshot: Arc<DirectorySnapshot>, keys: Vec<crate::index::EncodedKey>
         keys,
         output_bytes: 1 << 20,
         deadline: Instant::now() + Duration::from_secs(30),
-        lease: Arc::new(()),
+        lease: Retained::new(()),
     }
 }
 
@@ -283,7 +284,7 @@ async fn cancelled_pk_observer_retains_full_input_charge_and_close_drains() {
     let lease = Arc::new(());
     let weak = Arc::downgrade(&lease);
     let mut input = request(snapshot, keys);
-    input.lease = lease;
+    input.lease = Retained::from_arc(lease);
     let observer = tokio::spawn(async move { source.lookup_batch(input).await });
     entered.acquire().await.unwrap().forget();
     assert_eq!(service.resources.used("PK encoded input"), expected_bytes);

@@ -305,7 +305,7 @@ fn shared_shards_retain_one_metadata_charge_until_last_view_releases() {
             "zonemap metadata",
         )
     };
-    let charged = Arc::new(shard.retain(Arc::new(reserve().unwrap())));
+    let charged = Arc::new(shard.retain(Retained::new(reserve().unwrap())));
     assert_eq!(ledger.used("file metadata"), bytes);
     assert!(reserve().is_err());
     let old_view = charged.clone();

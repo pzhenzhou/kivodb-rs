@@ -13,6 +13,7 @@ use crate::checkpoint::build::{Directory, Input};
 use crate::checkpoint::compaction::Readers;
 use crate::common::config::AnalyticsFormatLimits;
 use crate::domain::error::EngineError;
+use crate::resources::Retained;
 use crate::wal::{LogIdentity, SchemaDefinition};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -66,7 +67,7 @@ async fn analytics_compaction_f7_purge_does_not_combine_across_protected_gap() {
         snapshot,
         &config.compaction,
         Instant::now() + Duration::from_secs(10),
-        Arc::new(()),
+        Retained::new(()),
     )
     .await
     .unwrap();

@@ -16,6 +16,7 @@ use crate::checkpoint::compaction::sim::{self, FileShape, Mirror, RealFile, Spli
 use crate::checkpoint::compaction::{CompactionRequest, Cursor, Readers};
 use crate::domain::error::EngineError;
 use crate::index::base::{DescriptorRequest, DescriptorSource, DescriptorStream};
+use crate::resources::Retained;
 
 /// Reads the file directory of each requested snapshot, so that repeated
 /// compaction checks see the current files.
@@ -85,7 +86,7 @@ async fn live_keys(table: &WriteTable, reader: &Reader<Memory>) -> Vec<u64> {
                 schema: view.schema().clone(),
                 output_bytes: 4 << 20,
                 deadline: Instant::now() + Duration::from_secs(30),
-                lease: Arc::new(()),
+                lease: Retained::new(()),
             },
         )
         .await

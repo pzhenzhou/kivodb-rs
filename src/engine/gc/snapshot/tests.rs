@@ -310,7 +310,7 @@ impl Fixture {
                     .unwrap(),
             },
             GcPersistenceConfig::default(),
-            Arc::new(()),
+            Retained::new(()),
         )
         .unwrap()
     }
@@ -415,7 +415,7 @@ async fn entries(
                         decoded_bytes,
                         deadline: deadline(),
                         cancellation: ReadCancellation::default(),
-                        lease: Arc::new(()),
+                        lease: Retained::new(()),
                     })
                     .await
                     .unwrap();
@@ -642,7 +642,7 @@ async fn gc_snapshot_reader_groups_packs_and_retains_decode_lease() {
             binding: recovered.work().binding().clone(),
             deadline: deadline(),
             cancellation: ReadCancellation::default(),
-            lease,
+            lease: Retained::from_arc(lease),
         })
         .await
         .unwrap();
@@ -748,7 +748,7 @@ async fn gc_snapshot_recovery_rejects_missing_or_corrupt_dependencies() {
                 decoded_bytes: reference.decoded_bytes(),
                 deadline: deadline(),
                 cancellation: ReadCancellation::default(),
-                lease: Arc::new(())
+                lease: Retained::new(())
             })
             .await
             .is_err()
@@ -795,7 +795,7 @@ async fn loaded_tree(tree: &Tree, reader: &reader::PageReader<Store>) -> (Vec<Le
                         binding: tree.binding().clone(),
                         deadline: deadline(),
                         cancellation: ReadCancellation::default(),
-                        lease: Arc::new(()),
+                        lease: Retained::new(()),
                     })
                     .await
                     .unwrap()

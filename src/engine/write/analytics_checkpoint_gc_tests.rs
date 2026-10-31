@@ -15,6 +15,7 @@ use crate::domain::error::EngineError;
 use crate::gc::snapshot::recovery::Recovery;
 use crate::gc::{GraphRequest, GraphSource, owner};
 use crate::object_store::{ObjectError, ObjectIdentity, ReadTarget};
+use crate::resources::Retained;
 use crate::storage::analytics::file_write::FileWriter;
 
 struct CachedGraph;
@@ -125,7 +126,7 @@ async fn analytics_checkpoint_s3_compaction_gc_unknown_restart_and_reader_releas
         "gc-compaction".into(),
         AnalyticsFormatLimits::correctness_profile(),
         config.gc.persistence.clone(),
-        Arc::new(()),
+        Retained::new(()),
     )
     .unwrap();
     let current = recovery
@@ -199,7 +200,7 @@ async fn analytics_checkpoint_s3_compaction_gc_unknown_restart_and_reader_releas
         writer.clone(),
         "gc-compaction".into(),
         config.gc.persistence.clone(),
-        Arc::new(()),
+        Retained::new(()),
     )
     .unwrap();
     let current = recovery
@@ -241,7 +242,7 @@ async fn analytics_checkpoint_s3_compaction_gc_unknown_restart_and_reader_releas
         writer.clone(),
         "gc-compaction".into(),
         config.gc.persistence.clone(),
-        Arc::new(()),
+        Retained::new(()),
     )
     .unwrap();
     let current = recovery

@@ -11,7 +11,6 @@ use tokio::time::Instant;
 use super::fixtures::{self, FilesFixture, RecoveryFixture};
 use super::reader::Reader;
 use crate::api::{CheckpointPhase, QueryableTracker, ServiceLifecycle, Writer};
-use crate::authority;
 use crate::catalog::persistence::Limits;
 use crate::checkpoint::compaction::Readers;
 use crate::directory::ExactLocation;
@@ -19,12 +18,14 @@ use crate::directory::bbtree::local;
 use crate::domain::error::EngineError;
 use crate::index::base::{DirectorySnapshot, PkRequest};
 use crate::object_store::{Object, ObjectBytes, ObjectIdentity};
+use crate::resources::Retained;
 use crate::storage::analytics::{
     ByteRange, Coverage, ObjectKind, ObjectRef, PackRef, PageRef, SubtreeSummary, zonemap,
 };
 use crate::write::publication_tests::Memory;
 use crate::write::recovery::{RecoveryRequest, RecoveryRoots, RecoverySource};
 use crate::write::{WriteTable, publication_tests, tests};
+use crate::{authority, lifecycle};
 
 fn page(value: &serde_json::Value) -> Option<Arc<PageRef>> {
     if value.is_null() {
@@ -149,7 +150,7 @@ fn request(snapshot: Arc<DirectorySnapshot>) -> PkRequest {
         keys,
         output_bytes: 1 << 20,
         deadline: Instant::now() + Duration::from_secs(30),
-        lease: Arc::new(()),
+        lease: Retained::new(()),
     }
 }
 
@@ -307,7 +308,7 @@ async fn compaction_fixed_c_crash_recovers_relocations_and_confirms_coverage() {
     let checkpoint = head.current.checkpoint;
     let table = WriteTable::prepared(definition, service.clone());
     table.bind_base(&head).unwrap();
-    table.bind_remote(objects.clone(), limits, head);
+    table.bind_remote(objects.clone(), lifecycle::remote_bounds(&limits), head);
     table
         .recover_analytics(&RemoteRoots(reader.clone()))
         .await

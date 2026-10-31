@@ -145,7 +145,7 @@ async fn cold_file_metadata_has_two_dependencies_and_bounded_waves() {
                 layout,
                 caps: caps(),
                 budget: 256 << 20,
-                retention: Arc::new(()),
+                retention: Retained::new(()),
             },
         )
         .await

@@ -74,6 +74,7 @@ pub struct HealthSnapshot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CheckpointPhase {
     /// Candidate inspection has not authorized a build.
     Checking,
@@ -85,6 +86,11 @@ pub enum CheckpointPhase {
     Publish,
     Resolve,
     Install,
+    /// A cleanup task removes the local directory of the round.
+    Cleaning,
+    /// A cleanup failed, or a failed build left its directory. The directory
+    /// keeps its reservation until a later cleanup succeeds.
+    CleanupDebt,
 }
 
 /// Original decision and digest; the result never substitutes today's C.

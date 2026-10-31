@@ -9,6 +9,7 @@ use crate::common::identity;
 use crate::domain::error::EngineError;
 use crate::gc::control::{ConfirmedRoot, Publication};
 use crate::object_store::ObjectKey;
+use crate::resources::Retained;
 use crate::storage::analytics::ObjectRef;
 use crate::storage::analytics::file_write::{
     ArtifactBytes, DataObjects, EncodedArtifact, EncodedFile, FileTicket, FileWriter,
@@ -28,7 +29,7 @@ pub(super) struct SnapshotPublication<S: DataObjects> {
     uploaded: Option<Arc<ObjectRef>>,
     publication: Option<Publication<S>>,
     pub confirmed: Option<Recovered>,
-    lease: Arc<dyn Send + Sync>,
+    lease: Retained,
 }
 
 impl<S: DataObjects> SnapshotPublication<S> {
@@ -38,7 +39,7 @@ impl<S: DataObjects> SnapshotPublication<S> {
         parent: Option<&ConfirmedRoot>,
         snapshot: format::Snapshot,
         config: GcPersistenceConfig,
-        lease: Arc<dyn Send + Sync>,
+        lease: Retained,
     ) -> Result<Self, EngineError> {
         let metadata = writer.reserve_artifact_metadata(config.snapshot_decoded_bytes)?;
         Ok(Self {
@@ -57,9 +58,9 @@ impl<S: DataObjects> SnapshotPublication<S> {
             uploaded: None,
             publication: None,
             confirmed: None,
-            lease: Arc::new(HeldMetadata {
+            lease: Retained::new(HeldMetadata {
                 _caller: lease,
-                _allocation: metadata,
+                _allocation: Retained::from_arc(metadata),
             }),
         })
     }
@@ -126,7 +127,7 @@ impl<S: DataObjects> SnapshotPublication<S> {
             graph_job: self.snapshot.graph_job_tree()?,
             sweep: self.snapshot.sweep_tree()?,
             snapshot: self.snapshot.clone(),
-            _lease: allocation,
+            _lease: Retained::from_arc(allocation),
         };
         self.confirmed = Some(recovered.clone());
         Ok(recovered)
@@ -163,6 +164,6 @@ impl<S: DataObjects> SnapshotPublication<S> {
 }
 
 struct HeldMetadata {
-    _caller: Arc<dyn Send + Sync>,
-    _allocation: Arc<dyn Send + Sync>,
+    _caller: Retained,
+    _allocation: Retained,
 }

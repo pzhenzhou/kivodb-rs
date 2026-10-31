@@ -2,11 +2,11 @@
 use std::path::PathBuf;
 
 use super::*;
-use crate::api::CheckpointPhase;
 use crate::common::config::MaintenanceLimits;
 use crate::domain::error::EngineError;
 use crate::index::exact_source::ExactPkSource;
 use crate::index::pk_files::{Binding, PkFiles};
+use crate::resources::Retained;
 use crate::storage::analytics::file_write::{FileWriter, Registry};
 
 impl WriteTable {
@@ -168,7 +168,7 @@ impl WriteTable {
             .checkpoint
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if state.analytics_backend.available() || state.phase != CheckpointPhase::Idle {
+        if state.analytics_backend.available() || !state.idle() {
             return Err(EngineError::Conflict {
                 reason: "checkpoint dependencies already bound or active".into(),
             });
@@ -271,11 +271,7 @@ impl WriteTable {
                     operation: "analytics compaction writer",
                 });
             }
-            if state.phase != CheckpointPhase::Idle
-                || state.active
-                || state.cleaning
-                || state.pending.is_some()
-            {
+            if !state.idle() || state.pending.is_some() {
                 return Err(EngineError::Conflict {
                     reason: "compaction dependencies active".into(),
                 });
@@ -291,7 +287,7 @@ impl WriteTable {
         check_available(&self.inner, &gate)?;
         let work = super::compaction::work(&self.inner)?;
         let mut state = work.lock().map_err(|_| super::failed())?;
-        if state.phase != CheckpointPhase::Idle || state.active || state.bundle.is_some() {
+        if state.busy() {
             return Err(EngineError::Conflict {
                 reason: "compaction dependencies active".into(),
             });
@@ -306,20 +302,20 @@ impl WriteTable {
 }
 
 impl WriteTable {
-    pub(crate) fn reserve_compaction_workspace(&self) -> Result<Arc<dyn Send + Sync>, EngineError> {
+    pub(crate) fn reserve_compaction_workspace(&self) -> Result<Retained, EngineError> {
         let config = &self.inner.service.config.compaction;
         if !config.enabled {
             // Runtime activation has no startup pool. Charge the workspace to
             // the same remaining maintenance budget as catalog and retry state.
             return super::compaction::accounting(&self.inner)?
                 .reserve(config.memory_bytes)
-                .map(|lease| lease as Arc<dyn Send + Sync>);
+                .map(Retained::from_arc);
         }
         self.inner
             .service
             .compaction_workspace
             .try_borrow(config.memory_bytes)
-            .map(|loan| Arc::new(loan) as Arc<dyn Send + Sync>)
+            .map(Retained::new)
     }
 }
 

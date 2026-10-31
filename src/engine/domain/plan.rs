@@ -3,17 +3,14 @@ use std::sync::Arc;
 
 use super::layout::FileKey;
 use super::layout::refs::FileState;
-
-/// Opaque ownership retained by immutable values. It exposes no ledger operations.
-pub(crate) trait RetainedResource: std::fmt::Debug + Send + Sync {}
-impl<T: std::fmt::Debug + Send + Sync> RetainedResource for T {}
+use crate::resources::Retained;
 
 #[derive(Debug)]
 pub(crate) struct Entry {
     pub key: FileKey,
     pub state: FileState,
     pub charge: u64,
-    pub(crate) _lease: Option<Arc<dyn RetainedResource>>,
+    pub(crate) _lease: Option<Retained>,
 }
 impl PartialEq for Entry {
     fn eq(&self, other: &Self) -> bool {

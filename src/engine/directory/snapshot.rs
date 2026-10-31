@@ -5,6 +5,7 @@ use crate::common::identity::LogIdentity;
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
 use crate::format::{HistoryFormat, ObjectRef, PageRef};
+use crate::resources::Retained;
 /// Directory roots are one capture. No consumer can substitute a newer root.
 #[derive(Clone)]
 pub struct DirectorySnapshot {
@@ -19,7 +20,7 @@ pub struct DirectorySnapshot {
     pub revisions: Option<Arc<PageRef>>,
     pub format: Arc<HistoryFormat>,
     /// The snapshot retains its root-reference allocation charge.
-    pub lease: Option<Arc<dyn Send + Sync>>,
+    pub lease: Option<Retained>,
 }
 impl DirectorySnapshot {
     pub fn validate(&self, schema: &TableDef) -> Result<(), EngineError> {

@@ -8,7 +8,7 @@ use tokio::time::Instant;
 use super::*;
 use crate::common::config::TreeBuildConfig;
 use crate::domain::error::EngineError;
-use crate::resources::{Claim, Ledger};
+use crate::resources::{Claim, Ledger, Retained};
 use crate::storage::analytics::file_write::Registry;
 use crate::storage::analytics::read::ReadCancellation;
 use crate::storage::analytics::{FormatError, PageRef, PageSchema, ReferenceBound};
@@ -24,7 +24,7 @@ pub struct PageRequest {
     pub decoded_bytes: u64,
     pub deadline: Instant,
     pub cancellation: ReadCancellation,
-    pub lease: Arc<dyn Send + Sync>,
+    pub lease: Retained,
 }
 pub trait PageSource: Send + Sync {
     fn load(&self, request: PageRequest) -> BoxFuture<'_, Result<Vec<VerifiedPage>, EngineError>>;
@@ -153,11 +153,11 @@ impl Scheduler {
         Ok(())
     }
 
-    async fn workspace(&self) -> Result<Arc<dyn Send + Sync>, ScheduleError> {
+    async fn workspace(&self) -> Result<Retained, ScheduleError> {
         let config = &self.config;
         Ok(match &self.workspace {
-            Some(pool) => Arc::new(pool.borrow(config.workspace_bytes).await?),
-            None => Arc::new(self.ledger.reserve(
+            Some(pool) => Retained::new(pool.borrow(config.workspace_bytes).await?),
+            None => Retained::new(self.ledger.reserve(
                 &mut self.ledger.lock(),
                 vec![Claim::global(
                     "Q workspace",
@@ -391,7 +391,7 @@ impl Scheduler {
         needed: Vec<Arc<PageRef>>,
         pages: &mut PageSet,
         decoded: &mut u64,
-        lease: Arc<dyn Send + Sync>,
+        lease: Retained,
         deadline: Instant,
         cancellation: &ReadCancellation,
     ) -> Result<(), ScheduleError> {

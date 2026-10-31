@@ -11,6 +11,7 @@ use crate::common::identity;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::gc::control::GcRevision;
+use crate::resources::Retained;
 use crate::storage::analytics::file_write::{DataObjects, FileWriter};
 
 /// Owns one startup fence and its original publication across cancellation.
@@ -26,7 +27,7 @@ pub struct Recovery<S: DataObjects> {
     database: String,
     fence: String,
     config: GcPersistenceConfig,
-    lease: Arc<dyn Send + Sync>,
+    lease: Retained,
     loading: Option<JoinHandle<Result<Recovered, EngineError>>>,
     loaded: Option<Recovered>,
     pending: Option<SnapshotPublication<S>>,
@@ -47,7 +48,7 @@ impl<S: DataObjects> Recovery<S> {
         writer: Arc<FileWriter<S>>,
         database: String,
         config: GcPersistenceConfig,
-        lease: Arc<dyn Send + Sync>,
+        lease: Retained,
     ) -> Result<Self, EngineError> {
         config
             .validate()
@@ -85,7 +86,7 @@ impl<S: DataObjects> Recovery<S> {
         database: String,
         limits: AnalyticsFormatLimits,
         config: GcPersistenceConfig,
-        lease: Arc<dyn Send + Sync>,
+        lease: Retained,
     ) -> Result<Self, EngineError> {
         let mut owner = Self::new(objects, writer, database, config, lease)?;
         let snapshot = format::Snapshot::new(
@@ -150,7 +151,7 @@ impl<S: DataObjects> Recovery<S> {
                 Some(recovered.current()),
                 snapshot,
                 self.config.clone(),
-                retained,
+                Retained::from_arc(retained),
             )?);
             self.loaded = None;
         }
@@ -202,5 +203,5 @@ impl<S: DataObjects> Recovery<S> {
 
 struct RecoveryDependencies {
     _parent: Recovered,
-    _caller: Arc<dyn Send + Sync>,
+    _caller: Retained,
 }

@@ -5,7 +5,6 @@ use std::sync::Arc;
 use tokio::task;
 
 use super::{FreezeState, Frozen, Proposal, Ready, Relocation, RetirementCandidates, charge};
-use crate::catalog::{CatalogError, persistence};
 use crate::checkpoint::analytics::{format_error, schedule_error};
 use crate::checkpoint::compaction::catalog::FileChange;
 use crate::checkpoint::compaction::fanout::Bounds;
@@ -19,6 +18,8 @@ use crate::format::records::{OriginalResult, RevisionRecord};
 use crate::index::KeyCodec;
 use crate::index::base::{DeletionRequest, DirectorySnapshot};
 use crate::object_store::ObjectIdentity;
+use crate::object_store::control::{self, ControlError};
+use crate::resources::Retained;
 use crate::storage::analytics::file_write::DataObjects;
 use crate::storage::analytics::{
     Coverage, DataFileRef, DirectoryKind, FileState, ObjectKind, ObjectRef, PageRef, SelectionMode,
@@ -87,7 +88,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                     self.deletions.as_ref(),
                     &self.table()?.compaction_config(),
                     deadline,
-                    commit_lease.clone().expect("commit lease"),
+                    Retained::from_arc(commit_lease.clone().expect("commit lease")),
                     state.page_work.clone().expect("compaction page allowance"),
                 )
                 .await?,
@@ -426,9 +427,9 @@ impl<S: DataObjects + 'static> Ready<S> {
                             deadline: state
                                 .deadline
                                 .ok_or_else(|| corrupt("missing publication deadline"))?,
-                            lease: self.writer.reserve_artifact_metadata(
+                            lease: Retained::from_arc(self.writer.reserve_artifact_metadata(
                                 format.limits().selection_page.decoded,
-                            )?,
+                            )?),
                         })
                         .await?
                 };
@@ -716,8 +717,8 @@ impl<S: DataObjects + 'static> Ready<S> {
             operation_count: operations_count,
             limits: format.limits(),
         };
-        let bytes = persistence::encode(&manifest, manifest_limit).map_err(|e| match e {
-            CatalogError::ResourceExhausted => crate::checkpoint::capacity(
+        let bytes = control::encode(&manifest, manifest_limit).map_err(|e| match e {
+            ControlError::ResourceExhausted => crate::checkpoint::capacity(
                 "analytics manifest",
                 manifest_limit as u64 + 1,
                 manifest_limit as u64,
@@ -767,7 +768,9 @@ impl<S: DataObjects + 'static> Ready<S> {
                 operations,
                 revisions,
                 format,
-                lease: Some(self.writer.reserve_artifact_metadata(root_bytes)?),
+                lease: Some(Retained::from_arc(
+                    self.writer.reserve_artifact_metadata(root_bytes)?,
+                )),
             },
             bytes: self.output.hold_bytes(bytes)?,
         })

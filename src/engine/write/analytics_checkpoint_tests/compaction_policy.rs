@@ -9,7 +9,7 @@ use crate::checkpoint::compaction::{
     CompactionRequest, Cursor, Readers, UnavailableCompactionSource,
 };
 use crate::domain::error::EngineError;
-use crate::resources::Claim;
+use crate::resources::{Claim, Retained};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
@@ -250,7 +250,7 @@ async fn analytics_compaction_full_delete_requires_exact_eof() {
         schema: old.schema().clone(),
         output_bytes: 4 << 20,
         deadline: Instant::now() + Duration::from_secs(30),
-        lease: Arc::new(()),
+        lease: Retained::new(()),
     };
     let mut bad = Cursor::open(&BadEndSource, request).await.unwrap();
     assert!(matches!(
@@ -334,7 +334,7 @@ async fn analytics_compaction_rejects_repeated_ordinal_across_batches() {
             schema: view.schema().clone(),
             output_bytes: 4 << 20,
             deadline: Instant::now() + Duration::from_secs(30),
-            lease: Arc::new(()),
+            lease: Retained::new(()),
         },
     )
     .await
@@ -501,7 +501,7 @@ async fn analytics_compaction_f1_full_disjoint_files_are_not_candidates() {
         snapshot,
         &config.compaction,
         Instant::now() + Duration::from_secs(10),
-        Arc::new(()),
+        Retained::new(()),
     )
     .await
     .unwrap();
@@ -535,7 +535,7 @@ async fn analytics_compaction_catalog_load_and_delta_match_directory_and_fail_at
         snapshot.clone(),
         &config.compaction,
         deadline,
-        Arc::new(()),
+        Retained::new(()),
         None,
     )
     .await
@@ -560,7 +560,7 @@ async fn analytics_compaction_catalog_load_and_delta_match_directory_and_fail_at
                 snapshot.clone(),
                 &config.compaction,
                 deadline,
-                Arc::new(()),
+                Retained::new(()),
                 None
             )
             .await,
@@ -576,7 +576,7 @@ async fn analytics_compaction_catalog_load_and_delta_match_directory_and_fail_at
             snapshot.clone(),
             &tiny,
             deadline,
-            Arc::new(()),
+            Retained::new(()),
             None
         )
         .await,
@@ -590,7 +590,7 @@ async fn analytics_compaction_catalog_load_and_delta_match_directory_and_fail_at
             snapshot.clone(),
             &config.compaction,
             Instant::now() - Duration::from_secs(1),
-            Arc::new(()),
+            Retained::new(()),
             None
         )
         .await,

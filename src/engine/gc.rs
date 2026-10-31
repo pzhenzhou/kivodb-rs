@@ -21,7 +21,10 @@ use std::sync::{Arc, Mutex};
 use futures_util::future::BoxFuture;
 
 use crate::domain::error::EngineError;
+use crate::domain::failure;
+use crate::object_store::control::ControlError;
 use crate::object_store::{MaintenanceObjects, ObjectIdentity};
+use crate::resources::Retained;
 
 /// The source authenticates outgoing references of exactly one immutable
 /// object. A data object may have no children; unavailable readers return an
@@ -31,7 +34,7 @@ pub struct GraphRequest {
     pub max_children: usize,
     pub output_bytes: u64,
     pub deadline: tokio::time::Instant,
-    pub lease: Arc<dyn Send + Sync>,
+    pub lease: Retained,
 }
 pub trait GraphSource: Send + Sync {
     fn available(&self) -> bool {
@@ -75,7 +78,7 @@ impl Client {
         objects: Arc<dyn MaintenanceObjects>,
         graph: Arc<dyn GraphSource>,
         _config: crate::common::config::GcConfig,
-        _lease: Arc<dyn Send + Sync>,
+        _lease: Retained,
     ) -> Result<GcReport, EngineError> {
         if !graph.available() {
             return Err(EngineError::Unsupported {
@@ -107,3 +110,11 @@ impl Client {
 }
 
 pub(crate) use crate::protection::{Registry, output, retirement};
+
+/// Map a GC control-object codec outcome. `resource` names the bounded bytes.
+pub(crate) fn metadata_error(resource: &'static str, error: ControlError) -> EngineError {
+    match error {
+        ControlError::ResourceExhausted => EngineError::ResourceExhausted { resource },
+        error => failure::corrupt(error),
+    }
+}

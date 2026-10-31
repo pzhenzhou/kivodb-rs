@@ -8,6 +8,7 @@ use arrow_array::BooleanArray;
 use super::{Directory, Layout};
 use crate::format::page::FileKey;
 use crate::format::{FileState, FormatError, ObjectRef, SelectionRoot};
+use crate::resources::Retained;
 
 pub struct Snapshot {
     pub index: Arc<ObjectRef>,
@@ -15,7 +16,7 @@ pub struct Snapshot {
     pub directory: Directory,
     pub layout: Layout,
     pub roots: BTreeMap<String, Arc<SelectionRoot>>,
-    pub retention: Arc<dyn Send + Sync>,
+    pub retention: Retained,
 }
 impl Snapshot {
     /// Missing exact-directory coverage requires reading the file's PK columns.

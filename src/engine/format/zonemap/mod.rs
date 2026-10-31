@@ -12,6 +12,7 @@ use bytes::Bytes;
 use super::page::{arrays, values};
 use super::{DataFileRef, FormatError, ObjectRef, SelectionMode, SelectionRoot, schema};
 use crate::common::config::ArtifactCaps;
+use crate::resources::Retained;
 
 pub(crate) mod codec;
 pub(crate) mod graph;
@@ -114,12 +115,12 @@ pub struct Shard {
     batch: RecordBatch,
     // The persistent owner installs a charge before sharing this shard. Cloning
     // its Arc retains that one charge across manifest generations.
-    retention: Option<Arc<dyn Send + Sync>>,
+    retention: Option<Retained>,
 }
 impl Shard {
     /// Borrow the columnar representation; the shard owns its buffers.
     /// Attach the owner's metadata reservation before sharing the shard.
-    pub fn retain(mut self, reservation: Arc<dyn Send + Sync>) -> Self {
+    pub fn retain(mut self, reservation: Retained) -> Self {
         self.retention = Some(reservation);
         self
     }

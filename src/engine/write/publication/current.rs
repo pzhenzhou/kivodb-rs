@@ -4,15 +4,16 @@ use std::sync::atomic::Ordering;
 
 use tokio::time::Instant;
 
+use super::super::checkpointing::Step;
 use super::super::compaction;
 use super::install::{remote_error, unpause};
 use super::{FenceAttempt, Pending, Remote, block, error, install, phase, unknown};
 use crate::api::CheckpointPhase;
 use crate::authority::{Current, Head};
-use crate::catalog::persistence as io;
+use crate::common::config::CURRENT_POINTER_BYTES;
 use crate::common::identity::RevisionToken;
 use crate::domain::error::{EngineError, RemotePhase, RetryClass};
-use crate::object_store::{ObjectError, ObjectKey, ReadTarget, WriteCondition};
+use crate::object_store::{ObjectError, ObjectKey, ReadTarget, WriteCondition, control};
 use crate::write::Table;
 use crate::{checkpoint, common};
 
@@ -24,8 +25,7 @@ pub(super) async fn resolve(
     deadline: Instant,
     attempts: usize,
 ) -> Result<RevisionToken, EngineError> {
-    let mut limits = remote.limits.clone();
-    limits.objects.resolution_attempts = 1;
+    let bounds = remote.bounds.single_attempt();
     let key = crate::authority::current_key(&pending.current.history).map_err(error)?;
     for _ in 0..attempts {
         if Instant::now() >= deadline {
@@ -62,12 +62,12 @@ pub(super) async fn resolve(
             drop(discarded);
             return Err(error);
         }
-        let outcome = io::put(
+        let outcome = control::put(
             remote,
             key.clone(),
             pending.bytes.clone(),
             WriteCondition::IfVersion(pending.original.version.clone()),
-            &limits,
+            &bounds,
             deadline,
         )
         .await;
@@ -97,7 +97,7 @@ pub(super) async fn resolve(
                     compaction::record_commit(table, true)?;
                 }
                 uncertain = true;
-                phase(table, CheckpointPhase::Resolve);
+                phase(table, Step::Resolve);
                 block(table, unknown(table, &pending.id));
             }
             Err(e @ ObjectError::Unclassified { writing: true, .. }) => {
@@ -123,11 +123,11 @@ pub(super) async fn resolve(
             }
             Err(_) => {}
         }
-        if let Ok(object) = io::read(
+        if let Ok(object) = control::read(
             remote,
             ReadTarget::Latest(key.clone()),
-            64 << 10,
-            &limits,
+            CURRENT_POINTER_BYTES,
+            &bounds,
             deadline,
         )
         .await
@@ -169,7 +169,7 @@ pub(super) async fn resolve(
     }
     let e = unknown(table, &pending.id);
     block(table, e.clone());
-    phase(table, CheckpointPhase::Resolve);
+    phase(table, Step::Resolve);
     Err(e)
 }
 pub(super) async fn fenced(
@@ -179,8 +179,7 @@ pub(super) async fn fenced(
 ) -> Result<RevisionToken, EngineError> {
     super::install::hook(table, CheckpointPhase::Resolve).await;
     let deadline = Instant::now() + table.service.config.checkpoint.retry_round_timeout;
-    let mut limits = remote.limits.clone();
-    limits.objects.resolution_attempts = 1;
+    let bounds = remote.bounds.single_attempt();
     let key = crate::authority::current_key(&pending.current.history).map_err(error)?;
     for _ in 0..table.service.config.checkpoint.retry_attempts {
         if Instant::now() >= deadline {
@@ -193,18 +192,18 @@ pub(super) async fn fenced(
             .unwrap_or_else(|e| e.into_inner())
             .attempts += 1;
         // Non-fenced resolution is first, and uses the same round as the fence.
-        let observed = match io::read(
+        let observed = match control::read(
             remote,
             ReadTarget::Latest(key.clone()),
-            64 << 10,
-            &limits,
+            CURRENT_POINTER_BYTES,
+            &bounds,
             deadline,
         )
         .await
         {
             Ok(o) => o,
             Err(e) => {
-                let e = remote_error(e);
+                let e = EngineError::Object(e);
                 if !matches!(e.retry_class(), RetryClass::Transient) {
                     block(table, e.clone());
                     return Err(e);
@@ -212,8 +211,8 @@ pub(super) async fn fenced(
                 continue;
             }
         };
-        let current: Current =
-            io::decode(observed.bytes.as_slice(), 64 << 10).map_err(remote_error)?;
+        let current: Current = control::decode(observed.bytes.as_slice(), CURRENT_POINTER_BYTES)
+            .map_err(remote_error)?;
         if current.fence.is_empty() {
             return Err(checkpoint::corrupt("empty CURRENT fence"));
         }
@@ -269,7 +268,8 @@ pub(super) async fn fenced(
                 let mut current = current;
                 current.fence = common::identity::fresh_id();
                 let attempt = FenceAttempt {
-                    bytes: io::encode(&current, 64 << 10).map_err(remote_error)?,
+                    bytes: control::encode(&current, CURRENT_POINTER_BYTES)
+                        .map_err(remote_error)?,
                     current,
                     version: observed.identity.version,
                 };
@@ -278,12 +278,12 @@ pub(super) async fn fenced(
                 attempt
             }
         };
-        match io::put(
+        match control::put(
             remote,
             key.clone(),
             attempt.bytes.clone(),
             WriteCondition::IfVersion(attempt.version.clone()),
-            &limits,
+            &bounds,
             deadline,
         )
         .await
@@ -323,6 +323,7 @@ pub(super) fn remember_current_error(
         .checkpoint
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .outcome
         .last_remote_error = Some(EngineError::RemotePublication {
         identity: Arc::new(pending.current.history.clone()),
         publication_id: pending.id.clone(),

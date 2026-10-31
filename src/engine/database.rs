@@ -18,6 +18,13 @@ mod gc_startup;
 #[path = "database/gc_tests.rs"]
 mod gc_tests;
 
+/// Whether startup creates new local and remote authority or fences existing authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Startup {
+    Initialize,
+    Open,
+}
+
 pub struct Database<O: MetadataObjects> {
     inner: Arc<Inner<O>>,
 }
@@ -55,9 +62,8 @@ impl<O: MetadataObjects> Database<O> {
             objects,
             config,
             database_id,
-            true,
+            Startup::Initialize,
             source,
-            true,
             Some(gc_startup::start::<O>),
         )
         .await
@@ -74,9 +80,8 @@ impl<O: MetadataObjects> Database<O> {
             objects,
             config,
             database_id,
-            true,
+            Startup::Initialize,
             Arc::new(crate::write::recovery::UnavailableRecoverySource),
-            true,
             None,
         )
         .await
@@ -93,9 +98,8 @@ impl<O: MetadataObjects> Database<O> {
             objects,
             config,
             database_id,
-            false,
+            Startup::Open,
             Arc::new(crate::write::recovery::UnavailableRecoverySource),
-            true,
             None,
         )
         .await
@@ -119,9 +123,8 @@ impl<O: MetadataObjects> Database<O> {
             objects,
             config,
             database_id,
-            false,
+            Startup::Open,
             source,
-            true,
             Some(gc_startup::start::<O>),
         )
         .await
@@ -131,9 +134,8 @@ impl<O: MetadataObjects> Database<O> {
         objects: Arc<O>,
         config: KivoConfig,
         database_id: String,
-        initialize: bool,
+        startup: Startup,
         recovery: Arc<dyn crate::write::recovery::RecoverySource>,
-        require_analytics: bool,
         gc_start: Option<gc_startup::Start<O>>,
     ) -> Result<Self, CatalogError> {
         config
@@ -151,16 +153,8 @@ impl<O: MetadataObjects> Database<O> {
         }
         let (reply, wait) = oneshot::channel();
         tokio::spawn(async move {
-            let result = Self::boot(
-                objects,
-                config,
-                database_id,
-                initialize,
-                recovery,
-                require_analytics,
-                gc_start,
-            )
-            .await;
+            let result =
+                Self::boot(objects, config, database_id, startup, recovery, gc_start).await;
             // Startup is service-owned. If its observer disappeared, join an
             // orderly close rather than dropping the newly opened resources.
             if let Err(Ok(database)) = reply.send(result) {
@@ -176,9 +170,8 @@ impl<O: MetadataObjects> Database<O> {
         objects: Arc<O>,
         config: KivoConfig,
         database_id: String,
-        initialize: bool,
+        startup: Startup,
         recovery: Arc<dyn crate::write::recovery::RecoverySource>,
-        require_analytics: bool,
         gc_start: Option<gc_startup::Start<O>>,
     ) -> Result<Self, CatalogError> {
         let limits = Limits {
@@ -186,27 +179,21 @@ impl<O: MetadataObjects> Database<O> {
             objects: config.objects.clone(),
             schema: SchemaLimits::default(),
         };
-        let require_analytics = if initialize {
-            require_analytics
-        } else {
+        if startup == Startup::Open {
             crate::startup_format::check(
                 objects.as_ref(),
                 config.wal.dir.clone(),
                 database_id.clone(),
-                require_analytics,
                 &limits,
             )
-            .await?
-        };
+            .await?;
+        }
         let wal_config = config.wal.clone();
         let id = database_id.clone();
         let wal = Arc::new(
-            tokio::task::spawn_blocking(move || {
-                if initialize {
-                    WalStore::initialize(wal_config, id)
-                } else {
-                    WalStore::open(wal_config, id)
-                }
+            tokio::task::spawn_blocking(move || match startup {
+                Startup::Initialize => WalStore::initialize(wal_config, id),
+                Startup::Open => WalStore::open(wal_config, id),
             })
             .await
             .map_err(|e| CatalogError::Lifecycle(e.to_string()))?
@@ -214,20 +201,18 @@ impl<O: MetadataObjects> Database<O> {
         );
         let lifecycle = Arc::new(
             EngineLifecycle::new(objects.clone(), wal, &config, limits.clone())?
-                .with_recovery(recovery, require_analytics),
+                .with_recovery(recovery),
         );
         let mut gc = None;
         let result = async {
-            if initialize {
-                if require_analytics {
-                    crate::startup_format::initialize(
-                        objects.as_ref(),
-                        config.wal.dir.clone(),
-                        database_id.clone(),
-                        &limits,
-                    )
-                    .await?;
-                }
+            if startup == Startup::Initialize {
+                crate::startup_format::initialize(
+                    objects.as_ref(),
+                    config.wal.dir.clone(),
+                    database_id.clone(),
+                    &limits,
+                )
+                .await?;
                 persistence::initialize(objects.as_ref(), &database_id, &limits).await?;
             }
             let catalog =
@@ -236,11 +221,7 @@ impl<O: MetadataObjects> Database<O> {
                 let request = gc_startup::Request {
                     objects: objects.clone(),
                     database: database_id.clone(),
-                    mode: if initialize {
-                        gc_startup::Mode::Initialize
-                    } else {
-                        gc_startup::Mode::Open
-                    },
+                    startup,
                     config: config.clone(),
                     ledger: lifecycle.resources(),
                     protection: lifecycle.protection(),

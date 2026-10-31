@@ -25,6 +25,7 @@ use crate::index::base::{
 use crate::object_store::{
     Object, ObjectError, ObjectIdentity, ObjectVersion, ReadTarget, VerifiedBytes, digest,
 };
+use crate::resources::Retained;
 use crate::storage::VortexCodec;
 use crate::storage::analytics::{
     DirectoryKind, FileState, HistoryFormat, ObjectKind, ObjectRef, OriginalResult, PageRef,
@@ -530,7 +531,7 @@ impl<S: MetadataObjects> Reader<S> {
         &self,
         source: &crate::storage::analytics::zonemap::Snapshot,
         budget: u64,
-        retention: Arc<dyn Send + Sync>,
+        retention: Retained,
     ) -> Result<Arc<crate::storage::analytics::zonemap::Snapshot>, EngineError> {
         let (snapshot, metrics) = crate::storage::analytics::zonemap::load(
             self.objects.as_ref(),

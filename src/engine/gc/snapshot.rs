@@ -15,6 +15,7 @@ use crate::common::config::{AnalyticsFormatLimits, GcPersistenceConfig};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::gc::control::{self, ConfirmedRoot, GcRevision};
+use crate::resources::Retained;
 use crate::storage::analytics::DirectoryKind;
 use crate::storage::analytics::file_write::{DataObjects, FileWriter};
 use crate::storage::analytics::pack::{PackProposal, PackedCandidate};
@@ -31,7 +32,7 @@ pub struct Recovered {
     graph: Tree,
     graph_job: Tree,
     sweep: Tree,
-    _lease: Arc<dyn Send + Sync>,
+    _lease: Retained,
 }
 impl Recovered {
     pub fn current(&self) -> &ConfirmedRoot {
@@ -183,7 +184,7 @@ impl<S: DataObjects> Commit<S> {
         fence: String,
         candidates: Candidates,
         config: GcPersistenceConfig,
-        lease: Arc<dyn Send + Sync>,
+        lease: Retained,
     ) -> Result<Self, EngineError> {
         config
             .validate()
@@ -315,7 +316,7 @@ pub async fn recover<S: DataObjects>(
         graph,
         graph_job,
         sweep,
-        _lease: lease,
+        _lease: Retained::from_arc(lease),
     })
 }
 

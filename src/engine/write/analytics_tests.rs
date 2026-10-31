@@ -10,6 +10,7 @@ use crate::common::config::KivoConfig;
 use crate::domain::error::EngineError;
 use crate::format::page::FileKey;
 use crate::index::base::*;
+use crate::resources::Retained;
 use crate::storage::analytics::*;
 use crate::wal::{LogIdentity, WalStorage, WalStore};
 
@@ -474,7 +475,7 @@ async fn descriptor_fixture_retains_capture_and_batch_lease_and_skeleton_fails()
         max_files: 1,
         output_bytes: 4096,
         deadline: tokio::time::Instant::now() + Duration::from_secs(1),
-        lease: lease.clone(),
+        lease: Retained::from_arc(lease.clone()),
     };
     assert!(matches!(
         UnavailableDescriptorSource.open(request()).await,

@@ -7,6 +7,7 @@ use crate::api::{CheckpointPhase, QueryableTracker, ServiceLifecycle, Writer};
 use crate::checkpoint::compaction::Readers;
 use crate::domain::error::EngineError;
 use crate::object_store::ObjectError;
+use crate::resources::Retained;
 
 #[tokio::test]
 async fn analytics_compaction_bounds_dense_deletions_before_materializing_positions() {
@@ -73,7 +74,7 @@ async fn analytics_compaction_bounds_dense_deletions_before_materializing_positi
         reader.as_ref(),
         &limits,
         time::Instant::now() + Duration::from_secs(30),
-        Arc::new(()),
+        Retained::new(()),
         Arc::new(WorkLimit::new("test", u64::MAX)),
     )
     .await;

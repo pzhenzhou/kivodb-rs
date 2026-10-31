@@ -14,7 +14,7 @@ use crate::common::schema::TableDef;
 use crate::wal::{
     RecoveryBaseline, RecoveryReader, RevisionToken, SchemaDefinition, WalStorage, WalStore,
 };
-use crate::write::{WriteService, WriteTable};
+use crate::write::{RemoteBounds, WriteService, WriteTable};
 
 const PREPARED: u8 = 0;
 const ACTIVE: u8 = 1;
@@ -45,8 +45,16 @@ pub struct EngineLifecycle<O: MetadataObjects> {
     retirement: Arc<retirement::Owner>,
     closed: AtomicBool,
     recovery: Arc<dyn crate::write::recovery::RecoverySource>,
-    require_analytics: bool,
 }
+/// Checkpoint publication reuses the Catalog control-object bounds. This is
+/// the only place that derives them.
+pub(crate) fn remote_bounds(limits: &Limits) -> RemoteBounds {
+    RemoteBounds {
+        control: limits.control(),
+        operation_timeout: limits.catalog.operation_timeout,
+    }
+}
+
 impl<O: MetadataObjects> EngineLifecycle<O> {
     pub(crate) fn new(
         objects: Arc<O>,
@@ -72,17 +80,14 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
             tables,
             closed: AtomicBool::new(false),
             recovery: Arc::new(crate::write::recovery::UnavailableRecoverySource),
-            require_analytics: false,
         })
     }
 
     pub(crate) fn with_recovery(
         mut self,
         source: Arc<dyn crate::write::recovery::RecoverySource>,
-        require_analytics: bool,
     ) -> Self {
         self.recovery = source;
-        self.require_analytics = require_analytics;
         self
     }
 
@@ -209,7 +214,7 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
         definition: Arc<TableDef>,
         operation: String,
     ) -> Result<PreparedTable, CatalogError> {
-        if self.require_analytics && definition.history_format_control().is_none() {
+        if definition.history_format_control().is_none() {
             return Err(CatalogError::Unsupported(
                 "legacy table in analytics composition".into(),
             ));
@@ -231,10 +236,11 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                 .writer
                 .bind_base(&base)
                 .map_err(|error| CatalogError::Lifecycle(error.to_string()))?;
-            token
-                .runtime
-                .writer
-                .bind_remote(self.objects.clone(), self.limits.clone(), base);
+            token.runtime.writer.bind_remote(
+                self.objects.clone(),
+                remote_bounds(&self.limits),
+                base,
+            );
             Ok::<(), CatalogError>(())
         }
         .await;
@@ -250,10 +256,9 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
         definition: Arc<TableDef>,
         operation: String,
     ) -> Result<PreparedTable, CatalogError> {
-        if self.require_analytics
-            && crate::storage::analytics::HistoryFormat::from_definition(&definition)
-                .map_err(|e| CatalogError::Unsupported(e.to_string()))?
-                .is_none()
+        if crate::storage::analytics::HistoryFormat::from_definition(&definition)
+            .map_err(|e| CatalogError::Unsupported(e.to_string()))?
+            .is_none()
         {
             return Err(CatalogError::Unsupported(
                 "legacy table in analytics startup".into(),
@@ -268,10 +273,11 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                 .writer
                 .bind_base(&base)
                 .map_err(|error| CatalogError::Lifecycle(error.to_string()))?;
-            token
-                .runtime
-                .writer
-                .bind_remote(self.objects.clone(), self.limits.clone(), base);
+            token.runtime.writer.bind_remote(
+                self.objects.clone(),
+                remote_bounds(&self.limits),
+                base,
+            );
             let analytics = crate::storage::analytics::HistoryFormat::from_definition(&definition)
                 .map_err(|e| CatalogError::Unsupported(e.to_string()))?
                 .is_some();

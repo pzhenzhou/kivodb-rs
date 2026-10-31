@@ -8,18 +8,17 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::{OwnedSemaphorePermit, watch};
 
+use super::checkpointing::Step;
 use super::{ReadView, Table, WriteTable, checkpointing, compaction};
-use crate::api::CheckpointPhase;
 use crate::authority::{Current, Head};
-use crate::catalog::persistence::{self as io, Limits};
-use crate::catalog::{CatalogError, MetadataObjects};
 use crate::checkpoint::compaction::catalog::Catalog;
 use crate::common::identity::{LogIdentity, RevisionToken};
 use crate::common::metrics;
 use crate::domain::error::{EngineError, RemotePhase, RetryClass};
+use crate::object_store::control::{self, ControlBounds, ControlError};
 use crate::object_store::{
-    Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ObjectVersion, ReadTarget,
-    WriteCondition,
+    MetadataObjects, Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ObjectVersion,
+    ReadTarget, WriteCondition,
 };
 use crate::resources::WorkLimit;
 
@@ -48,9 +47,31 @@ impl<O: MetadataObjects> Objects for O {
         Box::pin(MetadataObjects::put(self, key, bytes, condition))
     }
 }
+/// Control-object bounds of checkpoint publication. Composition derives them
+/// once from configuration; publication code never reads Catalog limits.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RemoteBounds {
+    pub control: ControlBounds,
+    pub operation_timeout: std::time::Duration,
+}
+impl RemoteBounds {
+    /// Deadline of one remote operation that starts now.
+    pub fn deadline(&self) -> tokio::time::Instant {
+        tokio::time::Instant::now() + self.operation_timeout
+    }
+
+    /// The same bounds with one request per resolution round. The caller owns
+    /// the retry loop and its shared allowance.
+    pub fn single_attempt(&self) -> ControlBounds {
+        ControlBounds {
+            attempts: 1,
+            ..self.control
+        }
+    }
+}
 pub(super) struct Remote {
     objects: Arc<dyn Objects>,
-    pub(super) limits: Limits,
+    pub(super) bounds: RemoteBounds,
 }
 impl MetadataObjects for Remote {
     async fn read(&self, target: ReadTarget, limit: usize) -> Result<Object, ObjectError> {
@@ -122,7 +143,7 @@ impl WriteTable {
     pub(crate) fn bind_remote<O: MetadataObjects>(
         &self,
         objects: Arc<O>,
-        limits: Limits,
+        bounds: RemoteBounds,
         head: Head,
     ) {
         let mut checkpoint_state = self
@@ -130,7 +151,7 @@ impl WriteTable {
             .checkpoint
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        checkpoint_state.remote = Some(Arc::new(Remote { objects, limits }));
+        checkpoint_state.remote = Some(Arc::new(Remote { objects, bounds }));
         checkpoint_state.head = Some(head.clone());
         drop(checkpoint_state);
         let mut publication = self
@@ -177,20 +198,7 @@ impl WriteTable {
         if let Some(error) = &checkpoint_state.blocked {
             return Err(error.clone());
         }
-        if checkpoint_state.active
-            || checkpoint_state.pending.is_some()
-            || checkpoint_state.cleaning
-            || checkpoint_state.used
-        {
-            return Err(EngineError::ResourceExhausted {
-                resource: "checkpoint publication owner",
-            });
-        }
-        if checkpoint_state.phase != CheckpointPhase::LocalReady {
-            return Err(EngineError::InvalidInput {
-                reason: "checkpoint is not LocalReady".into(),
-            });
-        }
+        checkpoint_state.check_publishable()?;
         let remote = checkpoint_state
             .remote
             .clone()
@@ -198,13 +206,9 @@ impl WriteTable {
                 operation: "unbound checkpoint objects",
             })?;
         let head = checkpoint_state.head.clone().ok_or_else(super::failed)?;
-        let analytics = checkpoint_state
-            .analytics_bundle
-            .as_ref()
-            .map(|b| b.proposal.clone());
+        let analytics = checkpoint_state.bundle().map(|b| b.proposal.clone());
         let id = checkpoint_state
-            .analytics_bundle
-            .as_ref()
+            .bundle()
             .and_then(|b| b.report.publication.clone())
             .ok_or_else(super::failed)?;
         if checkpoint_state
@@ -212,22 +216,18 @@ impl WriteTable {
             .is_some_and(|d| tokio::time::Instant::now() >= d)
         {
             let e = EngineError::MaintenanceDeadline { phase: "upload" };
-            checkpoint_state.failure = Some(e.clone());
+            checkpoint_state.outcome.failure = Some(e.clone());
             return Err(e);
         }
-        checkpoint_state.active = true;
-        checkpoint_state.used = true;
+        checkpoint_state.begin_publication(&self.inner)?;
         checkpoint_state.cas_may_have_started = false;
-        checkpoint_state.started = Some(std::time::Instant::now());
         checkpoint_state.attempts = 0;
-        checkpoint_state.phase = CheckpointPhase::Upload;
-        checkpoint_state.failure = None;
+        checkpoint_state.outcome.failure = None;
         checkpoint_state.published = watch::channel(None).0;
         let ticket = PublicationTicket {
             publication_id: id.clone(),
             completion: checkpoint_state.published.subscribe(),
         };
-        self.inner.checkpoint_idle.send_replace(false);
         let table = self.inner.clone();
         self.inner
             .service
@@ -293,7 +293,7 @@ impl WriteTable {
             .ok_or_else(|| EngineError::Conflict {
                 reason: "no exact pending publication".into(),
             })?;
-        if checkpoint_state.active {
+        if checkpoint_state.active() {
             return Ok(PublicationTicket {
                 publication_id: id.into(),
                 completion: checkpoint_state.published.subscribe(),
@@ -305,15 +305,13 @@ impl WriteTable {
             return Err(e.clone());
         }
         let remote = checkpoint_state.remote.clone().ok_or_else(super::failed)?;
+        checkpoint_state.begin_resolution(&self.inner)?;
         checkpoint_state.attempts = 0;
-        checkpoint_state.active = true;
-        checkpoint_state.phase = CheckpointPhase::Resolve;
         checkpoint_state.published = watch::channel(None).0;
         let ticket = PublicationTicket {
             publication_id: id.into(),
             completion: checkpoint_state.published.subscribe(),
         };
-        self.inner.checkpoint_idle.send_replace(false);
         let table = self.inner.clone();
         self.inner
             .service
@@ -337,12 +335,13 @@ impl WriteTable {
         Ok(ticket)
     }
 }
-fn phase(table: &Table, phase: CheckpointPhase) {
+/// Record the step of the running publication task.
+fn phase(table: &Table, step: Step) {
     table
         .checkpoint
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .phase = phase;
+        .set_step(step);
 }
 fn error(e: impl Display) -> EngineError {
     EngineError::ComponentFailed {
@@ -368,7 +367,6 @@ fn block(table: &Table, e: EngineError) {
 }
 fn finish(table: &Arc<Table>, result: Result<RevisionToken, EngineError>) {
     let mut checkpoint_state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-    checkpoint_state.active = false;
     let mut diagnostic = None;
     if result.is_err() && !checkpoint_state.cas_may_have_started {
         if let Some(mut orphan) = checkpoint_state.upload_diagnostic.take() {
@@ -380,12 +378,14 @@ fn finish(table: &Arc<Table>, result: Result<RevisionToken, EngineError>) {
                     ..
                 })
             );
-            checkpoint_state.orphan_rounds = checkpoint_state.orphan_rounds.saturating_add(1);
-            checkpoint_state.possible_orphan_bytes = checkpoint_state
+            checkpoint_state.stats.orphan_rounds =
+                checkpoint_state.stats.orphan_rounds.saturating_add(1);
+            checkpoint_state.stats.possible_orphan_bytes = checkpoint_state
+                .stats
                 .possible_orphan_bytes
                 .saturating_add(orphan.possible_bytes);
-            diagnostic = Some((orphan.clone(), checkpoint_state.last_orphan.is_some()));
-            checkpoint_state.last_orphan = Some(orphan);
+            diagnostic = Some((orphan.clone(), checkpoint_state.stats.last_orphan.is_some()));
+            checkpoint_state.stats.last_orphan = Some(orphan);
         }
     } else {
         checkpoint_state.upload_diagnostic = None;
@@ -393,7 +393,7 @@ fn finish(table: &Arc<Table>, result: Result<RevisionToken, EngineError>) {
     let pending = checkpoint_state.pending.is_some();
     let attempts = checkpoint_state.attempts as usize;
     let failure = result.as_ref().err().cloned();
-    checkpoint_state.failure = if failure
+    checkpoint_state.outcome.failure = if failure
         .as_ref()
         .is_some_and(|e| e.retry_class() == RetryClass::Lifecycle)
     {
@@ -404,21 +404,18 @@ fn finish(table: &Arc<Table>, result: Result<RevisionToken, EngineError>) {
     } else {
         failure.clone()
     };
-    if checkpoint_state.pending.is_none() && result.is_err() {
-        checkpoint_state.phase = CheckpointPhase::LocalReady;
-    }
+    // A failed compaction proposal is cleaned at once; the bundle decides
+    // `compacting` before and after the round ends.
     let compaction_failure =
         if checkpoint_state.compacting() && !pending && checkpoint_state.blocked.is_none() {
             failure.clone()
         } else {
             None
         };
-    let cleanup = compaction_failure
-        .as_ref()
-        .map(|_| checkpointing::take_cleanup(table, &mut checkpoint_state));
+    let cleanup =
+        checkpoint_state.end_publication(table, result.is_err(), compaction_failure.is_some());
     super::maintenance::publication_finished(table, pending, failure, attempts);
     let published = checkpoint_state.published.clone();
-    table.checkpoint_idle.send_replace(cleanup.is_none());
     drop(checkpoint_state);
     if let Some(error) = &compaction_failure
         && let Ok(policy) = compaction::lock(table)
@@ -451,9 +448,9 @@ async fn cpu(table: &Table) -> Result<OwnedSemaphorePermit, EngineError> {
         .await
         .map_err(error)?;
     let mut s = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-    match s.phase {
-        CheckpointPhase::Upload => s.upload_cpu_queue += queued.elapsed(),
-        CheckpointPhase::PrepareInstall => s.prepare_install_cpu_queue += queued.elapsed(),
+    match s.step() {
+        Some(Step::Upload) => s.stats.upload_cpu_queue += queued.elapsed(),
+        Some(Step::PrepareInstall) => s.stats.prepare_install_cpu_queue += queued.elapsed(),
         _ => {}
     }
     Ok(permit)
@@ -466,7 +463,7 @@ async fn upload(
     remote: &Remote,
     key: ObjectKey,
     bytes: ObjectBytes,
-    limits: &Limits,
+    bounds: &ControlBounds,
     deadline: tokio::time::Instant,
     remaining: &mut usize,
     phase: RemotePhase,
@@ -486,8 +483,8 @@ async fn upload(
             d.last_key = key.as_str().into();
         }
     }
-    let mut last = CatalogError::OutcomeUnknown {
-        operation: key.as_str().into(),
+    let mut last = ControlError::OutcomeUnknown {
+        key: key.as_str().into(),
     };
     while *remaining > 0 && tokio::time::Instant::now() < deadline {
         if let Some(work) = work {
@@ -497,8 +494,9 @@ async fn upload(
             .checkpoint
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .stats
             .upload_attempt_bytes += bytes.len() as u64;
-        match io::immutable(remote, key.clone(), bytes.clone(), limits, deadline).await {
+        match control::immutable(remote, key.clone(), bytes.clone(), bounds, deadline).await {
             Ok(id) => return Ok(id),
             Err(e) => {
                 table
@@ -509,8 +507,8 @@ async fn upload(
                 *remaining -= 1;
                 let retryable = matches!(
                     e,
-                    CatalogError::OutcomeUnknown { .. }
-                        | CatalogError::Object(ObjectError::Transient(_))
+                    ControlError::OutcomeUnknown { .. }
+                        | ControlError::Object(ObjectError::Transient(_))
                 );
                 last = e;
                 if !retryable {

@@ -5,7 +5,6 @@ use std::sync::atomic::Ordering;
 use super::super::WriteService;
 use super::work::turn;
 use super::{prepare, settled, update, work};
-use crate::api::CheckpointPhase;
 use crate::checkpoint;
 use crate::domain::error::EngineError;
 use crate::write::{Table, WriteTable};
@@ -113,8 +112,7 @@ pub(in crate::write) fn complete_check(table: &Table, result: Result<(), EngineE
         table.service.mark_failed();
         return;
     };
-    state.active = false;
-    state.phase = CheckpointPhase::Idle;
+    state.checked();
     state.failure = result.as_ref().err().cloned();
     let completed = result.map(|()| checkpoint::LocalReady {
         target: state.target.clone().expect("accepted compaction check"),
@@ -123,7 +121,6 @@ pub(in crate::write) fn complete_check(table: &Table, result: Result<(), EngineE
         compaction: None,
     });
     state.completion.send_replace(Some(completed));
-    state.idle.send_replace(true);
 }
 
 async fn dispatch(service: Arc<WriteService>) {
@@ -171,7 +168,7 @@ async fn dispatch(service: Arc<WriteService>) {
 
                 continue;
             };
-            state.phase = CheckpointPhase::Build;
+            state.queued();
         }
         tokio::spawn(async move {
             let worker = job.table.clone();

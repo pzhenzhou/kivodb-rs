@@ -1,5 +1,6 @@
 //! Bounded object values and concrete adapters. Publication policy belongs to
 //! Catalog or the checkpoint owner, never to this module.
+pub(crate) mod control;
 mod s3;
 
 #[cfg(test)]

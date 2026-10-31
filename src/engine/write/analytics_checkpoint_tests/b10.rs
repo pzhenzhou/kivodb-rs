@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 use super::fixtures::{RecoveryFixture, s3_setup_configured};
 use super::{Reader, batch};
 use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
-use crate::authority;
 use crate::catalog::persistence::Limits;
 use crate::directory::bbtree::{local, recovery_tests};
 use crate::object_store::{
@@ -16,6 +15,7 @@ use crate::object_store::{
 };
 use crate::storage::analytics::{ObjectKind, ObjectRef};
 use crate::write::WriteTable;
+use crate::{authority, lifecycle};
 
 struct Counted {
     store: Arc<S3Store>,
@@ -168,7 +168,7 @@ pub(super) async fn run(rows: u64) {
     let recovered =
         WriteTable::prepared(table.inner.definition.clone(), table.inner.service.clone());
     recovered.bind_base(&head).unwrap();
-    recovered.bind_remote(counted.clone(), limits, head);
+    recovered.bind_remote(counted.clone(), lifecycle::remote_bounds(&limits), head);
     assert!(recovered.put(batch(vec![4])).await.is_err());
     recovered.recover_analytics(&source).await.unwrap();
     recovered.activate().unwrap();

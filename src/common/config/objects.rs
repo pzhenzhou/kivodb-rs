@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use super::ConfigError;
 
+/// Upper bound of one encoded CURRENT pointer object, for the Catalog CURRENT
+/// and every table CURRENT. `ObjectLimits::max_object_bytes` must cover it.
+pub const CURRENT_POINTER_BYTES: usize = 64 << 10;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ObjectLimits {

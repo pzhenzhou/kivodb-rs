@@ -230,7 +230,7 @@ async fn analytics_compaction_close_and_drop_join_actual_build() {
         );
         let work = super::super::compaction::work(&table.inner).unwrap();
         let work = work.lock().unwrap();
-        assert!(!work.active && work.bundle.is_none() && work.debt.is_none());
+        assert!(work.is_idle());
     }
 }
 
@@ -338,7 +338,7 @@ async fn analytics_compaction_close_retains_failed_cleanup_debt() {
     let work = super::super::compaction::work(&table.inner).unwrap();
     let original = {
         let mut state = work.lock().unwrap();
-        let owned = &mut state.bundle.as_mut().unwrap().directory;
+        let owned = state.directory_mut().unwrap();
         mem::replace(&mut owned.path, invalid)
     };
     assert!(
@@ -349,15 +349,15 @@ async fn analytics_compaction_close_retains_failed_cleanup_debt() {
     {
         let mut state = work.lock().unwrap();
         assert!(
-            state.debt.is_some(),
+            state.has_debt(),
             "failed cleanup must retain its reservation"
         );
-        state.debt.as_mut().unwrap().path = original;
+        state.directory_mut().unwrap().path = original;
     }
     super::super::compaction::close_work(&table.inner)
         .await
         .unwrap();
-    assert!(work.lock().unwrap().debt.is_none());
+    assert!(!work.lock().unwrap().has_debt());
     table.close().await.unwrap();
 }
 
@@ -416,12 +416,11 @@ async fn analytics_compaction_uploads_overlap_and_disable_drains_tickets() {
         config.compaction.workers
     );
     assert!(
-        super::super::compaction::work(&table.inner)
+        !super::super::compaction::work(&table.inner)
             .unwrap()
             .lock()
             .unwrap()
-            .bundle
-            .is_none()
+            .ready()
     );
     assert_eq!(service.resources.used("file upload"), 0);
     table.close().await.unwrap();
