@@ -185,9 +185,6 @@ pub(super) async fn encode_bounded<W: vortex::io::VortexWrite>(
     };
     let result = session
         .write_options()
-        // Nested Variant has no min/max builder in Vortex 0.90. Zone maps
-        // inside the layout keep per-block statistics.
-        .with_file_statistics(Vec::new())
         .with_metadata_segment(
             "kivodb.arrow-schema/1",
             vortex::buffer::ByteBuffer::from(metadata),

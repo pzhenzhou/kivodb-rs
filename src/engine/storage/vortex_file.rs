@@ -89,9 +89,6 @@ impl VortexCodec {
         let result = self
             .session
             .write_options()
-            // Nested Variant has no min/max builder in Vortex 0.90. Business
-            // index ranges are validated separately by the checkpoint owner.
-            .with_file_statistics(Vec::new())
             .with_metadata_segment(SCHEMA_KEY, ByteBuffer::from(metadata))
             .with_strategy(Arc::new(ChecksumStrategy::new(
                 WriteStrategyBuilder::from_session(&self.session).build(),

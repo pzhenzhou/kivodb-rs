@@ -16,9 +16,11 @@ zone map for each column. Each block and each zone map is a separate segment.
 `ChecksumStrategy` records a CRC32C for every segment (see
 [Segment checksums](index-persistence-format.md#10-segment-checksums)).
 
-File statistics are disabled, because Vortex has no min/max builder for nested
-Variant. The zone maps inside the layout keep block statistics. The writer adds
-one metadata segment, `kivodb.arrow-schema/1`, with the exact Arrow schema.
+The writer keeps the default Vortex file statistics: min, max, sum, null count
+and NaN count for each leaf column, stored in the footer. They describe the
+physical rows of the file, including rows that a deletion selection later hides.
+The writer adds one metadata segment, `kivodb.arrow-schema/1`, with the exact
+Arrow schema.
 
 ## Input shape
 

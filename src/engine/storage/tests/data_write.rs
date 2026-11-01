@@ -43,6 +43,9 @@ fn data_write_round_trips_nested_variant_inside_the_canonical_bound() {
                 .unwrap();
             assert_eq!(summary.row_count(), batch.num_rows() as u64);
             assert!(segment_bytes(&summary) <= input.canonical_bytes());
+            // File statistics describe physical rows; readers must not report
+            // them as visible-relation statistics.
+            assert!(summary.footer().statistics().is_some());
 
             let restored = codec
                 .restore(bytes, batch.schema(), batch.num_rows())
