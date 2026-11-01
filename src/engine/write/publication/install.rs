@@ -143,34 +143,39 @@ impl Scheduler {
         table: Arc<Table>,
         work: impl Future<Output = Result<RevisionToken, EngineError>> + Send + 'static,
     ) {
-        tokio::spawn(async move {
-            let (compacting, resolving) = {
-                let state = table.checkpoint.lock().expect("publication state");
-                (state.compacting(), state.pending.is_some())
-            };
-            if compacting && !resolving {
-                let _ = super::super::compaction::begin_commit(&table);
-            }
-            let result = match tokio::spawn(work).await {
-                Ok(result) => result,
-                Err(e) => {
-                    table.service.mark_failed();
-                    let failure =
-                        error(format!("publication owner failed; recovery required: {e}"));
-                    block(&table, failure.clone());
-                    Err(failure)
+        table
+            .service
+            .executors
+            .checkpoint
+            .clone()
+            .spawn(async move {
+                let (compacting, resolving) = {
+                    let state = table.checkpoint.lock().expect("publication state");
+                    (state.compacting(), state.pending.is_some())
+                };
+                if compacting && !resolving {
+                    let _ = super::super::compaction::begin_commit(&table);
                 }
-            };
-            if compacting {
-                let unresolved = table
-                    .checkpoint
-                    .lock()
-                    .expect("publication state")
-                    .pending
-                    .is_some();
-                let _ = super::super::compaction::end_commit(&table, unresolved);
-            }
-            finish(&table, result);
-        });
+                let result = match tokio::spawn(work).await {
+                    Ok(result) => result,
+                    Err(e) => {
+                        table.service.mark_failed();
+                        let failure =
+                            error(format!("publication owner failed; recovery required: {e}"));
+                        block(&table, failure.clone());
+                        Err(failure)
+                    }
+                };
+                if compacting {
+                    let unresolved = table
+                        .checkpoint
+                        .lock()
+                        .expect("publication state")
+                        .pending
+                        .is_some();
+                    let _ = super::super::compaction::end_commit(&table, unresolved);
+                }
+                finish(&table, result);
+            });
     }
 }

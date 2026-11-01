@@ -165,15 +165,22 @@ impl WalExecutor {
     /// Construct once on a running Tokio runtime, after startup recovery. This
     /// executor owns explicit WAL close. Do not bypass its runtime write queue.
     pub fn new(store: Arc<WalStore>, write: &WriteConfig) -> Result<Self, WalError> {
-        Self::with_resources(store, write, Arc::new(crate::resources::Ledger::default()))
+        let executor = tokio::runtime::Handle::try_current()
+            .map_err(|e| super::codec::invalid(e.to_string()))?;
+        Self::with_resources(
+            store,
+            write,
+            Arc::new(crate::resources::Ledger::default()),
+            executor,
+        )
     }
 
     pub(crate) fn with_resources(
         store: Arc<WalStore>,
         write: &WriteConfig,
         resources: Arc<crate::resources::Ledger>,
+        executor: tokio::runtime::Handle,
     ) -> Result<Self, WalError> {
-        tokio::runtime::Handle::try_current().map_err(|e| super::codec::invalid(e.to_string()))?;
         // Validate before permanently claiming the store's single executor.
         let config = store.execution_config();
         let limits = WalExecutionLimits::derive(&config, write)
@@ -203,7 +210,7 @@ impl WalExecutor {
             limits: limits.clone(),
             resources,
         };
-        tokio::spawn(async move {
+        executor.spawn(async move {
             let owner = tokio::spawn(run(
                 store.clone(),
                 control.clone(),

@@ -62,7 +62,22 @@ pub(super) async fn setup_with_layout(
     Arc<Memory>,
     Arc<Reader<Memory>>,
 ) {
-    let (service, table, _) = analytics_tests::fixture_with_layout(c, limits, layout).await;
+    setup_with_executors(c, limits, layout, crate::runtime::Executors::current()).await
+}
+
+pub(super) async fn setup_with_executors(
+    c: &KivoConfig,
+    limits: AnalyticsFormatLimits,
+    layout: PhysicalLayoutSpec,
+    executors: crate::runtime::Executors,
+) -> (
+    Arc<WriteService>,
+    WriteTable,
+    Arc<Memory>,
+    Arc<Reader<Memory>>,
+) {
+    let (service, table, _) =
+        analytics_tests::fixture_with_executors(c, limits, layout, executors).await;
     let memory = publication_tests::bind_authority(&table, c).await;
     let reader = Arc::new(Reader {
         objects: memory.clone(),

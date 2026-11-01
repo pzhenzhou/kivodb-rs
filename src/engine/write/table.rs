@@ -62,6 +62,7 @@ pub(super) type WriteClock = clock::MonotonicClock;
 pub(super) type WriteClock = clock::FakeRelativeClock;
 
 pub(crate) struct WriteService {
+    pub(crate) executors: crate::runtime::Executors,
     pub(super) exact_maintenance: super::exact::Coordinator,
     pub(crate) exact_resources: Arc<crate::directory::bbtree::ExactResources>,
     pub(crate) exact_work: Arc<Semaphore>,
@@ -230,7 +231,7 @@ impl WriteTable {
             hooks: tests::Hooks::default(),
         });
         let owner = inner.clone();
-        tokio::spawn(async move {
+        owner.service.executors.write.clone().spawn(async move {
             let child = owner.clone();
             if tokio::spawn(worker::run(child, receiver)).await.is_err() {
                 owner.service.mark_failed();

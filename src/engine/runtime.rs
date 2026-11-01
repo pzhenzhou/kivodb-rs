@@ -1,0 +1,223 @@
+//! Database-owned executors and shutdown outside every async runtime.
+#[cfg(test)]
+pub(crate) mod probe;
+
+use std::sync::mpsc;
+use std::{io, thread};
+
+use tokio::runtime::{Builder, Handle};
+
+use crate::common::config::KivoConfig;
+
+#[derive(Clone)]
+pub(crate) struct Executors {
+    #[cfg(test)]
+    pub probe: std::sync::Arc<probe::Probe>,
+    pub write: Handle,
+    pub index: Handle,
+    pub checkpoint: Handle,
+    pub maintenance: Handle,
+}
+
+impl Executors {
+    pub(crate) fn contains_current(&self) -> bool {
+        Handle::try_current().is_ok_and(|current| {
+            [
+                &self.write,
+                &self.index,
+                &self.checkpoint,
+                &self.maintenance,
+            ]
+            .iter()
+            .any(|handle| handle.id() == current.id())
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current() -> Self {
+        Self {
+            probe: Default::default(),
+            write: Handle::current(),
+            index: Handle::current(),
+            checkpoint: Handle::current(),
+            maintenance: Handle::current(),
+        }
+    }
+}
+
+/// The coordinator owns all Runtime values, including partially built sets.
+/// Dropping this owner disconnects its channel and shuts down on that OS thread.
+/// Explicit close sends a callback that runs only after all runtime workers join.
+/// Reserve the coordinator at startup so shutdown never needs to create a thread.
+#[must_use]
+pub(crate) struct RuntimeSet {
+    pub executors: Executors,
+    shutdown: mpsc::SyncSender<Box<dyn FnOnce() + Send>>,
+}
+
+impl RuntimeSet {
+    pub(crate) fn new(config: &KivoConfig) -> Result<Self, io::Error> {
+        let groups = config.threads.groups().map_err(io::Error::other)?;
+        let blocking = config.wal.sync_concurrency;
+        if blocking == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "zero WAL blocking threads",
+            ));
+        }
+        let (ready, receive) = mpsc::sync_channel(1);
+        let (shutdown, stopped) = mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(1);
+        thread::Builder::new()
+            .name("kivodb-shutdown".into())
+            .spawn(move || {
+                let mut runtimes = Vec::with_capacity(4);
+                let result: Result<Executors, io::Error> = (|| {
+                    for (name, workers, blocking) in [
+                        ("kivodb-write", groups.write, Some(blocking)),
+                        ("kivodb-index", groups.index, None),
+                        ("kivodb-checkpoint", groups.checkpoint, None),
+                        ("kivodb-maintenance", groups.maintenance, None),
+                    ] {
+                        let mut builder = Builder::new_multi_thread();
+                        builder
+                            .worker_threads(workers)
+                            .thread_name(name)
+                            .enable_all();
+                        if let Some(limit) = blocking {
+                            builder.max_blocking_threads(limit);
+                        }
+                        runtimes.push(builder.build()?);
+                    }
+                    Ok(Executors {
+                        #[cfg(test)]
+                        probe: Default::default(),
+                        write: runtimes[0].handle().clone(),
+                        index: runtimes[1].handle().clone(),
+                        checkpoint: runtimes[2].handle().clone(),
+                        maintenance: runtimes[3].handle().clone(),
+                    })
+                })();
+                let built = result.is_ok();
+                if ready.send(result).is_err() || !built {
+                    return;
+                }
+                let completion = stopped.recv().ok();
+                // Runtime::drop joins workers and started blocking jobs. This thread
+                // has never entered a runtime, including on partial startup failure.
+                drop(runtimes);
+                if let Some(completion) = completion {
+                    completion();
+                }
+            })?;
+        let executors = receive
+            .recv()
+            .map_err(|_| io::Error::other("runtime coordinator ended during startup"))??;
+        Ok(Self {
+            executors,
+            shutdown,
+        })
+    }
+
+    /// The callback must not need an executor that this set owns.
+    pub(crate) fn shutdown(
+        self,
+        complete: impl FnOnce() + Send + 'static,
+    ) -> Result<(), io::Error> {
+        self.shutdown
+            .send(Box::new(complete))
+            .map_err(|_| io::Error::other("runtime coordinator ended before shutdown"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::oneshot;
+
+    use super::*;
+    use crate::common::config::ThreadConfig;
+
+    #[tokio::test]
+    async fn runtimes_have_distinct_identity_and_shutdown_joins_blocking_work() {
+        let config = KivoConfig {
+            threads: ThreadConfig {
+                total: 10,
+                read_ratio: 0.75,
+            },
+            ..Default::default()
+        };
+        let runtimes = RuntimeSet::new(&config).unwrap();
+        let executors = runtimes.executors.clone();
+        assert!(!executors.contains_current());
+        assert!(Executors::current().contains_current());
+        let handles = [
+            &executors.write,
+            &executors.index,
+            &executors.checkpoint,
+            &executors.maintenance,
+        ];
+        for (index, handle) in handles.iter().enumerate() {
+            assert_eq!(handle.metrics().num_workers(), [2, 1, 1, 1][index]);
+            assert!(
+                handles[..index]
+                    .iter()
+                    .all(|other| other.id() != handle.id())
+            );
+            let name = handle
+                .spawn(async { thread::current().name().unwrap().to_owned() })
+                .await
+                .unwrap();
+            assert_eq!(
+                name,
+                [
+                    "kivodb-write",
+                    "kivodb-index",
+                    "kivodb-checkpoint",
+                    "kivodb-maintenance"
+                ][index]
+            );
+        }
+        let (entered, entry) = oneshot::channel();
+        let (release, released) = mpsc::sync_channel(1);
+        let (finished, mut finish) = oneshot::channel();
+        executors.write.spawn_blocking(move || {
+            entered.send(()).unwrap();
+            released.recv().unwrap();
+        });
+        entry.await.unwrap();
+        runtimes
+            .shutdown(move || {
+                let _ = finished.send(());
+            })
+            .unwrap();
+        assert!(matches!(
+            finish.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        release.send(()).unwrap();
+        finish.await.unwrap();
+        for handle in handles {
+            assert!(handle.spawn(async {}).await.unwrap_err().is_cancelled());
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_from_an_owned_runtime_does_not_wait_for_itself() {
+        let runtimes = RuntimeSet::new(&KivoConfig::default()).unwrap();
+        let handle = runtimes.executors.write.clone();
+        let (retained, released) = oneshot::channel::<()>();
+        let (started, start) = oneshot::channel();
+        runtimes.executors.index.spawn(async move {
+            let _retained = retained;
+            started.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        start.await.unwrap();
+        let (finished, finish) = oneshot::channel();
+        handle.spawn(async move {
+            drop(runtimes);
+            finished.send(()).unwrap();
+        });
+        finish.await.unwrap();
+        assert!(released.await.is_err());
+    }
+}

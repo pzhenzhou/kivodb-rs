@@ -427,9 +427,14 @@ fn finish(table: &Arc<Table>, result: Result<RevisionToken, EngineError>) {
     published.send_replace(Some(result));
     if let Some(cleanup) = cleanup {
         let table = table.clone();
-        tokio::spawn(async move {
-            let _ = checkpointing::finish_cleanup(&table, cleanup).await;
-        });
+        table
+            .service
+            .executors
+            .checkpoint
+            .clone()
+            .spawn(async move {
+                let _ = checkpointing::finish_cleanup(&table, cleanup).await;
+            });
     }
     if let Some((orphan, evicted)) = diagnostic {
         use std::io::Write;

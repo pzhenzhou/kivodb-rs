@@ -11,6 +11,7 @@ use crate::catalog::{ActivationProof, CatalogError, MetadataObjects, RejectedDdl
 use crate::common::config::KivoConfig;
 use crate::common::identity::LogIdentity;
 use crate::common::schema::TableDef;
+use crate::runtime::Executors;
 use crate::wal::{
     RecoveryBaseline, RecoveryReader, RevisionToken, SchemaDefinition, WalStorage, WalStore,
 };
@@ -61,12 +62,13 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
         wal: Arc<WalStore>,
         config: &KivoConfig,
         limits: Limits,
+        executors: Executors,
     ) -> Result<Self, CatalogError> {
         let operation_ids = Arc::new(
             crate::write::operation_id::TimeOrderedIds::new()
                 .map_err(|e| CatalogError::Lifecycle(e.to_string()))?,
         );
-        let writers = WriteService::new_with_ids(wal.clone(), config, operation_ids)
+        let writers = WriteService::with_executors(wal.clone(), config, operation_ids, executors)
             .map_err(|e| CatalogError::Lifecycle(e.to_string()))?;
         let tables = Arc::new(Mutex::new(HashMap::new()));
         let retirement = retirement::Owner::start(wal.clone(), tables.clone(), writers.clone());

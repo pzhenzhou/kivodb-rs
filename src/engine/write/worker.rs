@@ -21,139 +21,147 @@ pub(super) struct Prepared {
     sample: WriteSample,
 }
 pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch) {
-    tokio::spawn(async move {
-        let service = accepted.table.service.clone();
-        let permit = match service.cpu.clone().acquire_owned().await {
-            Ok(p) => p,
-            Err(_) => {
-                accepted.finish(Err(failed()));
-                return;
-            }
-        };
-        let owner = accepted.clone();
-        let output = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            #[cfg(test)]
-            owner.table.hooks.before_prepare(&batch);
-            let mut sample = WriteSample {
-                preparation_queue: owner.accepted.elapsed(),
-                ..WriteSample::default()
+    accepted
+        .table
+        .service
+        .executors
+        .write
+        .clone()
+        .spawn(async move {
+            let service = accepted.table.service.clone();
+            let permit = match service.cpu.clone().acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => {
+                    accepted.finish(Err(failed()));
+                    return;
+                }
             };
-            let now = Instant::now();
-            let (batch, mutations, digest) = input::prepare(
-                &owner.table.definition,
-                batch,
-                &owner.table.service.config.dynamic,
-            )?;
-            if let Some(format) = &owner.table.history_format {
-                crate::checkpoint::analytics::data::admit_rows(
+            let owner = accepted.clone();
+            let output = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                #[cfg(test)]
+                owner.table.service.executors.probe.record("prepare");
+                #[cfg(test)]
+                owner.table.hooks.before_prepare(&batch);
+                let mut sample = WriteSample {
+                    preparation_queue: owner.accepted.elapsed(),
+                    ..WriteSample::default()
+                };
+                let now = Instant::now();
+                let (batch, mutations, digest) = input::prepare(
+                    &owner.table.definition,
+                    batch,
+                    &owner.table.service.config.dynamic,
+                )?;
+                if let Some(format) = &owner.table.history_format {
+                    crate::checkpoint::analytics::data::admit_rows(
+                        &owner.table.definition,
+                        &batch,
+                        format,
+                        &owner.table.service.config.analytics_write,
+                        &owner.table.service.config.checkpoint,
+                    )?;
+                }
+                sample.validation_digest = now.elapsed();
+                let now = Instant::now();
+                let payload = PutPayload::new(
+                    owner.table.definition.identity().clone(),
+                    owner.table.definition.schema_version(),
+                    owner.operation().as_str().into(),
+                    digest,
+                    mutations.clone(),
+                    batch.clone(),
+                    &owner.table.service.config.wal,
+                )
+                .map_err(wal_rejected)?;
+                let size_hint = payload.size_hint().map_err(wal_rejected)?;
+                let cost = input::input_bytes(&batch)
+                    .saturating_mul(2)
+                    .saturating_add(payload.retained_bytes())
+                    .saturating_add(
+                        mutations
+                            .iter()
+                            .map(|m| m.primary_key.capacity() as u64 + 128)
+                            .sum::<u64>(),
+                    )
+                    .saturating_add(size_hint.saturating_add(20).saturating_mul(3))
+                    .saturating_add(4096);
+                owner.tighten(cost)?;
+                let raw_cost = input::input_bytes(&batch)
+                    .saturating_add(
+                        mutations
+                            .iter()
+                            .map(|m| m.primary_key.capacity() as u64 + 128)
+                            .sum::<u64>(),
+                    )
+                    .saturating_add(2048);
+                let (state, scratch) = input::index_cost(
                     &owner.table.definition,
                     &batch,
-                    format,
-                    &owner.table.service.config.analytics_write,
-                    &owner.table.service.config.checkpoint,
+                    owner.table.service.config.write.index_retained_bytes,
                 )?;
-            }
-            sample.validation_digest = now.elapsed();
-            let now = Instant::now();
-            let payload = PutPayload::new(
-                owner.table.definition.identity().clone(),
-                owner.table.definition.schema_version(),
-                owner.operation().as_str().into(),
-                digest,
-                mutations.clone(),
-                batch.clone(),
-                &owner.table.service.config.wal,
-            )
-            .map_err(wal_rejected)?;
-            let size_hint = payload.size_hint().map_err(wal_rejected)?;
-            let cost = input::input_bytes(&batch)
-                .saturating_mul(2)
-                .saturating_add(payload.retained_bytes())
-                .saturating_add(
-                    mutations
-                        .iter()
-                        .map(|m| m.primary_key.capacity() as u64 + 128)
-                        .sum::<u64>(),
-                )
-                .saturating_add(size_hint.saturating_add(20).saturating_mul(3))
-                .saturating_add(4096);
-            owner.tighten(cost)?;
-            let raw_cost = input::input_bytes(&batch)
-                .saturating_add(
-                    mutations
-                        .iter()
-                        .map(|m| m.primary_key.capacity() as u64 + 128)
-                        .sum::<u64>(),
-                )
-                .saturating_add(2048);
-            let (state, scratch) = input::index_cost(
-                &owner.table.definition,
-                &batch,
-                owner.table.service.config.write.index_retained_bytes,
-            )?;
-            let scratch = scratch.saturating_add(raw_cost);
-            let mut lease = owner.lease.lock().unwrap_or_else(|e| e.into_inner());
-            if raw_cost > lease.amount("raw retained") {
-                return Err(input::invalid("raw reservation model bound exceeded"));
-            }
-            lease.resize("raw retained", raw_cost, "prepare")?;
-            if state > lease.amount("Q retained")
-                || scratch > owner.q_workspace.load(Ordering::Acquire)
-            {
-                return Err(input::invalid("Q reservation model bound exceeded"));
-            }
-            lease.resize("Q retained", state, "encoded keys")?;
-            owner.q_workspace.store(scratch, Ordering::Release);
-            drop(lease);
-            sample.ipc = now.elapsed();
-            Ok::<_, EngineError>(Prepared {
-                accepted: owner,
-                batch,
-                mutations,
-                digest,
-                size_hint,
-                payload,
-                ready: tokio::time::Instant::now(),
-                sample,
-            })
-        })
-        .await;
-        match output {
-            Ok(Ok(prepared)) => {
-                let sender = accepted
-                    .table
-                    .gate
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .sender
-                    .clone();
-                match sender {
-                    Some(sender) => {
-                        // The service owns this wait. Accepted keeps both the
-                        // slot and byte reservation; the CPU permit was released
-                        // by the completed blocking task. Close drains Accepted
-                        // before closing this sender.
-                        if sender.send(prepared).await.is_err() {
-                            accepted.finish(Err(EngineError::Closed));
-                        }
-                    }
-                    None => accepted.finish(Err(EngineError::Closed)),
+                let scratch = scratch.saturating_add(raw_cost);
+                let mut lease = owner.lease.lock().unwrap_or_else(|e| e.into_inner());
+                if raw_cost > lease.amount("raw retained") {
+                    return Err(input::invalid("raw reservation model bound exceeded"));
                 }
-                #[cfg(test)]
-                accepted
-                    .table
-                    .hooks
-                    .prepared
-                    .fetch_add(1, Ordering::Release);
+                lease.resize("raw retained", raw_cost, "prepare")?;
+                if state > lease.amount("Q retained")
+                    || scratch > owner.q_workspace.load(Ordering::Acquire)
+                {
+                    return Err(input::invalid("Q reservation model bound exceeded"));
+                }
+                lease.resize("Q retained", state, "encoded keys")?;
+                owner.q_workspace.store(scratch, Ordering::Release);
+                drop(lease);
+                sample.ipc = now.elapsed();
+                Ok::<_, EngineError>(Prepared {
+                    accepted: owner,
+                    batch,
+                    mutations,
+                    digest,
+                    size_hint,
+                    payload,
+                    ready: tokio::time::Instant::now(),
+                    sample,
+                })
+            })
+            .await;
+            match output {
+                Ok(Ok(prepared)) => {
+                    let sender = accepted
+                        .table
+                        .gate
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .sender
+                        .clone();
+                    match sender {
+                        Some(sender) => {
+                            // The service owns this wait. Accepted keeps both the
+                            // slot and byte reservation; the CPU permit was released
+                            // by the completed blocking task. Close drains Accepted
+                            // before closing this sender.
+                            if sender.send(prepared).await.is_err() {
+                                accepted.finish(Err(EngineError::Closed));
+                            }
+                        }
+                        None => accepted.finish(Err(EngineError::Closed)),
+                    }
+                    #[cfg(test)]
+                    accepted
+                        .table
+                        .hooks
+                        .prepared
+                        .fetch_add(1, Ordering::Release);
+                }
+                Ok(Err(e)) => accepted.finish(Err(e)),
+                Err(_) => {
+                    service.mark_failed();
+                    accepted.finish(Err(failed()));
+                }
             }
-            Ok(Err(e)) => accepted.finish(Err(e)),
-            Err(_) => {
-                service.mark_failed();
-                accepted.finish(Err(failed()));
-            }
-        }
-    });
+        });
 }
 struct Decision {
     selected: Vec<Prepared>,

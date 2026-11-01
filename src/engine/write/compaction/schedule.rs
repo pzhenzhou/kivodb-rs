@@ -84,7 +84,11 @@ pub(in crate::write) async fn check_and_queue(table: Arc<Table>, input: checkpoi
                 start
             };
             if start {
-                tokio::spawn(dispatch(service));
+                service
+                    .executors
+                    .maintenance
+                    .clone()
+                    .spawn(dispatch(service));
             }
         }
         Ok(None) => complete_check(&table, Ok(())),

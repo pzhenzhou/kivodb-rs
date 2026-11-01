@@ -93,14 +93,19 @@
 
 ## 阶段（每个阶段构建并通过全部测试后，才开始下一个）
 
-1. **基线：**
+**当前状态（2026-11-01）：阶段 1–3 已完成。阶段 4–5 未开始。按用户要求暂停在阶段 3 完成状态。**
+
+阶段 3 验证：`cargo build --locked`、`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings` 全部通过；`cargo test --locked` 的库测试 417 项、集成测试 1 项、文档测试 3 项通过；`make e2e` 的 22 项测试通过。任务位置与后台阻塞隔离测试通过，撤销 index 和 GC 路由的反向验证按预期失败。本阶段新增构建产物及 S3 fixture 已清理。详细记录见 `tmp/execution-model-progress.md` 和 `tmp/execution-model-stage3/`。
+
+
+- [x] **阶段 1：基线：**
    - 运行 `cargo test --locked` 和 `make e2e`，保存输出。
    - 运行一次 `wal_prepare` bench。
    - 把根 spawn 和 `spawn_blocking` 的清单及每处的分类写入 `tmp/execution-model-progress.md`。
-2. **配置 + `Executors` + `RuntimeSet` + Close：** `Database` 创建 runtime；各组件暂时照旧 spawn。
-3. **根 spawn 改道：** 通过 `WriteService` 和 `EngineLifecycle` 注入 `Executors`。按写、索引、checkpoint、compaction+GC 的顺序逐组修改，每组改完都跑测试。
-4. **S3 sibling。**
-5. **CPU 不再走 `spawn_blocking`：** 逐个文件修改，每个文件改完都跑测试。
+- [x] **阶段 2：配置 + `Executors` + `RuntimeSet` + Close：** `Database` 创建 runtime；各组件暂时照旧 spawn。
+- [x] **阶段 3：根 spawn 改道：** 通过 `WriteService` 和 `EngineLifecycle` 注入 `Executors`。按写、索引、checkpoint、compaction+GC 的顺序逐组修改，每组改完都跑测试。
+- [ ] **阶段 4：S3 sibling。**
+- [ ] **阶段 5：CPU 不再走 `spawn_blocking`：** 逐个文件修改，每个文件改完都跑测试。
 
 ## 验收
 

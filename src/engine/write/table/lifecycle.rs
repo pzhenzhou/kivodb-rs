@@ -31,7 +31,7 @@ impl ServiceLifecycle for WriteTable {
         compaction::stop_queued(&self.inner);
         if !self.inner.closing.swap(true, Ordering::AcqRel) {
             let table = self.inner.clone();
-            tokio::spawn(async move {
+            table.service.executors.write.clone().spawn(async move {
                 loop {
                     let wait = table.drained.notified();
                     if table

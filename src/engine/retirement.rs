@@ -39,7 +39,7 @@ impl Owner {
             done: watch::channel(None).0,
         });
         let work = owner.clone();
-        tokio::spawn(async move {
+        owner.writers.executors.maintenance.spawn(async move {
             let child = work.clone();
             let failures = match tokio::spawn(async move { child.run().await }).await {
                 Ok(failures) => failures,

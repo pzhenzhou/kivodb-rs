@@ -188,13 +188,18 @@ pub(in crate::write) fn request(writer: &WriteTable) -> Result<CheckpointTicket,
         .map_err(|_| super::super::failed())?
         .last_compaction = time::Instant::now();
     let table = table.clone();
-    tokio::spawn(async move {
-        let owner = table.clone();
-        if let Err(error) = tokio::spawn(check_and_queue(owner, input)).await {
-            table.service.mark_failed();
-            complete_check(&table, Err(checkpoint::worker_error(error)));
-        }
-    });
+    table
+        .service
+        .executors
+        .maintenance
+        .clone()
+        .spawn(async move {
+            let owner = table.clone();
+            if let Err(error) = tokio::spawn(check_and_queue(owner, input)).await {
+                table.service.mark_failed();
+                complete_check(&table, Err(checkpoint::worker_error(error)));
+            }
+        });
     Ok(ticket)
 }
 pub(super) async fn turn(
@@ -202,6 +207,8 @@ pub(super) async fn turn(
     input: checkpoint::build::Input,
     permit: OwnedSemaphorePermit,
 ) {
+    #[cfg(test)]
+    table.service.executors.probe.record("compaction");
     let Ok(work) = work(table) else {
         table.service.mark_failed();
         return;

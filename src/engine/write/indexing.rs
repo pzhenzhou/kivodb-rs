@@ -116,7 +116,7 @@ impl Scheduler {
         if queue.workers < table.service.config.write.index_workers {
             queue.workers += 1;
             let owner = self.clone();
-            tokio::spawn(async move {
+            table.service.executors.index.spawn(async move {
                 owner.run().await;
             });
         }
@@ -200,6 +200,8 @@ pub(super) async fn turn(table: &Arc<Table>) {
     let work_lease = workspace.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _workspace = work_lease;
+        #[cfg(test)]
+        owner.service.executors.probe.record("index");
         let dispatch = submitted.elapsed();
         #[cfg(test)]
         owner.index_hooks.before_build();

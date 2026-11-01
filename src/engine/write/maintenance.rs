@@ -361,7 +361,7 @@ impl Scheduler {
         if q.workers < table.service.config.checkpoint.workers {
             q.workers += 1;
             let scheduler = self.clone();
-            tokio::spawn(async move {
+            table.service.executors.checkpoint.spawn(async move {
                 scheduler.maintenance_turns().await;
             });
         }
@@ -417,7 +417,7 @@ impl Scheduler {
 pub(super) fn start_timer(table: &Arc<Table>) {
     table.timer_done.send_replace(false);
     let weak = Arc::downgrade(table);
-    tokio::spawn(async move {
+    table.service.executors.checkpoint.spawn(async move {
         loop {
             let Some(t) = weak.upgrade() else {
                 return;

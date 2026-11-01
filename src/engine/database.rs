@@ -8,6 +8,7 @@ use crate::catalog::{Catalog, CatalogCloseReport, CatalogError, MetadataObjects,
 use crate::common::config::{KivoConfig, SchemaLimits};
 use crate::common::identity::LogIdentity;
 use crate::lifecycle::EngineLifecycle;
+use crate::runtime::{Executors, RuntimeSet};
 use crate::storage::analytics::file_write::DataObjects;
 use crate::wal::{WalStorage, WalStore};
 
@@ -33,9 +34,23 @@ struct Inner<O: MetadataObjects> {
     lifecycle: Arc<EngineLifecycle<O>>,
     objects: Arc<O>,
     gc: Option<gc_startup::Owner>,
-    closing: Mutex<bool>,
+    // Taking the runtime owner seals Close exactly once.
+    runtimes: Mutex<Option<RuntimeSet>>,
+    executors: Executors,
+    drained: watch::Sender<Option<Result<CatalogCloseReport, CatalogError>>>,
+    internal_closes: watch::Sender<usize>,
     complete: watch::Sender<Option<Result<CatalogCloseReport, CatalogError>>>,
 }
+// An internal Close must observe drain before shutdown can cancel its task.
+// Cancellation releases the observation; it never cancels the drain owner.
+#[must_use]
+struct InternalClose(watch::Sender<usize>);
+impl Drop for InternalClose {
+    fn drop(&mut self) {
+        self.0.send_modify(|active| *active -= 1);
+    }
+}
+
 impl<O: MetadataObjects> Clone for Database<O> {
     fn clone(&self) -> Self {
         Self {
@@ -151,10 +166,20 @@ impl<O: MetadataObjects> Database<O> {
                 "database identity length".into(),
             ));
         }
+        let runtimes =
+            RuntimeSet::new(&config).map_err(|error| CatalogError::Lifecycle(error.to_string()))?;
         let (reply, wait) = oneshot::channel();
-        tokio::spawn(async move {
-            let result =
-                Self::boot(objects, config, database_id, startup, recovery, gc_start).await;
+        runtimes.executors.write.clone().spawn(async move {
+            let result = Self::boot(
+                objects,
+                config,
+                database_id,
+                startup,
+                recovery,
+                gc_start,
+                runtimes,
+            )
+            .await;
             // Startup is service-owned. If its observer disappeared, join an
             // orderly close rather than dropping the newly opened resources.
             if let Err(Ok(database)) = reply.send(result) {
@@ -173,6 +198,7 @@ impl<O: MetadataObjects> Database<O> {
         startup: Startup,
         recovery: Arc<dyn crate::write::recovery::RecoverySource>,
         gc_start: Option<gc_startup::Start<O>>,
+        runtimes: RuntimeSet,
     ) -> Result<Self, CatalogError> {
         let limits = Limits {
             catalog: config.catalog.clone(),
@@ -200,8 +226,14 @@ impl<O: MetadataObjects> Database<O> {
             .map_err(|e| CatalogError::LocalStorage(Arc::new(e)))?,
         );
         let lifecycle = Arc::new(
-            EngineLifecycle::new(objects.clone(), wal, &config, limits.clone())?
-                .with_recovery(recovery),
+            EngineLifecycle::new(
+                objects.clone(),
+                wal,
+                &config,
+                limits.clone(),
+                runtimes.executors.clone(),
+            )?
+            .with_recovery(recovery),
         );
         let mut gc = None;
         let result = async {
@@ -227,7 +259,15 @@ impl<O: MetadataObjects> Database<O> {
                     protection: lifecycle.protection(),
                     client: lifecycle.gc_client(),
                 };
-                match gc_start.expect("validated GC startup capability")(request).await {
+                let start = gc_start.expect("validated GC startup capability");
+                let started = runtimes.executors.maintenance.spawn(start(request)).await;
+                let started = started.unwrap_or_else(|error| {
+                    Err(crate::domain::error::EngineError::ComponentFailed {
+                        component: "GC startup",
+                        reason: error.to_string(),
+                    })
+                });
+                match started {
                     Ok(owner) => gc = Some(owner),
                     Err(error) => {
                         catalog.close().await?;
@@ -251,7 +291,10 @@ impl<O: MetadataObjects> Database<O> {
                         lifecycle,
                         objects,
                         gc,
-                        closing: Mutex::new(false),
+                        executors: runtimes.executors.clone(),
+                        runtimes: Mutex::new(Some(runtimes)),
+                        drained: watch::channel(None).0,
+                        internal_closes: watch::channel(0).0,
                         complete: watch::channel(None).0,
                     }),
                 })
@@ -274,7 +317,13 @@ impl<O: MetadataObjects> Database<O> {
         &self,
         identity: &LogIdentity,
     ) -> Result<crate::write::WriteTable, crate::domain::error::EngineError> {
-        if *self.inner.closing.lock().unwrap_or_else(|e| e.into_inner()) {
+        if self
+            .inner
+            .runtimes
+            .lock()
+            .map_err(|_| crate::domain::error::EngineError::Closed)?
+            .is_none()
+        {
             return Err(crate::domain::error::EngineError::Closed);
         }
         self.inner.lifecycle.writer(identity)
@@ -287,25 +336,29 @@ impl<O: MetadataObjects> Database<O> {
     /// Run once in a service-owned task. Drain DDL, join lifecycle/WAL calls,
     /// then seal/join object I/O. Dropped close observers cannot stop this work.
     pub async fn close(&self) -> Result<CatalogCloseReport, CatalogError> {
-        let start = {
-            let mut closing = self
-                .inner
-                .closing
-                .lock()
-                .map_err(|_| CatalogError::Closed)?;
-            if *closing {
-                false
-            } else {
-                *closing = true;
-                true
-            }
+        let internal = self.inner.executors.contains_current();
+        let _observation = if internal {
+            self.inner
+                .internal_closes
+                .send_modify(|active| *active += 1);
+            Some(InternalClose(self.inner.internal_closes.clone()))
+        } else {
+            None
         };
-        if start {
-            self.inner.lifecycle.seal_writes();
+        let runtimes = self
+            .inner
+            .runtimes
+            .lock()
+            .map_err(|_| CatalogError::Closed)?
+            .take();
+        if let Some(runtimes) = runtimes {
             let inner = self.inner.clone();
             let complete = inner.complete.clone();
-            tokio::spawn(async move {
+            let drained = inner.drained.clone();
+            let mut internal_closes = inner.internal_closes.subscribe();
+            self.inner.executors.write.spawn(async move {
                 let owner = tokio::spawn(async move {
+                    inner.lifecycle.seal_writes();
                     let catalog = inner.catalog.close().await;
                     let gc = match &inner.gc {
                         Some(owner) => owner.close().await.map_err(gc_startup::error),
@@ -323,10 +376,28 @@ impl<O: MetadataObjects> Database<O> {
                         "close owner ended unexpectedly: {error}"
                     )))
                 });
-                complete.send_replace(Some(result));
+                drained.send_replace(Some(result.clone()));
+                while *internal_closes.borrow_and_update() != 0 {
+                    if internal_closes.changed().await.is_err() {
+                        break;
+                    }
+                }
+                let completed = complete.clone();
+                if let Err(error) = runtimes.shutdown(move || {
+                    completed.send_replace(Some(result));
+                }) {
+                    complete
+                        .send_replace(Some(Err(CatalogError::RecoveryRequired(error.to_string()))));
+                }
             });
         }
-        let mut complete = self.inner.complete.subscribe();
+        // An owned worker cannot wait for its own runtime to join. External
+        // observers always wait for both drain and runtime shutdown.
+        let mut complete = if internal {
+            self.inner.drained.subscribe()
+        } else {
+            self.inner.complete.subscribe()
+        };
         loop {
             if let Some(result) = complete.borrow_and_update().clone() {
                 return result;

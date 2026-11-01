@@ -20,6 +20,7 @@ pub struct KivoConfig {
     pub format_version: u32,
     #[serde(rename = "env")]
     pub environment: String,
+    pub threads: super::ThreadConfig,
     pub s3: S3Config,
     pub objects: super::ObjectLimits,
     pub catalog: CatalogConfig,
@@ -40,6 +41,7 @@ impl Default for KivoConfig {
         Self {
             format_version: FORMAT_VERSION,
             environment: "dev".into(),
+            threads: super::ThreadConfig::default(),
             s3: S3Config::default(),
             objects: super::ObjectLimits::default(),
             catalog: CatalogConfig::default(),
@@ -137,6 +139,7 @@ impl KivoConfig {
             ),
             "KIVODB_ENV must be dev, test, staging, or prod",
         )?;
+        self.threads.groups()?;
         self.s3.validate()?;
         self.objects.validate()?;
         self.catalog.validate()?;
@@ -778,6 +781,9 @@ mod tests {
             [s3]
             bucket = "file-bucket"
             endpoint = "http://localhost:9000"
+            [threads]
+            total = 12
+            read_ratio = 0.5
             [checkpoint]
             interval = "30s"
             workers = 2
@@ -785,6 +791,8 @@ mod tests {
         )
         .unwrap();
         let file = KivoConfig::load_with_environment(Some(&path), env(&[])).unwrap();
+        assert_eq!(file.threads.total, 12);
+        assert_eq!(file.threads.read_ratio, 0.5);
         assert_eq!(file.s3.bucket, "file-bucket");
         assert_eq!(file.checkpoint.interval, Duration::from_secs(30));
         let merged = KivoConfig::load_with_environment(
@@ -795,6 +803,8 @@ mod tests {
                 ("KIVODB_S3__FORCE_PATH_STYLE", "true"),
                 ("KIVODB_CHECKPOINT__INTERVAL", "2m"),
                 ("KIVODB_WRITE__MAX_RPS", "23"),
+                ("KIVODB_THREADS__TOTAL", "8"),
+                ("KIVODB_THREADS__READ_RATIO", "0.75"),
                 ("KIVODB_DYNAMIC__MAX_NODES", "4096"),
                 ("KIVODB_COMPACTION__MIN_READ_GAIN", "0.125"),
                 ("KIVODB_ENV", "prod"),
@@ -803,6 +813,8 @@ mod tests {
             ]),
         )
         .unwrap();
+        assert_eq!(merged.threads.total, 8);
+        assert_eq!(merged.threads.read_ratio, 0.75);
         assert_eq!(merged.s3.bucket, "env-bucket");
         assert!(merged.s3.endpoint.is_empty());
         assert!(merged.s3.force_path_style);

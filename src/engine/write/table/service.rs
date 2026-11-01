@@ -11,6 +11,7 @@ use crate::directory::bbtree::ExactResources;
 use crate::domain::error::EngineError;
 use crate::protection::Registry;
 use crate::resources::{Claim, Ledger, ReservedPool};
+use crate::runtime::Executors;
 use crate::wal::{WalExecutor, WalStore};
 use crate::write::{compaction, indexing, input, operation_id};
 
@@ -29,10 +30,20 @@ impl WriteService {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn new_with_ids(
         store: Arc<WalStore>,
         config: &KivoConfig,
         operation_ids: Arc<dyn operation_id::OperationIds>,
+    ) -> Result<Arc<Self>, EngineError> {
+        Self::with_executors(store, config, operation_ids, Executors::current())
+    }
+
+    pub(crate) fn with_executors(
+        store: Arc<WalStore>,
+        config: &KivoConfig,
+        operation_ids: Arc<dyn operation_id::OperationIds>,
+        executors: Executors,
     ) -> Result<Arc<Self>, EngineError> {
         let maintenance = MaintenanceLimits::for_config(config).map_err(input::invalid)?;
         if config.write.max_group_records > config.wal.max_group_records
@@ -126,8 +137,14 @@ impl WriteService {
             scheduler: Arc::new(indexing::Scheduler::default()),
             health_changed: indexing::channel(),
             store: store.clone(),
-            wal: WalExecutor::with_resources(store, &config.write, resources)
-                .map_err(wal_rejected)?,
+            wal: WalExecutor::with_resources(
+                store,
+                &config.write,
+                resources,
+                executors.write.clone(),
+            )
+            .map_err(wal_rejected)?,
+            executors,
         }))
     }
 }

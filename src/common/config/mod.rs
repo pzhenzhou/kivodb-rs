@@ -66,3 +66,6 @@ pub use exact::{
     EXACT_L0_BATCH_ENTRIES, EXACT_L0_LAYERS, EXACT_MIN_MEMORY_BYTES, EXACT_SHARD_ENTRIES,
     ExactConfig,
 };
+
+mod threads;
+pub use threads::{ThreadConfig, ThreadGroups};

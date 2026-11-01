@@ -627,9 +627,14 @@ impl WriteTable {
             match begin_cleanup(&self.inner) {
                 Ok(directory) => {
                     let owner = self.inner.clone();
-                    Some(tokio::spawn(async move {
-                        finish_cleanup(&owner, directory).await
-                    }))
+                    Some(
+                        owner
+                            .service
+                            .executors
+                            .checkpoint
+                            .clone()
+                            .spawn(async move { finish_cleanup(&owner, directory).await }),
+                    )
                 }
                 Err(EngineError::ResourceExhausted {
                     resource: "checkpoint cleanup in progress",
@@ -691,16 +696,21 @@ impl Scheduler {
             };
             queue.workers += 1;
             let scheduler = self.clone();
-            tokio::spawn(async move {
-                turn(&table, input, permit).await;
-                let mut q = scheduler
-                    .checkpoints
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                q.workers -= 1;
-                drop(q);
-                scheduler.kick_checkpoint();
-            });
+            table
+                .service
+                .executors
+                .checkpoint
+                .clone()
+                .spawn(async move {
+                    turn(&table, input, permit).await;
+                    let mut q = scheduler
+                        .checkpoints
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    q.workers -= 1;
+                    drop(q);
+                    scheduler.kick_checkpoint();
+                });
         }
     }
 
@@ -729,6 +739,8 @@ pub(super) async fn turn(
     input: checkpoint::build::Input,
     permit: OwnedSemaphorePermit,
 ) {
+    #[cfg(test)]
+    table.service.executors.probe.record("checkpoint");
     let config = table.service.config.checkpoint.clone();
     let cpu = table
         .service

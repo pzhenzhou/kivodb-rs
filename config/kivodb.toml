@@ -6,6 +6,13 @@
 # Byte sizes are integers; durations use strings such as "200us", "30s", "1m".
 format_version = 1
 
+[threads]
+# total defaults to max(available CPU parallelism, 5). Includes reserved read workers.
+# total = 10
+# Read share of (total - 3); round down and keep read/write at least one each.
+read_ratio = 0.75
+# Blocking I/O and the shutdown coordinator are outside the async worker total.
+
 [s3]
 bucket = ""
 prefix = "kivodb/"

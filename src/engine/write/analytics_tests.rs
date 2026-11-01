@@ -83,6 +83,15 @@ pub(super) async fn fixture_with_layout(
     limits: crate::common::config::AnalyticsFormatLimits,
     layout: crate::catalog::PhysicalLayoutSpec,
 ) -> (Arc<WriteService>, WriteTable, Arc<Source>) {
+    fixture_with_executors(c, limits, layout, crate::runtime::Executors::current()).await
+}
+
+pub(super) async fn fixture_with_executors(
+    c: &KivoConfig,
+    limits: crate::common::config::AnalyticsFormatLimits,
+    layout: crate::catalog::PhysicalLayoutSpec,
+    executors: crate::runtime::Executors,
+) -> (Arc<WriteService>, WriteTable, Arc<Source>) {
     let mut spec: crate::catalog::TableSpec = serde_json::from_value(serde_json::json!({"name":"analytics", "columns":{"id":{"type":"int64"}}, "keys":{"pk":["id"]}, "primary_key":"pk", "value":{"nullable":true}})).unwrap();
     spec.analytics = Some(crate::catalog::AnalyticsSpec { layout, limits });
     let definition = Arc::new(
@@ -103,10 +112,11 @@ pub(super) async fn fixture_with_layout(
         .await
         .unwrap(),
     );
-    let service = WriteService::new_with_ids(
+    let service = WriteService::with_executors(
         store,
         c,
         Arc::new(operation_id::TimeOrderedIds::new().unwrap()),
+        executors,
     )
     .unwrap();
     service
