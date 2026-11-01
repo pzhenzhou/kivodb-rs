@@ -1,6 +1,6 @@
 # kivodb-rs 读路径高层设计
 
-状态：设计草稿，2026 年 10 月 25 日。第 1–3 部分和第 6 部分已完成。第 4 部分已完成，10.1 中的第 1–8 项已核对，S9 待核对。第 7 部分已完成，10.1 第 10–12 项待核对。第 8 部分已完成。第 5 部分已完成，10.1 第 13 项待核对。第 9 部分已完成。本文从读路径需求出发，规定读路径由哪些组件组成、组件之间的边界和数据流。本文不规定接口签名和数据结构细节，它们在详细设计中确定。
+状态：已完成，2026 年 11 月 1 日。第 1–9 部分已完成，10.1 的第 1–13 项已核对。各部分"详细设计中确定的事项"和 10.2 的测量留给详细设计和实现阶段。本文从读路径需求出发，规定读路径由哪些组件组成、组件之间的边界和数据流。本文不规定接口签名和数据结构细节，它们在详细设计中确定。
 
 2026 年 10 月 30 日修正：第 0、1 部分和 2.1 按当前代码修正。读路径的代码还没有开始实现。修正的依据是 write path、index、checkpoint 和 compaction 已经产出的结构，读路径将读取这些结构。
 
@@ -422,13 +422,13 @@ Dynamic 指 `value`、`variant_get` 和 `try_variant_get`。
 | S6 | 对象字段递归拆分，深度有上限。数组不拆分，整体留在 `value` | 数组的拆分增加 LIST 层级。S1–S3 的过滤和分组针对对象字段。以后需要时再扩展 |
 | S7 | 每行保留自己的字段名字典。KivoDB 不建立文件级字典。Vortex 的编码去掉重复的 `metadata` | 字段集合和字段插入顺序都相同的行生成相同的 `metadata` 字节（`src/engine/storage/dynamic.rs:82-91` 每行使用一个新的 `VariantBuilder`）；插入顺序不同时，字节不同。同构数据中，Vortex 把 `metadata` 列编码成常量（临时测试：8192 行 9 字节），字段名只存一次。字段集合有 4–1000 种时，Vortex 用 dict 编码 `metadata`（10.1 第 5 项）。编码由 Vortex 按数据选择，KivoDB 不依赖固定的编码。文件级字典要在写入时按新编号重写每行的 `value`；导出成 Arrow 时，每行都会带上整个文件的字典，内存随字典大小乘以行数增长 |
 | S8 | KivoDB 复用 arrow-rs 的 `shred_variant`、`unshred_variant` 和 `variant_get`。把 `parquet-variant-compute` 改为直接依赖，需要单独批准 | 复用已经实现的规范代码，KivoDB 只写选路径、写入、统计和读取组合 |
-| S9 | Vortex 中，Dynamic 的 struct 和每个对象层的 `typed_value` struct 都存成不可为 NULL。父层的 NULL 下推到子列。读回时按两条规则恢复：`metadata` 为空字节时，整个值是 NULL；同一层的 `value` 不为 NULL 并且不是对象时，这一层的 `typed_value` 是 NULL。这个映射和 `storage_schema` 放在同一处（`src/engine/storage/variant.rs`） | Vortex 不为可为 NULL 的 struct 之下的列写 zone map（4.1.1）。不下推时，拆出的路径在文件内不能按块剪枝。两条规则都能从数据推导：合法的 Variant `metadata` 至少有 1 个字节；规范规定，`typed_value` 是对象时，不为 NULL 的 `value` 也必须是对象。代价：单独判断整个值是否为 NULL 时，要读 `metadata`。规则需要核对（10.1 第 9 项） |
+| S9 | Vortex 中，Dynamic 的 struct 和每个对象层的 `typed_value` struct 都存成不可为 NULL。父层的 NULL 下推到子列。每个对象层增加一个不可为 NULL 的 Boolean 列 `object_present`，保存这一层 `typed_value` 原来的 validity：路径缺失时为 false，对象存在时（包括空对象 `{}`）为 true。读回时，`metadata` 为空字节表示整个值是 SQL NULL；其他行先按 `object_present` 恢复每一层 `typed_value` 的 validity，再交给 `unshred_variant`。读一个对象层的子列时，也读这一层的 `object_present`。这个映射和 `storage_schema` 放在同一处（`src/engine/storage/variant.rs`） | Vortex 不为可为 NULL 的 struct 之下的列写 zone map（4.1.1）。不下推时，拆出的路径在文件内不能按块剪枝。只用 `metadata` 和 `value` 推导 validity 会丢信息：路径缺失和空对象 `{}` 下推后的物理数据相同（10.1 第 9 项）。`object_present` 单独保存这个区别。合法的 Variant `metadata` 至少有 1 个字节，所以空字节可以表示 SQL NULL。规范规定，`typed_value` 是对象时，不为 NULL 的 `value` 也必须是对象；这条约束只用于校验，不能代替 `object_present`。代价：每行每个对象层 1 bit（压缩前）；单独判断整个值是否为 NULL 时，要读 `metadata` |
 
 #### 4.1.3 统计和剪枝
 
 | 规则 | 原因 |
 | --- | --- |
-| 文件内：S9 使 `typed_value` 的子列没有可为 NULL 的父层，Vortex 为它们建 zone map，按块剪枝。KivoDB 只在这个文件中该路径的 `value` 全部为 NULL 时，才把路径条件交给 Vortex 的过滤 | S1、S9。不下推时，这些子列没有 zone map（10.1 第 4 项）。S9 的效果需要核对（10.1 第 9 项） |
+| 文件内：S9 使 `typed_value` 的子列没有可为 NULL 的父层，Vortex 为它们建 zone map，按块剪枝。KivoDB 只在这个文件中该路径的 `value` 全部为 NULL 时，才把路径条件交给 Vortex 的过滤 | S1、S9。不下推时，这些子列没有 zone map（10.1 第 4 项）。下推后，`metadata`、`value`、路径列和 `object_present` 都有 zone map（10.1 第 9 项）。统计的种类由类型和数据决定：字符串列的 min 和 max 有长度上限，全部为 NULL 的列只有 null 计数。有 zone map 不证明读取量减少，按块剪枝的收益没有测量 |
 | 文件间：zonemap 为每个文件记录拆出路径的 min、max 和 null 计数。这些统计按路径为键保存，不使用表级的固定 schema。剪枝时通过 4.2 P4 的虚拟列使用它们 | 每个文件拆出的路径不同（S2）。Iceberg v3 用相同的方式保存 Variant 的上下界：一个 Variant 对象，键是规范化的 JSON path |
 | 只有当这个路径的 `value` 在文件中全部为 NULL 时，统计才能用于剪枝 | 规范的规定。`value` 中有其他类型的值时，min 和 max 不描述这些值。Iceberg 也不为混合类型的路径写上下界 |
 | 剪枝只用于与拆出类型相同的比较，以及 IS NULL 和 IS NOT NULL。类型不同的比较不剪枝 | 规范的规定。类型转换由查询引擎决定，剪枝不能替引擎做转换 |
@@ -611,10 +611,10 @@ T3 满足时，`COUNT(*)` 由 DataFusion 直接用元数据回答，不读任何
 | G3：热缓存时不访问 S3；冷缓存时，往返次数最多按数据量的对数增长。计数器统计 S3 请求数和往返次数 | `kivodb-read-path-performance-requirements.md` G3 | 并行发出的请求只算一次往返；请求数单独统计 |
 | exact PK directory 的一次查找最多读 4 个内存层（3 个 L0 和 1 个 T）和 1 个本地 SSD shard（mmap），不访问 S3。返回 `None` 只证明它覆盖的文件中没有这个 key | `docs/index-structure-decision.md` Decision 2–3；`src/engine/directory/bbtree/directory.rs:169-198` | 已覆盖文件的定位不需要 S3 |
 | exact PK directory 只保存存活的条目。内存层用墓碑压住旧 shard 中的同一个 key。返回的位置落在已删除的行上时，现有 adapter 返回 `Corruption` | `src/engine/directory/bbtree/value.rs:87-88`；`src/engine/index/exact_source.rs:222-245` | 删除检查只是校验，可以和取行并行 |
-| 只有 compaction 的输出文件是未覆盖的（`pk_covered = !physical_rewrite()`）。下一次 checkpoint 时，exact PK directory 的 generation 等于上一个 generation，才把它们标为已覆盖 | `src/engine/write/checkpoint_build/freeze.rs:285`；`src/engine/write/checkpoint_build/zonemap.rs:42-80` | 每次 compaction 之后都有一个窗口。代码中没有找到窗口长度或未覆盖文件数的上限 |
-| 窗口内，exact PK directory 可能返回已经被 compaction 移除的文件；adapter 改用未覆盖文件的扫描结果 | `exact_source.rs:146-158` | 窗口内，每次 PK 查找都要处理全部未覆盖文件 |
+| compaction 在 CAS 前已经构建包含新位置的 exact 候选目录，并上传 PK delta，需要时上传新 shard 和 snapshot。但输出文件写成未覆盖（`pk_covered = !physical_rewrite()`）。后续某一代发布时，exact PK directory 的 generation 等于上一代，才把上一代仍存活的文件标为已覆盖；这一代可以是 checkpoint，也可以是 compaction | `src/engine/write/checkpoint_build/freeze.rs:285`、`:594-600`；`src/engine/write/checkpoint_build/zonemap.rs:42-78` | 每次 compaction 之后都有一个窗口。代码中没有找到窗口长度或未覆盖文件数的上限 |
+| 窗口内，exact PK directory 已经指向新位置，但未覆盖的文件仍按未覆盖文件处理。exact PK directory 返回的文件不在 manifest 中时，adapter 改用未覆盖文件的扫描结果 | `exact_source.rs:146-158` | 窗口内，每次 PK 查找都要处理全部未覆盖文件，这是多余的工作 |
 | `PkFiles` 对每个未覆盖文件下载完整对象、解码 PK 列，不经过缓存。设计说明它是写路径的安全网，不是查询扫描 | `src/engine/index/pk_files.rs:119-175`；`docs/index-tree-contract.md:28-32` | 查询路径不能使用它 |
-| compaction 生成本地的 relocation 记录（旧行号 → 输出文件和新行号，每条 24 字节），发布时用它重映射 `FileOverlay`。设计规定 compaction 在 manifest CAS 之前发布完整的远端 PK relocation | `src/engine/checkpoint/compaction/mapping.rs`；`src/engine/write/publication/analytics.rs:296-340`；`docs/index-persistence-format.md:143-146` | 方案 A 需要的数据在发布时可能已经存在（10.1 第 13 项） |
+| compaction 生成本地的 relocation 记录（旧行号 → 输出文件和新行号，每条 24 字节），发布时用它重映射 `FileOverlay`。设计规定 compaction 在 manifest CAS 之前发布完整的远端 PK relocation | `src/engine/checkpoint/compaction/mapping.rs`；`src/engine/write/publication/analytics.rs:296-340`；`docs/index-persistence-format.md:143-146` | 方案 A 需要的数据在发布时已经存在（10.1 第 13 项） |
 | cluster tuple 可以以非 PK 列开头 | `src/catalog/layout.rs:179-184` | zonemap 的 cluster 范围一般不能按 PK 剪枝；只有 PK bloom 可以 |
 | 读路径还没有公开的查询 API。D3 只确定了 `$1` 的语法 | 2.3 | 入口由本部分决定 |
 
@@ -627,19 +627,19 @@ T3 满足时，`COUNT(*)` 由 DataFusion 直接用元数据回答，不读任何
 | L3 | PK 路径的结果也经过可见行选择（M2）：base 位置不能在 `FileOverlay` 中，也不能在 deletion selection 中 | PK 路径和扫描的结果一致 |
 | L4 | 取行：base 行用 Vortex 读取行范围 `[ordinal, ordinal+1)`，只读查询投影的列，经过 footer 缓存和 segment 缓存；Tail 行和增量行从内存读取。有多个 key 时按文件分组，每个文件一个任务，任务数不超过 T_q。deletion 页和数据 segment 并行读取 | 冷缓存时，往返次数是常数：footer 一次，segment 一次。热缓存时不访问 S3 |
 | L5 | 增量和 Tail 中都没有这个 key，exact PK directory 返回 `None`，而且没有未覆盖的文件时，才判定不存在，不需要 S3。有未覆盖的文件时，必须查完这些文件才能判定不存在 | 错误和未覆盖的文件不能变成不存在的结果（`docs/index-tree-contract.md`） |
-| L6 | compaction 安装时，把 relocation 应用到 exact PK directory，并直接把输出文件标为已覆盖，不留下未覆盖窗口（方案 A）。5.3 规定细节 | 新数据和它的索引在同一次发布中一起可见。窗口内的查找成本随未覆盖文件数线性增长，不满足 G3 |
+| L6 | compaction 在 CAS 前构建包含新位置的 exact 候选目录，并上传 PK delta 或 snapshot（现有代码）。输出文件在同一代标为已覆盖，不留下未覆盖窗口（方案 A）。CAS 后，先完成本地 exact 安装，再发布新 ReadView；本地安装失败时不发布。5.3 规定细节 | 新数据和它的索引在同一次发布中一起可见。窗口内的查找成本随未覆盖文件数线性增长，不满足 G3。新位置在 CAS 前已经持久化，所以同代确认不增加构建工作（10.1 第 13 项） |
 | L7 | PK 路径的取消、错误和 S3 故障处理沿用 K5 和第 8 部分 | 不另定规则 |
 
 ### 5.3 未覆盖文件（L6）
 
 | 方案 | 做法 | 地位 |
 | --- | --- | --- |
-| A | compaction 安装时，把 relocation 应用到 exact PK directory（例如作为一个 L0 层），并把输出文件标为已覆盖。compaction 的文件重写和 relocation 的生成不变；安装步骤增加这一步 | 决定 |
-| A 的备选落地方式：转换表 | 安装时保留 relocation 记录，查找时把 exact PK directory 返回的旧位置翻译成新位置。exact PK directory 赶上以后，删除这份记录。查找仍然是对数级，不扫描文件 | 10.1 第 13 项发现 A 的直接做法不可行时采用（例如一次 compaction 的映射放不进一个 L0 层） |
+| A | 复用现有的 exact 构建：内存层预算允许时生成本代的 L0 层，否则重写 shard。输出文件在同一代标为已覆盖。compaction 的文件重写、relocation 的生成和 exact 的构建都不变，只改覆盖的确认时机 | 决定 |
+| 转换表 | 查找时把 exact PK directory 返回的旧位置翻译成新位置 | 不采用。`EXACT_L0_BATCH_ENTRIES`（32,768）只是构建时每批的条目数，不是层的容量上限；内存层放不下时，现有代码重写 shard。远端 PK delta 只保存新位置，不能当作转换表 |
 | B | 窗口内，查询并行读取每个未覆盖文件的 PK 列 segment，读取经过缓存；有 PK bloom 时先剪枝。往返次数仍是常数，S3 请求数随未覆盖文件数线性增长 | 只作为 A 实现之前的基线 |
 | C | 沿用 `PkFiles` 的整对象读取：每个文件最多读 64 MiB，不经过缓存 | 不采用 |
 
-方案 A 也要覆盖 compaction 进行期间写入的行。发布时，`remap_overlay` 已经对 `FileOverlay` 做同样的重映射；exact PK directory 要做相同的处理。
+方案 A 也要覆盖 compaction 进行期间写入的行，现有代码已经处理。已进入 base 的写入按旧位置和版本戳校验，捕获后新删除的行（`D_new`）跳过 relocation（`src/engine/write/checkpoint_build/freeze.rs:594-597`）。仍在 Tail (C, Q] 中的写入，由 `remap_overlay` 重映射 `FileOverlay`。两部分随同一个 ReadView 安装。
 
 ### 5.4 成本
 
@@ -650,6 +650,7 @@ T3 满足时，`COUNT(*)` 由 DataFusion 直接用元数据回答，不读任何
 | k | 一个查询要查的 key 数 | 点查时 k = 1 |
 | m | 增量 (Q, I] 中的 mutation 数 | 原始记录总字节不超过 `write.retained_bytes`（默认 512 MiB） |
 | n_T | Tail (C, Q] 的 `primary` 条目数 | 由 checkpoint 的间隔决定 |
+| n_i | exact PK directory 第 i 个 L0 层的条目数 | 由这一代的变更数决定，受内存层预算约束 |
 | n_t | exact PK directory 的 T 层条目数 | 受内存层预算约束（默认 512 MB） |
 | S | shard 数 | 每个 shard 最多 1,000,000 个条目（`EXACT_SHARD_ENTRIES`） |
 | B | bbtree 节点的扇出 | 默认叶子页 1024 字节，内部页 512 字节 |
@@ -659,7 +660,7 @@ T3 满足时，`COUNT(*)` 由 DataFusion 直接用元数据回答，不读任何
 | 步骤 | 结构 | 复杂度 | 依据 |
 | --- | --- | --- | --- |
 | 1. 增量和 Tail | V4 得到的私有 `primary` 同时包含 Tail 和增量（imbl `OrdMap`，持久化 B 树）。已索引可见时，直接查已发布的 `primary` | O(log(n_T + m)) | `src/engine/index/snapshot.rs:8`、`:55` |
-| 2. exact PK directory 的内存层 | 最多 3 个 L0 层（按每层 32,768 个条目设计）和 1 个 T 层，都是 bbtree map | 3 × O(log_B 32,768) + O(log_B n_t) | `directory.rs:169-180`；`src/common/config/exact.rs:6` |
+| 2. exact PK directory 的内存层 | 最多 3 个 L0 层和 1 个 T 层，都是 bbtree map | Σ O(log_B n_i)（最多 3 项）+ O(log_B n_t) | `directory.rs:169-180`；`src/engine/directory/bbtree/layer.rs:67`、`:176` |
 | 3. 选 shard | 按 shard 下界做 `partition_point` | O(log S) | `directory.rs:184-186` |
 | 4. 查 shard | mmap 读取 bbtree，每次批量查 8 个 key（`get_many`） | O(log_B 10⁶)。按默认节点大小估计，树高约 5 层（估计，没有测量）。热时在 OS page cache 中，冷时触发本地 SSD 的 page fault，不访问 S3 | `src/engine/directory/bbtree/shard.rs:242-290` |
 | 5. 文件身份 | zonemap 的 `HashMap<FileID, FilePosition>` | O(1) | `docs/index-persistence-format.md:134` |
@@ -701,7 +702,7 @@ exact PK directory 分层的原因：每个 generation 只构建一个小的 L0 
 | --- | --- | --- | --- |
 | 索引放在每个数据文件里 | ClickHouse、Kudu | ClickHouse 每个 part 有自己的稀疏主键索引（默认每 8192 行一个条目），合并时新 part 的主键索引随之合并。Kudu 每个 DiskRowSet 有 key 的 bloom 和 min/max | compaction 没有窗口，但查找要检查每个范围或 bloom 匹配的文件，成本随文件数增长。kivodb 已排除（`docs/index-structure-decision.md` Alternative C）。采用它的原则：新数据和它的索引一起可见 |
 | 全局索引指向粗粒度的稳定位置 | Paimon（动态 bucket） | 本地 RocksDB 保存 key → 分区和 bucket。compaction 只在 bucket 内移动行，不改变索引 | 定位到 bucket 后还要在 bucket 内查找。kivodb 定位到行 |
-| 全局索引指向精确的行位置 | Lance、Doris | Lance 默认在 compaction 时重映射所有索引，避免查询退化；可选的 Fragment Reuse Index 推迟重映射，加载索引时翻译旧行地址，版本越多加载越慢，需要定期清理。Doris merge-on-write 在 compaction 完成时用 rowid 转换表更新 delete bitmap，再替换输入 | L6 采用同一步重映射；转换表是备选落地方式。Doris 的问题（compaction 期间新写入的 delete bitmap 没有重新计算，PR #63167）说明并发写入必须进入重映射（5.3） |
+| 全局索引指向精确的行位置 | Lance、Doris | Lance 默认在 compaction 时重映射所有索引，避免查询退化；可选的 Fragment Reuse Index 推迟重映射，加载索引时翻译旧行地址，版本越多加载越慢，需要定期清理。Doris merge-on-write 在 compaction 完成时用 rowid 转换表更新 delete bitmap，再替换输入 | L6 采用同一步重映射，不采用转换表。Doris 的问题（compaction 期间新写入的 delete bitmap 没有重新计算，PR #63167）说明并发写入必须进入重映射（5.3） |
 
 ### 5.7 详细设计中确定的事项
 
@@ -709,7 +710,7 @@ exact PK directory 分层的原因：每个 generation 只构建一个小的 L0 
 | --- | --- |
 | 识别完整 PK 条件的规则；PK 查找算子的接口 | L1 |
 | 多个 key 时的分组和任务划分 | L4 |
-| 方案 A 的落地方式：L0 层或转换表 | L6；10.1 第 13 项 |
+| 同代确认对应的持久化合同修改（`docs/index-persistence-format.md:143-146` 现在规定由下一代确认覆盖），以及同代确认的故障测试 | L6；10.1 第 13 项 |
 | 方案 B 的读取方式：PK 列 segment 的读取和 bloom 剪枝 | 5.3 |
 
 ## 6 缓存
@@ -832,10 +833,10 @@ G5 评估器回放一个 kivodb trace：持续写入，同时进行 checkpoint �
 | --- | --- | --- |
 | K1 | DataFusion 的 `target_partitions` 等于这个查询的线程上限 T_q（K8），不使用机器核数 | 线程数由 `kivodb-resource-management.md` 第 3 节的配置决定。DataFusion 和 v2 的默认值都会超出这个配置 |
 | K2 | 表提供者返回一个 KivoDB 扫描算子，它有 T_q 个 partition。这些 partition 共用一个任务队列。任务分为三类：一个 base 文件的一个行范围（大文件拆成多个行范围）、一组 Tail 页、增量。每个 partition 做完一个任务，就取下一个任务。每个 base 任务仍然走"KivoDB 可见性数据源 → Vortex 扫描"，这是 10.1 第 1 项已经验证的单文件路径。这个决定代替原来"每个文件一个 v2 子计划，用 `UnionExec` 组合"的做法，M4 已按本决定修改 | 每个文件一个子计划时，DataFusion 为每个子计划起一个 task，并发数等于文件数，内存和 I/O 没有上限。按文件静态分组时，文件大小不均会使 partition 之间的工作量不均。共享队列同时解决这两个问题（7.4）。Tail 页组也成为任务，可以并行执行；`kivodb-resource-management.md` 第 7 节指出，Tail 只有一个 partition 时扫描是串行的 |
-| K3 | 每个 base 任务内部的 Vortex 并发固定为 1 | 并行来自队列中的多个任务。一个查询同时运行的扫描任务数等于 T_q，有确定的上限 |
+| K3 | 一个 base 任务内部同时推进的 Vortex split 数，不超过这个任务行范围内的 split 数。Vortex 按 8192 行的倍数切 split；默认文件有 8192 或 16384 行，所以一个任务最多推进 2 个 split。KivoDB 不用 `with_concurrency` 限制这个数：Vortex 0.90 会把它乘以机器核数（`vortex-layout-0.90.0/src/scan/repeated_scan.rs:243`） | 并行来自队列中的多个任务。上限由文件行数的配置决定，可以从配置推导，不依赖测量。在途读取另受 Range 限额约束（K4） |
 | K4 | 一个 DataFusion `MemoryPool`（`FairSpillPool`）是查询类内存的唯一账本。算子、增量解析和增量 PK 集合都从这个账本申请。ReadView 留住的旧版本字节按发布版本只记一次。每个查询有一个计数视图，它先检查这个查询的上限 M_q（K8），再向共享的池申请；M1 用它显示每个查询的内存。扫描缓冲区计入预留空间。在途读取的字节受全局 Range 限额约束，并且保留给 Q 和 checkpoint 的额度不变 | 只用一个账本，避免多个限额互相不知道对方。`FairSpillPool` 使一个查询的可 spill 内存不超过平均份额。在途读取的规则沿用 `docs/index-read-boundaries.md` |
 | K5 | 每个查询的登记项持有取消标记和任务登记。KivoDB 的 Vortex `Executor` 把这个查询的 Vortex 任务登记进去。对象读取在调度新请求前检查取消标记。结果流释放后，KivoDB 不再调度新任务。Close 和 DROP 等待登记的任务结束 | 落实 3.5、R6、R8c。原生的结果流释放不会停止已经开始的读取（10.1 第 2 项） |
-| K6 | 每个查询的执行流在读 runtime 的一个 task 中运行，结果通过 channel 交给 `RecordCursor`。这个 task 因 panic 结束时，查询返回内部错误。共享组件（缓存、查询登记表）的临界区不调用处理查询数据的代码。KivoDB 扫描算子的执行流用 `make_cooperative` 包装，或者声明为协作调度 | 满足 R7：一个查询的 panic 停在它自己的 task 里，共享的锁不会进入 poison 状态。协作调度使一个查询不能长时间占住工作线程 |
+| K6 | 每个查询的执行流在读 runtime 的一个 task 中运行，结果通过 channel 交给 `RecordCursor`。这个 task 因 panic 结束时，查询返回内部错误。共享组件（缓存、查询登记表）的临界区不调用处理查询数据的代码。KivoDB 扫描算子用 `make_cooperative` 包装输出流，或者实现同等的让出后再声明为协作调度。只声明协作调度不会让出线程 | 满足 R7：一个查询的 panic 停在它自己的 task 里，共享的锁不会进入 poison 状态。协作调度使一个查询不能长时间占住工作线程。包装只在 batch 之间让出，不能打断一次长时间的同步计算（10.1 第 12 项） |
 | K7 | spill 使用 DataFusion 的 `DiskManager`，放在 KivoDB 专用的子目录中，上限由配置决定。启动时只清理这个子目录 | 实现 R10 和 `kivodb-resource-management.md` 第 5 节的已有决定 |
 | K8 | 每个查询有两个上限：线程上限 T_q 和内存上限 M_q。T_q 的默认值是全部前台读线程。M_q 的默认值小于整个查询内存池。默认值来自配置；宿主可以在每次查询时传入更低的值。全局查询内存限制保持不变。KivoDB 不提供资源组 | CPU 可以被别的查询抢回来，所以一个查询在系统空闲时可以用满全部读线程（G6）。不采用"每个查询只用一个线程"：单个查询的延迟不再随线程数下降，只有一个查询时其余线程空闲，违背 G6 的单查询延迟指标。内存不能被抢回来：查询占住的内存，要等它结束或者 spill 才释放。M_q 小于整个池，所以一个查询占不满整个池。全局限制约束总量，单查询上限约束一个查询的份额，两者不冲突。KivoDB 是嵌入式库，没有用户身份，不能把用户绑定到资源组；每次查询传入上限，起到同样的作用 |
 | K9 | 查询在开始执行前申请一份内存授予。授予不够时，查询在内存准入队列中按到达顺序（FIFO）等待。查询在执行中不等待内存。7.3 规定细节 | 申请失败就立即返回时，释放出来的内存往往先被小查询拿走，大查询每次重试都失败（饥饿）。执行中等待内存会造成死锁：两个查询各占一部分内存，又都在等对方释放。查询开始前还没有占任何内存，所以在开始前等待不会造成死锁 |
@@ -1092,7 +1093,7 @@ G5 评估器回放一个 kivodb trace：持续写入，同时进行 checkpoint �
 
 ### 10.1 设计前要核对的事实（正确性和能力）
 
-2026 年 11 月 1 日核对了第 1–8 项。核对使用独立的临时 crate：vortex 和 vortex-datafusion 0.90.0、DataFusion 55.2.0、Arrow 59.3.0。数据跨越 3 个行块，每个查询都和独立计算的参考结果比较。第 1–7 项的文件由临时 crate 按相同的 Vortex 写入设置生成，没有 `ChecksumStrategy`；第 8 项使用真实的写入、checkpoint 和 compaction 代码。
+2026 年 11 月 1 日核对了第 1–13 项。核对使用独立的临时 crate：vortex 和 vortex-datafusion 0.90.0、DataFusion 55.2.0、Arrow 59.3.0。数据跨越 3 个行块，每个查询都和独立计算的参考结果比较。第 1–7 项和第 9–12 项的文件由临时 crate 按相同的 Vortex 写入设置生成，没有 `ChecksumStrategy`；第 8 项使用真实的写入、checkpoint 和 compaction 代码；第 13 项是源码核对，没有运行代码。
 
 | 事项 | 结论 | 影响的部分 |
 | --- | --- | --- |
@@ -1104,11 +1105,11 @@ G5 评估器回放一个 kivodb trace：持续写入，同时进行 checkpoint �
 | 6. v2 能否对不同文件使用不同的子列 projection | 有条件能。每个文件一个 v2 子计划，在子计划内投影和计算，再用 `UnionExec` 组合。一个扫描请求不能同时表达两种物理 schema | 4.1.4、M4 |
 | 7. `variant_get` 条件改写成虚拟列后，能否正确参与剪枝 | 能。没有漏掉有结果的文件；null 计数要包括路径缺失的行 | 4.1.3、4.2.3 |
 | 8. `FileOverlay` 和 `live` 能否直接给出行数 | 能。`RowSelection` 保存基数，`LivePage` 在内存中计数，deletion selection 的基数在 zonemap 中。小规模测试的 12 个场景中，公式与逐行结果一致，两个集合不相交。20,000 行的测试被测试的资源限额阻止，跨 65536 行页边界的检查在实现阶段的测试中完成 | T2、T3 |
-| 9. S9 的还原规则是否无损；下推后，路径列和 `metadata`、`value` 是否得到 zone map | 待核对 | S9、4.1.3 |
-| 10. 一个 partition 能否依次执行多个文件的扫描任务，包括带行选择的行范围任务 | 待核对 | K2、K3 |
-| 11. 自定义 Vortex `Executor` 能否登记一个查询的全部 Vortex 任务，并在结果流释放后等到它们结束 | 待核对 | K5、3.5 |
-| 12. KivoDB 扫描算子协作调度时，在只有一个工作线程的 runtime 上，第二个查询能否在第一个大查询结束之前产出结果 | 待核对 | K6 |
-| 13. compaction 安装时能否让 exact PK directory 覆盖输出文件：relocation 记录或 PK delta run 是否包含每个被移动 PK 的新位置；应用映射时能否只使用本地数据；重启后能否从 PK delta run 恢复同样的覆盖状态；现在推迟到下一次 checkpoint 才确认覆盖的原因；一次 compaction 的映射规模与 L0 层的设计容量（`EXACT_L0_BATCH_ENTRIES`）是否冲突 | 待核对 | L6、5.3 |
+| 9. S9 的还原规则是否无损；下推后，路径列和 `metadata`、`value` 是否得到 zone map | 原来的两条规则有损：路径缺失和空对象 `{}` 下推后的物理数据相同，这两类用例各有 2,000 行还原错误。增加 `object_present` 后，10 类用例共 20,000 行往返后逐行相同。下推后各叶子列都有 zone map，不下推的对照组没有。规则的两个前提成立（`parquet-variant-59.3.0/src/variant/metadata.rs:157`；`parquet-variant-compute-59.3.0/src/variant_array.rs:819-843`）。S9 已按结果修改 | S9、4.1.3 |
+| 10. 一个 partition 能否依次执行多个文件的扫描任务，包括带行选择的行范围任务 | 能。3 个文件、9 个行范围任务，1 个和 3 个 partition 下，全列、窄投影、跨块过滤、LIMIT 和 `COUNT` 的结果都和参考结果相同；1 个 partition 依次执行了全部 9 个任务。行范围和 deletion selection 都使用文件内的绝对行号。`with_concurrency(1)` 不把任务内部的并发限制为 1，K3 已按结果修改 | K2、K3 |
+| 11. 自定义 Vortex `Executor` 能否登记一个查询的全部 Vortex 任务，并在结果流释放后等到它们结束 | 有条件能。包装后的 `Executor` 登记 spawn、spawn_io、spawn_cpu 和 spawn_blocking_io。取消查询并释放 plan 和文件对象后，登记数和在途读取都变为 0，之后没有新的读取。前提：一个查询的 Vortex 工作使用同一个 Handle；`VortexFile` 对象只在一个查询内存在，因为文件的 segment driver 随文件对象一直运行；先结束根任务并释放 plan 和文件对象，再等待。vortex-datafusion 的 persistent 表格式通过 DataFusion 派生任务，绕过 `Executor`，KivoDB 不使用它。测试只用了内存读取，真实的文件和 S3 读取路径没有运行 | K5、3.5 |
+| 12. KivoDB 扫描算子协作调度时，在只有一个工作线程的 runtime 上，第二个查询能否在第一个大查询结束之前产出结果 | 能。在 `worker_threads = 1` 的 multi_thread runtime 和 current_thread runtime 上，用 `make_cooperative` 包装后，第二个查询在大查询输出 128 个 batch 时产出结果（大查询共 512 个 batch）；不包装时，要等大查询的 512 个 batch 全部输出。128 是这次环境的观测值，不是保证。默认优化器为没有声明协作调度的算子加 `CooperativeExec`；只声明协作调度不会让出。K6 已按结果修改 | K6 |
+| 13. compaction 安装时能否让 exact PK directory 覆盖输出文件：relocation 记录或 PK delta run 是否包含每个被移动 PK 的新位置；应用映射时能否只使用本地数据；重启后能否从 PK delta run 恢复同样的覆盖状态；现在推迟到下一次 checkpoint 才确认覆盖的原因；一次 compaction 的映射规模与 L0 层的设计容量（`EXACT_L0_BATCH_ENTRIES`）是否冲突 | 有条件能。现有代码在 CAS 前已经构建包含新位置的 exact 候选目录，并上传 PK delta 或 snapshot。本地 relocation 记录包含每个存活行的新位置；构建只用本地数据；重启后从远端 snapshot 和 delta 恢复新位置，不需要本地记录。推迟确认是一项保守的政策，没有找到技术上的必要性。32,768 是构建时每批的条目数，不是 L0 层的容量上限。只做了源码核对；同代确认的协议修改和故障测试没有执行。L6 已按结果修改 | L6、5.3 |
 
 ### 10.2 实现阶段的测量
 
