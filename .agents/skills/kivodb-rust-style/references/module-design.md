@@ -7,6 +7,21 @@ concept. Use it when you add a module, a trait, a public or `pub(crate)`
 function, a configuration key, or a field that holds state, and when you
 review a change that does.
 
+## Contents
+
+- Source and precedence
+- Terms
+- 1 Rules: 1.1 hide each design decision in one module; 1.2 split by
+  knowledge; 1.3 every interface item has a caller; 1.4 no pass-through
+  methods; 1.5 adjacent layers differ; 1.6 pull configuration into the module;
+  1.7 only as general as callers need; 1.8 split files by responsibility;
+  1.9 remove an error case by its semantics
+- 2 One concept, one entity: 2.1 one fact in one place; 2.2 compute derived
+  values; 2.3 one meaning, one representation; 2.4 one invariant, one lock;
+  2.5 constants defined once; 2.6 one name per concept; 2.7 several
+  representations need a named authority
+- 3 Review procedure
+
 ## Source and precedence
 
 The rules in §1 adapt ideas from John Ousterhout, *A Philosophy of Software Design*,

@@ -18,10 +18,9 @@ Do not use a practice as evidence. "The code now follows practice 2" is not a
 measured gain. Do not use a measurement as a rule. A number shows the effect on
 one workload; the practice is the reusable rule behind it.
 
-The practices come from the S5/F3 performance fix. That fix made random 32K
-directory updates about 28x faster and hot updates about 370x faster without
-changing persisted page bytes. Almost all of the gain came from removing
-unnecessary work, not from parallelism or cleverer algorithms. Apply the same
+The practices come from the S5/F3 performance fix. Almost all of its gain came
+from removing unnecessary work, not from parallelism or cleverer algorithms
+([case-study-s5.md](references/case-study-s5.md) has the numbers). Apply the same
 order of thinking: first remove work, then make the remaining work cheaper,
 then add parallelism.
 
@@ -34,6 +33,7 @@ stay separate. Write findings with trigger, consequence and evidence.
 | File | Part | Contents |
 |---|---|---|
 | [references/case-study-s5.md](references/case-study-s5.md) | Evidence | Measured symptom, cause, fix and result for each practice. |
+| [references/code-anchors.md](references/code-anchors.md) | 1 | Where practices 2, 3, 4 and 11 are implemented in the code today. |
 | [references/rust-practices.md](references/rust-practices.md) | 1 | General Rust performance practices from external guides, with a KivoDB verdict for each. |
 | [references/measurement.md](references/measurement.md) | 2 | Instruments, commands, counters, comparison rules and the report checklist. |
 | [references/example-compaction-ablation.md](references/example-compaction-ablation.md) | 2 | A complete example report: a deterministic ablation matrix. |
@@ -64,24 +64,23 @@ so ordered batch semantics hold.
 Ask: does any layer re-hash, re-encode or re-validate bytes that an earlier
 layer already checked?
 
-Give verified data a type that only the verifying constructor can create
-(`VerifiedPage`, `object_store::VerifiedBytes`). Consumers accept that type and
-trust it. Keep verification that protects a real boundary: untrusted remote
-bytes, a reread local file that could change, an upload receipt. Each SHA-256
-pass costs about 3 ms per MiB in software on the reference laptop, so count
+Give verified data a type that only the verifying constructor can create.
+Consumers accept that type and trust it. Keep verification that protects a real
+boundary: untrusted remote bytes, a reread local file that could change, an
+upload receipt. Hashing costs CPU in proportion to the bytes hashed, so count
 passes per byte explicitly in a design.
 
 ### 3. Size by actual values; admit by hard caps
 
 Ask: is a bound computed from the format cap where the actual value is known?
 
-Format caps (4 KiB object strings, key caps) guarantee representability and
-bound untrusted input. Using them to size every value inflates bounds, which
-cuts fanout, splits pages early, and inflates every reservation derived from
-the bound. Record actual maxima in the shape (`PageShape::object_bytes`,
-`key_bytes`), and keep the per-value cap only for admission. For values that do
-not exist yet (a child pack's version token), use an explicit planning bound
-from the owner (`ReferenceBound`) and recheck the actual value at freeze.
+Format caps (for example the object string cap and the key cap) guarantee
+representability and bound untrusted input. Using them to size every value
+inflates bounds, which cuts fanout, splits pages early, and inflates every
+reservation derived from the bound. Record actual maxima in the page shape,
+and keep the per-value cap only for admission. For values that do not exist
+yet (a child pack's version token), use an explicit planning bound from the
+owner and recheck the actual value at freeze.
 
 ### 4. Conservative accounting is a performance bug
 
@@ -93,8 +92,7 @@ early. The failure path (shrink, retry, reload) then dominates the run. Derive
 each charge from what is live: one decoded copy per touched node, not "4x per
 visit"; a node charge equal to its own bound, not a whole page-cap unit; a
 decoded factor that matches the copies the decoder really keeps. Keep one
-constant for a factor (for example `DECODED_COPIES`) and use it in every
-derivation that depends on it.
+constant for a factor and use it in every derivation that depends on it.
 
 ### 5. Retries keep completed work
 
@@ -187,19 +185,21 @@ Write the request count per operation in the design: GET, PUT, HEAD, LIST,
 DELETE, and retries. A retry is a request. Practice 9 reduces PUTs by grouping;
 this practice covers the rest of the remote path:
 
-- Reuse one client per store. `S3Store::new` (`src/object_store/s3.rs`) builds
-  one backend client, and the store shares it. A new remote path uses that
-  store; it does not build its own client.
-- Bound requests in flight and bytes in flight. The store does this with
-  `ObjectLimits::concurrent_requests` and `ObjectLimits::io_bytes`. A new
-  fan-out acquires these limits; it does not add an unbounded loop around them.
-- Bound each response body before you read it (`ObjectLimits::max_object_bytes`
-  and the `limit` argument of `S3Store::read`). An unbounded body is an
+- Reuse one client per store. The store builds one backend client and shares
+  it. A new remote path uses that store; it does not build its own client.
+- Bound requests in flight and bytes in flight with the store's request and
+  byte limits. A new fan-out acquires these limits; it does not add an
+  unbounded loop around them.
+- Bound each response body before you read it, with the store's object-size
+  limit and the limit argument of the read call. An unbounded body is an
   unbounded allocation.
-- Give each operation a deadline (`ObjectLimits::timeout`) and a retry budget
-  with one owner (AGENTS.md). The store sets the transport retries of the
-  client to zero, so a hidden transport retry cannot repeat a conditional
-  write. Keep it that way.
+- Give each operation a deadline (the store's timeout) and a retry budget with
+  one owner (AGENTS.md). The store sets the transport retries of the client to
+  zero, so a hidden transport retry cannot repeat a conditional write. Keep it
+  that way.
+
+[references/code-anchors.md](references/code-anchors.md) names the code that
+implements practices 2, 3, 4 and 11 today.
 
 ### General Rust performance practices
 

@@ -6,6 +6,12 @@ Numbers come from release runs on one 10-core, 32 GiB macOS laptop, one sample
 per row, 10M-row synthetic base unless noted. They are component measurements,
 not Query latency. Code: commit `c9dc847` (fix) against `d8051e1` (S5 baseline).
 
+## Headline result
+
+The fix made random 32K directory updates about 28x faster and hot updates
+about 370x faster, without a change to persisted page bytes. On the same
+laptop, one software SHA-256 pass cost about 3 ms per MiB.
+
 ## Findings, causes and fixes
 
 | Practice or method | S5 symptom | Root cause in code | Fix | S5 → fixed |

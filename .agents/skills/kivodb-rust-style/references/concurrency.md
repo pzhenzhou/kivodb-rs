@@ -1,5 +1,13 @@
 # Concurrency rules
 
+## Contents
+
+1. Lock choice and poison handling
+2. Readable lock code
+3. Performance principles
+4. Testing principles
+5. Cancellation safety
+
 Concurrent code in KivoDB has three goals in this order: correct, readable, then
 fast. A faster design that a reader cannot verify is not acceptable. AGENTS.md
 holds the binding resource and ownership contracts; this file adds coding,
