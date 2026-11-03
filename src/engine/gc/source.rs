@@ -61,13 +61,8 @@ async fn manifest<S: DataObjects>(
         object.length.saturating_mul(32).saturating_add(4096),
         transaction.config.scan_bytes / 4,
     )?;
-    let lease = transaction.lease.clone();
-    let value: Manifest = tokio::task::spawn_blocking(move || {
-        let _lease = lease;
-        serde_json::from_slice(bytes.bytes().as_slice()).map_err(failure::corrupt)
-    })
-    .await
-    .map_err(failure::worker_error)??;
+    let value: Manifest =
+        serde_json::from_slice(bytes.bytes().as_slice()).map_err(failure::corrupt)?;
     value.validate(object)?;
     Ok(value)
 }

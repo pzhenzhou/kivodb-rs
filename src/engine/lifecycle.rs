@@ -11,7 +11,7 @@ use crate::catalog::{ActivationProof, CatalogError, MetadataObjects, RejectedDdl
 use crate::common::config::KivoConfig;
 use crate::common::identity::LogIdentity;
 use crate::common::schema::TableDef;
-use crate::runtime::Executors;
+use crate::runtime::{Executors, RuntimeObjects};
 use crate::wal::{
     RecoveryBaseline, RecoveryReader, RevisionToken, SchemaDefinition, WalStorage, WalStore,
 };
@@ -37,7 +37,7 @@ struct TableRuntime {
 }
 /// Fenced authority and private base/tail replay. Admission opens only at activation.
 pub struct EngineLifecycle<O: MetadataObjects> {
-    objects: Arc<O>,
+    objects: RuntimeObjects<O>,
     wal: Arc<WalStore>,
     limits: Limits,
     writers: Arc<WriteService>,
@@ -58,7 +58,7 @@ pub(crate) fn remote_bounds(limits: &Limits) -> RemoteBounds {
 
 impl<O: MetadataObjects> EngineLifecycle<O> {
     pub(crate) fn new(
-        objects: Arc<O>,
+        objects: RuntimeObjects<O>,
         wal: Arc<WalStore>,
         config: &KivoConfig,
         limits: Limits,
@@ -230,16 +230,19 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                 .create_history(id, initial)
                 .await
                 .map_err(wal_error)?;
-            let base =
-                super::authority::initialize(self.objects.as_ref(), &definition, &self.limits)
-                    .await?;
+            let base = super::authority::initialize(
+                self.objects.write.as_ref(),
+                &definition,
+                &self.limits,
+            )
+            .await?;
             token
                 .runtime
                 .writer
                 .bind_base(&base)
                 .map_err(|error| CatalogError::Lifecycle(error.to_string()))?;
             token.runtime.writer.bind_remote(
-                self.objects.clone(),
+                self.objects.checkpoint.clone(),
                 remote_bounds(&self.limits),
                 base,
             );
@@ -269,14 +272,15 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
         let token = self.reserve(definition.clone(), operation)?;
         let result = async {
             let base =
-                super::authority::restore(self.objects.as_ref(), &definition, &self.limits).await?;
+                super::authority::restore(self.objects.write.as_ref(), &definition, &self.limits)
+                    .await?;
             token
                 .runtime
                 .writer
                 .bind_base(&base)
                 .map_err(|error| CatalogError::Lifecycle(error.to_string()))?;
             token.runtime.writer.bind_remote(
-                self.objects.clone(),
+                self.objects.checkpoint.clone(),
                 remote_bounds(&self.limits),
                 base,
             );
@@ -287,7 +291,7 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                 token
                     .runtime
                     .writer
-                    .recover_analytics(self.recovery.as_ref())
+                    .recover_analytics(self.recovery.as_ref(), self.objects.write.as_ref())
                     .await
                     .map_err(recovery_error)?
             } else {
@@ -481,7 +485,8 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
             }
             // Fence any old checkpoint writer even though DROP no longer needs its data.
             let head =
-                super::authority::restore(self.objects.as_ref(), &definition, &self.limits).await?;
+                super::authority::restore(self.objects.write.as_ref(), &definition, &self.limits)
+                    .await?;
             let authority = head.bootstrap.as_ref().ok_or_else(|| {
                 CatalogError::Corruption("missing retired bootstrap authority".into())
             })?;

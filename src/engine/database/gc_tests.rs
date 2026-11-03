@@ -176,7 +176,7 @@ async fn gc_database_bootstrap_creates_and_fences_metadata_without_tables() {
     let config = config(&directory);
     let store = Arc::new(Store::default());
     let database = Database::initialize_with_analytics_recovery(
-        store.clone(),
+        crate::RuntimeObjects::new(store.clone()).unwrap(),
         config.clone(),
         "database".into(),
         Arc::new(UnavailableRecoverySource),
@@ -218,7 +218,7 @@ async fn gc_database_bootstrap_creates_and_fences_metadata_without_tables() {
             .is_some()
     );
     let duplicate = Database::open_with_analytics_recovery(
-        store.clone(),
+        crate::RuntimeObjects::new(store.clone()).unwrap(),
         config.clone(),
         "database".into(),
         Arc::new(UnavailableRecoverySource),
@@ -244,7 +244,7 @@ async fn gc_database_bootstrap_creates_and_fences_metadata_without_tables() {
     assert_eq!(ledger.used("file metadata"), 0);
     assert_eq!(ledger.used("file temporary"), 0);
     let reopened = Database::open_with_analytics_recovery(
-        store.clone(),
+        crate::RuntimeObjects::new(store.clone()).unwrap(),
         config.clone(),
         "database".into(),
         Arc::new(UnavailableRecoverySource),
@@ -284,7 +284,7 @@ async fn initialize(
     config: KivoConfig,
 ) -> Result<Database<Store>, CatalogError> {
     Database::initialize_with_analytics_recovery(
-        store,
+        crate::RuntimeObjects::new(store).unwrap(),
         config,
         "database".into(),
         Arc::new(UnavailableRecoverySource),
@@ -294,7 +294,7 @@ async fn initialize(
 
 async fn open(store: Arc<Store>, config: KivoConfig) -> Result<Database<Store>, CatalogError> {
     Database::open_with_analytics_recovery(
-        store,
+        crate::RuntimeObjects::new(store).unwrap(),
         config,
         "database".into(),
         Arc::new(UnavailableRecoverySource),

@@ -155,18 +155,8 @@ impl<S: DataObjects> Transaction<S> {
         let mut pages = PageSet::default();
         let lease = self.lease.clone();
         let deadline = Instant::now() + self.config.timeout;
-        let action = Arc::new(action);
         loop {
-            let tree_owned = tree.clone();
-            let action = action.clone();
-            let held = lease.clone();
-            let (result, retained) = tokio::task::spawn_blocking(move || {
-                let _lease = held;
-                (action(&tree_owned, &pages), pages)
-            })
-            .await
-            .map_err(failure::worker_error)?;
-            pages = retained;
+            let result = action(tree, &pages);
             match result {
                 Ok(value) => return Ok(value),
                 Err(BuildError::NeedPages(references)) => {

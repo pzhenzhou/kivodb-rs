@@ -306,3 +306,35 @@ async fn cancellation_drains_encoding_and_source_mutation_is_detected_before_net
     writer.close().await.unwrap();
     assert_eq!(ledger.used("file temporary"), 0);
 }
+
+#[tokio::test]
+async fn transport_handoff_preserves_upload_budget_and_close_owner() {
+    use futures_util::poll;
+
+    let dir = tempfile::tempdir().unwrap();
+    let original = writer(
+        dir.path().into(),
+        FileWriteConfig::default(),
+        Arc::new(Ledger::default()),
+    );
+    let publication = original.with_objects(Arc::new(Unavailable));
+    original
+        .limit_upload_work(Arc::new(WorkLimit::new("handoff upload", 10)))
+        .unwrap();
+    original.charge_upload(6).unwrap();
+    publication.charge_upload(4).unwrap();
+    assert!(
+        publication.charge_upload(1).is_err(),
+        "handoff must not reset the upload allowance"
+    );
+    let accepted = original.registry.enter().unwrap();
+    let mut close = Box::pin(publication.close());
+    assert!(poll!(&mut close).is_pending());
+    assert!(
+        original.registry.enter().is_err(),
+        "Close must seal both transports"
+    );
+    drop(accepted);
+    close.await.unwrap();
+    original.close().await.unwrap();
+}

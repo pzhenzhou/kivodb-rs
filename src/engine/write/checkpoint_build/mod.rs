@@ -205,6 +205,7 @@ pub(crate) struct Builder<S: DataObjects> {
     pub table: Weak<Table>,
     pub writer: Arc<FileWriter<S>>,
     pub compaction_writer: Arc<FileWriter<S>>,
+    pub compaction_publication_writer: Arc<FileWriter<S>>,
     pub scheduler: Arc<Scheduler>,
     pub deletions: Arc<dyn DeletionSource>,
 }
@@ -238,7 +239,7 @@ struct Ready<S: DataObjects> {
     state: Mutex<FreezeState>,
 }
 impl<S: DataObjects + 'static> Ready<S> {
-    async fn upload_build(&self) -> Result<(), EngineError> {
+    async fn upload_build(&self, writer: &Arc<FileWriter<S>>) -> Result<(), EngineError> {
         let deadline = Instant::now() + self.config.retry_round_timeout;
         let mut state = self.state.lock().await;
         let mut jobs = Vec::new();
@@ -271,8 +272,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 uploads.push(async move {
                     async {
                         if kind == ObjectKind::Data {
-                            let uploaded = self
-                                .writer
+                            let uploaded = writer
                                 .upload_before(
                                     file,
                                     self.key(&name)?,
@@ -283,8 +283,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                                 .await?;
                             Ok(vec![(name, uploaded.data)])
                         } else {
-                            let object = self
-                                .writer
+                            let object = writer
                                 .upload_object_owned(
                                     file,
                                     self.key(&name)?,

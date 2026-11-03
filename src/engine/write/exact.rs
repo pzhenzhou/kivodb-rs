@@ -163,7 +163,7 @@ impl recover::Source for RemoteSource {
                 .acquire_owned()
                 .await
                 .map_err(|_| EngineError::Closed)?;
-            task::spawn_blocking(move || {
+            {
                 let _permit = permit;
                 if value.identity != identity
                     || value.bytes.len() as u64 != identity.length
@@ -175,9 +175,7 @@ impl recover::Source for RemoteSource {
                     bytes: value.bytes,
                     _lease: lease,
                 }))
-            })
-            .await
-            .map_err(checkpoint::worker_error)?
+            }
         })
     }
 }

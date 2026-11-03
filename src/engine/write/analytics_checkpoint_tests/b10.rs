@@ -170,7 +170,10 @@ pub(super) async fn run(rows: u64) {
     recovered.bind_base(&head).unwrap();
     recovered.bind_remote(counted.clone(), lifecycle::remote_bounds(&limits), head);
     assert!(recovered.put(batch(vec![4])).await.is_err());
-    recovered.recover_analytics(&source).await.unwrap();
+    recovered
+        .recover_analytics(&source, counted.as_ref())
+        .await
+        .unwrap();
     recovered.activate().unwrap();
     recovered.available().unwrap();
     let elapsed = started.elapsed();

@@ -288,15 +288,8 @@ pub async fn recover<S: DataObjects>(
     let bytes = writer
         .read_metadata_before(current.snapshot().clone(), config.snapshot_bytes, deadline)
         .await?;
-    // Decode under the reserved metadata budget off the async worker.
-    let owned_config = config.clone();
-    let held = lease.clone();
-    let snapshot = tokio::task::spawn_blocking(move || {
-        let _lease = held;
-        format::Snapshot::decode(bytes.bytes(), &owned_config)
-    })
-    .await
-    .map_err(failure::worker_error)??;
+    // The recovered snapshot keeps the metadata reservation through decoding.
+    let snapshot = format::Snapshot::decode(bytes.bytes(), config)?;
     if snapshot.database != database
         || snapshot.revision != current.revision()
         || snapshot.fence != current.fence()

@@ -2,8 +2,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use tokio::task;
-
 use super::{FreezeState, Frozen, Proposal, Ready, Relocation, RetirementCandidates, charge};
 use crate::checkpoint::analytics::{format_error, schedule_error};
 use crate::checkpoint::compaction::catalog::FileChange;
@@ -150,7 +148,8 @@ impl<S: DataObjects + 'static> Ready<S> {
         let sorted = state
             .data
             .sorted
-            .open(self.config.analytics_sort_chunk_bytes())?;
+            .open_async(self.config.analytics_sort_chunk_bytes())
+            .await?;
         let mut sorted = sorted;
         for i in 0..state.data.files.len() {
             let file = state.data.files[i].clone();
@@ -297,7 +296,8 @@ impl<S: DataObjects + 'static> Ready<S> {
             });
             for ordinal in 0..file.data.rows() {
                 let row = sorted
-                    .next()?
+                    .next_async()
+                    .await?
                     .ok_or_else(|| corrupt("missing final file row"))?;
                 if row.cluster < file.cluster_min || row.cluster > file.cluster_max {
                     return Err(corrupt("final cluster extent"));
@@ -345,7 +345,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 }
             }
         }
-        if sorted.next()?.is_some() {
+        if sorted.next_async().await?.is_some() {
             return Err(corrupt("unassigned final row"));
         }
         let codec = KeyCodec::new(self.view.schema().limits());
@@ -735,11 +735,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 inputs.push(root);
             }
         }
-        let output = self.output.clone();
-        let manifest_bytes = bytes.clone();
-        let construction = task::spawn_blocking(move || output.seal(&manifest_bytes, inputs))
-            .await
-            .map_err(crate::checkpoint::worker_error)??;
+        let construction = self.output.seal(&bytes, inputs)?;
         Ok(Frozen {
             construction,
             upload_work: state.upload_work.clone(),

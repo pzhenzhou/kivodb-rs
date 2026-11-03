@@ -4,7 +4,6 @@ use std::mem;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::task;
 use tokio::time::Instant;
 
 use super::{Table, WriteTable};
@@ -551,7 +550,7 @@ pub(super) async fn prepare(
         inner: table.clone(),
     }
     .reserve_compaction_workspace()?;
-    let mut selected = task::spawn_blocking(move || {
+    let mut selected = {
         let _cpu = cpu;
         let _workspace = workspace;
         select::choose(
@@ -566,10 +565,8 @@ pub(super) async fn prepare(
                     old.inputs == id.inputs && old.cuts == id.cuts && old.layout == id.layout
                 })
             },
-        )
-    })
-    .await
-    .map_err(checkpoint::worker_error)??;
+        )?
+    };
     let account = accounting(table)?;
     if let Some(candidate) = &mut selected.candidate {
         let bounds_bytes = candidate

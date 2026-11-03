@@ -1,4 +1,6 @@
 mod maintenance;
+#[cfg(test)]
+mod sibling_tests;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -66,15 +68,6 @@ enum BodyDigest {
     /// The digest of these exact immutable bytes, from `VerifiedBytes`.
     Verified([u8; 32]),
 }
-// Blocking jobs retain the request and byte leases even if their observer drops.
-async fn hash_bytes(
-    body: ObjectBytes,
-    lease: RequestLease,
-) -> Result<([u8; 32], RequestLease), ObjectError> {
-    tokio::task::spawn_blocking(move || (digest(body.as_slice()), lease))
-        .await
-        .map_err(|e| ObjectError::Corruption(format!("hash worker failed: {e}")))
-}
 impl Drop for Entered {
     fn drop(&mut self) {
         let mut gate = self.0.gate.lock().unwrap_or_else(|e| e.into_inner());
@@ -88,7 +81,11 @@ impl Drop for Entered {
 /// Single PUTs and owned outputs are bounded; multipart is not enabled.
 pub struct S3Store {
     backend: AmazonS3,
-    http: object_store_client::client::HttpClient,
+    http: Arc<object_store_client::client::HttpClient>,
+    // The resolved builder freezes environment configuration before siblings exist.
+    // It contains no connector, so a sibling cannot inherit a connection pool.
+    builder: AmazonS3Builder,
+    client_options: ClientOptions,
     bucket_url: String,
     region: String,
     prefix: String,
@@ -123,9 +120,8 @@ impl S3Store {
         ));
         let mut builder = AmazonS3Builder::from_env()
             .with_bucket_name(&config.bucket)
-            .with_http_connector(ClassifiedConnector(http.clone()))
             .with_virtual_hosted_style_request(!config.force_path_style)
-            .with_client_options(client)
+            .with_client_options(client.clone())
             .with_conditional_put(S3ConditionalPut::ETagMatch)
             .with_retry(RetryConfig {
                 max_retries: 0,
@@ -154,6 +150,8 @@ impl S3Store {
         let endpoint =
             builder.get_config_value(&object_store_client::aws::AmazonS3ConfigKey::Endpoint);
         let backend = builder
+            .clone()
+            .with_http_connector(ClassifiedConnector(http.clone()))
             .build()
             .map_err(|e| ObjectError::Configuration(e.to_string()))?;
         let prefix = config.prefix.trim_end_matches('/').to_owned();
@@ -174,7 +172,9 @@ impl S3Store {
         let bucket_url = format!("{}/?versioning", bucket_endpoint.trim_end_matches('/'));
         Ok(Self {
             backend,
-            http,
+            http: Arc::new(http),
+            builder,
+            client_options: client,
             bucket_url,
             region,
             prefix,
@@ -190,6 +190,38 @@ impl S3Store {
                 }),
                 changed: watch::channel(0).0,
             }),
+        })
+    }
+
+    /// Build an independent connection pool with the same resolved configuration.
+    /// All siblings share request limits, byte limits, admission, and Close drain.
+    pub fn sibling(&self) -> Result<Self, ObjectError> {
+        use object_store_client::client::{HttpClient, HttpConnector, ReqwestConnector};
+        let http = HttpClient::new(ClassifiedHttp(
+            ReqwestConnector::default()
+                .connect(&self.client_options)
+                .map_err(|e| ObjectError::Configuration(e.to_string()))?,
+        ));
+        let backend = self
+            .builder
+            .clone()
+            .with_http_connector(ClassifiedConnector(http.clone()))
+            .build()
+            .map_err(|e| ObjectError::Configuration(e.to_string()))?;
+        Ok(Self {
+            backend,
+            http: Arc::new(http),
+            builder: self.builder.clone(),
+            client_options: self.client_options.clone(),
+            bucket_url: self.bucket_url.clone(),
+            region: self.region.clone(),
+            prefix: self.prefix.clone(),
+            scope: self.scope.clone(),
+            limits: self.limits.clone(),
+            slots: self.slots.clone(),
+            data_slots: self.data_slots.clone(),
+            bytes: self.bytes.clone(),
+            shared: self.shared.clone(),
         })
     }
 
@@ -329,7 +361,8 @@ impl S3Store {
             return Err(ObjectError::Corruption("response length".into()));
         }
         let body = ObjectBytes::new(body, limit)?;
-        let (sha256, _lease) = hash_bytes(body.clone(), lease).await?;
+        let _lease = lease;
+        let sha256 = super::digest(body.as_slice());
         let identity = ObjectIdentity {
             key,
             version,
@@ -410,7 +443,7 @@ impl S3Store {
         if length == 0 || length > crate::common::config::ANALYTICS_DATA_MAX_BYTES {
             return Err(ObjectError::ResourceExhausted);
         }
-        let mut lease = self.acquire(64 << 10).await?;
+        let _lease = self.acquire(64 << 10).await?;
         let result = self
             .backend
             .get_opts(&self.path(&key)?, GetOptions::default())
@@ -428,12 +461,7 @@ impl S3Store {
             if received > length {
                 return Err(ObjectError::Corruption("data response grew".into()));
             }
-            (hash, lease) = tokio::task::spawn_blocking(move || {
-                hash.update(&chunk);
-                (hash, lease)
-            })
-            .await
-            .map_err(|e| ObjectError::Corruption(format!("data verification worker: {e}")))?;
+            hash.update(&chunk);
         }
         let sha256: [u8; 32] = hash.finalize().into();
         if received != length || sha256 != expected {
@@ -469,9 +497,9 @@ impl S3Store {
         let length = body.len() as u64;
         let (sha256, _lease) = match digest {
             BodyDigest::Verified(sha256) => (sha256, lease),
-            BodyDigest::Compute => hash_bytes(body.clone(), lease).await?,
+            BodyDigest::Compute => (super::digest(body.as_slice()), lease),
             BodyDigest::Expect(expected) => {
-                let (sha256, lease) = hash_bytes(body.clone(), lease).await?;
+                let sha256 = super::digest(body.as_slice());
                 if expected != sha256 {
                     return Err(ObjectError::Corruption(
                         "upload source identity changed".into(),

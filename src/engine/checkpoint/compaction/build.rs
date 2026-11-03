@@ -194,7 +194,7 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
             .iter()
             .map(|h| h.as_ref().map(|(b, _)| b.rows.clone()))
             .collect();
-        let batch = tokio::task::spawn_blocking(move || {
+        let batch = {
             let exemplar = batches
                 .iter()
                 .flatten()
@@ -205,10 +205,8 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
                 .map(|b| b.as_ref().unwrap_or(exemplar))
                 .collect();
             arrow_select::interleave::interleave_record_batch(&sources, &selected)
-                .map_err(crate::checkpoint::corrupt)
-        })
-        .await
-        .map_err(crate::checkpoint::worker_error)??;
+                .map_err(crate::checkpoint::corrupt)?
+        };
         let bytes = batch.get_array_memory_size() as u64
             + rows
                 .iter()
@@ -342,7 +340,7 @@ impl Output {
         let batches = std::mem::take(&mut self.batches);
         let rows = std::mem::take(&mut self.rows);
         let definition = view.schema().clone();
-        let (batch, physical, rows) = tokio::task::spawn_blocking(move || {
+        let (batch, physical) = {
             let batch = arrow_select::concat::concat_batches(&batches[0].schema(), &batches)
                 .map_err(crate::checkpoint::corrupt)?;
             let physical = crate::checkpoint::analytics::data::physical(
@@ -351,10 +349,8 @@ impl Output {
                 arrow_array::UInt64Array::from_iter_values(rows.iter().map(|r| r.revision)),
                 arrow_array::UInt64Array::from_iter_values(rows.iter().map(|r| r.mutation)),
             )?;
-            Ok::<_, EngineError>((batch, physical, rows))
-        })
-        .await
-        .map_err(crate::checkpoint::worker_error)??;
+            (batch, physical)
+        };
         crate::checkpoint::bound(
             "compaction merge blocks",
             self.runs.len() as u64 + 1,

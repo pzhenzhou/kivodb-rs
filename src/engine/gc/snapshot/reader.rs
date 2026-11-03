@@ -67,7 +67,7 @@ impl<S: DataObjects> PageSource for PageReader<S> {
             let limits = self.limits.clone();
             let config = self.config.clone();
             // Cancellation drops observation only. Close retains this owner
-            // through remote completion and the blocking decoder join.
+            // through remote completion and decoding.
             tokio::spawn(async move {
                 let _active = active;
                 let required = request
@@ -112,23 +112,15 @@ impl<S: DataObjects> PageSource for PageReader<S> {
                             request.deadline,
                         )
                         .await?;
-                    let owned_database = database.clone();
-                    let owned_limits = limits.clone();
-                    let lease = request.lease.clone();
-                    let directory = request.binding.directory;
-                    let decoded = tokio::task::spawn_blocking(move || {
-                        let _input = input_lease;
-                        decode_group(
-                            contents,
-                            &group,
-                            &owned_database,
-                            directory,
-                            &owned_limits,
-                            lease,
-                        )
-                    })
-                    .await
-                    .map_err(failure::worker_error)??;
+                    let decoded = decode_group(
+                        contents,
+                        &group,
+                        &database,
+                        request.binding.directory,
+                        &limits,
+                        request.lease.clone(),
+                    )?;
+                    drop(input_lease);
                     for (index, page) in decoded {
                         output[index] = Some(page);
                     }

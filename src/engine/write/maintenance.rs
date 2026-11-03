@@ -519,14 +519,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
         (removed, results)
     };
     drop(removed);
-    let diagnostic = writer.clone();
-    let sample = match tokio::task::spawn_blocking(move || diagnostic.maintenance_sample()).await {
-        Ok(sample) => sample,
-        Err(_) => {
-            table.service.mark_failed();
-            return;
-        }
-    };
+    let sample = writer.maintenance_sample();
     let (c, q) = {
         let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
         (p.index.view.checkpoint(), p.index.view.queryable())

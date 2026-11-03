@@ -358,7 +358,8 @@ impl<S: DataObjects + 'static> Harness<S> {
         let reader = reader(objects.clone(), &table);
         table
             .bind_analytics_checkpoint(
-                objects.clone(),
+                &crate::RuntimeObjects::new(objects.clone()).unwrap(),
+                reader.clone(),
                 reader.clone(),
                 reader.clone(),
                 reader.clone(),

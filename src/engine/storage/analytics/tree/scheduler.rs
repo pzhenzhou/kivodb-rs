@@ -297,27 +297,12 @@ impl Scheduler {
                     vec![Claim::global("directory CPU", 1, config.workers)],
                     "directory CPU",
                 )?;
-                let input = tree.clone();
-                let changes = chunk.to_vec();
                 let budget = config
                     .workspace_bytes
                     .checked_sub(decoded)
                     .ok_or(FormatError::ResourceExhausted("decoded page workspace"))?;
-                let work_lease = workspace.clone();
-                let joined = tokio::task::spawn_blocking(move || {
-                    let _cpu = cpu;
-                    let _workspace = work_lease;
-                    let result = input.apply_reserved(&changes, &pages, budget, &mut reservation);
-                    (result, pages, reservation)
-                })
-                .await
-                .map_err(|e| EngineError::ComponentFailed {
-                    component: "directory CPU",
-                    reason: e.to_string(),
-                })?;
-                let (result, returned_pages, returned_reservation) = joined;
-                pages = returned_pages;
-                reservation = returned_reservation;
+                let result = tree.apply_reserved(chunk, &pages, budget, &mut reservation);
+                drop(cpu);
                 self.check(deadline, &cancellation)?;
                 match result {
                     Ok(mut candidate) => {

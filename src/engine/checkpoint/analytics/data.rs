@@ -179,7 +179,7 @@ struct Materializer {
     pending: Option<(super::sort::Row, RecordBatch)>,
 }
 impl Materializer {
-    fn next(
+    async fn next(
         &mut self,
         bytes: u64,
         count: usize,
@@ -192,7 +192,8 @@ impl Materializer {
                 Some(value) => Some(value),
                 None => self
                     .reader
-                    .next()?
+                    .next_async()
+                    .await?
                     .map(|row| {
                         let raw = self.view.tail().record(row.revision).ok_or_else(|| {
                             super::super::corrupt("missing captured winner revision")
@@ -254,44 +255,19 @@ pub(crate) async fn encode<S: crate::storage::analytics::file_write::DataObjects
     config: crate::common::config::CheckpointConfig,
 ) -> Result<LocalData, EngineError> {
     let chunk = config.analytics_sort_chunk_bytes();
-    let materialized_view = view.clone();
-    let (sorted, mut materializer) = tokio::task::spawn_blocking(move || {
-        let reader = sorted.open(chunk)?;
-        Ok::<_, EngineError>((
-            sorted,
-            Materializer {
-                reader,
-                view: materialized_view,
-                pending: None,
-            },
-        ))
-    })
-    .await
-    .map_err(super::super::worker_error)??;
+    let mut materializer = Materializer {
+        reader: sorted.open_async(chunk).await?,
+        view: view.clone(),
+        pending: None,
+    };
     let mut files = Vec::new();
-    loop {
-        let rows_per_file = config.rows_per_file;
-        let (returned, next) = tokio::task::spawn_blocking(move || {
-            let next = materializer.next(chunk, rows_per_file).and_then(|next| {
-                next.map(|(rows, batch)| {
-                    let encoded = physical(
-                        materializer.view.schema(),
-                        &batch,
-                        UInt64Array::from_iter_values(rows.iter().map(|r| r.revision)),
-                        UInt64Array::from_iter_values(rows.iter().map(|r| r.mutation)),
-                    )?;
-                    Ok((rows, batch, encoded))
-                })
-                .transpose()
-            });
-            (materializer, next)
-        })
-        .await
-        .map_err(super::super::worker_error)?;
-        materializer = returned;
-        let Some((rows, batch, physical)) = next? else {
-            break;
-        };
+    while let Some((rows, batch)) = materializer.next(chunk, config.rows_per_file).await? {
+        let physical = physical(
+            materializer.view.schema(),
+            &batch,
+            UInt64Array::from_iter_values(rows.iter().map(|row| row.revision)),
+            UInt64Array::from_iter_values(rows.iter().map(|row| row.mutation)),
+        )?;
         encode_block(&view, &writer, &config, &mut files, rows, batch, physical).await?;
     }
     Ok(LocalData { files, sorted })

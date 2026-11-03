@@ -520,7 +520,7 @@ fn gc_database_s3_bootstrap_reopens_after_lost_fence_responses() {
         let s3 = store(&cfg);
         proxy.arm_object("rust-analytics-1/gc/CURRENT.json", Fault::LoseNextPut);
         let database = Database::initialize_with_analytics_recovery(
-            s3.clone(),
+            kivodb::RuntimeObjects::new(s3.clone()).unwrap(),
             cfg.clone(),
             "gc-bootstrap".into(),
             Arc::new(UnavailableRecoverySource),
@@ -540,7 +540,7 @@ fn gc_database_s3_bootstrap_reopens_after_lost_fence_responses() {
         let s3 = store(&cfg);
         proxy.arm_object("rust-analytics-1/gc/CURRENT.json", Fault::LoseNextPut);
         let reopened = Database::open_with_analytics_recovery(
-            s3.clone(),
+            kivodb::RuntimeObjects::new(s3.clone()).unwrap(),
             cfg.clone(),
             "gc-bootstrap".into(),
             Arc::new(UnavailableRecoverySource),

@@ -4,7 +4,6 @@ use std::mem;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use tokio::runtime::Handle;
 use tokio::task;
 
 use super::super::checkpointing::Step;
@@ -72,7 +71,6 @@ pub(super) async fn start_analytics(
         .ok_or_else(super::super::failed)?;
     hook(table, CheckpointPhase::Upload).await;
     let permit = cpu(table).await?;
-    let runtime = Handle::current();
     let head_view = table
         .publication
         .lock()
@@ -86,9 +84,9 @@ pub(super) async fn start_analytics(
         return Err(checkpoint::corrupt("compaction publication head changed"));
     }
     let build = proposal.clone();
-    let result = task::spawn_blocking(move || {
+    let result = task::spawn(async move {
         let _permit = permit;
-        runtime.block_on(build.freeze(head_view, deadline))
+        build.freeze(head_view, deadline).await
     })
     .await
     .map_err(error)?;
@@ -376,13 +374,11 @@ pub(super) async fn prepare_analytics(
         let config = table.service.config.write.clone();
         let lease = workspace.clone();
         let permit = cpu(table).await?;
-        let built = task::spawn_blocking(move || {
+        let built = {
             let _cpu = permit;
             let _lease = lease;
-            crate::index::snapshot::build(&input, &definition, &next, &config, || false)
-        })
-        .await
-        .map_err(error)??;
+            crate::index::snapshot::build(&input, &definition, &next, &config, || false)?
+        };
         if built.through <= through {
             return Err(checkpoint::corrupt("analytics survivor progress"));
         }

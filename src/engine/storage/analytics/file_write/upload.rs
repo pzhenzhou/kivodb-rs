@@ -171,18 +171,15 @@ impl<S: DataObjects> FileWriter<S> {
                     .rsplit('/')
                     .next()
                     .is_some_and(|name| name.starts_with("zonemap-") || name == "deletions");
+            let expected = source.digest();
             let read = task::spawn_blocking(move || {
                 let mut input = File::open(&source.path).map_err(local)?;
                 let mut bytes = vec![0; source.length() as usize];
                 input.read_exact(&mut bytes).map_err(local)?;
                 let mut extra = [0];
-                let changed = || EngineError::Corruption {
-                    reason: "frozen upload source changed".into(),
-                };
                 if input.read(&mut extra).map_err(local)? != 0 {
-                    return Err(changed());
+                    return Err(changed_source());
                 }
-                let expected = source.digest();
                 let body = Bytes::from_owner(UploadOwner {
                     bytes,
                     _file: source,
@@ -190,14 +187,17 @@ impl<S: DataObjects> FileWriter<S> {
                     _active: held,
                     _protection: protection,
                 });
-                // The one hash of the reread bytes both detects a changed source
-                // file and supplies the digest that the adapter does not repeat.
-                let verified = VerifiedBytes::hash(ObjectBytes::from_bytes(
-                    body,
-                    ANALYTICS_DATA_MAX_BYTES as usize,
-                )?);
+                ObjectBytes::from_bytes(body, ANALYTICS_DATA_MAX_BYTES as usize)
+                    .map_err(EngineError::from)
+            })
+            .await
+            .map_err(join_error)
+            .and_then(|result| result)
+            .and_then(|body| {
+                // The reread source is hashed once; the adapter carries this proof.
+                let verified = VerifiedBytes::hash(body);
                 if verified.sha256() != expected {
-                    return Err(changed());
+                    return Err(changed_source());
                 }
                 let children = if attachments {
                     references::attachments(verified.bytes().as_slice())?
@@ -208,10 +208,7 @@ impl<S: DataObjects> FileWriter<S> {
                     bytes: verified,
                     children,
                 })
-            })
-            .await
-            .map_err(join_error)
-            .and_then(|r| r);
+            });
             let result = match read {
                 Ok(VerifiedUpload { bytes, children }) => {
                     match owner.upload_inner(file, key, bytes, kind, deadline).await {
@@ -306,5 +303,11 @@ impl<S: DataObjects> FileWriter<S> {
             object,
             rows: file.rows,
         })
+    }
+}
+
+fn changed_source() -> EngineError {
+    EngineError::Corruption {
+        reason: "frozen upload source changed".into(),
     }
 }

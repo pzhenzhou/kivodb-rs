@@ -46,7 +46,7 @@ async fn analytics_recovery_roots_only_then_tail_replay_and_original_result() {
     recovered.bind_remote(memory.clone(), lifecycle::remote_bounds(&limits), head);
     assert!(matches!(
         recovered
-            .recover_analytics(&UnavailableRecoverySource)
+            .recover_analytics(&UnavailableRecoverySource, memory.as_ref())
             .await,
         Err(EngineError::Unsupported { .. })
     ));
@@ -57,7 +57,11 @@ async fn analytics_recovery_roots_only_then_tail_replay_and_original_result() {
         snapshot,
     };
     assert_eq!(
-        recovered.recover_analytics(&source).await.unwrap().0,
+        recovered
+            .recover_analytics(&source, memory.as_ref())
+            .await
+            .unwrap()
+            .0,
         first.original.revision
     );
     assert_eq!(
@@ -114,7 +118,7 @@ async fn analytics_recovery_database_startup_uses_injected_roots_and_retained_wa
     c.write.maintenance_bytes += 2 * c.gc.scan_bytes;
     let memory = Arc::new(Memory::default());
     let db = Database::initialize_with_analytics_recovery(
-        memory.clone(),
+        crate::RuntimeObjects::new(memory.clone()).unwrap(),
         c.clone(),
         "recovery".into(),
         Arc::new(UnavailableRecoverySource),
@@ -148,7 +152,8 @@ async fn analytics_recovery_database_startup_uses_injected_roots_and_retained_wa
     });
     table
         .bind_analytics_checkpoint(
-            memory.clone(),
+            &crate::RuntimeObjects::new(memory.clone()).unwrap(),
+            reader.clone(),
             reader.clone(),
             reader.clone(),
             reader.clone(),
@@ -174,7 +179,7 @@ async fn analytics_recovery_database_startup_uses_injected_roots_and_retained_wa
         snapshot,
     });
     let reopened = Database::open_with_analytics_recovery(
-        memory.clone(),
+        crate::RuntimeObjects::new(memory.clone()).unwrap(),
         c.clone(),
         "recovery".into(),
         source,
@@ -325,7 +330,12 @@ async fn close_restart_keeps_shards_and_recovery_gates_admission() {
     };
     let owner = recovered.clone();
     objects.reads.lock().unwrap().clear();
-    let recovery = tokio::spawn(async move { owner.recover_analytics(&source).await });
+    let recovery_objects = objects.clone();
+    let recovery = tokio::spawn(async move {
+        owner
+            .recover_analytics(&source, recovery_objects.as_ref())
+            .await
+    });
     entered.acquire().await.unwrap().forget();
     assert!(recovered.put(batch(vec![4])).await.is_err());
     assert_eq!(

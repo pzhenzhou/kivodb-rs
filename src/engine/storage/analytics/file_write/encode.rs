@@ -102,35 +102,14 @@ impl<S: DataObjects> FileWriter<S> {
         let (reply, result) = oneshot::channel();
         tokio::spawn(async move {
             let held = active.clone();
-            let joined = task::spawn_blocking(move || {
-                let _active = held;
-                let _scratch = lease;
+            let joined = async move {
                 let ArtifactBytes { bytes, metadata } = encode()?;
                 if bytes.is_empty() || bytes.len() as u64 > bound {
                     return Err(EngineError::Corruption {
                         reason: "binary artifact bound violated".into(),
                     });
                 }
-                fs::create_dir_all(&owner.directory).map_err(local)?;
-                let path = owner
-                    .directory
-                    .join(format!("{}.ipc", identity::fresh_id()));
-                let mut file = OpenOptions::new()
-                    .create_new(true)
-                    .read(true)
-                    .write(true)
-                    .open(&path)
-                    .map_err(local)?;
-                let mut guard = TempPath {
-                    path: path.clone(),
-                    lease: temporary.clone(),
-                    growth: None,
-                    registry: owner.registry.clone(),
-                    armed: true,
-                };
-                file.write_all(&bytes).map_err(local)?;
-                file.sync_all().map_err(local)?;
-                if bytes.is_empty() || bytes.len() as u64 > ANALYTICS_DATA_MAX_BYTES {
+                if bytes.len() as u64 > ANALYTICS_DATA_MAX_BYTES {
                     return Err(format_error(FormatError::ResourceExhausted(
                         "encoded artifact length",
                     )));
@@ -139,33 +118,57 @@ impl<S: DataObjects> FileWriter<S> {
                     length: bytes.len() as u64,
                     whole: object_store::digest(&bytes),
                 };
-                guard.armed = false;
-                drop(guard);
-                // No observer can hold this private artifact yet. Shrinking
-                // succeeds without acquiring capacity; failed writes retain
-                // the original bound through their armed cleanup guard.
-                let mut completed = Arc::try_unwrap(temporary)
-                    .map_err(|_| invalid("escaped artifact reservation"))?;
-                completed.resize(
-                    "file temporary",
-                    bytes.len() as u64,
-                    "completed artifact bytes",
-                )?;
-                let artifact = Arc::new(EncodedFile {
-                    path,
-                    digest,
-                    rows: 0,
-                    lease: Arc::new(completed),
-                    registry: owner.registry.clone(),
-                });
-                Ok(EncodedArtifact {
-                    file: artifact,
-                    metadata,
+                task::spawn_blocking(move || {
+                    let _active = held;
+                    let _scratch = lease;
+                    fs::create_dir_all(&owner.directory).map_err(local)?;
+                    let path = owner
+                        .directory
+                        .join(format!("{}.ipc", identity::fresh_id()));
+                    let mut file = OpenOptions::new()
+                        .create_new(true)
+                        .read(true)
+                        .write(true)
+                        .open(&path)
+                        .map_err(local)?;
+                    let mut guard = TempPath {
+                        path: path.clone(),
+                        lease: temporary.clone(),
+                        growth: None,
+                        registry: owner.registry.clone(),
+                        armed: true,
+                    };
+                    file.write_all(&bytes).map_err(local)?;
+                    file.sync_all().map_err(local)?;
+                    guard.armed = false;
+                    drop(guard);
+                    // No observer can hold this private artifact yet. Shrinking
+                    // succeeds without acquiring capacity; failed writes retain
+                    // the original bound through their armed cleanup guard.
+                    let mut completed = Arc::try_unwrap(temporary)
+                        .map_err(|_| invalid("escaped artifact reservation"))?;
+                    completed.resize(
+                        "file temporary",
+                        bytes.len() as u64,
+                        "completed artifact bytes",
+                    )?;
+                    let artifact = Arc::new(EncodedFile {
+                        path,
+                        digest,
+                        rows: 0,
+                        lease: Arc::new(completed),
+                        registry: owner.registry.clone(),
+                    });
+                    Ok(EncodedArtifact {
+                        file: artifact,
+                        metadata,
+                    })
                 })
-            })
-            .await
-            .map_err(join_error)
-            .and_then(|r| r);
+                .await
+                .map_err(join_error)
+                .and_then(|r| r)
+            }
+            .await;
             let _ = reply.send(joined);
             drop(active);
         });

@@ -112,31 +112,24 @@ impl Cursor {
                 let schema = self.request.schema.clone();
                 let format = self.request.snapshot.format.clone();
                 let output_bytes = self.request.output_bytes;
-                // The independent worker slot bounds these CPU jobs. Move the
-                // batch lease into the job and await actual completion.
-                let (batch, keys, cluster) = tokio::task::spawn_blocking(move || {
-                    let codec = crate::index::KeyCodec::new(schema.limits());
-                    let layout = format.layout();
-                    let retained = batch.rows.get_array_memory_size() as u64 + n as u64 * 256;
-                    crate::checkpoint::bound("compaction key buffers", retained, output_bytes)?;
-                    let mut keys = Vec::with_capacity(n);
-                    let mut cluster = Vec::with_capacity(n);
-                    codec
-                        .visit_layout_bounded(
-                            &schema,
-                            &batch.rows,
-                            layout,
-                            (output_bytes - retained) as usize,
-                            |key, ordering| {
-                                keys.push(key);
-                                cluster.push(ordering);
-                            },
-                        )
-                        .map_err(crate::checkpoint::key_error)?;
-                    Ok::<_, EngineError>((batch, keys, cluster))
-                })
-                .await
-                .map_err(crate::checkpoint::worker_error)??;
+                let codec = crate::index::KeyCodec::new(schema.limits());
+                let layout = format.layout();
+                let retained = batch.rows.get_array_memory_size() as u64 + n as u64 * 256;
+                crate::checkpoint::bound("compaction key buffers", retained, output_bytes)?;
+                let mut keys = Vec::with_capacity(n);
+                let mut cluster = Vec::with_capacity(n);
+                codec
+                    .visit_layout_bounded(
+                        &schema,
+                        &batch.rows,
+                        layout,
+                        (output_bytes - retained) as usize,
+                        |key, ordering| {
+                            keys.push(key);
+                            cluster.push(ordering);
+                        },
+                    )
+                    .map_err(crate::checkpoint::key_error)?;
                 let mut rows = Vec::with_capacity(n);
                 for i in 0..n {
                     let ordinal = batch.ordinals[i];

@@ -30,3 +30,5 @@ pub(crate) mod visibility;
 mod protection;
 
 mod runtime;
+
+pub use runtime::RuntimeObjects;

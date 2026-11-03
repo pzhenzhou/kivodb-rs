@@ -1,5 +1,6 @@
 //! Bounded backend-neutral metadata I/O. Callers own publication protocols.
 use std::future::Future;
+use std::sync::Arc;
 
 use super::{
     Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ReadTarget, S3Store,
@@ -7,6 +8,13 @@ use super::{
 };
 
 pub trait MetadataObjects: Send + Sync + 'static {
+    /// Create a client for another executor, preserving the shared limits and
+    /// Close domain. Adapters with connection pools must return a fresh pool.
+    /// Adapters without a transport can share their existing instance.
+    fn sibling(self: &Arc<Self>) -> Result<Arc<Self>, ObjectError> {
+        Ok(self.clone())
+    }
+
     fn read(
         &self,
         target: ReadTarget,
@@ -21,6 +29,10 @@ pub trait MetadataObjects: Send + Sync + 'static {
     fn close(&self) -> impl Future<Output = ()> + Send;
 }
 impl MetadataObjects for S3Store {
+    fn sibling(self: &Arc<Self>) -> Result<Arc<Self>, ObjectError> {
+        S3Store::sibling(self).map(Arc::new)
+    }
+
     async fn read(&self, target: ReadTarget, limit: usize) -> Result<Object, ObjectError> {
         self.read(target, limit).await
     }

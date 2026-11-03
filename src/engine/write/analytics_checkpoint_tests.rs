@@ -53,7 +53,7 @@ mod startup_format_tests {
             }
             assert!(matches!(
                 Database::open_with_analytics_recovery(
-                    objects.clone(),
+                    crate::RuntimeObjects::new(objects.clone()).unwrap(),
                     c.clone(),
                     "db".into(),
                     Arc::new(NoDecoder)
@@ -78,8 +78,13 @@ mod startup_format_tests {
             .await
             .unwrap();
         assert!(matches!(
-            Database::open_with_analytics_recovery(objects, c, "db".into(), Arc::new(NoDecoder))
-                .await,
+            Database::open_with_analytics_recovery(
+                crate::RuntimeObjects::new(objects).unwrap(),
+                c,
+                "db".into(),
+                Arc::new(NoDecoder)
+            )
+            .await,
             Err(CatalogError::Unsupported(_))
         ));
     }

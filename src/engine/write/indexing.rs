@@ -198,13 +198,18 @@ pub(super) async fn turn(table: &Arc<Table>) {
     let submitted = Instant::now();
     let deadline = submitted + table.service.config.checkpoint.retry_round_timeout;
     let work_lease = workspace.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = tokio::spawn(async move {
         let _workspace = work_lease;
         #[cfg(test)]
         owner.service.executors.probe.record("index");
         let dispatch = submitted.elapsed();
         #[cfg(test)]
-        owner.index_hooks.before_build();
+        {
+            let hooks = owner.clone();
+            tokio::task::spawn_blocking(move || hooks.index_hooks.before_build())
+                .await
+                .expect("index test hook");
+        }
         #[cfg(test)]
         if let Some(error) = owner.index_hooks.error.lock().unwrap().take() {
             return Err(error);
@@ -311,7 +316,7 @@ pub(super) async fn resolve_base(
     let prior = previous.roots.clone();
     let layout = snapshot.format.layout().clone();
     let lease = workspace.clone();
-    let (returned, requests) = tokio::task::spawn_blocking(move || {
+    let requests = {
         let _lease = lease;
         let codec = crate::index::KeyCodec::new(schema.limits());
         let mut requests = Vec::new();
@@ -333,14 +338,8 @@ pub(super) async fn resolve_base(
             }
         }
         requests.sort();
-        Ok::<_, EngineError>((built, requests))
-    })
-    .await
-    .map_err(|e| EngineError::ComponentFailed {
-        component: "Q lookup requests",
-        reason: e.to_string(),
-    })??;
-    built = returned;
+        requests
+    };
     for keys in requests.chunks(table.service.config.analytics_tree.keys_per_chunk) {
         if table.index_stopped.load(Ordering::Acquire) {
             return Err(EngineError::Closed);
@@ -373,7 +372,7 @@ pub(super) async fn resolve_base(
         let schema = previous.schema.clone();
         let checkpoint = snapshot.checkpoint;
         let lease = workspace.clone();
-        built = tokio::task::spawn_blocking(move || {
+        {
             let _lease = lease;
             for (_, value) in results {
                 if let Some(location) = value {
@@ -391,13 +390,7 @@ pub(super) async fn resolve_base(
                     built.roots.hide_base(&schema, &location)?;
                 }
             }
-            Ok(built)
-        })
-        .await
-        .map_err(|e| EngineError::ComponentFailed {
-            component: "Q overlay",
-            reason: e.to_string(),
-        })??;
+        }
     }
     Ok(built)
 }

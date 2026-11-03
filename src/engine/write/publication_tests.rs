@@ -225,7 +225,8 @@ pub(super) async fn bind(table: &WriteTable, c: &KivoConfig) -> Arc<Memory> {
     });
     table
         .bind_analytics_checkpoint(
-            memory.clone(),
+            &crate::RuntimeObjects::new(memory.clone()).unwrap(),
+            reader.clone(),
             reader.clone(),
             reader.clone(),
             reader.clone(),

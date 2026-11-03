@@ -7,7 +7,7 @@ use serde::Deserialize;
 use super::*;
 use crate::domain::error::EngineError;
 use crate::index::base::{DirectorySnapshot, OperationSource, PkSnapshot};
-use crate::object_store::{ObjectBytes, ObjectIdentity, control};
+use crate::object_store::{MetadataObjects, ObjectBytes, ObjectIdentity, control};
 use crate::resources::Retained;
 use crate::storage::analytics::{Coverage, ObjectKind, ObjectRef, SubtreeSummary};
 #[cfg(test)]
@@ -53,6 +53,7 @@ impl WriteTable {
     pub(crate) async fn recover_analytics(
         &self,
         source: &dyn RecoverySource,
+        objects: &impl MetadataObjects,
     ) -> Result<(u64, u64), EngineError> {
         let (head, remote) = {
             let state = self
@@ -100,7 +101,7 @@ impl WriteTable {
         )?);
         let deadline = remote.bounds.deadline();
         let object = control::read(
-            remote.as_ref(),
+            objects,
             crate::object_store::ReadTarget::Pinned(head.current.manifest.clone()),
             max,
             &remote.bounds.control,

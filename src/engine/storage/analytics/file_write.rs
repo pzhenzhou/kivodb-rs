@@ -298,8 +298,8 @@ pub struct FileWriter<S: DataObjects> {
     directory: PathBuf,
     identity: LogIdentity,
     registry: Arc<Registry>,
-    stats: Mutex<UploadStats>,
-    upload_work: Mutex<Option<Arc<WorkLimit>>>,
+    stats: Arc<Mutex<UploadStats>>,
+    upload_work: Arc<Mutex<Option<Arc<WorkLimit>>>>,
 }
 impl<S: DataObjects> FileWriter<S> {
     pub(crate) fn new(
@@ -317,9 +317,24 @@ impl<S: DataObjects> FileWriter<S> {
             directory,
             identity,
             registry: Arc::new(Registry::default()),
-            stats: Mutex::new(UploadStats::default()),
-            upload_work: Mutex::new(None),
+            stats: Arc::new(Mutex::new(UploadStats::default())),
+            upload_work: Arc::new(Mutex::new(None)),
         }))
+    }
+
+    /// Switch the transport at a runtime handoff without duplicating resource,
+    /// upload accounting, or Close ownership.
+    pub(crate) fn with_objects(&self, objects: Arc<S>) -> Arc<Self> {
+        Arc::new(Self {
+            objects,
+            ledger: self.ledger.clone(),
+            config: self.config.clone(),
+            directory: self.directory.clone(),
+            identity: self.identity.clone(),
+            registry: self.registry.clone(),
+            stats: self.stats.clone(),
+            upload_work: self.upload_work.clone(),
+        })
     }
 
     pub(crate) fn upload_stats(&self) -> UploadStats {
@@ -406,16 +421,11 @@ impl<S: DataObjects> FileWriter<S> {
         if object.identity != identity || object.bytes.as_slice().len() as u64 != identity.length {
             return Err(failure::corrupt("retirement metadata identity"));
         }
-        task::spawn_blocking(move || {
-            let _active = _active;
-            let bytes = VerifiedBytes::hash(object.bytes);
-            if bytes.sha256() != identity.sha256 {
-                return Err(failure::corrupt("retirement metadata digest"));
-            }
-            Ok(bytes)
-        })
-        .await
-        .map_err(join_error)?
+        let bytes = VerifiedBytes::hash(object.bytes);
+        if bytes.sha256() != identity.sha256 {
+            return Err(failure::corrupt("retirement metadata digest"));
+        }
+        Ok(bytes)
     }
 
     pub(crate) fn registry(&self) -> Arc<Registry> {

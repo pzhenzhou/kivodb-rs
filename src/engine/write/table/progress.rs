@@ -83,15 +83,26 @@ impl OperationTracker for WriteTable {
             )],
             "original operation lookup",
         )?;
-        let record = source
-            .lookup(OperationRequest {
-                snapshot: snapshot.clone(),
-                operation: id.as_str().into(),
-                output_bytes: bytes,
-                deadline: Instant::now() + self.inner.service.config.checkpoint.retry_round_timeout,
-                lease: Retained::new(lease),
-            })
-            .await?;
+        let request = OperationRequest {
+            snapshot: snapshot.clone(),
+            operation: id.as_str().into(),
+            output_bytes: bytes,
+            deadline: Instant::now() + self.inner.service.config.checkpoint.retry_round_timeout,
+            lease: Retained::new(lease),
+        };
+        // The source owns a write-runtime client. The task retains its byte lease
+        // until lookup completes, even if the API observer is cancelled.
+        let record = self
+            .inner
+            .service
+            .executors
+            .write
+            .spawn(async move { source.lookup(request).await })
+            .await
+            .map_err(|error| EngineError::ComponentFailed {
+                component: "operation lookup",
+                reason: error.to_string(),
+            })??;
         let state = if let Some(record) = record {
             if record.revision() > snapshot.checkpoint {
                 return Err(EngineError::Corruption {

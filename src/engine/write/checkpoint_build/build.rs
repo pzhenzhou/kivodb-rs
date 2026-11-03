@@ -106,7 +106,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                         evidence: Some(evidence),
                         output,
                         config,
-                        writer: self.compaction_writer.clone(),
+                        writer: self.compaction_publication_writer.clone(),
                         scheduler: self.scheduler.clone(),
                         table: self.table.clone(),
                         deletions: self.deletions.clone(),
@@ -123,7 +123,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                             deadline: None,
                         }),
                     });
-                    if let Err(error) = proposal.upload_build().await {
+                    if let Err(error) = proposal.upload_build(&self.compaction_writer).await {
                         drop(proposal);
                         let cleanup_failure = directory
                             .blocking(|directory| directory.cleanup())

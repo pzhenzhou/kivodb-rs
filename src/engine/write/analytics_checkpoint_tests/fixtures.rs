@@ -89,7 +89,8 @@ pub(super) async fn setup_with_executors(
     });
     table
         .bind_analytics_checkpoint(
-            memory.clone(),
+            &crate::RuntimeObjects::new(memory.clone()).unwrap(),
+            reader.clone(),
             reader.clone(),
             reader.clone(),
             reader.clone(),
@@ -162,7 +163,8 @@ pub(super) async fn s3_setup_configured(
     });
     table
         .bind_analytics_checkpoint(
-            s3.clone(),
+            &crate::RuntimeObjects::new(s3.clone()).unwrap(),
+            reader.clone(),
             reader.clone(),
             reader.clone(),
             reader.clone(),

@@ -87,9 +87,15 @@ impl Request {
             let generation = self.remote.snapshot_generation;
             let checkpoint = self.checkpoint;
             let caps = self.caps;
-            let snapshot = self
-                .blocking(move || decode::snapshot(bytes, &identity, generation, checkpoint, caps))
-                .await?;
+            let snapshot = {
+                let _permit = self
+                    .work
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| EngineError::Closed)?;
+                decode::snapshot(bytes, &identity, generation, checkpoint, caps)?
+            };
             let total =
                 snapshot
                     .shards
@@ -140,7 +146,13 @@ impl Request {
             }
             let files = view.files.clone();
             let shards = view.shards.clone();
-            self.blocking(move || {
+            {
+                let _permit = self
+                    .work
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| EngineError::Closed)?;
                 for (index, shard) in shards.iter().enumerate() {
                     for (key, value) in shard.open()?.iter() {
                         if key < shard.lower.as_slice()
@@ -153,9 +165,7 @@ impl Request {
                         }
                     }
                 }
-                Ok(())
-            })
-            .await?;
+            }
             view.bind_shards(objects)?;
         }
         let shards = std::mem::take(&mut view.remote.shards);
@@ -167,12 +177,14 @@ impl Request {
             let generation = self.remote.snapshot_generation + offset as u64 + 1;
             let checkpoint = self.checkpoint;
             let caps = self.caps;
-            view = self
-                .blocking(move || {
-                    let entries = decode::delta(bytes, &identity, generation, checkpoint, caps)?;
-                    view.updated(Generation(generation), &entries)
-                })
-                .await?;
+            let _permit = self
+                .work
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| EngineError::Closed)?;
+            let entries = decode::delta(bytes, &identity, generation, checkpoint, caps)?;
+            view = view.updated(Generation(generation), &entries)?;
         }
         Ok(view)
     }

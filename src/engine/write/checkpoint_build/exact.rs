@@ -144,12 +144,9 @@ impl<S: DataObjects + 'static> Ready<S> {
                 .acquire_owned()
                 .await
                 .map_err(|_| EngineError::Closed)?;
-            let bytes = task::spawn_blocking(move || {
-                let _permit = permit;
-                snapshot.snapshot_bytes(checkpoint, caps)
-            })
-            .await
-            .map_err(checkpoint::worker_error)??;
+            let bytes = snapshot.snapshot_bytes(checkpoint, caps);
+            drop(permit);
+            let bytes = bytes?;
             let encoded = encoded_caps(bytes.len());
             let index = self
                 .object(state, "pk-index", ObjectKind::PkIndex, bytes, encoded)

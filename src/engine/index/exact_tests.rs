@@ -1,7 +1,10 @@
 //! BTreeMap contract implementation. It is never a production fallback.
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+
+use tokio::task;
 
 use super::EncodedKey;
 use super::exact::{
@@ -44,13 +47,6 @@ impl ExactDirectory for MemoryExact {
         output_bytes: u64,
     ) -> Result<Vec<Option<ExactLocation>>, EngineError> {
         self.lookups.fetch_add(1, Ordering::Relaxed);
-        if let Some(hold) = &self.hold {
-            hold.entered.notify_one();
-            let mut released = hold.released.lock().unwrap();
-            while !*released {
-                released = hold.changed.wait(released).unwrap();
-            }
-        }
         let mut bytes = 0u64;
         for key in keys {
             let value_bytes = self.values.get(key).map_or(0, |value| {
@@ -222,4 +218,22 @@ impl LookupHold {
         *self.released.lock().unwrap() = true;
         self.changed.notify_all();
     }
+}
+
+// Only the injected barrier uses a blocking thread. Production lookup remains
+// on its runtime worker, and the accepted task owns its lease through this hook.
+pub(crate) async fn before_lookup(directory: &dyn ExactDirectory) {
+    let hold = (directory as &dyn Any)
+        .downcast_ref::<MemoryExact>()
+        .and_then(|directory| directory.hold.clone());
+    let Some(hold) = hold else { return };
+    task::spawn_blocking(move || {
+        hold.entered.notify_one();
+        let mut released = hold.released.lock().unwrap();
+        while !*released {
+            released = hold.changed.wait(released).unwrap();
+        }
+    })
+    .await
+    .expect("exact lookup test hook");
 }

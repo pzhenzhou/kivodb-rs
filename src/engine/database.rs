@@ -8,7 +8,7 @@ use crate::catalog::{Catalog, CatalogCloseReport, CatalogError, MetadataObjects,
 use crate::common::config::{KivoConfig, SchemaLimits};
 use crate::common::identity::LogIdentity;
 use crate::lifecycle::EngineLifecycle;
-use crate::runtime::{Executors, RuntimeSet};
+use crate::runtime::{Executors, RuntimeObjects, RuntimeSet};
 use crate::storage::analytics::file_write::DataObjects;
 use crate::wal::{WalStorage, WalStore};
 
@@ -32,7 +32,7 @@ pub struct Database<O: MetadataObjects> {
 struct Inner<O: MetadataObjects> {
     catalog: Catalog,
     lifecycle: Arc<EngineLifecycle<O>>,
-    objects: Arc<O>,
+    objects: RuntimeObjects<O>,
     gc: Option<gc_startup::Owner>,
     // Taking the runtime owner seals Close exactly once.
     runtimes: Mutex<Option<RuntimeSet>>,
@@ -59,13 +59,20 @@ impl<O: MetadataObjects> Clone for Database<O> {
     }
 }
 impl<O: MetadataObjects> Database<O> {
+    /// Clients for injected analytics readers and writers. Reuse these across tables.
+    pub fn object_clients(&self) -> &RuntimeObjects<O> {
+        &self.inner.objects
+    }
+
     /// Explicit analytics composition for a new store. This does not install
     /// data readers or checkpoint writers. Bind those before accepting work.
+    /// Build recovery readers with `objects.write`; retained index readers use
+    /// `objects.index`. The database keeps this same client group.
     /// Existing local or remote authority is never replaced.
     /// With GC enabled, initialize its metadata after Catalog recovery. This
     /// metadata bootstrap does not grant object deletion authority.
     pub async fn initialize_with_analytics_recovery(
-        objects: Arc<O>,
+        objects: RuntimeObjects<O>,
         config: KivoConfig,
         database_id: String,
         source: Arc<dyn crate::write::recovery::RecoverySource>,
@@ -92,7 +99,7 @@ impl<O: MetadataObjects> Database<O> {
         database_id: String,
     ) -> Result<Self, CatalogError> {
         Self::start(
-            objects,
+            RuntimeObjects::new(objects).map_err(CatalogError::Object)?,
             config,
             database_id,
             Startup::Initialize,
@@ -110,7 +117,7 @@ impl<O: MetadataObjects> Database<O> {
         database_id: String,
     ) -> Result<Self, CatalogError> {
         Self::start(
-            objects,
+            RuntimeObjects::new(objects).map_err(CatalogError::Object)?,
             config,
             database_id,
             Startup::Open,
@@ -126,7 +133,7 @@ impl<O: MetadataObjects> Database<O> {
     /// With GC enabled, existing GC metadata must be present and valid. Missing
     /// metadata requires explicit repair; this method never initializes it.
     pub async fn open_with_analytics_recovery(
-        objects: Arc<O>,
+        objects: RuntimeObjects<O>,
         config: KivoConfig,
         database_id: String,
         source: Arc<dyn crate::write::recovery::RecoverySource>,
@@ -146,7 +153,7 @@ impl<O: MetadataObjects> Database<O> {
     }
 
     async fn start(
-        objects: Arc<O>,
+        objects: RuntimeObjects<O>,
         config: KivoConfig,
         database_id: String,
         startup: Startup,
@@ -192,7 +199,7 @@ impl<O: MetadataObjects> Database<O> {
     }
 
     async fn boot(
-        objects: Arc<O>,
+        objects: RuntimeObjects<O>,
         config: KivoConfig,
         database_id: String,
         startup: Startup,
@@ -207,7 +214,7 @@ impl<O: MetadataObjects> Database<O> {
         };
         if startup == Startup::Open {
             crate::startup_format::check(
-                objects.as_ref(),
+                objects.write.as_ref(),
                 config.wal.dir.clone(),
                 database_id.clone(),
                 &limits,
@@ -239,19 +246,24 @@ impl<O: MetadataObjects> Database<O> {
         let result = async {
             if startup == Startup::Initialize {
                 crate::startup_format::initialize(
-                    objects.as_ref(),
+                    objects.write.as_ref(),
                     config.wal.dir.clone(),
                     database_id.clone(),
                     &limits,
                 )
                 .await?;
-                persistence::initialize(objects.as_ref(), &database_id, &limits).await?;
+                persistence::initialize(objects.write.as_ref(), &database_id, &limits).await?;
             }
-            let catalog =
-                Catalog::start(objects.clone(), lifecycle.clone(), &database_id, limits).await?;
+            let catalog = Catalog::start(
+                objects.write.clone(),
+                lifecycle.clone(),
+                &database_id,
+                limits,
+            )
+            .await?;
             if config.gc.enabled {
                 let request = gc_startup::Request {
-                    objects: objects.clone(),
+                    objects: objects.maintenance.clone(),
                     database: database_id.clone(),
                     startup,
                     config: config.clone(),
@@ -301,7 +313,7 @@ impl<O: MetadataObjects> Database<O> {
             }
             Err(error) => {
                 let close = lifecycle.close().await;
-                objects.close().await;
+                objects.write.close().await;
                 close?;
                 Err(error)
             }
@@ -365,7 +377,7 @@ impl<O: MetadataObjects> Database<O> {
                         None => Ok(()),
                     };
                     let lifecycle = inner.lifecycle.close().await;
-                    inner.objects.close().await;
+                    inner.objects.write.close().await;
                     match (catalog, gc, lifecycle) {
                         (Ok(report), Ok(()), Ok(())) => Ok(report),
                         (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),

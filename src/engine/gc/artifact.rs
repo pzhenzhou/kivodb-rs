@@ -61,7 +61,7 @@ pub(super) async fn children<S: DataObjects>(
             budget,
         )?;
     }
-    tokio::task::spawn_blocking(move || {
+    {
         let _lease = lease;
         if manifest {
             edges::manifest(bytes.bytes().as_slice())
@@ -82,7 +82,5 @@ pub(super) async fn children<S: DataObjects>(
                 budget,
             )
         }
-    })
-    .await
-    .map_err(failure::worker_error)?
+    }
 }

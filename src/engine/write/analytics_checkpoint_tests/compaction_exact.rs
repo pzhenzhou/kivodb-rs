@@ -310,12 +310,13 @@ async fn compaction_fixed_c_crash_recovers_relocations_and_confirms_coverage() {
     table.bind_base(&head).unwrap();
     table.bind_remote(objects.clone(), lifecycle::remote_bounds(&limits), head);
     table
-        .recover_analytics(&RemoteRoots(reader.clone()))
+        .recover_analytics(&RemoteRoots(reader.clone()), objects.as_ref())
         .await
         .unwrap();
     table
         .bind_analytics_checkpoint(
-            objects.clone(),
+            &crate::RuntimeObjects::new(objects.clone()).unwrap(),
+            reader.clone(),
             reader.clone(),
             reader.clone(),
             reader.clone(),

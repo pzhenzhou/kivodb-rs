@@ -7,6 +7,7 @@ use crate::domain::error::EngineError;
 use crate::index::exact_source::ExactPkSource;
 use crate::index::pk_files::{Binding, PkFiles};
 use crate::resources::Retained;
+use crate::runtime::RuntimeObjects;
 use crate::storage::analytics::file_write::{FileWriter, Registry};
 
 impl WriteTable {
@@ -137,13 +138,16 @@ impl WriteTable {
     /// readers that authenticate immutable captures, including newly built roots.
     /// `ExactPkSource` accepts the exact version pinned in each directory capture;
     /// its deletion reader must use that same capture.
+    /// Pages and `deletions` use the checkpoint client. `index_deletions` and
+    /// `primary` use the index client. `operations` uses the write client.
     pub fn bind_analytics_checkpoint<
         S: crate::storage::analytics::file_write::DataObjects + 'static,
     >(
         &self,
-        objects: Arc<S>,
+        objects: &RuntimeObjects<S>,
         pages: Arc<dyn crate::storage::analytics::tree::scheduler::PageSource>,
         deletions: Arc<dyn crate::index::base::DeletionSource>,
+        index_deletions: Arc<dyn crate::index::base::DeletionSource>,
         primary: Arc<dyn crate::index::base::PkSnapshot>,
         operations: Arc<dyn crate::index::base::OperationSource>,
     ) -> Result<(), EngineError> {
@@ -158,7 +162,11 @@ impl WriteTable {
                 operation: "analytics checkpoint on legacy history",
             });
         }
-        if !primary.available() || !deletions.available() || !operations.available() {
+        if !primary.available()
+            || !deletions.available()
+            || !index_deletions.available()
+            || !operations.available()
+        {
             return Err(EngineError::Unsupported {
                 operation: "analytics checkpoint readers",
             });
@@ -173,12 +181,13 @@ impl WriteTable {
                 reason: "checkpoint dependencies already bound or active".into(),
             });
         }
-        let reference = crate::storage::analytics::ReferenceBound::new(objects.version_bytes())
-            .map_err(input::invalid)?;
+        let reference =
+            crate::storage::analytics::ReferenceBound::new(objects.checkpoint.version_bytes())
+                .map_err(input::invalid)?;
         let limits =
             MaintenanceLimits::for_config(&self.inner.service.config).map_err(input::invalid)?;
         let compaction_writer = FileWriter::new(
-            objects.clone(),
+            objects.maintenance.clone(),
             self.inner.service.resources.clone(),
             limits.compaction_writer,
             PathBuf::from(&self.inner.service.config.checkpoint.directory).join("compaction-files"),
@@ -186,9 +195,9 @@ impl WriteTable {
         )?;
         let pk_registry = Arc::new(Registry::default());
         let pk_files = Arc::new(PkFiles {
-            objects: objects.clone(),
+            objects: objects.index.clone(),
             schema: self.inner.definition.clone(),
-            deletions: deletions.clone(),
+            deletions: index_deletions.clone(),
             ledger: self.inner.service.resources.clone(),
             limits: self.inner.service.config.analytics_write.clone(),
             work: self.inner.service.exact_work.clone(),
@@ -196,11 +205,11 @@ impl WriteTable {
         });
         let primary = Arc::new(Binding {
             initial: primary,
-            exact: ExactPkSource::new(deletions.clone(), self.inner.service.exact_work.clone())
+            exact: ExactPkSource::new(index_deletions, self.inner.service.exact_work.clone())
                 .with_uncovered(pk_files),
         });
         let writer = crate::storage::analytics::file_write::FileWriter::new(
-            objects,
+            objects.checkpoint.clone(),
             self.inner.service.resources.clone(),
             self.inner.service.config.analytics_write.clone(),
             std::path::PathBuf::from(&self.inner.service.config.checkpoint.directory)
@@ -238,6 +247,8 @@ impl WriteTable {
         state.analytics_backend = Arc::new(crate::write::checkpoint_build::Builder {
             table: Arc::downgrade(&self.inner),
             writer,
+            compaction_publication_writer: compaction_writer
+                .with_objects(objects.checkpoint.clone()),
             compaction_writer,
             scheduler,
             deletions,

@@ -1,12 +1,14 @@
 //! Structural execution observations. No wall-clock assertions.
 use std::collections::BTreeMap;
 use std::sync::{Mutex, mpsc};
+use std::thread::{self, ThreadId};
 
 use tokio::sync::oneshot;
 
 #[derive(Default)]
 pub(crate) struct Probe {
     pub names: Mutex<BTreeMap<&'static str, String>>,
+    pub threads: Mutex<BTreeMap<&'static str, ThreadId>>,
     pub compaction: Mutex<Option<Hold>>,
 }
 
@@ -17,6 +19,10 @@ pub(crate) struct Hold {
 
 impl Probe {
     pub fn record(&self, job: &'static str) {
+        self.threads
+            .lock()
+            .unwrap()
+            .insert(job, thread::current().id());
         self.names.lock().unwrap().insert(
             job,
             std::thread::current().name().unwrap_or("unnamed").into(),

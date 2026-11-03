@@ -1,5 +1,7 @@
 //! One occupied background worker must not stop accepted foreground work.
+use std::collections::BTreeMap;
 use std::sync::mpsc;
+use std::thread;
 
 use tokio::sync::oneshot;
 
@@ -17,10 +19,24 @@ use crate::wal::WalStorage;
 async fn owned_runtimes_isolate_compaction_from_put_and_index() {
     let directory = tempfile::tempdir().unwrap();
     let mut config = publication_tests::configured(&directory);
+    config.threads.total = 5;
     config.compaction.enabled = true;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
     let runtimes = RuntimeSet::new(&config).unwrap();
     let executors = runtimes.executors.clone();
+    let mut workers = BTreeMap::new();
+    for (job, handle) in [
+        ("prepare", &executors.write),
+        ("index", &executors.index),
+        ("checkpoint", &executors.checkpoint),
+        ("compaction", &executors.maintenance),
+    ] {
+        let worker = handle
+            .spawn(async { thread::current().id() })
+            .await
+            .unwrap();
+        workers.insert(job, worker);
+    }
     let (service, table, _objects, reader) = fixtures::setup_with_executors(
         &config,
         crate::common::config::AnalyticsFormatLimits::correctness_profile(),
@@ -63,7 +79,12 @@ async fn owned_runtimes_isolate_compaction_from_put_and_index() {
             executors.probe.names.lock().unwrap().get(job).unwrap(),
             expected
         );
-        assert_ne!(std::thread::current().name(), Some(expected));
+        assert_ne!(thread::current().name(), Some(expected));
+        assert_eq!(
+            executors.probe.threads.lock().unwrap().get(job),
+            workers.get(job),
+            "{job} must run on its async worker, not a same-named blocking thread",
+        );
     }
     table.close().await.unwrap();
     service.wal.close().await.unwrap();

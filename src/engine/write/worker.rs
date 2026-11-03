@@ -37,12 +37,18 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch) {
                 }
             };
             let owner = accepted.clone();
-            let output = tokio::task::spawn_blocking(move || {
+            let output = tokio::spawn(async move {
                 let _permit = permit;
                 #[cfg(test)]
                 owner.table.service.executors.probe.record("prepare");
                 #[cfg(test)]
-                owner.table.hooks.before_prepare(&batch);
+                {
+                    let hooks = owner.clone();
+                    let input = batch.clone();
+                    tokio::task::spawn_blocking(move || hooks.table.hooks.before_prepare(&input))
+                        .await
+                        .expect("prepare test hook");
+                }
                 let mut sample = WriteSample {
                     preparation_queue: owner.accepted.elapsed(),
                     ..WriteSample::default()
@@ -140,7 +146,7 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch) {
                         Some(sender) => {
                             // The service owns this wait. Accepted keeps both the
                             // slot and byte reservation; the CPU permit was released
-                            // by the completed blocking task. Close drains Accepted
+                            // by the completed preparation task. Close drains Accepted
                             // before closing this sender.
                             if sender.send(prepared).await.is_err() {
                                 accepted.finish(Err(EngineError::Closed));
@@ -366,7 +372,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Prepared
         };
         let work = std::mem::take(&mut pending);
         let owner = table.clone();
-        let finalized = tokio::task::spawn_blocking(move || {
+        let finalized = tokio::spawn(async move {
             let _permit = permit;
             let queue = started.elapsed();
             let mut d = decide(&owner, work, publication, checkpoint, debt);

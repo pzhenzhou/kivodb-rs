@@ -1,4 +1,6 @@
 //! Database-owned executors and shutdown outside every async runtime.
+mod objects;
+pub use objects::RuntimeObjects;
 #[cfg(test)]
 pub(crate) mod probe;
 

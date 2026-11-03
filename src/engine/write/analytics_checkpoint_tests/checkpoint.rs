@@ -33,7 +33,8 @@ async fn analytics_checkpoint_unavailable_result_reader_cannot_authorize_reclama
     });
     assert!(matches!(
         table.bind_analytics_checkpoint(
-            memory.clone(),
+            &crate::RuntimeObjects::new(memory.clone()).unwrap(),
+            reader.clone(),
             reader.clone(),
             reader.clone(),
             reader,
@@ -464,7 +465,8 @@ async fn analytics_checkpoint_schema_result_only_and_delete_have_complete_covera
     });
     table
         .bind_analytics_checkpoint(
-            memory.clone(),
+            &crate::RuntimeObjects::new(memory.clone()).unwrap(),
+            reader.clone(),
             reader.clone(),
             reader.clone(),
             reader.clone(),

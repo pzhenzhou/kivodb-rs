@@ -537,23 +537,10 @@ async fn encode(
         job.timings.prepare_queue = job.accepted.elapsed();
         let input = job.group.take().expect("accepted group");
         let start = Instant::now();
-        let work = job.work.clone();
-        let (prepared, elapsed, queued) = tokio::task::spawn_blocking(move || {
-            let _work = work;
-            let _permit = permit;
-            let queued = start.elapsed();
-            let run = Instant::now();
-            let result = PreparedGroup::new(input, &config);
-            (result, run.elapsed(), queued)
-        })
-        .await
-        .map_err(|e| ExecutionError::WorkerFailed {
-            phase: "prepare",
-            reason: e.to_string(),
-        })?;
+        let prepared = PreparedGroup::new(input, &config);
+        job.timings.prepare = start.elapsed();
+        drop(permit);
         let prepared = prepared.map_err(reject)?;
-        job.timings.prepare = elapsed;
-        job.timings.prepare_queue += queued;
         job.work
             .reservation
             .control
@@ -566,23 +553,10 @@ async fn encode(
             .map_err(|_| reject(WalError::Closed))?;
         job.timings.finalize_queue = start.elapsed();
         let start = Instant::now();
-        let work = job.work.clone();
-        let (output, elapsed, queued) = tokio::task::spawn_blocking(move || {
-            let _work = work;
-            let _permit = permit;
-            let queued = start.elapsed();
-            let run = Instant::now();
-            let result = prepared.finalize();
-            (result, run.elapsed(), queued)
-        })
-        .await
-        .map_err(|e| ExecutionError::WorkerFailed {
-            phase: "finalize",
-            reason: e.to_string(),
-        })?;
+        let output = prepared.finalize();
+        job.timings.finalize = start.elapsed();
+        drop(permit);
         let output = output.map_err(reject)?;
-        job.timings.finalize = elapsed;
-        job.timings.finalize_queue += queued;
         Ok(output)
     }
     .await;

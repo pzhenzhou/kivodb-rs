@@ -10,11 +10,13 @@ use super::base::{
     BaseLocation, DeletionRequest, DeletionSource, PkRequest, PkResults, PkSnapshot,
 };
 use super::exact::{ExactLocation, Generation};
+#[cfg(test)]
+use super::exact_tests;
 use crate::domain::error::EngineError;
 use crate::storage::analytics::{DataFileRef, ObjectRef, SELECTION_PAGE_ROWS, SelectionMode};
 
-/// Q adapter. Composition supplies deletion reads and a shared blocking-work limit.
-/// Accepted blocking work retains the request lease and permit after cancellation.
+/// Q adapter. Composition supplies deletion reads and a shared lookup-work limit.
+/// The owned task retains the request lease and permit after observer cancellation.
 pub struct ExactPkSource {
     deletions: Arc<dyn DeletionSource>,
     work: Arc<Semaphore>,
@@ -88,7 +90,7 @@ impl PkSnapshot for ExactPkSource {
             let snapshot = request.snapshot.clone();
             let output_bytes = request.output_bytes;
             let lease = request.lease.clone();
-            let results = tokio::task::spawn_blocking(move || {
+            let results = tokio::spawn(async move {
                 let _permit = permit;
                 let _lease = &request.lease;
                 if Instant::now() >= deadline {
@@ -120,6 +122,8 @@ impl PkSnapshot for ExactPkSource {
                             resource: "exact PK results",
                         })
                 })?;
+                #[cfg(test)]
+                exact_tests::before_lookup(directory.as_ref()).await;
                 let values = directory.lookup_batch(&request.keys, request.output_bytes)?;
                 if values.len() != request.keys.len() {
                     return Err(corrupt("exact PK result association"));

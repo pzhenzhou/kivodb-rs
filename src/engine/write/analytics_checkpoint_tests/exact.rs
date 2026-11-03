@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tokio::sync::Semaphore;
-use tokio::time::Instant;
+use tokio::time::{self, Instant};
 
 use super::fixtures;
 use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
@@ -217,7 +217,7 @@ async fn exact_pk_source_pins_manifest_and_preserves_tail_duplicate_order() {
         1
     );
     assert!(view.roots().base_overlay().is_empty());
-    // Cancellation drops the waiter, not accepted blocking work or its resources.
+    // Cancellation drops the waiter, not the accepted lookup or its resources.
     let hold = Arc::new(LookupHold::default());
     let mut blocked =
         MemoryExact::empty(snapshot.identity.clone(), Generation(snapshot.generation));
@@ -233,10 +233,14 @@ async fn exact_pk_source_pins_manifest_and_preserves_tail_duplicate_order() {
     let task = tokio::spawn(async move { blocked_source.lookup_batch(blocked_request).await });
     hold.entered.notified().await;
     task.abort();
-    assert!(matches!(task.await, Err(error) if error.is_cancelled()));
-    assert!(weak.upgrade().is_some());
-    assert_eq!(permits.available_permits(), 0);
+    let cancelled = time::timeout(Duration::from_secs(5), task).await;
+    let retained = weak.upgrade().is_some();
+    let available = permits.available_permits();
+    // Release before assertions so a regression cannot strand the test runtime.
     hold.release();
+    assert!(matches!(cancelled, Ok(Err(error)) if error.is_cancelled()));
+    assert!(retained, "accepted lookup keeps its request lease");
+    assert_eq!(available, 0, "accepted lookup keeps its work permit");
     tests::until(|| weak.upgrade().is_none() && permits.available_permits() == 1).await;
     table.close().await.unwrap();
     service.wal.close().await.unwrap();

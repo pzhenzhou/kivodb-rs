@@ -477,7 +477,8 @@ async fn analytics_compaction_partition_values_do_not_force_file_splits() {
     });
     table
         .bind_analytics_checkpoint(
-            objects,
+            &crate::RuntimeObjects::new(objects).unwrap(),
+            reader.clone(),
             reader.clone(),
             reader.clone(),
             reader.clone(),

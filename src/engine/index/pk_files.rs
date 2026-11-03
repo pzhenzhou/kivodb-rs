@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use arrow_array::{Array, UInt64Array};
 use futures_util::future::BoxFuture;
-use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, oneshot};
 use tokio::time::{self, Instant};
 
@@ -23,7 +22,7 @@ use crate::storage::analytics::SELECTION_PAGE_ROWS;
 use crate::storage::analytics::file_write::Registry;
 use crate::storage::pk_columns;
 
-/// Composition shares the ledger and blocking-work limit and drains the registry
+/// Composition shares the ledger and scan-work limit and drains the registry
 /// during Close. Dropping the observer never releases an accepted worker's lease.
 pub(crate) struct PkFiles<S> {
     pub objects: Arc<S>,
@@ -49,10 +48,9 @@ impl<S: MetadataObjects> PkSnapshot for PkFiles<S> {
             let deletions = self.deletions.clone();
             let ledger = self.ledger.clone();
             let limits = self.limits.clone();
-            let runtime = Handle::current();
             let (send, receive) = oneshot::channel();
-            tokio::task::spawn_blocking(move || {
-                let result = runtime.block_on(scan(
+            tokio::spawn(async move {
+                let result = scan(
                     objects.as_ref(),
                     &schema,
                     deletions.as_ref(),
@@ -60,7 +58,8 @@ impl<S: MetadataObjects> PkSnapshot for PkFiles<S> {
                     &limits,
                     &request,
                     &send,
-                ));
+                )
+                .await;
                 drop(request);
                 drop(permit);
                 drop(active);
