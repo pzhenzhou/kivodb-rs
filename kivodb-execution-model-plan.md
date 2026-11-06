@@ -73,8 +73,8 @@
    | checkpoint | 上传 artifact；CURRENT CAS | `write/analytics.rs` 的 `writer` |
    | compaction+GC | compaction 的读取和上传；GC 删除对象 | `write/analytics.rs` 的 `compaction_writer`；GC 绑定 |
 
-   - 新增 `S3Store::sibling()`：用保存的 `S3Config` 和凭证新建 `HttpClient` 和 `AmazonS3`；`slots`、`data_slots`、`bytes`、`shared` 用 `Arc` 共用，所以全局限额和关闭闸门仍然只有一份。同时在途的请求数和连接数仍受共用的 `concurrent_requests` 限制。
-   - 现在 `bind_analytics_checkpoint`（`write/analytics.rs`）把同一个 `objects` 同时交给 `PkFiles`（索引）、`writer`（checkpoint）和 `compaction_writer`（compaction）。需要把它改成分别接收各自 runtime 的 sibling。`lifecycle.rs` 的 `bind_remote` 用写 runtime 的 sibling，GC 绑定用 compaction+GC 的 sibling。S3 e2e 夹具（`s3_database.rs`）也照此修改。
+   - 新增 `S3Store::sibling()`：用保存的已解析 builder 配置和凭证新建 `HttpClient` 和 `AmazonS3`；`slots`、`data_slots`、`bytes`、`shared` 用 `Arc` 共用，所以全局限额和关闭闸门仍然只有一份。同时在途的请求数和连接数仍受共用的 `concurrent_requests` 限制。
+   - 现在 `bind_analytics_checkpoint`（`write/analytics.rs`）把同一个 `objects` 同时交给 `PkFiles`（索引）、`writer`（checkpoint）和 `compaction_writer`（compaction）。需要把它改成分别接收各自 runtime 的 sibling。`lifecycle.rs` 的 authority 启动恢复和 `recover_analytics` 用写 runtime 的 sibling；`bind_remote` 为 checkpoint 发布绑定 checkpoint sibling。GC 绑定用 compaction+GC 的 sibling。S3 e2e 夹具（`s3_database.rs`）也照此修改。
    - 核对：关闭任意一个 sibling 时，所有 sibling 只被封闭一次。
    - 读 runtime 建立时，再给它一个 sibling。
 
@@ -93,9 +93,12 @@
 
 ## 阶段（每个阶段构建并通过全部测试后，才开始下一个）
 
-**当前状态（2026-11-01）：阶段 1–3 已完成。阶段 4–5 未开始。按用户要求暂停在阶段 3 完成状态。**
+**当前状态（2026-11-03）：阶段 1–5 已完成。本次完成阶段 5：纯 CPU 工作回到所属 runtime worker；有界文件流中的混合 CPU/I/O 保留 blocking 边界。**
 
 阶段 3 验证：`cargo build --locked`、`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings` 全部通过；`cargo test --locked` 的库测试 417 项、集成测试 1 项、文档测试 3 项通过；`make e2e` 的 22 项测试通过。任务位置与后台阻塞隔离测试通过，撤销 index 和 GC 路由的反向验证按预期失败。本阶段新增构建产物及 S3 fixture 已清理。详细记录见 `tmp/execution-model-progress.md` 和 `tmp/execution-model-stage3/`。
+
+
+阶段 4 验证：`cargo build --locked`、`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings` 全部通过；`cargo test --locked` 的库测试 421 项、集成测试 1 项、文档测试 3 项通过；最终 `make e2e` 的 22 项测试通过。新增测试覆盖四组客户端的实际 I/O 位置、跨表复用、共享请求和字节限额、共享 Close、compaction 交接后的额度与关闭责任，以及 operation result 查询取消后的资源保留。反向验证按预期失败。`wal_prepare` 完成修改前后各 5 次交替运行，确定性计数与摘要一致；逐项耗时及波动见 `tmp/execution-model-stage4/benchmark-comparison.md`。详细记录见 `tmp/execution-model-progress.md`。阶段 3 原有进度文件在本次开始时不存在，以上阶段 3 数字保留为历史记录。
 
 
 - [x] **阶段 1：基线：**
@@ -104,8 +107,10 @@
    - 把根 spawn 和 `spawn_blocking` 的清单及每处的分类写入 `tmp/execution-model-progress.md`。
 - [x] **阶段 2：配置 + `Executors` + `RuntimeSet` + Close：** `Database` 创建 runtime；各组件暂时照旧 spawn。
 - [x] **阶段 3：根 spawn 改道：** 通过 `WriteService` 和 `EngineLifecycle` 注入 `Executors`。按写、索引、checkpoint、compaction+GC 的顺序逐组修改，每组改完都跑测试。
-- [ ] **阶段 4：S3 sibling。**
-- [ ] **阶段 5：CPU 不再走 `spawn_blocking`：** 逐个文件修改，每个文件改完都跑测试。
+- [x] **阶段 4：S3 sibling。**
+- [x] **阶段 5：CPU 不再走 `spawn_blocking`：** 逐个文件修改，每个文件改完都跑测试。
+
+阶段 5 验证：build、fmt、clippy 全部通过；库测试 424 项、集成测试 1 项、文档测试 3 项通过；S3 e2e 的 22 项全部通过。三项反向检查按预期失败。WAL 修改前后各 5 次配对测试完成，完整结果见 `tmp/execution-model-stage5/benchmark-comparison.md`。本阶段 38 GiB 构建目录、临时 fixture 和测试镜像已清理。纯 CPU 迁移、保留的混合文件 I/O 边界和取消责任验证见 `tmp/execution-model-stage5/progress.md` 与 `tmp/execution-model-stage5/blocking-inventory.md`。
 
 ## 验收
 
