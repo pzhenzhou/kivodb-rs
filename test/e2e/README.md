@@ -22,7 +22,7 @@ signed S3 verification client.
 | `make e2e-clean` | Remove the persistent fixture and delete its test data. |
 
 Run commands from the repository root. Automatic runs use separate project names,
-volumes, networks, and ephemeral host ports. Logs remain in `tmp/s3-e2e-*/`.
+volumes, networks, and ephemeral host ports. Logs remain in `tmp/s3-e2e/s3-e2e-*/`.
 Cleanup runs after success, failure, or a handled termination signal. SIGKILL or
 a Docker daemon failure can require manual cleanup of the reported project.
 

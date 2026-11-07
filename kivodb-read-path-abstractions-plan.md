@@ -1,6 +1,6 @@
 # Plan：读路径的核心抽象和骨架调用链
 
-状态：2026 年 11 月 6 日批准。阶段 1（基线）、阶段 2（读 runtime 和读 S3 sibling）、阶段 3（入口、登记、准入、快照、运维和指标）、阶段 4（DataFusion 会话、表、访问路径、数据源、对象读取、缓存和执行器）和阶段 5（评审和清理）已完成。2026 年 11 月 7 日关闭：验收 1–13 全部通过，每一项都有测试和反向检查。按用户的决定，独立评审在本 plan 之外进行。进度和证据记录在 `tmp/read-path-abstractions-progress.md`。
+状态：2026 年 11 月 6 日批准。阶段 1（基线）、阶段 2（读 runtime 和读 S3 sibling）、阶段 3（入口、登记、准入、快照、运维和指标）、阶段 4（DataFusion 会话、表、访问路径、数据源、对象读取、缓存和执行器）和阶段 5（评审和清理）已完成。2026 年 11 月 7 日关闭：验收 1–13 全部通过，每一项都有测试和反向检查。按用户的决定，独立评审在本 plan 之外进行。进度和证据记录在 `tmp/read-path/abstractions/read-path-abstractions-progress.md`。
 
 ## 背景
 
@@ -326,7 +326,7 @@ make e2e        # RuntimeObjects 增加一个 S3 sibling
 ```
 
 - **基本性能对比：** 修改前后各运行一次 `wal_prepare`。每一项变化都写明方向和原因。
-- **进度和清理：** `tmp/read-path-abstractions-progress.md` 记录任务契约、各阶段结果和偏离。删除临时探针和新增的构建产物。没有要求时不提交，不修改 HLD。
+- **进度和清理：** `tmp/read-path/abstractions/read-path-abstractions-progress.md` 记录任务契约、各阶段结果和偏离。删除临时探针和新增的构建产物。没有要求时不提交，不修改 HLD。
 
 ## 不在本 plan 中
 

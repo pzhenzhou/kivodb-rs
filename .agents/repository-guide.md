@@ -24,7 +24,7 @@ against a SeaweedFS fixture. Run `make e2e` when a change touches
 `src/object_store/` or the upload path.
 
 ```sh
-make e2e            # isolated fixture, runs the ignored Rust tests, then cleans up (logs in tmp/s3-e2e-*/)
+make e2e            # isolated fixture, runs the ignored Rust tests, then cleans up (logs in tmp/s3-e2e/s3-e2e-*/)
 make e2e-up         # persistent fixture on 127.0.0.1:18334; stop with make e2e-down / e2e-clean
 KIVODB_E2E_S3_ADDR=127.0.0.1:18334 cargo test --locked --test s3_catalog -- --ignored --test-threads=1
 ```

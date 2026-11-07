@@ -10,8 +10,8 @@ esac
 cd "$(dirname "$0")/.."
 checker=scripts/check-test-paths.py
 analytics_filter=analytics_checkpoint_s3
-mkdir -p tmp
-run_dir=$(mktemp -d "$PWD/tmp/s3-e2e-XXXXXXXX")
+mkdir -p tmp/s3-e2e
+run_dir=$(mktemp -d "$PWD/tmp/s3-e2e/s3-e2e-XXXXXXXX")
 project="kivodb-rs-$(basename "$run_dir" | tr '[:upper:]' '[:lower:]')"
 # Automatic runs use an ephemeral host port and isolated Compose resources.
 KIVODB_E2E_PORT=0

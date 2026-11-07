@@ -95,16 +95,16 @@
 
 **当前状态（2026-11-03）：阶段 1–5 已完成。本次完成阶段 5：纯 CPU 工作回到所属 runtime worker；有界文件流中的混合 CPU/I/O 保留 blocking 边界。**
 
-阶段 3 验证：`cargo build --locked`、`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings` 全部通过；`cargo test --locked` 的库测试 417 项、集成测试 1 项、文档测试 3 项通过；`make e2e` 的 22 项测试通过。任务位置与后台阻塞隔离测试通过，撤销 index 和 GC 路由的反向验证按预期失败。本阶段新增构建产物及 S3 fixture 已清理。详细记录见 `tmp/execution-model-progress.md` 和 `tmp/execution-model-stage3/`。
+阶段 3 验证：`cargo build --locked`、`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings` 全部通过；`cargo test --locked` 的库测试 417 项、集成测试 1 项、文档测试 3 项通过；`make e2e` 的 22 项测试通过。任务位置与后台阻塞隔离测试通过，撤销 index 和 GC 路由的反向验证按预期失败。本阶段新增构建产物及 S3 fixture 已清理。详细记录见 `tmp/execution-model/execution-model-progress.md` 和 `tmp/execution-model/execution-model-stage3/`。
 
 
-阶段 4 验证：`cargo build --locked`、`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings` 全部通过；`cargo test --locked` 的库测试 421 项、集成测试 1 项、文档测试 3 项通过；最终 `make e2e` 的 22 项测试通过。新增测试覆盖四组客户端的实际 I/O 位置、跨表复用、共享请求和字节限额、共享 Close、compaction 交接后的额度与关闭责任，以及 operation result 查询取消后的资源保留。反向验证按预期失败。`wal_prepare` 完成修改前后各 5 次交替运行，确定性计数与摘要一致；逐项耗时及波动见 `tmp/execution-model-stage4/benchmark-comparison.md`。详细记录见 `tmp/execution-model-progress.md`。阶段 3 原有进度文件在本次开始时不存在，以上阶段 3 数字保留为历史记录。
+阶段 4 验证：`cargo build --locked`、`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings` 全部通过；`cargo test --locked` 的库测试 421 项、集成测试 1 项、文档测试 3 项通过；最终 `make e2e` 的 22 项测试通过。新增测试覆盖四组客户端的实际 I/O 位置、跨表复用、共享请求和字节限额、共享 Close、compaction 交接后的额度与关闭责任，以及 operation result 查询取消后的资源保留。反向验证按预期失败。`wal_prepare` 完成修改前后各 5 次交替运行，确定性计数与摘要一致；逐项耗时及波动见 `tmp/execution-model-stage4/benchmark-comparison.md`。详细记录见 `tmp/execution-model/execution-model-progress.md`。阶段 3 原有进度文件在本次开始时不存在，以上阶段 3 数字保留为历史记录。
 
 
 - [x] **阶段 1：基线：**
    - 运行 `cargo test --locked` 和 `make e2e`，保存输出。
    - 运行一次 `wal_prepare` bench。
-   - 把根 spawn 和 `spawn_blocking` 的清单及每处的分类写入 `tmp/execution-model-progress.md`。
+   - 把根 spawn 和 `spawn_blocking` 的清单及每处的分类写入 `tmp/execution-model/execution-model-progress.md`。
 - [x] **阶段 2：配置 + `Executors` + `RuntimeSet` + Close：** `Database` 创建 runtime；各组件暂时照旧 spawn。
 - [x] **阶段 3：根 spawn 改道：** 通过 `WriteService` 和 `EngineLifecycle` 注入 `Executors`。按写、索引、checkpoint、compaction+GC 的顺序逐组修改，每组改完都跑测试。
 - [x] **阶段 4：S3 sibling。**
@@ -129,6 +129,6 @@
   - `make e2e`：本次修改 `src/object_store/`，所以必须运行。
 - **基本性能对比（重构的验收门槛）：** 修改前后各运行一次 `wal_prepare` bench。每项变化都说明方向（正面、负面、无变化或不显著）和原因。只有差异很大时，一次样本才可以接受。
 - **进度和清理：**
-  - `tmp/execution-model-progress.md` 记录任务契约、清单、各阶段结果和偏离。
+  - `tmp/execution-model/execution-model-progress.md` 记录任务契约、清单、各阶段结果和偏离。
   - 结束时删除临时探针。
   - 没有要求时不提交。
