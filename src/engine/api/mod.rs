@@ -1,7 +1,7 @@
-//! Write service contracts and completion observation.
+//! Write and query service contracts and completion observation.
 //!
-//! Query capabilities declare interfaces only. Service implementations must
-//! check availability, then reject SQL with Unsupported before write admission.
+//! The SQL write capability (`Writer::exec`) is reserved: implementations check
+//! availability, then reject it with Unsupported before write admission.
 
 use crate::domain::error;
 mod ticket;
@@ -20,6 +20,10 @@ pub use self::tracking::{
 };
 pub use crate::common::identity::{LogIdentity, OperationId, RevisionToken};
 pub use crate::domain::record::OperationResult;
+pub use crate::query::{
+    QueryCursor, QueryErrorCounts, QueryId, QueryInfo, QueryRequest, QueryState, ReadSample,
+    Visibility,
+};
 
 /// One complete atomic batch. Input order includes repeated primary keys.
 #[derive(Debug)]
@@ -71,16 +75,21 @@ pub trait Writer: Send + Sync {
     fn exec(&self, sql: String) -> impl Future<Output = Result<CommitResult, EngineError>> + Send;
 }
 
-/// Reserved query capability. No query execution is provided by this module.
+/// Query capability. Query work runs on kivodb's read runtime, not on the
+/// caller's runtime.
 pub trait Reader: Send + Sync {
-    /// Future query output with its retained snapshot ownership.
+    /// The result stream. It retains the query's snapshot ownership.
     type Output: Send;
 
-    /// Reject as Unsupported after checking table availability.
-    fn query(&self, sql: String) -> impl Future<Output = Result<Self::Output, EngineError>> + Send;
+    /// Register, admit and plan one query. Admission and planning errors
+    /// return here; execution errors return from the result stream.
+    fn query(
+        &self,
+        request: QueryRequest,
+    ) -> impl Future<Output = Result<Self::Output, EngineError>> + Send;
 }
 
-/// Reserved exclusive query cursor. Failure must never become successful EOF.
+/// Exclusive query cursor. Failure must never become successful EOF.
 pub trait RecordCursor: Send {
     /// Return the next complete batch, or None only after successful exhaustion.
     fn next(&mut self) -> impl Future<Output = Result<Option<RecordBatch>, EngineError>> + Send;

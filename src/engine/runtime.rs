@@ -19,6 +19,8 @@ pub(crate) struct Executors {
     pub index: Handle,
     pub checkpoint: Handle,
     pub maintenance: Handle,
+    /// Foreground queries. Its worker count is the configured read share.
+    pub read: Handle,
 }
 
 impl Executors {
@@ -29,6 +31,7 @@ impl Executors {
                 &self.index,
                 &self.checkpoint,
                 &self.maintenance,
+                &self.read,
             ]
             .iter()
             .any(|handle| handle.id() == current.id())
@@ -43,6 +46,7 @@ impl Executors {
             index: Handle::current(),
             checkpoint: Handle::current(),
             maintenance: Handle::current(),
+            read: Handle::current(),
         }
     }
 }
@@ -72,13 +76,14 @@ impl RuntimeSet {
         thread::Builder::new()
             .name("kivodb-shutdown".into())
             .spawn(move || {
-                let mut runtimes = Vec::with_capacity(4);
+                let mut runtimes = Vec::with_capacity(5);
                 let result: Result<Executors, io::Error> = (|| {
                     for (name, workers, blocking) in [
                         ("kivodb-write", groups.write, Some(blocking)),
                         ("kivodb-index", groups.index, None),
                         ("kivodb-checkpoint", groups.checkpoint, None),
                         ("kivodb-maintenance", groups.maintenance, None),
+                        ("kivodb-read", groups.read, None),
                     ] {
                         let mut builder = Builder::new_multi_thread();
                         builder
@@ -97,6 +102,7 @@ impl RuntimeSet {
                         index: runtimes[1].handle().clone(),
                         checkpoint: runtimes[2].handle().clone(),
                         maintenance: runtimes[3].handle().clone(),
+                        read: runtimes[4].handle().clone(),
                     })
                 })();
                 let built = result.is_ok();
@@ -156,9 +162,10 @@ mod tests {
             &executors.index,
             &executors.checkpoint,
             &executors.maintenance,
+            &executors.read,
         ];
         for (index, handle) in handles.iter().enumerate() {
-            assert_eq!(handle.metrics().num_workers(), [2, 1, 1, 1][index]);
+            assert_eq!(handle.metrics().num_workers(), [2, 1, 1, 1, 5][index]);
             assert!(
                 handles[..index]
                     .iter()
@@ -174,7 +181,8 @@ mod tests {
                     "kivodb-write",
                     "kivodb-index",
                     "kivodb-checkpoint",
-                    "kivodb-maintenance"
+                    "kivodb-maintenance",
+                    "kivodb-read"
                 ][index]
             );
         }

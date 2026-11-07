@@ -1,0 +1,308 @@
+//! Running-query registry: identity, state, cancellation and drain (HLD K5, O1, O2, R8a).
+//!
+//! A `Registration` is shared by the query task and the result cursor. The
+//! registry entry is removed when the last holder drops it, so Close waits for
+//! both accepted work and an unreleased result stream.
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use datafusion::execution::memory_pool::MemoryPool;
+use tokio::sync::watch;
+
+use super::memory::QueryMemoryView;
+use super::request::Visibility;
+use super::sample::{ErrorClass, QueryMetrics};
+use crate::common::identity::LogIdentity;
+use crate::domain::error::EngineError;
+use crate::storage::analytics::read::ReadCancellation;
+
+/// Identity of one query. A database instance never reuses it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct QueryId(u64);
+
+impl fmt::Display for QueryId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "q{}", self.0)
+    }
+}
+
+/// Lifecycle state shown by the running-query list (O1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueryState {
+    /// Waiting for memory admission. The query holds no snapshot.
+    Queued,
+    /// Admitted and producing results.
+    Running,
+    /// Cancelled, failed or completed, while accepted work or the result
+    /// stream still holds resources. It still blocks Close.
+    Finishing,
+}
+
+/// One row of the running-query list (O1).
+#[derive(Clone, Debug)]
+pub struct QueryInfo {
+    pub id: QueryId,
+    pub table: LogIdentity,
+    pub visibility: Visibility,
+    pub state: QueryState,
+    pub elapsed: Duration,
+    /// Bytes reserved through this query's memory view.
+    pub memory_bytes: u64,
+    /// Bytes this query wrote to spill files. Spill is not enabled yet.
+    pub spill_bytes: u64,
+}
+
+struct Entry {
+    id: QueryId,
+    table: LogIdentity,
+    visibility: Visibility,
+    started: Instant,
+    memory: Arc<QueryMemoryView>,
+    cancel: Cancel,
+    progress: Mutex<Progress>,
+}
+
+/// The cancellation mark in two forms that `set` changes together: a watch
+/// for tasks that await it, and the flag that object reads check before they
+/// schedule new work (`RangeSource` contract, K5).
+#[derive(Default)]
+struct Cancel {
+    watch: watch::Sender<bool>,
+    reads: ReadCancellation,
+}
+
+impl Cancel {
+    fn set(&self) {
+        self.reads.cancel();
+        self.watch.send_replace(true);
+    }
+}
+
+/// State and the first error class. One mutex keeps them consistent.
+struct Progress {
+    state: QueryState,
+    error: Option<ErrorClass>,
+}
+
+impl Entry {
+    fn info(&self) -> QueryInfo {
+        let state = self
+            .progress
+            .lock()
+            .map_or(QueryState::Finishing, |progress| progress.state);
+        QueryInfo {
+            id: self.id,
+            table: self.table.clone(),
+            visibility: self.visibility,
+            state,
+            elapsed: self.started.elapsed(),
+            memory_bytes: self.memory.reserved() as u64,
+            spill_bytes: 0,
+        }
+    }
+}
+
+struct Entries {
+    sealed: bool,
+    running: BTreeMap<QueryId, Arc<Entry>>,
+}
+
+/// All registered queries of one database.
+pub(crate) struct Registry {
+    entries: Mutex<Entries>,
+    next: AtomicU64,
+    active: watch::Sender<usize>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(Entries {
+                sealed: false,
+                running: BTreeMap::new(),
+            }),
+            next: AtomicU64::new(1),
+            active: watch::Sender::new(0),
+        }
+    }
+}
+
+/// Inputs of one registration.
+pub(crate) struct Registering {
+    pub table: LogIdentity,
+    pub visibility: Visibility,
+    pub memory: Arc<QueryMemoryView>,
+    pub metrics: Arc<QueryMetrics>,
+}
+
+impl Registry {
+    pub(crate) fn next_id(&self) -> QueryId {
+        QueryId(self.next.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Fails with `Closed` after `seal` (R8b).
+    pub(crate) fn register(
+        self: &Arc<Self>,
+        id: QueryId,
+        input: Registering,
+    ) -> Result<Arc<Registration>, EngineError> {
+        let entry = Arc::new(Entry {
+            id,
+            table: input.table,
+            visibility: input.visibility,
+            started: Instant::now(),
+            memory: input.memory,
+            cancel: Cancel::default(),
+            progress: Mutex::new(Progress {
+                state: QueryState::Queued,
+                error: None,
+            }),
+        });
+        {
+            let mut entries = self.entries.lock().map_err(|_| poisoned())?;
+            if entries.sealed {
+                return Err(EngineError::Closed);
+            }
+            entries.running.insert(id, entry.clone());
+            // Count under the same lock as the `sealed` check. Otherwise Close
+            // could seal and observe zero between the insert and the count.
+            self.active.send_modify(|active| *active += 1);
+        }
+        Ok(Arc::new(Registration {
+            entry,
+            registry: self.clone(),
+            metrics: input.metrics,
+        }))
+    }
+
+    pub(crate) fn list(&self) -> Result<Vec<QueryInfo>, EngineError> {
+        let entries: Vec<Arc<Entry>> = self
+            .entries
+            .lock()
+            .map_err(|_| poisoned())?
+            .running
+            .values()
+            .cloned()
+            .collect();
+        Ok(entries.iter().map(|entry| entry.info()).collect())
+    }
+
+    /// Signal the query's cancellation mark. It uses the same mark as the
+    /// result cursor (O2, R8c).
+    pub(crate) fn cancel(&self, id: QueryId) -> Result<(), EngineError> {
+        let entry = self
+            .entries
+            .lock()
+            .map_err(|_| poisoned())?
+            .running
+            .get(&id)
+            .cloned()
+            .ok_or(EngineError::NotFound)?;
+        entry.cancel.set();
+        Ok(())
+    }
+
+    /// Reject new queries. Registered queries continue. A poisoned registry
+    /// already rejects every registration.
+    pub(crate) fn seal(&self) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.sealed = true;
+        }
+    }
+
+    /// Wait until every registration has ended. There is no time limit.
+    pub(crate) async fn drained(&self) {
+        let mut active = self.active.subscribe();
+        // The sender lives in `self`, so `wait_for` cannot observe a closed channel.
+        let _ = active.wait_for(|active| *active == 0).await;
+    }
+}
+
+fn poisoned() -> EngineError {
+    EngineError::ComponentFailed {
+        component: "query registry",
+        reason: "a panic poisoned the registry lock".into(),
+    }
+}
+
+/// Shared by the query task and the result cursor. The last holder removes
+/// the entry and records the query's metrics.
+#[must_use]
+pub(crate) struct Registration {
+    entry: Arc<Entry>,
+    registry: Arc<Registry>,
+    metrics: Arc<QueryMetrics>,
+}
+
+impl Registration {
+    pub(crate) fn id(&self) -> QueryId {
+        self.entry.id
+    }
+
+    pub(crate) fn memory(&self) -> &Arc<QueryMemoryView> {
+        &self.entry.memory
+    }
+
+    pub(crate) fn metrics(&self) -> &QueryMetrics {
+        &self.metrics
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.entry.cancel.set();
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        *self.entry.cancel.watch.borrow()
+    }
+
+    /// The flag that this query's object reads check.
+    pub(crate) fn reads(&self) -> &ReadCancellation {
+        &self.entry.cancel.reads
+    }
+
+    /// Resolve when the query is cancelled. Cancellation safe.
+    pub(crate) async fn cancelled(&self) {
+        let mut cancel = self.entry.cancel.watch.subscribe();
+        // The sender lives in the entry, which this registration holds.
+        let _ = cancel.wait_for(|cancelled| *cancelled).await;
+    }
+
+    pub(crate) fn set_state(&self, state: QueryState) {
+        if let Ok(mut progress) = self.entry.progress.lock() {
+            progress.state = state;
+        }
+    }
+
+    /// Record the first failure of this query and move it to `Finishing`.
+    pub(crate) fn fail(&self, error: &EngineError) {
+        if let Ok(mut progress) = self.entry.progress.lock() {
+            progress.state = QueryState::Finishing;
+            progress.error.get_or_insert(ErrorClass::of(error));
+        }
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let error = match self.entry.progress.lock() {
+            Ok(progress) => progress.error,
+            Err(_) => Some(ErrorClass::Other),
+        };
+        // A poisoned registry keeps its stale row. The counter lives outside
+        // the lock, so Close still observes the end of this registration.
+        let removed = self
+            .registry
+            .entries
+            .lock()
+            .ok()
+            .and_then(|mut entries| entries.running.remove(&self.entry.id));
+        drop(removed);
+        self.registry
+            .active
+            .send_modify(|active| *active = active.saturating_sub(1));
+        self.metrics.finished(self.entry.started.elapsed(), error);
+    }
+}

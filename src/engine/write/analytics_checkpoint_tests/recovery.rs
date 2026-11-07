@@ -1,16 +1,24 @@
+use std::slice;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
-use super::super::publication_tests;
 use super::super::publication_tests::Memory;
 use super::super::recovery::UnavailableRecoverySource;
+use super::super::{input, publication_tests};
 use super::*;
-use crate::api::{OperationState, OperationTracker, QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{
+    OperationState, OperationTracker, QueryableTracker, ServiceLifecycle, Visibility, Writer,
+};
 use crate::catalog::persistence::Limits;
 use crate::catalog::{AnalyticsSpec, CatalogError};
 use crate::common::config::AnalyticsFormatLimits;
 use crate::domain::error::EngineError;
+use crate::index::EncodedKey;
 use crate::storage::analytics::ObjectKind;
+use crate::wal::{
+    DecidedRecord, Mutation, MutationKind, OperationResult, OperationStatus, RecordBody,
+    RevisionToken,
+};
 use crate::{authority, lifecycle};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -95,14 +103,69 @@ async fn analytics_recovery_roots_only_then_tail_replay_and_original_result() {
         assert!(p.runs.results.is_empty());
     }
     recovered.replay(raw).unwrap();
+    // Key 1 is in the base file at C. Its Delete after C goes to the Tail;
+    // the exact PK directory keeps the base location until the next C.
+    let definition = &table.inner.definition;
+    let (_, mutations, _) = input::prepare(definition, batch(vec![1]).records, &c.dynamic).unwrap();
+    let deleted = mutations[0].primary_key.clone();
+    let delete = tail.original.revision + 1;
+    recovered
+        .replay(DecidedRecord {
+            revision: delete,
+            schema_version: definition.schema_version(),
+            body: RecordBody::Data {
+                operation_id: "delete".into(),
+                request_digest: [8; 32],
+                result: OperationResult {
+                    status: OperationStatus::Succeeded,
+                    revision: delete,
+                    observed_checkpoint: first.original.revision,
+                    affected_rows: 1,
+                },
+                mutations: vec![Mutation {
+                    primary_key: deleted.clone(),
+                    kind: MutationKind::Delete,
+                    payload_row: None,
+                }],
+                payload: None,
+            },
+        })
+        .unwrap();
     recovered.activate().unwrap();
-    recovered.await_queryable(tail.revision()).await.unwrap();
+    let identity = recovered.identity().clone();
+    let token = RevisionToken {
+        identity,
+        revision: delete,
+    };
+    recovered.await_queryable(token).await.unwrap();
     let view = recovered.read_view().unwrap();
     assert_eq!(view.checkpoint(), first.original.revision);
-    assert_eq!(view.queryable(), tail.original.revision);
+    assert_eq!(view.queryable(), delete);
     assert_eq!(view.roots().base_overlay().len(), 1);
     assert!(
         matches!(recovered.resolve_operation(first.operation.clone()).await.unwrap().state, OperationState::Committed(r) if r.result == first)
+    );
+    // HLD L2: the Tail Delete is the newest version, so the PK lookup stops
+    // in the Tail and finds no row. It does not use the stale base location.
+    let key = EncodedKey::from_record(&deleted).unwrap();
+    let query_snapshot = recovered.capture(Visibility::Indexed).unwrap();
+    let primary = query_snapshot.view().roots.primary();
+    let latest = primary.get(&key).map(|version| version.kind);
+    assert_eq!(latest, Some(MutationKind::Delete));
+    let directories = query_snapshot.view().directories().unwrap();
+    let exact = directories.exact.clone().unwrap();
+    let stale = exact.lookup_batch(slice::from_ref(&key), 1 << 20).unwrap();
+    assert!(stale[0].is_some());
+    let batches = recovered
+        .inner
+        .service
+        .queries
+        .lookup(query_snapshot, vec![key])
+        .await
+        .unwrap();
+    assert_eq!(
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        0
     );
     let _ = recovered.close().await;
     let _ = table.close().await;

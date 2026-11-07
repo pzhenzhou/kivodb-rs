@@ -31,6 +31,7 @@ async fn siblings_have_separate_clients_and_global_budgets() {
         &clients.index,
         &clients.checkpoint,
         &clients.maintenance,
+        &clients.read,
     ];
     let slots = clients
         .write

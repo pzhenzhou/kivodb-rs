@@ -11,7 +11,9 @@ use crate::catalog::{ActivationProof, CatalogError, MetadataObjects, RejectedDdl
 use crate::common::config::KivoConfig;
 use crate::common::identity::LogIdentity;
 use crate::common::schema::TableDef;
+use crate::query::QueryObjects;
 use crate::runtime::{Executors, RuntimeObjects};
+use crate::storage::analytics::read::UnavailableRangeSource;
 use crate::wal::{
     RecoveryBaseline, RecoveryReader, RevisionToken, SchemaDefinition, WalStorage, WalStore,
 };
@@ -68,8 +70,15 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
             crate::write::operation_id::TimeOrderedIds::new()
                 .map_err(|e| CatalogError::Lifecycle(e.to_string()))?,
         );
-        let writers = WriteService::with_executors(wal.clone(), config, operation_ids, executors)
-            .map_err(|e| CatalogError::Lifecycle(e.to_string()))?;
+        let queries = QueryObjects {
+            // The Range adapter over `objects.read` replaces this boundary
+            // when cache-miss reads are implemented.
+            source: Arc::new(UnavailableRangeSource),
+            retry_quota: objects.retry_quota.clone(),
+        };
+        let writers =
+            WriteService::with_executors(wal.clone(), config, operation_ids, executors, queries)
+                .map_err(|e| CatalogError::Lifecycle(e.to_string()))?;
         let tables = Arc::new(Mutex::new(HashMap::new()));
         let retirement = retirement::Owner::start(wal.clone(), tables.clone(), writers.clone());
         Ok(Self {
@@ -107,6 +116,10 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
 
     pub(crate) fn resources(&self) -> Arc<crate::resources::Ledger> {
         self.writers.resources.clone()
+    }
+
+    pub(crate) fn queries(&self) -> &Arc<crate::query::QueryService> {
+        &self.writers.queries
     }
 
     pub(crate) fn seal_writes(&self) {

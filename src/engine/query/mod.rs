@@ -1,0 +1,396 @@
+//! Query entry: registration, admission, snapshot, planning and the
+//! read-runtime task (HLD 1.2 component 1, 3.4, K5, K6, K9).
+//!
+//! The caller's task only registers the query and waits for the planning
+//! outcome. All query work runs on kivodb's read runtime.
+mod access;
+mod cache;
+mod cursor;
+mod dynamic;
+mod error;
+mod executor;
+mod memory;
+mod objects;
+mod pk;
+mod registry;
+mod request;
+mod sample;
+mod scan;
+mod session;
+mod snapshot;
+mod source;
+mod table;
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use arrow_array::RecordBatch;
+use futures_util::stream::BoxStream;
+use tokio::runtime::Handle;
+use tokio::sync::{mpsc, oneshot};
+
+use self::cache::ReadCache;
+use self::cursor::Message;
+pub use self::cursor::QueryCursor;
+pub(crate) use self::cursor::RESULT_QUEUE;
+use self::executor::QueryExecutor;
+use self::memory::{MemoryGrant, QueryMemory};
+use self::objects::{QueryReads, ReadRetry};
+pub use self::registry::{QueryId, QueryInfo, QueryState};
+use self::registry::{Registering, Registration, Registry};
+use self::request::QueryLimits;
+pub use self::request::{QueryRequest, Visibility};
+pub(crate) use self::sample::QueryMetrics;
+pub use self::sample::{QueryErrorCounts, ReadSample};
+use self::scan::ScanContext;
+pub(crate) use self::snapshot::{Increment, QuerySnapshot};
+use self::source::BaseScan;
+use crate::common::config::KivoConfig;
+use crate::common::identity::LogIdentity;
+use crate::domain::error::EngineError;
+use crate::object_store::RetryQuota;
+use crate::runtime::Executors;
+use crate::storage::analytics::read::RangeSource;
+
+type BatchStream = BoxStream<'static, Result<RecordBatch, EngineError>>;
+type Planned = Result<mpsc::Receiver<Message>, EngineError>;
+
+/// Object access that composition gives to queries.
+pub(crate) struct QueryObjects {
+    /// Positioned reads of pinned objects.
+    pub source: Arc<dyn RangeSource>,
+    /// The retry quota of the store (E4).
+    pub retry_quota: Arc<RetryQuota>,
+}
+
+#[cfg(test)]
+impl QueryObjects {
+    /// Composition for test services that have no object store.
+    pub(crate) fn unavailable() -> Self {
+        Self {
+            source: Arc::new(crate::storage::analytics::read::UnavailableRangeSource),
+            retry_quota: Arc::default(),
+        }
+    }
+}
+
+/// Query state shared by all tables of one database.
+pub(crate) struct QueryService {
+    config: KivoConfig,
+    registry: Arc<Registry>,
+    memory: QueryMemory,
+    read: Handle,
+    source: Arc<dyn RangeSource>,
+    retry: Arc<ReadRetry>,
+    cache: Arc<ReadCache>,
+    #[cfg(test)]
+    pub(crate) probe: Arc<crate::runtime::probe::Probe>,
+    #[cfg(test)]
+    pub(crate) hooks: tests::Hooks,
+}
+
+impl QueryService {
+    pub(crate) fn new(
+        config: &KivoConfig,
+        executors: &Executors,
+        objects: QueryObjects,
+    ) -> Result<Self, EngineError> {
+        Ok(Self {
+            config: config.clone(),
+            registry: Arc::default(),
+            memory: QueryMemory::new(&config.query)?,
+            read: executors.read.clone(),
+            source: objects.source,
+            retry: Arc::new(ReadRetry::new(
+                config.query.read_retry.clone(),
+                objects.retry_quota,
+            )),
+            cache: Arc::default(),
+            #[cfg(test)]
+            probe: executors.probe.clone(),
+            #[cfg(test)]
+            hooks: tests::Hooks::default(),
+        })
+    }
+
+    /// Register, admit and plan one query. Errors before execution return
+    /// here; execution errors return from the cursor.
+    ///
+    /// Dropping this future stops observation only. The read-runtime task
+    /// keeps the registration until it ends.
+    pub(crate) async fn query(
+        self: &Arc<Self>,
+        table: LogIdentity,
+        metrics: Arc<QueryMetrics>,
+        request: QueryRequest,
+        capture: impl FnOnce(Visibility) -> Result<QuerySnapshot, EngineError> + Send + 'static,
+    ) -> Result<QueryCursor, EngineError> {
+        let limits = QueryLimits::for_request(&request, &self.config)?;
+        let id = self.registry.next_id();
+        let registration = self.registry.register(
+            id,
+            Registering {
+                table,
+                visibility: request.visibility,
+                memory: self.memory.view(format!("query {id}"), limits.memory_bytes),
+                metrics,
+            },
+        )?;
+        let (planned, outcome) = oneshot::channel();
+        self.read.spawn(
+            self.clone()
+                .run(registration.clone(), request, limits, capture, planned),
+        );
+        match outcome.await {
+            Ok(Ok(receiver)) => Ok(QueryCursor::new(receiver, registration)),
+            Ok(Err(error)) => Err(error),
+            Err(_) => {
+                let error = EngineError::ComponentFailed {
+                    component: "query task",
+                    reason: "ended without a planning outcome".into(),
+                };
+                registration.fail(&error);
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn list(&self) -> Result<Vec<QueryInfo>, EngineError> {
+        self.registry.list()
+    }
+
+    pub(crate) fn cancel(&self, id: QueryId) -> Result<(), EngineError> {
+        self.registry.cancel(id)
+    }
+
+    /// Reject new queries (R8b). Registered queries continue.
+    pub(crate) fn seal(&self) {
+        self.registry.seal();
+    }
+
+    /// Wait until every registered query and result stream has ended (R8a).
+    pub(crate) async fn drained(&self) {
+        self.registry.drained().await;
+        #[cfg(test)]
+        self.probe.record("query drained");
+    }
+
+    /// The query task. It owns the snapshot and the grant until it ends.
+    async fn run(
+        self: Arc<Self>,
+        registration: Arc<Registration>,
+        request: QueryRequest,
+        limits: QueryLimits,
+        capture: impl FnOnce(Visibility) -> Result<QuerySnapshot, EngineError>,
+        planned: oneshot::Sender<Planned>,
+    ) {
+        #[cfg(test)]
+        self.probe.record("query");
+        match self.prepare(&registration, &request, limits, capture).await {
+            Err(error) => {
+                registration.fail(&error);
+                let _ = planned.send(Err(error));
+            }
+            Ok(Prepared {
+                stream,
+                snapshot,
+                grant,
+            }) => {
+                let (sender, receiver) = mpsc::channel(RESULT_QUEUE);
+                if planned.send(Ok(receiver)).is_err() {
+                    registration.fail(&EngineError::Cancelled);
+                    return;
+                }
+                // The stream holds the plan, which holds the snapshot. The
+                // snapshot releases its parts when the last holder drops.
+                cursor::forward(stream, sender, &registration).await;
+                drop((snapshot, grant));
+            }
+        }
+    }
+
+    /// Steps 2–6 of HLD 3.4, then planning.
+    async fn prepare(
+        &self,
+        registration: &Arc<Registration>,
+        request: &QueryRequest,
+        limits: QueryLimits,
+        capture: impl FnOnce(Visibility) -> Result<QuerySnapshot, EngineError>,
+    ) -> Result<Prepared, EngineError> {
+        let cancelled = || {
+            if registration.is_cancelled() {
+                Err(EngineError::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        cancelled()?;
+        let waiting = Instant::now();
+        let visibility = request.visibility;
+        let (snapshot, grant) = self
+            .memory
+            .admit(registration.memory(), || capture(visibility))?;
+        registration.metrics().admitted(waiting.elapsed());
+        registration.set_state(QueryState::Running);
+        #[cfg(test)]
+        self.hooks.admitted().await;
+        cancelled()?;
+        if let Some(increment) = snapshot.increment() {
+            increment.resolve()?;
+        }
+        let snapshot = Arc::new(snapshot);
+        let stream =
+            session::plan(self.context(registration, &snapshot, limits), &request.sql).await?;
+        Ok(Prepared {
+            stream,
+            snapshot,
+            grant,
+        })
+    }
+}
+
+struct Prepared {
+    stream: BatchStream,
+    snapshot: Arc<QuerySnapshot>,
+    grant: MemoryGrant,
+}
+
+impl QueryService {
+    /// What the operators of one query share.
+    fn context(
+        &self,
+        registration: &Arc<Registration>,
+        snapshot: &Arc<QuerySnapshot>,
+        limits: QueryLimits,
+    ) -> Arc<ScanContext> {
+        let executor = QueryExecutor::new(self.read.clone(), registration.clone());
+        Arc::new(ScanContext {
+            snapshot: snapshot.clone(),
+            schema: table::table_schema(snapshot.view().schema()),
+            base: BaseScan {
+                reads: QueryReads {
+                    source: self.source.clone(),
+                    retry: self.retry.clone(),
+                    registration: registration.clone(),
+                    concurrency: self.config.objects.concurrent_requests,
+                },
+                cache: self.cache.clone(),
+                session: executor.session(),
+            },
+            _executor: executor,
+            partitions: limits.threads.get(),
+            #[cfg(test)]
+            probe: self.probe.clone(),
+        })
+    }
+
+    /// Run the PK operator directly on `snapshot` (acceptance test 8): the
+    /// key recognition rules do not exist yet, so no SQL reaches it.
+    #[cfg(test)]
+    pub(crate) async fn lookup(
+        &self,
+        snapshot: QuerySnapshot,
+        keys: Vec<crate::index::EncodedKey>,
+    ) -> Result<Vec<RecordBatch>, EngineError> {
+        use datafusion::execution::TaskContext;
+        use datafusion::physical_plan::ExecutionPlan;
+        use futures_util::TryStreamExt;
+
+        let registration = tests::registration();
+        let limits = QueryLimits {
+            memory_bytes: 1 << 20,
+            threads: std::num::NonZeroUsize::MIN,
+        };
+        let context = self.context(&registration, &Arc::new(snapshot), limits);
+        let schema = context.schema.clone();
+        let plan = pk::PkLookupExec::new(context, access::PkKeys { keys }, schema);
+        plan.execute(0, Arc::new(TaskContext::default()))
+            .map_err(error::from_datafusion)?
+            .map_err(error::from_datafusion)
+            .try_collect()
+            .await
+    }
+
+    /// The table's scan plan at `snapshot`, without a SQL session, for tests
+    /// that execute one plan more than once.
+    #[cfg(test)]
+    pub(crate) async fn scan_plan(
+        &self,
+        snapshot: QuerySnapshot,
+    ) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>, EngineError> {
+        use datafusion::catalog::TableProvider;
+        use datafusion::execution::SessionStateBuilder;
+
+        let registration = tests::registration();
+        let limits = QueryLimits {
+            memory_bytes: 1 << 20,
+            threads: std::num::NonZeroUsize::MIN,
+        };
+        let context = self.context(&registration, &Arc::new(snapshot), limits);
+        table::KivoTable::new(context)
+            .scan(&SessionStateBuilder::new().build(), None, &[], None)
+            .await
+            .map_err(error::from_datafusion)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use tokio::sync::oneshot;
+
+    use super::memory::QueryMemory;
+    use super::registry::{Registering, Registration, Registry};
+    use super::request::Visibility;
+    use crate::common::config::QueryConfig;
+    use crate::common::identity::LogIdentity;
+
+    /// A registration outside a query service, for component tests.
+    pub(crate) fn registration() -> Arc<Registration> {
+        let registry = Arc::new(Registry::default());
+        let memory = QueryMemory::new(&QueryConfig::default()).unwrap();
+        registry
+            .register(
+                registry.next_id(),
+                Registering {
+                    table: LogIdentity {
+                        table_id: "t".into(),
+                        history_epoch: "h".into(),
+                    },
+                    visibility: Visibility::Indexed,
+                    memory: memory.view("test".into(), 1 << 20),
+                    metrics: Arc::default(),
+                },
+            )
+            .unwrap()
+    }
+
+    /// Test-only control points in the query task. No wall-clock waits.
+    #[derive(Default)]
+    pub(crate) struct Hooks {
+        pub hold: Mutex<Option<Hold>>,
+        pub panic: AtomicBool,
+    }
+
+    pub(crate) struct Hold {
+        pub entered: oneshot::Sender<()>,
+        pub release: oneshot::Receiver<()>,
+    }
+
+    impl Hooks {
+        /// Runs after admission, while the query holds its snapshot and grant.
+        pub(crate) async fn admitted(&self) {
+            if self.panic.swap(false, Ordering::AcqRel) {
+                panic!("injected query task panic");
+            }
+            let hold = self.hold.lock().unwrap().take();
+            if let Some(hold) = hold {
+                let _ = hold.entered.send(());
+                // A dropped release sender also resumes the task.
+                let _ = hold.release.await;
+            }
+        }
+    }
+}

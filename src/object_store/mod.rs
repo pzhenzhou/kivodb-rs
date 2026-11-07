@@ -1,11 +1,15 @@
 //! Bounded object values and concrete adapters. Publication policy belongs to
 //! Catalog or the checkpoint owner, never to this module.
 pub(crate) mod control;
+mod retry_quota;
 mod s3;
 
 #[cfg(test)]
 pub(crate) mod hash_probe;
 
+#[cfg(test)]
+pub(crate) use retry_quota::RETRY_QUOTA_TOKENS;
+pub use retry_quota::RetryQuota;
 #[cfg(test)]
 pub(crate) use s3::version_token_bound;
 pub use s3::{S3Credentials, S3Store};

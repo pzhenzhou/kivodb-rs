@@ -8,15 +8,26 @@ use super::{PublicationState, WriteSample, WriteTable, failed};
 use crate::api::{CloseReport, Reader, ServiceLifecycle, TableHandle};
 use crate::common::identity::LogIdentity;
 use crate::domain::error::EngineError;
+use crate::query::{QueryCursor, QueryRequest};
 use crate::write::runs::RunStore;
 use crate::write::{checkpointing, compaction, indexing, input, maintenance};
 
 impl Reader for WriteTable {
-    type Output = ();
+    type Output = QueryCursor;
 
-    async fn query(&self, _sql: String) -> Result<(), EngineError> {
+    async fn query(&self, request: QueryRequest) -> Result<QueryCursor, EngineError> {
         self.available()?;
-        Err(EngineError::Unsupported { operation: "query" })
+        let table = self.clone();
+        self.inner
+            .service
+            .queries
+            .query(
+                self.identity().clone(),
+                self.inner.query_metrics.clone(),
+                request,
+                move |visibility| table.capture(visibility),
+            )
+            .await
     }
 }
 impl TableHandle for WriteTable {

@@ -1,0 +1,69 @@
+//! One DataFusion session per query (HLD 1.1, D1, D2, K1, K4, K7).
+//!
+//! DataFusion parses, plans, optimizes and executes SQL. KivoDB gives it one
+//! table at one snapshot, the query's memory view and T_q partitions. The
+//! session registers nothing that reads files or URLs.
+use std::sync::Arc;
+
+use datafusion::common::TableReference;
+use datafusion::execution::SessionStateBuilder;
+use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+use datafusion::execution::memory_pool::MemoryPool;
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::physical_plan::execute_stream;
+use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
+use futures_util::StreamExt;
+
+use super::error::from_datafusion;
+use super::scan::ScanContext;
+use super::table::KivoTable;
+use super::{BatchStream, dynamic};
+use crate::domain::error::EngineError;
+
+/// Plan `sql` over the table of `context` and start its execution stream.
+/// Errors before execution (SQL, plan, Dynamic use) return here.
+pub(super) async fn plan(context: Arc<ScanContext>, sql: &str) -> Result<BatchStream, EngineError> {
+    let memory: Arc<dyn MemoryPool> = context.base.reads.registration.memory().clone();
+    // Spill stays disabled until KivoDB owns a spill directory and cleans it
+    // at startup (K7, R10). An operator that needs spill fails with
+    // `ResourceExhausted`.
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(memory)
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+        )
+        .build_arc()
+        .map_err(from_datafusion)?;
+    let config = SessionConfig::new()
+        .with_target_partitions(context.partitions)
+        .with_information_schema(false);
+    let state = SessionStateBuilder::new()
+        .with_config(config)
+        .with_runtime_env(runtime)
+        .with_default_features()
+        .build();
+    let session = SessionContext::new_with_state(state);
+    for function in dynamic::functions() {
+        session.register_udf(function);
+    }
+    let table = TableReference::bare(context.snapshot.view().schema().name());
+    session
+        .register_table(table, Arc::new(KivoTable::new(context.clone())))
+        .map_err(from_datafusion)?;
+    // DDL, DML (`INSERT`, `COPY`) and statements (`SET`) are plan errors (D1).
+    let options = SQLOptions::new()
+        .with_allow_ddl(false)
+        .with_allow_dml(false)
+        .with_allow_statements(false);
+    let frame = session
+        .sql_with_options(sql, options)
+        .await
+        .map_err(from_datafusion)?;
+    dynamic::check(frame.logical_plan())?;
+    let plan = frame
+        .create_physical_plan()
+        .await
+        .map_err(from_datafusion)?;
+    let stream = execute_stream(plan, Arc::new(frame.task_ctx())).map_err(from_datafusion)?;
+    Ok(stream.map(|batch| batch.map_err(from_datafusion)).boxed())
+}

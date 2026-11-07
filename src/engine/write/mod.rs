@@ -66,6 +66,11 @@ mod publication_tests;
 mod maintenance_tests;
 
 #[cfg(test)]
+mod query_plan_tests;
+#[cfg(test)]
+mod query_tests;
+
+#[cfg(test)]
 mod recovery_tests;
 #[cfg(test)]
 pub(crate) use crate::common::test_support::recovery_crashpoint;

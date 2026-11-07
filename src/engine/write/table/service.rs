@@ -10,6 +10,7 @@ use crate::common::config::{KivoConfig, MaintenanceLimits};
 use crate::directory::bbtree::ExactResources;
 use crate::domain::error::EngineError;
 use crate::protection::Registry;
+use crate::query::{QueryObjects, QueryService};
 use crate::resources::{Claim, Ledger, ReservedPool};
 use crate::runtime::Executors;
 use crate::wal::{WalExecutor, WalStore};
@@ -36,7 +37,13 @@ impl WriteService {
         config: &KivoConfig,
         operation_ids: Arc<dyn operation_id::OperationIds>,
     ) -> Result<Arc<Self>, EngineError> {
-        Self::with_executors(store, config, operation_ids, Executors::current())
+        Self::with_executors(
+            store,
+            config,
+            operation_ids,
+            Executors::current(),
+            QueryObjects::unavailable(),
+        )
     }
 
     pub(crate) fn with_executors(
@@ -44,6 +51,7 @@ impl WriteService {
         config: &KivoConfig,
         operation_ids: Arc<dyn operation_id::OperationIds>,
         executors: Executors,
+        queries: QueryObjects,
     ) -> Result<Arc<Self>, EngineError> {
         let maintenance = MaintenanceLimits::for_config(config).map_err(input::invalid)?;
         if config.write.max_group_records > config.wal.max_group_records
@@ -144,6 +152,7 @@ impl WriteService {
                 executors.write.clone(),
             )
             .map_err(wal_rejected)?,
+            queries: Arc::new(QueryService::new(config, &executors, queries)?),
             executors,
         }))
     }

@@ -1,5 +1,10 @@
-//! Process-wide bounded maintenance diagnostics. No object identity is a label.
+//! Process-wide bounded diagnostics and typed metric primitives.
+//! No object identity is a label.
 use std::sync::atomic::{AtomicU64, Ordering};
+
+mod histogram;
+pub use histogram::{Histogram, HistogramSample};
+
 static ORPHAN_ROUNDS: AtomicU64 = AtomicU64::new(0);
 static POSSIBLE_BYTES: AtomicU64 = AtomicU64::new(0);
 static LOST_RECORDS: AtomicU64 = AtomicU64::new(0);

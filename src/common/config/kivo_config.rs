@@ -34,6 +34,7 @@ pub struct KivoConfig {
     pub analytics_write: super::FileWriteConfig,
     pub analytics_tree: super::TreeBuildConfig,
     pub exact: super::ExactConfig,
+    pub query: super::QueryConfig,
 }
 
 impl Default for KivoConfig {
@@ -55,6 +56,7 @@ impl Default for KivoConfig {
             analytics_write: super::FileWriteConfig::default(),
             analytics_tree: super::TreeBuildConfig::default(),
             exact: super::ExactConfig::default(),
+            query: super::QueryConfig::default(),
         }
     }
 }
@@ -158,6 +160,7 @@ impl KivoConfig {
         self.analytics_tree.validate()?;
         self.exact.validate()?;
         self.dynamic.validate()?;
+        self.query.validate()?;
         super::WalExecutionLimits::derive(&self.wal, &self.write)?;
         ensure(
             self.write.max_group_records <= self.wal.max_group_records

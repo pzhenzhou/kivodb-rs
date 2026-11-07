@@ -10,7 +10,26 @@ use parquet_variant::{Variant, VariantMetadata};
 use super::vortex_file::{StorageError, bound, invalid};
 use crate::common::config::StorageLimits;
 
-pub(super) const EXTENSION: &str = "arrow.parquet.variant";
+pub(crate) const EXTENSION: &str = "arrow.parquet.variant";
+
+/// The unshredded Variant field that `validate_field` accepts.
+pub(crate) fn variant_field(name: &str, nullable: bool) -> Field {
+    let children: Fields = ["metadata", "value"]
+        .into_iter()
+        .map(|child| Field::new(child, DataType::Binary, false))
+        .collect();
+    Field::new(name, DataType::Struct(children), nullable).with_metadata(
+        [
+            (EXTENSION_TYPE_NAME_KEY.to_owned(), EXTENSION.to_owned()),
+            (EXTENSION_TYPE_METADATA_KEY.to_owned(), String::new()),
+            (
+                "kivodb.variant_encoding".to_owned(),
+                "parquet.variant/1".to_owned(),
+            ),
+        ]
+        .into(),
+    )
+}
 
 /// The schema that Vortex receives for a pinned Arrow schema.
 ///
@@ -20,7 +39,7 @@ pub(super) const EXTENSION: &str = "arrow.parquet.variant";
 /// the same `metadata` and `value` bytes as a plain struct. The pinned schema,
 /// kept in the file metadata, still carries the extension; readers attach it
 /// again by building their batch with that schema.
-pub(super) fn storage_schema(schema: &Schema) -> Schema {
+pub(crate) fn storage_schema(schema: &Schema) -> Schema {
     let fields: Fields = schema.fields().iter().map(|f| storage_field(f)).collect();
     Schema::new_with_metadata(fields, schema.metadata().clone())
 }

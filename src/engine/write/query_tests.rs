@@ -1,0 +1,254 @@
+//! Query entry through the public `Reader` interface: runtime ownership,
+//! registration, drain at Close, cancellation, admission, real-time capture
+//! and metrics. Ordering uses test hooks, not sleeps.
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use tokio::sync::oneshot;
+
+use super::WriteTable;
+use super::analytics_checkpoint_tests::database::Database;
+use super::maintenance_tests::create;
+use super::publication_tests::{Memory, configured};
+use super::tests::{batch, until};
+use crate::api::{QueryRequest, QueryState, Reader, RecordCursor, Visibility, Writer};
+use crate::domain::error::EngineError;
+use crate::query::tests::Hold;
+
+pub(super) fn indexed(sql: &str) -> QueryRequest {
+    QueryRequest {
+        visibility: Visibility::Indexed,
+        ..QueryRequest::new(sql)
+    }
+}
+
+pub(super) async fn database(dir: &tempfile::TempDir) -> Database<Memory> {
+    Database::initialize(Arc::new(Memory::default()), configured(dir), "query".into())
+        .await
+        .unwrap()
+}
+
+pub(super) fn readers(table: &WriteTable) -> usize {
+    table.inner.readers.load(Ordering::Acquire)
+}
+
+/// Hold the next query after admission. Returns (entered, release).
+fn hold(table: &WriteTable) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    let (entered, entry) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    *table.inner.service.queries.hooks.hold.lock().unwrap() = Some(Hold {
+        entered,
+        release: released,
+    });
+    (entry, release)
+}
+
+/// Plan a query that needs no table data, read its single row, then end.
+pub(super) async fn select_one(table: &WriteTable, request: QueryRequest) {
+    let mut cursor = table.query(request).await.unwrap();
+    assert_eq!(cursor.next().await.unwrap().unwrap().num_rows(), 1);
+    assert!(cursor.next().await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn query_runs_on_the_read_runtime_and_returns_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(&dir).await;
+    let table = create(&db, "runtime").await;
+    select_one(&table, indexed("SELECT 1")).await;
+    let name = table.inner.service.queries.probe.names.lock().unwrap()["query"].clone();
+    assert_eq!(name, "kivodb-read");
+    until(|| readers(&table) == 0).await;
+    assert!(db.queries().unwrap().is_empty());
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_waits_for_a_registered_query_and_rejects_new_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(&dir).await;
+    let table = create(&db, "drain").await;
+    let (entered, release) = hold(&table);
+    let running = tokio::spawn({
+        let table = table.clone();
+        async move { table.query(indexed("SELECT 1")).await }
+    });
+    entered.await.unwrap();
+    let listed = db.queries().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].state, QueryState::Running);
+    assert_eq!(&listed[0].table, table.identity());
+    assert!(listed[0].memory_bytes > 0, "the grant is reserved");
+    assert_eq!(readers(&table), 1, "the running query holds its snapshot");
+
+    let closing = tokio::spawn({
+        let db = db.clone();
+        async move { db.close().await }
+    });
+    // Close seals new queries before it waits for registered ones.
+    loop {
+        match table.query(indexed("SELECT 1")).await {
+            Err(EngineError::Closed) => break,
+            // Admitted before the seal: finish it so that Close can finish.
+            Ok(mut cursor) => while cursor.next().await.unwrap().is_some() {},
+            other => panic!("unexpected query result during Close: {other:?}"),
+        }
+    }
+    let drained = || {
+        table
+            .inner
+            .service
+            .queries
+            .probe
+            .names
+            .lock()
+            .unwrap()
+            .contains_key("query drained")
+    };
+    // The registration is alive, so the drain cannot have completed.
+    assert!(!drained(), "Close must wait for the held query");
+    assert!(!closing.is_finished());
+
+    db.cancel_query(listed[0].id).unwrap();
+    release.send(()).unwrap();
+    assert!(matches!(
+        running.await.unwrap(),
+        Err(EngineError::Cancelled)
+    ));
+    closing.await.unwrap().unwrap();
+    assert!(drained(), "Close completes only after the query drain");
+    assert!(db.queries().unwrap().is_empty());
+    assert!(matches!(
+        db.cancel_query(listed[0].id),
+        Err(EngineError::NotFound)
+    ));
+    let sample = table.read_sample();
+    assert_eq!(sample.query_errors.cancelled, 1);
+    assert_eq!(sample.query_duration.count, sample.queries_total);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_task_panic_is_an_error_and_writes_continue() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(&dir).await;
+    let table = create(&db, "panic").await;
+    table
+        .inner
+        .service
+        .queries
+        .hooks
+        .panic
+        .store(true, Ordering::Release);
+    let error = table.query(indexed("SELECT 1")).await.unwrap_err();
+    assert!(
+        matches!(error, EngineError::ComponentFailed { component, .. } if component == "query task"),
+        "{error:?}"
+    );
+    table.put(batch(vec![1, 2])).await.unwrap();
+    until(|| readers(&table) == 0).await;
+    assert!(db.queries().unwrap().is_empty());
+    let sample = table.read_sample();
+    assert_eq!(sample.queries_total, 1);
+    assert_eq!(sample.query_errors.other, 1);
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_cannot_raise_bounds_and_grants_are_admitted_before_planning() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = configured(&dir);
+    config.query.memory_bytes = 64 << 20;
+    config.query.max_query_memory_bytes = 64 << 20;
+    config.query.operator_min_bytes = 40 << 20;
+    let read_workers = config.threads.groups().unwrap().read;
+    let db = Database::initialize(Arc::new(Memory::default()), config, "limits".into())
+        .await
+        .unwrap();
+    let table = create(&db, "limits").await;
+
+    // Raising a bound is invalid input and registers nothing.
+    for request in [
+        QueryRequest {
+            threads: NonZeroUsize::new(read_workers + 1),
+            ..indexed("SELECT 1")
+        },
+        QueryRequest {
+            memory_bytes: Some((64 << 20) + 1),
+            ..indexed("SELECT 1")
+        },
+    ] {
+        assert!(matches!(
+            table.query(request).await,
+            Err(EngineError::InvalidInput { .. })
+        ));
+    }
+    assert_eq!(table.read_sample().queries_total, 0);
+
+    // A grant above this query's own bound can never be met (K9).
+    let error = table
+        .query(QueryRequest {
+            memory_bytes: Some(32 << 20),
+            ..indexed("SELECT 1")
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, EngineError::ResourceExhausted { resource } if resource == "query memory grant"),
+        "{error:?}"
+    );
+
+    // A held query owns 40 MiB of the 64 MiB pool; a second grant does not fit.
+    let (entered, release) = hold(&table);
+    let running = tokio::spawn({
+        let table = table.clone();
+        async move { table.query(indexed("SELECT 1")).await }
+    });
+    entered.await.unwrap();
+    let error = table.query(indexed("SELECT 1")).await.unwrap_err();
+    assert!(
+        matches!(error, EngineError::ResourceExhausted { resource } if resource == "query memory"),
+        "{error:?}"
+    );
+    release.send(()).unwrap();
+    // The held query plans after release and succeeds.
+    let mut cursor = running.await.unwrap().unwrap();
+    while cursor.next().await.unwrap().is_some() {}
+    drop(cursor);
+    until(|| table.read_sample().queries_total == 3).await;
+    let sample = table.read_sample();
+    assert_eq!(sample.query_errors.resource_exhausted, 2);
+    assert_eq!(sample.query_errors.other, 0);
+    // After the grants return, the full pool is available again.
+    select_one(&table, indexed("SELECT 1")).await;
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_time_capture_pins_the_unindexed_delta_and_releases_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(&dir).await;
+    let table = create(&db, "realtime").await;
+    // With no unindexed data, real-time visibility plans like indexed (V7).
+    select_one(&table, QueryRequest::new("SELECT 1")).await;
+    table.inner.publication.lock().unwrap().index.pause = Some("query test".into());
+    table.put(batch(vec![1, 2, 3])).await.unwrap();
+    {
+        let publication = table.inner.publication.lock().unwrap();
+        assert!(publication.index.view.queryable < publication.runs.ingested);
+    }
+    let before = readers(&table);
+    let error = table
+        .query(QueryRequest::new("SELECT 1"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, EngineError::Unsupported { operation } if operation == "real-time increment resolution"),
+        "{error:?}"
+    );
+    // Indexed visibility ignores (Q, I] and plans.
+    select_one(&table, indexed("SELECT 1")).await;
+    until(|| readers(&table) == before).await;
+    table.inner.publication.lock().unwrap().index.pause = None;
+    db.close().await.unwrap();
+}

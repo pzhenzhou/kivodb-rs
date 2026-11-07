@@ -8,6 +8,7 @@ use crate::catalog::{Catalog, CatalogCloseReport, CatalogError, MetadataObjects,
 use crate::common::config::{KivoConfig, SchemaLimits};
 use crate::common::identity::LogIdentity;
 use crate::lifecycle::EngineLifecycle;
+use crate::query::{QueryId, QueryInfo};
 use crate::runtime::{Executors, RuntimeObjects, RuntimeSet};
 use crate::storage::analytics::file_write::DataObjects;
 use crate::wal::{WalStorage, WalStore};
@@ -345,6 +346,17 @@ impl<O: MetadataObjects> Database<O> {
         self.inner.lifecycle.is_active(identity)
     }
 
+    /// Registered queries of all tables, including queued and finishing ones (O1).
+    pub fn queries(&self) -> Result<Vec<QueryInfo>, crate::domain::error::EngineError> {
+        self.inner.lifecycle.queries().list()
+    }
+
+    /// Cancel one query with the same mark as its cursor (O2). Returns
+    /// `NotFound` when the query has already ended.
+    pub fn cancel_query(&self, id: QueryId) -> Result<(), crate::domain::error::EngineError> {
+        self.inner.lifecycle.queries().cancel(id)
+    }
+
     /// Run once in a service-owned task. Drain DDL, join lifecycle/WAL calls,
     /// then seal/join object I/O. Dropped close observers cannot stop this work.
     pub async fn close(&self) -> Result<CatalogCloseReport, CatalogError> {
@@ -371,11 +383,14 @@ impl<O: MetadataObjects> Database<O> {
             self.inner.executors.write.spawn(async move {
                 let owner = tokio::spawn(async move {
                     inner.lifecycle.seal_writes();
+                    inner.lifecycle.queries().seal();
                     let catalog = inner.catalog.close().await;
                     let gc = match &inner.gc {
                         Some(owner) => owner.close().await.map_err(gc_startup::error),
                         None => Ok(()),
                     };
+                    // Readers keep table state; they end before the tables close (R8a).
+                    inner.lifecycle.queries().drained().await;
                     let lifecycle = inner.lifecycle.close().await;
                     inner.objects.write.close().await;
                     match (catalog, gc, lifecycle) {

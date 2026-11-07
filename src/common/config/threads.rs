@@ -1,4 +1,4 @@
-//! Worker allocation. The read share is reserved until a read executor exists.
+//! Worker allocation for the five runtime groups.
 use std::thread;
 
 use serde::{Deserialize, Serialize};

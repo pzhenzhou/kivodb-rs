@@ -27,6 +27,8 @@ pub mod resources;
 
 pub(crate) mod visibility;
 
+mod query;
+
 mod protection;
 
 mod runtime;

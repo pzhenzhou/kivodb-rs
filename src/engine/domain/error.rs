@@ -93,6 +93,9 @@ pub enum EngineError {
     /// Shutdown prevents new admission. Accepted operations retain their outcome.
     #[error("engine is closed")]
     Closed,
+    /// The caller or an operator cancelled this query. Its result is incomplete.
+    #[error("query cancelled")]
+    Cancelled,
     /// Remote checkpoint completion is unresolved. This blocks uncovered
     /// barriers, but cannot replace an already successful Put result.
     #[error("checkpoint publication {publication_id} is unresolved for {identity:?}")]

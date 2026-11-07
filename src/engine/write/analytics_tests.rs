@@ -117,6 +117,7 @@ pub(super) async fn fixture_with_executors(
         c,
         Arc::new(operation_id::TimeOrderedIds::new().unwrap()),
         executors,
+        crate::query::QueryObjects::unavailable(),
     )
     .unwrap();
     service

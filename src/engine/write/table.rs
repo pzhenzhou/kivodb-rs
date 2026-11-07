@@ -24,6 +24,7 @@ use crate::common::schema::TableDef;
 use crate::domain::error::{EngineError, ResourceRejection, UnknownCause};
 use crate::gc;
 use crate::index::base::{OperationSource, PkSnapshot, UnavailablePkSnapshot};
+use crate::query::{Increment, QueryMetrics, QueryService, QuerySnapshot, ReadSample, Visibility};
 use crate::resources::{Claim, Lease, Ledger, ReservedPool};
 use crate::storage::analytics::{HistoryFormat, file_write};
 use crate::wal::{AppendTimings, DecidedRecord, RecordBody, WalError, WalExecutor, WalStore};
@@ -63,6 +64,8 @@ pub(super) type WriteClock = clock::FakeRelativeClock;
 
 pub(crate) struct WriteService {
     pub(crate) executors: crate::runtime::Executors,
+    /// Query registration, memory and the read-runtime entry of all tables.
+    pub(crate) queries: Arc<QueryService>,
     pub(super) exact_maintenance: super::exact::Coordinator,
     pub(crate) exact_resources: Arc<crate::directory::bbtree::ExactResources>,
     pub(crate) exact_work: Arc<Semaphore>,
@@ -120,6 +123,7 @@ pub(crate) struct Table {
     pub(super) history_format: Option<Arc<HistoryFormat>>,
     pub(super) backlog: Mutex<backlog::State>,
     pub(super) readers: Arc<AtomicUsize>,
+    pub(super) query_metrics: Arc<QueryMetrics>,
     pub(super) service: Arc<WriteService>,
     pub(super) gate: Mutex<Gate>,
     pub(super) publication: Mutex<PublicationState>,
@@ -180,6 +184,7 @@ impl WriteTable {
             checkpoint_writers: Mutex::new(Vec::new()),
             backlog: Mutex::new(backlog::State::default()),
             readers: Arc::new(AtomicUsize::new(0)),
+            query_metrics: Arc::default(),
             definition,
             service,
             gate: Mutex::new(Gate {
@@ -336,6 +341,24 @@ impl WriteTable {
 
     /// Pin the complete relation at Q. This does not execute a query.
     pub fn read_view(&self) -> Result<Arc<ReadView>, EngineError> {
+        self.pin(Visibility::Indexed).map(|(view, _)| view)
+    }
+
+    /// Pin one query's relation (V3). A real-time capture also pins (Q, I]
+    /// in the same publication lock. No I/O or decoding happens here (R2a).
+    pub(crate) fn capture(&self, visibility: Visibility) -> Result<QuerySnapshot, EngineError> {
+        let (view, delta) = self.pin(visibility)?;
+        Ok(QuerySnapshot::new(view, delta.map(Increment::new)))
+    }
+
+    /// Cumulative read metrics of this table.
+    pub fn read_sample(&self) -> ReadSample {
+        self.inner.query_metrics.sample()
+    }
+
+    /// The view at Q and, for real-time visibility, the non-empty (Q, I] pin.
+    /// Both carry one reader lease.
+    fn pin(&self, visibility: Visibility) -> Result<(Arc<ReadView>, Option<RunPin>), EngineError> {
         let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
         if gate.dropped {
             return Err(EngineError::Dropped);
@@ -357,10 +380,23 @@ impl WriteTable {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut view = (*p.index.view).clone();
+        let delta = match visibility {
+            Visibility::Indexed => None,
+            Visibility::RealTime if view.queryable == p.runs.ingested => None,
+            Visibility::RealTime => Some(p.runs.pin(
+                self.identity().clone(),
+                view.queryable,
+                p.runs.ingested,
+            )?),
+        };
         let lease = Arc::new(runs::ReaderLease::new(self.inner.readers.clone()));
         view.tail.reader = Some(lease.clone());
-        view.reader = Some(lease);
-        Ok(Arc::new(view))
+        view.reader = Some(lease.clone());
+        let delta = delta.map(|mut delta| {
+            delta.reader = Some(lease);
+            delta
+        });
+        Ok((Arc::new(view), delta))
     }
 
     /// Cumulative index work plus current unindexed debt, enumerated outside locks.

@@ -7,6 +7,7 @@ mod variant;
 mod vortex_file;
 
 pub use dynamic::{convert_dynamic, convert_dynamic_batch};
+pub(crate) use variant::{EXTENSION as VARIANT_EXTENSION, storage_schema, variant_field};
 pub use vortex_file::{StorageError, VortexCodec};
 
 #[cfg(test)]

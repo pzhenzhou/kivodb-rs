@@ -166,3 +166,20 @@ interval = "1m"
 memory_bytes = 512000000
 # Local immutable shard files, including files pinned by older views.
 local_bytes = 8589934592
+
+[query]
+# One logical DataFusion pool shared by all queries; not a process RSS limit.
+memory_bytes = 1073741824
+# Default and maximum per query. A request can only lower it.
+max_query_memory_bytes = 536870912
+# Reserved by every admitted query before planning.
+operator_min_bytes = 16777216
+
+[query.read_retry]
+# One cache-miss object read: attempts include the first one; `total` includes
+# backoff. Backoff is full jitter under a ceiling that doubles from
+# `backoff_base` to `backoff_max`.
+attempts = 3
+total = "30s"
+backoff_base = "100ms"
+backoff_max = "5s"

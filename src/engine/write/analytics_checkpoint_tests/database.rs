@@ -208,7 +208,7 @@ mod routing_tests {
         store: Arc<Memory>,
         role: usize,
         siblings: Arc<AtomicUsize>,
-        calls: Arc<[AtomicUsize; 4]>,
+        calls: Arc<[AtomicUsize; 5]>,
     }
     impl Routed {
         fn check(&self) {
@@ -218,6 +218,7 @@ mod routing_tests {
                 "kivodb-index",
                 "kivodb-checkpoint",
                 "kivodb-maintenance",
+                "kivodb-read",
             ][self.role];
             assert_eq!(
                 thread.name(),
@@ -230,7 +231,7 @@ mod routing_tests {
     impl MetadataObjects for Routed {
         fn sibling(self: &Arc<Self>) -> Result<Arc<Self>, ObjectError> {
             let role = self.siblings.fetch_add(1, Ordering::Relaxed) + 1;
-            assert!(role < 4, "clients must be allocated once per database");
+            assert!(role < 5, "clients must be allocated once per database");
             Ok(Arc::new(Self {
                 store: self.store.clone(),
                 role,
@@ -396,12 +397,14 @@ mod routing_tests {
             table.publish_checkpoint().unwrap().wait().await.unwrap();
         }
         db.close().await.unwrap();
-        assert_eq!(objects.siblings.load(Ordering::Relaxed), 3);
+        assert_eq!(objects.siblings.load(Ordering::Relaxed), 4);
         for role in 0..4 {
             assert!(
                 calls[role].load(Ordering::Relaxed) > 0,
                 "missing I/O for role {role}"
             );
         }
+        // This test runs no query, so no other component may use the read client.
+        assert_eq!(calls[4].load(Ordering::Relaxed), 0);
     }
 }
