@@ -30,6 +30,8 @@ pub(super) struct Maintenance {
     unsupported: AtomicBool,
     errors: Mutex<BTreeMap<String, u8>>,
     block: AtomicBool,
+    block_key: Mutex<Option<ObjectKey>>,
+    blocked_keys: Mutex<Vec<ObjectKey>>,
     entered: Semaphore,
     release: Semaphore,
     active: AtomicUsize,
@@ -47,6 +49,8 @@ impl Default for Maintenance {
             unsupported: AtomicBool::new(false),
             errors: Mutex::new(BTreeMap::new()),
             block: AtomicBool::new(false),
+            block_key: Mutex::new(None),
+            blocked_keys: Mutex::new(Vec::new()),
             entered: Semaphore::new(0),
             release: Semaphore::new(0),
             active: AtomicUsize::new(0),
@@ -138,7 +142,19 @@ impl MaintenanceObjects for Store {
             let active = self.maintenance.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.maintenance.peak.fetch_max(active, Ordering::SeqCst);
             self.maintenance.deletes.fetch_add(1, Ordering::SeqCst);
-            if self.maintenance.block.load(Ordering::SeqCst) {
+            let selected = self
+                .maintenance
+                .block_key
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|key| key == &object.key);
+            if self.maintenance.block.load(Ordering::SeqCst) && selected {
+                self.maintenance
+                    .blocked_keys
+                    .lock()
+                    .unwrap()
+                    .push(object.key.clone());
                 self.maintenance.entered.add_permits(1);
                 self.maintenance.release.acquire().await.unwrap().forget();
             }
@@ -908,6 +924,8 @@ async fn static_history_final_reader_release_wakes_database_owner() {
 
 #[tokio::test]
 async fn dropped_history_retains_reader_then_service_finishes_without_table() {
+    use futures_util::FutureExt;
+
     use crate::common::identity::LogIdentity;
     use crate::gc::owner;
     let fixture = Fixture::new();
@@ -973,11 +991,25 @@ async fn dropped_history_retains_reader_then_service_finishes_without_table() {
             .await
             .is_ok()
     );
+    // Metadata cleanup can still be in flight after an explicit turn replies.
+    // Wait for this history's data DELETE, not an unrelated metadata DELETE.
+    *fixture.store.maintenance.block_key.lock().unwrap() = Some(leaf.key.clone());
     fixture
         .store
         .maintenance
         .block
         .store(true, Ordering::SeqCst);
+    // Force an unrelated DELETE while the data barrier is armed. The hook
+    // must not report it as the final reader's data reclamation.
+    let unrelated = object(&fixture, "unrelated/delete-hook").await;
+    assert!(matches!(
+        fixture
+            .store
+            .clone()
+            .delete(listed(&unrelated), deadline())
+            .now_or_never(),
+        Some(Ok(()))
+    ));
     drop(reader);
     fixture
         .store
@@ -987,6 +1019,10 @@ async fn dropped_history_retains_reader_then_service_finishes_without_table() {
         .await
         .unwrap()
         .forget();
+    assert_eq!(
+        *fixture.store.maintenance.blocked_keys.lock().unwrap(),
+        vec![leaf.key.clone()]
+    );
     fixture
         .store
         .maintenance

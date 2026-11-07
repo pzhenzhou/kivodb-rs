@@ -69,6 +69,8 @@ mod maintenance_tests;
 mod query_plan_tests;
 #[cfg(test)]
 mod query_tests;
+#[cfg(test)]
+mod tail_query_tests;
 
 #[cfg(test)]
 mod recovery_tests;

@@ -15,6 +15,7 @@ use super::access::{Candidates, FileProjection, PkKeys};
 use super::error::to_datafusion;
 use super::pk::PkLookupExec;
 use super::scan::{ScanContext, ScanExec, ScanTask};
+use super::tail;
 use crate::common::schema::{Field as DeclaredField, LogicalType, TableDef};
 
 /// The Arrow schema of a table's query relation. It holds only declared
@@ -107,7 +108,7 @@ impl KivoTable {
                 .into_iter()
                 .map(|file| ScanTask::Base(Arc::new(rows.file(file))))
                 .collect();
-        tasks.extend(rows.tail_pages().into_iter().map(ScanTask::Tail));
+        tasks.extend(tail::groups(rows.tail()).into_iter().map(ScanTask::Tail));
         Ok(Arc::new(ScanExec::new(
             self.context.clone(),
             tasks,

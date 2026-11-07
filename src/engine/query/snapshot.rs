@@ -11,9 +11,9 @@ use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
 use crate::format::page::FileKey;
 use crate::format::row_selection::RowSelection;
-use crate::index::LivePage;
 use crate::index::base::{DeletionRequest, DeletionSource};
 use crate::index::snapshot::FileOverlay;
+use crate::index::{LivePage, MemPageId};
 use crate::resources::Retained;
 use crate::storage::analytics::{
     FileState, SELECTION_BITMAP_BYTES, SELECTION_PAGE_ROWS, SelectionMode,
@@ -108,6 +108,13 @@ impl Increment {
     }
 }
 
+/// One Tail page and its live rows (M2).
+#[derive(Clone)]
+pub(crate) struct TailPage {
+    pub id: MemPageId,
+    pub live: Arc<LivePage>,
+}
+
 /// Visible rows at Q: base rows not deleted by the persistent selection nor
 /// hidden by the in-memory `FileOverlay`, and Tail rows in `live` (M2, M5).
 pub(crate) struct VisibleRows<'a> {
@@ -131,8 +138,17 @@ impl VisibleRows<'_> {
     }
 
     /// Tail pages with live raw-run positions.
-    pub(crate) fn tail_pages(&self) -> Vec<Arc<LivePage>> {
-        self.view.roots.live().values().cloned().collect()
+    pub(crate) fn tail(&self) -> Vec<TailPage> {
+        self.view
+            .roots
+            .live()
+            .iter()
+            .filter(|(_, live)| live.cardinality() != 0)
+            .map(|(&id, live)| TailPage {
+                id,
+                live: live.clone(),
+            })
+            .collect()
     }
 }
 

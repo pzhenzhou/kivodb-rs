@@ -117,6 +117,16 @@ impl FileProjection {
         Self { columns }
     }
 
+    /// Tail payloads have declaration-order columns, with no internal columns.
+    pub(super) fn for_tail(&self, columns: usize) -> impl Iterator<Item = usize> + '_ {
+        let count = self.columns.as_ref().map_or(columns, Vec::len);
+        (0..count).map(|index| {
+            self.columns
+                .as_ref()
+                .map_or(index, |columns| columns[index])
+        })
+    }
+
     /// No file has shredded Dynamic paths yet, so every file reads the table
     /// projection.
     pub(super) fn for_file(&self, _file: &FileState) -> Option<Vec<usize>> {

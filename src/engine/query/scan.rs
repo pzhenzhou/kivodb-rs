@@ -24,10 +24,10 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use super::access::FileProjection;
 use super::error::to_datafusion;
 use super::executor::QueryExecutor;
-use super::snapshot::{FileVisibility, QuerySnapshot};
+use super::snapshot::{FileVisibility, QuerySnapshot, TailPage};
 use super::source::BaseScan;
+use super::tail;
 use crate::domain::error::EngineError;
-use crate::index::LivePage;
 
 /// What every operator of one query shares.
 pub(super) struct ScanContext {
@@ -58,8 +58,8 @@ impl fmt::Debug for ScanContext {
 pub(super) enum ScanTask {
     /// The visible rows of one base file.
     Base(Arc<FileVisibility>),
-    /// The live rows of one Tail page.
-    Tail(#[expect(dead_code, reason = "Tail decoding reads the page")] Arc<LivePage>),
+    /// A bounded group of live Tail pages.
+    Tail(Arc<[TailPage]>),
 }
 
 /// Tasks in planning order. A partition takes the next index without a lock.
@@ -133,9 +133,13 @@ async fn run(
                 .file(&file, &projection, &context.schema, &output, task_context)
                 .await
         }
-        ScanTask::Tail(_) => Err(EngineError::Unsupported {
-            operation: "Tail scan",
-        }),
+        ScanTask::Tail(pages) => Ok(tail::scan(
+            context,
+            pages,
+            projection,
+            output,
+            task_context.session_config().batch_size(),
+        )),
     }
 }
 

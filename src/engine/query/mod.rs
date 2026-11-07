@@ -5,6 +5,9 @@
 //! outcome. All query work runs on kivodb's read runtime.
 mod access;
 mod cache;
+mod conform;
+#[cfg(test)]
+mod conform_tests;
 mod cursor;
 mod dynamic;
 mod error;
@@ -20,6 +23,9 @@ mod session;
 mod snapshot;
 mod source;
 mod table;
+mod tail;
+#[cfg(test)]
+pub(crate) mod tail_tests;
 
 use std::sync::Arc;
 use std::time::Instant;

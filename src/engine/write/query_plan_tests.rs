@@ -1,6 +1,7 @@
 //! The planning chain through the public `Reader` interface: the scan
 //! operator and its runtime, failures as errors, the SQL scope, statistics,
 //! the Dynamic plan check, cursor cancellation and the PK operator.
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_array::{Array, Int64Array, StringArray};
@@ -40,29 +41,44 @@ async fn indexed_rows(table: &WriteTable, ids: Vec<i64>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scans_run_on_the_read_runtime_and_a_failed_scan_is_an_error() {
+async fn scans_run_on_the_read_runtime_and_reset_returns_the_same_rows() {
     let dir = tempfile::tempdir().unwrap();
     let db = database(&dir).await;
     let table = create(&db, "scan").await;
-    indexed_rows(&table, vec![1, 2]).await;
+    let input = vec![1, 2, 1];
+    let model: BTreeMap<_, _> = input
+        .iter()
+        .enumerate()
+        .map(|(order, &key)| (key, order))
+        .collect();
+    let expected: Vec<_> = model.keys().copied().collect();
+    indexed_rows(&table, input).await;
     // Q == I, so real-time visibility plans like indexed (V7).
     for request in [
         indexed("SELECT * FROM scan"),
         QueryRequest::new("SELECT id FROM scan"),
     ] {
         let mut cursor = table.query(request).await.unwrap();
-        for _ in 0..2 {
-            // A failed Tail scan is an error on every call, never an end of stream.
-            assert!(matches!(
-                cursor.next().await,
-                Err(EngineError::Unsupported { operation }) if operation == "Tail scan"
-            ));
-        }
+        let batches = drain(&mut cursor).await.unwrap();
+        let mut actual: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
     }
     let name = table.inner.service.queries.probe.names.lock().unwrap()["scan"].clone();
     assert_eq!(name, "kivodb-read");
     // A recursive query resets and executes the scan again. The second
-    // execution fails like the first one; it does not find an empty queue.
+    // execution returns the same rows; it does not find an empty queue.
     let snapshot = table.capture(Visibility::Indexed).unwrap();
     let mut plan = table
         .inner
@@ -73,12 +89,16 @@ async fn scans_run_on_the_read_runtime_and_a_failed_scan_is_an_error() {
         .unwrap();
     for _ in 0..2 {
         let mut batches = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
-        assert!(matches!(batches.next().await, Some(Err(_))));
+        let mut rows = 0;
+        while let Some(batch) = batches.next().await {
+            rows += batch.unwrap().num_rows();
+        }
+        assert_eq!(rows, model.len());
         plan = reset_plan_states(plan).unwrap();
     }
     drop(plan);
     until(|| readers(&table) == 0 && db.queries().unwrap().is_empty()).await;
-    assert_eq!(table.read_sample().query_errors.other, 2);
+    assert_eq!(table.read_sample().query_errors.other, 0);
     db.close().await.unwrap();
 }
 
