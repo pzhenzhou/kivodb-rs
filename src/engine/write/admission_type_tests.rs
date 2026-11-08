@@ -1,0 +1,594 @@
+//! Typed admission and declaration-owned schemas through the real Put path.
+use std::collections::BTreeMap;
+use std::io::Cursor;
+use std::sync::Arc;
+
+use arrow_array::{
+    Array, ArrayRef, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
+    TimestampMicrosecondArray,
+};
+use arrow_buffer::{OffsetBuffer, ScalarBuffer};
+use arrow_ipc::reader::StreamReader;
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use vortex::buffer::ByteBuffer;
+use vortex::file::OpenOptionsSessionExt;
+use vortex::io::runtime::tokio::TokioRuntime;
+
+use super::analytics_checkpoint_tests::database::Database;
+use super::publication_tests::Memory;
+use super::query_tests::{database, indexed};
+use super::{WriteTable, input};
+use crate::api::{Put, QueryableTracker, Reader, RecordCursor, Writer};
+use crate::catalog::{CreateOptions, TableSpec};
+use crate::common::config::{DynamicLimits, StorageLimits};
+use crate::domain::error::EngineError;
+use crate::domain::record::RecordBody;
+use crate::object_store::{MetadataObjects, ReadTarget};
+use crate::storage::analytics::references;
+use crate::storage::{self, VortexCodec, pk_columns, relation, segment_checksum};
+
+#[derive(Clone, Copy, Debug)]
+enum Form {
+    Canonical,
+    NoTimezone,
+    OffsetTimezone,
+    OtherTimezone,
+    ChildOrder,
+    ChildNullable,
+    ChildMetadata,
+    ListName,
+    ListNullable,
+    ListMetadata,
+}
+
+async fn nested_table(db: &Database<Memory>, name: &str) -> WriteTable {
+    let spec: TableSpec = serde_json::from_value(serde_json::json!({
+        "name":name,"columns":{"id":{"type":"int64"}},"keys":{"pk":["id"]},"primary_key":"pk",
+        "value":{"mode":"nested","fields":{
+            "at":{"type":"timestamp_us_utc"},
+            "items":{"type":"list","element":{"type":"int64"}},
+            "label":{"type":"utf8"}
+        }}
+    }))
+    .unwrap();
+    let created = db
+        .catalog()
+        .create_table(
+            spec,
+            CreateOptions {
+                operation_id: format!("create-{name}"),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap();
+    db.writer(&created.identity).unwrap()
+}
+
+/// Values are derived from the input model; only field declarations vary.
+fn records(rows: &[(i64, i64)], form: Form) -> RecordBatch {
+    let timezone = match form {
+        Form::NoTimezone => None,
+        Form::OffsetTimezone => Some("+00:00"),
+        Form::OtherTimezone => Some("Asia/Shanghai"),
+        _ => Some("UTC"),
+    };
+    let at: ArrayRef = Arc::new(
+        TimestampMicrosecondArray::from_iter_values(rows.iter().map(|(_, value)| *value))
+            .with_timezone_opt(timezone),
+    );
+    let mut at_field = Field::new(
+        "at",
+        at.data_type().clone(),
+        matches!(form, Form::ChildNullable),
+    );
+    if matches!(form, Form::ChildMetadata) {
+        at_field = at_field.with_metadata([("external".into(), "child".into())].into());
+    }
+    let mut item = Field::new(
+        if matches!(form, Form::ListName) {
+            "element"
+        } else {
+            "item"
+        },
+        DataType::Int64,
+        matches!(form, Form::ListNullable),
+    );
+    if matches!(form, Form::ListMetadata) {
+        item = item.with_metadata([("external".into(), "item".into())].into());
+    }
+    let items: ArrayRef = Arc::new(ListArray::new(
+        Arc::new(item),
+        OffsetBuffer::new(ScalarBuffer::from(
+            (0..=rows.len()).map(|n| (n * 2) as i32).collect::<Vec<_>>(),
+        )),
+        Arc::new(Int64Array::from_iter_values(
+            rows.iter().flat_map(|(_, value)| [*value, *value + 1]),
+        )),
+        None,
+    ));
+    let label: ArrayRef = Arc::new(StringArray::from_iter_values(
+        rows.iter().map(|(_, value)| format!("label-{value}")),
+    ));
+    let mut fields = vec![
+        at_field,
+        Field::new("items", items.data_type().clone(), false),
+        Field::new("label", DataType::Utf8, false),
+    ];
+    let mut arrays = vec![at, items, label];
+    if matches!(form, Form::ChildOrder) {
+        fields.swap(0, 2);
+        arrays.swap(0, 2);
+    }
+    let value = StructArray::new(fields.into(), arrays, None);
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", value.data_type().clone(), false),
+        ])),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|(id, _)| *id))),
+            Arc::new(value),
+        ],
+    )
+    .unwrap()
+}
+
+async fn checkpoint(table: &WriteTable) {
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+}
+
+fn invalid_type(error: EngineError, path: &str) {
+    let EngineError::InvalidInput { reason } = error else {
+        panic!("expected InvalidInput, got {error:?}")
+    };
+    assert!(
+        reason.contains(path) && reason.contains("actual") && reason.contains("expected"),
+        "{reason}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w1_nested_noncanonical_types_reject_before_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(&dir).await;
+    let table = nested_table(&db, "strict_nested").await;
+    let revision = table.progress().unwrap().ingested();
+    for form in [
+        Form::NoTimezone,
+        Form::OffsetTimezone,
+        Form::OtherTimezone,
+        Form::ChildOrder,
+        Form::ChildNullable,
+        Form::ChildMetadata,
+        Form::ListName,
+        Form::ListNullable,
+        Form::ListMetadata,
+    ] {
+        let result = table
+            .put(Put {
+                records: records(&[(1, 123)], form),
+            })
+            .await;
+        let path = if matches!(
+            form,
+            Form::ListName | Form::ListNullable | Form::ListMetadata
+        ) {
+            "value.items.item"
+        } else {
+            "value.at"
+        };
+        invalid_type(result.expect_err(&format!("{form:?} must reject")), path);
+        assert_eq!(
+            table.progress().unwrap().ingested(),
+            revision,
+            "{form:?} wrote a revision"
+        );
+        assert_eq!(table.progress().unwrap().queryable(), revision);
+    }
+    let accepted = table
+        .put(Put {
+            records: records(&[(1, 123)], Form::Canonical),
+        })
+        .await
+        .unwrap();
+    assert_eq!(accepted.revision().revision, revision.revision + 1);
+    table.await_queryable(accepted.revision()).await.unwrap();
+    checkpoint(&table).await;
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w2_key_timezones_reject_at_typed_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(&dir).await;
+    let spec:TableSpec=serde_json::from_value(serde_json::json!({"name":"strict_key","columns":{"at":{"type":"timestamp_us_utc"}},"keys":{"pk":["at"]},"primary_key":"pk","value":{"nullable":true}})).unwrap();
+    let created = db
+        .catalog()
+        .create_table(
+            spec,
+            CreateOptions {
+                operation_id: "create-key".into(),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap();
+    let table = db.writer(&created.identity).unwrap();
+    let revision = table.progress().unwrap().ingested();
+    for timezone in [None, Some("+00:00")] {
+        let at: ArrayRef =
+            Arc::new(TimestampMicrosecondArray::from(vec![123]).with_timezone_opt(timezone));
+        let records = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("at", at.data_type().clone(), false),
+                Field::new("value", DataType::Utf8, true),
+            ])),
+            vec![at, Arc::new(StringArray::from(vec![Some("value")]))],
+        )
+        .unwrap();
+        invalid_type(table.put(Put { records }).await.unwrap_err(), "at");
+        assert_eq!(table.progress().unwrap().ingested(), revision);
+    }
+    db.close().await.unwrap();
+}
+
+fn observe(batch: &RecordBatch, model: &mut BTreeMap<i64, i64>) {
+    let ids = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let values = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap();
+    let times = values
+        .column_by_name("at")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<TimestampMicrosecondArray>()
+        .unwrap();
+    let labels = values
+        .column_by_name("label")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let items = values
+        .column_by_name("items")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .unwrap();
+    for row in 0..batch.num_rows() {
+        let value = times.value(row);
+        assert_eq!(labels.value(row), format!("label-{value}"));
+        let item = items.value(row);
+        assert_eq!(
+            item.as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values()
+                .as_ref(),
+            &[value, value + 1]
+        );
+        assert!(
+            model.insert(ids.value(row), value).is_none(),
+            "duplicate visible PK"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w3_stored_schemas_follow_declaration_and_rows_match_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(&dir).await;
+    let table = nested_table(&db, "declared_schema").await;
+    let definition = table.inner.definition.clone();
+    let declared = relation::table_schema(&definition);
+    let mut model = BTreeMap::new();
+    for (number, rows) in [vec![(1, 10), (2, 20)], vec![(2, 30), (3, 40)]]
+        .into_iter()
+        .enumerate()
+    {
+        let plain = records(&rows, Form::Canonical);
+        let records = if number == 0 {
+            let fields: Vec<_> = plain
+                .schema_ref()
+                .fields()
+                .iter()
+                .zip(definition.fields())
+                .map(|(field, declared)| {
+                    field.as_ref().clone().with_nullable(true).with_metadata(
+                        [
+                            ("kivodb.field_id".into(), declared.id.to_string()),
+                            ("external".into(), "ignored".into()),
+                        ]
+                        .into(),
+                    )
+                })
+                .collect();
+            RecordBatch::try_new(
+                Arc::new(Schema::new_with_metadata(
+                    fields,
+                    [("external".into(), "schema".into())].into(),
+                )),
+                plain.columns().to_vec(),
+            )
+            .unwrap()
+        } else {
+            plain.clone()
+        };
+        let (prepared, _, digest) =
+            input::prepare(&definition, records.clone(), &DynamicLimits::default()).unwrap();
+        assert_eq!(
+            digest,
+            input::prepare(&definition, plain, &DynamicLimits::default())
+                .unwrap()
+                .2
+        );
+        for (before, after) in records.columns().iter().zip(prepared.columns()) {
+            assert!(Arc::ptr_eq(before, after));
+        }
+        let accepted = table.put(Put { records }).await.unwrap();
+        table.await_queryable(accepted.revision()).await.unwrap();
+        model.extend(rows);
+    }
+    let view = table.read_view().unwrap();
+    for raw in view.tail().root.values() {
+        let RecordBody::Data {
+            payload: Some(payload),
+            ..
+        } = &raw.record.body
+        else {
+            panic!("expected payload")
+        };
+        assert_eq!(
+            payload.schema(),
+            declared,
+            "Tail schema must come from the declaration"
+        );
+    }
+    drop(view);
+    let mut cursor = table
+        .query(indexed("SELECT * FROM declared_schema"))
+        .await
+        .unwrap();
+    let mut actual = BTreeMap::new();
+    while let Some(batch) = cursor.next().await.unwrap() {
+        assert_eq!(batch.schema(), declared);
+        observe(&batch, &mut actual);
+    }
+    drop(cursor);
+    assert_eq!(actual, model);
+    checkpoint(&table).await;
+    assert_eq!(stored_rows(&db, &table).await, model);
+    // An input identity must be checked before top-level metadata is replaced.
+    let plain = records(&[(4, 50)], Form::Canonical);
+    let mut fields: Vec<_> = plain.schema_ref().fields().iter().cloned().collect();
+    fields[0] = Arc::new(
+        fields[0]
+            .as_ref()
+            .clone()
+            .with_metadata([("kivodb.field_id".into(), "0".into())].into()),
+    );
+    let invalid =
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), plain.columns().to_vec()).unwrap();
+    let before = table.progress().unwrap().ingested();
+    assert!(
+        matches!(table.put(Put{records:invalid}).await,Err(EngineError::InvalidInput{reason}) if reason.contains("field identity"))
+    );
+    assert_eq!(table.progress().unwrap().ingested(), before);
+    db.close().await.unwrap();
+}
+
+async fn stored_rows(db: &Database<Memory>, table: &WriteTable) -> BTreeMap<i64, i64> {
+    let definition = table.inner.definition.clone();
+    let declared = relation::table_schema(&definition);
+    // Independent authority: declaration -> storage schema -> physical names.
+    // Never obtain the expected file schema from prepare or physical().
+    let stored = storage::storage_schema(&declared);
+    let mut fields: Vec<_> = stored
+        .fields()
+        .iter()
+        .zip(definition.fields())
+        .map(|(field, declared)| {
+            field
+                .as_ref()
+                .clone()
+                .with_name(format!("f_{}", declared.id))
+        })
+        .collect();
+    fields.push(Field::new(pk_columns::REVISION, DataType::UInt64, false));
+    fields.push(Field::new(pk_columns::MUTATION, DataType::UInt64, false));
+    let expected: SchemaRef = Arc::new(Schema::new(fields));
+    let view = table.read_view().unwrap();
+    let files = view
+        .directories()
+        .unwrap()
+        .files
+        .as_ref()
+        .unwrap()
+        .files()
+        .unwrap();
+    assert!(!files.is_empty());
+    let mut restored = BTreeMap::new();
+    for file in files {
+        let object = file.data().data();
+        let bytes = db
+            .object_clients()
+            .read
+            .read(
+                ReadTarget::Pinned(references::identity(object).unwrap()),
+                object.length() as usize,
+            )
+            .await
+            .unwrap();
+        let session = segment_checksum::vortex_session(TokioRuntime::current());
+        let opened = session
+            .open_options()
+            .include_metadata()
+            .open_buffer(ByteBuffer::copy_from(bytes.bytes.as_slice()))
+            .unwrap();
+        let metadata = opened.metadata_segment("kivodb.arrow-schema/1").unwrap();
+        let reader = StreamReader::try_new(Cursor::new(metadata.as_slice()), None).unwrap();
+        assert_eq!(
+            reader.schema(),
+            expected,
+            "recorded file schema differs from declaration"
+        );
+        let batch = VortexCodec::new(StorageLimits::default(), TokioRuntime::current())
+            .unwrap()
+            .restore(
+                bytes.bytes.as_slice().to_vec(),
+                expected.clone(),
+                file.data().row_count() as usize,
+            )
+            .await
+            .unwrap();
+        observe(&batch, &mut restored);
+    }
+    drop(view);
+    restored
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w3_single_file_schema_ignores_input_annotations() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(&dir).await;
+    let table = nested_table(&db, "file_annotations").await;
+    let rows = [(1, 10), (2, 20)];
+    let plain = records(&rows, Form::Canonical);
+    let fields: Vec<_> = plain
+        .schema_ref()
+        .fields()
+        .iter()
+        .zip(table.inner.definition.fields())
+        .map(|(field, declared)| {
+            field.as_ref().clone().with_nullable(true).with_metadata(
+                [
+                    ("kivodb.field_id".into(), declared.id.to_string()),
+                    ("external".into(), "ignored".into()),
+                ]
+                .into(),
+            )
+        })
+        .collect();
+    let input = RecordBatch::try_new(
+        Arc::new(Schema::new_with_metadata(
+            fields,
+            [("external".into(), "schema".into())].into(),
+        )),
+        plain.columns().to_vec(),
+    )
+    .unwrap();
+    let accepted = table.put(Put { records: input }).await.unwrap();
+    table.await_queryable(accepted.revision()).await.unwrap();
+    checkpoint(&table).await;
+    // This independent file assertion also runs when an old prepare retains
+    // annotations; no Tail assertion or mixed-schema concat can mask it.
+    assert_eq!(stored_rows(&db, &table).await, rows.into_iter().collect());
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn textension_top_level_rejects_before_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(&dir).await;
+    let spec: TableSpec = serde_json::from_value(serde_json::json!({
+        "name":"extension_key", "columns":{"id":{"type":"utf8"}},
+        "keys":{"pk":["id"]}, "primary_key":"pk", "value":{"nullable":true}
+    }))
+    .unwrap();
+    let created = db
+        .catalog()
+        .create_table(
+            spec,
+            CreateOptions {
+                operation_id: "create-extension-key".into(),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap();
+    let table = db.writer(&created.identity).unwrap();
+    let records = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false)
+                .with_metadata([("ARROW:extension:name".into(), "arrow.json".into())].into()),
+            Field::new("value", DataType::Utf8, true),
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec!["{}"])),
+            Arc::new(StringArray::from(vec![None::<&str>])),
+        ],
+    )
+    .unwrap();
+    let before = table.progress().unwrap().ingested();
+    let result = table.put(Put { records }).await;
+    let after = table.progress().unwrap().ingested();
+    db.close().await.unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(EngineError::Unsupported {
+                operation: "typed extension"
+            })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(after, before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn textension_nested_child_rejects_before_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(&dir).await;
+    let table = nested_table(&db, "extension_child").await;
+    let plain = records(&[(1, 123)], Form::Canonical);
+    let value = plain
+        .column(1)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap();
+    let fields: Vec<_> =
+        value
+            .fields()
+            .iter()
+            .map(|field| {
+                if field.name() == "label" {
+                    Arc::new(field.as_ref().clone().with_metadata(
+                        [("ARROW:extension:name".into(), "arrow.json".into())].into(),
+                    ))
+                } else {
+                    field.clone()
+                }
+            })
+            .collect();
+    let value = StructArray::new(fields.into(), value.columns().to_vec(), None);
+    let records = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            plain.schema_ref().field(0).clone(),
+            Field::new("value", value.data_type().clone(), false),
+        ])),
+        vec![plain.column(0).clone(), Arc::new(value)],
+    )
+    .unwrap();
+    let before = table.progress().unwrap().ingested();
+    let result = table.put(Put { records }).await;
+    let after = table.progress().unwrap().ingested();
+    db.close().await.unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(EngineError::Unsupported {
+                operation: "typed extension"
+            })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(after, before);
+}

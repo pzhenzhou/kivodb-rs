@@ -15,7 +15,8 @@ use crate::storage;
 
 fn one(array: ArrayRef, field: Field) -> ArrayRef {
     let schema = Arc::new(Schema::new(vec![field]));
-    let batch = conform::conform(vec![array], &schema).unwrap();
+    let batch = conform::conform(vec![array.clone()], &schema).unwrap();
+    assert!(Arc::ptr_eq(batch.column(0), &array));
     assert_eq!(batch.schema(), schema);
     batch.column(0).clone()
 }
@@ -30,9 +31,9 @@ fn a3_conform_canonical_types_and_corruption() {
         conform::conform(vec![Arc::new(dictionary)], &schema),
         Err(EngineError::Corruption { .. })
     ));
-    for timezone in [None, Some("UTC"), Some("+00:00")] {
-        let values = TimestampMicrosecondArray::from(vec![Some(123), None, Some(-7)])
-            .with_timezone_opt(timezone);
+    {
+        let values =
+            TimestampMicrosecondArray::from(vec![Some(123), None, Some(-7)]).with_timezone("UTC");
         let pointer = values.values().as_ptr();
         let actual = one(
             Arc::new(values),
@@ -49,7 +50,7 @@ fn a3_conform_canonical_types_and_corruption() {
         assert_eq!(
             actual.values().as_ptr(),
             pointer,
-            "timezone mapping shares the values buffer"
+            "canonical timestamp shares the values buffer"
         );
         assert_eq!(
             actual.iter().collect::<Vec<_>>(),
@@ -63,8 +64,8 @@ fn a3_conform_canonical_types_and_corruption() {
         Arc::new(Field::new("text", DataType::Utf8, false)),
     ];
     let physical = StructArray::new(
-        vec![children[1].clone(), children[0].clone()].into(),
-        vec![strings.clone(), integers.clone()],
+        children.clone().into(),
+        vec![integers.clone(), strings.clone()],
         Some(NullBuffer::from(vec![true, false, true])),
     );
     let actual = one(
@@ -77,7 +78,7 @@ fn a3_conform_canonical_types_and_corruption() {
     assert!(Arc::ptr_eq(actual.column(1), &strings));
 
     let list = ListArray::new(
-        Arc::new(Field::new("physical", physical.data_type().clone(), true)),
+        Arc::new(Field::new("item", physical.data_type().clone(), true)),
         OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 1, 3])),
         Arc::new(physical),
         Some(NullBuffer::from(vec![true, false])),
@@ -152,10 +153,10 @@ fn a3_conform_canonical_types_and_corruption() {
 
 #[test]
 fn a3_file_schema_uses_field_ids_and_storage_types() {
-    use super::table;
     use crate::catalog::TableSpec;
     use crate::common::config::SchemaLimits;
     use crate::common::identity::LogIdentity;
+    use crate::storage::relation;
     let spec:TableSpec=serde_json::from_value(serde_json::json!({"name":"schema","columns":{"id":{"type":"int64"}},"keys":{"pk":["id"]},"primary_key":"pk","value":{"nullable":true}})).unwrap();
     let table = spec
         .compile(
@@ -166,7 +167,7 @@ fn a3_file_schema_uses_field_ids_and_storage_types() {
             &SchemaLimits::default(),
         )
         .unwrap();
-    let relation = table::table_schema(&table);
+    let relation = relation::table_schema(&table);
     let physical = conform::file_schema(&table, &relation);
     let stored = storage::storage_schema(&relation);
     assert_eq!(physical.fields().len(), table.fields().len());
@@ -180,4 +181,100 @@ fn a3_file_schema_uses_field_ids_and_storage_types() {
         assert_eq!(actual.data_type(), expected.data_type());
         assert_eq!(actual.metadata(), expected.metadata());
     }
+}
+
+/// Admission owns normalization policy; the reader reports inconsistent state.
+#[test]
+fn w4_conform_rejects_noncanonical_types_without_copying() {
+    let timestamp = Field::new(
+        "at",
+        DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+        false,
+    );
+    for timezone in [None, Some("+00:00")] {
+        let array: ArrayRef =
+            Arc::new(TimestampMicrosecondArray::from(vec![123]).with_timezone_opt(timezone));
+        corrupt(array, timestamp.clone());
+    }
+    let canonical: ArrayRef =
+        Arc::new(TimestampMicrosecondArray::from(vec![123]).with_timezone("UTC"));
+    one(canonical, timestamp);
+
+    let integers: ArrayRef = Arc::new(Int64Array::from(vec![1]));
+    let strings: ArrayRef = Arc::new(StringArray::from(vec!["a"]));
+    let fields = vec![
+        Field::new("number", DataType::Int64, false),
+        Field::new("text", DataType::Utf8, false),
+    ];
+    let target = Field::new("value", DataType::Struct(fields.clone().into()), false);
+    corrupt(
+        Arc::new(StructArray::new(
+            vec![fields[1].clone(), fields[0].clone()].into(),
+            vec![strings.clone(), integers.clone()],
+            None,
+        )),
+        target.clone(),
+    );
+    for changed in [
+        fields[0].clone().with_nullable(true),
+        fields[0]
+            .clone()
+            .with_metadata([("external".into(), "child".into())].into()),
+    ] {
+        corrupt(
+            Arc::new(StructArray::new(
+                vec![changed, fields[1].clone()].into(),
+                vec![integers.clone(), strings.clone()],
+                None,
+            )),
+            target.clone(),
+        );
+    }
+    one(
+        Arc::new(StructArray::new(
+            fields.into(),
+            vec![integers.clone(), strings],
+            None,
+        )),
+        target,
+    );
+    let element = Field::new("item", DataType::Int64, false);
+    let target = Field::new("items", DataType::List(Arc::new(element.clone())), false);
+    for changed in [
+        element.clone().with_name("physical"),
+        element.clone().with_nullable(true),
+        element
+            .clone()
+            .with_metadata([("external".into(), "item".into())].into()),
+    ] {
+        corrupt(
+            Arc::new(ListArray::new(
+                Arc::new(changed),
+                OffsetBuffer::new(ScalarBuffer::from(vec![0, 1])),
+                integers.clone(),
+                None,
+            )),
+            target.clone(),
+        );
+    }
+    one(
+        Arc::new(ListArray::new(
+            Arc::new(element),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0, 1])),
+            integers,
+            None,
+        )),
+        target,
+    );
+}
+
+fn corrupt(array: ArrayRef, target: Field) {
+    let result = conform::conform(vec![array], &Arc::new(Schema::new(vec![target.clone()])));
+    let Err(EngineError::Corruption { reason }) = result else {
+        panic!("expected Corruption, got {result:?}")
+    };
+    assert!(
+        reason.contains(target.name()) && reason.contains("actual") && reason.contains("expected"),
+        "{reason}"
+    );
 }

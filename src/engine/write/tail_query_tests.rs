@@ -286,16 +286,16 @@ async fn a3_tail_timezone_and_struct_schema_and_dictionary_rejection() {
     db.close().await.unwrap();
 }
 
-/// Physical child order deliberately differs from declaration order.
+/// Canonical child order and timezone match the declaration.
 fn nested(key: i64, time: i64, label: ArrayRef) -> Put {
-    let at = TimestampMicrosecondArray::from(vec![time]).with_timezone("+00:00");
+    let at = TimestampMicrosecondArray::from(vec![time]).with_timezone("UTC");
     let value = StructArray::new(
         vec![
-            Field::new("label", label.data_type().clone(), false),
             Field::new("at", at.data_type().clone(), false),
+            Field::new("label", label.data_type().clone(), false),
         ]
         .into(),
-        vec![label, Arc::new(at)],
+        vec![Arc::new(at), label],
         None,
     );
     let schema = Arc::new(Schema::new(vec![

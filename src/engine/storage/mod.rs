@@ -3,6 +3,7 @@
 
 pub mod analytics;
 mod dynamic;
+pub(crate) mod relation;
 mod variant;
 mod vortex_file;
 

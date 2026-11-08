@@ -1,10 +1,8 @@
-//! Stored and ingested columns mapped to the table's canonical relation.
+//! Validate stored and ingested columns against the canonical relation.
 use std::sync::Arc;
 
-use arrow_array::{
-    Array, ArrayRef, ListArray, RecordBatch, StructArray, TimestampMicrosecondArray,
-};
-use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow_array::{ArrayRef, RecordBatch};
+use arrow_schema::{Field, Schema, SchemaRef};
 
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
@@ -69,88 +67,8 @@ fn column_to(column: ArrayRef, field: &Field) -> Result<ArrayRef, EngineError> {
             field.data_type()
         )));
     }
-    if field
-        .metadata()
-        .get("ARROW:extension:name")
-        .map(String::as_str)
-        == Some("arrow.parquet.variant")
-        && !matches!(column.data_type(), DataType::Struct(_))
-    {
+    if column.data_type() != field.data_type() {
         return Err(mismatch());
     }
-    // Recurse even when container types match to validate child nullability.
-    match (column.data_type(), field.data_type()) {
-        (DataType::Struct(_), DataType::Struct(fields)) => {
-            let array = column
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .ok_or_else(mismatch)?;
-            if array.num_columns() != fields.len() {
-                return Err(mismatch());
-            }
-            if field
-                .metadata()
-                .get("ARROW:extension:name")
-                .map(String::as_str)
-                == Some("arrow.parquet.variant")
-                && array
-                    .columns()
-                    .iter()
-                    .any(|child| child.data_type() != &DataType::Binary)
-            {
-                return Err(mismatch());
-            }
-            let mut children = Vec::with_capacity(fields.len());
-            for child in fields {
-                let mut matches = array
-                    .fields()
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, actual)| actual.name() == child.name());
-                let Some((index, _)) = matches.next() else {
-                    return Err(mismatch());
-                };
-                if matches.next().is_some() {
-                    return Err(mismatch());
-                }
-                children.push(column_to(array.column(index).clone(), child)?);
-            }
-            Ok(Arc::new(
-                StructArray::try_new(fields.clone(), children, array.nulls().cloned())
-                    .map_err(failure::corrupt)?,
-            ))
-        }
-        (DataType::List(_), DataType::List(element)) => {
-            let array = column
-                .as_any()
-                .downcast_ref::<ListArray>()
-                .ok_or_else(mismatch)?;
-            let values = column_to(array.values().clone(), element)?;
-            Ok(Arc::new(
-                ListArray::try_new(
-                    element.clone(),
-                    array.offsets().clone(),
-                    values,
-                    array.nulls().cloned(),
-                )
-                .map_err(failure::corrupt)?,
-            ))
-        }
-        (
-            DataType::Timestamp(TimeUnit::Microsecond, timezone),
-            DataType::Timestamp(TimeUnit::Microsecond, target),
-        ) if timezone
-            .as_deref()
-            .is_none_or(|zone| zone == "UTC" || zone == "+00:00")
-            && target.as_deref() == Some("UTC") =>
-        {
-            let array = column
-                .as_any()
-                .downcast_ref::<TimestampMicrosecondArray>()
-                .ok_or_else(mismatch)?;
-            Ok(Arc::new(array.clone().with_timezone("UTC")))
-        }
-        (actual, expected) if actual == expected => Ok(column),
-        _ => Err(mismatch()),
-    }
+    Ok(column)
 }

@@ -2,14 +2,15 @@
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::*;
-use arrow_schema::{DataType, Field as ArrowField, TimeUnit};
+use arrow_array::{ArrayRef, RecordBatch};
+use arrow_schema::{DataType, Field as ArrowField, Schema};
 use sha2::{Digest, Sha256};
 
 use crate::common::config::DynamicLimits;
-use crate::common::schema::{Field, LogicalType, TableDef, ValueMode};
+use crate::common::schema::{LogicalType, TableDef, ValueMode};
 use crate::domain::error::EngineError;
 use crate::index::KeyCodec;
+use crate::storage::relation;
 use crate::wal::{Mutation, MutationKind};
 
 pub(super) fn invalid(reason: impl ToString) -> EngineError {
@@ -98,11 +99,26 @@ pub(super) fn prepare(
             return Err(invalid("missing or duplicate column"));
         }
         let (i, physical) = matches[0];
+        if physical
+            .metadata()
+            .get("kivodb.field_id")
+            .is_some_and(|value| value.parse::<u64>().ok() != Some(field.id))
+        {
+            return Err(invalid("field identity"));
+        }
+        // Check input metadata before declaration-owned fields replace it.
+        if field.logical_type != LogicalType::Dynamic
+            && physical.metadata().contains_key("ARROW:extension:name")
+        {
+            return Err(EngineError::Unsupported {
+                operation: "typed extension",
+            });
+        }
         fields.push(physical.clone());
         arrays.push(batch.column(i).clone());
     }
     let batch = RecordBatch::try_new(
-        Arc::new(arrow_schema::Schema::new_with_metadata(
+        Arc::new(Schema::new_with_metadata(
             fields,
             batch.schema_ref().metadata().clone(),
         )),
@@ -124,6 +140,17 @@ pub(super) fn prepare(
     } else {
         batch
     };
+    // Interpret Dynamic input metadata before replacing fields with the declaration.
+    let fields: Vec<_> = def
+        .fields()
+        .iter()
+        .zip(batch.columns())
+        .map(|(field, array)| {
+            relation::arrow_field(field).with_data_type(array.data_type().clone())
+        })
+        .collect();
+    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), batch.columns().to_vec())
+        .map_err(invalid)?;
     let mut hash = Sha256::new();
     hash.update(b"kivodb.logical-put/1");
     hash.update(def.fingerprint());
@@ -138,7 +165,7 @@ pub(super) fn prepare(
         .iter()
         .zip(batch.schema_ref().fields())
         .zip(batch.columns())
-        .map(|((f, p), a)| bind(&f.logical_type, f.nullable, Some(f), p, a))
+        .map(|((f, p), a)| bind(&f.logical_type, f.nullable, p, a, &f.name))
         .collect::<Result<Vec<_>, _>>()?;
     for row in 0..batch.num_rows() {
         for node in &nodes {
@@ -185,24 +212,10 @@ enum Kind<'a> {
 fn bind<'a>(
     logical: &LogicalType,
     nullable: bool,
-    declared: Option<&Field>,
     physical: &ArrowField,
     array: &'a ArrayRef,
+    path: &str,
 ) -> Result<Node<'a>, EngineError> {
-    if let Some(declared) = declared
-        && physical
-            .metadata()
-            .get("kivodb.field_id")
-            .is_some_and(|v| v.parse::<u64>().ok() != Some(declared.id))
-    {
-        return Err(invalid("field identity"));
-    }
-    if *logical != LogicalType::Dynamic && physical.metadata().contains_key("ARROW:extension:name")
-    {
-        return Err(EngineError::Unsupported {
-            operation: "typed extension",
-        });
-    }
     if let Some(d) = array.as_any_dictionary_opt() {
         let synthetic = ArrowField::new(physical.name(), d.values().data_type().clone(), nullable);
         return Ok(Node {
@@ -210,65 +223,57 @@ fn bind<'a>(
             nullable,
             kind: Kind::Dictionary(
                 d.normalized_keys(),
-                Box::new(bind(logical, nullable, None, &synthetic, d.values())?),
+                Box::new(bind(logical, nullable, &synthetic, d.values(), path)?),
             ),
         });
     }
-    use LogicalType as L;
-    let kind = match (logical, array.data_type()) {
-        (L::Bool, DataType::Boolean)
-        | (L::Int32, DataType::Int32)
-        | (L::Int64, DataType::Int64)
-        | (L::Uint64, DataType::UInt64)
-        | (L::Float64, DataType::Float64)
-        | (L::Utf8, DataType::Utf8)
-        | (L::Binary, DataType::Binary) => Kind::Scalar,
-        (L::Json, DataType::Utf8) => Kind::Json,
-        (L::Timestamp, DataType::Timestamp(TimeUnit::Microsecond, tz))
-            if tz.as_deref().is_none_or(|s| s == "UTC" || s == "+00:00") =>
-        {
-            Kind::Scalar
-        }
-        (L::Decimal { precision, scale }, DataType::Decimal128(p, s))
-            if precision == p && *scale as i8 == *s =>
-        {
-            Kind::Scalar
-        }
-        (L::Struct { fields }, DataType::Struct(_)) => {
-            let a = array.as_struct();
-            if fields.len() != a.num_columns() {
-                return Err(invalid("struct field count"));
+    let expected = relation::arrow_type(logical);
+    let mismatch = || {
+        invalid(format!(
+            "field {path}: actual {:?}, expected {expected:?}",
+            array.data_type()
+        ))
+    };
+    let kind = match (logical, array.data_type(), &expected) {
+        (LogicalType::Struct { fields }, DataType::Struct(_), _) => {
+            let array = array.as_struct();
+            if fields.len() != array.num_columns() {
+                return Err(mismatch());
             }
             let mut children = Vec::with_capacity(fields.len());
-            for f in fields {
-                let matches: Vec<_> = a
-                    .fields()
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, p)| p.name() == &f.name)
-                    .collect();
-                if matches.len() != 1 {
-                    return Err(invalid("missing/duplicate struct field"));
-                }
-                let (i, p) = matches[0];
-                children.push(bind(&f.logical_type, f.nullable, Some(f), p, a.column(i))?);
+            for (index, field) in fields.iter().enumerate() {
+                let child_path = format!("{path}.{}", field.name);
+                let physical = &array.fields()[index];
+                check_child_field(physical, &relation::arrow_field(field), &child_path)?;
+                children.push(bind(
+                    &field.logical_type,
+                    field.nullable,
+                    physical,
+                    array.column(index),
+                    &child_path,
+                )?);
             }
             Kind::Struct(children)
         }
         (
-            L::List {
+            LogicalType::List {
                 element,
                 element_nullable,
             },
-            DataType::List(f),
-        ) => Kind::List(Box::new(bind(
-            element,
-            *element_nullable,
-            None,
-            f,
-            array.as_list::<i32>().values(),
-        )?)),
-        (L::Dynamic, DataType::Struct(_))
+            DataType::List(field),
+            DataType::List(expected_field),
+        ) => {
+            let child_path = format!("{path}.{}", expected_field.name());
+            check_child_field(field, expected_field, &child_path)?;
+            Kind::List(Box::new(bind(
+                element,
+                *element_nullable,
+                field,
+                array.as_list::<i32>().values(),
+                &child_path,
+            )?))
+        }
+        (LogicalType::Dynamic, DataType::Struct(_), _)
             if physical
                 .metadata()
                 .get("ARROW:extension:name")
@@ -277,7 +282,14 @@ fn bind<'a>(
         {
             Kind::Dynamic
         }
-        _ => return Err(invalid(format!("type mismatch for {}", physical.name()))),
+        (_, actual, expected) if *logical != LogicalType::Dynamic && actual == expected => {
+            if *logical == LogicalType::Json {
+                Kind::Json
+            } else {
+                Kind::Scalar
+            }
+        }
+        _ => return Err(mismatch()),
     };
     Ok(Node {
         array,
@@ -285,6 +297,28 @@ fn bind<'a>(
         kind,
     })
 }
+/// Compare field attributes here; bind checks types through dictionary values.
+fn check_child_field(
+    actual: &ArrowField,
+    expected: &ArrowField,
+    path: &str,
+) -> Result<(), EngineError> {
+    if actual.metadata().contains_key("ARROW:extension:name") {
+        return Err(EngineError::Unsupported {
+            operation: "typed extension",
+        });
+    }
+    if actual.name() != expected.name()
+        || actual.is_nullable() != expected.is_nullable()
+        || actual.metadata() != expected.metadata()
+    {
+        return Err(invalid(format!(
+            "field {path}: actual {actual:?}, expected {expected:?}"
+        )));
+    }
+    Ok(())
+}
+
 fn bytes(hash: &mut Sha256, value: &[u8]) {
     hash.update((value.len() as u64).to_le_bytes());
     hash.update(value);

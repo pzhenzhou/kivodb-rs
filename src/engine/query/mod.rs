@@ -57,6 +57,7 @@ use crate::domain::error::EngineError;
 use crate::object_store::RetryQuota;
 use crate::runtime::Executors;
 use crate::storage::analytics::read::RangeSource;
+use crate::storage::relation;
 
 type BatchStream = BoxStream<'static, Result<RecordBatch, EngineError>>;
 type Planned = Result<mpsc::Receiver<Message>, EngineError>;
@@ -272,7 +273,7 @@ impl QueryService {
         let executor = QueryExecutor::new(self.read.clone(), registration.clone());
         Arc::new(ScanContext {
             snapshot: snapshot.clone(),
-            schema: table::table_schema(snapshot.view().schema()),
+            schema: relation::table_schema(snapshot.view().schema()),
             base: BaseScan {
                 reads: QueryReads {
                     source: self.source.clone(),

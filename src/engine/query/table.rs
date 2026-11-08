@@ -3,7 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
+use arrow_schema::SchemaRef;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::DFSchema;
 use datafusion::error::Result as DataFusionResult;
@@ -16,53 +16,6 @@ use super::error::to_datafusion;
 use super::pk::PkLookupExec;
 use super::scan::{ScanContext, ScanExec, ScanTask};
 use super::tail;
-use crate::common::schema::{Field as DeclaredField, LogicalType, TableDef};
-
-/// The Arrow schema of a table's query relation. It holds only declared
-/// fields, never internal columns (D4).
-pub(super) fn table_schema(table: &TableDef) -> SchemaRef {
-    Arc::new(Schema::new(
-        table.fields().iter().map(arrow_field).collect::<Fields>(),
-    ))
-}
-
-fn arrow_field(field: &DeclaredField) -> Field {
-    match &field.logical_type {
-        LogicalType::Dynamic => crate::storage::variant_field(&field.name, field.nullable),
-        logical => Field::new(&field.name, arrow_type(logical), field.nullable),
-    }
-}
-
-/// The canonical Arrow type of a declared type. Put accepts these physical
-/// types (`write::input::bind`); Json values are UTF-8 text.
-fn arrow_type(logical: &LogicalType) -> DataType {
-    match logical {
-        LogicalType::Bool => DataType::Boolean,
-        LogicalType::Int32 => DataType::Int32,
-        LogicalType::Int64 => DataType::Int64,
-        LogicalType::Uint64 => DataType::UInt64,
-        LogicalType::Float64 => DataType::Float64,
-        LogicalType::Utf8 | LogicalType::Json => DataType::Utf8,
-        LogicalType::Binary => DataType::Binary,
-        LogicalType::Timestamp => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-        LogicalType::Decimal { precision, scale } => DataType::Decimal128(*precision, *scale as i8),
-        LogicalType::Struct { fields } => {
-            DataType::Struct(fields.iter().map(arrow_field).collect())
-        }
-        LogicalType::List {
-            element,
-            element_nullable,
-        } => DataType::List(Arc::new(Field::new(
-            "item",
-            arrow_type(element),
-            *element_nullable,
-        ))),
-        // Only the root `value` field is Dynamic; `arrow_field` handles it.
-        LogicalType::Dynamic => crate::storage::variant_field("value", true)
-            .data_type()
-            .clone(),
-    }
-}
 
 /// The table at one snapshot. Every reference to the table in one query uses
 /// this snapshot (D2).

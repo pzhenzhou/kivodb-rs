@@ -49,6 +49,8 @@ use tokio::sync::mpsc;
 use crate::common::schema::TableDef;
 
 #[cfg(test)]
+mod admission_type_tests;
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
