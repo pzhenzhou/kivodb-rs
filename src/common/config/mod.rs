@@ -38,7 +38,7 @@ pub use storage::StorageLimits;
 mod backlog;
 pub use backlog::BacklogConfig;
 mod query;
-pub use query::{QueryConfig, ReadRetryConfig};
+pub use query::{CacheConfig, QueryConfig, ReadRetryConfig};
 
 mod tuple_budget;
 pub use tuple_budget::TuplePageBudget;

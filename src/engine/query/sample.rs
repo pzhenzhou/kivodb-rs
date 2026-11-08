@@ -54,8 +54,8 @@ impl QueryMetrics {
         self.scan_files.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn scan_segment(&self, bytes: usize) {
-        self.scan_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    pub(crate) fn scan_bytes(&self, bytes: u64) {
+        self.scan_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
     pub(crate) fn admitted(&self, wait: Duration) {
@@ -95,7 +95,8 @@ impl QueryMetrics {
 pub struct ReadSample {
     /// Files first opened by scans, once per file per query.
     pub scan_files: u64,
-    /// Verified segment bytes returned to scans, including repeated reads.
+    /// Verified segment and whole-object bytes returned to scans, from cache
+    /// or origin. Whole objects count once per file per query; footers do not count.
     pub scan_bytes: u64,
     /// `kivodb_queries_total`: registered queries that ended, successful or not.
     pub queries_total: u64,
@@ -115,4 +116,37 @@ pub struct QueryErrorCounts {
     pub unavailable: u64,
     pub corruption: u64,
     pub other: u64,
+}
+
+/// Cumulative cache byte counters for one database.
+/// Index 0 is memory; index 1 is disk. Footer Rust values are not byte buffers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheSample {
+    /// Segment and whole-object bytes supplied by each tier.
+    pub hit_bytes: [u64; 2],
+    /// Requested bytes not supplied by each tier, including invalid entries.
+    pub miss_bytes: [u64; 2],
+}
+
+#[derive(Default)]
+pub(super) struct CacheMetrics {
+    hit: [AtomicU64; 2],
+    miss: [AtomicU64; 2],
+}
+
+impl CacheMetrics {
+    pub(super) fn hit(&self, tier: usize, bytes: u64) {
+        self.hit[tier].fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(super) fn miss(&self, tier: usize, bytes: u64) {
+        self.miss[tier].fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(super) fn sample(&self) -> CacheSample {
+        CacheSample {
+            hit_bytes: array::from_fn(|tier| self.hit[tier].load(Ordering::Relaxed)),
+            miss_bytes: array::from_fn(|tier| self.miss[tier].load(Ordering::Relaxed)),
+        }
+    }
 }

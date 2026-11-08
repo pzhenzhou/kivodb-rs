@@ -234,10 +234,6 @@ impl FileDeletions {
             return Ok(BTreeMap::new());
         };
         let range = ByteRange::new(0, object.length(), object.length()).map_err(range_error)?;
-        let bytes = self
-            .cache
-            .object(object, || self.reads.read(object, range))
-            .await?;
         let (table, history, id, rows) = file.deleted().domain();
         let domain = Domain::new(
             table.into(),
@@ -246,26 +242,43 @@ impl FileDeletions {
             rows,
         )
         .map_err(failure::corrupt)?;
-        let pages = selection::decode(
-            bytes::Bytes::copy_from_slice(bytes.as_slice()),
-            object,
-            &domain,
-            format.selection_page,
-            format.zonemap,
-        )
-        .map_err(|error| match error {
-            FormatError::ResourceExhausted(resource) => EngineError::ResourceExhausted { resource },
-            FormatError::Unsupported(operation) => EngineError::Unsupported { operation },
-            FormatError::Conflict(reason) => EngineError::Conflict {
-                reason: reason.into(),
-            },
-            FormatError::Corruption(reason) => failure::corrupt(reason),
-        })?;
+        let pages = self
+            .cache
+            .object(
+                object,
+                || async { self.reads.read(object, range).await.map(ByteBuffer::from) },
+                |bytes| {
+                    selection::decode(
+                        bytes::Bytes::copy_from_slice(bytes.as_slice()),
+                        object,
+                        &domain,
+                        format.selection_page,
+                        format.zonemap,
+                    )
+                    .map_err(|error| match error {
+                        FormatError::ResourceExhausted(resource) => {
+                            EngineError::ResourceExhausted { resource }
+                        }
+                        FormatError::Unsupported(operation) => {
+                            EngineError::Unsupported { operation }
+                        }
+                        FormatError::Conflict(reason) => EngineError::Conflict {
+                            reason: reason.into(),
+                        },
+                        FormatError::Corruption(reason) => failure::corrupt(reason),
+                    })
+                },
+            )
+            .await?;
         if pages.values().map(SelectionPage::cardinality).sum::<u64>()
             != file.deleted().cardinality()
         {
             return Err(failure::corrupt("selection cardinality"));
         }
+        self.reads
+            .registration
+            .metrics()
+            .scan_bytes(object.length());
         Ok(pages)
     }
 }

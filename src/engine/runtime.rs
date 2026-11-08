@@ -5,16 +5,20 @@ pub use objects::RuntimeObjects;
 pub(crate) mod probe;
 
 use std::sync::mpsc;
+#[cfg(test)]
+use std::sync::{Arc, atomic::Ordering};
 use std::{io, thread};
 
 use tokio::runtime::{Builder, Handle};
 
+#[cfg(test)]
+use self::probe::Probe;
 use crate::common::config::KivoConfig;
 
 #[derive(Clone)]
 pub(crate) struct Executors {
     #[cfg(test)]
-    pub probe: std::sync::Arc<probe::Probe>,
+    pub probe: Arc<Probe>,
     pub write: Handle,
     pub index: Handle,
     pub checkpoint: Handle,
@@ -65,12 +69,21 @@ impl RuntimeSet {
     pub(crate) fn new(config: &KivoConfig) -> Result<Self, io::Error> {
         let groups = config.threads.groups().map_err(io::Error::other)?;
         let blocking = config.wal.sync_concurrency;
+        let read_blocking = config.query.cache.disk_io_threads(groups.read);
+        if read_blocking == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "zero read blocking threads",
+            ));
+        }
         if blocking == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "zero WAL blocking threads",
             ));
         }
+        #[cfg(test)]
+        let probe = Arc::new(Probe::default());
         let (ready, receive) = mpsc::sync_channel(1);
         let (shutdown, stopped) = mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(1);
         thread::Builder::new()
@@ -83,13 +96,20 @@ impl RuntimeSet {
                         ("kivodb-index", groups.index, None),
                         ("kivodb-checkpoint", groups.checkpoint, None),
                         ("kivodb-maintenance", groups.maintenance, None),
-                        ("kivodb-read", groups.read, None),
+                        ("kivodb-read", groups.read, Some(read_blocking)),
                     ] {
                         let mut builder = Builder::new_multi_thread();
                         builder
                             .worker_threads(workers)
                             .thread_name(name)
                             .enable_all();
+                        #[cfg(test)]
+                        if name == "kivodb-read" {
+                            let probe = probe.clone();
+                            builder.on_thread_start(move || {
+                                probe.read_threads.fetch_add(1, Ordering::Relaxed);
+                            });
+                        }
                         if let Some(limit) = blocking {
                             builder.max_blocking_threads(limit);
                         }
@@ -97,7 +117,7 @@ impl RuntimeSet {
                     }
                     Ok(Executors {
                         #[cfg(test)]
-                        probe: Default::default(),
+                        probe: probe.clone(),
                         write: runtimes[0].handle().clone(),
                         index: runtimes[1].handle().clone(),
                         checkpoint: runtimes[2].handle().clone(),
@@ -231,3 +251,7 @@ mod tests {
         assert!(released.await.is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "runtime/cache_tests.rs"]
+mod cache_tests;

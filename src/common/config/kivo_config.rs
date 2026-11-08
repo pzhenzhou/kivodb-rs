@@ -227,6 +227,10 @@ fn check_shape(
             check_shape(fields, children, &format!("{path}."), check_values)?;
         } else if check_values {
             let valid = match (&expected.kind, &value.kind) {
+                // Nil defaults mean optional nonnegative integers. Currently only
+                // query.cache.disk_io_threads uses this rule. Adding an optional
+                // field of another type requires changing this rule.
+                (ValueKind::Nil, ValueKind::Nil) => true,
                 (ValueKind::String(_), ValueKind::String(_))
                 | (ValueKind::Boolean(_), ValueKind::Boolean(_)) => true,
                 (ValueKind::Boolean(_), ValueKind::String(text)) => {
@@ -236,11 +240,18 @@ fn check_shape(
                 (ValueKind::Float(_), ValueKind::String(text)) => {
                     text.trim() == text && text.parse::<f64>().is_ok_and(f64::is_finite)
                 }
-                (ValueKind::I64(_) | ValueKind::U64(_), ValueKind::I64(number)) => *number >= 0,
-                (ValueKind::I64(_) | ValueKind::U64(_), ValueKind::U64(number)) => {
-                    *number <= i64::MAX as u64
-                }
-                (ValueKind::I64(_) | ValueKind::U64(_), ValueKind::String(text)) => {
+                (
+                    ValueKind::Nil | ValueKind::I64(_) | ValueKind::U64(_),
+                    ValueKind::I64(number),
+                ) => *number >= 0,
+                (
+                    ValueKind::Nil | ValueKind::I64(_) | ValueKind::U64(_),
+                    ValueKind::U64(number),
+                ) => *number <= i64::MAX as u64,
+                (
+                    ValueKind::Nil | ValueKind::I64(_) | ValueKind::U64(_),
+                    ValueKind::String(text),
+                ) => {
                     !text.is_empty()
                         && (text == "0" || !text.starts_with('0'))
                         && text.bytes().all(|byte| byte.is_ascii_digit())
@@ -767,6 +778,17 @@ mod tests {
             KivoConfig::load_with_environment(None, variables.clone()).unwrap(),
             expected
         );
+        let derived = KivoConfig::load_with_environment(
+            None,
+            env(&[
+                ("KIVODB_S3__BUCKET", "test-bucket"),
+                ("KIVODB_THREADS__TOTAL", "12"),
+            ]),
+        )
+        .unwrap();
+        let workers = derived.threads.groups().unwrap().read;
+        assert_eq!(derived.query.cache.disk_io_threads, None);
+        assert_eq!(derived.query.cache.disk_io_threads(workers), workers);
         let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/kivodb.toml");
         assert_eq!(
             KivoConfig::load_with_environment(Some(&example), variables).unwrap(),
@@ -790,11 +812,29 @@ mod tests {
             [checkpoint]
             interval = "30s"
             workers = 2
+            [query.cache]
+            disk_io_threads = 8
         "#,
         )
         .unwrap();
         let file = KivoConfig::load_with_environment(Some(&path), env(&[])).unwrap();
         assert_eq!(file.threads.total, 12);
+        assert_eq!(file.query.cache.disk_io_threads, Some(8));
+        assert_eq!(
+            file.query
+                .cache
+                .disk_io_threads(file.threads.groups().unwrap().read),
+            8
+        );
+        let environment_only = KivoConfig::load_with_environment(
+            None,
+            env(&[
+                ("KIVODB_S3__BUCKET", "test"),
+                ("KIVODB_QUERY__CACHE__DISK_IO_THREADS", "8"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(environment_only.query.cache.disk_io_threads, Some(8));
         assert_eq!(file.threads.read_ratio, 0.5);
         assert_eq!(file.s3.bucket, "file-bucket");
         assert_eq!(file.checkpoint.interval, Duration::from_secs(30));
@@ -807,6 +847,7 @@ mod tests {
                 ("KIVODB_CHECKPOINT__INTERVAL", "2m"),
                 ("KIVODB_WRITE__MAX_RPS", "23"),
                 ("KIVODB_THREADS__TOTAL", "8"),
+                ("KIVODB_QUERY__CACHE__DISK_IO_THREADS", "3"),
                 ("KIVODB_THREADS__READ_RATIO", "0.75"),
                 ("KIVODB_DYNAMIC__MAX_NODES", "4096"),
                 ("KIVODB_COMPACTION__MIN_READ_GAIN", "0.125"),
@@ -817,6 +858,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(merged.threads.total, 8);
+        assert_eq!(merged.query.cache.disk_io_threads, Some(3));
         assert_eq!(merged.threads.read_ratio, 0.75);
         assert_eq!(merged.s3.bucket, "env-bucket");
         assert!(merged.s3.endpoint.is_empty());
@@ -836,6 +878,28 @@ mod tests {
 
     #[test]
     fn basic_validation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cache.toml");
+        for value in ["0", "-1", "invalid"] {
+            let error = KivoConfig::load_with_environment(
+                None,
+                env(&[
+                    ("KIVODB_S3__BUCKET", "test"),
+                    ("KIVODB_QUERY__CACHE__DISK_IO_THREADS", value),
+                ]),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("disk_io_threads"), "{error}");
+        }
+        for value in ["0", "-1", "\"invalid\"", "1.5", "true"] {
+            std::fs::write(
+                &path,
+                format!("[s3]\nbucket = \"test\"\n[query.cache]\ndisk_io_threads = {value}\n"),
+            )
+            .unwrap();
+            let error = KivoConfig::load_with_environment(Some(&path), env(&[])).unwrap_err();
+            assert!(error.to_string().contains("disk_io_threads"), "{error}");
+        }
         assert!(
             KivoConfig::load_with_environment(None, env(&[]))
                 .unwrap_err()

@@ -1,5 +1,6 @@
 //! Structural execution observations. No wall-clock assertions.
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Mutex, mpsc};
 use std::thread::{self, ThreadId};
 
@@ -7,6 +8,7 @@ use tokio::sync::oneshot;
 
 #[derive(Default)]
 pub(crate) struct Probe {
+    pub read_threads: AtomicUsize,
     pub names: Mutex<BTreeMap<&'static str, String>>,
     pub threads: Mutex<BTreeMap<&'static str, ThreadId>>,
     pub compaction: Mutex<Option<Hold>>,

@@ -62,6 +62,7 @@ async fn injected(
     snapshot: QuerySnapshot,
     source: Arc<dyn RangeSource>,
 ) -> BatchStream {
+    super::cache_tests::clear(service).await;
     let mut context = service.context(
         &tests::registration(),
         &Arc::new(snapshot),

@@ -119,18 +119,33 @@ impl BaseScan {
         let footer = file
             .footer
             .get_or_try_init(|| async {
-                let mut options = self.session.open_options().with_file_size(object.length());
-                if let Some(footer) = self.cache.footer(object) {
-                    options = options.with_footer(footer);
-                }
-                let opened = options
+                let footer = self
+                    .cache
+                    .open_footer(object, || async {
+                        let opened = self
+                            .session
+                            .open_options()
+                            .with_file_size(object.length())
+                            .open_read(FileReader::new(object.clone(), self.reads.clone()))
+                            .await
+                            .map_err(from_vortex)?;
+                        segment_checksum::checksums(&opened).map_err(|error| {
+                            failure::corrupt(format!("data object {}: {error}", object.key()))
+                        })?;
+                        Ok(opened.footer().clone())
+                    })
+                    .await?;
+                let opened = self
+                    .session
+                    .open_options()
+                    .with_file_size(object.length())
+                    .with_footer(footer)
                     .open_read(FileReader::new(object.clone(), self.reads.clone()))
                     .await
                     .map_err(from_vortex)?;
                 let checksums = segment_checksum::checksums(&opened).map_err(|error| {
                     failure::corrupt(format!("data object {}: {error}", object.key()))
                 })?;
-                self.cache.put_footer(object, opened.footer().clone());
                 self.reads.registration.metrics().scan_file();
                 Ok::<_, EngineError>(Arc::new(FileFooter {
                     footer: opened.footer().clone(),

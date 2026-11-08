@@ -2,6 +2,7 @@
 //!
 //! The memory values are logical DataFusion accounting bounds, not process
 //! RSS limits.
+use std::path::{Component, Path};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,55 @@ pub struct QueryConfig {
     /// Minimum operator memory that every admitted query reserves before planning.
     pub operator_min_bytes: u64,
     pub read_retry: ReadRetryConfig,
+    /// Instance cache capacity and local disk I/O bounds.
+    pub cache: CacheConfig,
+}
+
+/// Fixed capacities of the instance read cache. Cache data is disposable.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CacheConfig {
+    /// Byte-weighted memory capacity, separate from query reservations.
+    pub memory_bytes: u64,
+    /// Maximum local disk cache capacity in bytes.
+    pub disk_bytes: u64,
+    /// Relative directory under the database's local WAL directory.
+    pub disk_dir: String,
+    /// Read-runtime blocking threads. Omission uses its async worker count.
+    pub disk_io_threads: Option<usize>,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            memory_bytes: 268_435_456,
+            disk_bytes: 8_589_934_592,
+            disk_dir: "query-cache".into(),
+            disk_io_threads: None,
+        }
+    }
+}
+
+impl CacheConfig {
+    /// Effective blocking pool bound for a read runtime with `read_threads` workers.
+    pub fn disk_io_threads(&self, read_threads: usize) -> usize {
+        self.disk_io_threads.unwrap_or(read_threads)
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.memory_bytes == 0
+            || usize::try_from(self.memory_bytes).is_err()
+            || usize::try_from(self.disk_bytes).is_err()
+            || self.disk_io_threads == Some(0)
+            || self.disk_dir.is_empty()
+            || Path::new(&self.disk_dir)
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            return Err(ConfigError::Message("query.cache requires positive memory and disk_io_threads, representable capacities, and a relative disk_dir without parent components".into()));
+        }
+        Ok(())
+    }
 }
 
 /// Bounds of one cache-miss object read (HLD E3). Each attempt also has the
@@ -84,6 +134,7 @@ impl Default for QueryConfig {
             max_query_memory_bytes: 512 << 20,
             operator_min_bytes: 16 << 20,
             read_retry: ReadRetryConfig::default(),
+            cache: CacheConfig::default(),
         }
     }
 }
@@ -101,7 +152,8 @@ impl QueryConfig {
                     .into(),
             ));
         }
-        self.read_retry.validate()
+        self.read_retry.validate()?;
+        self.cache.validate()
     }
 }
 

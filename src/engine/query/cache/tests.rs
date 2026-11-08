@@ -1,0 +1,685 @@
+//! Cache boundaries use real foyer tiers and deterministic query ownership.
+use std::io::Cursor;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use arrow_array::RecordBatch;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
+use foyer::Code;
+use futures_util::{FutureExt, poll};
+use tokio::runtime::Handle;
+use tokio::sync::Semaphore;
+use vortex::buffer::{Alignment, ByteBuffer};
+use vortex::file::SegmentSpec;
+use vortex::io::VortexReadAt;
+use vortex::layout::segments::{SegmentFuture, SegmentId, SegmentSource};
+
+use super::store::{CacheValue, StoreKey};
+use super::{CacheKey, FileSegments, ReadCache};
+use crate::common::config::{KivoConfig, ReadRetryConfig};
+use crate::domain::error::EngineError;
+use crate::domain::failure;
+use crate::object_store::{
+    MetadataObjects, ObjectBytes, ObjectError, ObjectKey, RetryQuota, WriteCondition,
+};
+use crate::query::objects::{FileReader, QueryReads, ReadRetry};
+use crate::query::snapshot::QuerySnapshot;
+use crate::query::{QueryService, base_tests, error, tests};
+use crate::storage::analytics::read::ObjectRangeSource;
+use crate::storage::analytics::{FileState, ObjectKind, ObjectRef};
+use crate::write::publication_tests::Memory;
+
+fn object(bytes: &[u8]) -> Arc<ObjectRef> {
+    Arc::new(
+        ObjectRef::new(
+            "rust-analytics-1/checkpoint/cache/data-0".into(),
+            "v1".into(),
+            bytes.len() as u64,
+            crate::object_store::digest(bytes),
+            ObjectKind::Data,
+        )
+        .unwrap(),
+    )
+}
+
+#[test]
+fn store_key_round_trip_uses_content_not_location() {
+    let first = object(&[1, 2, 3]);
+    let second = ObjectRef::new(
+        "rust-analytics-1/checkpoint/other/data-0".into(),
+        "v2".into(),
+        first.length(),
+        *first.digest(),
+        ObjectKind::Data,
+    )
+    .unwrap();
+    let key = StoreKey::new(&first, 1, 7);
+    assert_eq!(key, StoreKey::new(&second, 1, 7));
+    assert_ne!(key, StoreKey::new(&second, 1, 8));
+    assert_ne!(key, StoreKey::new(&second, 3, 7));
+    let mut bytes = Vec::new();
+    key.encode(&mut bytes).unwrap();
+    assert_eq!(bytes.len(), 45);
+    assert_eq!(key, StoreKey::decode(&mut Cursor::new(bytes)).unwrap());
+}
+
+pub(crate) async fn clear(service: &QueryService) {
+    service.registry.drained().await;
+    service.cache.store.clear().await;
+}
+
+pub(crate) async fn corrupt_disk_object(
+    service: &QueryService,
+    object: &ObjectRef,
+    memory: &Memory,
+) {
+    let key = CacheKey::Object { object }.stored();
+    let value = memory.objects.lock().unwrap()[&ObjectKey::new(object.key()).unwrap()]
+        .bytes
+        .as_slice()
+        .to_vec();
+    service.cache.store.corrupt_disk_entry(key, value).await;
+}
+
+pub(crate) fn inject_backend_error(service: &QueryService, object: &ObjectRef) {
+    service
+        .cache
+        .store
+        .inject_error(CacheKey::Object { object }.stored());
+}
+
+pub(crate) fn remove_object(service: &QueryService, object: &ObjectRef) {
+    service
+        .cache
+        .store
+        .remove(&CacheKey::Object { object }.stored());
+}
+
+pub(crate) async fn contains_object(service: &QueryService, object: &ObjectRef) -> bool {
+    let key = CacheKey::Object { object }.stored();
+    service.cache.store.memory(&key).is_some() || service.cache.store.disk(&key).await.is_some()
+}
+
+pub(crate) fn usage(service: &QueryService) -> usize {
+    service.cache.store.usage()
+}
+
+struct Hold {
+    entered: Semaphore,
+    release: Semaphore,
+}
+
+impl Hold {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entered: Semaphore::new(0),
+            release: Semaphore::new(0),
+        })
+    }
+}
+
+struct HeldSegment {
+    object: Arc<ObjectRef>,
+    reads: QueryReads,
+    hold: Option<Arc<Hold>>,
+}
+
+impl SegmentSource for HeldSegment {
+    fn request(&self, _: SegmentId) -> SegmentFuture {
+        let object = self.object.clone();
+        let reads = self.reads.clone();
+        let hold = self.hold.clone();
+        async move {
+            let buffer = FileReader::new(object.clone(), reads)
+                .read_at(0, object.length() as usize, Alignment::none())
+                .await?;
+            if let Some(hold) = hold {
+                hold.entered.add_permits(1);
+                hold.release.acquire().await.unwrap().forget();
+            }
+            Ok(buffer)
+        }
+        .boxed()
+    }
+}
+
+struct SegmentFixture {
+    cache: Arc<ReadCache>,
+    memory: Arc<Memory>,
+    object: Arc<ObjectRef>,
+    model: Vec<u8>,
+}
+
+async fn segment_fixture() -> SegmentFixture {
+    let model: Vec<u8> = (0..128).map(|v| v ^ 13).collect();
+    let memory = Arc::new(Memory::default());
+    let pin = memory
+        .put(
+            ObjectKey::new("rust-analytics-1/checkpoint/cache/data-0").unwrap(),
+            ObjectBytes::new(model.clone(), model.len()).unwrap(),
+            WriteCondition::IfAbsent,
+        )
+        .await
+        .unwrap();
+    let object = Arc::new(
+        ObjectRef::new(
+            pin.key.as_str().into(),
+            pin.version.0,
+            pin.length,
+            pin.sha256,
+            ObjectKind::Data,
+        )
+        .unwrap(),
+    );
+    let mut config = KivoConfig::default();
+    config.query.cache.disk_bytes = 0;
+    let cache = Arc::new(ReadCache::new(&config, Handle::current()));
+    cache.open().await.unwrap();
+    cache.ready().await;
+    SegmentFixture {
+        cache,
+        memory,
+        object,
+        model,
+    }
+}
+
+fn segment_reader(
+    cache: &Arc<ReadCache>,
+    memory: &Arc<Memory>,
+    object: &Arc<ObjectRef>,
+    model: &[u8],
+    hold: Option<Arc<Hold>>,
+) -> FileSegments {
+    let reads = QueryReads {
+        source: Arc::new(ObjectRangeSource::new(memory.clone())),
+        retry: Arc::new(ReadRetry::new(
+            ReadRetryConfig::default(),
+            Arc::new(RetryQuota::default()),
+        )),
+        registration: tests::registration(),
+        concurrency: 1,
+    };
+    let pool: Arc<dyn MemoryPool> = reads.registration.memory().clone();
+    FileSegments::new(
+        cache.file(object.clone()),
+        Arc::new(HeldSegment {
+            object: object.clone(),
+            reads: reads.clone(),
+            hold,
+        }),
+        FileReader::new(object.clone(), reads.clone()),
+        vec![SegmentSpec {
+            offset: 0,
+            length: model.len() as u32,
+            alignment: Alignment::none(),
+        }]
+        .into(),
+        vec![crc32c::crc32c(model)].into(),
+        Arc::new(MemoryConsumer::new("cache test").register(&pool)),
+        reads.registration,
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn c3_two_queries_share_one_origin_segment() {
+    let SegmentFixture {
+        cache,
+        memory,
+        object,
+        model,
+    } = segment_fixture().await;
+    let hold = Hold::new();
+    let leader = segment_reader(&cache, &memory, &object, &model, Some(hold.clone()));
+    let waiter = segment_reader(&cache, &memory, &object, &model, None);
+    let mut first = leader.request(0.into());
+    tokio::select! {
+        result = &mut first => panic!("leader completed before release: {result:?}"),
+        entered = hold.entered.acquire() => entered.unwrap().forget(),
+    }
+    let mut second = waiter.request(0.into());
+    tokio::select! {
+        result = &mut second => panic!("waiter did not join flight: {result:?}"),
+        _ = cache.flights.waiter_entered.notified() => {},
+    }
+    assert_eq!(memory.ranges.lock().unwrap().requests.len(), 1);
+    hold.release.add_permits(1);
+    assert_eq!(
+        first.await.unwrap().as_host_opt().unwrap().as_slice(),
+        model
+    );
+    assert_eq!(
+        second.await.unwrap().as_host_opt().unwrap().as_slice(),
+        model
+    );
+    assert_eq!(memory.ranges.lock().unwrap().requests.len(), 1);
+    cache.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn c4_cancelled_leader_hands_off_to_live_waiter() {
+    let SegmentFixture {
+        cache,
+        memory,
+        object,
+        model,
+    } = segment_fixture().await;
+    let hold = Hold::new();
+    let leader = segment_reader(&cache, &memory, &object, &model, Some(hold.clone()));
+    let waiter = segment_reader(&cache, &memory, &object, &model, None);
+    let mut first = leader.request(0.into());
+    tokio::select! {
+        result = &mut first => panic!("leader completed before release: {result:?}"),
+        entered = hold.entered.acquire() => entered.unwrap().forget(),
+    }
+    let mut second = waiter.request(0.into());
+    tokio::select! {
+        result = &mut second => panic!("waiter did not join flight: {result:?}"),
+        _ = cache.flights.waiter_entered.notified() => {},
+    }
+    leader.registration.cancel();
+    assert!(matches!(
+        error::from_vortex(first.await.unwrap_err()),
+        EngineError::Cancelled
+    ));
+    assert_eq!(
+        second.await.unwrap().as_host_opt().unwrap().as_slice(),
+        model
+    );
+    assert_eq!(memory.ranges.lock().unwrap().requests.len(), 2);
+    assert!(!waiter.registration.is_cancelled());
+    cache.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn whole_object_other_errors_are_not_evicted_or_retried() {
+    let SegmentFixture {
+        cache,
+        object,
+        model,
+        ..
+    } = segment_fixture().await;
+    let key = CacheKey::Object { object: &object }.stored();
+    cache
+        .store
+        .admit(key, CacheValue::Bytes(ByteBuffer::from(model.clone())));
+    let calls = AtomicUsize::new(0);
+    let outcome = cache
+        .object(
+            &object,
+            || async {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(ByteBuffer::from(model.clone()))
+            },
+            |_| {
+                Err::<(), _>(EngineError::ResourceExhausted {
+                    resource: "test decoder",
+                })
+            },
+        )
+        .await;
+    assert!(matches!(
+        outcome,
+        Err(EngineError::ResourceExhausted {
+            resource: "test decoder"
+        })
+    ));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert!(cache.store.memory(&key).is_some());
+    cache.store.remove(&key);
+    let _ = cache
+        .object(
+            &object,
+            || async {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(ByteBuffer::from(model.clone()))
+            },
+            |_| {
+                Err::<(), _>(EngineError::ResourceExhausted {
+                    resource: "test decoder",
+                })
+            },
+        )
+        .await;
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(cache.store.memory(&key).is_none());
+    cache.close().await;
+}
+
+#[tokio::test]
+async fn c5_capacity_measures_retained_bytes_not_entry_count() {
+    let mut config = KivoConfig::default();
+    config.query.cache.memory_bytes = 4096;
+    config.query.cache.disk_bytes = 0;
+    let cache = ReadCache::new(&config, Handle::current());
+    cache.open().await.unwrap();
+    cache.ready().await;
+    let mut keys = Vec::new();
+    for number in 0..4096u32 {
+        let bytes: Vec<_> = (0..32)
+            .map(|offset| (number.wrapping_add(offset) % 251) as u8)
+            .collect();
+        let object = object(&bytes);
+        let key = StoreKey::new(&object, 1, number);
+        cache
+            .store
+            .admit(key, CacheValue::Bytes(ByteBuffer::from(bytes)));
+        keys.push(key);
+    }
+    let retained: usize = keys
+        .iter()
+        .filter_map(|key| cache.store.memory(key))
+        .map(|value| value.weight())
+        .sum();
+    assert!(retained > 0);
+    assert!(
+        retained <= config.query.cache.memory_bytes as usize,
+        "retained={retained}"
+    );
+    assert_eq!(retained, cache.store.usage());
+    cache.close().await;
+}
+
+#[tokio::test]
+async fn disk_bytes_round_trip_and_format_error_propagates() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = KivoConfig::default();
+    config.wal.dir = dir.path().to_str().unwrap().into();
+    config.query.cache.memory_bytes = 1 << 20;
+    config.query.cache.disk_bytes = 256 << 20;
+    let cache = ReadCache::new(&config, Handle::current());
+    cache.open().await.unwrap();
+    cache.ready().await;
+    let model: Vec<_> = (0..2048).map(|n| (n % 251) as u8).collect();
+    let object = object(&model);
+    let calls = AtomicUsize::new(0);
+    let fetch = || async {
+        calls.fetch_add(1, Ordering::Relaxed);
+        Ok(ByteBuffer::from(model.clone()))
+    };
+    let decode = |bytes: &ByteBuffer| {
+        if bytes.as_slice() == model {
+            Ok(bytes.clone())
+        } else {
+            Err(failure::corrupt("test bytes"))
+        }
+    };
+    cache.object(&object, fetch, decode).await.unwrap();
+    assert!(cache.store.flush_bytes().await > 0);
+    let key = CacheKey::Object { object: &object }.stored();
+    assert!(cache.store.memory(&key).is_none());
+    assert_eq!(
+        cache
+            .object(&object, fetch, decode)
+            .await
+            .unwrap()
+            .as_slice(),
+        model
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(cache.sample().hit_bytes[1], model.len() as u64);
+    let mut corrupt = model.clone();
+    corrupt[0] ^= 1;
+    cache
+        .store
+        .admit(key, CacheValue::Bytes(ByteBuffer::from(corrupt)));
+    cache.store.flush_bytes().await;
+    assert!(cache.store.memory(&key).is_none());
+    assert!(matches!(
+        cache.object(&object, fetch, decode).await,
+        Err(EngineError::Corruption { .. })
+    ));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(cache.store.disk(&key).await.is_some());
+    cache.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiter_cancellation_does_not_cancel_origin_owner() {
+    let SegmentFixture {
+        cache,
+        memory,
+        object,
+        model,
+    } = segment_fixture().await;
+    let hold = Hold::new();
+    let leader = segment_reader(&cache, &memory, &object, &model, Some(hold.clone()));
+    let waiter = segment_reader(&cache, &memory, &object, &model, None);
+    let mut first = leader.request(0.into());
+    tokio::select! {
+        result = &mut first => panic!("leader completed before release: {result:?}"),
+        entered = hold.entered.acquire() => entered.unwrap().forget(),
+    }
+    let mut second = waiter.request(0.into());
+    tokio::select! {
+        result = &mut second => panic!("waiter did not join flight: {result:?}"),
+        _ = cache.flights.waiter_entered.notified() => {},
+    }
+    waiter.registration.cancel();
+    assert!(matches!(
+        error::from_vortex(second.await.unwrap_err()),
+        EngineError::Cancelled
+    ));
+    hold.release.add_permits(1);
+    assert_eq!(
+        first.await.unwrap().as_host_opt().unwrap().as_slice(),
+        model
+    );
+    assert_eq!(memory.ranges.lock().unwrap().requests.len(), 1);
+    cache.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn non_cancelled_origin_error_is_shared_without_new_read() {
+    let flights = super::flight::Flights::default();
+    let object = object(&[1]);
+    let key = CacheKey::Object { object: &object }.stored();
+    let hold = Semaphore::new(0);
+    let calls = AtomicUsize::new(0);
+    let mut first = Box::pin(flights.read(key, || async {
+        calls.fetch_add(1, Ordering::Relaxed);
+        hold.acquire().await.unwrap().forget();
+        Err(EngineError::Object(ObjectError::PreconditionFailed))
+    }));
+    assert!(poll!(&mut first).is_pending());
+    let mut second = Box::pin(flights.read(key, || async {
+        calls.fetch_add(1, Ordering::Relaxed);
+        Ok(ByteBuffer::from(vec![1]))
+    }));
+    assert!(poll!(&mut second).is_pending());
+    hold.add_permits(1);
+    for result in [first.await, second.await] {
+        assert!(matches!(
+            result,
+            Err(EngineError::Object(ObjectError::PreconditionFailed))
+        ));
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+pub(crate) async fn shared_footer(service: &QueryService, memory: Arc<Memory>, file: &FileState) {
+    use vortex::file::OpenOptionsSessionExt;
+    use vortex::io::runtime::tokio::TokioRuntime;
+
+    use crate::storage::segment_checksum;
+
+    let cache = &service.cache;
+    cache.ready().await;
+    let object = file.data().data();
+    let session = segment_checksum::vortex_session(TokioRuntime::current());
+    let reads = QueryReads {
+        source: Arc::new(ObjectRangeSource::new(memory.clone())),
+        retry: Arc::new(ReadRetry::new(
+            ReadRetryConfig::default(),
+            Arc::new(RetryQuota::default()),
+        )),
+        registration: tests::registration(),
+        concurrency: 1,
+    };
+    let other = QueryReads {
+        registration: tests::registration(),
+        ..reads.clone()
+    };
+    let hold = Hold::new();
+    let fetch = |reads| {
+        let session = session.clone();
+        async move {
+            let opened = session
+                .open_options()
+                .with_file_size(object.length())
+                .open_read(FileReader::new(object.clone(), reads))
+                .await
+                .map_err(error::from_vortex)?;
+            segment_checksum::checksums(&opened).map_err(error::from_vortex)?;
+            Ok(opened.footer().clone())
+        }
+    };
+    let mut first = Box::pin(cache.open_footer(object, || async {
+        let footer = fetch(reads).await?;
+        hold.entered.add_permits(1);
+        hold.release.acquire().await.unwrap().forget();
+        Ok(footer)
+    }));
+    tokio::select! {
+        result = &mut first => panic!("footer owner completed before release: {result:?}"),
+        entered = hold.entered.acquire() => entered.unwrap().forget(),
+    }
+    let before = memory.ranges.lock().unwrap().requests.len();
+    assert!(before > 0);
+    let mut second = Box::pin(cache.open_footer(object, || fetch(other)));
+    tokio::select! {
+        result = &mut second => panic!("footer waiter did not join: {result:?}"),
+        _ = cache.footer_flights.waiter_entered.notified() => {},
+    }
+    hold.release.add_permits(1);
+    let first = first.await.unwrap();
+    let second = second.await.unwrap();
+    assert!(Arc::ptr_eq(first.segment_map(), second.segment_map()));
+    assert_eq!(memory.ranges.lock().unwrap().requests.len(), before);
+}
+
+/// Wait until disk-tier recovery has published the cache tiers.
+pub(crate) async fn ready(service: &QueryService) {
+    service.cache.ready().await;
+}
+
+fn whole(bytes: &ByteBuffer) -> Result<Vec<u8>, EngineError> {
+    Ok(bytes.as_slice().to_vec())
+}
+
+// Recovery runs in the background: lookups miss and admissions are skipped
+// until it publishes the tiers. The paused clock turns a wait into a timeout.
+#[tokio::test(start_paused = true)]
+async fn lookups_do_not_wait_for_cache_recovery() {
+    let mut config = KivoConfig::default();
+    config.query.cache.disk_bytes = 0;
+    let cache = ReadCache::new(&config, Handle::current());
+    let gate = cache.store.hold_recovery();
+    cache.open().await.unwrap();
+    let model = vec![7u8; 64];
+    let object = object(&model);
+    let calls = AtomicUsize::new(0);
+    let fetch = || async {
+        calls.fetch_add(1, Ordering::Relaxed);
+        Ok(ByteBuffer::from(model.clone()))
+    };
+    for _ in 0..2 {
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            cache.object(&object, fetch, whole),
+        )
+        .await
+        .expect("a lookup must not wait for recovery")
+        .unwrap();
+        assert_eq!(read, model);
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(cache.sample().hit_bytes, [0, 0]);
+    gate.add_permits(1);
+    cache.ready().await;
+    for _ in 0..2 {
+        assert_eq!(cache.object(&object, fetch, whole).await.unwrap(), model);
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    assert_eq!(cache.sample().hit_bytes[0], model.len() as u64);
+    cache.close().await;
+}
+
+#[tokio::test]
+async fn close_joins_cache_recovery() {
+    let mut config = KivoConfig::default();
+    config.query.cache.disk_bytes = 0;
+    let cache = ReadCache::new(&config, Handle::current());
+    let gate = cache.store.hold_recovery();
+    cache.open().await.unwrap();
+    let close = cache.close();
+    tokio::pin!(close);
+    assert!(poll!(close.as_mut()).is_pending());
+    gate.add_permits(1);
+    close.await;
+    cache.ready().await;
+}
+
+pub(crate) async fn flush_bytes(service: &QueryService) -> usize {
+    service.registry.drained().await;
+    service.cache.store.flush_bytes().await
+}
+
+/// Observe every admission, including a corrupt first attempt that a later one could overwrite.
+pub(crate) async fn checked_segment_admissions(
+    service: &QueryService,
+    snapshot: QuerySnapshot,
+    memory: Arc<Memory>,
+    file: &FileState,
+) -> Vec<RecordBatch> {
+    use vortex::file::OpenOptionsSessionExt;
+    use vortex::io::runtime::tokio::TokioRuntime;
+
+    use crate::storage::segment_checksum;
+    let receiver = service.cache.store.observe_admissions();
+    let batches = base_tests::e7(service, snapshot, memory.clone(), 1)
+        .await
+        .unwrap();
+    let object = file.data().data();
+    let bytes = memory.objects.lock().unwrap()[&ObjectKey::new(object.key()).unwrap()]
+        .bytes
+        .as_slice()
+        .to_vec();
+    let session = segment_checksum::vortex_session(TokioRuntime::current());
+    let opened = session
+        .open_options()
+        .open_buffer(ByteBuffer::from(bytes.clone()))
+        .unwrap();
+    let admitted: Vec<_> = receiver.try_iter().collect();
+    assert!(!admitted.is_empty());
+    for admission in admitted {
+        let spec = opened
+            .footer()
+            .segment_map()
+            .iter()
+            .enumerate()
+            .find_map(|(id, spec)| {
+                (CacheKey::Segment {
+                    object,
+                    segment: SegmentId::from(id as u32),
+                }
+                .stored()
+                    == admission.key)
+                    .then_some(spec)
+            })
+            .expect("admitted key must be a segment of the data object");
+        let expected =
+            &bytes[spec.offset as usize..(spec.offset + u64::from(spec.length)) as usize];
+        assert_eq!(
+            admission.bytes.as_slice(),
+            expected,
+            "unverified bytes entered cache"
+        );
+        let Some(CacheValue::Bytes(cached)) = service.cache.store.memory(&admission.key) else {
+            panic!("validated segment missing");
+        };
+        assert_eq!(cached.as_slice(), expected);
+    }
+    service.cache.store.stop_observing();
+    batches
+}

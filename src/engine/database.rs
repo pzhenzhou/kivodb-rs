@@ -8,6 +8,7 @@ use crate::catalog::{Catalog, CatalogCloseReport, CatalogError, MetadataObjects,
 use crate::common::config::{KivoConfig, SchemaLimits};
 use crate::common::identity::LogIdentity;
 use crate::lifecycle::EngineLifecycle;
+pub use crate::query::CacheSample;
 use crate::query::{QueryId, QueryInfo};
 use crate::runtime::{Executors, RuntimeObjects, RuntimeSet};
 use crate::storage::analytics::file_write::DataObjects;
@@ -60,6 +61,12 @@ impl<O: MetadataObjects> Clone for Database<O> {
     }
 }
 impl<O: MetadataObjects> Database<O> {
+    /// Return cumulative memory and disk cache byte counters for this database.
+    /// These counters include all tables and do not reset when a query ends.
+    pub fn cache_sample(&self) -> CacheSample {
+        self.inner.lifecycle.queries().cache_sample()
+    }
+
     /// Clients for injected analytics readers and writers. Reuse these across tables.
     pub fn object_clients(&self) -> &RuntimeObjects<O> {
         &self.inner.objects
@@ -245,6 +252,11 @@ impl<O: MetadataObjects> Database<O> {
         );
         let mut gc = None;
         let result = async {
+            lifecycle
+                .queries()
+                .open_cache()
+                .await
+                .map_err(|error| CatalogError::LocalStorage(Arc::new(error)))?;
             if startup == Startup::Initialize {
                 crate::startup_format::initialize(
                     objects.write.as_ref(),
@@ -313,6 +325,8 @@ impl<O: MetadataObjects> Database<O> {
                 })
             }
             Err(error) => {
+                // Join cache recovery before the runtimes can close.
+                lifecycle.queries().drained().await;
                 let close = lifecycle.close().await;
                 objects.write.close().await;
                 close?;

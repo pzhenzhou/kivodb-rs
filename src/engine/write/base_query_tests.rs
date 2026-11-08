@@ -26,10 +26,15 @@ struct Fixture {
     table: WriteTable,
     memory: Arc<Memory>,
     model: BTreeMap<i64, (i64, String)>,
+    config: crate::common::config::KivoConfig,
 }
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_cache(268_435_456, 0).await
+    }
+
+    async fn with_cache(memory_bytes: u64, disk_bytes: u64) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut config = configured(&dir);
         config.checkpoint.rows_per_file = 80_000;
@@ -48,8 +53,10 @@ impl Fixture {
         config.dynamic.max_output_bytes = 64 << 20;
         // A tiny per-request limit can reach scan reservations after admission.
         config.query.operator_min_bytes = 1;
+        config.query.cache.memory_bytes = memory_bytes;
+        config.query.cache.disk_bytes = disk_bytes;
         let memory = Arc::new(Memory::default());
-        let db = Database::initialize(memory.clone(), config, "base-query".into())
+        let db = Database::initialize(memory.clone(), config.clone(), "base-query".into())
             .await
             .unwrap();
         let spec: TableSpec = serde_json::from_value(serde_json::json!({
@@ -69,12 +76,15 @@ impl Fixture {
             .await
             .unwrap();
         let table = db.writer(&created.identity).unwrap();
+        // Hit and read counts below assume a recovered cache.
+        crate::query::cache_tests::ready(&table.inner.service.queries).await;
         Self {
             _dir: dir,
             db,
             table,
             memory,
             model: BTreeMap::new(),
+            config,
         }
     }
 
@@ -387,6 +397,7 @@ async fn b2_6_projection_reads_fewer_bytes_without_internal_columns() {
         .map(|r| r.range.end - r.range.start)
         .sum();
     fixture.reset_reads();
+    crate::query::cache_tests::clear(&fixture.table.inner.service.queries).await;
     let batches = fixture.read("SELECT id FROM base_model").await;
     let mut actual = Vec::new();
     for batch in batches {
@@ -441,6 +452,7 @@ async fn b2_7_scan_failures_resources_and_metrics() {
         Err(EngineError::ResourceExhausted { .. })
     ));
     drop(cursor);
+    crate::query::cache_tests::clear(&fixture.table.inner.service.queries).await;
     fixture.reset_reads();
     let before = fixture.table.read_sample();
     fixture.check(&fixture.read("SELECT * FROM base_model").await);
@@ -470,3 +482,6 @@ async fn b2_7_scan_failures_resources_and_metrics() {
     close.await.unwrap();
     assert!(registry.list().unwrap().is_empty());
 }
+
+#[path = "cache_query_tests.rs"]
+mod cache_tests;

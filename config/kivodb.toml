@@ -175,6 +175,13 @@ max_query_memory_bytes = 536870912
 # Reserved by every admitted query before planning.
 operator_min_bytes = 16777216
 
+[query.cache]
+memory_bytes = 268435456
+disk_bytes = 8589934592
+# Relative to the database's local WAL directory.
+disk_dir = "query-cache"
+# Omitted disk_io_threads uses the derived threads.read worker count.
+
 [query.read_retry]
 # One cache-miss object read: attempts include the first one; `total` includes
 # backoff. Backoff is full jitter under a ceiling that doubles from

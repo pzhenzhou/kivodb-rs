@@ -36,6 +36,8 @@ use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 
 use self::cache::ReadCache;
+#[cfg(test)]
+pub(crate) use self::cache::tests as cache_tests;
 use self::cursor::Message;
 pub use self::cursor::QueryCursor;
 pub(crate) use self::cursor::RESULT_QUEUE;
@@ -47,7 +49,7 @@ use self::registry::{Registering, Registration, Registry};
 use self::request::QueryLimits;
 pub use self::request::{QueryRequest, Visibility};
 pub(crate) use self::sample::QueryMetrics;
-pub use self::sample::{QueryErrorCounts, ReadSample};
+pub use self::sample::{CacheSample, QueryErrorCounts, ReadSample};
 use self::scan::ScanContext;
 pub(crate) use self::snapshot::{Increment, QuerySnapshot};
 use self::source::BaseScan;
@@ -112,7 +114,7 @@ impl QueryService {
                 config.query.read_retry.clone(),
                 objects.retry_quota,
             )),
-            cache: Arc::default(),
+            cache: Arc::new(ReadCache::new(config, executors.read.clone())),
             #[cfg(test)]
             probe: executors.probe.clone(),
             #[cfg(test)]
@@ -162,6 +164,10 @@ impl QueryService {
         }
     }
 
+    pub(crate) fn cache_sample(&self) -> CacheSample {
+        self.cache.sample()
+    }
+
     pub(crate) fn list(&self) -> Result<Vec<QueryInfo>, EngineError> {
         self.registry.list()
     }
@@ -175,9 +181,16 @@ impl QueryService {
         self.registry.seal();
     }
 
+    /// Create the read cache when the database opens (HLD 6.5). A directory
+    /// that cannot hold the disk tier fails the open.
+    pub(crate) async fn open_cache(&self) -> Result<(), EngineError> {
+        self.cache.open().await
+    }
+
     /// Wait until every registered query and result stream has ended (R8a).
     pub(crate) async fn drained(&self) {
         self.registry.drained().await;
+        self.cache.close().await;
         #[cfg(test)]
         self.probe.record("query drained");
     }
