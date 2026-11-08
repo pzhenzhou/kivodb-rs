@@ -245,6 +245,13 @@ impl DeletionSource for ObjectDeletionSource {
 }
 
 #[cfg(test)]
+#[path = "range_http_tests.rs"]
+mod range_http_tests;
+#[cfg(test)]
+#[path = "range_tests.rs"]
+mod range_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;

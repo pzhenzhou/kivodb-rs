@@ -60,7 +60,9 @@ mod resource_tests;
 mod checkpoint_tests;
 
 #[cfg(test)]
-mod publication_tests;
+mod publication_range_tests;
+#[cfg(test)]
+pub(crate) mod publication_tests;
 
 #[cfg(test)]
 mod maintenance_tests;

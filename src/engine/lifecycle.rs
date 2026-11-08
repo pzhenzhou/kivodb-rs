@@ -13,7 +13,7 @@ use crate::common::identity::LogIdentity;
 use crate::common::schema::TableDef;
 use crate::query::QueryObjects;
 use crate::runtime::{Executors, RuntimeObjects};
-use crate::storage::analytics::read::UnavailableRangeSource;
+use crate::storage::analytics::read::ObjectRangeSource;
 use crate::wal::{
     RecoveryBaseline, RecoveryReader, RevisionToken, SchemaDefinition, WalStorage, WalStore,
 };
@@ -71,9 +71,7 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
                 .map_err(|e| CatalogError::Lifecycle(e.to_string()))?,
         );
         let queries = QueryObjects {
-            // The Range adapter over `objects.read` replaces this boundary
-            // when cache-miss reads are implemented.
-            source: Arc::new(UnavailableRangeSource),
+            source: Arc::new(ObjectRangeSource::new(objects.read.clone())),
             retry_quota: objects.retry_quota.clone(),
         };
         let writers =

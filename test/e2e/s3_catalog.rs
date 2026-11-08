@@ -370,3 +370,6 @@ mod gc_snapshot;
 
 #[path = "analytics_files.rs"]
 mod analytics_files;
+
+#[path = "ranges.rs"]
+mod ranges;

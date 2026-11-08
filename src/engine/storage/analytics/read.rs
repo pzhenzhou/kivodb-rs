@@ -1,4 +1,4 @@
-//! Consumer-owned positioned input boundary. No remote reader is installed.
+//! Consumer-owned positioned input boundary and pinned object adapter.
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -6,8 +6,9 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use tokio::time::Instant;
 
-use super::{ByteRange, ObjectRef};
-use crate::object_store::ObjectError;
+use super::{ByteRange, ObjectRef, references};
+use crate::domain::error::EngineError;
+use crate::object_store::{MetadataObjects, ObjectError};
 use crate::resources::Retained;
 
 /// Cancellation stops new work. It does not revoke accepted I/O ownership.
@@ -100,7 +101,45 @@ pub trait RangeSource: Send + Sync {
     fn read(&self, request: ReadRequest) -> BoxFuture<'_, Result<ReadBytes, ReadError>>;
 }
 
-/// Explicit capability boundary until the separate read implementation lands.
+/// Positioned object reads. Retry policy and collector registration belong to
+/// the consumer; returned bytes retain the immutable identity.
+pub struct ObjectRangeSource<O: MetadataObjects> {
+    objects: Arc<O>,
+}
+
+impl<O: MetadataObjects> ObjectRangeSource<O> {
+    /// Use the database's object client for the read executor.
+    pub fn new(objects: Arc<O>) -> Self {
+        Self { objects }
+    }
+}
+
+impl<O: MetadataObjects> RangeSource for ObjectRangeSource<O> {
+    fn read(&self, request: ReadRequest) -> BoxFuture<'_, Result<ReadBytes, ReadError>> {
+        Box::pin(async move {
+            request.validate()?;
+            let pin = references::identity(&request.object).map_err(|error| match error {
+                EngineError::Object(error) => error,
+                error => ObjectError::Corruption(error.to_string()),
+            })?;
+            let limit = usize::try_from(request.range.length())
+                .map_err(|_| ObjectError::ResourceExhausted)?;
+            let bytes = self
+                .objects
+                .read_range(&pin, request.range.offset(), request.range.end(), limit)
+                .await
+                .map_err(|error| match error {
+                    ObjectError::NotFound => {
+                        ObjectError::Corruption("referenced object missing".into())
+                    }
+                    error => error,
+                })?;
+            ReadBytes::new(&request, bytes, Retained::from_arc(request.object.clone()))
+        })
+    }
+}
+
+/// Explicit capability boundary for consumers without an object adapter.
 pub struct UnavailableRangeSource;
 impl RangeSource for UnavailableRangeSource {
     fn read(&self, request: ReadRequest) -> BoxFuture<'_, Result<ReadBytes, ReadError>> {

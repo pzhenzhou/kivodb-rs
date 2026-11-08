@@ -5,10 +5,11 @@ mod sibling_tests;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use bytes::Bytes;
 use futures_util::TryStreamExt;
 use object_store_client::aws::{AmazonS3, AmazonS3Builder, S3ConditionalPut};
 use object_store_client::{
-    ClientOptions, GetOptions, ObjectStore, PutMode, RetryConfig, UpdateVersion,
+    ClientOptions, GetOptions, GetRange, ObjectStore, PutMode, RetryConfig, UpdateVersion,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
@@ -314,6 +315,79 @@ impl S3Store {
         })
     }
 
+    /// Read one nonempty half-open range of a pinned object, without retries.
+    /// The request holds the store's request and byte permits through the
+    /// response body. NotFound and PreconditionFailed retain their transport
+    /// meaning; the consumer owns referenced-object error classification.
+    pub async fn read_range(
+        &self,
+        pin: &ObjectIdentity,
+        start: u64,
+        end: u64,
+        limit: usize,
+    ) -> Result<Bytes, ObjectError> {
+        if start >= end || end > pin.length {
+            return Err(ObjectError::InvalidInput(
+                "range exceeds pinned object".into(),
+            ));
+        }
+        let length = usize::try_from(end - start).map_err(|_| ObjectError::ResourceExhausted)?;
+        if length > limit {
+            return Err(ObjectError::ResourceExhausted);
+        }
+        let lease = self.acquire(length).await?;
+        tokio::time::timeout(self.limits.timeout, async {
+            let _lease = lease;
+            let token = self.decode_token(&pin.version)?;
+            let mut options = GetOptions {
+                if_match: Some(token.etag),
+                version: token.version,
+                ..GetOptions::default()
+            };
+            if start != 0 || end != pin.length {
+                options.range = Some(GetRange::Bounded(start..end));
+            }
+            let result = self
+                .backend
+                .get_opts(&self.path(&pin.key)?, options)
+                .await
+                .map_err(|error| classify(error, false))?;
+            // The SDK has already validated a partial response's Content-Range.
+            if result.meta.size != pin.length {
+                return Err(ObjectError::Corruption(
+                    "range object length differs from pin".into(),
+                ));
+            }
+            if self.token(result.meta.e_tag.clone(), result.meta.version.clone())? != pin.version {
+                return Err(ObjectError::PreconditionFailed);
+            }
+            let mut body = Vec::new();
+            body.try_reserve_exact(length)
+                .map_err(|_| ObjectError::ResourceExhausted)?;
+            let mut stream = result.into_stream();
+            while let Some(chunk) = stream
+                .try_next()
+                .await
+                .map_err(|error| classify(error, false))?
+            {
+                if chunk.len() > length.saturating_sub(body.len()) {
+                    return Err(ObjectError::Corruption(
+                        "short or oversized range body".into(),
+                    ));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            if body.len() != length {
+                return Err(ObjectError::Corruption(
+                    "short or oversized range body".into(),
+                ));
+            }
+            Ok(body.into())
+        })
+        .await
+        .map_err(|_| ObjectError::Transient("read deadline".into()))?
+    }
+
     pub async fn read(&self, target: ReadTarget, limit: usize) -> Result<Object, ObjectError> {
         let lease = self.acquire(limit).await?;
         tokio::time::timeout(self.limits.timeout, self.read_inner(target, limit, lease))
@@ -616,6 +690,8 @@ impl S3Store {
     }
 }
 fn classify(error: object_store_client::Error, writing: bool) -> ObjectError {
+    use std::error::Error as _;
+
     use object_store_client::Error as E;
     use object_store_client::client::{HttpError, HttpErrorKind};
     let message = error.to_string();
@@ -623,6 +699,12 @@ fn classify(error: object_store_client::Error, writing: bool) -> ObjectError {
     let mut transient = false;
     while let Some(e) = cause {
         if let Some(http) = e.downcast_ref::<HttpError>() {
+            if http
+                .source()
+                .is_some_and(|source| source.downcast_ref::<RangeIgnored>().is_some())
+            {
+                return ObjectError::Unsupported("S3 endpoint ignored Range".into());
+            }
             transient = matches!(
                 http.kind(),
                 HttpErrorKind::Connect
@@ -671,6 +753,10 @@ impl object_store_client::client::HttpConnector for ClassifiedConnector {
         Ok(self.0.clone())
     }
 }
+#[derive(Debug, thiserror::Error)]
+#[error("S3 endpoint ignored Range")]
+struct RangeIgnored;
+
 #[derive(Debug)]
 struct ClassifiedHttp(object_store_client::client::HttpClient);
 impl object_store_client::client::HttpService for ClassifiedHttp {
@@ -694,7 +780,11 @@ impl object_store_client::client::HttpService for ClassifiedHttp {
     {
         Box::pin(async move {
             use object_store_client::client::{HttpError, HttpErrorKind};
+            let ranged = request.headers().contains_key("range");
             let response = self.0.execute(request).await?;
+            if ranged && response.status().is_success() && response.status().as_u16() != 206 {
+                return Err(HttpError::new(HttpErrorKind::Unknown, RangeIgnored));
+            }
             if response.status().is_server_error() || response.status().as_u16() == 429 {
                 return Err(HttpError::new(
                     HttpErrorKind::Request,

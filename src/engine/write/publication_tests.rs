@@ -1,6 +1,9 @@
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
+use bytes::Bytes;
+
+use super::publication_range_tests::{RangeRead, RangeReads};
 use super::tests::{batch, close, config, fixture, until};
 use super::*;
 use crate::api::{
@@ -42,11 +45,12 @@ impl Hooks {
     }
 }
 #[derive(Default)]
-pub(super) struct Memory {
+pub(crate) struct Memory {
     pub(super) upload_hold: Mutex<Option<Arc<UploadHold>>>,
     pub(super) delay_ms: std::sync::atomic::AtomicU64,
-    pub(super) objects: Mutex<HashMap<ObjectKey, Object>>,
+    pub(crate) objects: Mutex<HashMap<ObjectKey, Object>>,
     pub(super) reads: Mutex<Vec<ObjectKey>>,
+    pub(crate) ranges: Mutex<RangeReads>,
     pub(super) mode: std::sync::atomic::AtomicU8,
     pub(super) upload_failure: Mutex<Option<ObjectError>>,
     pub(super) attempts: Mutex<Vec<(ObjectBytes, WriteCondition)>>,
@@ -104,6 +108,56 @@ impl Memory {
     }
 }
 impl MetadataObjects for Memory {
+    async fn read_range(
+        &self,
+        pin: &ObjectIdentity,
+        start: u64,
+        end: u64,
+        limit: usize,
+    ) -> Result<Bytes, ObjectError> {
+        if start >= end || end > pin.length {
+            return Err(ObjectError::InvalidInput(
+                "range exceeds pinned object".into(),
+            ));
+        }
+        let length = usize::try_from(end - start).map_err(|_| ObjectError::ResourceExhausted)?;
+        if length > limit {
+            return Err(ObjectError::ResourceExhausted);
+        }
+        let flip = {
+            let mut reads = self.ranges.lock().unwrap();
+            reads.requests.push(RangeRead {
+                key: pin.key.clone(),
+                range: start..end,
+            });
+            let flip = reads.flip_next > 0;
+            reads.flip_next = reads.flip_next.saturating_sub(1);
+            flip
+        };
+        let object = self
+            .objects
+            .lock()
+            .unwrap()
+            .get(&pin.key)
+            .cloned()
+            .ok_or(ObjectError::NotFound)?;
+        if object.identity.version != pin.version {
+            return Err(ObjectError::PreconditionFailed);
+        }
+        if object.identity.length != pin.length || object.bytes.len() as u64 != pin.length {
+            return Err(ObjectError::Corruption(
+                "range object length differs from pin".into(),
+            ));
+        }
+        let start = usize::try_from(start).map_err(|_| ObjectError::ResourceExhausted)?;
+        let end = usize::try_from(end).map_err(|_| ObjectError::ResourceExhausted)?;
+        let mut bytes = object.bytes.as_slice()[start..end].to_vec();
+        if flip {
+            bytes[0] ^= 1;
+        }
+        Ok(bytes.into())
+    }
+
     async fn read(&self, target: ReadTarget, limit: usize) -> Result<Object, ObjectError> {
         self.reads.lock().unwrap().push(target.key().clone());
         if !target.key().as_str().ends_with("CURRENT.json")
