@@ -15,6 +15,7 @@ use super::access::{Candidates, FileProjection, PkKeys};
 use super::error::to_datafusion;
 use super::pk::PkLookupExec;
 use super::scan::{ScanContext, ScanExec, ScanTask};
+use super::source::{BASE_TASK_ROWS, FileScan};
 use super::tail;
 
 /// The table at one snapshot. Every reference to the table in one query uses
@@ -59,13 +60,26 @@ impl KivoTable {
             Candidates::select(&self.context.snapshot, predicate, &schema)
                 .map_err(to_datafusion)?
                 .into_iter()
-                .map(|file| ScanTask::Base(Arc::new(rows.file(file))))
+                .flat_map(|file| {
+                    let count = file.data().row_count();
+                    let file = Arc::new(FileScan::new(rows.file(file)));
+                    (0..count)
+                        .step_by(BASE_TASK_ROWS as usize)
+                        .map(move |start| ScanTask::Base {
+                            file: file.clone(),
+                            rows: start..(start + BASE_TASK_ROWS).min(count),
+                        })
+                })
                 .collect();
         tasks.extend(tail::groups(rows.tail()).into_iter().map(ScanTask::Tail));
         Ok(Arc::new(ScanExec::new(
             self.context.clone(),
             tasks,
-            FileProjection::new(projection.cloned()),
+            FileProjection::new(Some(
+                projection
+                    .cloned()
+                    .unwrap_or_else(|| (0..schema.fields().len()).collect()),
+            )),
             projected,
         )))
     }

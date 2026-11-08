@@ -97,3 +97,6 @@ mod analytics_checkpoint_tests;
 mod compaction_layout_tests;
 
 pub(crate) mod checkpoint_build;
+
+#[cfg(test)]
+mod base_query_tests;

@@ -7,19 +7,22 @@
 //! and the Arrow conversion. `VisibleFileSource` is the only place that sets
 //! the row selection, so projection, filter and limit cannot drop it.
 use std::future::Future;
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
+use arrow_array::{RecordBatch, RecordBatchOptions};
 use arrow_schema::SchemaRef;
 use datafusion::datasource::source::DataSource as DataFusionSource;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures_util::{StreamExt, stream};
+use tokio::sync::OnceCell;
 use vortex::array::stats::StatsSet;
 use vortex::dtype::{DType, FieldPath};
 use vortex::error::VortexResult;
-use vortex::file::OpenOptionsSessionExt;
+use vortex::file::{Footer, OpenOptionsSessionExt};
 use vortex::scan::selection::Selection;
 use vortex::scan::{DataSource, DataSourceRef, DataSourceScanRef, ScanRequest};
 use vortex::session::VortexSession;
@@ -27,10 +30,12 @@ use vortex_datafusion::v2::VortexDataSource;
 
 use super::access::FileProjection;
 use super::cache::{FileSegments, ReadCache};
-use super::error::{from_datafusion, from_vortex};
-use super::objects::{FileReader, ObjectDeletionSource, QueryReads};
+use super::conform;
+use super::error::{from_datafusion, from_vortex, to_datafusion};
+use super::objects::{FileDeletions, FileReader, QueryReads};
 use super::snapshot::{FileVisibility, Visible};
 use crate::domain::error::EngineError;
+use crate::domain::failure;
 use crate::storage::segment_checksum;
 
 /// Vortex splits that one base task advances at a time. Vortex cuts splits
@@ -45,42 +50,123 @@ pub(super) struct BaseScan {
     pub session: VortexSession,
 }
 
+/// Two Vortex splits per task (K2, K3).
+pub(super) const BASE_TASK_ROWS: u64 = 16_384;
+
+/// Shared immutable inputs of all row-range tasks of one file.
+pub(super) struct FileScan {
+    visibility: FileVisibility,
+    visible: OnceCell<Arc<VisibleSelection>>,
+    footer: OnceCell<Arc<FileFooter>>,
+}
+
+#[must_use]
+struct VisibleSelection {
+    selection: Visible,
+    _charge: MemoryReservation,
+}
+
+struct FileFooter {
+    footer: Footer,
+    checksums: Arc<[u32]>,
+}
+
+impl FileScan {
+    pub(super) fn new(visibility: FileVisibility) -> Self {
+        Self {
+            visibility,
+            visible: OnceCell::new(),
+            footer: OnceCell::new(),
+        }
+    }
+}
+
 impl BaseScan {
-    /// Scan the visible rows of one file. `table` is the table schema;
-    /// `output` is its projection, with the Variant extension.
-    pub(super) async fn file(
+    /// Each range owns its segment reservation until its stream ends.
+    pub(super) async fn range(
         &self,
-        visibility: &FileVisibility,
+        file: &FileScan,
+        rows: Range<u64>,
         projection: &FileProjection,
-        table: &SchemaRef,
+        stored: &SchemaRef,
         output: &SchemaRef,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream, EngineError> {
-        let deletions = ObjectDeletionSource::new(self.cache.clone(), self.reads.clone());
-        let selection = match visibility
-            .selection(
-                &deletions,
-                self.reads.registration.memory(),
-                self.reads.deadline(),
-            )
-            .await?
-        {
-            Visible::Nothing => {
-                return Ok(Box::pin(RecordBatchStreamAdapter::new(
-                    output.clone(),
-                    stream::empty(),
-                )));
+        let visible = file
+            .visible
+            .get_or_try_init(|| async {
+                let pool: Arc<dyn MemoryPool> = self.reads.registration.memory().clone();
+                let charge = MemoryConsumer::new("file visibility").register(&pool);
+                let deletions = FileDeletions::new(self.cache.clone(), self.reads.clone());
+                let selection = file
+                    .visibility
+                    .selection(&deletions, &charge, self.reads.deadline())
+                    .await?;
+                Ok::<_, EngineError>(Arc::new(VisibleSelection {
+                    selection,
+                    _charge: charge,
+                }))
+            })
+            .await?;
+        let selection = match &visible.selection {
+            Visible::Nothing => return Ok(empty(output)),
+            Visible::Rows(selection) if selection.row_count_in_range(&rows) == 0 => {
+                return Ok(empty(output));
             }
-            Visible::Rows(selection) => selection,
+            Visible::Rows(selection) => selection.clone(),
         };
-        let file = self.open(visibility).await?;
+        let object = file.visibility.file().data().data();
+        let footer = file
+            .footer
+            .get_or_try_init(|| async {
+                let mut options = self.session.open_options().with_file_size(object.length());
+                if let Some(footer) = self.cache.footer(object) {
+                    options = options.with_footer(footer);
+                }
+                let opened = options
+                    .open_read(FileReader::new(object.clone(), self.reads.clone()))
+                    .await
+                    .map_err(from_vortex)?;
+                let checksums = segment_checksum::checksums(&opened).map_err(|error| {
+                    failure::corrupt(format!("data object {}: {error}", object.key()))
+                })?;
+                self.cache.put_footer(object, opened.footer().clone());
+                self.reads.registration.metrics().scan_file();
+                Ok::<_, EngineError>(Arc::new(FileFooter {
+                    footer: opened.footer().clone(),
+                    checksums,
+                }))
+            })
+            .await?;
+        let direct = FileReader::new(object.clone(), self.reads.clone());
+        let opened = self
+            .session
+            .open_options()
+            .with_file_size(object.length())
+            .with_footer(footer.footer.clone())
+            .open_read(direct.clone())
+            .await
+            .map_err(from_vortex)?;
+        let pool: Arc<dyn MemoryPool> = self.reads.registration.memory().clone();
+        let charge = Arc::new(MemoryConsumer::new("scan segments").register(&pool));
+        let segments = FileSegments::new(
+            self.cache.file(object.clone()),
+            opened.segment_source(),
+            direct,
+            footer.footer.segment_map().clone(),
+            footer.checksums.clone(),
+            charge.clone(),
+            self.reads.registration.clone(),
+        );
+        let opened = opened.with_segment_source(Arc::new(segments));
         let source = Arc::new(VisibleFileSource {
-            inner: file.data_source().map_err(from_vortex)?,
+            inner: opened.data_source().map_err(from_vortex)?,
             selection,
+            row_range: rows,
         });
         let adapter = VortexDataSource::builder(source, self.session.clone())
-            .with_arrow_schema(Arc::new(crate::storage::storage_schema(table)))
-            .with_some_projection(projection.for_file(visibility.file()))
+            .with_arrow_schema(stored.clone())
+            .with_some_projection(projection.for_file(file.visibility.file()))
             .build()
             .await
             .map_err(from_vortex)?;
@@ -92,12 +178,19 @@ impl BaseScan {
                 reason: "the Vortex adapter rejected its split bound".into(),
             })?;
         let batches = adapter.open(0, context).map_err(from_datafusion)?;
-        // Vortex stores Dynamic as a plain struct. The table schema attaches
-        // the Variant extension again without a copy.
         let schema = output.clone();
         let batches = batches.map(move |batch| {
+            let _charge = &charge;
             batch.and_then(|batch| {
-                RecordBatch::try_new(schema.clone(), batch.columns().to_vec()).map_err(Into::into)
+                if schema.fields().is_empty() {
+                    return RecordBatch::try_new_with_options(
+                        schema.clone(),
+                        Vec::new(),
+                        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+                    )
+                    .map_err(Into::into);
+                }
+                conform::conform(batch.columns().to_vec(), &schema).map_err(to_datafusion)
             })
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
@@ -105,34 +198,20 @@ impl BaseScan {
             batches,
         )))
     }
+}
 
-    /// Open the pinned data object. A cached footer saves the footer reads.
-    async fn open(
-        &self,
-        visibility: &FileVisibility,
-    ) -> Result<vortex::file::VortexFile, EngineError> {
-        let object = visibility.file().data().data();
-        let mut options = self.session.open_options().with_file_size(object.length());
-        if let Some(footer) = self.cache.footer(object) {
-            options = options.with_footer(footer);
-        }
-        let file = options
-            .open_read(FileReader::new(object.clone(), self.reads.clone()))
-            .await
-            .map_err(from_vortex)?;
-        segment_checksum::require_checksums(&file).map_err(|error| EngineError::Corruption {
-            reason: format!("data object {}: {error}", object.key()),
-        })?;
-        self.cache.put_footer(object, file.footer().clone());
-        let segments = FileSegments::new(self.cache.file(object.clone()), file.segment_source());
-        Ok(file.with_segment_source(Arc::new(segments)))
-    }
+fn empty(schema: &SchemaRef) -> SendableRecordBatchStream {
+    Box::pin(RecordBatchStreamAdapter::new(
+        schema.clone(),
+        stream::empty(),
+    ))
 }
 
 /// One file's Vortex source with its visible-row selection.
 struct VisibleFileSource {
     inner: DataSourceRef,
     selection: Selection,
+    row_range: Range<u64>,
 }
 
 type Boxed<'a, T> = Pin<Box<dyn Future<Output = VortexResult<T>> + Send + 'a>>;
@@ -156,6 +235,7 @@ impl DataSource for VisibleFileSource {
     {
         self.inner.scan(ScanRequest {
             selection: self.selection.clone(),
+            row_range: Some(self.row_range.clone()),
             ..request
         })
     }

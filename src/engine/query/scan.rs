@@ -5,6 +5,7 @@
 //! does not idle the other partitions and the number of concurrent files is
 //! T_q, not the number of files.
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -24,9 +25,9 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use super::access::FileProjection;
 use super::error::to_datafusion;
 use super::executor::QueryExecutor;
-use super::snapshot::{FileVisibility, QuerySnapshot, TailPage};
-use super::source::BaseScan;
-use super::tail;
+use super::snapshot::{QuerySnapshot, TailPage};
+use super::source::{BaseScan, FileScan};
+use super::{conform, tail};
 use crate::domain::error::EngineError;
 
 /// What every operator of one query shares.
@@ -57,7 +58,10 @@ impl fmt::Debug for ScanContext {
 #[derive(Clone)]
 pub(super) enum ScanTask {
     /// The visible rows of one base file.
-    Base(Arc<FileVisibility>),
+    Base {
+        file: Arc<FileScan>,
+        rows: Range<u64>,
+    },
     /// A bounded group of live Tail pages.
     Tail(Arc<[TailPage]>),
 }
@@ -127,10 +131,11 @@ async fn run(
     #[cfg(test)]
     context.probe.record("scan");
     match task {
-        ScanTask::Base(file) => {
+        ScanTask::Base { file, rows } => {
+            let stored = conform::file_schema(context.snapshot.view().schema(), &context.schema);
             context
                 .base
-                .file(&file, &projection, &context.schema, &output, task_context)
+                .range(&file, rows, &projection, &stored, &output, task_context)
                 .await
         }
         ScanTask::Tail(pages) => Ok(tail::scan(

@@ -1,23 +1,25 @@
 //! The pinned relation of one query (HLD 3.3–3.5, V3, V4, V7, M2).
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
+use datafusion::execution::memory_pool::MemoryReservation;
 use tokio::runtime::Handle;
 use tokio::time::Instant;
+use vortex::buffer::Buffer;
 use vortex::scan::selection::Selection;
+use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 
-use super::memory::QueryMemoryView;
+use super::objects::FileDeletions;
 use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
+use crate::domain::failure;
 use crate::format::page::FileKey;
-use crate::format::row_selection::RowSelection;
-use crate::index::base::{DeletionRequest, DeletionSource};
+use crate::format::row_selection::{Domain, DomainKind, Membership, RowSelection, SelectionPage};
+use crate::format::{self, SelectionPayload};
 use crate::index::snapshot::FileOverlay;
 use crate::index::{LivePage, MemPageId};
-use crate::resources::Retained;
-use crate::storage::analytics::{
-    FileState, SELECTION_BITMAP_BYTES, SELECTION_PAGE_ROWS, SelectionMode,
-};
+use crate::object_store::ObjectError;
+use crate::storage::analytics::{FileState, SELECTION_PAGE_ROWS, SelectionMode};
 use crate::storage::runs::RunPin;
 use crate::visibility::ReadView;
 
@@ -173,12 +175,11 @@ impl FileVisibility {
         &self.file
     }
 
-    /// Combine the persistent deletion selection and the overlay. Deletion
-    /// pages come from `deletions`; their buffers are charged to `memory`.
-    pub(crate) async fn selection(
+    /// Persistent pages and the overlay share the file's immutable row domain.
+    pub(super) async fn selection(
         &self,
-        deletions: &dyn DeletionSource,
-        memory: &Arc<QueryMemoryView>,
+        deletions: &FileDeletions,
+        charge: &MemoryReservation,
         deadline: Instant,
     ) -> Result<Visible, EngineError> {
         let deleted = self.file.deleted();
@@ -187,51 +188,185 @@ impl FileVisibility {
             (SelectionMode::None, None) => return Ok(Visible::Rows(Selection::All)),
             _ => {}
         }
-        let mut pages = Vec::new();
-        if let SelectionMode::Flat(_) = deleted.mode() {
+        if Instant::now() >= deadline {
+            return Err(EngineError::Object(ObjectError::Transient(
+                "selection read deadline expired".into(),
+            )));
+        }
+        let (table, history, id, rows) = deleted.domain();
+        let domain = Domain::new(
+            table.into(),
+            history.into(),
+            DomainKind::File(id.into()),
+            rows,
+        )
+        .map_err(failure::corrupt)?;
+        if self
+            .overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.domain != domain)
+        {
+            return Err(failure::corrupt("overlay file domain"));
+        }
+        let pages = if matches!(deleted.mode(), SelectionMode::Flat(_)) {
             let directories = self
                 .directories
-                .clone()
-                .ok_or_else(|| EngineError::Corruption {
-                    reason: "a base file without a directory capture".into(),
-                })?;
-            let count = self
-                .file
-                .data()
-                .row_count()
-                .div_ceil(SELECTION_PAGE_ROWS as u64);
-            for number in 0..count {
-                let reservation = MemoryConsumer::new("deletion page")
-                    .register(&(memory.clone() as Arc<dyn MemoryPool>));
-                reservation.try_grow(SELECTION_BITMAP_BYTES).map_err(|_| {
-                    EngineError::ResourceExhausted {
-                        resource: "query memory",
-                    }
-                })?;
-                pages.push(
-                    deletions
-                        .page(DeletionRequest {
-                            snapshot: directories.clone(),
-                            file: self.file.clone(),
-                            number,
-                            output_bytes: SELECTION_BITMAP_BYTES as u64,
-                            deadline,
-                            lease: Retained::new(reservation),
-                        })
-                        .await?,
-                );
-            }
-        }
-        merge(&pages, self.overlay.as_ref())
+                .as_ref()
+                .ok_or_else(|| failure::corrupt("a base file without a directory capture"))?;
+            deletions
+                .pages(&self.file, directories.format.limits())
+                .await?
+        } else {
+            BTreeMap::new()
+        };
+        let decoded = pages
+            .values()
+            .map(|page| match page.payload() {
+                SelectionPayload::All => 0,
+                SelectionPayload::Ranges(values) => values.capacity() * size_of::<(u32, u32)>(),
+                SelectionPayload::Positions(values) => values.capacity() * size_of::<u16>(),
+                SelectionPayload::Bitmap(values) => values.capacity(),
+            })
+            .sum();
+        charge.try_grow(decoded).map_err(|_| memory_error())?;
+        let result = merge(rows, &pages, self.overlay.as_ref(), charge);
+        drop(pages);
+        charge.shrink(decoded);
+        result
     }
 }
 
-/// Merge deletion pages and overlay pages into one selection.
-fn merge(
-    _deleted: &[RowSelection],
-    _overlay: Option<&FileOverlay>,
-) -> Result<Visible, EngineError> {
-    Err(EngineError::Unsupported {
-        operation: "visible-row selection",
-    })
+fn memory_error() -> EngineError {
+    EngineError::ResourceExhausted {
+        resource: "query memory",
+    }
 }
+
+/// Count before materializing, so the output holds only the smaller set.
+fn merge(
+    rows: u64,
+    deleted: &BTreeMap<u64, SelectionPage>,
+    overlay: Option<&FileOverlay>,
+    charge: &MemoryReservation,
+) -> Result<Visible, EngineError> {
+    let upper = usize::try_from(rows / 2)
+        .ok()
+        .and_then(|rows| rows.checked_mul(size_of::<u64>()))
+        .ok_or_else(memory_error)?;
+    charge.try_grow(upper).map_err(|_| memory_error())?;
+    let mut count = 0;
+    walk_deleted(rows, deleted, overlay, |_| count += 1)?;
+    if count == rows {
+        charge.shrink(upper);
+        return Ok(Visible::Nothing);
+    }
+    let include = count > rows - count;
+    let selected = if include { rows - count } else { count };
+    let mut indices = Vec::with_capacity(selected as usize);
+    let mut next = 0;
+    walk_deleted(rows, deleted, overlay, |ordinal| {
+        if include {
+            indices.extend(next..ordinal);
+            next = ordinal + 1;
+        } else {
+            indices.push(ordinal);
+        }
+    })?;
+    if include {
+        indices.extend(next..rows);
+    }
+    charge.shrink(upper - indices.len() * size_of::<u64>());
+    let indices = StrictSortedBuffer::try_new(Buffer::from(indices)).map_err(failure::corrupt)?;
+    Ok(Visible::Rows(if include {
+        Selection::IncludeByIndex(indices)
+    } else {
+        Selection::ExcludeByIndex(indices)
+    }))
+}
+
+/// Merge page numbers and page-local bits without a file-sized scratch buffer.
+fn walk_deleted(
+    rows: u64,
+    deleted: &BTreeMap<u64, SelectionPage>,
+    overlay: Option<&FileOverlay>,
+    mut visit: impl FnMut(u64),
+) -> Result<(), EngineError> {
+    let mut persistent = deleted.iter().peekable();
+    let mut recent = overlay
+        .into_iter()
+        .flat_map(|overlay| overlay.pages.iter())
+        .peekable();
+    while persistent.peek().is_some() || recent.peek().is_some() {
+        let number = match (persistent.peek(), recent.peek()) {
+            (Some((left, _)), Some((right, _))) => **left.min(right),
+            (Some((number, _)), None) | (None, Some((number, _))) => **number,
+            (None, None) => break,
+        };
+        let (start, end) = format::selection_span(rows, number).map_err(failure::corrupt)?;
+        let mut words = [0u64; SELECTION_PAGE_ROWS / 64];
+        let mut set = |offset: u64| {
+            words[offset as usize / 64] |= 1 << (offset % 64);
+        };
+        if persistent.peek().is_some_and(|(page, _)| **page == number) {
+            let (_, page) = persistent.next().expect("peeked persistent page");
+            page.payload()
+                .validate(end - start, page.cardinality())
+                .map_err(failure::corrupt)?;
+            match page.payload() {
+                SelectionPayload::All => {
+                    for offset in 0..end - start {
+                        set(offset);
+                    }
+                }
+                SelectionPayload::Ranges(ranges) => {
+                    for &(start, end) in ranges {
+                        for offset in start..end {
+                            set(u64::from(offset));
+                        }
+                    }
+                }
+                SelectionPayload::Positions(positions) => {
+                    for &offset in positions {
+                        set(u64::from(offset));
+                    }
+                }
+                SelectionPayload::Bitmap(bytes) => {
+                    for (index, &byte) in bytes.iter().enumerate() {
+                        let mut byte = byte;
+                        while byte != 0 {
+                            set(index as u64 * 8 + u64::from(byte.trailing_zeros()));
+                            byte &= byte - 1;
+                        }
+                    }
+                }
+            }
+        }
+        if recent.peek().is_some_and(|(page, _)| **page == number) {
+            let (_, page) = recent.next().expect("peeked overlay page");
+            let domain = &overlay.expect("overlay page has an overlay").domain;
+            let expected = RowSelection::new(domain.clone(), Membership::None)
+                .and_then(|selection| selection.page(number))
+                .map_err(failure::corrupt)?;
+            if page.domain() != expected.domain() {
+                return Err(failure::corrupt("overlay page domain"));
+            }
+            let Membership::Bitmap(bits) = page.membership() else {
+                return Err(failure::corrupt("overlay page is not a bitmap"));
+            };
+            for offset in bits.set_indices() {
+                set(offset as u64);
+            }
+        }
+        for (index, mut word) in words.into_iter().enumerate() {
+            while word != 0 {
+                visit(start + index as u64 * 64 + u64::from(word.trailing_zeros()));
+                word &= word - 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "snapshot_tests.rs"]
+mod tests;

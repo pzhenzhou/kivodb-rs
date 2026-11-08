@@ -1,9 +1,10 @@
 //! Cache-miss object reads (HLD component 8, E1–E7).
 //!
 //! `ReadRetry` is the only retrier of query reads (E1). `FileReader` gives
-//! Vortex positioned reads of one pinned data object. `ObjectDeletionSource`
+//! Vortex positioned reads of one pinned data object. `FileDeletions`
 //! reads persistent deletion pages through the cache. Both read through the
 //! `RangeSource` that composition installs.
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -17,13 +18,15 @@ use vortex::io::VortexReadAt;
 use super::cache::ReadCache;
 use super::error::to_vortex;
 use super::registry::Registration;
-use crate::common::config::ReadRetryConfig;
+use crate::common::config::{AnalyticsFormatLimits, ReadRetryConfig};
 use crate::domain::error::{EngineError, RetryClass};
-use crate::format::row_selection::RowSelection;
-use crate::index::base::{DeletionRequest, DeletionSource};
+use crate::domain::failure;
+use crate::format::FormatError;
+use crate::format::row_selection::{Domain, DomainKind, SelectionPage};
+use crate::format::zonemap::selection;
 use crate::object_store::{ObjectError, RetryQuota};
 use crate::storage::analytics::read::{RangeSource, ReadError, ReadRequest};
-use crate::storage::analytics::{ByteRange, ObjectRef, SelectionMode};
+use crate::storage::analytics::{ByteRange, FileState, ObjectRef, SelectionMode};
 
 /// Retry policy of one database's query reads.
 pub(super) struct ReadRetry {
@@ -211,36 +214,59 @@ impl VortexReadAt for FileReader {
     }
 }
 
-/// Production `DeletionSource` of queries (HLD 1.2a): flat deletion objects
-/// through the shared cache.
-pub(super) struct ObjectDeletionSource {
+/// Persistent deletion pages of a file, decoded together through the cache.
+pub(super) struct FileDeletions {
     cache: Arc<ReadCache>,
     reads: QueryReads,
 }
 
-impl ObjectDeletionSource {
+impl FileDeletions {
     pub(super) fn new(cache: Arc<ReadCache>, reads: QueryReads) -> Self {
         Self { cache, reads }
     }
-}
 
-impl DeletionSource for ObjectDeletionSource {
-    fn page(&self, request: DeletionRequest) -> BoxFuture<'_, Result<RowSelection, EngineError>> {
-        Box::pin(async move {
-            let SelectionMode::Flat(object) = request.file.deleted().mode() else {
-                return Err(EngineError::Unsupported {
-                    operation: "deletion page of a non-flat selection",
-                });
-            };
-            let range = ByteRange::new(0, object.length(), object.length()).map_err(range_error)?;
-            let _bytes = self
-                .cache
-                .object(object, || self.reads.read(object, range))
-                .await?;
-            Err(EngineError::Unsupported {
-                operation: "deletion page decoding",
-            })
-        })
+    pub(super) async fn pages(
+        &self,
+        file: &FileState,
+        format: &AnalyticsFormatLimits,
+    ) -> Result<BTreeMap<u64, SelectionPage>, EngineError> {
+        let SelectionMode::Flat(object) = file.deleted().mode() else {
+            return Ok(BTreeMap::new());
+        };
+        let range = ByteRange::new(0, object.length(), object.length()).map_err(range_error)?;
+        let bytes = self
+            .cache
+            .object(object, || self.reads.read(object, range))
+            .await?;
+        let (table, history, id, rows) = file.deleted().domain();
+        let domain = Domain::new(
+            table.into(),
+            history.into(),
+            DomainKind::File(id.into()),
+            rows,
+        )
+        .map_err(failure::corrupt)?;
+        let pages = selection::decode(
+            bytes::Bytes::copy_from_slice(bytes.as_slice()),
+            object,
+            &domain,
+            format.selection_page,
+            format.zonemap,
+        )
+        .map_err(|error| match error {
+            FormatError::ResourceExhausted(resource) => EngineError::ResourceExhausted { resource },
+            FormatError::Unsupported(operation) => EngineError::Unsupported { operation },
+            FormatError::Conflict(reason) => EngineError::Conflict {
+                reason: reason.into(),
+            },
+            FormatError::Corruption(reason) => failure::corrupt(reason),
+        })?;
+        if pages.values().map(SelectionPage::cardinality).sum::<u64>()
+            != file.deleted().cardinality()
+        {
+            return Err(failure::corrupt("selection cardinality"));
+        }
+        Ok(pages)
     }
 }
 

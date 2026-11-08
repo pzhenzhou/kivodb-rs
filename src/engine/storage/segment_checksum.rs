@@ -76,6 +76,18 @@ pub(crate) fn require_checksums(file: &VortexFile) -> VortexResult<()> {
     Ok(())
 }
 
+/// Extract the checksum layout's per-segment CRC table. Only this module
+/// knows how the checksum layout represents its metadata.
+pub(crate) fn checksums(file: &VortexFile) -> VortexResult<Arc<[u32]>> {
+    require_checksums(file)?;
+    let layout = file
+        .footer()
+        .layout()
+        .as_opt::<Checksummed>()
+        .ok_or_else(|| vortex_err!("data file checksum layout type"))?;
+    Ok(layout.checksums.clone())
+}
+
 /// Write strategy that records the CRC32C of every segment written by `child`.
 pub(crate) struct ChecksumStrategy {
     child: Arc<dyn LayoutStrategy>,

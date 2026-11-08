@@ -42,12 +42,22 @@ impl ErrorClass {
 #[derive(Debug, Default)]
 pub(crate) struct QueryMetrics {
     queries: AtomicU64,
+    scan_files: AtomicU64,
+    scan_bytes: AtomicU64,
     errors: [AtomicU64; ErrorClass::COUNT],
     duration: Histogram,
     admission_wait: Histogram,
 }
 
 impl QueryMetrics {
+    pub(crate) fn scan_file(&self) {
+        self.scan_files.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn scan_segment(&self, bytes: usize) {
+        self.scan_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
     pub(crate) fn admitted(&self, wait: Duration) {
         self.admission_wait.record(wait);
     }
@@ -64,6 +74,8 @@ impl QueryMetrics {
         let errors: [u64; ErrorClass::COUNT] =
             array::from_fn(|class| self.errors[class].load(Ordering::Relaxed));
         ReadSample {
+            scan_files: self.scan_files.load(Ordering::Relaxed),
+            scan_bytes: self.scan_bytes.load(Ordering::Relaxed),
             queries_total: self.queries.load(Ordering::Relaxed),
             query_errors: QueryErrorCounts {
                 cancelled: errors[ErrorClass::Cancelled as usize],
@@ -81,6 +93,10 @@ impl QueryMetrics {
 /// Cumulative read metrics of one table.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReadSample {
+    /// Files first opened by scans, once per file per query.
+    pub scan_files: u64,
+    /// Verified segment bytes returned to scans, including repeated reads.
+    pub scan_bytes: u64,
     /// `kivodb_queries_total`: registered queries that ended, successful or not.
     pub queries_total: u64,
     /// `kivodb_query_errors_total{error}`.

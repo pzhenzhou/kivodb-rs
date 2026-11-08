@@ -138,6 +138,12 @@ fn read_page(
     if u64::from(page.live.span()) != end - start {
         return Err(failure::corrupt("Tail page span differs from its payload"));
     }
+    if output.fields().is_empty() {
+        let options =
+            RecordBatchOptions::new().with_row_count(Some(page.live.cardinality() as usize));
+        return RecordBatch::try_new_with_options(output.clone(), Vec::new(), &options)
+            .map_err(failure::corrupt);
+    }
     let indices =
         UInt64Array::from_iter_values(page.live.offsets().map(|offset| start + u64::from(offset)));
     let columns = projection
@@ -151,10 +157,5 @@ fn read_page(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let batch = conform::conform(columns, output)?;
-    if output.fields().is_empty() {
-        let options = RecordBatchOptions::new().with_row_count(Some(indices.len()));
-        return RecordBatch::try_new_with_options(output.clone(), Vec::new(), &options)
-            .map_err(failure::corrupt);
-    }
     Ok(batch)
 }

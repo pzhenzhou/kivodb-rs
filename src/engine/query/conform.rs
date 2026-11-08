@@ -10,10 +10,6 @@ use crate::domain::failure;
 use crate::storage;
 
 /// Storage column names and types, without internal columns.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "schema mapping for the planned base scan")
-)]
 pub(super) fn file_schema(table: &TableDef, relation: &SchemaRef) -> SchemaRef {
     let stored = storage::storage_schema(relation);
     let fields: Vec<_> = stored

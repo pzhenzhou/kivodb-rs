@@ -16,13 +16,19 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use datafusion::execution::memory_pool::MemoryReservation;
 use futures_util::FutureExt;
 use vortex::array::buffer::BufferHandle;
 use vortex::buffer::ByteBuffer;
-use vortex::file::Footer;
+use vortex::file::{Footer, SegmentSpec};
+use vortex::io::VortexReadAt;
 use vortex::layout::segments::{SegmentFuture, SegmentId, SegmentSource};
 
+use super::error::to_vortex;
+use super::objects::FileReader;
+use super::registry::Registration;
 use crate::domain::error::EngineError;
+use crate::domain::failure;
 use crate::storage::analytics::ObjectRef;
 
 /// One key space for every cached object (6.3).
@@ -142,27 +148,89 @@ impl FileSegmentCache {
 pub(super) struct FileSegments {
     cache: FileSegmentCache,
     inner: Arc<dyn SegmentSource>,
+    direct: FileReader,
+    segments: Arc<[SegmentSpec]>,
+    checksums: Arc<[u32]>,
+    charge: Arc<MemoryReservation>,
+    registration: Arc<Registration>,
 }
 
 impl FileSegments {
-    pub(super) fn new(cache: FileSegmentCache, inner: Arc<dyn SegmentSource>) -> Self {
-        Self { cache, inner }
+    pub(super) fn new(
+        cache: FileSegmentCache,
+        inner: Arc<dyn SegmentSource>,
+        direct: FileReader,
+        segments: Arc<[SegmentSpec]>,
+        checksums: Arc<[u32]>,
+        charge: Arc<MemoryReservation>,
+        registration: Arc<Registration>,
+    ) -> Self {
+        Self {
+            cache,
+            inner,
+            direct,
+            segments,
+            checksums,
+            charge,
+            registration,
+        }
     }
 }
 
 impl SegmentSource for FileSegments {
     fn request(&self, id: SegmentId) -> SegmentFuture {
-        if let Some(bytes) = self.cache.get(id) {
-            return async move { Ok(BufferHandle::new_host(bytes)) }.boxed();
-        }
-        let segment = self.inner.request(id);
+        let cached = self.cache.get(id);
+        let inner = self.inner.clone();
+        let direct = self.direct.clone();
         let cache = self.cache.clone();
+        let spec = self.segments.get(*id as usize).copied();
+        let expected = self.checksums.get(*id as usize).copied();
+        let charge = self.charge.clone();
+        let registration = self.registration.clone();
         async move {
-            let handle = segment.await?;
-            if let Some(bytes) = handle.as_host_opt() {
-                cache.put(id, bytes.clone());
-            }
-            Ok(handle)
+            let corrupt = |message: &str| {
+                to_vortex(failure::corrupt(format!(
+                    "data object {} segment {id}: {message}",
+                    cache.object.key(),
+                )))
+            };
+            let spec = spec.ok_or_else(|| corrupt("missing segment specification"))?;
+            let expected = expected.ok_or_else(|| corrupt("missing CRC32C"))?;
+            let valid = |bytes: &ByteBuffer| {
+                bytes.len() == spec.length as usize && crc32c::crc32c(bytes.as_slice()) == expected
+            };
+            // The cache has no storage yet. Only verified bytes are admitted.
+            let bytes = if let Some(bytes) = cached.filter(&valid) {
+                bytes
+            } else {
+                let first = inner.request(id).await?;
+                let bytes = first
+                    .as_host_opt()
+                    .ok_or_else(|| corrupt("not in host memory"))?;
+                if valid(bytes) {
+                    bytes.clone()
+                } else {
+                    // Bypass the shared segment future: it retains the first bytes.
+                    let reread = direct
+                        .read_at(spec.offset, spec.length as usize, spec.alignment)
+                        .await?;
+                    let bytes = reread
+                        .as_host_opt()
+                        .ok_or_else(|| corrupt("not in host memory"))?;
+                    if !valid(bytes) {
+                        return Err(corrupt("CRC32C mismatch after one re-read"));
+                    }
+                    bytes.clone()
+                }
+            };
+            charge.try_grow(bytes.len()).map_err(|_| {
+                to_vortex(EngineError::ResourceExhausted {
+                    resource: "query memory",
+                })
+            })?;
+            cache.put(id, bytes.clone());
+            registration.metrics().scan_segment(bytes.len());
+            Ok(BufferHandle::new_host(bytes))
         }
         .boxed()
     }
