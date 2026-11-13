@@ -1,6 +1,6 @@
 # Plan：实时可见（增量解析）
 
-状态：已批准，2026 年 11 月 8 日。批准后冻结：只有预检或实现的证据推翻了某个前提，或者用户做出新的决定时才修改，并在这里记录原因。批准前的修订：D1 改为不修改 index 代码（6.2）；用户确认 D8；增加预检 P4；删除 D9，改为一个阶段推进（第 8 节）。基线是提交 `4f23551`（读路径扫描 plan 的阶段 A、B1、W、B2、C 和 HLD 修订都已提交）。
+状态：已批准，2026 年 11 月 8 日。批准后冻结：只有预检或实现的证据推翻了某个前提，或者用户做出新的决定时才修改，并在这里记录原因。批准前的修订：D1 改为不修改 index 代码（6.2）；用户确认 D8；增加预检 P4；删除 D9，改为一个阶段推进（第 8 节）。批准后的修订：2026 年 11 月 9 日，用户决定修改 T5。原因：解析在 `prepare` 中执行（6.3），这时还没有 `QueryCursor`，所以取消由 `query().await` 返回，不由 `next()` 返回（`src/engine/query/mod.rs:153-154`、`:258-263`）。实现任务在预检之前发现了这个矛盾并停止（`tmp/realtime-visibility/progress.md`）。T5 的反向检查 (a) 同时改为精确断言 `query().await` 的结果。基线是提交 `4f23551`（读路径扫描 plan 的阶段 A、B1、W、B2、C 和 HLD 修订都已提交）。
 
 依据：`kivodb-read-path-hld.md` 的 3.3–3.5（V1–V10）、4.3（M2、M5）、4.3.3、7.5、7.6、K6、K9、R2a、R8。本 plan 是 HLD 第 3 部分的详细设计，只替换 HLD 中已经规定的叶子和算法，不修改 HLD 的原则。
 
@@ -315,7 +315,7 @@ pub(super) async fn covered(
 | T2 | 解析处理完整个增量，结果与 index 一致 | 单元测试：对同一个随机增量，用 `resolution_budget` 调用 `build` 得到的 `primary` 和 `live`，等于 index 用很小的 `index_max_revisions` 分批调用 `build` 直到 I 的结果；`through == I` | `resolution_budget` 不放宽 `index_max_revisions`：结果缺少后面的 revision，6.2 第 6 步的检查返回 `Corruption`，测试失败 |
 | T3 | `RunPin::extend` | 相邻区间拼接后，`record` 能找到两边的记录；不相邻或 identity 不同时返回 `Corruption` | — 纯函数，不做反向检查 |
 | T4 | 授予包括解析的上界 | M_q 小于 `grant_bytes() + operator_min_bytes` 时，查询在准入时返回 `ResourceExhausted`，读者计数回到查询前的值 | 授予不包括增量部分：查询通过准入，测试失败 |
-| T5 | 解析可以取消，并且不在 async worker 上执行 | 测试钩子让解析停在第一条记录之后；`cancel()` 后 `next()` 返回 `Cancelled`，登记项删除；钩子中记录线程，必须是读 runtime 的 blocking 线程（不是 `kivodb-read` 的 worker 线程） | (a) `stopped` 总是返回 false：查询不会以 `Cancelled` 结束；(b) 不用 `spawn_blocking`：线程检查失败 |
+| T5 | 解析可以取消，并且不在 async worker 上执行 | 测试钩子让解析停在第一条记录之后；在 `query()` 返回之前，用登记的 `QueryId` 调用 `cancel_query`，然后 `query().await` 返回 `Err(Cancelled)`（解析在 `prepare` 中执行，这时还没有 `QueryCursor`；写法同 `write/query_tests.rs:85-117`）；登记项删除，读者计数回到查询前的值；钩子中记录线程，必须是读 runtime 的 blocking 线程（不是 `kivodb-read` 的 worker 线程） | (a) `stopped` 总是返回 false：解析完成，计划成功，`query().await` 返回 `Ok`，测试在 `Err(Cancelled)` 的断言处失败。断言必须是 `query().await` 的精确结果，不能是"查询最终以 `Cancelled` 结束"，否则 `next()` 之后报告的取消也会让测试通过；(b) 不用 `spawn_blocking`：线程检查失败 |
 | T6 | 增量为空时不读 PK 列（V7） | Q == I 时，实时可见和已索引可见对同一张有 base 的表执行同一个查询，store 的读取请求完全相同 | 无论有没有增量都读 PK 列：读取次数增加，测试失败 |
 | T7 | 被覆盖行的合并 | 扩展 `snapshot_tests` 的选择模型：随机的 deletion 页、overlay 页和 covered 行号（包括跨 65,536 行的页边界、与 deletion 重叠的行），`merge` 的结果等于模型 | covered 不参与合并：模型不一致 |
 | T8 | 现有测试 `real_time_capture_pins_the_unindexed_delta_and_releases_it` | 改为断言实时可见返回这次 Put 的数据（不再断言 `Unsupported`），读者计数仍然回到查询前的值 | — 已有测试的修改 |
