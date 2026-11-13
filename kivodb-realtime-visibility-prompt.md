@@ -1,9 +1,12 @@
 任务：按已批准的详细设计 kivodb-realtime-visibility-plan.md（项目根目录）实现"实时可见（增量解析）"。这个 plan 已经冻结：不要修改它。实现中发现 plan 的前提不成立、缺少接口，或者预检不成立时，停止并报告证据，由用户决定是否修改 plan。
 
 开始时核对：
-- HEAD 是提交 plan 和本 prompt 的提交：`git log -1 --format=%H -- kivodb-realtime-visibility-prompt.md` 的输出等于 `git rev-parse HEAD`。它的父提交是 4f23551。
+- HEAD 是最后修改 plan 或本 prompt 的提交：`git log -1 --format=%H -- kivodb-realtime-visibility-plan.md kivodb-realtime-visibility-prompt.md` 的输出等于 `git rev-parse HEAD`。plan 的 T5 在 2026-11-09 修订过，所以 HEAD 不再是第一次提交 plan 的提交。
+- 代码基线仍然是 4f23551：`git diff --stat 4f23551 HEAD` 只包含 kivodb-realtime-visibility-plan.md 和 kivodb-realtime-visibility-prompt.md 两个文件。
 - 工作区干净（`git status --short` 没有输出）。
 不一致时停止并报告。
+
+上一次运行在预检之前停止，原因是 T5 与代码矛盾，plan 已经修订。本次从第 0 步开始，重新写 tmp/realtime-visibility/progress.md。
 
 必须先读：
 - plan 全文，特别是：第 5 节（决定 D1–D8）、第 6 节（详细设计）、第 7 节（文件范围）、第 8 节（推进方式）、第 9 节（测试）、第 10 节（预检 P1–P4）。
@@ -42,6 +45,7 @@
 2. 实现：
    - 先实现增量解析（6.2、6.3），再实现隐藏 base 中被覆盖的行（6.4）。
    - 不修改 index/snapshot.rs：用 resolution_budget 调用现有的 build，调用后检查 through == I（D1）。
+   - plan 6.3 中 `prepare` 的示例调用 `snapshot.resolve(&self.read, cancel_probe)` 少了 `write` 参数。以 6.3 的接口签名 `resolve(self, read, write, cancelled)` 为准，`write` 传入 `&self.config.write`（`QueryService` 持有 `config: KivoConfig`，见 `src/engine/query/mod.rs:88`）。这是示例的笔误，不是前提不成立，不需要停止。
 3. 测试：
    - T1–T8 写在 plan 第 7 节指定的文件中。
    - T1–T7 中标有反向检查的项，都要做反向检查：去掉对应的机制时，测试必须在目标断言处失败（编译失败或准备步骤失败的反向检查无效，修正后重做）；恢复后用 SHA-256 确认文件与修改前相同。
