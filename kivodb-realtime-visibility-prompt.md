@@ -2,14 +2,16 @@
 
 开始时核对：
 - HEAD 是最后修改 plan 或本 prompt 的提交：`git log -1 --format=%H -- kivodb-realtime-visibility-plan.md kivodb-realtime-visibility-prompt.md` 的输出等于 `git rev-parse HEAD`。
-- 代码基线是 120287b（恢复时 Delete 记录的预留修复，见 plan 状态行 2026-11-14 的修订）：`git diff --stat 120287b HEAD` 只包含 kivodb-realtime-visibility-plan.md 和 kivodb-realtime-visibility-prompt.md 两个文件。
+- 代码基线是 46eadd6（PK 列按声明的 Arrow 类型导出，见 plan 状态行 2026-11-14 关于 P4 的修订）：`git diff --stat 46eadd6 HEAD` 只包含 kivodb-realtime-visibility-plan.md 和 kivodb-realtime-visibility-prompt.md 两个文件。
 - 工作区干净：`git status --short` 只允许一行 `?? kivodb-product-principle.md`。这个文件属于用户的其他工作：不要读取它作为本任务的依据，不要修改、暂存或删除它。
 不一致时停止并报告。
 
-前两次运行都停止了：
+前三次运行都停止了：
 - 第一次在预检之前停止，原因是 T5 与代码矛盾，plan 已经修订。
 - 第二次在预检 P2 停止，原因是恢复时 Delete 记录的预留不够，120287b 已经修复。
-本次从第 0 步开始，P1–P4 全部重新运行。开始前把 tmp/realtime-visibility/ 中已有的文件移到 tmp/realtime-visibility/run-2026-11-14-p2/ 保留，然后重新写 tmp/realtime-visibility/progress.md 和 callers.md。P2 的临时测试可以参考 run-2026-11-14-p2/precheck-evidence.patch，但必须覆盖 plan 第 10 节列出的全部场景。
+- 第三次在预检 P4 停止，原因是 PK 列被导出为 view 类型，46eadd6 已经修复；plan 的 D7 和 6.4 也已修订：`pk_columns::projection` 同时给出 Arrow 目标类型。
+本次从第 0 步开始，P1–P4 全部重新运行。开始前把 tmp/realtime-visibility/ 中除 run-2026-11-14-p2/ 以外的文件移到 tmp/realtime-visibility/run-2026-11-14-p4/ 保留，然后重新写 tmp/realtime-visibility/progress.md 和 callers.md。临时测试可以参考 run-2026-11-14-p4/precheck-full-matrix.patch，但必须覆盖 plan 第 10 节列出的全部场景。
+P4 的 timestamp 边界使用 0001-01-01T00:00:00Z、9999-12-30T22:00:00.999999Z 和 -1、0、1 微秒（用户决定，2026-11-14）。超出 jiff 范围的 timestamp 使 checkpoint 失败，这是另一个已记录的缺陷（tmp/pk-columns-arrow-type/progress.md 的遗留项），不在本任务中，也不是停止的理由。
 
 必须先读：
 - plan 全文，特别是：第 5 节（决定 D1–D8）、第 6 节（详细设计）、第 7 节（文件范围）、第 8 节（推进方式）、第 9 节（测试）、第 10 节（预检 P1–P4）。

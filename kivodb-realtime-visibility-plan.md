@@ -1,6 +1,6 @@
 # Plan：实时可见（增量解析）
 
-状态：已批准，2026 年 11 月 8 日。批准后冻结：只有预检或实现的证据推翻了某个前提，或者用户做出新的决定时才修改，并在这里记录原因。批准前的修订：D1 改为不修改 index 代码（6.2）；用户确认 D8；增加预检 P4；删除 D9，改为一个阶段推进（第 8 节）。批准后的修订：2026 年 11 月 9 日，用户决定修改 T5。原因：解析在 `prepare` 中执行（6.3），这时还没有 `QueryCursor`，所以取消由 `query().await` 返回，不由 `next()` 返回（`src/engine/query/mod.rs:153-154`、`:258-263`）。实现任务在预检之前发现了这个矛盾并停止（`tmp/realtime-visibility/progress.md`）。T5 的反向检查 (a) 同时改为精确断言 `query().await` 的结果。批准后的修订：2026 年 11 月 14 日，预检 P2 失败。原因是恢复时，没有 payload 的 Data 记录（只包含 Delete）一律预留 4,096 字节，与 Delete 的数量无关；16 个 Delete 使私有快照的 `estimated_bytes` 增加 9,472 字节。这是写路径预留模型的缺陷，index 的记账也受影响，D3 的公式本身成立。提交 `120287b` 修复了它：恢复时按 mutation 的数量和 PK 字节数调用 `index_revision_cost`，workspace 包括每个 Delete 复制一个旧 live 页的计费；Put 的预留不变。代码基线因此从 `4f23551` 改为 `120287b`，P1–P4 全部重新运行。第 4 节和 P3 引用的 `write/table.rs:541-545` 现在是 `:556-560`。原基线是提交 `4f23551`（读路径扫描 plan 的阶段 A、B1、W、B2、C 和 HLD 修订都已提交）。
+状态：已批准，2026 年 11 月 8 日。批准后冻结：只有预检或实现的证据推翻了某个前提，或者用户做出新的决定时才修改，并在这里记录原因。批准前的修订：D1 改为不修改 index 代码（6.2）；用户确认 D8；增加预检 P4；删除 D9，改为一个阶段推进（第 8 节）。批准后的修订：2026 年 11 月 9 日，用户决定修改 T5。原因：解析在 `prepare` 中执行（6.3），这时还没有 `QueryCursor`，所以取消由 `query().await` 返回，不由 `next()` 返回（`src/engine/query/mod.rs:153-154`、`:258-263`）。实现任务在预检之前发现了这个矛盾并停止（`tmp/realtime-visibility/progress.md`）。T5 的反向检查 (a) 同时改为精确断言 `query().await` 的结果。批准后的修订：2026 年 11 月 14 日，预检 P2 失败。原因是恢复时，没有 payload 的 Data 记录（只包含 Delete）一律预留 4,096 字节，与 Delete 的数量无关；16 个 Delete 使私有快照的 `estimated_bytes` 增加 9,472 字节。这是写路径预留模型的缺陷，index 的记账也受影响，D3 的公式本身成立。提交 `120287b` 修复了它：恢复时按 mutation 的数量和 PK 字节数调用 `index_revision_cost`，workspace 包括每个 Delete 复制一个旧 live 页的计费；Put 的预留不变。代码基线因此从 `4f23551` 改为 `120287b`，P1–P4 全部重新运行。第 4 节和 P3 引用的 `write/table.rs:541-545` 现在是 `:556-560`。批准后的修订：2026 年 11 月 14 日，预检 P4 失败。原因是 `pk_columns::decode` 不传 Arrow 目标类型，Vortex 把 UTF-8 和 Binary 的 PK 列导出为 view 类型，`bind_projected_primary` 只接受规范类型；写路径的 Q lookup 也因此返回 `Corruption`。提交 `46eadd6` 修复了它：`decode` 用私有函数 `arrow_target` 建立目标类型（PK 叶子取 `storage::relation::arrow_type`）。D7、6.4 第 2–3 步和"`pk_columns` 的修改"相应修订：`projection` 同时给出投影表达式和 Arrow 目标类型，查询路径用同一个目标类型导出。代码基线因此改为 `46eadd6`，P1–P4 全部重新运行。原基线是提交 `4f23551`（读路径扫描 plan 的阶段 A、B1、W、B2、C 和 HLD 修订都已提交）。
 
 依据：`kivodb-read-path-hld.md` 的 3.3–3.5（V1–V10）、4.3（M2、M5）、4.3.3、7.5、7.6、K6、K9、R2a、R8。本 plan 是 HLD 第 3 部分的详细设计，只替换 HLD 中已经规定的叶子和算法，不修改 HLD 的原则。
 
@@ -84,7 +84,7 @@
 | D4 | 解析在读 runtime 的 `spawn_blocking` 中执行。取消标记通过 `stopped` 闭包传入；`build` 每 256 个 mutation 和每条记录检查一次，返回 `Closed`，调用方把它转换为 `Cancelled` | 解析是 CPU 工作，大小与增量成正比（最大到 `write.retained_bytes`），不能放在 async worker 上（工程契约 74 行）。读 runtime 的 blocking 线程数受 `query.cache.disk_io_threads` 限制 | 在查询 task 中直接执行：会长时间占住读 runtime 的 worker |
 | D5 | 增量 PK 集合不单独建立。一个 base 行被覆盖，当且仅当私有 `primary` 中它的 PK 有版本，并且这个版本的 revision > Q | 解析后，`primary[k]` 是 k 的最新版本（包括 Delete）。k 在 (Q, I] 中出现过，当且仅当最新版本的 revision > Q。这样不需要额外的内存和记账（回答 7.6） | `HashSet<EncodedKey>`：多一份内存和记账，内容与 `primary` 重复 |
 | D6 | 被覆盖的行并入可见行选择：`FileScan` 的可见行选择在第一次计算时，如果快照有增量，先读这个文件的 PK 列，得到被覆盖行的有序行号，再交给 `FileVisibility::selection`，与持久 deletion 页、overlay 页一起合并 | M2：只有一个建立者；被覆盖的行与被删除的行使用同一种机制，在 projection、filter 和 LIMIT 之前去掉（M5 的理由）。`FileScan` 的 `OnceCell` 保证每个文件只读一次 PK 列 | 把 PK 条件作为 filter 与用户 filter 合并：Vortex 会重排 AND 的各项，不可见的行可能先被用户表达式求值（HLD M5） |
-| D7 | PK 列读取复用 `pk_columns` 的投影：把 `pk_columns::decode` 中建立 PK 投影表达式的部分抽成 `pk_columns::projection`，查询和写路径共用。查询通过本查询打开的 `VortexFile`（`FileReader` + 缓存的 footer + `FileSegments`）执行 `scan().with_projection(...)`，按批读取 | 只有一个模块知道 PK 在文件中的物理路径。走查询自己的读取路径，所以有重试、E7 校验、缓存和内存记账 | 调用 `pk_columns::decode`：它读取整个对象到内存，不经过缓存（HLD 5.1 禁止查询使用 `PkFiles` 的这种读法） |
+| D7 | PK 列读取复用 `pk_columns` 的投影：把 `pk_columns::decode` 中建立 PK 投影表达式和 Arrow 目标类型的部分抽成 `pk_columns::projection`，查询和写路径共用。查询通过本查询打开的 `VortexFile`（`FileReader` + 缓存的 footer + `FileSegments`）执行 `scan().with_projection(...)`，按批读取，每批用同一个目标类型导出 Arrow | 只有一个模块知道 PK 在文件中的物理路径和导出类型。不传目标类型时，Vortex 把 UTF-8 和 Binary 导出为 view 类型，键编码拒绝它们（P4，2026-11-14）。走查询自己的读取路径，所以有重试、E7 校验、缓存和内存记账 | 调用 `pk_columns::decode`：它读取整个对象到内存，不经过缓存（HLD 5.1 禁止查询使用 `PkFiles` 的这种读法） |
 | D8 | 4.3.3 的"用 zonemap 的 PK 范围跳过文件"不在本 plan 中实现，移到剪枝 plan | 它需要读取 zonemap 的统计列，并把增量 PK 拆成各个字段的值（Delete 只有编码后的复合 PK）。这些工作与剪枝 plan 建立的统计读取是同一套能力。不跳过时结果仍然正确，代价是增量不为空时每个文件多读一次 PK 列；PK 列的 segment 会进入缓存，重复查询命中缓存 | 在本 plan 中实现：与剪枝 plan 重复建立统计读取。用户 2026-11-08 确认推迟 |
 
 ## 6 详细设计
@@ -249,9 +249,9 @@ pub(super) async fn covered(
 步骤：
 
 1. 用 `FileScan.footer` 的 `OnceCell` 取得 footer（与正式扫描共享，B2 已有的 `open_footer` 流程），打开本任务的 `VortexFile`，segment 源是 `FileSegments`（缓存、E7、记账，同 B2）。
-2. `expr = pk_columns::projection(file.dtype(), definition, layout)?`：从 `pk_columns::decode` 中抽出的函数，只投影 PK 叶子列，不投影两个 stamp 列。
+2. `(expr, target) = pk_columns::projection(file.dtype(), definition, layout, false)?`：从 `pk_columns::decode` 中抽出的函数，只投影 PK 叶子列，不投影两个 stamp 列；`target` 是这些列的 Arrow 目标类型。
 3. `vortex_file.scan()?.with_projection(expr).into_array_stream()?`，逐批读取。每批：
-   - 转换为 Arrow 的 `StructArray`，检查没有 null；批的内存先 `charge.try_grow`，处理完再 `shrink`；
+   - 用 `execute_arrow(batch, Some(&target), ...)` 转换为 Arrow 的 `StructArray`，检查没有 null；批的内存先 `charge.try_grow`，处理完再 `shrink`；
    - `codec.bind_projected_primary(def, layout, columns, rows)`，对每一行 `primary_at(row)`；
    - `hidden.covers(&key)` 为 true 时，记录 `offset + row`。
 4. 所有批的行数之和必须等于文件的 `row_count`，否则返回 `Corruption("PK pre-read row domain")`。结果的有序行号 `Vec<u64>` 计入 `charge`，直到可见行选择建立完成。
@@ -261,7 +261,7 @@ pub(super) async fn covered(
 
 **`FileScan` 的修改（`query/source.rs:97`）：** `visible` 的初始化闭包在调用 `selection` 之前：`hidden` 存在时调用 `self.covered(file, hidden, &charge).await?`，否则使用空的行号列表。增量为空（`Delta::None`）时不读 PK 列（V7）。
 
-**`pk_columns` 的修改：** 把 `decode` 中第 44–68 行建立 `fields` 和 `projection` 的部分抽成 `pub(crate) fn projection(dtype, definition, layout, stamps: bool) -> Result<Expression, EngineError>`。`decode` 用 `stamps = true` 调用它，行为不变。
+**`pk_columns` 的修改：** 把 `decode` 中第 45–70 行建立 `fields` 和 `projection` 的部分，以及私有函数 `arrow_target`（第 105–121 行），合并抽成 `pub(crate) fn projection(dtype, definition, layout, stamps: bool) -> Result<(Expression, Field), EngineError>`。`stamps` 同时决定表达式和目标类型是否包括两个 stamp 列。`decode` 用 `stamps = true` 调用它，行为不变（`analytics_checkpoint_tests/pk_types.rs` 的测试覆盖）。
 
 ### 6.5 错误和资源
 
