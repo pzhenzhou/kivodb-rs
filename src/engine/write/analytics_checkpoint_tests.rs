@@ -129,6 +129,8 @@ mod b10;
 
 mod pk_files;
 
+mod pk_types;
+
 mod compaction_exact;
 
 pub(in crate::write) mod database;

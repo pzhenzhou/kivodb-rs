@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use arrow_array::{Array, RecordBatch, StructArray};
+use arrow_schema::{DataType, Field};
 use vortex::array::dtype::Nullability;
 use vortex::array::stream::ArrayStreamExt;
 use vortex::array::{VortexSessionExecute, expr};
@@ -11,7 +12,7 @@ use vortex::buffer::ByteBuffer;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::io::runtime::tokio::TokioRuntime;
 
-use super::segment_checksum;
+use super::{relation, segment_checksum};
 use crate::common::schema::{FieldPath, PhysicalLayout, TableDef};
 use crate::domain::error::EngineError;
 
@@ -76,9 +77,10 @@ pub(crate) async fn decode(
         .read_all()
         .await
         .map_err(corrupt)?;
+    let target = arrow_target(definition, layout)?;
     let arrow = session
         .arrow()
-        .execute_arrow(array, None, &mut session.create_execution_ctx())
+        .execute_arrow(array, Some(&target), &mut session.create_execution_ctx())
         .map_err(corrupt)?;
     let root = arrow
         .as_any()
@@ -98,6 +100,24 @@ pub(crate) async fn decode(
         root.columns().to_vec(),
     )
     .map_err(corrupt)
+}
+
+/// Export the declared physical types; Vortex's defaults can produce view
+/// arrays that the key codec does not accept.
+fn arrow_target(definition: &TableDef, layout: &PhysicalLayout) -> Result<Field, EngineError> {
+    let mut fields = Vec::with_capacity(layout.primary_fields().len() + 2);
+    for (index, path) in layout.primary_fields().iter().enumerate() {
+        let (field, _) = definition.resolve(path).map_err(corrupt)?;
+        fields.push(Field::new(
+            format!("pk_{index}"),
+            relation::arrow_type(&field.logical_type),
+            false,
+        ));
+    }
+    for name in [REVISION, MUTATION] {
+        fields.push(Field::new(name, DataType::UInt64, false));
+    }
+    Ok(Field::new("", DataType::Struct(fields.into()), false))
 }
 
 fn capacity() -> EngineError {
