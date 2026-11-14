@@ -6,12 +6,21 @@
 - 工作区干净：`git status --short` 只允许一行 `?? kivodb-product-principle.md`。这个文件属于用户的其他工作：不要读取它作为本任务的依据，不要修改、暂存或删除它。
 不一致时停止并报告。
 
-前三次运行都停止了：
+前四次运行都停止了：
 - 第一次在预检之前停止，原因是 T5 与代码矛盾，plan 已经修订。
 - 第二次在预检 P2 停止，原因是恢复时 Delete 记录的预留不够，120287b 已经修复。
 - 第三次在预检 P4 停止，原因是 PK 列被导出为 view 类型，46eadd6 已经修复；plan 的 D7 和 6.4 也已修订：`pk_columns::projection` 同时给出 Arrow 目标类型。
-本次从第 0 步开始，P1–P4 全部重新运行。开始前把 tmp/realtime-visibility/ 中除 run-2026-11-14-p2/ 以外的文件移到 tmp/realtime-visibility/run-2026-11-14-p4/ 保留，然后重新写 tmp/realtime-visibility/progress.md 和 callers.md。临时测试可以参考 run-2026-11-14-p4/precheck-full-matrix.patch，但必须覆盖 plan 第 10 节列出的全部场景。
+- 第四次在实现中停止：P1–P4 在 46eadd6 上全部通过；6.4 中 `projection` 的返回类型写成了 `Expression`，Vortex 要求 `BoundExpression`。plan 已经修订为 `(BoundExpression, Field)`。
+
+预检不再重跑：第四次运行的 P1–P4 结果有效，因为之后只修改了 plan 和本 prompt，代码基线仍然是 46eadd6。本次的步骤：
+- 开始前把 tmp/realtime-visibility/ 中除 run-2026-11-14-p2/ 和 run-2026-11-14-p4/ 以外的文件移到 tmp/realtime-visibility/run-2026-11-14-interface/ 保留。
+- 重新写 tmp/realtime-visibility/progress.md 和 callers.md。在"预检结果"中引用 run-2026-11-14-interface/prechecks-p1-p4-final.log 和那次的需求复核表，写明 P1–P4 沿用第四次运行的结果及其理由。
+- 执行第 0 步（基线，构建产物已经清理，所以要重新运行），跳过第 1 步，从第 2 步（实现）继续。可以参考 run-2026-11-14-interface/implementation-stopped.patch，但以修订后的 plan 为准。
+- 第 4 步的检查和需求复核表中，P1–P4 一行引用第四次运行的证据。
+
 P4 的 timestamp 边界使用 0001-01-01T00:00:00Z、9999-12-30T22:00:00.999999Z 和 -1、0、1 微秒（用户决定，2026-11-14）。超出 jiff 范围的 timestamp 使 checkpoint 失败，这是另一个已记录的缺陷（tmp/pk-columns-arrow-type/progress.md 的遗留项），不在本任务中，也不是停止的理由。
+
+第三方库的精确类型名（用户决定，2026-11-14）：plan 中第三方库（Vortex、Arrow、DataFusion、Tokio）的类型名与依赖的实际签名不一致时，可以使用实际的类型，不需要停止。条件是这个接口的职责、行为、调用方和错误分类都不变。在进度记录的"决定"中写明 plan 的写法、实际的类型和依赖源码的位置，并在最后的报告中列为偏离。其他前提不成立或缺少接口的情况，仍然停止并报告。
 
 必须先读：
 - plan 全文，特别是：第 5 节（决定 D1–D8）、第 6 节（详细设计）、第 7 节（文件范围）、第 8 节（推进方式）、第 9 节（测试）、第 10 节（预检 P1–P4）。
