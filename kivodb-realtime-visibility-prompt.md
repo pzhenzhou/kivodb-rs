@@ -1,12 +1,15 @@
 任务：按已批准的详细设计 kivodb-realtime-visibility-plan.md（项目根目录）实现"实时可见（增量解析）"。这个 plan 已经冻结：不要修改它。实现中发现 plan 的前提不成立、缺少接口，或者预检不成立时，停止并报告证据，由用户决定是否修改 plan。
 
 开始时核对：
-- HEAD 是最后修改 plan 或本 prompt 的提交：`git log -1 --format=%H -- kivodb-realtime-visibility-plan.md kivodb-realtime-visibility-prompt.md` 的输出等于 `git rev-parse HEAD`。plan 的 T5 在 2026-11-09 修订过，所以 HEAD 不再是第一次提交 plan 的提交。
-- 代码基线仍然是 4f23551：`git diff --stat 4f23551 HEAD` 只包含 kivodb-realtime-visibility-plan.md 和 kivodb-realtime-visibility-prompt.md 两个文件。
-- 工作区干净（`git status --short` 没有输出）。
+- HEAD 是最后修改 plan 或本 prompt 的提交：`git log -1 --format=%H -- kivodb-realtime-visibility-plan.md kivodb-realtime-visibility-prompt.md` 的输出等于 `git rev-parse HEAD`。
+- 代码基线是 120287b（恢复时 Delete 记录的预留修复，见 plan 状态行 2026-11-14 的修订）：`git diff --stat 120287b HEAD` 只包含 kivodb-realtime-visibility-plan.md 和 kivodb-realtime-visibility-prompt.md 两个文件。
+- 工作区干净：`git status --short` 只允许一行 `?? kivodb-product-principle.md`。这个文件属于用户的其他工作：不要读取它作为本任务的依据，不要修改、暂存或删除它。
 不一致时停止并报告。
 
-上一次运行在预检之前停止，原因是 T5 与代码矛盾，plan 已经修订。本次从第 0 步开始，重新写 tmp/realtime-visibility/progress.md。
+前两次运行都停止了：
+- 第一次在预检之前停止，原因是 T5 与代码矛盾，plan 已经修订。
+- 第二次在预检 P2 停止，原因是恢复时 Delete 记录的预留不够，120287b 已经修复。
+本次从第 0 步开始，P1–P4 全部重新运行。开始前把 tmp/realtime-visibility/ 中已有的文件移到 tmp/realtime-visibility/run-2026-11-14-p2/ 保留，然后重新写 tmp/realtime-visibility/progress.md 和 callers.md。P2 的临时测试可以参考 run-2026-11-14-p2/precheck-evidence.patch，但必须覆盖 plan 第 10 节列出的全部场景。
 
 必须先读：
 - plan 全文，特别是：第 5 节（决定 D1–D8）、第 6 节（详细设计）、第 7 节（文件范围）、第 8 节（推进方式）、第 9 节（测试）、第 10 节（预检 P1–P4）。
