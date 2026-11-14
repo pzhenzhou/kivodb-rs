@@ -53,8 +53,7 @@ impl fmt::Debug for ScanContext {
     }
 }
 
-/// One unit of scan work (K2). A resolved real-time increment becomes a task
-/// of its own when resolution exists (V4).
+/// One unit of scan work. Resolved increment rows use ordinary Tail tasks.
 #[derive(Clone)]
 pub(super) enum ScanTask {
     /// The visible rows of one base file.

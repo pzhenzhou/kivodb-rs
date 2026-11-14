@@ -8,6 +8,7 @@ mod cache;
 mod conform;
 #[cfg(test)]
 mod conform_tests;
+mod covered;
 mod cursor;
 mod dynamic;
 mod error;
@@ -255,9 +256,16 @@ impl QueryService {
         #[cfg(test)]
         self.hooks.admitted().await;
         cancelled()?;
-        if let Some(increment) = snapshot.increment() {
-            increment.resolve()?;
-        }
+        let cancellation = registration.clone();
+        #[cfg(test)]
+        let resolution = self.hooks.resolution_probe();
+        let snapshot = snapshot
+            .resolve(&self.read, &self.config.write, move || {
+                #[cfg(test)]
+                resolution.check();
+                cancellation.is_cancelled()
+            })
+            .await?;
         let snapshot = Arc::new(snapshot);
         let stream =
             session::plan(self.context(registration, &snapshot, limits), &request.sql).await?;
@@ -356,9 +364,12 @@ impl QueryService {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::cell::{Cell, RefCell};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread::{self, ThreadId};
 
+    use tokio::runtime::{Handle, Id as RuntimeId};
     use tokio::sync::oneshot;
 
     use super::memory::QueryMemory;
@@ -392,6 +403,7 @@ pub(crate) mod tests {
     pub(crate) struct Hooks {
         pub hold: Mutex<Option<Hold>>,
         pub panic: AtomicBool,
+        pub resolution: Mutex<Option<ResolutionHold>>,
     }
 
     pub(crate) struct Hold {
@@ -399,7 +411,55 @@ pub(crate) mod tests {
         pub release: oneshot::Receiver<()>,
     }
 
+    pub(crate) struct ResolutionHold {
+        pub entered: oneshot::Sender<ResolutionThread>,
+        pub release: mpsc::Receiver<()>,
+    }
+
+    pub(crate) struct ResolutionThread {
+        pub worker: ThreadId,
+        pub blocking: ThreadId,
+        pub read_runtime: RuntimeId,
+        pub actual_runtime: RuntimeId,
+    }
+
+    pub(crate) struct ResolutionProbe {
+        checks: Cell<usize>,
+        hold: RefCell<Option<ResolutionHold>>,
+        worker: ThreadId,
+        runtime: RuntimeId,
+    }
+
+    impl ResolutionProbe {
+        pub(super) fn check(&self) {
+            self.checks.set(self.checks.get() + 1);
+            // One-row first revision: record check, mutation check, then the
+            // second record check. The first revision is complete at this hook.
+            if self.checks.get() == 3 {
+                let hold = self.hold.borrow_mut().take();
+                if let Some(hold) = hold {
+                    let _ = hold.entered.send(ResolutionThread {
+                        worker: self.worker,
+                        blocking: thread::current().id(),
+                        read_runtime: self.runtime,
+                        actual_runtime: Handle::current().id(),
+                    });
+                    let _ = hold.release.recv();
+                }
+            }
+        }
+    }
+
     impl Hooks {
+        pub(super) fn resolution_probe(&self) -> ResolutionProbe {
+            ResolutionProbe {
+                checks: Cell::new(0),
+                hold: RefCell::new(self.resolution.lock().unwrap().take()),
+                worker: thread::current().id(),
+                runtime: Handle::current().id(),
+            }
+        }
+
         /// Runs after admission, while the query holds its snapshot and grant.
         pub(crate) async fn admitted(&self) {
             if self.panic.swap(false, Ordering::AcqRel) {

@@ -30,6 +30,22 @@ pub struct RunPin {
     pub(crate) root: OrdMap<u64, Arc<RawRecord>>,
 }
 impl RunPin {
+    /// Join adjacent intervals from the same history without copying records.
+    pub(crate) fn extend(&self, next: &Self) -> Result<Self, EngineError> {
+        if self.identity != next.identity || self.through != next.after {
+            return Err(EngineError::Corruption {
+                reason: "non-adjacent run pins".into(),
+            });
+        }
+        Ok(Self {
+            reader: self.reader.clone(),
+            identity: self.identity.clone(),
+            after: self.after,
+            through: next.through,
+            root: self.root.clone().union(next.root.clone()),
+        })
+    }
+
     pub(crate) fn record(&self, revision: u64) -> Option<&Arc<RawRecord>> {
         if revision <= self.after || revision > self.through {
             return None;

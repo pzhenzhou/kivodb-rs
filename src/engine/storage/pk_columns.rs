@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use arrow_array::{Array, RecordBatch, StructArray};
 use arrow_schema::{DataType, Field};
-use vortex::array::dtype::Nullability;
+use vortex::array::dtype::{DType, Nullability};
+use vortex::array::expr::BoundExpression;
 use vortex::array::stream::ArrayStreamExt;
 use vortex::array::{VortexSessionExecute, expr};
 use vortex::arrow::ArrowSessionExt;
@@ -42,32 +43,8 @@ pub(crate) async fn decode(
     if rows.saturating_mul((layout.primary_fields().len() as u64 + 2) * 8) > decoded_bytes {
         return Err(capacity());
     }
-    let mut fields = Vec::new();
-    for (index, path) in layout.primary_fields().iter().enumerate() {
-        let mut value = expr::root();
-        for (depth, id) in path.0.iter().enumerate() {
-            let name = if depth == 0 {
-                format!("f_{id}")
-            } else {
-                definition
-                    .resolve(&FieldPath(path.0[..=depth].to_vec()))
-                    .map_err(corrupt)?
-                    .0
-                    .name
-                    .clone()
-            };
-            value = expr::get_item(name, value);
-        }
-        fields.push((format!("pk_{index}"), value));
-    }
-    for name in [REVISION, MUTATION] {
-        fields.push((name.to_owned(), expr::get_item(name, expr::root())));
-    }
-    let projection = expr::pack(fields, Nullability::NonNullable)
-        .bind(file.dtype())
-        .map_err(corrupt)?
-        .optimize_recursive()
-        .map_err(corrupt)?;
+    let (projection, target) =
+        projection(file.dtype(), definition, layout, /* stamps= */ true)?;
     let array = file
         .scan()
         .map_err(corrupt)?
@@ -77,7 +54,6 @@ pub(crate) async fn decode(
         .read_all()
         .await
         .map_err(corrupt)?;
-    let target = arrow_target(definition, layout)?;
     let arrow = session
         .arrow()
         .execute_arrow(array, Some(&target), &mut session.create_execution_ctx())
@@ -102,9 +78,41 @@ pub(crate) async fn decode(
     .map_err(corrupt)
 }
 
-/// Export the declared physical types; Vortex's defaults can produce view
-/// arrays that the key codec does not accept.
-fn arrow_target(definition: &TableDef, layout: &PhysicalLayout) -> Result<Field, EngineError> {
+/// Project the declared PK leaves and optional revision stamps.
+pub(crate) fn projection(
+    dtype: &DType,
+    definition: &TableDef,
+    layout: &PhysicalLayout,
+    stamps: bool,
+) -> Result<(BoundExpression, Field), EngineError> {
+    let mut fields = Vec::new();
+    for (index, path) in layout.primary_fields().iter().enumerate() {
+        let mut value = expr::root();
+        for (depth, id) in path.0.iter().enumerate() {
+            let name = if depth == 0 {
+                format!("f_{id}")
+            } else {
+                definition
+                    .resolve(&FieldPath(path.0[..=depth].to_vec()))
+                    .map_err(corrupt)?
+                    .0
+                    .name
+                    .clone()
+            };
+            value = expr::get_item(name, value);
+        }
+        fields.push((format!("pk_{index}"), value));
+    }
+    if stamps {
+        for name in [REVISION, MUTATION] {
+            fields.push((name.to_owned(), expr::get_item(name, expr::root())));
+        }
+    }
+    let projection = expr::pack(fields, Nullability::NonNullable)
+        .bind(dtype)
+        .map_err(corrupt)?
+        .optimize_recursive()
+        .map_err(corrupt)?;
     let mut fields = Vec::with_capacity(layout.primary_fields().len() + 2);
     for (index, path) in layout.primary_fields().iter().enumerate() {
         let (field, _) = definition.resolve(path).map_err(corrupt)?;
@@ -114,10 +122,15 @@ fn arrow_target(definition: &TableDef, layout: &PhysicalLayout) -> Result<Field,
             false,
         ));
     }
-    for name in [REVISION, MUTATION] {
-        fields.push(Field::new(name, DataType::UInt64, false));
+    if stamps {
+        for name in [REVISION, MUTATION] {
+            fields.push(Field::new(name, DataType::UInt64, false));
+        }
     }
-    Ok(Field::new("", DataType::Struct(fields.into()), false))
+    Ok((
+        projection,
+        Field::new("", DataType::Struct(fields.into()), false),
+    ))
 }
 
 fn capacity() -> EngineError {

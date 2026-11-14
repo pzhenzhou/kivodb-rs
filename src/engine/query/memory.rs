@@ -53,7 +53,7 @@ impl QueryMemory {
         let snapshot = capture()?;
         let grant = snapshot
             .increment()
-            .map_or(0, |increment| increment.bytes())
+            .map_or(Ok(0), |increment| increment.grant_bytes())?
             .saturating_add(self.operator_min_bytes);
         let grant = usize::try_from(grant).unwrap_or(usize::MAX);
         // Never satisfiable within this query's bound: reject without waiting.

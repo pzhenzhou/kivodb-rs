@@ -1,10 +1,12 @@
 //! Query entry through the public `Reader` interface: runtime ownership,
 //! registration, drain at Close, cancellation, admission, real-time capture
 //! and metrics. Ordering uses test hooks, not sleeps.
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use arrow_array::Int64Array;
 use tokio::sync::oneshot;
 
 use super::WriteTable;
@@ -232,23 +234,36 @@ async fn real_time_capture_pins_the_unindexed_delta_and_releases_it() {
     // With no unindexed data, real-time visibility plans like indexed (V7).
     select_one(&table, QueryRequest::new("SELECT 1")).await;
     table.inner.publication.lock().unwrap().index.pause = Some("query test".into());
-    table.put(batch(vec![1, 2, 3])).await.unwrap();
+    let ids = vec![1, 2, 3];
+    let expected: BTreeSet<_> = ids.iter().copied().collect();
+    table.put(batch(ids)).await.unwrap();
     {
         let publication = table.inner.publication.lock().unwrap();
         assert!(publication.index.view.queryable < publication.runs.ingested);
     }
     let before = readers(&table);
-    let error = table
-        .query(QueryRequest::new("SELECT 1"))
+    let mut cursor = table
+        .query(QueryRequest::new("SELECT id FROM realtime"))
         .await
-        .unwrap_err();
-    assert!(
-        matches!(error, EngineError::Unsupported { operation } if operation == "real-time increment resolution"),
-        "{error:?}"
-    );
+        .unwrap();
+    let mut actual = Vec::new();
+    while let Some(batch) = cursor.next().await.unwrap() {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        actual.extend(ids.values().iter().copied());
+    }
+    drop(cursor);
+    actual.sort_unstable();
+    assert_eq!(actual, expected.into_iter().collect::<Vec<_>>());
     // Indexed visibility ignores (Q, I] and plans.
     select_one(&table, indexed("SELECT 1")).await;
     until(|| readers(&table) == before).await;
     table.inner.publication.lock().unwrap().index.pause = None;
     db.close().await.unwrap();
 }
+
+#[path = "realtime_query_tests.rs"]
+mod realtime_query_tests;

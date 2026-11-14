@@ -1,6 +1,7 @@
 //! The pinned relation of one query (HLD 3.3–3.5, V3, V4, V7, M2).
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use datafusion::execution::memory_pool::MemoryReservation;
 use tokio::runtime::Handle;
@@ -10,14 +11,16 @@ use vortex::scan::selection::Selection;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 
 use super::objects::FileDeletions;
+use crate::common::config::WriteConfig;
+use crate::common::schema::TableDef;
 use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::format::page::FileKey;
 use crate::format::row_selection::{Domain, DomainKind, Membership, RowSelection, SelectionPage};
 use crate::format::{self, SelectionPayload};
-use crate::index::snapshot::FileOverlay;
-use crate::index::{LivePage, MemPageId};
+use crate::index::snapshot::{self, FileOverlay};
+use crate::index::{EncodedKey, IndexSnapshot, LivePage, MemPageId};
 use crate::object_store::ObjectError;
 use crate::storage::analytics::{FileState, SELECTION_PAGE_ROWS, SelectionMode};
 use crate::storage::runs::RunPin;
@@ -35,19 +38,31 @@ pub(crate) struct QuerySnapshot {
 
 struct Parts {
     view: Arc<ReadView>,
-    increment: Option<Increment>,
+    delta: Delta,
+}
+
+enum Delta {
+    None,
+    Pinned(Increment),
+    Resolved { after: u64 },
 }
 
 impl QuerySnapshot {
     /// `increment` is `None` for indexed visibility and for an empty delta (V7).
     pub(crate) fn new(view: Arc<ReadView>, increment: Option<Increment>) -> Self {
         Self {
-            parts: Some(Parts { view, increment }),
+            parts: Some(Parts {
+                view,
+                delta: increment.map_or(Delta::None, Delta::Pinned),
+            }),
         }
     }
 
     pub(crate) fn increment(&self) -> Option<&Increment> {
-        self.parts().increment.as_ref()
+        match &self.parts().delta {
+            Delta::Pinned(increment) => Some(increment),
+            Delta::None | Delta::Resolved { .. } => None,
+        }
     }
 
     pub(crate) fn view(&self) -> &Arc<ReadView> {
@@ -56,7 +71,63 @@ impl QuerySnapshot {
 
     /// The only constructor of visible-row selections (M2).
     pub(crate) fn visible_rows(&self) -> VisibleRows<'_> {
-        VisibleRows { view: self.view() }
+        VisibleRows {
+            parts: self.parts(),
+        }
+    }
+
+    /// Resolve the complete captured increment on the read blocking pool.
+    /// The query owner retains its admission grant until this job completes.
+    pub(crate) async fn resolve(
+        mut self,
+        read: &Handle,
+        write: &WriteConfig,
+        cancelled: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Self, EngineError> {
+        if !matches!(self.parts().delta, Delta::Pinned(_)) {
+            return Ok(self);
+        }
+        let write = write.clone();
+        read.spawn_blocking(move || {
+            let parts = self.parts.take().expect("resolution owns snapshot parts");
+            let Delta::Pinned(increment) = parts.delta else {
+                unreachable!("only pinned snapshots enter resolution");
+            };
+            let workspace = increment.delta.records().try_fold(0_u64, |sum, raw| {
+                sum.checked_add(raw.q_workspace).ok_or_else(memory_error)
+            })?;
+            let built = snapshot::build(
+                parts.view.roots(),
+                parts.view.schema(),
+                &increment.delta,
+                &resolution_budget(&write, workspace),
+                &cancelled,
+            )
+            .map_err(|error| match error {
+                EngineError::Closed if cancelled() => EngineError::Cancelled,
+                other => other,
+            })?;
+            let through = increment.delta.interval().1;
+            if built.through != through {
+                return Err(failure::corrupt("increment resolution did not reach I"));
+            }
+            let after = parts.view.queryable();
+            let tail = parts.view.tail().extend(&increment.delta)?;
+            let mut view = (*parts.view).clone();
+            view.roots = Arc::new(built.roots);
+            view.tail = tail;
+            view.queryable = through;
+            self.parts = Some(Parts {
+                view: Arc::new(view),
+                delta: Delta::Resolved { after },
+            });
+            Ok(self)
+        })
+        .await
+        .map_err(|error| EngineError::ComponentFailed {
+            component: "increment resolution",
+            reason: error.to_string(),
+        })?
     }
 
     fn parts(&self) -> &Parts {
@@ -91,22 +162,46 @@ impl Increment {
         Self { delta }
     }
 
-    /// Logical bytes of the pinned records. Resolution memory is O(delta), so
-    /// admission charges this size to the query grant (HLD 7.5).
-    pub(crate) fn bytes(&self) -> u64 {
-        self.delta
-            .root
-            .values()
-            .map(|record| record.logical_bytes())
-            .sum()
-    }
-
-    /// Replay the delta in memory into a private index (V4). The algorithm is
-    /// not implemented, so a real-time query with unindexed data stops here.
-    pub(crate) fn resolve(&self) -> Result<(), EngineError> {
-        Err(EngineError::Unsupported {
-            operation: "real-time increment resolution",
+    /// Write-time bounds for the increment's workspace and retained roots.
+    /// Admission reads metadata only; missing reservations indicate corruption.
+    pub(crate) fn grant_bytes(&self) -> Result<u64, EngineError> {
+        self.delta.records().try_fold(0_u64, |sum, raw| {
+            let lease = raw
+                .q_lease
+                .as_ref()
+                .ok_or_else(|| failure::corrupt("increment record without Q reservation"))?;
+            sum.checked_add(raw.q_workspace)
+                .and_then(|sum| sum.checked_add(lease.amount("Q retained")))
+                .ok_or_else(memory_error)
         })
+    }
+}
+
+/// Lift only batching bounds. Mutation ordering and workspace accounting stay
+/// with the index builder; one build must cover the entire captured interval.
+fn resolution_budget(write: &WriteConfig, workspace: u64) -> WriteConfig {
+    WriteConfig {
+        index_max_revisions: usize::MAX,
+        index_max_input_bytes: u64::MAX,
+        index_cpu_budget: Duration::MAX,
+        index_workspace_bytes: workspace,
+        ..write.clone()
+    }
+}
+
+/// The increment covers a base PK when its latest version is newer than Q.
+#[derive(Clone)]
+pub(crate) struct Hidden {
+    roots: Arc<IndexSnapshot>,
+    after: u64,
+}
+
+impl Hidden {
+    pub(crate) fn covers(&self, key: &EncodedKey) -> bool {
+        self.roots
+            .primary()
+            .get(key)
+            .is_some_and(|version| version.stamp.revision > self.after)
     }
 }
 
@@ -120,20 +215,30 @@ pub(crate) struct TailPage {
 /// Visible rows at Q: base rows not deleted by the persistent selection nor
 /// hidden by the in-memory `FileOverlay`, and Tail rows in `live` (M2, M5).
 pub(crate) struct VisibleRows<'a> {
-    view: &'a ReadView,
+    parts: &'a Parts,
 }
 
 impl VisibleRows<'_> {
     /// The visibility of one base file of this snapshot's manifest.
     pub(crate) fn file(&self, file: FileState) -> FileVisibility {
         let overlay = self
+            .parts
             .view
             .roots
             .base_overlay()
             .get(&FileKey::from_file(file.data()))
             .cloned();
+        let hidden = match self.parts.delta {
+            Delta::Resolved { after } => Some(Hidden {
+                roots: self.parts.view.roots.clone(),
+                after,
+            }),
+            Delta::None | Delta::Pinned(_) => None,
+        };
         FileVisibility {
-            directories: self.view.directories.clone(),
+            schema: self.parts.view.schema.clone(),
+            hidden,
+            directories: self.parts.view.directories.clone(),
             file,
             overlay,
         }
@@ -141,7 +246,8 @@ impl VisibleRows<'_> {
 
     /// Tail pages with live raw-run positions.
     pub(crate) fn tail(&self) -> Vec<TailPage> {
-        self.view
+        self.parts
+            .view
             .roots
             .live()
             .iter()
@@ -165,7 +271,9 @@ pub(crate) enum Visible {
 /// The inputs of one file's visible-row selection. It owns them, so a scan
 /// task can carry it.
 pub(crate) struct FileVisibility {
-    directories: Option<Arc<DirectorySnapshot>>,
+    pub(super) schema: Arc<TableDef>,
+    pub(super) hidden: Option<Hidden>,
+    pub(super) directories: Option<Arc<DirectorySnapshot>>,
     file: FileState,
     overlay: Option<FileOverlay>,
 }
@@ -179,13 +287,16 @@ impl FileVisibility {
     pub(super) async fn selection(
         &self,
         deletions: &FileDeletions,
+        covered: &[u64],
         charge: &MemoryReservation,
         deadline: Instant,
     ) -> Result<Visible, EngineError> {
         let deleted = self.file.deleted();
         match (deleted.mode(), &self.overlay) {
             (SelectionMode::All, _) => return Ok(Visible::Nothing),
-            (SelectionMode::None, None) => return Ok(Visible::Rows(Selection::All)),
+            (SelectionMode::None, None) if covered.is_empty() => {
+                return Ok(Visible::Rows(Selection::All));
+            }
             _ => {}
         }
         if Instant::now() >= deadline {
@@ -229,7 +340,7 @@ impl FileVisibility {
             })
             .sum();
         charge.try_grow(decoded).map_err(|_| memory_error())?;
-        let result = merge(rows, &pages, self.overlay.as_ref(), charge);
+        let result = merge(rows, &pages, self.overlay.as_ref(), covered, charge);
         drop(pages);
         charge.shrink(decoded);
         result
@@ -247,6 +358,7 @@ fn merge(
     rows: u64,
     deleted: &BTreeMap<u64, SelectionPage>,
     overlay: Option<&FileOverlay>,
+    covered: &[u64],
     charge: &MemoryReservation,
 ) -> Result<Visible, EngineError> {
     let upper = usize::try_from(rows / 2)
@@ -255,7 +367,7 @@ fn merge(
         .ok_or_else(memory_error)?;
     charge.try_grow(upper).map_err(|_| memory_error())?;
     let mut count = 0;
-    walk_deleted(rows, deleted, overlay, |_| count += 1)?;
+    walk_deleted(rows, deleted, overlay, covered, |_| count += 1)?;
     if count == rows {
         charge.shrink(upper);
         return Ok(Visible::Nothing);
@@ -264,7 +376,7 @@ fn merge(
     let selected = if include { rows - count } else { count };
     let mut indices = Vec::with_capacity(selected as usize);
     let mut next = 0;
-    walk_deleted(rows, deleted, overlay, |ordinal| {
+    walk_deleted(rows, deleted, overlay, covered, |ordinal| {
         if include {
             indices.extend(next..ordinal);
             next = ordinal + 1;
@@ -289,6 +401,7 @@ fn walk_deleted(
     rows: u64,
     deleted: &BTreeMap<u64, SelectionPage>,
     overlay: Option<&FileOverlay>,
+    covered: &[u64],
     mut visit: impl FnMut(u64),
 ) -> Result<(), EngineError> {
     let mut persistent = deleted.iter().peekable();
@@ -296,12 +409,22 @@ fn walk_deleted(
         .into_iter()
         .flat_map(|overlay| overlay.pages.iter())
         .peekable();
-    while persistent.peek().is_some() || recent.peek().is_some() {
-        let number = match (persistent.peek(), recent.peek()) {
-            (Some((left, _)), Some((right, _))) => **left.min(right),
-            (Some((number, _)), None) | (None, Some((number, _))) => **number,
-            (None, None) => break,
-        };
+    if covered.last().is_some_and(|ordinal| *ordinal >= rows)
+        || covered.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return Err(failure::corrupt("covered row domain/order"));
+    }
+    let mut covered = covered.iter().copied().peekable();
+    loop {
+        let number = [
+            persistent.peek().map(|(number, _)| **number),
+            recent.peek().map(|(number, _)| **number),
+            covered.peek().map(|row| row / SELECTION_PAGE_ROWS as u64),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        let Some(number) = number else { break };
         let (start, end) = format::selection_span(rows, number).map_err(failure::corrupt)?;
         let mut words = [0u64; SELECTION_PAGE_ROWS / 64];
         let mut set = |offset: u64| {
@@ -357,6 +480,9 @@ fn walk_deleted(
                 set(offset as u64);
             }
         }
+        while covered.peek().is_some_and(|ordinal| *ordinal < end) {
+            set(covered.next().expect("peeked covered ordinal") - start);
+        }
         for (index, mut word) in words.into_iter().enumerate() {
             while word != 0 {
                 visit(start + index as u64 * 64 + u64::from(word.trailing_zeros()));
@@ -370,3 +496,7 @@ fn walk_deleted(
 #[cfg(test)]
 #[path = "snapshot_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "increment_tests.rs"]
+mod increment_tests;

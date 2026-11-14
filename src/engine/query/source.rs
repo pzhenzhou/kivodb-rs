@@ -1,9 +1,9 @@
 //! One base task: the visible rows of one data file through Vortex (HLD 1.5,
 //! M4, E7, 6.2).
 //!
-//! The task computes the visible-row selection first, so a file without
-//! visible rows needs no I/O. It then opens the file through `FileReader` and
-//! the read cache, and reuses the vortex-datafusion v2 adapter for the scan
+//! The task computes the visible-row selection before the projected scan.
+//! A nonempty increment requires a PK pre-read through the same `FileReader`
+//! and read cache. The task reuses the vortex-datafusion v2 adapter for the scan
 //! and the Arrow conversion. `VisibleFileSource` is the only place that sets
 //! the row selection, so projection, filter and limit cannot drop it.
 use std::future::Future;
@@ -22,7 +22,7 @@ use tokio::sync::OnceCell;
 use vortex::array::stats::StatsSet;
 use vortex::dtype::{DType, FieldPath};
 use vortex::error::VortexResult;
-use vortex::file::{Footer, OpenOptionsSessionExt};
+use vortex::file::{Footer, OpenOptionsSessionExt, VortexFile};
 use vortex::scan::selection::Selection;
 use vortex::scan::{DataSource, DataSourceRef, DataSourceScanRef, ScanRequest};
 use vortex::session::VortexSession;
@@ -55,7 +55,7 @@ pub(super) const BASE_TASK_ROWS: u64 = 16_384;
 
 /// Shared immutable inputs of all row-range tasks of one file.
 pub(super) struct FileScan {
-    visibility: FileVisibility,
+    pub(super) visibility: FileVisibility,
     visible: OnceCell<Arc<VisibleSelection>>,
     footer: OnceCell<Arc<FileFooter>>,
 }
@@ -97,11 +97,18 @@ impl BaseScan {
             .get_or_try_init(|| async {
                 let pool: Arc<dyn MemoryPool> = self.reads.registration.memory().clone();
                 let charge = MemoryConsumer::new("file visibility").register(&pool);
+                let covered = match &file.visibility.hidden {
+                    Some(hidden) => self.covered(file, hidden, &charge).await?,
+                    None => Vec::new(),
+                };
                 let deletions = FileDeletions::new(self.cache.clone(), self.reads.clone());
                 let selection = file
                     .visibility
-                    .selection(&deletions, &charge, self.reads.deadline())
+                    .selection(&deletions, &covered, &charge, self.reads.deadline())
                     .await?;
+                let covered_bytes = covered.capacity() * size_of::<u64>();
+                drop(covered);
+                charge.shrink(covered_bytes);
                 Ok::<_, EngineError>(Arc::new(VisibleSelection {
                     selection,
                     _charge: charge,
@@ -115,6 +122,55 @@ impl BaseScan {
             }
             Visible::Rows(selection) => selection.clone(),
         };
+        let pool: Arc<dyn MemoryPool> = self.reads.registration.memory().clone();
+        let charge = Arc::new(MemoryConsumer::new("scan segments").register(&pool));
+        let opened = self.open(file, charge.clone()).await?;
+        let source = Arc::new(VisibleFileSource {
+            inner: opened.data_source().map_err(from_vortex)?,
+            selection,
+            row_range: rows,
+        });
+        let adapter = VortexDataSource::builder(source, self.session.clone())
+            .with_arrow_schema(stored.clone())
+            .with_some_projection(projection.for_file(file.visibility.file()))
+            .build()
+            .await
+            .map_err(from_vortex)?;
+        let adapter = adapter
+            .repartitioned(TASK_SPLITS, 0, None)
+            .map_err(from_datafusion)?
+            .ok_or_else(|| EngineError::ComponentFailed {
+                component: "query file scan",
+                reason: "the Vortex adapter rejected its split bound".into(),
+            })?;
+        let batches = adapter.open(0, context).map_err(from_datafusion)?;
+        let schema = output.clone();
+        let batches = batches.map(move |batch| {
+            let _charge = &charge;
+            batch.and_then(|batch| {
+                if schema.fields().is_empty() {
+                    return RecordBatch::try_new_with_options(
+                        schema.clone(),
+                        Vec::new(),
+                        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+                    )
+                    .map_err(Into::into);
+                }
+                conform::conform(batch.columns().to_vec(), &schema).map_err(to_datafusion)
+            })
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            output.clone(),
+            batches,
+        )))
+    }
+
+    /// Share the footer, checksums and charged segment source with PK pre-reads.
+    pub(super) async fn open(
+        &self,
+        file: &FileScan,
+        charge: Arc<MemoryReservation>,
+    ) -> Result<VortexFile, EngineError> {
         let object = file.visibility.file().data().data();
         let footer = file
             .footer
@@ -162,8 +218,6 @@ impl BaseScan {
             .open_read(direct.clone())
             .await
             .map_err(from_vortex)?;
-        let pool: Arc<dyn MemoryPool> = self.reads.registration.memory().clone();
-        let charge = Arc::new(MemoryConsumer::new("scan segments").register(&pool));
         let segments = FileSegments::new(
             self.cache.file(object.clone()),
             opened.segment_source(),
@@ -173,45 +227,7 @@ impl BaseScan {
             charge.clone(),
             self.reads.registration.clone(),
         );
-        let opened = opened.with_segment_source(Arc::new(segments));
-        let source = Arc::new(VisibleFileSource {
-            inner: opened.data_source().map_err(from_vortex)?,
-            selection,
-            row_range: rows,
-        });
-        let adapter = VortexDataSource::builder(source, self.session.clone())
-            .with_arrow_schema(stored.clone())
-            .with_some_projection(projection.for_file(file.visibility.file()))
-            .build()
-            .await
-            .map_err(from_vortex)?;
-        let adapter = adapter
-            .repartitioned(TASK_SPLITS, 0, None)
-            .map_err(from_datafusion)?
-            .ok_or_else(|| EngineError::ComponentFailed {
-                component: "query file scan",
-                reason: "the Vortex adapter rejected its split bound".into(),
-            })?;
-        let batches = adapter.open(0, context).map_err(from_datafusion)?;
-        let schema = output.clone();
-        let batches = batches.map(move |batch| {
-            let _charge = &charge;
-            batch.and_then(|batch| {
-                if schema.fields().is_empty() {
-                    return RecordBatch::try_new_with_options(
-                        schema.clone(),
-                        Vec::new(),
-                        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
-                    )
-                    .map_err(Into::into);
-                }
-                conform::conform(batch.columns().to_vec(), &schema).map_err(to_datafusion)
-            })
-        });
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            output.clone(),
-            batches,
-        )))
+        Ok(opened.with_segment_source(Arc::new(segments)))
     }
 }
 
