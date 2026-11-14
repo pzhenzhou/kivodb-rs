@@ -93,10 +93,24 @@ impl KeyCodec {
                 BoundValue::new(array.as_ref(), &field.logical_type)?,
             ));
         }
+        let logical = definition
+            .key(definition.primary_key())
+            .ok_or(KeyError::InvalidInput("projected PK shape"))?
+            .fields
+            .iter()
+            .map(|path| {
+                layout
+                    .primary_fields()
+                    .iter()
+                    .position(|physical| physical == path)
+                    .ok_or(KeyError::InvalidInput("projected PK shape"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(BoundKeys {
             bindings,
             keys: BTreeMap::new(),
             primary: (0..columns.len()).collect(),
+            logical,
             timeline: Vec::new(),
             rows,
             max_bytes: self.max_bytes,
@@ -398,6 +412,7 @@ impl KeyCodec {
         Ok(BoundKeys {
             bindings,
             keys,
+            logical: primary.clone(),
             primary,
             timeline,
             rows: batch.num_rows(),
@@ -412,12 +427,21 @@ pub struct BoundKeys<'a> {
     bindings: Vec<(FieldPath, BoundValue<'a>)>,
     keys: BTreeMap<KeyId, Vec<usize>>,
     primary: Vec<usize>,
+    logical: Vec<usize>,
     timeline: Vec<usize>,
     rows: usize,
     max_bytes: usize,
 }
 
 impl BoundKeys<'_> {
+    /// Encode the declared PK field order used by WAL and increment keys.
+    pub(crate) fn logical_primary_at(&self, row: usize) -> Result<EncodedKey, KeyError> {
+        if row >= self.rows {
+            return Err(KeyError::InvalidInput("projected PK ordinal"));
+        }
+        self.tuple(&self.logical, row)
+    }
+
     pub(crate) fn primary_at(&self, row: usize) -> Result<EncodedKey, KeyError> {
         if row >= self.rows {
             return Err(KeyError::InvalidInput("projected PK ordinal"));

@@ -90,7 +90,7 @@ impl BaseScan {
                     }
                     task::yield_now().await;
                 }
-                if hidden.covers(&keys.primary_at(row).map_err(key_error)?) {
+                if hidden.covers(&keys.logical_primary_at(row).map_err(key_error)?) {
                     if covered.len() == covered.capacity() {
                         let capacity = covered.capacity().saturating_mul(2).max(32);
                         let capacity =

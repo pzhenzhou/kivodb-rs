@@ -442,3 +442,178 @@ async fn t6_empty_delta_has_identical_object_requests() {
     );
     db.close().await.unwrap();
 }
+
+fn compound_batch(a: i64, b: i64, version: i64) -> RecordBatch {
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+            Field::new("value", DataType::Null, true),
+        ])),
+        vec![
+            Arc::new(Int64Array::from(vec![a])),
+            Arc::new(Int64Array::from(vec![b])),
+            Arc::new(Int64Array::from(vec![version])),
+            Arc::new(NullArray::new(1)),
+        ],
+    )
+    .unwrap()
+}
+
+async fn compound_primary_model(kind: MutationKind) {
+    for order in ["identity", "partition", "sort"] {
+        let dir = tempfile::tempdir().unwrap();
+        let memory = Arc::new(Memory::default());
+        let db = Database::initialize(
+            memory.clone(),
+            publication_tests::configured(&dir),
+            "pk-order".into(),
+        )
+        .await
+        .unwrap();
+        let mut spec = serde_json::json!({
+            "name":"pk_order",
+            "columns":{"a":{"type":"int64"},"b":{"type":"int64"},"v":{"type":"int64"}},
+            "keys":{"pk":["a","b"],"part":["b"],"vk":["v"]},
+            "primary_key":"pk", "value":{"nullable":true}
+        });
+        match order {
+            "partition" => spec["partition_key"] = "part".into(),
+            "sort" => spec["sort_key"] = "part".into(),
+            _ => {}
+        }
+        let receipt = db
+            .catalog()
+            .create_table(
+                serde_json::from_value(spec).unwrap(),
+                CreateOptions {
+                    operation_id: "create".into(),
+                    if_not_exists: false,
+                },
+            )
+            .await
+            .unwrap();
+        let table = db.writer(&receipt.identity).unwrap();
+        let mut model = BTreeMap::new();
+        let first = table
+            .put(Put {
+                records: compound_batch(1, 10, 1),
+            })
+            .await
+            .unwrap();
+        model.insert((1, 10), 1);
+        table.await_queryable(first.revision()).await.unwrap();
+        checkpoint(&table).await;
+        let at_q = model.clone();
+        table.inner.publication.lock().unwrap().index.pause = Some("PK order model".into());
+        match kind {
+            MutationKind::Put => {
+                table
+                    .put(Put {
+                        records: compound_batch(1, 10, 2),
+                    })
+                    .await
+                    .unwrap();
+                model.insert((1, 10), 2);
+            }
+            MutationKind::Delete => {
+                // Delete has no public API. Replay a decided logical PK while index is paused.
+                let revision = table.progress().unwrap().ingested().revision + 1;
+                let definition = &table.inner.definition;
+                let payload = compound_batch(1, 10, 0);
+                let codec = KeyCodec::new(definition.limits());
+                let bound = codec.bind(definition, &payload).unwrap();
+                let record = DecidedRecord {
+                    revision,
+                    schema_version: definition.schema_version(),
+                    body: RecordBody::Data {
+                        operation_id: format!("delete-{revision}"),
+                        request_digest: [0; 32],
+                        result: OperationResult {
+                            status: OperationStatus::Succeeded,
+                            revision,
+                            observed_checkpoint: 0,
+                            affected_rows: 1,
+                        },
+                        mutations: vec![Mutation {
+                            primary_key: bound.primary_at(0).unwrap().as_bytes().to_vec(),
+                            kind,
+                            payload_row: None,
+                        }],
+                        payload: None,
+                    },
+                };
+                table
+                    .inner
+                    .service
+                    .wal
+                    .submit(AppendGroup {
+                        identity: table.identity().clone(),
+                        records: vec![record.clone()],
+                    })
+                    .unwrap()
+                    .wait()
+                    .await
+                    .unwrap();
+                table.replay(record).unwrap();
+                model.remove(&(1, 10));
+            }
+        }
+        for (visibility, expected) in [(Visibility::Indexed, &at_q), (Visibility::RealTime, &model)]
+        {
+            cache_tests::clear(&table.inner.service.queries).await;
+            memory.ranges.lock().unwrap().requests.clear();
+            memory.reads.lock().unwrap().clear();
+            let before = table.read_sample();
+            let batches = collect(
+                &table,
+                QueryRequest {
+                    visibility,
+                    ..QueryRequest::new("SELECT a, b, v FROM pk_order")
+                },
+            )
+            .await;
+            released(&table, 0).await;
+            let mut actual = Vec::new();
+            for batch in &batches {
+                let first = integers(batch, "a");
+                let second = integers(batch, "b");
+                let versions = integers(batch, "v");
+                actual.extend(
+                    (0..batch.num_rows()).map(|row| (first[row], second[row], versions[row])),
+                );
+            }
+            actual.sort_unstable();
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|(&(a, b), &version)| (a, b, version))
+                .collect();
+            let sample = table.read_sample();
+            let requests =
+                memory.ranges.lock().unwrap().requests.len() + memory.reads.lock().unwrap().len();
+            println!(
+                "PK_ORDER kind={kind:?} order={order} visibility={visibility:?} scan_files={} object_requests={requests} scan_bytes={} rows={actual:?}",
+                sample.scan_files - before.scan_files,
+                sample.scan_bytes - before.scan_bytes
+            );
+            assert_eq!(
+                actual, expected,
+                "logical PK last-mutation model: {kind:?}, {order}, {visibility:?}"
+            );
+        }
+        table.inner.publication.lock().unwrap().index.pause = None;
+        db.close().await.unwrap();
+    }
+}
+
+// These tests use parallel query and blocking workers. The index pause fixes Q before the mutation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t0_reordered_primary_put_matches_model() {
+    compound_primary_model(MutationKind::Put).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t0_reordered_primary_delete_matches_model() {
+    compound_primary_model(MutationKind::Delete).await;
+}
