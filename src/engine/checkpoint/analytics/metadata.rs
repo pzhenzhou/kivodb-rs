@@ -6,8 +6,9 @@ use arrow_schema::{DataType, Field, Schema};
 
 use super::super::{bound, corrupt};
 use crate::common::config::ArtifactCaps;
-use crate::common::schema::{Field as DeclaredField, LogicalType, TableDef};
+use crate::common::schema::{Field as DeclaredField, FieldPath, LogicalType, TableDef};
 use crate::domain::error::EngineError;
+use crate::format::zonemap::{self, Statistic};
 
 /// One row per file, with original Arrow scalar types. Field identities, not
 /// display names, bind nested statistics across schema renames.
@@ -91,14 +92,10 @@ pub(crate) fn statistics(
                         Err(error) => return Err(super::super::key_error(error)),
                     }
                 }
-                let suffix = path
-                    .iter()
-                    .map(u64::to_string)
-                    .collect::<Vec<_>>()
-                    .join("_");
-                for (prefix, value) in [("min", minimum), ("max", maximum)] {
+                let field_path = FieldPath(path.clone());
+                for (kind, value) in [(Statistic::Min, minimum), (Statistic::Max, maximum)] {
                     self.fields.push(Field::new(
-                        format!("{prefix}_{suffix}"),
+                        zonemap::statistic_name(kind, &field_path),
                         array.data_type().clone(),
                         true,
                     ));
@@ -109,7 +106,7 @@ pub(crate) fn statistics(
                     );
                 }
                 self.fields.push(Field::new(
-                    format!("nulls_{suffix}"),
+                    zonemap::statistic_name(Statistic::Nulls, &field_path),
                     DataType::UInt64,
                     false,
                 ));
@@ -466,15 +463,19 @@ pub(crate) fn statistics_schema(definition: &TableDef) -> Arc<Schema> {
                 _ => None,
             };
             if let Some(data_type) = data_type {
-                let suffix = path
-                    .iter()
-                    .map(u64::to_string)
-                    .collect::<Vec<_>>()
-                    .join("_");
-                output.push(Field::new(format!("min_{suffix}"), data_type.clone(), true));
-                output.push(Field::new(format!("max_{suffix}"), data_type, true));
+                let field_path = FieldPath(path.clone());
                 output.push(Field::new(
-                    format!("nulls_{suffix}"),
+                    zonemap::statistic_name(Statistic::Min, &field_path),
+                    data_type.clone(),
+                    true,
+                ));
+                output.push(Field::new(
+                    zonemap::statistic_name(Statistic::Max, &field_path),
+                    data_type,
+                    true,
+                ));
+                output.push(Field::new(
+                    zonemap::statistic_name(Statistic::Nulls, &field_path),
                     DataType::UInt64,
                     false,
                 ));

@@ -12,6 +12,7 @@ use bytes::Bytes;
 use super::page::{arrays, values};
 use super::{DataFileRef, FormatError, ObjectRef, SelectionMode, SelectionRoot, schema};
 use crate::common::config::ArtifactCaps;
+use crate::common::schema::FieldPath;
 use crate::resources::Retained;
 
 pub(crate) mod codec;
@@ -26,6 +27,30 @@ pub use snapshot::Snapshot;
 const SPARSE: usize = schema::DATA_FILE_FIELDS;
 const PK_COVERED: usize = SPARSE + 1;
 const BLOOMS: usize = SPARSE + 2;
+
+/// The persisted statistic for one declared scalar leaf.
+#[derive(Clone, Copy)]
+pub(crate) enum Statistic {
+    Min,
+    Max,
+    Nulls,
+}
+
+/// Stable field IDs bind statistics across display-name changes.
+pub(crate) fn statistic_name(kind: Statistic, path: &FieldPath) -> String {
+    let prefix = match kind {
+        Statistic::Min => "min",
+        Statistic::Max => "max",
+        Statistic::Nulls => "nulls",
+    };
+    let suffix = path
+        .0
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join("_");
+    format!("{prefix}_{suffix}")
+}
 
 pub(crate) fn bad() -> FormatError {
     FormatError::Corruption("zonemap metadata")

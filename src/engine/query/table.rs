@@ -30,7 +30,7 @@ impl KivoTable {
         Self { context }
     }
 
-    fn plan(
+    async fn plan(
         &self,
         state: &dyn Session,
         projection: Option<&Vec<usize>>,
@@ -56,21 +56,33 @@ impl KivoTable {
             })
             .transpose()?;
         let rows = self.context.snapshot.visible_rows();
-        let mut tasks: Vec<ScanTask> =
-            Candidates::select(&self.context.snapshot, predicate, &schema)
-                .map_err(to_datafusion)?
-                .into_iter()
-                .flat_map(|file| {
-                    let count = file.data().row_count();
-                    let file = Arc::new(FileScan::new(rows.file(file)));
-                    (0..count)
-                        .step_by(BASE_TASK_ROWS as usize)
-                        .map(move |start| ScanTask::Base {
-                            file: file.clone(),
-                            rows: start..(start + BASE_TASK_ROWS).min(count),
-                        })
-                })
-                .collect();
+        let selected = Candidates::select(&self.context.snapshot, predicate, &schema)
+            .await
+            .map_err(to_datafusion)?;
+        debug_assert_eq!(
+            selected.files.len() as u64 + selected.pruned,
+            self.context
+                .snapshot
+                .view()
+                .directories()
+                .and_then(|directories| directories.files.as_ref())
+                .map_or(0, |files| files.directory.len() as u64),
+            "selection must account for every base file"
+        );
+        let mut tasks: Vec<ScanTask> = selected
+            .files
+            .into_iter()
+            .flat_map(|file| {
+                let count = file.data().row_count();
+                let file = Arc::new(FileScan::new(rows.file(file)));
+                (0..count)
+                    .step_by(BASE_TASK_ROWS as usize)
+                    .map(move |start| ScanTask::Base {
+                        file: file.clone(),
+                        rows: start..(start + BASE_TASK_ROWS).min(count),
+                    })
+            })
+            .collect();
         tasks.extend(tail::groups(rows.tail()).into_iter().map(ScanTask::Tail));
         Ok(Arc::new(ScanExec::new(
             self.context.clone(),
@@ -111,8 +123,7 @@ impl TableProvider for KivoTable {
         'life3: 'async_trait,
         Self: 'async_trait,
     {
-        let plan = self.plan(state, projection, filters);
-        Box::pin(async move { plan })
+        Box::pin(self.plan(state, projection, filters))
     }
 
     /// `Inexact`: the scan receives every filter for access-path choice and

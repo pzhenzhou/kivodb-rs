@@ -617,3 +617,6 @@ async fn t0_reordered_primary_put_matches_model() {
 async fn t0_reordered_primary_delete_matches_model() {
     compound_primary_model(MutationKind::Delete).await;
 }
+
+#[path = "pruning_query_tests.rs"]
+mod pruning_query_tests;
