@@ -56,6 +56,8 @@ mod tests;
 #[cfg(test)]
 mod index_tests;
 #[cfg(test)]
+mod replay_reservation_tests;
+#[cfg(test)]
 mod resource_tests;
 
 #[cfg(test)]

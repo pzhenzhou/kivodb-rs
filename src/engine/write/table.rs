@@ -18,7 +18,7 @@ use super::{checkpoint_tests, index_tests, publication_tests, tests};
 use crate::admission::PutAdmission;
 use crate::api::{CloseReport, CommitResult};
 use crate::authority::Head;
-use crate::common::config::KivoConfig;
+use crate::common::config::{self, KivoConfig};
 use crate::common::identity::{LogIdentity, OperationId};
 use crate::common::schema::TableDef;
 use crate::domain::error::{EngineError, ResourceRejection, UnknownCause};
@@ -489,26 +489,41 @@ impl WriteTable {
         }
         let (raw, state, workspace) = match &record.body {
             RecordBody::Data {
-                payload: Some(batch),
-                mutations,
-                ..
+                payload, mutations, ..
             } => {
-                let raw = input::input_bytes(batch)
+                let raw = payload
+                    .as_ref()
+                    .map_or(0, input::input_bytes)
                     .saturating_add(2048)
-                    .saturating_add(
-                        mutations
-                            .iter()
-                            .map(|m| m.primary_key.capacity() as u64 + 128)
-                            .sum::<u64>(),
-                    );
-                let (state, scratch) = input::index_cost(
-                    &self.inner.definition,
-                    batch,
-                    config.write.index_retained_bytes,
-                )?;
+                    .saturating_add(mutations.iter().fold(0_u64, |bytes, mutation| {
+                        bytes
+                            .saturating_add(mutation.primary_key.capacity() as u64)
+                            .saturating_add(128)
+                    }));
+                let (state, scratch) = if let Some(batch) = payload {
+                    input::index_cost(
+                        &self.inner.definition,
+                        batch,
+                        config.write.index_retained_bytes,
+                    )?
+                } else {
+                    // WAL validation permits only Delete mutations without a
+                    // payload. They create no named keys or field keys.
+                    let key_bytes = mutations.iter().fold(0_u64, |bytes, mutation| {
+                        bytes.saturating_add(mutation.primary_key.len() as u64)
+                    });
+                    config::index_revision_cost(
+                        mutations.len() as u64,
+                        key_bytes,
+                        0,
+                        0,
+                        0,
+                        config.write.index_retained_bytes,
+                    )
+                };
                 (raw, state, scratch.saturating_add(raw))
             }
-            _ => (2048, 4096, 4096),
+            RecordBody::Schema { .. } => (2048, 4096, 4096),
         };
         if workspace > config.write.index_workspace_bytes {
             return Err(EngineError::ResourceExhausted {

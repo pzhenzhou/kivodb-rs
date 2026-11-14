@@ -1,5 +1,9 @@
 //! Conservative input-dependent costs for the current Arrow/IPC write pipeline.
 
+// A full live page has 65,536 bits. The index builder also charges 256 bytes
+// for its dirty-page entry. Keep the page-copy bound in this cost model.
+const LIVE_PAGE_WORK_BYTES: u64 = 8192 + 256;
+
 /// Counts come from a bounded metadata walk of the physical Arrow shape.
 /// Dictionary child counts include worst-case expansion through every index.
 #[derive(Clone, Copy, Debug, Default)]
@@ -47,6 +51,9 @@ impl WriteShape {
 /// A 2 KiB node covers keys, child pointers and short FieldPath clones; longer
 /// paths add their owned u64 cells. Three copied paths cover replace/split/merge.
 /// Generation leases conservatively retain each revision's path allocation.
+/// Payload-free Delete records pass their mutation count and PK bytes with
+/// zero fields, paths and path depth. They can still copy one old live page
+/// per mutation; callers add the raw record cost to the returned workspace.
 pub(crate) fn index_revision_cost(
     rows: u64,
     key_bytes: u64,
@@ -74,11 +81,17 @@ pub(crate) fn index_revision_cost(
         .saturating_mul(node)
         .saturating_mul(3)
         .saturating_add(key_bytes.saturating_mul(32))
-        .saturating_add(rows.saturating_mul(fields).saturating_mul(16_896))
+        .saturating_add(
+            rows.saturating_mul(fields)
+                .saturating_mul(2 * LIVE_PAGE_WORK_BYTES),
+        )
         .saturating_add(4096);
     let scratch = key_bytes
         .saturating_mul(16)
-        .saturating_add(rows.saturating_mul(fields).saturating_mul(16_896))
+        .saturating_add(
+            rows.saturating_mul(fields.saturating_mul(2).max(1))
+                .saturating_mul(LIVE_PAGE_WORK_BYTES),
+        )
         .saturating_add(rows.saturating_mul(512))
         .saturating_add(4096);
     (state, scratch)
