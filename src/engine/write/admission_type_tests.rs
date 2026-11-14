@@ -21,6 +21,7 @@ use super::{WriteTable, input};
 use crate::api::{Put, QueryableTracker, Reader, RecordCursor, Writer};
 use crate::catalog::{CreateOptions, TableSpec};
 use crate::common::config::{DynamicLimits, StorageLimits};
+use crate::common::schema::LogicalType;
 use crate::domain::error::EngineError;
 use crate::domain::record::RecordBody;
 use crate::object_store::{MetadataObjects, ReadTarget};
@@ -382,6 +383,79 @@ async fn w3_stored_schemas_follow_declaration_and_rows_match_model() {
         matches!(table.put(Put{records:invalid}).await,Err(EngineError::InvalidInput{reason}) if reason.contains("field identity"))
     );
     assert_eq!(table.progress().unwrap().ingested(), before);
+    db.close().await.unwrap();
+}
+
+/// A timestamp outside the declared domain rejects before a revision, as a key
+/// or as a nested value; both bounds pass Q and checkpoint unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w4_timestamp_domain_rejects_before_revision_and_bounds_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(&dir).await;
+    let (min, max) = (
+        *LogicalType::TIMESTAMP_MICROS.start(),
+        *LogicalType::TIMESTAMP_MICROS.end(),
+    );
+    // `records` also stores value + 1, so the largest probe is i64::MAX - 1.
+    let outside = [min - 1, max + 1, i64::MIN, i64::MAX - 1];
+    let out_of_range = |error: EngineError, value: i64| {
+        assert!(
+            matches!(&error, EngineError::InvalidInput { reason }
+                if reason.contains("timestamp out of range")),
+            "{value}: {error:?}"
+        );
+    };
+
+    let key: TableSpec = serde_json::from_value(serde_json::json!({
+        "name":"timestamp_key","columns":{"at":{"type":"timestamp_us_utc"}},
+        "keys":{"pk":["at"]},"primary_key":"pk","value":{"nullable":true}
+    }))
+    .unwrap();
+    let created = db
+        .catalog()
+        .create_table(
+            key,
+            CreateOptions {
+                operation_id: "create-timestamp-key".into(),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap();
+    let keyed = db.writer(&created.identity).unwrap();
+    let revision = keyed.progress().unwrap().ingested();
+    for value in outside {
+        let at: ArrayRef =
+            Arc::new(TimestampMicrosecondArray::from(vec![value]).with_timezone("UTC"));
+        let records = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("at", at.data_type().clone(), false),
+                Field::new("value", DataType::Utf8, true),
+            ])),
+            vec![at, Arc::new(StringArray::from(vec![None::<&str>]))],
+        )
+        .unwrap();
+        out_of_range(keyed.put(Put { records }).await.unwrap_err(), value);
+        assert_eq!(keyed.progress().unwrap().ingested(), revision);
+    }
+
+    let table = nested_table(&db, "timestamp_domain").await;
+    let revision = table.progress().unwrap().ingested();
+    for value in outside {
+        let records = records(&[(1, value)], Form::Canonical);
+        out_of_range(table.put(Put { records }).await.unwrap_err(), value);
+        assert_eq!(table.progress().unwrap().ingested(), revision);
+    }
+    let rows = [(1, min), (2, -1), (3, 0), (4, max)];
+    let accepted = table
+        .put(Put {
+            records: records(&rows, Form::Canonical),
+        })
+        .await
+        .unwrap();
+    table.await_queryable(accepted.revision()).await.unwrap();
+    checkpoint(&table).await;
+    assert_eq!(stored_rows(&db, &table).await, BTreeMap::from(rows));
     db.close().await.unwrap();
 }
 

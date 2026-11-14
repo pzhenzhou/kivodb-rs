@@ -384,7 +384,16 @@ impl Node<'_> {
                         }
                         hash.update((if v == 0.0 { 0.0 } else { v }).to_le_bytes());
                     }
-                    DataType::Timestamp(..) => primitive!(TimestampMicrosecondType),
+                    DataType::Timestamp(..) => {
+                        let v = self
+                            .array
+                            .as_primitive::<TimestampMicrosecondType>()
+                            .value(row);
+                        if !LogicalType::TIMESTAMP_MICROS.contains(&v) {
+                            return Err(invalid("timestamp out of range"));
+                        }
+                        hash.update(v.to_le_bytes());
+                    }
                     DataType::Decimal128(p, _) => {
                         let v = self.array.as_primitive::<Decimal128Type>().value(row);
                         if v.unsigned_abs() >= 10_u128.pow(*p as u32) {
