@@ -70,6 +70,23 @@ pub struct KeyCodec {
 }
 
 impl KeyCodec {
+    /// Encode a single-field named-key tuple with the same bound and scalar
+    /// encoder used by BoundKeys. NULL and unsupported values remain errors.
+    pub(crate) fn field_tuple(
+        &self,
+        array: &dyn Array,
+        logical: &LogicalType,
+        row: usize,
+    ) -> Result<EncodedKey, KeyError> {
+        let mut output = KeyBytes {
+            bytes: Vec::new(),
+            max: self.max_bytes,
+        };
+        output.write(&[1])?;
+        Scalar::bind(array, logical)?.encode(row, &mut output)?;
+        Ok(EncodedKey(output.bytes.into()))
+    }
+
     /// Bind only the projected scalar PK leaves, in physical PK order.
     /// The storage reader resolves nested paths before calling this method.
     pub(crate) fn bind_projected_primary<'a>(

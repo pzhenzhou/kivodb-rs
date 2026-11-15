@@ -7,6 +7,7 @@ use arrow_schema::{DataType, Field, Schema};
 use crate::common::config::FileWriteConfig;
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
+use crate::format::zonemap::bloom;
 use crate::index::KeyCodec;
 use crate::storage::analytics::HistoryFormat;
 use crate::storage::analytics::file_write::{self, ArtifactBytes};
@@ -354,11 +355,7 @@ pub(crate) async fn encode_block<
                             .ok_or_else(|| super::super::corrupt("missing declared Bloom key"))
                     });
                     Ok(ArtifactBytes {
-                        bytes: super::metadata::bloom(
-                            logical.num_rows() as u64,
-                            keys,
-                            caps.encoded,
-                        )?,
+                        bytes: bloom::encode(logical.num_rows() as u64, keys, caps.encoded)?,
                         metadata: (),
                     })
                 })?

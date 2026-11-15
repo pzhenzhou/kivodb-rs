@@ -182,39 +182,6 @@ pub(crate) fn sparse(rows: &[super::sort::Row]) -> Result<RecordBatch, EngineErr
     .map_err(corrupt)
 }
 
-/// File-bound filters use a versioned library bit layout and stable typed-key
-/// hashes. Rust's Hash trait and randomized default seeds never define the wire.
-pub(crate) fn bloom(
-    rows: u64,
-    keys: impl IntoIterator<Item = Result<Vec<u8>, EngineError>>,
-    cap: u64,
-) -> Result<Vec<u8>, EngineError> {
-    let bits = rows
-        .checked_mul(crate::common::config::ANALYTICS_BLOOM_BITS_PER_ROW)
-        .ok_or_else(|| corrupt("Bloom size overflow"))?
-        .max(512);
-    bound(
-        "file Bloom bytes",
-        bits.div_ceil(512).saturating_mul(64).saturating_add(24),
-        cap,
-    )?;
-    let mut filter = fastbloom::BloomFilter::with_num_bits(bits as usize)
-        .seed(&0)
-        .hashes(crate::common::config::ANALYTICS_BLOOM_HASHES);
-    for key in keys {
-        let digest = crate::object_store::digest(&key?);
-        filter.insert_hash(u64::from_le_bytes(digest[..8].try_into().map_err(corrupt)?));
-    }
-    let mut bytes = b"KIVOBL01".to_vec();
-    bytes.extend_from_slice(&filter.num_hashes().to_le_bytes());
-    bytes.extend_from_slice(&(filter.as_slice().len() as u64).to_le_bytes());
-    for word in filter.as_slice() {
-        bytes.extend_from_slice(&word.to_le_bytes());
-    }
-    bound("file Bloom bytes", bytes.len() as u64, cap)?;
-    Ok(bytes)
-}
-
 pub(crate) fn ipc(batch: &RecordBatch, caps: ArtifactCaps) -> Result<Vec<u8>, EngineError> {
     bound(
         "file metadata decoded bytes",
@@ -289,7 +256,9 @@ mod tests {
         let keys = (0u64..10000)
             .map(|n| n.to_be_bytes().to_vec())
             .collect::<Vec<_>>();
-        let encoded = bloom(keys.len() as u64, keys.iter().cloned().map(Ok), 1 << 20).unwrap();
+        let encoded =
+            zonemap::bloom::encode(keys.len() as u64, keys.iter().cloned().map(Ok), 1 << 20)
+                .unwrap();
         assert_eq!(&encoded[..8], b"KIVOBL01");
         let hashes = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
         let count = u64::from_le_bytes(encoded[12..20].try_into().unwrap()) as usize;
@@ -305,7 +274,7 @@ mod tests {
             let digest = crate::object_store::digest(&key);
             assert!(filter.contains_hash(u64::from_le_bytes(digest[..8].try_into().unwrap())));
         }
-        assert!(bloom(u64::MAX, std::iter::empty(), 1).is_err());
+        assert!(zonemap::bloom::encode(u64::MAX, std::iter::empty(), 1).is_err());
     }
 }
 

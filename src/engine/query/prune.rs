@@ -2,22 +2,34 @@
 //! exist only while DataFusion derives the conservative pruning predicate.
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow_array::{Array, ArrayRef, BooleanArray, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use arrow_select::concat;
+use arrow_select::{concat, take};
 use datafusion::common::Column as LogicalColumn;
 use datafusion::common::pruning::PruningStatistics;
 use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+use datafusion::physical_optimizer::pruning::PruningPredicate;
 use datafusion::scalar::ScalarValue;
+use futures_util::{StreamExt, stream};
+use vortex::buffer::Alignment;
+use vortex::io::VortexReadAt;
 
 use crate::common::schema::{FieldPath, LogicalType, TableDef};
 use crate::domain::error::EngineError;
+use crate::domain::failure;
+use crate::domain::key::KeyCodec;
+use crate::format::zonemap::bloom::Bloom;
 use crate::format::zonemap::{self, Statistic};
+use crate::query::cache::ReadCache;
 use crate::query::error;
-use crate::storage::analytics::FileState;
+use crate::query::objects::{FileReader, QueryReads};
+use crate::query::snapshot::QuerySnapshot;
+use crate::storage::analytics::{FileState, ObjectRef};
 use crate::storage::relation;
 
 /// Column names belong to the pruning schema, including virtual Struct fields.
@@ -32,6 +44,9 @@ pub(super) struct ZonemapStatistics<'a> {
     pub(super) snapshot: &'a zonemap::Snapshot,
     pub(super) files: &'a [FileState],
     pub(super) columns: &'a PruningColumns,
+    /// Original shard row ordinals for the second pass's surviving files.
+    pub(super) selection: Option<&'a UInt64Array>,
+    pub(super) blooms: Option<&'a LoadedBlooms>,
 }
 
 impl ZonemapStatistics<'_> {
@@ -54,7 +69,11 @@ impl ZonemapStatistics<'_> {
             .collect();
         // Concatenation failure means this optional statistic cannot prove
         // exclusion. It does not alter the selected file list.
-        concat::concat(&arrays?).ok()
+        let values = concat::concat(&arrays?).ok()?;
+        match self.selection {
+            Some(selection) => take::take(values.as_ref(), selection, None).ok(),
+            None => Some(values),
+        }
     }
 }
 
@@ -83,10 +102,254 @@ impl PruningStatistics for ZonemapStatistics<'_> {
 
     fn contained(
         &self,
-        _column: &LogicalColumn,
-        _values: &HashSet<ScalarValue>,
+        column: &LogicalColumn,
+        values: &HashSet<ScalarValue>,
     ) -> Option<BooleanArray> {
-        None
+        let loaded = self.blooms?;
+        let filters = loaded.by_column.get(&column.name)?;
+        let (path, expected) = self.columns.paths.get(&column.name)?;
+        let (field, _) = loaded.definition.resolve(path).ok()?;
+        let codec = KeyCodec::new(loaded.definition.limits());
+        let keys: Option<Vec<_>> = values
+            .iter()
+            .map(|value| {
+                if value.data_type() != *expected {
+                    return None;
+                }
+                let array = value.to_array_of_size(1).ok()?;
+                codec
+                    .field_tuple(array.as_ref(), &field.logical_type, 0)
+                    .ok()
+            })
+            .collect();
+        let keys = keys?;
+        Some(BooleanArray::from(
+            filters
+                .iter()
+                .map(|filter| {
+                    let filter = filter.as_ref()?;
+                    keys.iter()
+                        .all(|key| !filter.may_contain(key.as_bytes()))
+                        .then_some(false)
+                })
+                .collect::<Vec<_>>(),
+        ))
+    }
+}
+
+/// Only this query's remaining candidates receive Bloom reads.
+pub(in crate::query) struct BloomReader {
+    pub(in crate::query) cache: Arc<ReadCache>,
+    pub(in crate::query) reads: QueryReads,
+    pub(in crate::query) partitions: usize,
+}
+
+/// Reservations follow decoded filters until the second pruning pass finishes.
+#[must_use]
+pub(super) struct LoadedBlooms {
+    by_column: HashMap<String, Vec<Option<Bloom>>>,
+    definition: Arc<TableDef>,
+    _metadata: MemoryReservation,
+    charges: Vec<MemoryReservation>,
+}
+
+struct BloomRequest {
+    file: usize,
+    column: usize,
+    object: Arc<ObjectRef>,
+}
+
+struct CompletedBloom {
+    request: BloomRequest,
+    value: ReadBloom,
+}
+
+struct ReadBloom {
+    bloom: Bloom,
+    charge: MemoryReservation,
+}
+
+impl BloomReader {
+    pub(super) async fn load(
+        &self,
+        snapshot: &QuerySnapshot,
+        columns: &PruningColumns,
+        predicate: &PruningPredicate,
+        files: &[FileState],
+    ) -> Result<Option<LoadedBlooms>, EngineError> {
+        let view = snapshot.view();
+        let Some(format) = view.history_format() else {
+            return Ok(None);
+        };
+        let Some(zonemap) = view
+            .directories()
+            .and_then(|directory| directory.files.as_ref())
+        else {
+            return Ok(None);
+        };
+        let definition = view.schema();
+        let mut wanted = Vec::new();
+        for guarantee in predicate.literal_guarantees() {
+            let name = &guarantee.column.name;
+            if wanted.iter().any(|(existing, _)| existing == name) {
+                continue;
+            }
+            let Some((path, _)) = columns.paths.get(name) else {
+                continue;
+            };
+            if let Some(key) = definition.keys().iter().find(|key| {
+                key.fields.len() == 1
+                    && &key.fields[0] == path
+                    && format.layout().bloom_keys().contains(&key.id)
+            }) {
+                wanted.push((name.clone(), key.id));
+            }
+        }
+        if wanted.is_empty() || files.is_empty() {
+            return Ok(None);
+        }
+        let pool: Arc<dyn MemoryPool> = self.reads.registration.memory().clone();
+        let metadata = MemoryConsumer::new("Bloom candidates").register(&pool);
+        let count =
+            files
+                .len()
+                .checked_mul(wanted.len())
+                .ok_or(EngineError::ResourceExhausted {
+                    resource: "query memory",
+                })?;
+        let bytes = count
+            .checked_mul(
+                size_of::<Option<Bloom>>()
+                    + size_of::<BloomRequest>()
+                    + size_of::<MemoryReservation>(),
+            )
+            .ok_or(EngineError::ResourceExhausted {
+                resource: "query memory",
+            })?;
+        metadata.try_grow(bytes).map_err(error::from_datafusion)?;
+        let mut loaded = LoadedBlooms {
+            by_column: wanted
+                .iter()
+                .map(|(name, _)| {
+                    (
+                        name.clone(),
+                        std::iter::repeat_with(|| None).take(files.len()).collect(),
+                    )
+                })
+                .collect(),
+            definition: definition.clone(),
+            _metadata: metadata,
+            charges: Vec::with_capacity(count),
+        };
+        let mut requests = Vec::with_capacity(count);
+        for (file, state) in files.iter().enumerate() {
+            let position = zonemap
+                .directory
+                .position(state.data().file_id())
+                .ok_or_else(|| failure::corrupt("Bloom file position"))?;
+            let entry = zonemap.directory.shards[position.shard]
+                .shard
+                .entry(
+                    &zonemap.layout,
+                    position.row,
+                    definition.limits().max_key_bytes,
+                )
+                .map_err(failure::corrupt)?;
+            for (column, (_, key)) in wanted.iter().enumerate() {
+                if let Some(object) = entry.blooms.get(key) {
+                    requests.push(BloomRequest {
+                        file,
+                        column,
+                        object: object.clone(),
+                    });
+                }
+            }
+        }
+        // Stop starting reads after an error, but drain already accepted reads.
+        // Each read keeps its registration and reservations until it completes.
+        let stopped = AtomicBool::new(false);
+        let mut pending = stream::iter(requests)
+            .map(|request| {
+                let stopped = &stopped;
+                async move {
+                    if stopped.load(Ordering::Relaxed) {
+                        return Ok(None);
+                    }
+                    match self.read(&request.object).await {
+                        Ok(value) => Ok(Some(CompletedBloom { request, value })),
+                        Err(error) => {
+                            stopped.store(true, Ordering::Relaxed);
+                            Err(error)
+                        }
+                    }
+                }
+            })
+            .buffer_unordered(self.partitions);
+        let mut failure = None;
+        while let Some(result) = pending.next().await {
+            match result {
+                Ok(Some(CompletedBloom { request, value })) => {
+                    loaded
+                        .by_column
+                        .get_mut(&wanted[request.column].0)
+                        .expect("requested Bloom column")[request.file] = Some(value.bloom);
+                    loaded.charges.push(value.charge);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    if failure.is_none() {
+                        failure = Some(error);
+                    }
+                }
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        Ok(Some(loaded))
+    }
+
+    async fn read(&self, object: &Arc<ObjectRef>) -> Result<ReadBloom, EngineError> {
+        if self.reads.registration.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+        let length =
+            usize::try_from(object.length()).map_err(|_| EngineError::ResourceExhausted {
+                resource: "query memory",
+            })?;
+        let pool: Arc<dyn MemoryPool> = self.reads.registration.memory().clone();
+        let charge = MemoryConsumer::new("Bloom object").register(&pool);
+        charge.try_grow(length).map_err(error::from_datafusion)?;
+        let reader = FileReader::new(object.clone(), self.reads.clone());
+        let bloom = self
+            .cache
+            .object(
+                object,
+                || async {
+                    let bytes = reader
+                        .read_at(0, length, Alignment::none())
+                        .await
+                        .map_err(error::from_vortex)?;
+                    bytes
+                        .as_host_opt()
+                        .cloned()
+                        .ok_or_else(|| failure::corrupt("Bloom not in host memory"))
+                },
+                |bytes| {
+                    // Encoded and decoded buffers coexist during decoding. Cache hits
+                    // need the same decoded allocation; a corruption reread reuses it.
+                    if charge.size() == length {
+                        charge.try_grow(length).map_err(error::from_datafusion)?;
+                    }
+                    Bloom::decode(bytes.as_slice(), object).map_err(failure::corrupt)
+                },
+            )
+            .await?;
+        charge.shrink(charge.size() - bloom.memory_bytes());
+        if self.reads.registration.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+        Ok(ReadBloom { bloom, charge })
     }
 }
 

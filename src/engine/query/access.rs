@@ -1,11 +1,13 @@
 //! Access-path choice and base-file candidates (HLD L1, P1–P4, 4.1.4).
 use std::sync::Arc;
 
+use arrow_array::UInt64Array;
 use arrow_schema::SchemaRef;
 use datafusion::logical_expr::Expr;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
 
+pub(super) use self::prune::BloomReader;
 use self::prune::ZonemapStatistics;
 use super::snapshot::QuerySnapshot;
 use crate::common::schema::TableDef;
@@ -46,6 +48,7 @@ impl Candidates {
         snapshot: &QuerySnapshot,
         predicate: Option<Arc<dyn PhysicalExpr>>,
         schema: &SchemaRef,
+        blooms: &BloomReader,
     ) -> Result<Selected, EngineError> {
         let Some(zonemap) = snapshot
             .view()
@@ -76,9 +79,34 @@ impl Candidates {
                 snapshot: zonemap,
                 files: &files,
                 columns: &columns,
+                selection: None,
+                blooms: None,
             })
             .map_err(super::error::from_datafusion)?;
-        let pruned = keep.iter().filter(|keep| !**keep).count() as u64;
+        let mut pruned = keep.iter().filter(|keep| !**keep).count() as u64;
+        let files: Vec<_> = files
+            .into_iter()
+            .zip(&keep)
+            .filter_map(|(file, keep)| keep.then_some(file))
+            .collect();
+        let Some(loaded) = blooms.load(snapshot, &columns, &pruning, &files).await? else {
+            return Ok(Selected { files, pruned });
+        };
+        let selection = UInt64Array::from_iter_values(
+            keep.iter()
+                .enumerate()
+                .filter_map(|(index, keep)| keep.then_some(index as u64)),
+        );
+        let keep = pruning
+            .prune(&ZonemapStatistics {
+                snapshot: zonemap,
+                files: &files,
+                columns: &columns,
+                selection: (pruned != 0).then_some(&selection),
+                blooms: Some(&loaded),
+            })
+            .map_err(super::error::from_datafusion)?;
+        pruned += keep.iter().filter(|keep| !**keep).count() as u64;
         let files = files
             .into_iter()
             .zip(keep)

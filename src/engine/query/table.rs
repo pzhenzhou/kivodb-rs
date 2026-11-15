@@ -11,7 +11,7 @@ use datafusion::logical_expr::utils::conjunction;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 
-use super::access::{Candidates, FileProjection, PkKeys};
+use super::access::{BloomReader, Candidates, FileProjection, PkKeys};
 use super::error::to_datafusion;
 use super::pk::PkLookupExec;
 use super::scan::{ScanContext, ScanExec, ScanTask};
@@ -56,7 +56,12 @@ impl KivoTable {
             })
             .transpose()?;
         let rows = self.context.snapshot.visible_rows();
-        let selected = Candidates::select(&self.context.snapshot, predicate, &schema)
+        let blooms = BloomReader {
+            cache: self.context.base.cache.clone(),
+            reads: self.context.base.reads.clone(),
+            partitions: self.context.partitions,
+        };
+        let selected = Candidates::select(&self.context.snapshot, predicate, &schema, &blooms)
             .await
             .map_err(to_datafusion)?;
         debug_assert_eq!(

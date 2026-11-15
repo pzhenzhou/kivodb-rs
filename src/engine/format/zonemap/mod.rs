@@ -15,6 +15,7 @@ use crate::common::config::ArtifactCaps;
 use crate::common::schema::FieldPath;
 use crate::resources::Retained;
 
+pub(crate) mod bloom;
 pub(crate) mod codec;
 pub(crate) mod graph;
 

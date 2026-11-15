@@ -1,18 +1,29 @@
 //! File pruning is checked against rows supplied to real checkpoints.
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use arrow_array::{
     Array, ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, StructArray,
     TimestampMicrosecondArray,
 };
 use arrow_schema::{DataType, Field, Schema};
+use bytes::Bytes;
+use tokio::sync::Semaphore;
 use tokio::task;
 
 use crate::api::{Put, QueryRequest, QueryableTracker, Reader, RecordCursor, Visibility, Writer};
-use crate::catalog::{CreateOptions, TableSpec};
+use crate::catalog::{AnalyticsSpec, CreateOptions, PhysicalLayoutSpec, TableSpec};
+use crate::common::config::AnalyticsFormatLimits;
+use crate::common::identity::LogIdentity;
 use crate::common::schema::ValueMode;
+use crate::domain::error::EngineError;
+use crate::object_store::{
+    MetadataObjects, Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ReadTarget,
+    VerifiedBytes, WriteCondition,
+};
 use crate::query::cache_tests;
+use crate::storage::analytics::file_write::DataObjects;
 use crate::storage::relation;
 use crate::write::analytics_checkpoint_tests::database::Database;
 use crate::write::publication_tests::{Memory, configured};
@@ -27,9 +38,10 @@ struct Row {
 
 struct Fixture {
     _dir: tempfile::TempDir,
-    db: Database<Memory>,
+    db: Database<BloomStore>,
     table: WriteTable,
     memory: Arc<Memory>,
+    faults: Arc<Faults>,
     groups: Vec<Vec<Row>>,
 }
 
@@ -43,16 +55,23 @@ struct Reads {
     files: u64,
     requests: usize,
     bytes: u64,
+    object_bytes: u64,
 }
 
 impl Fixture {
-    async fn new(mode: ValueMode) -> Self {
+    async fn new(mode: ValueMode, bloom_keys: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut config = configured(&dir);
         config.compaction.enabled = false;
         config.query.cache.disk_bytes = 0;
+        config.query.read_retry.attempts = 1;
         let memory = Arc::new(Memory::default());
-        let db = Database::initialize(memory.clone(), config, "pruning".into())
+        let faults = Arc::new(Faults::default());
+        let store = Arc::new(BloomStore {
+            memory: memory.clone(),
+            faults: faults.clone(),
+        });
+        let db = Database::initialize(store, config, "pruning".into())
             .await
             .unwrap();
         let value = if mode == ValueMode::Dynamic {
@@ -63,10 +82,37 @@ impl Fixture {
                 "optional":{"type":"int64","nullable":true}, "score":{"type":"float64"}
             }})
         };
-        let spec: TableSpec = serde_json::from_value(serde_json::json!({
+        let mut spec: TableSpec = serde_json::from_value(serde_json::json!({
             "name":"pruning_model", "columns":{"id":{"type":"int64"},"ts":{"type":"timestamp_us_utc"}},
             "keys":{"pk":["id"],"times":["ts"]}, "primary_key":"pk", "value":value
         })).unwrap();
+        let compiled = spec
+            .clone()
+            .compile(
+                LogIdentity {
+                    table_id: "fixture".into(),
+                    history_epoch: "fixture".into(),
+                },
+                &Default::default(),
+            )
+            .unwrap();
+        spec.analytics = Some(AnalyticsSpec {
+            layout: PhysicalLayoutSpec {
+                bloom_keys: bloom_keys
+                    .iter()
+                    .map(|name| {
+                        compiled
+                            .keys()
+                            .iter()
+                            .find(|key| key.name == *name)
+                            .unwrap()
+                            .id
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            limits: AnalyticsFormatLimits::correctness_profile(),
+        });
         let created = db
             .catalog()
             .create_table(
@@ -85,6 +131,7 @@ impl Fixture {
             db,
             table,
             memory,
+            faults,
             groups: Vec::new(),
         }
     }
@@ -105,6 +152,10 @@ impl Fixture {
                 }
             })
             .collect();
+        self.append_rows(rows).await;
+    }
+
+    async fn append_rows(&mut self, rows: Vec<Row>) {
         let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.id)));
         let times: ArrayRef = Arc::new(
             TimestampMicrosecondArray::from_iter_values(rows.iter().map(|row| row.id))
@@ -232,11 +283,13 @@ impl Fixture {
             .collect();
         assert_eq!(actual, expected, "{label}: result model");
         let after = self.table.read_sample();
+        let observed_bytes = object_bytes(&self.memory);
         let reads = Reads {
             files: after.scan_files - before.scan_files,
             requests: self.memory.reads.lock().unwrap().len()
                 + self.memory.ranges.lock().unwrap().requests.len(),
             bytes: after.scan_bytes - before.scan_bytes,
+            object_bytes: observed_bytes,
         };
         let expected_files = self
             .groups
@@ -255,7 +308,7 @@ impl Fixture {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1_statistics_prune_files_and_reads_follow_the_model() {
-    let mut fixture = Fixture::new(ValueMode::Nested).await;
+    let mut fixture = Fixture::new(ValueMode::Nested, &[]).await;
     for _ in 0..3 {
         fixture.append_file().await;
     }
@@ -329,7 +382,7 @@ async fn t1_statistics_prune_files_and_reads_follow_the_model() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t2_nested_fields_prune_files_and_reads_follow_the_model() {
-    let mut fixture = Fixture::new(ValueMode::Nested).await;
+    let mut fixture = Fixture::new(ValueMode::Nested, &[]).await;
     for _ in 0..3 {
         fixture.append_file().await;
     }
@@ -361,7 +414,7 @@ async fn t2_nested_fields_prune_files_and_reads_follow_the_model() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t3_unknown_statistics_keep_files() {
-    let mut fixture = Fixture::new(ValueMode::Nested).await;
+    let mut fixture = Fixture::new(ValueMode::Nested, &[]).await;
     for _ in 0..3 {
         fixture.append_file().await;
     }
@@ -383,7 +436,7 @@ async fn t3_unknown_statistics_keep_files() {
         )
         .await;
     fixture.db.close().await.unwrap();
-    let mut fixture = Fixture::new(ValueMode::Dynamic).await;
+    let mut fixture = Fixture::new(ValueMode::Dynamic, &[]).await;
     for _ in 0..3 {
         fixture.append_file().await;
     }
@@ -395,5 +448,497 @@ async fn t3_unknown_statistics_keep_files() {
             Pruning::Unknown,
         )
         .await;
+    fixture.db.close().await.unwrap();
+}
+
+#[derive(Clone, Copy, Default)]
+enum ReadFault {
+    #[default]
+    None,
+    Unavailable,
+    Corrupt,
+    Hold,
+    HoldFirst(usize),
+}
+
+// SeqCst gives the fixture one observable event order across query workers.
+struct Faults {
+    action: Mutex<ReadFault>,
+    calls: AtomicUsize,
+    active: AtomicUsize,
+    peak: AtomicUsize,
+    completed: AtomicUsize,
+    entered: Semaphore,
+    release: Semaphore,
+    finished: Semaphore,
+}
+
+impl Default for Faults {
+    fn default() -> Self {
+        Self {
+            action: Mutex::new(ReadFault::None),
+            calls: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            completed: AtomicUsize::new(0),
+            entered: Semaphore::new(0),
+            release: Semaphore::new(0),
+            finished: Semaphore::new(0),
+        }
+    }
+}
+
+struct ActiveRead<'a>(&'a Faults);
+impl Drop for ActiveRead<'_> {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct BloomStore {
+    memory: Arc<Memory>,
+    faults: Arc<Faults>,
+}
+
+impl MetadataObjects for BloomStore {
+    async fn read(&self, target: ReadTarget, limit: usize) -> Result<Object, ObjectError> {
+        self.memory.read(target, limit).await
+    }
+
+    async fn put(
+        &self,
+        key: ObjectKey,
+        bytes: ObjectBytes,
+        condition: WriteCondition,
+    ) -> Result<ObjectIdentity, ObjectError> {
+        self.memory.put(key, bytes, condition).await
+    }
+
+    async fn close(&self) {
+        self.memory.close().await;
+    }
+
+    async fn read_range(
+        &self,
+        pin: &ObjectIdentity,
+        start: u64,
+        end: u64,
+        limit: usize,
+    ) -> Result<Bytes, ObjectError> {
+        if !pin.key.as_str().contains("/bloom-") {
+            return self.memory.read_range(pin, start, end, limit).await;
+        }
+        let ordinal = self.faults.calls.fetch_add(1, Ordering::SeqCst);
+        let active = self.faults.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.faults.peak.fetch_max(active, Ordering::SeqCst);
+        let _active = ActiveRead(&self.faults);
+        let action = *self.faults.action.lock().unwrap();
+        if matches!(action, ReadFault::Hold)
+            || matches!(action, ReadFault::HoldFirst(first) if ordinal == first)
+        {
+            self.faults.entered.add_permits(1);
+            self.faults.release.acquire().await.unwrap().forget();
+        }
+        let result = if matches!(action, ReadFault::Unavailable) {
+            Err(ObjectError::Transient(
+                "injected Bloom read unavailable".into(),
+            ))
+        } else {
+            self.memory
+                .read_range(pin, start, end, limit)
+                .await
+                .map(|bytes| {
+                    if matches!(action, ReadFault::Corrupt) {
+                        let mut bytes = bytes.to_vec();
+                        bytes[0] ^= 1;
+                        Bytes::from(bytes)
+                    } else {
+                        bytes
+                    }
+                })
+        };
+        self.faults.completed.fetch_add(1, Ordering::SeqCst);
+        if matches!(action, ReadFault::HoldFirst(_)) {
+            self.faults.finished.add_permits(1);
+        }
+        result
+    }
+}
+
+impl DataObjects for BloomStore {
+    async fn put_data(
+        &self,
+        key: ObjectKey,
+        bytes: VerifiedBytes,
+    ) -> Result<ObjectIdentity, ObjectError> {
+        self.memory.put_data(key, bytes).await
+    }
+
+    async fn verify_data(
+        &self,
+        key: ObjectKey,
+        length: u64,
+        digest: [u8; 32],
+    ) -> Result<ObjectIdentity, ObjectError> {
+        self.memory.verify_data(key, length, digest).await
+    }
+
+    fn version_bytes(&self) -> usize {
+        self.memory.version_bytes()
+    }
+}
+
+async fn bloom_fixture() -> Fixture {
+    let mut fixture = Fixture::new(ValueMode::Nested, &["pk"]).await;
+    // The first file is rejected by min/max. The other files have overlapping
+    // bounds, so only membership can distinguish equality/IN candidates.
+    for group in [-100, 0, 1, 2] {
+        let rows = (0..4)
+            .map(|offset| {
+                let id = group + offset * 10;
+                Row {
+                    id,
+                    optional: Some(id),
+                    label: "Bloom fixture".into(),
+                    score: id as f64,
+                }
+            })
+            .collect();
+        fixture.append_rows(rows).await;
+    }
+    fixture
+}
+
+enum CacheState {
+    Cold,
+    Warm,
+}
+
+async fn check_bloom(
+    fixture: &Fixture,
+    label: &str,
+    predicate: &str,
+    matches: impl Fn(&Row) -> bool,
+    cache: CacheState,
+    partitions: usize,
+) -> Reads {
+    if matches!(cache, CacheState::Cold) {
+        cache_tests::clear(&fixture.table.inner.service.queries).await;
+    }
+    fixture.memory.ranges.lock().unwrap().requests.clear();
+    fixture.memory.reads.lock().unwrap().clear();
+    let calls = fixture.faults.calls.load(Ordering::SeqCst);
+    let before = fixture.table.read_sample();
+    let mut cursor = fixture
+        .table
+        .query(QueryRequest {
+            visibility: Visibility::Indexed,
+            threads: NonZeroUsize::new(partitions),
+            ..QueryRequest::new(format!("SELECT id FROM pruning_model WHERE {predicate}"))
+        })
+        .await
+        .unwrap();
+    let mut actual = Vec::new();
+    while let Some(batch) = cursor.next().await.unwrap() {
+        actual.extend_from_slice(
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values(),
+        );
+    }
+    drop(cursor);
+    while query_tests::readers(&fixture.table) != 0 || !fixture.db.queries().unwrap().is_empty() {
+        task::yield_now().await;
+    }
+    actual.sort_unstable();
+    let mut expected: Vec<_> = fixture
+        .groups
+        .iter()
+        .flatten()
+        .filter(|row| matches(row))
+        .map(|row| row.id)
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(actual, expected, "{label}: result model");
+    let after = fixture.table.read_sample();
+    let observed_bytes = object_bytes(&fixture.memory);
+    let reads = Reads {
+        files: after.scan_files - before.scan_files,
+        requests: fixture.memory.ranges.lock().unwrap().requests.len()
+            + fixture.memory.reads.lock().unwrap().len(),
+        bytes: after.scan_bytes - before.scan_bytes,
+        object_bytes: observed_bytes,
+    };
+    let blooms = fixture.faults.calls.load(Ordering::SeqCst) - calls;
+    println!(
+        "{label}: result_rows={} bloom_requests={blooms} {reads:?}",
+        actual.len()
+    );
+    assert_eq!(
+        reads.files,
+        fixture
+            .groups
+            .iter()
+            .filter(|rows| rows.iter().any(&matches))
+            .count() as u64,
+        "{label}: scan_files model"
+    );
+    if matches!(cache, CacheState::Warm) {
+        assert_eq!(blooms, 0, "warm Bloom cache");
+        assert_eq!(reads.requests, 0, "warm query cache");
+    }
+    reads
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t4_bloom_equality_in_and_cache_follow_model() {
+    let fixture = bloom_fixture().await;
+    let before = fixture.faults.calls.load(Ordering::SeqCst);
+    check_bloom(
+        &fixture,
+        "T4 equality",
+        "id = 11",
+        |row| row.id == 11,
+        CacheState::Cold,
+        1,
+    )
+    .await;
+    let candidates = fixture
+        .groups
+        .iter()
+        .filter(|rows| {
+            rows.iter().map(|row| row.id).min().unwrap() <= 11
+                && rows.iter().map(|row| row.id).max().unwrap() >= 11
+        })
+        .count();
+    assert_eq!(
+        fixture.faults.calls.load(Ordering::SeqCst) - before,
+        candidates,
+        "only min/max survivors read Bloom"
+    );
+    check_bloom(
+        &fixture,
+        "T4 warm",
+        "id = 11",
+        |row| row.id == 11,
+        CacheState::Warm,
+        1,
+    )
+    .await;
+    check_bloom(
+        &fixture,
+        "T4 IN",
+        "id IN (11, 21)",
+        |row| [11, 21].contains(&row.id),
+        CacheState::Cold,
+        1,
+    )
+    .await;
+    check_bloom(
+        &fixture,
+        "T4 OR",
+        "id = 11 OR id = 21",
+        |row| [11, 21].contains(&row.id),
+        CacheState::Cold,
+        1,
+    )
+    .await;
+    fixture.db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t4_bloom_not_in_retains_matching_rows() {
+    let fixture = bloom_fixture().await;
+    check_bloom(
+        &fixture,
+        "T4 NOT IN",
+        "id NOT IN (11, 21)",
+        |row| ![11, 21].contains(&row.id),
+        CacheState::Cold,
+        1,
+    )
+    .await;
+    fixture.db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t5_bloom_failures_are_query_errors() {
+    let fixture = bloom_fixture().await;
+    for action in [ReadFault::Unavailable, ReadFault::Corrupt] {
+        cache_tests::clear(&fixture.table.inner.service.queries).await;
+        *fixture.faults.action.lock().unwrap() = action;
+        let before = fixture.faults.calls.load(Ordering::SeqCst);
+        let sample = fixture.table.read_sample();
+        let result = fixture
+            .table
+            .query(QueryRequest {
+                visibility: Visibility::Indexed,
+                threads: NonZeroUsize::new(1),
+                ..QueryRequest::new("SELECT id FROM pruning_model WHERE id = 11")
+            })
+            .await;
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("T5 Bloom error must fail the query"),
+        };
+        let attempts = fixture.faults.calls.load(Ordering::SeqCst) - before;
+        match action {
+            ReadFault::Unavailable => {
+                assert!(
+                    matches!(error, EngineError::Object(ObjectError::Transient(_))),
+                    "{error:?}"
+                );
+                assert_eq!(attempts, 1);
+            }
+            ReadFault::Corrupt => {
+                assert!(matches!(error, EngineError::Corruption { .. }), "{error:?}");
+                assert_eq!(attempts, 2, "one corruption reread");
+            }
+            _ => unreachable!(),
+        }
+        while query_tests::readers(&fixture.table) != 0 || !fixture.db.queries().unwrap().is_empty()
+        {
+            task::yield_now().await;
+        }
+        let after = fixture.table.read_sample();
+        assert_eq!(after.scan_files - sample.scan_files, 0);
+        assert_eq!(fixture.faults.active.load(Ordering::SeqCst), 0);
+        println!(
+            "T5 error={error:?} bloom_requests={attempts} scan_files=0 scan_bytes={}",
+            after.scan_bytes - sample.scan_bytes
+        );
+    }
+    *fixture.faults.action.lock().unwrap() = ReadFault::None;
+    check_bloom(
+        &fixture,
+        "T5 recovered",
+        "id = 11",
+        |row| row.id == 11,
+        CacheState::Cold,
+        1,
+    )
+    .await;
+    fixture.db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t5_bloom_cancellation_drains_accepted_reads() {
+    let fixture = bloom_fixture().await;
+    cache_tests::clear(&fixture.table.inner.service.queries).await;
+    *fixture.faults.action.lock().unwrap() = ReadFault::Hold;
+    let calls = fixture.faults.calls.load(Ordering::SeqCst);
+    let completed = fixture.faults.completed.load(Ordering::SeqCst);
+    let running = task::spawn({
+        let table = fixture.table.clone();
+        async move {
+            table
+                .query(QueryRequest {
+                    visibility: Visibility::Indexed,
+                    threads: NonZeroUsize::new(2),
+                    ..QueryRequest::new("SELECT id FROM pruning_model WHERE id = 11")
+                })
+                .await
+        }
+    });
+    fixture
+        .faults
+        .entered
+        .acquire_many(2)
+        .await
+        .unwrap()
+        .forget();
+    assert_eq!(
+        fixture.faults.active.load(Ordering::SeqCst),
+        2,
+        "partition bound"
+    );
+    assert_eq!(fixture.faults.peak.load(Ordering::SeqCst), 2);
+    let query = fixture.db.queries().unwrap().pop().unwrap();
+    fixture.db.cancel_query(query.id).unwrap();
+    assert!(
+        !running.is_finished(),
+        "accepted reads remain owned until released"
+    );
+    assert_eq!(query_tests::readers(&fixture.table), 1);
+    assert_eq!(fixture.db.queries().unwrap().len(), 1);
+    fixture.faults.release.add_permits(2);
+    let result = running.await.unwrap();
+    assert!(
+        matches!(result, Err(EngineError::Cancelled)),
+        "T5 cancellation classification: {result:?}"
+    );
+    while query_tests::readers(&fixture.table) != 0 || !fixture.db.queries().unwrap().is_empty() {
+        task::yield_now().await;
+    }
+    assert_eq!(
+        fixture.faults.calls.load(Ordering::SeqCst) - calls,
+        2,
+        "cancelled query starts no third read"
+    );
+    assert_eq!(
+        fixture.faults.completed.load(Ordering::SeqCst) - completed,
+        2
+    );
+    assert_eq!(fixture.faults.active.load(Ordering::SeqCst), 0);
+    println!("T5 cancelled: bloom_requests=2 peak=2 completed=2 readers=0 registered=0");
+    fixture.db.close().await.unwrap();
+}
+
+fn object_bytes(memory: &Memory) -> u64 {
+    let ranges = memory
+        .ranges
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .map(|read| read.range.end - read.range.start)
+        .sum::<u64>();
+    let keys = memory.reads.lock().unwrap().clone();
+    let objects = memory.objects.lock().unwrap();
+    ranges
+        + keys
+            .iter()
+            .map(|key| objects.get(key).unwrap().identity.length)
+            .sum::<u64>()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t4_bloom_out_of_order_reads_preserve_file_positions() {
+    let fixture = Arc::new(bloom_fixture().await);
+    let first = fixture.faults.calls.load(Ordering::SeqCst);
+    *fixture.faults.action.lock().unwrap() = ReadFault::HoldFirst(first);
+    let running = task::spawn({
+        let fixture = fixture.clone();
+        async move {
+            check_bloom(
+                &fixture,
+                "T4 reordered",
+                "id = 11",
+                |row| row.id == 11,
+                CacheState::Cold,
+                2,
+            )
+            .await
+        }
+    });
+    fixture.faults.entered.acquire().await.unwrap().forget();
+    // The matching file and the third candidate finish while the first read
+    // remains accepted. A completion-order vector would use the wrong file.
+    fixture
+        .faults
+        .finished
+        .acquire_many(2)
+        .await
+        .unwrap()
+        .forget();
+    assert!(!running.is_finished());
+    assert_eq!(fixture.faults.active.load(Ordering::SeqCst), 1);
+    fixture.faults.release.add_permits(1);
+    running.await.unwrap();
+    assert_eq!(fixture.faults.calls.load(Ordering::SeqCst) - first, 3);
+    assert_eq!(fixture.faults.peak.load(Ordering::SeqCst), 2);
     fixture.db.close().await.unwrap();
 }
