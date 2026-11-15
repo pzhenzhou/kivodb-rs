@@ -51,7 +51,7 @@ pub struct QueryInfo {
     pub elapsed: Duration,
     /// Bytes reserved through this query's memory view.
     pub memory_bytes: u64,
-    /// Bytes this query wrote to spill files. Spill is not enabled yet.
+    /// Reserved for per-query spill accounting. Currently always zero.
     pub spill_bytes: u64,
 }
 
@@ -106,7 +106,6 @@ impl Entry {
 }
 
 struct Entries {
-    sealed: bool,
     running: BTreeMap<QueryId, Arc<Entry>>,
 }
 
@@ -115,17 +114,18 @@ pub(crate) struct Registry {
     entries: Mutex<Entries>,
     next: AtomicU64,
     active: watch::Sender<usize>,
+    sealed: watch::Sender<bool>,
 }
 
 impl Default for Registry {
     fn default() -> Self {
         Self {
             entries: Mutex::new(Entries {
-                sealed: false,
                 running: BTreeMap::new(),
             }),
             next: AtomicU64::new(1),
             active: watch::Sender::new(0),
+            sealed: watch::Sender::new(false),
         }
     }
 }
@@ -163,7 +163,7 @@ impl Registry {
         });
         {
             let mut entries = self.entries.lock().map_err(|_| poisoned())?;
-            if entries.sealed {
+            if *self.sealed.borrow() {
                 return Err(EngineError::Closed);
             }
             entries.running.insert(id, entry.clone());
@@ -205,12 +205,11 @@ impl Registry {
         Ok(())
     }
 
-    /// Reject new queries. Registered queries continue. A poisoned registry
+    /// Reject new queries. Running queries continue; queued queries return Closed. A poisoned registry
     /// already rejects every registration.
     pub(crate) fn seal(&self) {
-        if let Ok(mut entries) = self.entries.lock() {
-            entries.sealed = true;
-        }
+        let _entries = self.entries.lock();
+        self.sealed.send_replace(true);
     }
 
     /// Wait until every registration has ended. There is no time limit.
@@ -238,6 +237,13 @@ pub(crate) struct Registration {
 }
 
 impl Registration {
+    /// Complete after the registry seals. Cancellation safe; a late subscriber
+    /// observes the retained value too.
+    pub(crate) async fn sealed(&self) {
+        let mut sealed = self.registry.sealed.subscribe();
+        let _ = sealed.wait_for(|sealed| *sealed).await;
+    }
+
     pub(crate) fn id(&self) -> QueryId {
         self.entry.id
     }

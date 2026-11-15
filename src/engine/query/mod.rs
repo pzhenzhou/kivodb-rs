@@ -26,15 +26,19 @@ mod scan;
 mod session;
 mod snapshot;
 mod source;
+mod spill;
 mod table;
 mod tail;
 #[cfg(test)]
 pub(crate) mod tail_tests;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use arrow_array::RecordBatch;
+use datafusion::execution::disk_manager::DiskManager;
+#[cfg(test)]
+use datafusion::execution::disk_manager::SpillingProgress;
 use futures_util::stream::BoxStream;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
@@ -57,6 +61,7 @@ pub use self::sample::{CacheSample, QueryErrorCounts, ReadSample};
 use self::scan::ScanContext;
 pub(crate) use self::snapshot::{Increment, QuerySnapshot};
 use self::source::BaseScan;
+use self::spill::Spill;
 use crate::common::config::KivoConfig;
 use crate::common::identity::LogIdentity;
 use crate::domain::error::EngineError;
@@ -96,6 +101,7 @@ pub(crate) struct QueryService {
     source: Arc<dyn RangeSource>,
     retry: Arc<ReadRetry>,
     cache: Arc<ReadCache>,
+    spill: OnceLock<Spill>,
     #[cfg(test)]
     pub(crate) probe: Arc<crate::runtime::probe::Probe>,
     #[cfg(test)]
@@ -111,6 +117,7 @@ impl QueryService {
         Ok(Self {
             config: config.clone(),
             registry: Arc::default(),
+            spill: OnceLock::new(),
             memory: QueryMemory::new(&config.query)?,
             read: executors.read.clone(),
             source: objects.source,
@@ -136,7 +143,7 @@ impl QueryService {
         table: LogIdentity,
         metrics: Arc<QueryMetrics>,
         request: QueryRequest,
-        capture: impl FnOnce(Visibility) -> Result<QuerySnapshot, EngineError> + Send + 'static,
+        capture: impl FnMut(Visibility) -> Result<QuerySnapshot, EngineError> + Send + 'static,
     ) -> Result<QueryCursor, EngineError> {
         let limits = QueryLimits::for_request(&request, &self.config)?;
         let id = self.registry.next_id();
@@ -168,6 +175,11 @@ impl QueryService {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn memory(&self) -> &QueryMemory {
+        &self.memory
+    }
+
     pub(crate) fn cache_sample(&self) -> CacheSample {
         self.cache.sample()
     }
@@ -180,7 +192,7 @@ impl QueryService {
         self.registry.cancel(id)
     }
 
-    /// Reject new queries (R8b). Registered queries continue.
+    /// Reject new queries (R8b). Running queries continue; queued queries return Closed.
     pub(crate) fn seal(&self) {
         self.registry.seal();
     }
@@ -189,6 +201,49 @@ impl QueryService {
     /// that cannot hold the disk tier fails the open.
     pub(crate) async fn open_cache(&self) -> Result<(), EngineError> {
         self.cache.open().await
+    }
+
+    /// Create the instance spill directory and ledger before admission opens.
+    pub(crate) async fn open_spill(&self) -> Result<(), EngineError> {
+        let config = self.config.clone();
+        let spill = self
+            .read
+            .spawn_blocking(move || Spill::open(&config))
+            .await
+            .map_err(|error| EngineError::ComponentFailed {
+                component: "query spill open",
+                reason: error.to_string(),
+            })??;
+        self.spill
+            .set(spill)
+            .map_err(|_| EngineError::ComponentFailed {
+                component: "query spill open",
+                reason: "spill was already initialized".into(),
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spill_progress(&self) -> SpillingProgress {
+        self.spill.get().unwrap().manager().spilling_progress()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn registry(&self) -> &Arc<Registry> {
+        &self.registry
+    }
+
+    /// Bind spill files to a query after database spill initialization.
+    pub(crate) fn spill_for_query(
+        &self,
+        registration: Arc<Registration>,
+    ) -> Result<Arc<DiskManager>, EngineError> {
+        self.spill
+            .get()
+            .ok_or_else(|| EngineError::ComponentFailed {
+                component: "query spill",
+                reason: "database spill directory is not open".into(),
+            })?
+            .for_query(registration)
     }
 
     /// Wait until every registered query and result stream has ended (R8a).
@@ -205,7 +260,7 @@ impl QueryService {
         registration: Arc<Registration>,
         request: QueryRequest,
         limits: QueryLimits,
-        capture: impl FnOnce(Visibility) -> Result<QuerySnapshot, EngineError>,
+        capture: impl FnMut(Visibility) -> Result<QuerySnapshot, EngineError>,
         planned: oneshot::Sender<Planned>,
     ) {
         #[cfg(test)]
@@ -227,6 +282,21 @@ impl QueryService {
                 }
                 // The stream holds the plan, which holds the snapshot. The
                 // snapshot releases its parts when the last holder drops.
+                #[cfg(test)]
+                let stream = {
+                    use std::sync::atomic::Ordering;
+
+                    use futures_util::StreamExt;
+                    let service = self.clone();
+                    stream
+                        .inspect(move |_| {
+                            service.hooks.spill_files.fetch_max(
+                                service.spill_progress().active_files_count,
+                                Ordering::Relaxed,
+                            );
+                        })
+                        .boxed()
+                };
                 cursor::forward(stream, sender, &registration).await;
                 drop((snapshot, grant));
             }
@@ -239,7 +309,7 @@ impl QueryService {
         registration: &Arc<Registration>,
         request: &QueryRequest,
         limits: QueryLimits,
-        capture: impl FnOnce(Visibility) -> Result<QuerySnapshot, EngineError>,
+        mut capture: impl FnMut(Visibility) -> Result<QuerySnapshot, EngineError>,
     ) -> Result<Prepared, EngineError> {
         let cancelled = || {
             if registration.is_cancelled() {
@@ -253,7 +323,8 @@ impl QueryService {
         let visibility = request.visibility;
         let (snapshot, grant) = self
             .memory
-            .admit(registration.memory(), || capture(visibility))?;
+            .admit(registration.memory(), registration, || capture(visibility))
+            .await?;
         registration.metrics().admitted(waiting.elapsed());
         registration.set_state(QueryState::Running);
         #[cfg(test)]
@@ -274,6 +345,7 @@ impl QueryService {
             self.context(registration, &snapshot, limits),
             &request.sql,
             &request.params,
+            self.spill_for_query(registration.clone())?,
         )
         .await?;
         Ok(Prepared {
@@ -376,15 +448,15 @@ impl QueryService {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::cell::{Cell, RefCell};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread::{self, ThreadId};
 
     use tokio::runtime::{Handle, Id as RuntimeId};
     use tokio::sync::oneshot;
 
-    use super::memory::QueryMemory;
-    use super::registry::{Registering, Registration, Registry};
+    pub(crate) use super::memory::QueryMemory;
+    pub(crate) use super::registry::{Registering, Registration, Registry};
     use super::request::Visibility;
     use crate::common::config::QueryConfig;
     use crate::common::identity::LogIdentity;
@@ -412,6 +484,7 @@ pub(crate) mod tests {
     /// Test-only control points in the query task. No wall-clock waits.
     #[derive(Default)]
     pub(crate) struct Hooks {
+        pub spill_files: AtomicUsize,
         pub hold: Mutex<Option<Hold>>,
         pub panic: AtomicBool,
         pub resolution: Mutex<Option<ResolutionHold>>,

@@ -207,19 +207,43 @@ async fn requests_cannot_raise_bounds_and_grants_are_admitted_before_planning() 
         async move { table.query(indexed("SELECT 1")).await }
     });
     entered.await.unwrap();
-    let error = table.query(indexed("SELECT 1")).await.unwrap_err();
+    let (entered, entry) = oneshot::channel();
+    let (resume, resumed) = oneshot::channel();
+    table.inner.service.queries.memory().hold(Hold {
+        entered,
+        release: resumed,
+    });
+    let mut waiting = tokio::spawn({
+        let table = table.clone();
+        async move { table.query(indexed("SELECT 1")).await }
+    });
+    let queued = tokio::select! {
+        entered = entry => entered.is_ok(),
+        _ = &mut waiting => false,
+    };
     assert!(
-        matches!(error, EngineError::ResourceExhausted { resource } if resource == "query memory"),
-        "{error:?}"
+        queued
+            && db
+                .queries()
+                .unwrap()
+                .iter()
+                .any(|query| query.state == QueryState::Queued),
+        "second query must be Queued"
     );
+    admission_query_tests::released_readers(&table, 1).await;
+    assert_eq!(readers(&table), 1, "only the first query holds a snapshot");
+    resume.send(()).unwrap();
     release.send(()).unwrap();
     // The held query plans after release and succeeds.
     let mut cursor = running.await.unwrap().unwrap();
     while cursor.next().await.unwrap().is_some() {}
     drop(cursor);
+    let mut cursor = waiting.await.unwrap().unwrap();
+    while cursor.next().await.unwrap().is_some() {}
+    drop(cursor);
     until(|| table.read_sample().queries_total == 3).await;
     let sample = table.read_sample();
-    assert_eq!(sample.query_errors.resource_exhausted, 2);
+    assert_eq!(sample.query_errors.resource_exhausted, 1);
     assert_eq!(sample.query_errors.other, 0);
     // After the grants return, the full pool is available again.
     select_one(&table, indexed("SELECT 1")).await;
@@ -267,3 +291,8 @@ async fn real_time_capture_pins_the_unindexed_delta_and_releases_it() {
 
 #[path = "realtime_query_tests.rs"]
 mod realtime_query_tests;
+
+#[path = "admission_query_tests.rs"]
+mod admission_query_tests;
+#[path = "spill_query_tests.rs"]
+mod spill_query_tests;

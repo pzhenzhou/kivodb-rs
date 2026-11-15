@@ -8,6 +8,8 @@ use std::sync::Arc;
 use arrow_array::ArrayRef;
 use datafusion::common::{ScalarValue, TableReference};
 use datafusion::execution::SessionStateBuilder;
+use datafusion::execution::disk_manager::DiskManager;
+#[cfg(test)]
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
@@ -25,7 +27,13 @@ use crate::domain::error::EngineError;
 /// Errors before execution (SQL, plan, Dynamic use) return here.
 #[cfg(test)]
 pub(super) async fn plan(context: Arc<ScanContext>, sql: &str) -> Result<BatchStream, EngineError> {
-    plan_params(context, sql, &[]).await
+    let disk = Arc::new(
+        DiskManagerBuilder::default()
+            .with_mode(DiskManagerMode::Disabled)
+            .build()
+            .map_err(from_datafusion)?,
+    );
+    plan_params(context, sql, &[], disk).await
 }
 
 /// Bind Arrow parameters before optimization and access-path selection.
@@ -33,18 +41,12 @@ pub(super) async fn plan_params(
     context: Arc<ScanContext>,
     sql: &str,
     params: &[ArrayRef],
+    disk: Arc<DiskManager>,
 ) -> Result<BatchStream, EngineError> {
     let memory: Arc<dyn MemoryPool> = context.base.reads.registration.memory().clone();
-    // Spill stays disabled until KivoDB owns a spill directory and cleans it
-    // at startup (K7, R10). An operator that needs spill fails with
-    // `ResourceExhausted`.
-    let runtime = RuntimeEnvBuilder::new()
-        .with_memory_pool(memory)
-        .with_disk_manager_builder(
-            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
-        )
-        .build_arc()
-        .map_err(from_datafusion)?;
+    let mut builder = RuntimeEnvBuilder::new().with_memory_pool(memory);
+    builder.disk_manager = Some(disk);
+    let runtime = builder.build_arc().map_err(from_datafusion)?;
     let config = SessionConfig::new()
         .with_target_partitions(context.partitions)
         .with_information_schema(false);

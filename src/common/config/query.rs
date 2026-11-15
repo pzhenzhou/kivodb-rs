@@ -14,6 +14,10 @@ use super::kivo_config::validate_duration;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct QueryConfig {
+    /// Maximum number of queries waiting for the admission head token.
+    pub queue_limit: usize,
+    /// Shared temporary disk space for query operators.
+    pub spill: SpillConfig,
     /// One pool shared by all running queries of this database.
     pub memory_bytes: u64,
     /// Default and maximum memory of one query. A request can only lower it.
@@ -23,6 +27,39 @@ pub struct QueryConfig {
     pub read_retry: ReadRetryConfig,
     /// Instance cache capacity and local disk I/O bounds.
     pub cache: CacheConfig,
+}
+
+/// Shared query spill capacity and its parent directory under `wal.dir`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpillConfig {
+    /// Relative directory. KivoDB owns only its `kivodb-spill` child.
+    pub dir: String,
+    /// Maximum combined bytes of all active spill files in this database.
+    pub max_bytes: u64,
+}
+
+impl Default for SpillConfig {
+    fn default() -> Self {
+        Self {
+            dir: "query-spill".into(),
+            max_bytes: 8_589_934_592,
+        }
+    }
+}
+
+impl SpillConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_bytes == 0
+            || self.dir.is_empty()
+            || Path::new(&self.dir)
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+        {
+            return Err(ConfigError::Message("query.spill requires positive max_bytes and a relative dir without parent components".into()));
+        }
+        Ok(())
+    }
 }
 
 /// Fixed capacities of the instance read cache. Cache data is disposable.
@@ -130,6 +167,8 @@ impl ReadRetryConfig {
 impl Default for QueryConfig {
     fn default() -> Self {
         Self {
+            queue_limit: 64,
+            spill: SpillConfig::default(),
             memory_bytes: 1 << 30,
             max_query_memory_bytes: 512 << 20,
             operator_min_bytes: 16 << 20,
@@ -141,6 +180,11 @@ impl Default for QueryConfig {
 
 impl QueryConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.queue_limit == 0 {
+            return Err(ConfigError::Message(
+                "query.queue_limit must be positive".into(),
+            ));
+        }
         if self.operator_min_bytes == 0
             || self.operator_min_bytes > self.max_query_memory_bytes
             || self.max_query_memory_bytes > self.memory_bytes
@@ -152,6 +196,7 @@ impl QueryConfig {
                     .into(),
             ));
         }
+        self.spill.validate()?;
         self.read_retry.validate()?;
         self.cache.validate()
     }
@@ -160,6 +205,43 @@ impl QueryConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admission_and_spill_config_boundaries() {
+        let config = QueryConfig::default();
+        assert_eq!(config.queue_limit, 64);
+        assert_eq!(config.spill.dir, "query-spill");
+        assert_eq!(config.spill.max_bytes, 8 << 30);
+        assert!(
+            QueryConfig {
+                queue_limit: 0,
+                ..config.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            QueryConfig {
+                spill: SpillConfig {
+                    max_bytes: 0,
+                    ..Default::default()
+                },
+                ..config.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        for dir in ["", "/tmp/spill", "../spill", "shared/../spill"] {
+            let mut invalid = config.clone();
+            invalid.spill.dir = dir.into();
+            assert!(invalid.validate().is_err(), "invalid spill dir: {dir}");
+        }
+        for dir in [".", "shared/queries"] {
+            let mut valid = config.clone();
+            valid.spill.dir = dir.into();
+            assert!(valid.validate().is_ok(), "relative spill dir: {dir}");
+        }
+    }
 
     #[test]
     fn rejects_bounds_outside_the_pool() {

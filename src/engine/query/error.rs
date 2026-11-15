@@ -6,6 +6,7 @@
 use std::backtrace::Backtrace;
 use std::error::Error;
 
+use arrow_schema::ArrowError;
 use datafusion::error::DataFusionError;
 use vortex::error::VortexError;
 
@@ -28,6 +29,16 @@ pub(super) fn from_datafusion(error: DataFusionError) -> EngineError {
         return engine.clone();
     }
     match error.find_root() {
+        DataFusionError::IoError(_) => EngineError::ResourceExhausted {
+            resource: "query spill",
+        },
+        DataFusionError::ArrowError(error, _)
+            if matches!(error.as_ref(), ArrowError::IoError(_, _)) =>
+        {
+            EngineError::ResourceExhausted {
+                resource: "query spill",
+            }
+        }
         DataFusionError::ResourcesExhausted(_) => EngineError::ResourceExhausted {
             resource: "query memory",
         },
@@ -73,6 +84,20 @@ mod tests {
 
     #[test]
     fn engine_errors_survive_datafusion_and_vortex() {
+        use std::io;
+        use std::sync::Arc;
+
+        let local = EngineError::LocalIo(Arc::new(io::Error::other("KivoDB-owned I/O")));
+        assert!(matches!(
+            from_datafusion(to_datafusion(local)),
+            EngineError::LocalIo(_)
+        ));
+        assert!(matches!(
+            from_datafusion(DataFusionError::IoError(io::Error::other("spill"))),
+            EngineError::ResourceExhausted {
+                resource: "query spill"
+            }
+        ));
         let unsupported = EngineError::Unsupported {
             operation: "Tail scan",
         };

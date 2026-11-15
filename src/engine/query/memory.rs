@@ -1,14 +1,20 @@
 //! Query-class memory: one shared ledger and one view per query (HLD K4, K8, K9).
 use std::fmt;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use datafusion::common::DataFusionError;
 use datafusion::execution::memory_pool::{
     FairSpillPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
+use tokio::sync::{Notify, Semaphore};
 
+use super::registry::Registration;
 use super::snapshot::QuerySnapshot;
+#[cfg(test)]
+use super::tests::Hold;
 use crate::common::config::QueryConfig;
 use crate::domain::error::EngineError;
 
@@ -16,6 +22,7 @@ use crate::domain::error::EngineError;
 pub(crate) struct QueryMemory {
     pool: Arc<dyn MemoryPool>,
     operator_min_bytes: u64,
+    admission: Admission,
 }
 
 impl QueryMemory {
@@ -26,6 +33,14 @@ impl QueryMemory {
         Ok(Self {
             pool: Arc::new(FairSpillPool::new(size)),
             operator_min_bytes: config.operator_min_bytes,
+            admission: Admission {
+                turn: Arc::new(Semaphore::new(1)),
+                waiting: AtomicUsize::new(0),
+                limit: config.queue_limit,
+                released: Arc::default(),
+                #[cfg(test)]
+                hold: Default::default(),
+            },
         })
     }
 
@@ -36,45 +51,146 @@ impl QueryMemory {
             pool: self.pool.clone(),
             limit: usize::try_from(limit_bytes).unwrap_or(usize::MAX),
             used: AtomicUsize::new(0),
+            released: self.admission.released.clone(),
         })
     }
 
-    /// Pin the snapshot first, then size and reserve the grant from it (K9, 3.4).
-    /// A failed reservation releases the snapshot before returning.
+    /// Acquire the FIFO head, then pin and reserve from its snapshot (K9, 3.4).
+    /// A failed reservation drops the snapshot before waiting for memory.
     ///
     /// The grant is the delta resolution memory plus a fixed operator minimum.
     /// It cannot depend on the plan: planning binds the snapshot, so it runs
     /// after admission.
-    pub(crate) fn admit(
+    pub(crate) async fn admit(
         &self,
         view: &Arc<QueryMemoryView>,
-        capture: impl FnOnce() -> Result<QuerySnapshot, EngineError>,
+        registration: &Registration,
+        mut capture: impl FnMut() -> Result<QuerySnapshot, EngineError>,
     ) -> Result<(QuerySnapshot, MemoryGrant), EngineError> {
-        let snapshot = capture()?;
-        let grant = snapshot
-            .increment()
-            .map_or(Ok(0), |increment| increment.grant_bytes())?
-            .saturating_add(self.operator_min_bytes);
-        let grant = usize::try_from(grant).unwrap_or(usize::MAX);
-        // Never satisfiable within this query's bound: reject without waiting.
-        if grant > view.limit {
+        if self.operator_min_bytes > view.limit as u64 {
             return Err(EngineError::ResourceExhausted {
                 resource: "query memory grant",
             });
         }
-        let pool: Arc<dyn MemoryPool> = view.clone();
-        let reservation = MemoryConsumer::new(format!("{} grant", view.name)).register(&pool);
-        reservation
-            .try_grow(grant)
+        let waiting = Waiting::new(&self.admission)?;
+        // The acquire future is created once and never restarted.
+        // Cancellation abandons this query's place; RAII returns its queue slot.
+        let _turn = tokio::select! {
+            biased;
+            _ = registration.cancelled() => return Err(EngineError::Cancelled),
+            _ = registration.sealed() => return Err(EngineError::Closed),
+            permit = self.admission.turn.acquire() => permit.expect("admission semaphore is never closed"),
+        };
+        drop(waiting);
+        loop {
+            let notified = self.admission.released.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            // Every grant is at least operator_min_bytes. Below that amount,
+            // no capture can produce a grant that fits. Once running queries
+            // release their memory, the whole pool is available to the head.
+            let can_reserve = match self.pool.memory_limit() {
+                MemoryLimit::Finite(size) => {
+                    size.saturating_sub(self.pool.reserved()) as u64 >= self.operator_min_bytes
+                }
+                MemoryLimit::Infinite | MemoryLimit::Unknown => true,
+            };
+            if can_reserve {
+                let snapshot = capture()?;
+                let grant = snapshot
+                    .increment()
+                    .map_or(Ok(0), |increment| increment.grant_bytes())?
+                    .saturating_add(self.operator_min_bytes);
+                let grant = usize::try_from(grant).unwrap_or(usize::MAX);
+                // Never satisfiable within this query's bound: reject without waiting.
+                if grant > view.limit
+                    || matches!(self.pool.memory_limit(), MemoryLimit::Finite(size) if grant > size)
+                {
+                    return Err(EngineError::ResourceExhausted {
+                        resource: "query memory grant",
+                    });
+                }
+                let pool: Arc<dyn MemoryPool> = view.clone();
+                let reservation =
+                    MemoryConsumer::new(format!("{} grant", view.name)).register(&pool);
+                if reservation.try_grow(grant).is_ok() {
+                    return Ok((
+                        snapshot,
+                        MemoryGrant {
+                            _reservation: reservation,
+                        },
+                    ));
+                }
+                drop(snapshot);
+            }
+            #[cfg(test)]
+            {
+                let hold = self.admission.hold.lock().unwrap().take();
+                if let Some(hold) = hold {
+                    let _ = hold.entered.send(());
+                    let _ = hold.release.await;
+                }
+            }
+            // Notified was enabled before try_grow. A release before this await
+            // still wakes the head. Only the head captures and reserves again.
+            tokio::select! {
+                biased;
+                _ = registration.cancelled() => return Err(EngineError::Cancelled),
+                _ = registration.sealed() => return Err(EngineError::Closed),
+                _ = &mut notified => {},
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold(&self, hold: Hold) {
+        *self.admission.hold.lock().unwrap() = Some(hold);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.admission.waiting.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserved(&self) -> usize {
+        self.pool.reserved()
+    }
+}
+
+/// One FIFO head, bounded waiters, and the shared memory-release signal.
+struct Admission {
+    turn: Arc<Semaphore>,
+    waiting: AtomicUsize,
+    limit: usize,
+    released: Arc<Notify>,
+    #[cfg(test)]
+    hold: Mutex<Option<Hold>>,
+}
+
+/// Counts only queries waiting to acquire the head token, including unwind.
+#[must_use]
+struct Waiting<'a> {
+    admission: &'a Admission,
+}
+
+impl<'a> Waiting<'a> {
+    fn new(admission: &'a Admission) -> Result<Self, EngineError> {
+        admission
+            .waiting
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |waiting| {
+                (waiting < admission.limit).then(|| waiting + 1)
+            })
             .map_err(|_| EngineError::ResourceExhausted {
-                resource: "query memory",
+                resource: "query admission queue",
             })?;
-        Ok((
-            snapshot,
-            MemoryGrant {
-                _reservation: reservation,
-            },
-        ))
+        Ok(Self { admission })
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.admission.waiting.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -93,6 +209,7 @@ pub(crate) struct QueryMemoryView {
     pool: Arc<dyn MemoryPool>,
     limit: usize,
     used: AtomicUsize,
+    released: Arc<Notify>,
 }
 
 impl fmt::Display for QueryMemoryView {
@@ -122,6 +239,7 @@ impl MemoryPool for QueryMemoryView {
     fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
         self.used.fetch_sub(shrink, Ordering::AcqRel);
         self.pool.shrink(reservation, shrink);
+        self.released.notify_waiters();
     }
 
     fn try_grow(

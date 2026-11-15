@@ -254,6 +254,11 @@ impl<O: MetadataObjects> Database<O> {
         let result = async {
             lifecycle
                 .queries()
+                .open_spill()
+                .await
+                .map_err(|error| CatalogError::LocalStorage(Arc::new(error)))?;
+            lifecycle
+                .queries()
                 .open_cache()
                 .await
                 .map_err(|error| CatalogError::LocalStorage(Arc::new(error)))?;

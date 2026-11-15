@@ -327,7 +327,7 @@ async fn a4_tail_corruption_is_sticky_error_and_cancellation_stops_between_pages
             let other = view.tail.root[&revisions[1]].clone();
             view.tail.root.insert(revisions[0], other);
         }
-        let snapshot = QuerySnapshot::new(Arc::new(view), None);
+        let view = Arc::new(view);
         let mut cursor = table
             .inner
             .service
@@ -336,7 +336,7 @@ async fn a4_tail_corruption_is_sticky_error_and_cancellation_stops_between_pages
                 table.identity().clone(),
                 Arc::default(),
                 indexed("SELECT * FROM tail_bad"),
-                move |_| Ok(snapshot),
+                move |_| Ok(QuerySnapshot::new(view.clone(), None)),
             )
             .await
             .unwrap();
