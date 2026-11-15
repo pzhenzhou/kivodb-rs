@@ -206,6 +206,8 @@ async fn dynamic_values_are_not_grouped_sorted_or_accessed_as_structs() {
             "{sql}: {error:?}"
         );
     }
+    // Exercise supported uses with data, so the UDF must execute.
+    indexed_rows(&table, vec![2, 3]).await;
     // Typed extraction, `count` and a returned value are supported uses.
     for sql in [
         "SELECT variant_get(value, '$.a', 'BIGINT') AS a FROM dynamic ORDER BY a",
@@ -213,7 +215,32 @@ async fn dynamic_values_are_not_grouped_sorted_or_accessed_as_structs() {
         "SELECT id, value, variant_to_json(value) FROM dynamic WHERE id > 1",
         "SELECT id FROM dynamic WHERE value IS NOT NULL",
     ] {
-        rows(&table, sql).await.unwrap();
+        let batches = rows(&table, sql)
+            .await
+            .expect("supported Dynamic query must execute with rows");
+        let expected = if sql.contains("count(value)") { 1 } else { 2 };
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            expected
+        );
+        if sql.contains("count(value)") {
+            assert_eq!(
+                batches[0]
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .value(0),
+                2
+            );
+            assert!(batches[0].column(1).is_null(0));
+        } else if sql.contains("AS a") {
+            assert!(
+                batches
+                    .iter()
+                    .all(|batch| batch.column(0).null_count() == batch.num_rows())
+            );
+        }
     }
     db.close().await.unwrap();
 }
@@ -290,3 +317,6 @@ mod pk_query_tests;
 
 #[path = "count_query_tests.rs"]
 mod count_query_tests;
+
+#[path = "dynamic_query_tests.rs"]
+mod dynamic_query_tests;

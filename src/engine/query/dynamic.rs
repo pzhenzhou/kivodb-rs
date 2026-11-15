@@ -9,6 +9,8 @@
 //! rejects both before the query runs.
 use std::sync::Arc;
 
+use arrow_array::{Array, ArrayRef, BinaryArray, StructArray};
+use arrow_cast::{self, CastOptions};
 use arrow_schema::{DataType, Field, FieldRef, TimeUnit};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue};
@@ -19,6 +21,7 @@ use datafusion::logical_expr::{
     ScalarUDF, ScalarUDFImpl, Signature, SortExpr, TypeSignature, Volatility,
 };
 use parquet_variant::VariantPath;
+use parquet_variant_compute::{self as variant_compute, GetOptions, VariantArray};
 
 use super::error::to_datafusion;
 use crate::domain::error::EngineError;
@@ -308,15 +311,134 @@ impl ScalarUDFImpl for VariantFunction {
         }))
     }
 
-    fn invoke_with_args(&self, _arguments: ScalarFunctionArgs) -> DataFusionResult<ColumnarValue> {
-        Err(to_datafusion(EngineError::Unsupported {
-            operation: "Dynamic function evaluation",
-        }))
+    fn invoke_with_args(&self, arguments: ScalarFunctionArgs) -> DataFusionResult<ColumnarValue> {
+        let input = arguments
+            .args
+            .first()
+            .ok_or_else(|| invalid("missing Dynamic value"))?
+            .to_array(arguments.number_rows)?;
+        validate(&input)?;
+        let output: ArrayRef = if self.function == Function::ToJson {
+            Arc::new(variant_compute::variant_to_json(&input).map_err(component)?)
+        } else {
+            let scalars: Vec<_> = arguments
+                .args
+                .iter()
+                .map(|argument| match argument {
+                    ColumnarValue::Scalar(value) => Some(value),
+                    ColumnarValue::Array(_) => None,
+                })
+                .collect();
+            let fields = ReturnFieldArgs {
+                arg_fields: &arguments.arg_fields,
+                scalar_arguments: &scalars,
+            };
+            let path = parse_path(constant(&fields, 1, "path")?)?;
+            let target = if arguments.args.len() == 3 {
+                Some(Arc::new(Field::new(
+                    self.name(),
+                    target_type(constant(&fields, 2, "type")?)?,
+                    true,
+                )))
+            } else {
+                None
+            };
+            let options = GetOptions::new_with_path(path)
+                .with_as_type(target.clone())
+                .with_cast_options(CastOptions {
+                    safe: self.function == Function::TryGet,
+                    ..Default::default()
+                });
+            let output = variant_compute::variant_get(&input, options)
+                .map_err(|error| invalid(format!("Dynamic cast: {error}")))?;
+            if target.is_none() {
+                canonical(&output)?
+            } else {
+                output
+            }
+        };
+        if output.data_type() != arguments.return_type() {
+            return Err(component(format!(
+                "Dynamic result type {:?}, expected {:?}",
+                output.data_type(),
+                arguments.return_type()
+            )));
+        }
+        Ok(ColumnarValue::Array(output))
     }
+}
+
+fn component(reason: impl ToString) -> DataFusionError {
+    to_datafusion(EngineError::ComponentFailed {
+        component: "Dynamic evaluation",
+        reason: reason.to_string(),
+    })
+}
+
+/// Check only the unshredded physical structure. Put validates Variant bytes;
+/// S3 reads verify segment checksums at the boundary (HLD 6.5, E7). Values
+/// already in memory must not be validated again for each function call.
+fn validate(input: &ArrayRef) -> DataFusionResult<()> {
+    let corrupt = |reason: String| to_datafusion(EngineError::Corruption { reason });
+    let array = VariantArray::try_new(input.as_ref())
+        .map_err(|error| corrupt(format!("Dynamic array: {error}")))?;
+    let metadata = array
+        .metadata_column()
+        .as_any()
+        .downcast_ref::<BinaryArray>();
+    let values = array.value_column().as_any().downcast_ref::<BinaryArray>();
+    let (Some(_), Some(_)) = (metadata, values) else {
+        return Err(corrupt(
+            "Dynamic requires unshredded Binary children".into(),
+        ));
+    };
+    if array.typed_value_column().is_some() {
+        return Err(corrupt("unexpected shredded Dynamic value".into()));
+    }
+    Ok(())
+}
+
+/// Hide upstream BinaryView and child nullability from SQL consumers. The
+/// outer validity carries missing values; children are required by our schema.
+fn canonical(input: &ArrayRef) -> DataFusionResult<ArrayRef> {
+    let array = VariantArray::try_new(input.as_ref()).map_err(component)?;
+    let columns = [array.metadata_column(), array.value_column()]
+        .into_iter()
+        .map(|column| {
+            // Only the outer NULL rows may hide a NULL child. Check the bitmaps
+            // before discarding child validity; do not inspect Variant bytes.
+            if column.nulls().is_some_and(|child| {
+                child.null_count() > 0 && array.nulls().is_none_or(|outer| !outer.contains(child))
+            }) {
+                return Err(component("Variant child NULL under a present value"));
+            }
+            let binary = arrow_cast::cast(column, &DataType::Binary).map_err(component)?;
+            let binary = binary
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .ok_or_else(|| component("Dynamic cast did not return Binary"))?;
+            Ok(Arc::new(BinaryArray::new(
+                binary.offsets().clone(),
+                binary.values().clone(),
+                None,
+            )) as ArrayRef)
+        })
+        .collect::<DataFusionResult<Vec<_>>>()?;
+    let field = variant_field("value", true);
+    let DataType::Struct(fields) = field.data_type() else {
+        return Err(component("Dynamic canonical field is not Struct"));
+    };
+    Ok(Arc::new(
+        StructArray::try_new(fields.clone(), columns, array.nulls().cloned()).map_err(component)?,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::Int32Array;
+    use arrow_buffer::NullBuffer;
+
+    use super::super::error;
     use super::*;
 
     #[test]
@@ -326,6 +448,66 @@ mod tests {
         }
         for path in ["a.b", "$.a[*]", "$..a", "$.a[-1]", "$.a[0:2]", "$[?(@.a)]"] {
             assert!(parse_path(path).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_shredded_input() {
+        let input: ArrayRef = Arc::new(StructArray::from(vec![
+            (
+                Arc::new(Field::new("metadata", DataType::Binary, false)),
+                Arc::new(BinaryArray::from_vec(vec![&[1, 0, 0]])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("value", DataType::Binary, true)),
+                Arc::new(BinaryArray::from(vec![None::<&[u8]>])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("typed_value", DataType::Int32, true)),
+                Arc::new(Int32Array::from(vec![7])) as ArrayRef,
+            ),
+        ]));
+        VariantArray::try_new(input.as_ref()).unwrap();
+        let result = validate(&input).map_err(error::from_datafusion);
+        assert!(
+            matches!(result, Err(EngineError::Corruption { ref reason })
+            if reason == "unexpected shredded Dynamic value"),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn canonical_rejects_child_null_under_present_value() {
+        for child in 0..2 {
+            let mut columns: Vec<ArrayRef> = vec![
+                Arc::new(BinaryArray::from_vec(vec![&[1, 0, 0], &[1, 0, 0]])),
+                Arc::new(BinaryArray::from_vec(vec![&[0], &[0]])),
+            ];
+            let present: &[u8] = if child == 0 { &[1, 0, 0] } else { &[0] };
+            columns[child] = Arc::new(BinaryArray::from(vec![Some(present), None]));
+            let fields = vec![
+                Field::new("metadata", DataType::Binary, true),
+                Field::new("value", DataType::Binary, true),
+            ]
+            .into();
+            let input: ArrayRef = Arc::new(StructArray::new(fields, columns, None));
+            VariantArray::try_new(input.as_ref()).unwrap();
+            let result = canonical(&input).map_err(error::from_datafusion);
+            assert!(
+                matches!(result, Err(EngineError::ComponentFailed { ref reason, .. })
+                if reason == "Variant child NULL under a present value"),
+                "canonical must reject a NULL child under a present value: child={child}, {result:?}"
+            );
+            // The same child NULL is valid when the enclosing value is NULL.
+            let array = input.as_any().downcast_ref::<StructArray>().unwrap();
+            let masked: ArrayRef = Arc::new(StructArray::new(
+                array.fields().clone(),
+                array.columns().to_vec(),
+                Some(NullBuffer::from(vec![true, false])),
+            ));
+            let output = canonical(&masked).unwrap();
+            assert!(!output.is_null(0));
+            assert!(output.is_null(1));
         }
     }
 }

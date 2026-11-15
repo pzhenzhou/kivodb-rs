@@ -2759,6 +2759,7 @@ dependencies = [
  "memmap2",
  "object_store",
  "parquet-variant",
+ "parquet-variant-compute",
  "protobuf",
  "protobuf-codegen-pure",
  "quick-xml 0.38.4",

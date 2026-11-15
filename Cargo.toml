@@ -43,6 +43,7 @@ governor = { version = "=0.10.4", default-features = false, features = ["std"] }
 imbl = { version = "=7.0.0", default-features = false }
 fastbloom = { version = "=0.17.0", default-features = false, features = ["std"] }
 parquet-variant = { version = "=59.3.0", default-features = false }
+parquet-variant-compute = { version = "=59.3.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 quick-xml = { version = "=0.38.4", features = ["serialize"] }
 serde_json = { version = "1", features = ["unbounded_depth"] }
