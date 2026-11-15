@@ -7,11 +7,12 @@
 use std::fmt;
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::Result as DataFusionResult;
-use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool};
+use datafusion::execution::memory_pool::{
+    MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
+};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::coop::make_cooperative;
@@ -20,21 +21,23 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
 };
-use futures_util::{TryStreamExt, stream};
+use futures_util::{StreamExt, TryStreamExt, stream};
 
-use super::access::PkKeys;
+use super::access::{FileProjection, PkKeys};
 use super::error::to_datafusion;
+use super::pk_fetch::RowFetch;
+use super::registry::Registration;
 use super::scan::{ScanContext, leaf};
 use super::snapshot::QuerySnapshot;
 use crate::directory::ExactLocation;
 use crate::domain::error::EngineError;
 use crate::domain::record::MutationKind;
-use crate::index::{EncodedKey, TailVersion};
+use crate::index::{EncodedKey, KeyCodec, TailVersion};
 
 /// The newest version of one key at the snapshot.
 pub(super) enum KeyHit {
-    Tail(#[expect(dead_code, reason = "row fetch reads the Tail version")] Arc<TailVersion>),
-    Base(#[expect(dead_code, reason = "the visibility check reads the location")] ExactLocation),
+    Tail(Arc<TailVersion>),
+    Base(ExactLocation),
     Absent,
 }
 
@@ -53,13 +56,22 @@ pub(super) struct KeyLookup<'a> {
     snapshot: &'a QuerySnapshot,
     /// The output bound of one exact-directory lookup.
     output_bytes: u64,
+    registration: Arc<Registration>,
+    charge: Arc<MemoryReservation>,
 }
 
 impl<'a> KeyLookup<'a> {
-    pub(super) fn new(snapshot: &'a QuerySnapshot, output_bytes: u64) -> Self {
+    pub(super) fn new(
+        snapshot: &'a QuerySnapshot,
+        output_bytes: u64,
+        registration: Arc<Registration>,
+        charge: Arc<MemoryReservation>,
+    ) -> Self {
         Self {
             snapshot,
             output_bytes,
+            registration,
+            charge,
         }
     }
 
@@ -86,16 +98,38 @@ impl<'a> KeyLookup<'a> {
         let exact = directories.and_then(|directories| directories.exact.clone());
         if let Some(exact) = &exact {
             let exact = exact.clone();
-            let lookup: Vec<EncodedKey> = missing.iter().map(|&at| keys[at].clone()).collect();
+            let directories = directories.expect("exact belongs to captured directories");
+            let codec = KeyCodec::new(view.schema().limits());
+            let lookup = missing
+                .iter()
+                .map(|&at| {
+                    codec
+                        .physical_primary(view.schema(), directories.format.layout(), &keys[at])
+                        // A recognized key always fits the table definition, so
+                        // a failure means the history layout disagrees with it.
+                        .map_err(|error| EngineError::Corruption {
+                            reason: format!("physical PK of a recognized key: {error}"),
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let output_bytes = self.output_bytes;
+            let registration = self.registration.clone();
+            let charge = self.charge.clone();
             // Exact lookups are bounded blocking work (directory contract).
-            let found =
-                tokio::task::spawn_blocking(move || exact.lookup_batch(&lookup, output_bytes))
-                    .await
-                    .map_err(|error| EngineError::ComponentFailed {
-                        component: "exact PK lookup",
-                        reason: error.to_string(),
-                    })??;
+            let found = tokio::task::spawn_blocking(move || {
+                let _owners = (registration, charge);
+                exact.lookup_batch(&lookup, output_bytes)
+            })
+            .await
+            .map_err(|error| EngineError::ComponentFailed {
+                component: "exact PK lookup",
+                reason: error.to_string(),
+            })??;
+            if found.len() != missing.len() {
+                return Err(EngineError::Corruption {
+                    reason: "exact PK result count differs from keys".into(),
+                });
+            }
             for (&at, location) in missing.iter().zip(found) {
                 hits[at] = location.map(KeyHit::Base);
             }
@@ -135,33 +169,23 @@ fn finish(hits: Vec<Option<KeyHit>>, coverage: BaseCoverage) -> Result<Vec<KeyHi
         .collect())
 }
 
-/// Check each base hit against the visible rows (L3), then read the rows
-/// (L4). A Tail hit is the newest version at Q, so it is visible.
-fn fetch(hits: &[KeyHit], schema: &SchemaRef) -> Result<RecordBatch, EngineError> {
-    if hits.iter().any(|hit| matches!(hit, KeyHit::Base(_))) {
-        return Err(EngineError::Unsupported {
-            operation: "PK visibility check of base rows",
-        });
-    }
-    if hits.iter().all(|hit| matches!(hit, KeyHit::Absent)) {
-        return Ok(RecordBatch::new_empty(schema.clone()));
-    }
-    Err(EngineError::Unsupported {
-        operation: "PK row fetch",
-    })
-}
-
 /// The PK lookup operator: one partition.
 pub(super) struct PkLookupExec {
     context: Arc<ScanContext>,
     keys: Arc<PkKeys>,
     schema: SchemaRef,
+    projection: FileProjection,
     properties: Arc<PlanProperties>,
 }
 
 impl PkLookupExec {
     /// `schema` is the projected table schema.
-    pub(super) fn new(context: Arc<ScanContext>, keys: PkKeys, schema: SchemaRef) -> Self {
+    pub(super) fn new(
+        context: Arc<ScanContext>,
+        keys: PkKeys,
+        schema: SchemaRef,
+        projection: FileProjection,
+    ) -> Self {
         let properties = PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
             Partitioning::UnknownPartitioning(1),
@@ -173,6 +197,7 @@ impl PkLookupExec {
             context,
             keys: Arc::new(keys),
             schema,
+            projection,
             properties: Arc::new(properties),
         }
     }
@@ -223,24 +248,58 @@ impl ExecutionPlan for PkLookupExec {
     fn execute(
         &self,
         _partition: usize,
-        _task_context: Arc<TaskContext>,
+        task_context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
         let context = self.context.clone();
         let keys = self.keys.clone();
         let schema = self.schema.clone();
+        let projection = self.projection.clone();
         let batch = async move {
+            let pool: Arc<dyn MemoryPool> = context.base.reads.registration.memory().clone();
+            let charge = Arc::new(MemoryConsumer::new("PK lookup").register(&pool));
+            let bytes = keys
+                .keys
+                .iter()
+                .map(|key| {
+                    key.as_bytes().len() * 2
+                        + size_of::<EncodedKey>() * 2
+                        + size_of::<KeyHit>() * 2
+                        + size_of::<usize>()
+                })
+                .sum();
+            charge
+                .try_grow(bytes)
+                .map_err(super::error::from_datafusion)?;
             let output_bytes = match context.base.reads.registration.memory().memory_limit() {
                 MemoryLimit::Finite(bytes) => bytes as u64,
                 MemoryLimit::Infinite | MemoryLimit::Unknown => u64::MAX,
             };
-            let hits = KeyLookup::new(&context.snapshot, output_bytes)
-                .lookup(&keys.keys)
-                .await?;
-            fetch(&hits, &schema)
+            let hits = KeyLookup::new(
+                &context.snapshot,
+                output_bytes,
+                context.base.reads.registration.clone(),
+                charge.clone(),
+            )
+            .lookup(&keys.keys)
+            .await?;
+            let stream = RowFetch {
+                context: &context,
+                projection: &projection,
+                output: &schema,
+            }
+            .fetch(hits, task_context)
+            .await?;
+            let stream = stream.map(move |batch| {
+                let _owners = (&charge, &context, &keys);
+                batch
+            });
+            Ok::<SendableRecordBatchStream, EngineError>(Box::pin(RecordBatchStreamAdapter::new(
+                schema, stream,
+            )))
         };
         Ok(make_cooperative(Box::pin(RecordBatchStreamAdapter::new(
             self.schema.clone(),
-            stream::once(batch).map_err(to_datafusion),
+            stream::once(batch).map_err(to_datafusion).try_flatten(),
         ))))
     }
 }

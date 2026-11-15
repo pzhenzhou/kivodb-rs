@@ -5,7 +5,8 @@
 //! session registers nothing that reads files or URLs.
 use std::sync::Arc;
 
-use datafusion::common::TableReference;
+use arrow_array::ArrayRef;
+use datafusion::common::{ScalarValue, TableReference};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::MemoryPool;
@@ -22,7 +23,17 @@ use crate::domain::error::EngineError;
 
 /// Plan `sql` over the table of `context` and start its execution stream.
 /// Errors before execution (SQL, plan, Dynamic use) return here.
+#[cfg(test)]
 pub(super) async fn plan(context: Arc<ScanContext>, sql: &str) -> Result<BatchStream, EngineError> {
+    plan_params(context, sql, &[]).await
+}
+
+/// Bind Arrow parameters before optimization and access-path selection.
+pub(super) async fn plan_params(
+    context: Arc<ScanContext>,
+    sql: &str,
+    params: &[ArrayRef],
+) -> Result<BatchStream, EngineError> {
     let memory: Arc<dyn MemoryPool> = context.base.reads.registration.memory().clone();
     // Spill stays disabled until KivoDB owns a spill directory and cleans it
     // at startup (K7, R10). An operator that needs spill fails with
@@ -59,6 +70,35 @@ pub(super) async fn plan(context: Arc<ScanContext>, sql: &str) -> Result<BatchSt
         .sql_with_options(sql, options)
         .await
         .map_err(from_datafusion)?;
+    let names = frame
+        .logical_plan()
+        .get_parameter_names()
+        .map_err(from_datafusion)?;
+    if names.len() != params.len()
+        || (1..=params.len()).any(|index| !names.contains(&format!("${index}")))
+    {
+        return Err(EngineError::InvalidInput {
+            reason: "SQL parameter count differs from supplied values".into(),
+        });
+    }
+    let values = params
+        .iter()
+        .map(|array| {
+            if array.len() != 1 {
+                return Err(EngineError::InvalidInput {
+                    reason: "each SQL parameter must contain one row".into(),
+                });
+            }
+            ScalarValue::try_from_array(array, 0).map_err(|error| EngineError::InvalidInput {
+                reason: error.to_string(),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let frame = frame
+        .with_param_values(values)
+        .map_err(|error| EngineError::InvalidInput {
+            reason: error.to_string(),
+        })?;
     dynamic::check(frame.logical_plan())?;
     let plan = frame
         .create_physical_plan()

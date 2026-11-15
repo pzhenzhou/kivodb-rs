@@ -329,7 +329,7 @@ async fn compaction_fixed_c_crash_recovers_relocations_and_confirms_coverage() {
     let uncovered = table.read_view().unwrap().directories().unwrap().clone();
     assert_eq!(uncovered.generation, generation);
     assert!(
-        uncovered
+        !uncovered
             .files
             .as_ref()
             .unwrap()
@@ -393,13 +393,13 @@ async fn compaction_fixed_c_crash_recovers_relocations_and_confirms_coverage() {
                 .count()
         })
         .sum::<usize>();
-    assert!(uncovered_count > 0);
+    assert_eq!(uncovered_count, 0);
     assert_eq!(data_reads, uncovered_count);
     table.inner.publication_hooks.release.notify_one();
     table.request_maintenance().unwrap();
     let confirmation = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if table.read_view().unwrap().directories().unwrap().generation > generation
+            if table.read_view().unwrap().directories().unwrap().generation >= generation
                 && table.checkpoint_sample().phase == CheckpointPhase::Idle
             {
                 break;
@@ -417,7 +417,7 @@ async fn compaction_fixed_c_crash_recovers_relocations_and_confirms_coverage() {
     let view = table.read_view().unwrap();
     let covered = view.directories().unwrap();
     assert_eq!(view.checkpoint(), checkpoint);
-    assert_eq!(covered.generation, generation + 1);
+    assert_eq!(covered.generation, generation);
     assert!(
         !covered
             .files
@@ -438,7 +438,7 @@ async fn compaction_fixed_c_crash_recovers_relocations_and_confirms_coverage() {
             .any(|key| data_keys.iter().any(|data| data == key.as_str()))
     );
     assert!(
-        uncovered
+        !uncovered
             .files
             .as_ref()
             .unwrap()

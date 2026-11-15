@@ -244,6 +244,14 @@ impl VisibleRows<'_> {
         }
     }
 
+    /// A key absent from private primary has no increment shadow. Check its
+    /// persistent deletion selection and overlay without a PK pre-read.
+    pub(crate) fn file_for_key(&self, file: FileState) -> FileVisibility {
+        let mut visibility = self.file(file);
+        visibility.hidden = None;
+        visibility
+    }
+
     /// Tail pages with live raw-run positions.
     pub(crate) fn tail(&self) -> Vec<TailPage> {
         self.parts
@@ -270,6 +278,7 @@ pub(crate) enum Visible {
 
 /// The inputs of one file's visible-row selection. It owns them, so a scan
 /// task can carry it.
+#[derive(Clone)]
 pub(crate) struct FileVisibility {
     pub(super) schema: Arc<TableDef>,
     pub(super) hidden: Option<Hidden>,

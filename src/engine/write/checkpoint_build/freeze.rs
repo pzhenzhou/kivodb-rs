@@ -281,7 +281,16 @@ impl<S: DataObjects + 'static> Ready<S> {
                             .ok_or_else(|| corrupt("missing Bloom reference"))
                     })
                     .collect::<Result<_, _>>()?,
-                pk_covered: !self.physical_rewrite(),
+                pk_covered: {
+                    #[cfg(not(test))]
+                    {
+                        true
+                    }
+                    #[cfg(test)]
+                    {
+                        !uncovered_fixture(self.view.schema().identity())
+                    }
+                },
                 statistics: file.statistics.clone(),
             });
             output_states.push(file_state.clone());
@@ -595,6 +604,20 @@ impl<S: DataObjects + 'static> Ready<S> {
         for key in &expected_skips {
             primary_changes.remove(key);
         }
+        debug_assert!(
+            expectations.keys().all(|key| {
+                expected_skips.contains(key)
+                    || primary_changes.get(key).is_some_and(|location| {
+                        location.as_ref().is_some_and(|location| {
+                            output_states.iter().any(|file| {
+                                location.file == FileKey::from_file(file.data())
+                                    && location.ordinal < file.data().row_count()
+                            })
+                        })
+                    })
+            }),
+            "every surviving compaction output has its new exact location"
+        );
         let exact = Some(
             self.exact_directory(state, &previous, target, &primary_changes, &mut retired)
                 .await?,
@@ -763,4 +786,38 @@ impl<S: DataObjects + 'static> Ready<S> {
             bytes: self.output.hold_bytes(bytes)?,
         })
     }
+}
+
+#[cfg(test)]
+static UNCOVERED_FIXTURES: std::sync::Mutex<BTreeSet<(String, String)>> =
+    std::sync::Mutex::new(BTreeSet::new());
+
+#[cfg(test)]
+#[must_use]
+pub(in crate::write) struct UncoveredFixture((String, String));
+
+#[cfg(test)]
+impl Drop for UncoveredFixture {
+    fn drop(&mut self) {
+        UNCOVERED_FIXTURES.lock().unwrap().remove(&self.0);
+    }
+}
+
+#[cfg(test)]
+impl WriteTable {
+    /// Keep this test history's newly written files uncovered until the guard drops.
+    pub(in crate::write) fn uncovered_fixture(&self) -> UncoveredFixture {
+        let identity = self.identity();
+        let key = (identity.table_id.clone(), identity.history_epoch.clone());
+        assert!(UNCOVERED_FIXTURES.lock().unwrap().insert(key.clone()));
+        UncoveredFixture(key)
+    }
+}
+
+#[cfg(test)]
+fn uncovered_fixture(identity: &crate::common::identity::LogIdentity) -> bool {
+    UNCOVERED_FIXTURES
+        .lock()
+        .unwrap()
+        .contains(&(identity.table_id.clone(), identity.history_epoch.clone()))
 }

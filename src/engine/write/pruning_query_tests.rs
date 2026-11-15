@@ -37,6 +37,7 @@ struct Row {
 }
 
 struct Fixture {
+    _scan: crate::query::pk_tests::ScanOnly,
     _dir: tempfile::TempDir,
     db: Database<BloomStore>,
     table: WriteTable,
@@ -125,8 +126,10 @@ impl Fixture {
             .await
             .unwrap();
         let table = db.writer(&created.identity).unwrap();
+        let scan = crate::query::pk_tests::ScanOnly::new(table.identity());
         cache_tests::ready(&table.inner.service.queries).await;
         Self {
+            _scan: scan,
             _dir: dir,
             db,
             table,

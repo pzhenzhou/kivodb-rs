@@ -70,6 +70,36 @@ pub struct KeyCodec {
 }
 
 impl KeyCodec {
+    /// Encode one logical PK tuple from one-row arrays in key-definition order.
+    pub(crate) fn primary_tuple(
+        &self,
+        definition: &TableDef,
+        values: &[ArrayRef],
+    ) -> Result<EncodedKey, KeyError> {
+        let fields = &definition
+            .key(definition.primary_key())
+            .ok_or(KeyError::InvalidInput("primary definition"))?
+            .fields;
+        if fields.len() != values.len() {
+            return Err(KeyError::InvalidInput("primary tuple shape"));
+        }
+        let mut output = KeyBytes {
+            bytes: Vec::new(),
+            max: self.max_bytes,
+        };
+        output.write(&[1])?;
+        for (path, value) in fields.iter().zip(values) {
+            if value.len() != 1 || value.null_count() != 0 {
+                return Err(KeyError::InvalidInput(
+                    "primary tuple requires one non-null row",
+                ));
+            }
+            Scalar::bind(value.as_ref(), &definition.resolve(path)?.0.logical_type)?
+                .encode(0, &mut output)?;
+        }
+        Ok(EncodedKey(output.bytes.into()))
+    }
+
     /// Encode a single-field named-key tuple with the same bound and scalar
     /// encoder used by BoundKeys. NULL and unsupported values remain errors.
     pub(crate) fn field_tuple(

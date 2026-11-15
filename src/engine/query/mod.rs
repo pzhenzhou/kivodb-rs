@@ -16,6 +16,9 @@ mod executor;
 mod memory;
 mod objects;
 mod pk;
+mod pk_fetch;
+#[cfg(test)]
+pub(crate) mod pk_tests;
 mod registry;
 mod request;
 mod sample;
@@ -267,8 +270,12 @@ impl QueryService {
             })
             .await?;
         let snapshot = Arc::new(snapshot);
-        let stream =
-            session::plan(self.context(registration, &snapshot, limits), &request.sql).await?;
+        let stream = session::plan_params(
+            self.context(registration, &snapshot, limits),
+            &request.sql,
+            &request.params,
+        )
+        .await?;
         Ok(Prepared {
             stream,
             snapshot,
@@ -312,8 +319,7 @@ impl QueryService {
         })
     }
 
-    /// Run the PK operator directly on `snapshot` (acceptance test 8): the
-    /// key recognition rules do not exist yet, so no SQL reaches it.
+    /// Run the PK operator directly on a controlled snapshot for fault tests.
     #[cfg(test)]
     pub(crate) async fn lookup(
         &self,
@@ -331,7 +337,12 @@ impl QueryService {
         };
         let context = self.context(&registration, &Arc::new(snapshot), limits);
         let schema = context.schema.clone();
-        let plan = pk::PkLookupExec::new(context, access::PkKeys { keys }, schema);
+        let plan = pk::PkLookupExec::new(
+            context,
+            access::PkKeys { keys },
+            schema,
+            access::FileProjection::new(None),
+        );
         plan.execute(0, Arc::new(TaskContext::default()))
             .map_err(error::from_datafusion)?
             .map_err(error::from_datafusion)

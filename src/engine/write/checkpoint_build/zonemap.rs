@@ -39,8 +39,8 @@ impl<S: DataObjects + 'static> Ready<S> {
             .iter()
             .map(|key| key.file_id().to_owned())
             .collect::<Vec<_>>();
-        // The previous exact generation is installed. Confirm only surviving
-        // entries from that generation; new compaction outputs stay uncovered.
+        // New files are covered in their publication generation. Confirm only
+        // surviving uncovered files written by an earlier format revision.
         if previous
             .exact
             .as_ref()

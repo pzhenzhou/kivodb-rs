@@ -142,8 +142,11 @@ table is a separate manifest reference; PK recovery and data reads are separate.
 
 `pk_covered=false` requires exact PK resolution of the uncovered files before
 absence can be proved. Compaction publishes complete remote PK relocation before
-its manifest CAS. A later generation confirms coverage. The flag cannot excuse
-an incomplete remote recovery chain.
+its manifest CAS and writes its output files as covered in the same generation.
+The publisher installs the exact directory locally before it publishes the new
+ReadView. A file written as uncovered by an earlier format revision is
+confirmed by a later generation. The flag cannot excuse an incomplete remote
+recovery chain.
 
 The metadata ObjectRef points to a bounded JSON array of `(key_id, ObjectRef)`
 pairs. The first pair has null key_id and references sparse boundaries. Later

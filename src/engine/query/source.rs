@@ -17,12 +17,15 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReser
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures_util::{StreamExt, stream};
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, oneshot};
 use vortex::array::stats::StatsSet;
+use vortex::buffer::Buffer;
 use vortex::dtype::{DType, FieldPath};
 use vortex::error::VortexResult;
 use vortex::file::{Footer, OpenOptionsSessionExt, VortexFile};
+use vortex::io::session::RuntimeSessionExt;
 use vortex::scan::selection::Selection;
+use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex::scan::{DataSource, DataSourceRef, DataSourceScanRef, ScanRequest};
 use vortex::session::VortexSession;
 use vortex_datafusion::v2::VortexDataSource;
@@ -46,6 +49,7 @@ use crate::storage::segment_checksum;
 const TASK_SPLITS: usize = 2;
 
 /// What every base task of one query shares.
+#[derive(Clone)]
 pub(super) struct BaseScan {
     pub reads: QueryReads,
     pub cache: Arc<ReadCache>,
@@ -66,16 +70,24 @@ pub(super) struct ScanOptions<'a> {
 pub(super) const BASE_TASK_ROWS: u64 = 16_384;
 
 /// Shared immutable inputs of all row-range tasks of one file.
+#[derive(Clone)]
 pub(super) struct FileScan {
     pub(super) visibility: FileVisibility,
-    visible: OnceCell<Arc<VisibleSelection>>,
-    footer: OnceCell<Arc<FileFooter>>,
+    visible: Arc<OnceCell<Arc<VisibleSelection>>>,
+    footer: Arc<OnceCell<Arc<FileFooter>>>,
 }
 
 #[must_use]
 struct VisibleSelection {
     selection: Visible,
     _charge: MemoryReservation,
+}
+
+struct PreparedRows {
+    opened: VortexFile,
+    selection: Selection,
+    rows: Range<u64>,
+    charge: Arc<MemoryReservation>,
 }
 
 struct FileFooter {
@@ -87,8 +99,8 @@ impl FileScan {
     pub(super) fn new(visibility: FileVisibility) -> Self {
         Self {
             visibility,
-            visible: OnceCell::new(),
-            footer: OnceCell::new(),
+            visible: Arc::new(OnceCell::new()),
+            footer: Arc::new(OnceCell::new()),
         }
     }
 }
@@ -106,8 +118,33 @@ impl BaseScan {
         if options.fetch == Some(0) {
             return Ok(empty(output));
         }
-        let visible = file
-            .visible
+        let visible = self.visible(file).await?;
+        let selection = match &visible.selection {
+            Visible::Nothing => return Ok(empty(output)),
+            Visible::Rows(selection) if selection.row_count_in_range(&rows) == 0 => {
+                return Ok(empty(output));
+            }
+            Visible::Rows(selection) => selection.clone(),
+        };
+        let pool: Arc<dyn MemoryPool> = self.reads.registration.memory().clone();
+        let charge = Arc::new(MemoryConsumer::new("scan segments").register(&pool));
+        let opened = self.open(file, charge.clone()).await?;
+        self.project(
+            file,
+            PreparedRows {
+                opened,
+                selection,
+                rows,
+                charge,
+            },
+            options,
+            context,
+        )
+        .await
+    }
+
+    async fn visible(&self, file: &FileScan) -> Result<Arc<VisibleSelection>, EngineError> {
+        file.visible
             .get_or_try_init(|| async {
                 let pool: Arc<dyn MemoryPool> = self.reads.registration.memory().clone();
                 let charge = MemoryConsumer::new("file visibility").register(&pool);
@@ -128,17 +165,111 @@ impl BaseScan {
                     _charge: charge,
                 }))
             })
-            .await?;
-        let selection = match &visible.selection {
-            Visible::Nothing => return Ok(empty(output)),
-            Visible::Rows(selection) if selection.row_count_in_range(&rows) == 0 => {
-                return Ok(empty(output));
-            }
-            Visible::Rows(selection) => selection.clone(),
+            .await
+            .cloned()
+    }
+
+    /// Validate exact hits, then read only their ordinals and projected columns.
+    pub(super) async fn rows(
+        &self,
+        file: &FileScan,
+        ordinals: &[u64],
+        options: ScanOptions<'_>,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream, EngineError> {
+        let Some(&first) = ordinals.first() else {
+            return Ok(empty(options.output));
         };
+        let end = ordinals
+            .last()
+            .and_then(|row| row.checked_add(1))
+            .ok_or_else(|| failure::corrupt("exact PK ordinal overflow"))?;
         let pool: Arc<dyn MemoryPool> = self.reads.registration.memory().clone();
-        let charge = Arc::new(MemoryConsumer::new("scan segments").register(&pool));
-        let opened = self.open(file, charge.clone()).await?;
+        let charge = Arc::new(MemoryConsumer::new("PK file rows").register(&pool));
+        charge
+            .try_grow(std::mem::size_of_val(ordinals))
+            .map_err(from_datafusion)?;
+        let selection = Selection::IncludeByIndex(
+            StrictSortedBuffer::try_new(Buffer::from(ordinals.to_vec()))
+                .map_err(failure::corrupt)?,
+        );
+        // Each accepted preparation owns the registration and pinned file until
+        // it completes, even if try_join returns the other preparation's error.
+        let visible = {
+            let base = self.clone();
+            let file = file.clone();
+            self.prepare(async move { base.visible(&file).await })
+        };
+        let opened = {
+            let base = self.clone();
+            let file = file.clone();
+            let charge = charge.clone();
+            self.prepare(async move { base.open(&file, charge).await })
+        };
+        let task_error = |error: oneshot::error::RecvError| EngineError::ComponentFailed {
+            component: "PK file preparation",
+            reason: error.to_string(),
+        };
+        let (visible, opened) =
+            futures_util::try_join!(async { visible.await.map_err(task_error)? }, async {
+                opened.await.map_err(task_error)?
+            },)?;
+        if ordinals.iter().any(|&row| match &visible.selection {
+            Visible::Nothing => true,
+            Visible::Rows(selection) => selection.row_count_in_range(&(row..row + 1)) != 1,
+        }) {
+            return Err(failure::corrupt("exact PK references an invisible row"));
+        }
+        let pushdown = Pushdown::default();
+        let options = ScanOptions {
+            pushdown: &pushdown,
+            fetch: None,
+            ..options
+        };
+        self.project(
+            file,
+            PreparedRows {
+                opened,
+                selection,
+                rows: first..end,
+                charge,
+            },
+            options,
+            context,
+        )
+        .await
+    }
+
+    /// Detached preparation retains the query executor until its accepted I/O
+    /// completes. Dropping the result receiver does not revoke that ownership.
+    fn prepare<T: Send + 'static>(
+        &self,
+        future: impl Future<Output = Result<T, EngineError>> + Send + 'static,
+    ) -> oneshot::Receiver<Result<T, EngineError>> {
+        let (send, receive) = oneshot::channel();
+        self.session
+            .handle()
+            .spawn(async move {
+                let _ = send.send(future.await);
+            })
+            .detach();
+        receive
+    }
+
+    async fn project(
+        &self,
+        file: &FileScan,
+        prepared: PreparedRows,
+        options: ScanOptions<'_>,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream, EngineError> {
+        let PreparedRows {
+            opened,
+            selection,
+            rows,
+            charge,
+        } = prepared;
+        let output = options.output;
         let source = Arc::new(VisibleFileSource {
             inner: opened.data_source().map_err(from_vortex)?,
             selection,

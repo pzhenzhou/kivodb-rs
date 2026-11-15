@@ -43,11 +43,12 @@ impl KivoTable {
             None => schema.clone(),
         };
         let table = self.context.snapshot.view().schema();
-        if let Some(keys) = PkKeys::recognize(filters, table) {
+        if let Some(keys) = PkKeys::recognize(filters, table, &schema) {
             return Ok(Arc::new(PkLookupExec::new(
                 self.context.clone(),
                 keys,
                 projected,
+                FileProjection::new(projection.cloned()),
             )));
         }
         let predicate = conjunction(filters.iter().cloned())

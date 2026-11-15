@@ -1,6 +1,8 @@
 //! One query request and its effective bounds (HLD V1, V2, K8).
 use std::num::NonZeroUsize;
 
+use arrow_array::ArrayRef;
+
 use crate::common::config::KivoConfig;
 use crate::domain::error::EngineError;
 
@@ -19,6 +21,8 @@ pub enum Visibility {
 #[derive(Clone, Debug)]
 pub struct QueryRequest {
     pub sql: String,
+    /// One-row parameter arrays, in `$1`, `$2`, ... order.
+    pub params: Vec<ArrayRef>,
     pub visibility: Visibility,
     /// Upper bound on this query's read workers. `None` uses all read workers.
     pub threads: Option<NonZeroUsize>,
@@ -31,6 +35,7 @@ impl QueryRequest {
     pub fn new(sql: impl Into<String>) -> Self {
         Self {
             sql: sql.into(),
+            params: Vec::new(),
             visibility: Visibility::default(),
             threads: None,
             memory_bytes: None,

@@ -264,10 +264,11 @@ async fn the_pk_operator_reads_the_tail_primary_index_in_order() {
         .unwrap()
         .clone();
     // (d) A Put version in the Tail reaches the row fetch.
-    assert!(matches!(
-        queries.lookup(snapshot, vec![key.clone()]).await,
-        Err(EngineError::Unsupported { operation }) if operation == "PK row fetch"
-    ));
+    let batches = queries.lookup(snapshot, vec![key.clone()]).await.unwrap();
+    assert_eq!(
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        1
+    );
     // (b) No Tail version and no base file: the key is absent.
     let mut absent = key.as_bytes().to_vec();
     absent.push(0);
@@ -283,3 +284,6 @@ async fn the_pk_operator_reads_the_tail_primary_index_in_order() {
     until(|| readers(&table) == 0).await;
     db.close().await.unwrap();
 }
+
+#[path = "pk_query_tests.rs"]
+mod pk_query_tests;
