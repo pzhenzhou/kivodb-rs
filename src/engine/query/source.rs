@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 use arrow_array::{RecordBatch, RecordBatchOptions};
 use arrow_schema::SchemaRef;
-use datafusion::datasource::source::DataSource as DataFusionSource;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -27,6 +26,10 @@ use vortex::scan::selection::Selection;
 use vortex::scan::{DataSource, DataSourceRef, DataSourceScanRef, ScanRequest};
 use vortex::session::VortexSession;
 use vortex_datafusion::v2::VortexDataSource;
+
+#[path = "pushdown.rs"]
+mod pushdown;
+pub(super) use pushdown::Pushdown;
 
 use super::access::FileProjection;
 use super::cache::{FileSegments, ReadCache};
@@ -48,6 +51,15 @@ pub(super) struct BaseScan {
     pub cache: Arc<ReadCache>,
     /// Bound to the query's `QueryExecutor`, which the scan context keeps.
     pub session: VortexSession,
+}
+
+/// Adapter inputs for one base range, including the current remaining fetch.
+pub(super) struct ScanOptions<'a> {
+    pub projection: &'a FileProjection,
+    pub stored: &'a SchemaRef,
+    pub output: &'a SchemaRef,
+    pub pushdown: &'a Pushdown,
+    pub fetch: Option<usize>,
 }
 
 /// Two Vortex splits per task (K2, K3).
@@ -87,11 +99,13 @@ impl BaseScan {
         &self,
         file: &FileScan,
         rows: Range<u64>,
-        projection: &FileProjection,
-        stored: &SchemaRef,
-        output: &SchemaRef,
+        options: ScanOptions<'_>,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream, EngineError> {
+        let output = options.output;
+        if options.fetch == Some(0) {
+            return Ok(empty(output));
+        }
         let visible = file
             .visible
             .get_or_try_init(|| async {
@@ -131,11 +145,26 @@ impl BaseScan {
             row_range: rows,
         });
         let adapter = VortexDataSource::builder(source, self.session.clone())
-            .with_arrow_schema(stored.clone())
-            .with_some_projection(projection.for_file(file.visibility.file()))
+            .with_arrow_schema(options.stored.clone())
+            .with_some_projection(options.projection.for_file(file.visibility.file()))
             .build()
             .await
             .map_err(from_vortex)?;
+        let adapter = options
+            .pushdown
+            .apply(Arc::new(adapter), context.session_config().options())
+            .map_err(from_datafusion)?;
+        let adapter = match options.fetch {
+            Some(fetch) => {
+                adapter
+                    .with_fetch(Some(fetch))
+                    .ok_or_else(|| EngineError::ComponentFailed {
+                        component: "query file scan",
+                        reason: "the Vortex adapter rejected its fetch bound".into(),
+                    })?
+            }
+            None => adapter,
+        };
         let adapter = adapter
             .repartitioned(TASK_SPLITS, 0, None)
             .map_err(from_datafusion)?

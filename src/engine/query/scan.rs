@@ -7,7 +7,7 @@
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use arrow_schema::SchemaRef;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -26,7 +26,7 @@ use super::access::FileProjection;
 use super::error::to_datafusion;
 use super::executor::QueryExecutor;
 use super::snapshot::{QuerySnapshot, TailPage};
-use super::source::{BaseScan, FileScan};
+use super::source::{BaseScan, FileScan, Pushdown, ScanOptions};
 use super::{conform, tail};
 use crate::domain::error::EngineError;
 
@@ -70,6 +70,7 @@ pub(super) enum ScanTask {
 struct TaskQueue {
     tasks: Arc<[ScanTask]>,
     next: AtomicUsize,
+    emitted: AtomicU64,
 }
 
 impl TaskQueue {
@@ -77,10 +78,22 @@ impl TaskQueue {
         Self {
             tasks,
             next: AtomicUsize::new(0),
+            emitted: AtomicU64::new(0),
         }
     }
 
-    fn next(&self) -> Option<ScanTask> {
+    fn remaining(&self, limit: Option<usize>) -> Option<usize> {
+        limit.map(|limit| {
+            limit.saturating_sub(
+                usize::try_from(self.emitted.load(Ordering::Acquire)).unwrap_or(usize::MAX),
+            )
+        })
+    }
+
+    fn next(&self, limit: Option<usize>) -> Option<ScanTask> {
+        if self.remaining(limit) == Some(0) {
+            return None;
+        }
         self.tasks
             .get(self.next.fetch_add(1, Ordering::Relaxed))
             .cloned()
@@ -93,6 +106,8 @@ pub(super) struct ScanExec {
     projection: FileProjection,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
+    pushdown: Arc<Pushdown>,
+    limit: Option<usize>,
 }
 
 impl ScanExec {
@@ -102,6 +117,8 @@ impl ScanExec {
         tasks: Vec<ScanTask>,
         projection: FileProjection,
         schema: SchemaRef,
+        pushdown: Pushdown,
+        limit: Option<usize>,
     ) -> Self {
         let properties = PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
@@ -116,6 +133,8 @@ impl ScanExec {
             projection,
             schema,
             properties: Arc::new(properties),
+            pushdown: Arc::new(pushdown),
+            limit,
         }
     }
 }
@@ -126,6 +145,8 @@ async fn run(
     output: SchemaRef,
     task: ScanTask,
     task_context: Arc<TaskContext>,
+    pushdown: Arc<Pushdown>,
+    fetch: Option<usize>,
 ) -> Result<SendableRecordBatchStream, EngineError> {
     #[cfg(test)]
     context.probe.record("scan");
@@ -134,7 +155,18 @@ async fn run(
             let stored = conform::file_schema(context.snapshot.view().schema(), &context.schema);
             context
                 .base
-                .range(&file, rows, &projection, &stored, &output, task_context)
+                .range(
+                    &file,
+                    rows,
+                    ScanOptions {
+                        projection: &projection,
+                        stored: &stored,
+                        output: &output,
+                        pushdown: &pushdown,
+                        fetch,
+                    },
+                    task_context,
+                )
                 .await
         }
         ScanTask::Tail(pages) => Ok(tail::scan(
@@ -204,6 +236,8 @@ impl ExecutionPlan for ScanExec {
             projection: self.projection.clone(),
             schema: self.schema.clone(),
             properties: self.properties.clone(),
+            pushdown: self.pushdown.clone(),
+            limit: self.limit,
         }))
     }
 
@@ -219,7 +253,11 @@ impl ExecutionPlan for ScanExec {
         let context = self.context.clone();
         let projection = self.projection.clone();
         let output = self.schema.clone();
-        let batches = stream::iter(std::iter::from_fn(move || queue.next()))
+        let pushdown = self.pushdown.clone();
+        let limit = self.limit;
+        let fetch_queue = queue.clone();
+        let completed = queue.clone();
+        let batches = stream::iter(std::iter::from_fn(move || queue.next(limit)))
             .then(move |task| {
                 run(
                     context.clone(),
@@ -227,10 +265,22 @@ impl ExecutionPlan for ScanExec {
                     output.clone(),
                     task,
                     task_context.clone(),
+                    pushdown.clone(),
+                    fetch_queue.remaining(limit),
                 )
             })
             .map_err(to_datafusion)
-            .try_flatten();
+            .try_flatten()
+            .map_ok(move |batch| {
+                if limit.is_some() {
+                    // Publish completed output before another partition admits
+                    // more work. Already accepted tasks retain their owners.
+                    completed
+                        .emitted
+                        .fetch_add(batch.num_rows() as u64, Ordering::AcqRel);
+                }
+                batch
+            });
         Ok(make_cooperative(Box::pin(RecordBatchStreamAdapter::new(
             self.schema.clone(),
             batches,

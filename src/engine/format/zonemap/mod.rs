@@ -44,13 +44,17 @@ pub(crate) fn statistic_name(kind: Statistic, path: &FieldPath) -> String {
         Statistic::Max => "max",
         Statistic::Nulls => "nulls",
     };
-    let suffix = path
-        .0
+    let suffix = field_path_suffix(path);
+    format!("{prefix}_{suffix}")
+}
+
+/// Stable field IDs joined for persisted statistics and pruning-only columns.
+pub(crate) fn field_path_suffix(path: &FieldPath) -> String {
+    path.0
         .iter()
         .map(u64::to_string)
         .collect::<Vec<_>>()
-        .join("_");
-    format!("{prefix}_{suffix}")
+        .join("_")
 }
 
 pub(crate) fn bad() -> FormatError {

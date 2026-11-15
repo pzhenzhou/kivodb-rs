@@ -403,12 +403,7 @@ pub(super) fn rewrite(
             };
             let mut path = parent.clone();
             path.0.push(child.id);
-            let suffix = path
-                .0
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join("_");
+            let suffix = zonemap::field_path_suffix(&path);
             let virtual_name = format!("__kivo_field_{suffix}");
             if paths
                 .get(&virtual_name)

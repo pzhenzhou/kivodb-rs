@@ -1,0 +1,275 @@
+//! SQL scan isolation, recursive reset, pushdown reads and LIMIT admission.
+use std::sync::Arc;
+
+use arrow_array::{Int64Array, RecordBatch, UInt64Array};
+use datafusion::catalog::TableProvider;
+use datafusion::common::ScalarValue;
+use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+use datafusion::physical_plan::collect;
+use datafusion::prelude::SessionContext;
+use futures_util::TryStreamExt;
+
+use super::{Fixture, Pushdown};
+use crate::query::access::FileProjection;
+use crate::query::scan::{ScanContext, ScanExec, ScanTask};
+use crate::query::session;
+use crate::query::source::FileScan;
+use crate::query::table::KivoTable;
+
+async fn sql(context: Arc<ScanContext>, text: &str) -> Vec<RecordBatch> {
+    session::plan(context, text)
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap()
+}
+
+fn ids(batches: &[RecordBatch]) -> Vec<u64> {
+    let mut rows: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    rows.sort_unstable();
+    rows
+}
+
+#[tokio::test]
+async fn scan_state_is_isolated_between_references_in_one_sql() {
+    let mut fixture = Fixture::new(16_384).await;
+    fixture.append(8, true).await;
+    for filtered in [true, false] {
+        let context = fixture.context(1).await;
+        let query = if filtered {
+            "SELECT a.id, b.id FROM (SELECT id FROM scan_model WHERE v = 0 LIMIT 1) a CROSS JOIN (SELECT id FROM scan_model WHERE v = 1 LIMIT 2) b"
+        } else {
+            "SELECT a.id, b.id FROM (SELECT id FROM scan_model LIMIT 1) a CROSS JOIN (SELECT id FROM scan_model LIMIT 2) b"
+        };
+        let batches = sql(context.clone(), query).await;
+        let expected = (0..fixture.rows)
+            .filter(|id| !filtered || id % 2 == 0)
+            .take(1)
+            .flat_map(|left| {
+                (0..fixture.rows)
+                    .filter(move |id| !filtered || id % 2 == 1)
+                    .take(2)
+                    .map(move |right| (left, right))
+            })
+            .collect::<Vec<_>>();
+        let mut actual = Vec::new();
+        for batch in batches {
+            let left = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            let right = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            actual.extend((0..batch.num_rows()).map(|row| (left.value(row), right.value(row))));
+        }
+        actual.sort_unstable();
+        assert_eq!(
+            actual, expected,
+            "independent scan results, filtered={filtered}"
+        );
+        context.base.cache.close().await;
+    }
+    fixture.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn recursive_scan_resets_emitted_for_each_execution() {
+    let mut fixture = Fixture::new(16_384).await;
+    fixture.append(8, true).await;
+    let context = fixture.context(1).await;
+    let batches = sql(context.clone(), "WITH RECURSIVE r(n) AS (SELECT 0 UNION ALL SELECT r.n + 1 FROM r CROSS JOIN (SELECT id FROM scan_model LIMIT 1) s WHERE r.n < 3) SELECT n FROM r ORDER BY n").await;
+    let actual: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        (0..=3).collect::<Vec<_>>(),
+        "every recursive execution returns its row"
+    );
+    context.base.cache.close().await;
+    drop(context);
+    fixture.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn t7_pushdown_reads_fewer_payload_segments() {
+    let mut fixture = Fixture::new(16_384).await;
+    fixture.append(16_384, true).await;
+    let mut measured = Vec::new();
+    for enabled in [false, true] {
+        let context = fixture.context(1).await;
+        let predicate: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("id", 0)),
+            Operator::Lt,
+            Arc::new(Literal::new(ScalarValue::UInt64(Some(128)))),
+        ));
+        let pushdown = if enabled {
+            Pushdown::new(
+                Some(&predicate),
+                context.snapshot.view().schema(),
+                &context.schema,
+            )
+        } else {
+            Pushdown::default()
+        };
+        let files = context
+            .snapshot
+            .view()
+            .directories()
+            .unwrap()
+            .files
+            .as_ref()
+            .unwrap()
+            .files()
+            .unwrap();
+        assert_eq!(files.len(), 1, "one file spans more than one row block");
+        let tasks = files
+            .into_iter()
+            .map(|file| {
+                let count = file.data().row_count();
+                ScanTask::Base {
+                    file: Arc::new(FileScan::new(context.snapshot.visible_rows().file(file))),
+                    rows: 0..count,
+                }
+            })
+            .collect();
+        let plan = Arc::new(ScanExec::new(
+            context.clone(),
+            tasks,
+            FileProjection::new(Some((0..context.schema.fields().len()).collect())),
+            context.schema.clone(),
+            pushdown,
+            None,
+        ));
+        let batches = collect(plan, SessionContext::new().task_ctx())
+            .await
+            .unwrap();
+        // The residual predicate keeps both arms semantically identical even
+        // if the production pushdown call is removed in the reverse check.
+        let actual: Vec<_> = ids(&batches).into_iter().filter(|id| *id < 128).collect();
+        assert_eq!(
+            actual,
+            (0..fixture.rows).filter(|id| *id < 128).collect::<Vec<_>>()
+        );
+        measured.push(fixture.reads(&context));
+        context.base.cache.close().await;
+    }
+    eprintln!("T7 (files, scan_bytes, requests, origin_bytes): {measured:?}");
+    assert!(
+        measured[1].1 < measured[0].1,
+        "pushdown reduces scan_bytes: {measured:?}"
+    );
+    fixture.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn t8_limit_stops_base_admission_after_visible_tail() {
+    let file_rows = 8;
+    let mut fixture = Fixture::new(file_rows as usize).await;
+    fixture.append(file_rows * 8, true).await;
+    let tail_rows = 4;
+    fixture.append(tail_rows, false).await;
+    let mut requests_per_file = 0;
+    for partitions in [1, 2] {
+        for limit in [2, 10] {
+            let context = fixture.context(partitions).await;
+            let batches = sql(
+                context.clone(),
+                &format!("SELECT * FROM scan_model LIMIT {limit}"),
+            )
+            .await;
+            let actual = ids(&batches);
+            assert_eq!(actual.len(), limit);
+            assert_eq!(
+                actual
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len(),
+                limit
+            );
+            if partitions == 1 || limit as u64 <= tail_rows {
+                let mut expected: Vec<_> = (fixture.rows - tail_rows..fixture.rows)
+                    .chain(0..fixture.rows - tail_rows)
+                    .take(limit)
+                    .collect();
+                expected.sort_unstable();
+                assert_eq!(actual, expected, "Tail-first LIMIT model");
+            }
+            assert!(actual.iter().all(|id| (0..fixture.rows).contains(id)));
+            let reads = fixture.reads(&context);
+            eprintln!("T8 SQL partitions={partitions} limit={limit} reads={reads:?}");
+            if limit as u64 <= tail_rows {
+                assert_eq!(reads, (0, 0, 0, 0), "Tail supplies LIMIT without base I/O");
+            } else {
+                let needed = (limit as u64 - tail_rows).div_ceil(file_rows);
+                assert!(reads.0 <= needed + partitions as u64);
+                if partitions == 1 {
+                    assert_eq!(reads.0, needed);
+                    requests_per_file = reads.2;
+                }
+            }
+            context.base.cache.close().await;
+        }
+    }
+    // Drive the provider without an outer LimitExec. Only emitted can stop
+    // further tasks; consuming every batch makes the reverse check decisive.
+    let context = fixture.context(1).await;
+    let session = SessionContext::new();
+    let plan = KivoTable::new(context.clone())
+        .scan(&session.state(), None, &[], Some(10))
+        .await
+        .unwrap();
+    let batches = collect(plan, session.task_ctx()).await.unwrap();
+    assert!(
+        ids(&batches)
+            .iter()
+            .all(|id| (0..fixture.rows).contains(id))
+    );
+    let reads = fixture.reads(&context);
+    let needed = (10_u64 - tail_rows).div_ceil(file_rows);
+    let touched = fixture
+        .objects
+        .ranges
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .map(|read| read.key.clone())
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    eprintln!("T8 direct reads={reads:?} touched={touched} needed={needed}");
+    assert!(
+        reads.2 as u64 <= (needed + 1) * requests_per_file as u64,
+        "object reads stop after LIMIT: {reads:?}"
+    );
+    context.base.cache.close().await;
+    drop(context);
+    fixture.db.close().await.unwrap();
+}

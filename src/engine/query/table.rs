@@ -15,7 +15,7 @@ use super::access::{BloomReader, Candidates, FileProjection, PkKeys};
 use super::error::to_datafusion;
 use super::pk::PkLookupExec;
 use super::scan::{ScanContext, ScanExec, ScanTask};
-use super::source::{BASE_TASK_ROWS, FileScan};
+use super::source::{BASE_TASK_ROWS, FileScan, Pushdown};
 use super::tail;
 
 /// The table at one snapshot. Every reference to the table in one query uses
@@ -35,6 +35,7 @@ impl KivoTable {
         state: &dyn Session,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
+        limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         let schema = self.context.schema.clone();
         let projected = match projection {
@@ -56,6 +57,9 @@ impl KivoTable {
             })
             .transpose()?;
         let rows = self.context.snapshot.visible_rows();
+        // Residual predicates must run before a row can count toward LIMIT.
+        let limit = limit.filter(|_| filters.is_empty());
+        let pushdown = Pushdown::new(predicate.as_ref(), table, &schema);
         let blooms = BloomReader {
             cache: self.context.base.cache.clone(),
             reads: self.context.base.reads.clone(),
@@ -88,7 +92,22 @@ impl KivoTable {
                     })
             })
             .collect();
-        tasks.extend(tail::groups(rows.tail()).into_iter().map(ScanTask::Tail));
+        let tail = tail::groups(rows.tail());
+        if let Some(limit) = limit {
+            let tail_rows: u64 = tail
+                .iter()
+                .flat_map(|pages| pages.iter())
+                .map(|page| page.live.cardinality())
+                .sum();
+            // All Tail rows are visible and unfiltered. Avoid admitting base
+            // work on another partition before the first Tail batch arrives.
+            if tail_rows >= limit as u64 {
+                tasks.clear();
+            }
+            tasks = tail.into_iter().map(ScanTask::Tail).chain(tasks).collect();
+        } else {
+            tasks.extend(tail.into_iter().map(ScanTask::Tail));
+        }
         Ok(Arc::new(ScanExec::new(
             self.context.clone(),
             tasks,
@@ -98,6 +117,8 @@ impl KivoTable {
                     .unwrap_or_else(|| (0..schema.fields().len()).collect()),
             )),
             projected,
+            pushdown,
+            limit,
         )))
     }
 }
@@ -119,7 +140,7 @@ impl TableProvider for KivoTable {
         state: &'life1 dyn Session,
         projection: Option<&'life2 Vec<usize>>,
         filters: &'life3 [Expr],
-        _limit: Option<usize>,
+        limit: Option<usize>,
     ) -> Boxed<'async_trait, Arc<dyn ExecutionPlan>>
     where
         'life0: 'async_trait,
@@ -128,7 +149,7 @@ impl TableProvider for KivoTable {
         'life3: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(self.plan(state, projection, filters))
+        Box::pin(self.plan(state, projection, filters, limit))
     }
 
     /// `Inexact`: the scan receives every filter for access-path choice and
