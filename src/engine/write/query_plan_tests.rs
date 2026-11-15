@@ -143,7 +143,7 @@ async fn sql_is_select_or_explain_over_the_one_table() {
         .unwrap();
     assert_eq!((batches.len(), counts.value(0)), (1, 0));
 
-    // The scan reports no statistics, so `COUNT(*)` reads the scan (T3).
+    // Exact visible counts let DataFusion answer without a scan (T3).
     let plans: Vec<String> = rows(&table, "EXPLAIN SELECT count(*) FROM scope")
         .await
         .unwrap()
@@ -160,7 +160,7 @@ async fn sql_is_select_or_explain_over_the_one_table() {
         })
         .collect();
     assert!(
-        plans.iter().any(|plan| plan.contains("ScanExec")),
+        plans.iter().all(|plan| !plan.contains("ScanExec")),
         "{plans:?}"
     );
     db.close().await.unwrap();
@@ -287,3 +287,6 @@ async fn the_pk_operator_reads_the_tail_primary_index_in_order() {
 
 #[path = "pk_query_tests.rs"]
 mod pk_query_tests;
+
+#[path = "count_query_tests.rs"]
+mod count_query_tests;

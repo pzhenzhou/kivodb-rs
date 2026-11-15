@@ -58,6 +58,11 @@ impl KivoTable {
             })
             .transpose()?;
         let rows = self.context.snapshot.visible_rows();
+        let count = if filters.is_empty() && limit.is_none() {
+            Some(rows.count().map_err(to_datafusion)?)
+        } else {
+            None
+        };
         // Residual predicates must run before a row can count toward LIMIT.
         let limit = limit.filter(|_| filters.is_empty());
         let pushdown = Pushdown::new(predicate.as_ref(), table, &schema);
@@ -120,6 +125,7 @@ impl KivoTable {
             projected,
             pushdown,
             limit,
+            count,
         )))
     }
 }

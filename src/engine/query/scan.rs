@@ -10,12 +10,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use arrow_schema::SchemaRef;
+use datafusion::common::Statistics;
+use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::Result as DataFusionResult;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::coop::make_cooperative;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, SchedulingType};
+use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
@@ -25,7 +28,7 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use super::access::FileProjection;
 use super::error::to_datafusion;
 use super::executor::QueryExecutor;
-use super::snapshot::{QuerySnapshot, TailPage};
+use super::snapshot::{QuerySnapshot, TailPage, VisibleCount};
 use super::source::{BaseScan, FileScan, Pushdown, ScanOptions};
 use super::{conform, tail};
 use crate::domain::error::EngineError;
@@ -108,6 +111,7 @@ pub(super) struct ScanExec {
     properties: Arc<PlanProperties>,
     pushdown: Arc<Pushdown>,
     limit: Option<usize>,
+    rows: Option<VisibleCount>,
 }
 
 impl ScanExec {
@@ -119,6 +123,7 @@ impl ScanExec {
         schema: SchemaRef,
         pushdown: Pushdown,
         limit: Option<usize>,
+        rows: Option<VisibleCount>,
     ) -> Self {
         let properties = PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
@@ -135,6 +140,7 @@ impl ScanExec {
             properties: Arc::new(properties),
             pushdown: Arc::new(pushdown),
             limit,
+            rows,
         }
     }
 }
@@ -238,11 +244,28 @@ impl ExecutionPlan for ScanExec {
             properties: self.properties.clone(),
             pushdown: self.pushdown.clone(),
             limit: self.limit,
+            rows: self.rows,
         }))
     }
 
-    // `statistics_from_inputs` keeps the default: unknown. The physical row
-    // count is not the visible row count, so `COUNT(*)` reads the rows (T3).
+    fn statistics_from_inputs(
+        &self,
+        _input_stats: &[Arc<Statistics>],
+        args: &StatisticsArgs,
+    ) -> DataFusionResult<Arc<Statistics>> {
+        let mut statistics = Statistics::new_unknown(&self.schema);
+        if args.partition().is_none()
+            && let Some(count) = self.rows
+            && let Ok(rows) = usize::try_from(count.rows)
+        {
+            statistics.num_rows = if count.exact {
+                Precision::Exact(rows)
+            } else {
+                Precision::Inexact(rows)
+            };
+        }
+        Ok(Arc::new(statistics))
+    }
 
     fn execute(
         &self,

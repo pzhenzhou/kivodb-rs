@@ -167,6 +167,7 @@ async fn t7_pushdown_reads_fewer_payload_segments() {
             context.schema.clone(),
             pushdown,
             None,
+            None,
         ));
         let batches = collect(plan, SessionContext::new().task_ctx())
             .await

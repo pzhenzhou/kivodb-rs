@@ -218,7 +218,54 @@ pub(crate) struct VisibleRows<'a> {
     parts: &'a Parts,
 }
 
+/// Snapshot row count. Resolved increments can still hide base rows on scan.
+#[derive(Clone, Copy)]
+pub(crate) struct VisibleCount {
+    pub rows: u64,
+    pub exact: bool,
+}
+
 impl VisibleRows<'_> {
+    /// Count from memory only. Persistent deletions and FileOverlay are disjoint.
+    pub(crate) fn count(&self) -> Result<VisibleCount, EngineError> {
+        let view = &self.parts.view;
+        let mut rows = 0_u64;
+        if let Some(files) = view.directories().and_then(|dirs| dirs.files.as_ref()) {
+            for file in files.files().map_err(|error| EngineError::Corruption {
+                reason: format!("zonemap files: {error}"),
+            })? {
+                let mut visible = file
+                    .data()
+                    .row_count()
+                    .checked_sub(file.deleted().cardinality())
+                    .ok_or_else(|| failure::corrupt("visible row count underflow"))?;
+                if let Some(overlay) = view
+                    .roots
+                    .base_overlay()
+                    .get(&FileKey::from_file(file.data()))
+                {
+                    for page in overlay.pages.values() {
+                        visible = visible
+                            .checked_sub(page.cardinality())
+                            .ok_or_else(|| failure::corrupt("visible row count underflow"))?;
+                    }
+                }
+                rows = rows
+                    .checked_add(visible)
+                    .ok_or_else(|| failure::corrupt("visible row count overflow"))?;
+            }
+        }
+        for live in view.roots.live().values() {
+            rows = rows
+                .checked_add(live.cardinality())
+                .ok_or_else(|| failure::corrupt("visible row count overflow"))?;
+        }
+        Ok(VisibleCount {
+            rows,
+            exact: matches!(self.parts.delta, Delta::None),
+        })
+    }
+
     /// The visibility of one base file of this snapshot's manifest.
     pub(crate) fn file(&self, file: FileState) -> FileVisibility {
         let overlay = self
