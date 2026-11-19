@@ -1,14 +1,29 @@
 # Recovery and automatic maintenance
 
-Scope: This document describes the current full-checkpoint implementation.
-For the new format, use the [protocol baseline](index-protocol-baseline.md)
-and [index refactor](index-structure-decision.md). Existing behavior is not
-proof that the replacement format or its readers are implemented.
+## Analytics database startup
 
-The Engine recovers a fenced remote checkpoint plus the ordered local WAL tail.
-The existing maintenance scheduler drives indexing, checkpoint construction,
-publication, logical WAL reclaim, and per-history physical purge. It does not execute
-queries, retire histories, collect remote orphans, or recover a lost local volume.
+`Database::initialize` and `Database::open` require a `DataObjects` backend
+that declares support for pinned Range reads. Both entry points check this
+capability before creating a WAL, writing remote state, or fencing a history.
+The database constructs the role-specific clients once. It installs checkpoint,
+exact PK, operation result and compaction readers while the table is private.
+The first compaction request loads its file catalog for the pinned generation.
+A table can start with compaction disabled and enable it later.
+
+For an existing table, startup fences its CURRENT pointer. Startup verifies
+the selected manifest before it follows any reference. It authenticates the
+schema, directory roots, zonemap shards and exact PK baseline. It checks that
+every live file ordinal has one exact PK entry. Cold startup reads metadata
+and required PK objects. It can leave business data files unopened.
+The writer replays the local write-ahead log (WAL) after the checkpoint.
+Catalog activates the table after the WAL confirms complete replay.
+
+`initialize_metadata_only` and `open_metadata_only` support metadata backends.
+A nonempty analytics checkpoint requires recovery readers. The
+`*_with_analytics_recovery` entry points accept an explicit recovery source
+for custom integrations. The following sections describe the full-checkpoint
+protocol. The [analytics protocol](index-protocol-baseline.md) specifies the
+current index format.
 
 ## Private recovery and activation
 

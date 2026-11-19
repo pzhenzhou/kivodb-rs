@@ -10,9 +10,9 @@ use kivodb::object_store::{
 };
 use proxy::{Fault, Proxy};
 
-use super::database::Database;
 use super::proxy;
 use crate as kivodb;
+use crate::database::Database;
 
 fn config(endpoint: &str, prefix: &str, directory: &tempfile::TempDir) -> KivoConfig {
     let mut config = KivoConfig {
@@ -461,7 +461,7 @@ fn analytics_checkpoint_s3_maintenance_recovers_pre_cas_upload_windows() {
                 cfg.checkpoint.retry_interval = Duration::from_millis(20);
                 cfg.checkpoint.retry_backoff_max = Duration::from_millis(100);
                 cfg.checkpoint.retry_round_timeout = Duration::from_secs(1);
-                cfg.catalog.io_timeout = Duration::from_millis(100);
+                cfg.catalog.io_timeout = Duration::from_secs(1);
                 let db = Database::initialize(store(&cfg), cfg.clone(), "rounds".into()).await.unwrap();
                 let created = db.catalog().create_table(spec("t"), options("create")).await.unwrap();
                 let writer = db.writer(&created.identity).unwrap();
@@ -542,7 +542,7 @@ fn analytics_checkpoint_s3_automatic_current_resolution_and_retained_fence_races
             cfg.checkpoint.retry_interval = Duration::from_millis(100);
             cfg.checkpoint.retry_backoff_max = Duration::from_millis(200);
             cfg.checkpoint.retry_round_timeout = Duration::from_secs(3);
-            cfg.catalog.io_timeout = Duration::from_millis(100);
+            cfg.catalog.io_timeout = Duration::from_secs(1);
             let s3 = store(&cfg);
             let db = Database::initialize(s3.clone(), cfg.clone(), "current".into()).await.unwrap();
             let created = db.catalog().create_table(spec("t"), options("create")).await.unwrap();

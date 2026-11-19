@@ -46,20 +46,21 @@ if [ "$mode" = rust ]; then
   python3 "$checker" select --list "$run_dir/lib-list.txt" --filter "$analytics_filter"
   # Keep loopback fixture traffic inside the deterministic fault proxy. An
   # inherited corporate/system proxy can otherwise inject unrelated failures.
-  if ! NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost,::1" \
-    no_proxy="${no_proxy:+$no_proxy,}127.0.0.1,localhost,::1" \
-    cargo test --locked --test s3_catalog -- --ignored --test-threads=1 > "$run_dir/rust-tests.log" 2>&1; then
-    cat "$run_dir/rust-tests.log"
-    exit 1
-  fi
-  cat "$run_dir/rust-tests.log"
-  python3 "$checker" select --list "$run_dir/catalog-list.txt" --log "$run_dir/rust-tests.log"
-  if ! NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost,::1" \
-    no_proxy="${no_proxy:+$no_proxy,}127.0.0.1,localhost,::1" \
-    cargo test --locked --lib "$analytics_filter" -- --ignored --test-threads=1 --nocapture > "$run_dir/analytics-tests.log" 2>&1; then
-    cat "$run_dir/analytics-tests.log"
-    exit 1
+  export NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost,::1"
+  export no_proxy="${no_proxy:+$no_proxy,}127.0.0.1,localhost,::1"
+  result=0
+  # Validate both suites even when an independent fixture test fails.
+  if cargo test --locked --lib "$analytics_filter" -- --ignored --test-threads=1 --nocapture > "$run_dir/analytics-tests.log" 2>&1; then
+    python3 "$checker" select --list "$run_dir/lib-list.txt" --filter "$analytics_filter" --log "$run_dir/analytics-tests.log" || result=1
+  else
+    result=1
   fi
   cat "$run_dir/analytics-tests.log"
-  python3 "$checker" select --list "$run_dir/lib-list.txt" --filter "$analytics_filter" --log "$run_dir/analytics-tests.log"
+  if cargo test --locked --test s3_catalog -- --ignored --test-threads=1 > "$run_dir/rust-tests.log" 2>&1; then
+    python3 "$checker" select --list "$run_dir/catalog-list.txt" --log "$run_dir/rust-tests.log" || result=1
+  else
+    result=1
+  fi
+  cat "$run_dir/rust-tests.log"
+  exit "$result"
 fi

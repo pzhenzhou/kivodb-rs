@@ -10,6 +10,7 @@ use vortex::error::{VortexError, VortexResult};
 use vortex::file::OpenOptionsSessionExt;
 use vortex::io::VortexReadAt;
 use vortex::io::runtime::tokio::TokioRuntime;
+use vortex::layout::scan::split_by::SplitBy;
 use vortex::session::VortexSession;
 
 use super::*;
@@ -222,6 +223,9 @@ impl<S: MetadataObjects> CompactionSource for Reader<S> {
             let stream = file
                 .scan()
                 .map_err(scan_error)?
+                .with_split_by(SplitBy::LayoutSubSplitting {
+                    max_rows: (r.output_bytes / 32).clamp(1, SELECTION_PAGE_ROWS as u64),
+                })
                 .with_concurrency(1)
                 .into_array_stream()
                 .map_err(scan_error)?;

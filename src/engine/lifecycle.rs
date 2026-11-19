@@ -21,9 +21,12 @@ use crate::wal::{
 use crate::write::recovery::RecoverySource;
 use crate::write::{RemoteBounds, WriteService, WriteTable};
 
+type InstallReaders<O> =
+    fn(&WriteTable, &RuntimeObjects<O>) -> Result<Arc<dyn RecoverySource>, EngineError>;
+
 pub(crate) enum Readers<O: MetadataObjects> {
     Explicit(Arc<dyn RecoverySource>),
-    Automatic(fn(&WriteTable, &RuntimeObjects<O>) -> Result<Arc<dyn RecoverySource>, EngineError>),
+    Automatic(InstallReaders<O>),
 }
 impl<O: MetadataObjects> Readers<O> {
     fn prepare(
@@ -369,6 +372,8 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                         }
                         e => CatalogError::Corruption(e.to_string()),
                     })?;
+                    #[cfg(test)]
+                    crate::write::recovery_crashpoint("during_replay");
                 }
                 #[cfg(test)]
                 crate::write::recovery_crashpoint("before_finish");
@@ -609,7 +614,10 @@ fn recovery_error(error: crate::domain::error::EngineError) -> CatalogError {
         crate::domain::error::EngineError::Unsupported { operation } => {
             CatalogError::Unsupported(operation.into())
         }
-        crate::domain::error::EngineError::ResourceExhausted { .. }
+        crate::domain::error::EngineError::Object(
+            crate::object_store::ObjectError::ResourceExhausted,
+        )
+        | crate::domain::error::EngineError::ResourceExhausted { .. }
         | crate::domain::error::EngineError::ReservationRejected(_)
         | crate::domain::error::EngineError::CheckpointCapacity { .. } => {
             CatalogError::ResourceExhausted
@@ -617,6 +625,11 @@ fn recovery_error(error: crate::domain::error::EngineError) -> CatalogError {
         crate::domain::error::EngineError::Corruption { reason } => {
             CatalogError::Corruption(reason)
         }
+        crate::domain::error::EngineError::Object(
+            source @ (crate::object_store::ObjectError::NotFound
+            | crate::object_store::ObjectError::PreconditionFailed
+            | crate::object_store::ObjectError::Corruption(_)),
+        ) => CatalogError::Corruption(source.to_string()),
         error => CatalogError::RecoveryRequired(error.to_string()),
     }
 }

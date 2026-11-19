@@ -1,28 +1,48 @@
-//! A single full startup measurement on a synthetic 10M-entry exact directory.
+//! Cold PK recovery from a checkpoint with matching business rows and PK entries.
 use std::env;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use super::fixtures::{RecoveryFixture, s3_setup_configured};
-use super::{Reader, batch};
-use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
-use crate::catalog::persistence::Limits;
-use crate::directory::bbtree::{local, recovery_tests};
+use super::{availability, batch, s3_store};
+use crate::api::{QueryableTracker, Writer};
+use crate::database::Database;
+use crate::directory::bbtree::{BbtreeDirectory, local};
 use crate::object_store::{
     MetadataObjects, Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ReadTarget,
-    S3Store, WriteCondition,
+    S3Store, VerifiedBytes, WriteCondition,
 };
-use crate::storage::analytics::{ObjectKind, ObjectRef};
-use crate::write::WriteTable;
-use crate::{authority, lifecycle};
+use crate::storage::analytics::file_write::DataObjects;
+use crate::write::publication_tests::configured;
 
 struct Counted {
     store: Arc<S3Store>,
-    pk_bytes: AtomicU64,
-    shard_gets: AtomicU64,
+    pk_bytes: Arc<AtomicU64>,
+    shard_gets: Arc<AtomicU64>,
 }
 impl MetadataObjects for Counted {
+    fn sibling(self: &Arc<Self>) -> Result<Arc<Self>, ObjectError> {
+        Ok(Arc::new(Self {
+            store: self.store.sibling()?,
+            pk_bytes: self.pk_bytes.clone(),
+            shard_gets: self.shard_gets.clone(),
+        }))
+    }
+
+    fn supports_pinned_range(&self) -> bool {
+        self.store.supports_pinned_range()
+    }
+
+    async fn read_range(
+        &self,
+        object: &ObjectIdentity,
+        start: u64,
+        end: u64,
+        limit: usize,
+    ) -> Result<bytes::Bytes, ObjectError> {
+        self.store.read_range(object, start, end, limit).await
+    }
+
     async fn read(&self, target: ReadTarget, limit: usize) -> Result<Object, ObjectError> {
         let value = self.store.read(target, limit).await?;
         if value.identity.key.as_str().contains("/pk-") {
@@ -44,138 +64,99 @@ impl MetadataObjects for Counted {
         self.store.put(key, bytes, condition).await
     }
 
-    async fn close(&self) {}
+    async fn close(&self) {
+        self.store.close().await;
+    }
+}
+
+impl DataObjects for Counted {
+    fn version_bytes(&self) -> usize {
+        self.store.version_bytes()
+    }
+
+    async fn put_data(
+        &self,
+        key: ObjectKey,
+        bytes: VerifiedBytes,
+    ) -> Result<ObjectIdentity, ObjectError> {
+        self.store.put_data(key, bytes).await
+    }
+
+    async fn verify_data(
+        &self,
+        key: ObjectKey,
+        length: u64,
+        sha256: [u8; 32],
+    ) -> Result<ObjectIdentity, ObjectError> {
+        self.store.verify_data(key, length, sha256).await
+    }
 }
 
 pub(super) async fn run(rows: u64) {
     let temporary = tempfile::tempdir().unwrap();
     let endpoint = format!("http://{}", env::var("KIVODB_E2E_S3_ADDR").unwrap());
-    let (config, table, store) = s3_setup_configured(&endpoint, &temporary, |config| {
-        config.objects.timeout = Duration::from_secs(60);
-        config.catalog.io_timeout = Duration::from_secs(60);
-        config.catalog.operation_timeout = Duration::from_secs(60);
+    let mut config = configured(&temporary);
+    config.s3.bucket = "kivodb-rs-tests".into();
+    config.s3.endpoint = endpoint.clone();
+    config.s3.prefix = format!("pk-volume-loss/{}/", uuid::Uuid::new_v4());
+    config.s3.force_path_style = true;
+    config.s3.region = "us-east-1".into();
+    config.objects.timeout = Duration::from_secs(60);
+    config.catalog.io_timeout = Duration::from_secs(60);
+    config.catalog.operation_timeout = Duration::from_secs(60);
+    let db = Database::initialize(s3_store(&config), config.clone(), "volume-loss".into())
+        .await
+        .unwrap();
+    let table = availability::create(&db, "events").await;
+    // Build a real file directory and matching exact entries. Each checkpoint
+    // bounds preparation memory, including for the separate 10M-row profile.
+    for start in (0..rows).step_by(512) {
+        let put = table
+            .put(batch(
+                (start..rows.min(start + 512)).map(|n| n as i64).collect(),
+            ))
+            .await
+            .unwrap();
+        table.await_queryable(put.revision()).await.unwrap();
+        if (start + 512) % 8192 == 0 || start + 512 >= rows {
+            table.request_checkpoint().unwrap().wait().await.unwrap();
+            table.publish_checkpoint().unwrap().wait().await.unwrap();
+            table.discard_local_checkpoint().await.unwrap();
+        }
+    }
+    let generation = table.read_view().unwrap().directories().unwrap().generation;
+    table.request_exact_rewrite(table.identity()).unwrap();
+    super::fixtures::wait_s3(|| {
+        table.read_view().unwrap().directories().unwrap().generation > generation
     })
     .await;
-    let put = table.put(batch(vec![1, 2, 3])).await.unwrap();
-    table.await_queryable(put.revision()).await.unwrap();
-    table.request_checkpoint().unwrap().wait().await.unwrap();
-    table.publish_checkpoint().unwrap().wait().await.unwrap();
-    table.discard_local_checkpoint().await.unwrap();
     let view = table.read_view().unwrap();
-    let mut snapshot = (**view.directories().unwrap()).clone();
-    snapshot.exact = None;
+    let snapshot = view.directories().unwrap();
+    let exact = snapshot.exact.as_deref().unwrap() as &dyn std::any::Any;
+    let remote = exact
+        .downcast_ref::<BbtreeDirectory>()
+        .unwrap()
+        .remote_for_test();
+    let expected_bytes = remote.recovery_bytes();
+    let expected_shards = remote.shards.len() as u64;
+    assert!(expected_shards > 0);
+    let checkpoint = snapshot.checkpoint;
+    let id = table.identity().clone();
     drop(view);
-    assert!(table.close().await.unwrap().failures.is_empty());
-    let limits = Limits {
-        catalog: config.catalog.clone(),
-        objects: config.objects.clone(),
-        schema: table.inner.definition.limits().clone(),
-    };
-    let mut head = authority::restore(store.as_ref(), &table.inner.definition, &limits)
-        .await
-        .unwrap();
-    let (pk, expected_bytes) = recovery_tests::s3_fixture(
-        store.clone(),
-        rows,
-        table.identity().clone(),
-        head.current.generation,
-    )
-    .await;
-    let original = store
-        .read(
-            ReadTarget::Pinned(head.current.manifest.clone()),
-            config.checkpoint.max_manifest_bytes,
-        )
-        .await
-        .unwrap();
-    let mut manifest: serde_json::Value =
-        serde_json::from_slice(original.bytes.as_slice()).unwrap();
-    let publication = uuid::Uuid::new_v4().simple().to_string();
-    head.current.generation += 1;
-    head.current.publication = publication.clone();
-    manifest["generation"] = head.current.generation.into();
-    manifest["publication"] = publication.clone().into();
-    manifest["parent"] = serde_json::to_value(&head.current.manifest).unwrap();
-    manifest["pk"] = serde_json::to_value(pk).unwrap();
-    head.current.manifest = store
-        .put(
-            ObjectKey::new(format!(
-                "rust-analytics-1/checkpoint/{publication}/manifest.json"
-            ))
-            .unwrap(),
-            ObjectBytes::new(
-                serde_json::to_vec(&manifest).unwrap(),
-                config.checkpoint.max_manifest_bytes,
-            )
-            .unwrap(),
-            WriteCondition::IfAbsent,
-        )
-        .await
-        .unwrap();
-    store
-        .put(
-            authority::current_key(table.identity()).unwrap(),
-            ObjectBytes::new(serde_json::to_vec(&head.current).unwrap(), 1 << 20).unwrap(),
-            WriteCondition::IfVersion(head.version.clone()),
-        )
-        .await
-        .unwrap();
-    let head = authority::restore(store.as_ref(), &table.inner.definition, &limits)
-        .await
-        .unwrap();
-    snapshot.generation = head.current.generation;
-    snapshot.manifest = Some(Arc::new(
-        ObjectRef::new(
-            head.current.manifest.key.as_str().into(),
-            head.current.manifest.version.0.clone(),
-            head.current.manifest.length,
-            head.current.manifest.sha256,
-            ObjectKind::Manifest,
-        )
-        .unwrap(),
-    ));
-    let local_path = local::directory(
-        std::path::Path::new(&config.checkpoint.directory),
-        table.identity(),
-    );
-    table
-        .inner
-        .service
-        .retire_exact(table.identity())
-        .await
-        .unwrap();
-    assert!(!local_path.exists());
+    db.close().await.unwrap();
+    drop((table, db));
+    let local_path = local::directory(std::path::Path::new(&config.checkpoint.directory), &id);
+    std::fs::remove_dir_all(&local_path).unwrap();
     let counted = Arc::new(Counted {
-        store: store.clone(),
-        pk_bytes: 0.into(),
-        shard_gets: 0.into(),
+        store: s3_store(&config),
+        pk_bytes: Arc::default(),
+        shard_gets: Arc::default(),
     });
-    let reader = Arc::new(Reader {
-        objects: counted.clone(),
-        definition: table.inner.definition.clone(),
-        format: table.inner.history_format.clone().unwrap(),
-        fail: AtomicBool::new(false),
-        reads: Mutex::new(Vec::new()),
-        pk_reads: AtomicUsize::new(0),
-    });
-    let source = RecoveryFixture {
-        reader,
-        snapshot: Arc::new(snapshot),
-    };
     let started = Instant::now();
-    // Preparation closes admission. The measured interval ends only after the
-    // production recovery installs Q and activation allows writes.
-    let recovered =
-        WriteTable::prepared(table.inner.definition.clone(), table.inner.service.clone());
-    recovered.bind_base(&head).unwrap();
-    recovered.bind_remote(counted.clone(), lifecycle::remote_bounds(&limits), head);
-    assert!(recovered.put(batch(vec![4])).await.is_err());
-    recovered
-        .recover_analytics(&source, counted.as_ref())
+    let db = Database::open(counted.clone(), config, "volume-loss".into())
         .await
         .unwrap();
-    recovered.activate().unwrap();
-    recovered.available().unwrap();
+    let recovered = db.writer(&id).unwrap();
     let elapsed = started.elapsed();
     let bytes = counted.pk_bytes.load(Ordering::Relaxed);
     if rows == 10_000_000 {
@@ -185,22 +166,14 @@ pub(super) async fn run(rows: u64) {
         );
     }
     assert_eq!(bytes, expected_bytes);
-    assert_eq!(
-        counted.shard_gets.load(Ordering::Relaxed),
-        rows.div_ceil(1_000_000)
-    );
+    assert_eq!(counted.shard_gets.load(Ordering::Relaxed), expected_shards);
     assert_eq!(
         recovered.progress().unwrap().queryable().revision,
-        put.original.revision
+        checkpoint
     );
     assert!(bytes <= 1 << 30);
     assert!(elapsed <= Duration::from_secs(60));
-    assert!(recovered.close().await.unwrap().failures.is_empty());
-    recovered
-        .inner
-        .service
-        .retire_exact(table.identity())
-        .await
-        .unwrap();
-    store.close().await;
+    let put = recovered.put(batch(vec![4])).await.unwrap();
+    assert_eq!(put.original.revision, checkpoint + 1);
+    db.close().await.unwrap();
 }

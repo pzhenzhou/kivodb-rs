@@ -52,19 +52,35 @@ pub async fn load<S: MetadataObjects>(
     request: LoadRequest,
 ) -> Result<(Arc<Snapshot>, LoadMetrics), EngineError> {
     let retention = request.retention.clone();
-    load_charged(objects, request, move |_| Ok(retention.clone())).await
+    load_charged(
+        objects,
+        request,
+        |_| Ok(retention.clone()),
+        |_| Ok(retention.clone()),
+    )
+    .await
 }
 
 pub(crate) async fn load_charged<S: MetadataObjects>(
     objects: &S,
     request: LoadRequest,
     charge: impl Fn(u64) -> Result<Retained, EngineError>,
+    scratch: impl Fn(u64) -> Result<Retained, EngineError>,
 ) -> Result<(Arc<Snapshot>, LoadMetrics), EngineError> {
     let mut metrics = LoadMetrics::default();
     let initial_caps = ArtifactCaps {
         encoded: request.caps.encoded.min(request.budget / 2),
         decoded: request.caps.decoded.min(request.budget / 2),
     };
+    // Each read can hold a transport body, an IPC copy, and decoded arrays.
+    let workspace = |object: &ObjectRef, caps: ArtifactCaps| {
+        object
+            .length()
+            .saturating_mul(2)
+            .saturating_add(caps.decoded)
+    };
+    let _index_workspace = scratch(workspace(&request.index, initial_caps))?;
+    let deletion_workspace = scratch(workspace(&request.deletions, initial_caps))?;
     let (index_bytes, deletion_bytes) = tokio::try_join!(
         read(objects, &request.index, initial_caps),
         read(objects, &request.deletions, initial_caps)
@@ -104,6 +120,7 @@ pub(crate) async fn load_charged<S: MetadataObjects>(
         .sum::<u64>();
     bound("file metadata memory", memory, request.budget)?;
     let root_charge = charge(memory)?;
+    drop((index_bytes, deletion_bytes, deletion_workspace));
     let mut shards = Vec::new();
     if !index.entries().is_empty() {
         metrics.dependency_layers += 1;
@@ -119,6 +136,9 @@ pub(crate) async fn load_charged<S: MetadataObjects>(
                 .decoded
                 .min(request.budget.saturating_sub(memory) / wave.len() as u64),
         };
+        let _wave_workspace = scratch(wave.iter().fold(0u64, |bytes, entry| {
+            bytes.saturating_add(workspace(&entry.object, wave_caps))
+        }))?;
         let loaded = try_join_all(wave.iter().map(|entry| async {
             let object = read(objects, &entry.object, wave_caps).await?;
             Shard::decode(

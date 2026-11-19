@@ -16,6 +16,7 @@ use crate::catalog::DropOptions;
 use crate::common::config::QueryConfig;
 use crate::domain::error::EngineError;
 use crate::query::tests::{Hold, QueryMemory, Registering, Registration, Registry};
+use crate::write::analytics_checkpoint_tests::availability;
 use crate::write::analytics_checkpoint_tests::database::Database;
 use crate::write::publication_tests::{self, Memory};
 use crate::write::{WriteTable, maintenance_tests, query_tests, tests};
@@ -399,15 +400,20 @@ async fn t12_recaptures_after_write_and_does_not_lose_release() {
 
 #[tokio::test]
 async fn t11_public_cancel_close_and_drop_drain_waiters() {
-    for action in ["cancel", "close", "drop"] {
+    for action in ["cancel", "abandon", "close", "drop"] {
         let dir = tempfile::tempdir().unwrap();
         let mut config = publication_tests::configured(&dir);
         config.query.memory_bytes = config.query.operator_min_bytes;
         config.query.max_query_memory_bytes = config.query.operator_min_bytes;
-        let db = Database::initialize(Arc::new(Memory::default()), config, "lifecycle".into())
-            .await
-            .unwrap();
-        let table = maintenance_tests::create(&db, "lifecycle").await;
+        let db = crate::database::Database::initialize(
+            Arc::new(Memory::default()),
+            config,
+            "lifecycle".into(),
+        )
+        .await
+        .unwrap();
+        let table = availability::create(&db, "lifecycle").await;
+        let other = availability::create(&db, "other").await;
         let (entered, release_first) = super::hold(&table);
         let first = tokio::spawn({
             let table = table.clone();
@@ -449,6 +455,16 @@ async fn t11_public_cancel_close_and_drop_drain_waiters() {
                 );
                 assert!(cursor.next().await.unwrap().is_none());
                 drop(cursor);
+                db.close().await.unwrap();
+            }
+            "abandon" => {
+                second.abort();
+                assert!(second.await.err().unwrap().is_cancelled());
+                let _ = release_second.send(());
+                tests::until(|| db.queries().unwrap().len() == 1).await;
+                assert_eq!(query_tests::readers(&table), 1);
+                release_first.send(()).unwrap();
+                drop(first.await.unwrap().unwrap());
                 db.close().await.unwrap();
             }
             "close" => {
@@ -497,6 +513,10 @@ async fn t11_public_cancel_close_and_drop_drain_waiters() {
                 while cursor.next().await.unwrap().is_some() {}
                 drop(cursor);
                 dropping.await.unwrap().unwrap();
+                let mut cursor = other.query(super::indexed("SELECT 1")).await.unwrap();
+                assert_eq!(cursor.next().await.unwrap().unwrap().num_rows(), 1);
+                assert!(cursor.next().await.unwrap().is_none());
+                drop(cursor);
                 db.close().await.unwrap();
             }
             _ => unreachable!(),
@@ -746,10 +766,10 @@ async fn planning_queue_bounds_and_abandoned_future() {
     config.query.queue_limit = 4;
     assert_eq!(config.threads.groups().unwrap().read, 2);
     let objects = Arc::new(Memory::default());
-    let db = Database::initialize(objects.clone(), config, "planning".into())
+    let db = crate::database::Database::initialize(objects.clone(), config, "planning".into())
         .await
         .unwrap();
-    let table = maintenance_tests::create(&db, "planning").await;
+    let table = availability::create(&db, "planning").await;
     let service = &table.inner.service.queries;
     let reads = objects.reads.lock().unwrap().len();
     let ranges = objects.ranges.lock().unwrap().requests.len();
@@ -804,5 +824,46 @@ async fn planning_queue_bounds_and_abandoned_future() {
     assert_eq!(service.hooks.sessions.load(Ordering::Relaxed), 2);
     assert_eq!(service.memory().reserved(), 0);
     assert_eq!(query_tests::readers(&table), 0);
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn abandoned_query_after_snapshot_stops_before_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Memory::default());
+    let db = crate::database::Database::initialize(
+        store.clone(),
+        publication_tests::configured(&dir),
+        "abandon".into(),
+    )
+    .await
+    .unwrap();
+    let table = availability::create(&db, "events").await;
+    let put = table.put(tests::batch(vec![1, 2])).await.unwrap();
+    table.await_queryable(put.revision()).await.unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    let (entered, release) = super::hold(&table);
+    let running = tokio::spawn({
+        let table = table.clone();
+        async move { table.query(super::indexed("SELECT * FROM events")).await }
+    });
+    entered.await.unwrap();
+    let reads = || {
+        (
+            store.reads.lock().unwrap().len(),
+            store.ranges.lock().unwrap().requests.len(),
+        )
+    };
+    let before = reads();
+    running.abort();
+    assert!(running.await.err().unwrap().is_cancelled());
+    assert_eq!(query_tests::readers(&table), 1);
+    assert!(table.inner.service.queries.memory().reserved() > 0);
+    release.send(()).unwrap();
+    tests::until(|| db.queries().unwrap().is_empty()).await;
+    assert_eq!(reads(), before);
+    assert_eq!(query_tests::readers(&table), 0);
+    assert_eq!(table.inner.service.queries.memory().reserved(), 0);
     db.close().await.unwrap();
 }

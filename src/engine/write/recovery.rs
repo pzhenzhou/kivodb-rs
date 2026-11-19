@@ -90,14 +90,24 @@ impl WriteTable {
             .saturating_add(format.limits().schema.decoded)
             .saturating_add(format.limits().directory_page.decoded.saturating_mul(4))
             .saturating_add(format.limits().pack_footer.decoded.saturating_mul(4));
-        let lease = Arc::new(self.inner.service.resources.reserve(
-            &mut self.inner.service.resources.lock(),
-            vec![crate::resources::Claim::global(
+        let ledger = &self.inner.service.resources;
+        let limits = &self.inner.service.config.write;
+        let reserve = |name, bytes, table_cap, global_cap| {
+            use crate::resources::Claim;
+            ledger.reserve(
+                &mut ledger.lock(),
+                vec![
+                    Claim::history(name, self.identity(), bytes, table_cap),
+                    Claim::global(name, bytes, global_cap),
+                ],
                 "analytics recovery roots",
-                root_budget,
-                self.inner.service.config.write.index_handoff_pool_bytes,
-            )],
-            "analytics recovery roots",
+            )
+        };
+        let lease = Arc::new(reserve(
+            "recovery decode",
+            root_budget,
+            limits.index_handoff_bytes,
+            limits.index_handoff_pool_bytes,
         )?);
         let deadline = remote.bounds.deadline();
         let object = control::read(
@@ -108,6 +118,20 @@ impl WriteTable {
             deadline,
         )
         .await?;
+        let pin = self
+            .inner
+            .publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .index
+            .view
+            .protection
+            .clone()
+            .ok_or_else(|| crate::checkpoint::corrupt("missing recovered root capability"))?;
+        if object.identity != head.current.manifest || pin.object() != &head.current.manifest {
+            return Err(crate::checkpoint::corrupt("fenced manifest identity"));
+        }
+        pin.authenticate(object.bytes.as_slice())?;
         let value: serde_json::Value =
             control::decode(object.bytes.as_slice(), max).map_err(publication::remote_error)?;
         check_header(&value, &head.current, format.limits())?;
@@ -211,19 +235,16 @@ impl WriteTable {
         ));
         super::recovery_coverage::verify(&self.inner, &snapshot, objects, remote.bounds, deadline)
             .await?;
-        // Keep both source-owned decoded pages and the consumer's reservation.
-        let pin = self
-            .inner
-            .publication
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .index
-            .view
-            .protection
-            .clone()
-            .ok_or_else(|| crate::checkpoint::corrupt("missing recovered root capability"))?;
-        pin.authenticate(object.bytes.as_slice())?;
-        snapshot.lease = Some(Retained::new((snapshot.lease.take(), lease, pin)));
+        super::exact::install_snapshot(&self.inner, &snapshot).await?;
+        // The manifest bounds the decoded root references and the pin's child list.
+        // Custom sources retain their own lease if they keep decoded pages.
+        let retained = reserve(
+            "Q retained",
+            allocation,
+            limits.index_retained_bytes,
+            limits.index_retained_global_bytes,
+        )?;
+        snapshot.lease = Some(Retained::new((snapshot.lease.take(), retained, pin)));
         let snapshot = Arc::new(snapshot);
         let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
         if gate.active || gate.closed {

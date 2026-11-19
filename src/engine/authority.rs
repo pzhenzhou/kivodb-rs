@@ -176,6 +176,12 @@ pub(crate) async fn restore<O: MetadataObjects>(
         )
         .await
         .map_err(|e| CatalogError::Object(e).required())?;
+        if object.identity != current.manifest
+            || object.bytes.len() as u64 != current.manifest.length
+            || digest(object.bytes.as_slice()) != current.manifest.sha256
+        {
+            return Err(CatalogError::Corruption("initial manifest identity".into()));
+        }
         let manifest: InitialManifest = control::decode(object.bytes.as_slice(), limits.max())?;
         if manifest.format != 1 {
             return Err(CatalogError::Unsupported("manifest format".into()));

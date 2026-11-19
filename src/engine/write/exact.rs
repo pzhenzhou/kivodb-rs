@@ -105,10 +105,17 @@ impl WriteTable {
 
 /// Durable local bookkeeping runs outside the publication lock.
 pub(super) async fn install_local(table: &Arc<Table>, view: &ReadView) -> Result<(), EngineError> {
-    let Some(directory) = view
-        .directories()
-        .and_then(|snapshot| snapshot.exact.as_ref())
-    else {
+    match view.directories() {
+        Some(snapshot) => install_snapshot(table, snapshot).await,
+        None => Ok(()),
+    }
+}
+
+pub(super) async fn install_snapshot(
+    table: &Arc<Table>,
+    snapshot: &crate::directory::DirectorySnapshot,
+) -> Result<(), EngineError> {
+    let Some(directory) = snapshot.exact.as_ref() else {
         return Ok(());
     };
     let install = crate::directory::checkpoint::installation(directory.as_ref())?;
@@ -236,20 +243,6 @@ pub(super) async fn recover(
             phase: "PK recovery",
         });
     }
-    let installed = directory.clone();
-    let permit = table
-        .service
-        .exact_work
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| EngineError::Closed)?;
-    task::spawn_blocking(move || {
-        let _permit = permit;
-        installed.install_local()
-    })
-    .await
-    .map_err(checkpoint::worker_error)??;
     Ok(directory)
 }
 

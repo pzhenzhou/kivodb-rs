@@ -11,9 +11,7 @@ use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
 use crate::format::row_selection::{Domain, DomainKind};
 use crate::format::zonemap::selection;
-use crate::format::{
-    SELECTION_PAGE_ROWS, SelectionMode, SelectionPayload, references, selection_span,
-};
+use crate::format::{SelectionMode, SelectionPayload, references, selection_span};
 use crate::object_store::{MetadataObjects, ReadTarget, control};
 use crate::resources::{Claim, Lease};
 use crate::write::{RemoteBounds, Table};
@@ -64,12 +62,12 @@ pub(super) async fn verify(
             &mut ledger.lock(),
             vec![
                 Claim::history(
-                    "PK coverage",
+                    "recovery decode",
                     &snapshot.identity,
                     amount,
                     write.index_handoff_bytes,
                 ),
-                Claim::global("PK coverage", amount, write.index_handoff_pool_bytes),
+                Claim::global("recovery decode", amount, write.index_handoff_pool_bytes),
             ],
             "recovery coverage",
         )
@@ -113,7 +111,12 @@ pub(super) async fn verify(
                 SelectionMode::All => file.marked.fill(u64::MAX),
                 SelectionMode::None => {}
                 SelectionMode::Flat(object) => {
-                    let _workspace = reserve(limits.zonemap.decoded + 2 * limits.zonemap.encoded)?;
+                    let _workspace = reserve(
+                        object
+                            .length()
+                            .saturating_mul(2)
+                            .saturating_add(limits.zonemap.decoded),
+                    )?;
                     let pin = references::identity(object)?;
                     let read = control::read(
                         objects,
@@ -168,7 +171,7 @@ pub(super) async fn verify(
                                 for i in BooleanBuffer::new(
                                     Buffer::from_slice_ref(bits),
                                     0,
-                                    SELECTION_PAGE_ROWS,
+                                    (end - start) as usize,
                                 )
                                 .set_indices()
                                 {
@@ -196,7 +199,7 @@ pub(super) async fn verify(
         for entry in exact.scan_prefix(&[], cap) {
             if Instant::now() >= deadline {
                 return Err(EngineError::MaintenanceDeadline {
-                    phase: "PK coverage",
+                    phase: "recovery decode",
                 });
             }
             let location = entry?.value;

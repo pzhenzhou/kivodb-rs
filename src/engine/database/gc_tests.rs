@@ -639,3 +639,37 @@ async fn database_drop_without_close_is_safe_inside_async_context() {
     assert!(owner.upgrade().is_none());
     assert!(released.await.is_err());
 }
+
+#[tokio::test]
+async fn default_startup_checks_range_capability_before_side_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(&dir);
+    config.gc.enabled = false;
+    let store = Arc::new(Store::default());
+    for initialize in [true, false] {
+        let result = if initialize {
+            Database::initialize(store.clone(), config.clone(), "database".into()).await
+        } else {
+            Database::open(store.clone(), config.clone(), "database".into()).await
+        };
+        assert!(matches!(result, Err(CatalogError::Unsupported(_))));
+        assert!(store.objects.lock().unwrap().is_empty());
+        assert!(
+            !std::path::Path::new(&config.wal.dir)
+                .join("STORE.json")
+                .exists()
+        );
+    }
+    Database::initialize_metadata_only(store.clone(), config.clone(), "database".into())
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    Database::open_metadata_only(store, config, "database".into())
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+}

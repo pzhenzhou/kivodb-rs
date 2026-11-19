@@ -137,7 +137,7 @@ pub(super) async fn s3_setup_configured(
     c.checkpoint.retry_interval = Duration::from_millis(100);
     c.checkpoint.retry_backoff_max = Duration::from_millis(200);
     c.checkpoint.retry_round_timeout = Duration::from_secs(3);
-    c.catalog.io_timeout = Duration::from_millis(100);
+    c.catalog.io_timeout = Duration::from_secs(2);
     c.analytics_write.retry_attempts = 1;
     c.analytics_write.retry_timeout = Duration::from_millis(300);
     configure(&mut c);

@@ -101,6 +101,14 @@ async fn put(
     ids: Vec<i64>,
     values: ArrayRef,
 ) -> crate::common::identity::RevisionToken {
+    put_result(table, ids, values).await.revision()
+}
+
+async fn put_result(
+    table: &WriteTable,
+    ids: Vec<i64>,
+    values: ArrayRef,
+) -> crate::api::CommitResult {
     let records = RecordBatch::try_new(
         Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
@@ -109,7 +117,7 @@ async fn put(
         vec![Arc::new(Int64Array::from(ids)), values],
     )
     .unwrap();
-    table.put(Put { records }).await.unwrap().revision()
+    table.put(Put { records }).await.unwrap()
 }
 
 async fn checkpoint(table: &WriteTable) {
@@ -584,12 +592,33 @@ pub(in crate::write) async fn shredded_lifecycle<
     config.analytics_write.shred_max_fields = 6;
     config.analytics_write.shred_min_percent = 1;
     config.analytics_write.shred_max_depth = 3;
-    config.compaction.enabled = true;
+    use crate::api::{OperationState, OperationTracker};
+    use crate::database::Database;
+    config.compaction.enabled = false;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
     let db = Database::initialize(open_store(&config), config.clone(), "shredding".into())
         .await
         .unwrap();
-    let table = maintenance_tests::create(&db, "devices").await;
+    let spec:TableSpec=serde_json::from_value(json!({"name":"devices","columns":{"id":{"type":"int64"}},"keys":{"pk":["id"]},"primary_key":"pk","value":{"nullable":true}})).unwrap();
+    let receipt = db
+        .catalog()
+        .create_table(
+            spec,
+            CreateOptions {
+                operation_id: "create-devices".into(),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap();
+    let table = db.writer(&receipt.identity).unwrap();
+    async fn compact(table: &WriteTable) {
+        table.set_compaction_enabled(true).unwrap();
+        let result = table.request_compaction().unwrap().wait().await.unwrap();
+        assert!(result.publication.is_some());
+        table.publish_checkpoint().unwrap().wait().await.unwrap();
+        table.discard_local_checkpoint().await.unwrap();
+    }
     let model = vec![
         None,
         Some(Value::Null),
@@ -601,8 +630,8 @@ pub(in crate::write) async fn shredded_lifecycle<
         Some(json!({"device":{"id":8},"a..*":[4]})),
     ];
     let input = encoded_json(&model);
-    let revision = put(&table, (0..model.len() as i64).collect(), input.clone()).await;
-    table.await_queryable(revision).await.unwrap();
+    let original = put_result(&table, (0..model.len() as i64).collect(), input.clone()).await;
+    table.await_queryable(original.revision()).await.unwrap();
     async fn verify(table: &WriteTable, input: &ArrayRef) {
         let sql = "SELECT value, try_variant_get(value, '$.device.id', 'BIGINT'), variant_get(value, '$[''a..*''][0]', 'BIGINT') FROM devices ORDER BY id";
         let result = run(table, sql).await.unwrap();
@@ -629,6 +658,15 @@ pub(in crate::write) async fn shredded_lifecycle<
             }
         }
         assert_eq!(row, input.len());
+        let missing = run(table, "SELECT id FROM devices WHERE id=-1")
+            .await
+            .unwrap();
+        assert_eq!(missing.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+        let count = run(table, "SELECT count(*) FROM devices").await.unwrap();
+        assert_eq!(
+            ScalarValue::try_from_array(count[0].column(0), 0).unwrap(),
+            ScalarValue::Int64(Some(input.len() as i64))
+        );
         let hit = run(table, "SELECT value FROM devices WHERE id=5")
             .await
             .unwrap();
@@ -653,7 +691,7 @@ pub(in crate::write) async fn shredded_lifecycle<
     table.await_queryable(revision).await.unwrap();
     checkpoint(&table).await;
     verify(&table, &input).await;
-    db.compact(&table).await;
+    compact(&table).await;
     verify(&table, &input).await;
     let identity = table.identity().clone();
     db.close().await.unwrap();
@@ -663,11 +701,14 @@ pub(in crate::write) async fn shredded_lifecycle<
         .await
         .unwrap();
     let table = db.writer(&identity).unwrap();
+    assert!(
+        matches!(table.resolve_operation(original.operation.clone()).await.unwrap().state, OperationState::Committed(record) if record.result == original)
+    );
     verify(&table, &input).await;
     let revision = put(&table, vec![5, 6, 7], input.slice(5, 3)).await;
     table.await_queryable(revision).await.unwrap();
     checkpoint(&table).await;
-    db.compact(&table).await;
+    compact(&table).await;
     verify(&table, &input).await;
     let view = table.read_view().unwrap();
     let directory = view.directories().unwrap().files.as_ref().unwrap();

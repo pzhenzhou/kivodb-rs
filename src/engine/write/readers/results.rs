@@ -71,42 +71,94 @@ impl<S: MetadataObjects> OperationSource for Reader<S> {
                 .await?;
             let batch = codec::decode_authenticated(bytes, result_schema(), caps, usize::MAX)
                 .map_err(format_error)?;
-            let n = usize::try_from(index).map_err(corrupt)?;
-            if n >= batch.num_rows()
-                || !batch.column(3).is_null(n)
-                || (0..10).any(|i| i != 3 && batch.column(i).is_null(n))
-            {
-                return Err(corrupt("operation result record index or validity"));
-            }
-            let integer = |i| column::<UInt64Array>(&batch, i).map(|c| c.value(n));
-            let tag = |i| column::<UInt8Array>(&batch, i).map(|c| c.value(n));
-            if integer(0)? != revision
-                || tag(2)? != ResultKind::Data as u8
-                || column::<FixedSizeBinaryArray>(&batch, 1)?.value(n) != schema
-                || column::<StringArray>(&batch, 4)?.value(n) != r.operation
-            {
-                return Err(corrupt("operation result identity"));
-            }
-            RevisionRecord::new(
-                revision,
-                schema,
-                OriginalResult::Data {
-                    operation_id: r.operation,
-                    request_digest: column::<FixedSizeBinaryArray>(&batch, 5)?
-                        .value(n)
-                        .try_into()
-                        .map_err(corrupt)?,
-                    outcome: OperationResult {
-                        status: status_from_tag(tag(6)?).map_err(format_error)?,
-                        affected_rows: integer(7)?,
-                        revision: integer(8)?,
-                        observed_checkpoint: integer(9)?,
-                    },
-                },
-                caps,
-            )
-            .map(Some)
-            .map_err(format_error)
+            decode_record(&batch, index, revision, schema, r.operation, caps).map(Some)
         })
+    }
+}
+
+fn decode_record(
+    batch: &RecordBatch,
+    index: u64,
+    revision: u64,
+    schema: [u8; 32],
+    operation: String,
+    caps: crate::common::config::ArtifactCaps,
+) -> Result<RevisionRecord, EngineError> {
+    let n = usize::try_from(index).map_err(corrupt)?;
+    if n >= batch.num_rows()
+        || !batch.column(3).is_null(n)
+        || (0..10).any(|i| i != 3 && batch.column(i).is_null(n))
+    {
+        return Err(corrupt("operation result record index or validity"));
+    }
+    let integer = |i| column::<UInt64Array>(batch, i).map(|c| c.value(n));
+    let tag = |i| column::<UInt8Array>(batch, i).map(|c| c.value(n));
+    if integer(0)? != revision
+        || tag(2)? != ResultKind::Data as u8
+        || column::<FixedSizeBinaryArray>(batch, 1)?.value(n) != schema
+        || column::<StringArray>(batch, 4)?.value(n) != operation
+    {
+        return Err(corrupt("operation result identity"));
+    }
+    RevisionRecord::new(
+        revision,
+        schema,
+        OriginalResult::Data {
+            operation_id: operation,
+            request_digest: column::<FixedSizeBinaryArray>(batch, 5)?
+                .value(n)
+                .try_into()
+                .map_err(corrupt)?,
+            outcome: OperationResult {
+                status: status_from_tag(tag(6)?).map_err(format_error)?,
+                affected_rows: integer(7)?,
+                revision: integer(8)?,
+                observed_checkpoint: integer(9)?,
+            },
+        },
+        caps,
+    )
+    .map_err(format_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn authenticated_result_rejects_invalid_index_and_identity() {
+        let caps =
+            crate::common::config::AnalyticsFormatLimits::correctness_profile().result_segment;
+        let record = RevisionRecord::new(
+            1,
+            [7; 32],
+            OriginalResult::Data {
+                operation_id: "put".into(),
+                request_digest: [5; 32],
+                outcome: OperationResult {
+                    status: crate::wal::OperationStatus::Succeeded,
+                    revision: 1,
+                    affected_rows: 2,
+                    observed_checkpoint: 0,
+                },
+            },
+            caps,
+        )
+        .unwrap();
+        let segment = crate::format::records::batch(std::slice::from_ref(&record), caps).unwrap();
+        assert_eq!(
+            decode_record(&segment, 0, 1, [7; 32], "put".into(), caps).unwrap(),
+            record
+        );
+        for (index, revision, operation) in [
+            (1, 1, "put"),
+            (u64::MAX, 1, "put"),
+            (0, 2, "put"),
+            (0, 1, "other"),
+        ] {
+            assert!(matches!(
+                decode_record(&segment, index, revision, [7; 32], operation.into(), caps),
+                Err(EngineError::Corruption { .. })
+            ));
+        }
     }
 }

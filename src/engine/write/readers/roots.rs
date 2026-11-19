@@ -135,15 +135,6 @@ impl<S: MetadataObjects> RecoverySource for Recovery<S> {
                     )
                     .map(Retained::new)
             };
-            // Four concurrent shard decodes. Each holds the transport body,
-            // the IPC input copy and bounded decoded arrays until handoff.
-            let scratch = 4 * (2 * limits.zonemap.encoded + limits.zonemap.decoded);
-            let _workspace = reserve(
-                "recovery decode",
-                scratch,
-                self.limits.index_handoff_bytes,
-                self.limits.index_handoff_pool_bytes,
-            )?;
             let (files, _) = zonemap::load_charged(
                 self.reader.objects.as_ref(),
                 zonemap::LoadRequest {
@@ -166,6 +157,14 @@ impl<S: MetadataObjects> RecoverySource for Recovery<S> {
                         self.limits.index_retained_global_bytes,
                     )
                 },
+                |bytes| {
+                    reserve(
+                        "recovery decode",
+                        bytes,
+                        self.limits.index_handoff_bytes,
+                        self.limits.index_handoff_pool_bytes,
+                    )
+                },
             )
             .await?;
             Ok(RecoveryRoots {
@@ -179,7 +178,7 @@ impl<S: MetadataObjects> RecoverySource for Recovery<S> {
                     files: Some(files),
                     exact: None,
                     format: self.reader.format.clone(),
-                    lease: Some(r.lease),
+                    lease: None,
                 }),
                 primary: self.primary.clone(),
                 operations: self.reader.clone(),
