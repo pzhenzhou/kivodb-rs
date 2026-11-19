@@ -441,12 +441,17 @@ impl<O: MetadataObjects> Database<O> {
         } else {
             None
         };
-        let runtimes = self
-            .inner
-            .runtimes
-            .lock()
-            .map_err(|_| CatalogError::Closed)?
-            .take();
+        let runtimes = {
+            let mut owner = self
+                .inner
+                .runtimes
+                .lock()
+                .map_err(|_| CatalogError::Closed)?;
+            if owner.is_some() {
+                self.inner.lifecycle.queries().seal();
+            }
+            owner.take()
+        };
         if let Some(runtimes) = runtimes {
             let inner = self.inner.clone();
             let complete = inner.complete.clone();
@@ -455,7 +460,6 @@ impl<O: MetadataObjects> Database<O> {
             self.inner.executors.write.spawn(async move {
                 let owner = tokio::spawn(async move {
                     inner.lifecycle.seal_writes();
-                    inner.lifecycle.queries().seal();
                     let catalog = inner.catalog.close().await;
                     let gc = match &inner.gc {
                         Some(owner) => owner.close().await.map_err(gc_startup::error),

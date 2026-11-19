@@ -171,3 +171,24 @@ or GC protection after their last actual I/O owner exits.
 V11–V13 and the cache/query parts of V21 are contracts for later integration.
 The skeleton and local ownership fixtures cannot establish real HTTP behavior,
 cache fairness, or query cancellation correctness.
+
+## SQL request admission
+
+The query service checks SQL bytes, parameter count, and parameter shape at
+entry. Each parameter must contain one row. Slices and nested arrays retain
+their backing Arrow buffers. The service counts each shared buffer once within
+the request. The default limits are 1 MiB of SQL, 1024 parameters, and 8 MiB
+of parameter buffers.
+
+A request holds one `query.queue_limit` slot until execution memory is
+granted. The default is 64. A full queue returns `ResourceExhausted` before
+task or session creation. A FIFO semaphore limits concurrent binding and
+budget planning to the smaller of the read worker count and the queue limit.
+Planning uses the table schema. The planner releases its permit before the
+request waits for execution memory. Scan preparation uses the admitted snapshot.
+
+Dropping a polled query future signals the registration until the cursor takes
+ownership. Dropping an unfinished cursor signals the same registration. The
+first stop reason wins. Accepted blocking tasks retain their resources until
+they finish. DROP stops pending requests for its history. Close seals the
+database queue and drains admitted work.

@@ -46,7 +46,7 @@ use datafusion::execution::disk_manager::DiskManager;
 use datafusion::execution::disk_manager::SpillingProgress;
 use futures_util::stream::BoxStream;
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 use self::cache::ReadCache;
 #[cfg(test)]
@@ -101,6 +101,8 @@ impl QueryObjects {
 pub(crate) struct QueryService {
     config: KivoConfig,
     registry: Arc<Registry>,
+    pending: Arc<Semaphore>,
+    planning: Semaphore,
     memory: QueryMemory,
     read: Handle,
     source: Arc<dyn RangeSource>,
@@ -122,6 +124,18 @@ impl QueryService {
         Ok(Self {
             config: config.clone(),
             registry: Arc::default(),
+            pending: Arc::new(Semaphore::new(config.query.queue_limit)),
+            planning: Semaphore::new(
+                config.query.queue_limit.min(
+                    config
+                        .threads
+                        .groups()
+                        .map_err(|e| EngineError::InvalidInput {
+                            reason: e.to_string(),
+                        })?
+                        .read,
+                ),
+            ),
             spill: OnceLock::new(),
             memory: QueryMemory::new(&config.query)?,
             read: executors.read.clone(),
@@ -141,17 +155,24 @@ impl QueryService {
     /// Register, admit and plan one query. Errors before execution return
     /// here; execution errors return from the cursor.
     ///
-    /// Dropping this future stops observation only. The read-runtime task
-    /// keeps the registration until it ends.
+    /// Dropping a polled future signals cancellation until the cursor takes over.
     pub(crate) async fn query(
         self: &Arc<Self>,
         table: Arc<TableDef>,
         metrics: Arc<QueryMetrics>,
         request: QueryRequest,
-        drop_started: tokio::sync::watch::Receiver<String>,
+        mut drop_started: watch::Receiver<String>,
         capture: impl FnMut(Visibility) -> Result<QuerySnapshot, EngineError> + Send + 'static,
     ) -> Result<QueryCursor, EngineError> {
+        if self.registry.is_sealed() {
+            return Err(EngineError::Closed);
+        }
         let limits = QueryLimits::for_request(&request, &self.config)?;
+        let pending = self.pending.clone().try_acquire_owned().map_err(|_| {
+            EngineError::ResourceExhausted {
+                resource: "query admission queue",
+            }
+        })?;
         let id = self.registry.next_id();
         let registration = self.registry.register(
             id,
@@ -162,41 +183,18 @@ impl QueryService {
                 metrics,
             },
         )?;
+        let mut observer = Observer(Some(registration.clone()));
         let (planned, outcome) = oneshot::channel();
         let service = self.clone();
         let owner = registration.clone();
         self.read.spawn(async move {
-            let provider = Arc::new(table::KivoTable::unbound(relation::table_schema(&table)));
-            let memory = Arc::new(memory::OperatorPool::new(
-                owner.memory().clone(),
-                service.config.query.operator_min_bytes as usize,
-            ));
-            let binding = async {
-                let frame = session::bind(
-                    provider.clone(),
-                    table.name(),
-                    &request.sql,
-                    &request.params,
-                    memory.clone(),
-                    limits.threads.get(),
-                    service.spill_for_query(owner.clone())?,
-                )
-                .await?;
-                let instances = session::operator_instances(&frame).await?;
-                Ok::<_, EngineError>(BoundQuery {
-                    visibility: request.visibility,
-                    limits,
-                    provider,
-                    memory,
-                    frame,
-                    instances,
-                })
-            }
-            .await;
+            let binding = service
+                .plan_request(&owner, &table, request, limits, &mut drop_started, pending)
+                .await;
             match binding {
                 Err(error) => {
                     owner.fail(&error);
-                    let _ = planned.send(Err(error));
+                    let _ = planned.send(Err(owner.stop_reason()));
                 }
                 Ok(bound) => {
                     service
@@ -206,7 +204,11 @@ impl QueryService {
             }
         });
         match outcome.await {
-            Ok(Ok(receiver)) => Ok(QueryCursor::new(receiver, registration)),
+            Ok(Ok(receiver)) => {
+                let cursor = QueryCursor::new(receiver, registration);
+                observer.0.take();
+                Ok(cursor)
+            }
             Ok(Err(error)) => Err(error),
             Err(_) => {
                 let error = EngineError::ComponentFailed {
@@ -217,6 +219,82 @@ impl QueryService {
                 Err(error)
             }
         }
+    }
+
+    async fn plan_request(
+        &self,
+        owner: &Arc<Registration>,
+        table: &TableDef,
+        request: QueryRequest,
+        limits: QueryLimits,
+        drop_started: &mut watch::Receiver<String>,
+        pending: OwnedSemaphorePermit,
+    ) -> Result<BoundQuery, EngineError> {
+        let _permit = tokio::select! {
+            biased;
+            _ = owner.cancelled() => return Err(owner.stop_reason()),
+            changed = drop_started.changed() => {
+                changed.map_err(|_| EngineError::Closed)?;
+                return Err(EngineError::DropPending { operation:drop_started.borrow().clone() });
+            }
+            permit = self.planning.acquire() => permit.map_err(|_| EngineError::Closed)?,
+        };
+        let check = || {
+            if owner.is_cancelled() {
+                return Err(owner.stop_reason());
+            }
+            if drop_started
+                .has_changed()
+                .map_err(|_| EngineError::Closed)?
+            {
+                return Err(EngineError::DropPending {
+                    operation: drop_started.borrow().clone(),
+                });
+            }
+            Ok(())
+        };
+        #[cfg(test)]
+        self.hooks.planning().await;
+        check()?;
+        #[cfg(test)]
+        self.hooks
+            .sessions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let provider = Arc::new(table::KivoTable::unbound(relation::table_schema(table)));
+        let memory = Arc::new(memory::OperatorPool::new(
+            owner.memory().clone(),
+            self.config.query.operator_min_bytes as usize,
+        ));
+        let frame = session::bind(
+            provider.clone(),
+            table.name(),
+            &request.sql,
+            &request.params,
+            memory.clone(),
+            limits.threads.get(),
+            self.spill_for_query(owner.clone())?,
+        )
+        .await?;
+        check()?;
+        let instances = session::operator_instances(&frame).await?;
+        check()?;
+        Ok(BoundQuery {
+            pending,
+            visibility: request.visibility,
+            limits,
+            provider,
+            memory,
+            frame,
+            instances,
+        })
+    }
+
+    pub(crate) fn stop_table(
+        &self,
+        table: &crate::common::identity::LogIdentity,
+        reason: &EngineError,
+    ) {
+        self.registry.stop_table(table, reason);
     }
 
     #[cfg(test)]
@@ -315,7 +393,7 @@ impl QueryService {
         {
             Err(error) => {
                 registration.fail(&error);
-                let _ = planned.send(Err(error));
+                let _ = planned.send(Err(registration.stop_reason()));
             }
             Ok(Prepared {
                 stream,
@@ -376,8 +454,9 @@ impl QueryService {
             }
             admitted = self.memory.admit(registration.memory(), registration, bound.instances, || capture(bound.visibility)) => admitted?,
         };
+        registration.start_running()?;
+        drop(bound.pending);
         registration.metrics().admitted(waiting.elapsed());
-        registration.set_state(QueryState::Running);
         #[cfg(test)]
         self.hooks.admitted().await;
         cancelled()?;
@@ -393,11 +472,13 @@ impl QueryService {
             })
             .await?;
         let snapshot = Arc::new(snapshot);
+        cancelled()?;
         bound
             .provider
             .bind(self.context(registration, &snapshot, bound.limits))?;
         bound.memory.install(grant.operators);
-        let stream = session::execute(bound.frame).await?;
+        cancelled()?;
+        let stream = session::execute(bound.frame, registration).await?;
         Ok(Prepared {
             stream,
             snapshot,
@@ -406,7 +487,17 @@ impl QueryService {
     }
 }
 
+struct Observer(Option<Arc<Registration>>);
+impl Drop for Observer {
+    fn drop(&mut self) {
+        if let Some(owner) = self.0.take() {
+            owner.cancel();
+        }
+    }
+}
+
 struct BoundQuery {
+    pending: OwnedSemaphorePermit,
     visibility: Visibility,
     limits: QueryLimits,
     provider: Arc<table::KivoTable>,
@@ -545,6 +636,8 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct Hooks {
         pub spill_files: AtomicUsize,
+        pub planners: Mutex<std::collections::VecDeque<Hold>>,
+        pub sessions: AtomicUsize,
         pub hold: Mutex<Option<Hold>>,
         pub panic: AtomicBool,
         pub resolution: Mutex<Option<ResolutionHold>>,
@@ -595,6 +688,14 @@ pub(crate) mod tests {
     }
 
     impl Hooks {
+        pub(super) async fn planning(&self) {
+            let hold = self.planners.lock().unwrap().pop_front();
+            if let Some(hold) = hold {
+                let _ = hold.entered.send(());
+                let _ = hold.release.await;
+            }
+        }
+
         pub(super) fn resolution_probe(&self) -> ResolutionProbe {
             ResolutionProbe {
                 checks: Cell::new(0),

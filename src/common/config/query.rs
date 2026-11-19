@@ -14,8 +14,11 @@ use super::kivo_config::validate_duration;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct QueryConfig {
-    /// Maximum number of queries waiting for the admission head token.
+    /// Maximum number of requests waiting for planning, planning or awaiting memory.
     pub queue_limit: usize,
+    pub max_sql_bytes: usize,
+    pub max_parameters: usize,
+    pub max_parameter_bytes: usize,
     /// Shared temporary disk space for query operators.
     pub spill: SpillConfig,
     /// One pool shared by all running queries of this database.
@@ -168,6 +171,9 @@ impl Default for QueryConfig {
     fn default() -> Self {
         Self {
             queue_limit: 64,
+            max_sql_bytes: 1 << 20,
+            max_parameters: 1024,
+            max_parameter_bytes: 8 << 20,
             spill: SpillConfig::default(),
             memory_bytes: 1 << 30,
             max_query_memory_bytes: 512 << 20,
@@ -180,9 +186,9 @@ impl Default for QueryConfig {
 
 impl QueryConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.queue_limit == 0 {
+        if self.queue_limit == 0 || self.queue_limit > tokio::sync::Semaphore::MAX_PERMITS {
             return Err(ConfigError::Message(
-                "query.queue_limit must be positive".into(),
+                "query.queue_limit exceeds semaphore bounds or is zero".into(),
             ));
         }
         if self.operator_min_bytes == 0

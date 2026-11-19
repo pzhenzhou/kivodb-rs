@@ -48,7 +48,7 @@ pub(super) async fn plan(context: Arc<ScanContext>, sql: &str) -> Result<BatchSt
         disk,
     )
     .await?;
-    execute(frame).await
+    execute(frame, &context.base.reads.registration).await
 }
 
 /// Bind SQL once using the table definition. Physical scan preparation starts
@@ -180,11 +180,17 @@ pub(super) async fn operator_instances(frame: &DataFrame) -> Result<u64, EngineE
     Ok(count(plan.as_ref()).max(1))
 }
 
-pub(super) async fn execute(frame: DataFrame) -> Result<BatchStream, EngineError> {
+pub(super) async fn execute(
+    frame: DataFrame,
+    registration: &super::Registration,
+) -> Result<BatchStream, EngineError> {
     let plan = frame
         .create_physical_plan()
         .await
         .map_err(from_datafusion)?;
+    if registration.is_cancelled() {
+        return Err(registration.stop_reason());
+    }
     let stream = execute_stream(plan, Arc::new(frame.task_ctx())).map_err(from_datafusion)?;
     Ok(stream.map(|batch| batch.map_err(from_datafusion)).boxed())
 }

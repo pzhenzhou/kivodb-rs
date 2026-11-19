@@ -168,8 +168,12 @@ memory_bytes = 512000000
 local_bytes = 8589934592
 
 [query]
-# Maximum queries waiting for the admission head token.
+# Maximum requests waiting for planning, planning, or waiting for an execution grant.
 queue_limit = 64
+max_sql_bytes = 1048576
+max_parameters = 1024
+# Shared Arrow backing buffers count once per request.
+max_parameter_bytes = 8388608
 # One logical DataFusion pool shared by all queries; not a process RSS limit.
 memory_bytes = 1073741824
 # Default and maximum per query. A request can only lower it.

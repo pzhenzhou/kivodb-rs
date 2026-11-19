@@ -187,6 +187,12 @@ impl WriteTable {
         {
             return Err(input::invalid("another DROP owns barrier"));
         }
+        self.inner.service.queries.stop_table(
+            self.identity(),
+            &EngineError::DropPending {
+                operation: operation.clone(),
+            },
+        );
         self.inner.drop_started.send_replace(operation.clone());
         gate.drop_pending = Some(operation);
         Ok(())

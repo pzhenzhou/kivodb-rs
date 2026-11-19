@@ -65,7 +65,6 @@ async fn drained(memory: &QueryMemory, registry: &Registry, table: &WriteTable) 
     released_readers(table, 0).await;
     assert!(registry.list().unwrap().is_empty());
     assert_eq!(memory.reserved(), 0);
-    assert_eq!(memory.waiting(), 0);
     assert_eq!(
         table
             .inner
@@ -176,7 +175,6 @@ async fn t10_queue_bounds_and_no_snapshot_for_token_waiters() {
         .unwrap();
     let second = register(&memory, &registry, &table, minimum);
     let third = register(&memory, &registry, &table, minimum);
-    let fourth = register(&memory, &registry, &table, minimum);
     let small = register(&memory, &registry, &table, minimum - 1);
     {
         let second_wait = memory.admit(second.memory(), &second, 1, || {
@@ -196,19 +194,6 @@ async fn t10_queue_bounds_and_no_snapshot_for_token_waiters() {
         );
         assert_eq!(second.memory().reserved() + third.memory().reserved(), 0);
         let error = memory
-            .admit(fourth.memory(), &fourth, 1, || {
-                panic!("queue-full cannot capture")
-            })
-            .await
-            .err()
-            .unwrap();
-        assert!(matches!(
-            error,
-            EngineError::ResourceExhausted {
-                resource: "query admission queue"
-            }
-        ));
-        let error = memory
             .admit(small.memory(), &small, 1, || {
                 panic!("impossible minimum cannot capture")
             })
@@ -222,7 +207,7 @@ async fn t10_queue_bounds_and_no_snapshot_for_token_waiters() {
             }
         ));
     }
-    drop((grant, first, second, third, fourth, small));
+    drop((grant, first, second, third, small));
     drained(&memory, &registry, &table).await;
     db.close().await.unwrap();
 }
@@ -750,4 +735,74 @@ async fn stateful_query_is_budgeted_before_snapshot_or_object_reads() {
     drop(cursor);
     db.close().await.unwrap();
     assert_eq!(table.inner.service.queries.memory().reserved(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn planning_queue_bounds_and_abandoned_future() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = publication_tests::configured(&dir);
+    config.threads.total = 6;
+    config.threads.read_ratio = 0.75;
+    config.query.queue_limit = 4;
+    assert_eq!(config.threads.groups().unwrap().read, 2);
+    let objects = Arc::new(Memory::default());
+    let db = Database::initialize(objects.clone(), config, "planning".into())
+        .await
+        .unwrap();
+    let table = maintenance_tests::create(&db, "planning").await;
+    let service = &table.inner.service.queries;
+    let reads = objects.reads.lock().unwrap().len();
+    let ranges = objects.ranges.lock().unwrap().requests.len();
+    let mut entered = Vec::new();
+    let mut release = Vec::new();
+    for _ in 0..2 {
+        let (notify, signal) = oneshot::channel();
+        let (resume, wait) = oneshot::channel();
+        service.hooks.planners.lock().unwrap().push_back(Hold {
+            entered: notify,
+            release: wait,
+        });
+        entered.push(signal);
+        release.push(resume);
+    }
+    let start = || {
+        let t = table.clone();
+        tokio::spawn(async move { t.query(super::indexed("SELECT 1")).await })
+    };
+    let first = start();
+    entered.remove(0).await.unwrap();
+    let second = start();
+    entered.remove(0).await.unwrap();
+    let waiting = start();
+    let fourth = start();
+    tests::until(|| db.queries().unwrap().len() == 4).await;
+    assert!(matches!(
+        table.query(super::indexed("SELECT 1")).await,
+        Err(EngineError::ResourceExhausted {
+            resource: "query admission queue"
+        })
+    ));
+    assert_eq!(query_tests::readers(&table), 0);
+    assert_eq!(service.hooks.sessions.load(Ordering::Relaxed), 0);
+    assert_eq!(objects.reads.lock().unwrap().len(), reads);
+    assert_eq!(objects.ranges.lock().unwrap().requests.len(), ranges);
+    waiting.abort();
+    assert!(waiting.await.err().unwrap().is_cancelled());
+    tests::until(|| db.queries().unwrap().len() == 3).await;
+    first.abort();
+    assert!(first.await.err().unwrap().is_cancelled());
+    assert_eq!(
+        db.queries().unwrap().len(),
+        3,
+        "active planner retains its slot"
+    );
+    release.remove(0).send(()).unwrap();
+    drop(fourth.await.unwrap().unwrap());
+    release.remove(0).send(()).unwrap();
+    drop(second.await.unwrap().unwrap());
+    tests::until(|| db.queries().unwrap().is_empty()).await;
+    assert_eq!(service.hooks.sessions.load(Ordering::Relaxed), 2);
+    assert_eq!(service.memory().reserved(), 0);
+    assert_eq!(query_tests::readers(&table), 0);
+    db.close().await.unwrap();
 }

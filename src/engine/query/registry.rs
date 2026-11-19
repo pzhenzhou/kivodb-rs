@@ -94,6 +94,14 @@ struct Progress {
 }
 
 impl Entry {
+    fn stop_queued(&self, reason: &EngineError) {
+        if let Ok(progress) = self.progress.lock()
+            && progress.state == QueryState::Queued
+        {
+            self.cancel.set(reason);
+        }
+    }
+
     fn info(&self) -> QueryInfo {
         let state = self
             .progress
@@ -145,6 +153,10 @@ pub(crate) struct Registering {
 }
 
 impl Registry {
+    pub(crate) fn is_sealed(&self) -> bool {
+        *self.sealed.borrow()
+    }
+
     pub(crate) fn next_id(&self) -> QueryId {
         QueryId(self.next.fetch_add(1, Ordering::Relaxed))
     }
@@ -214,8 +226,20 @@ impl Registry {
     /// Reject new queries. Running queries continue; queued queries return Closed. A poisoned registry
     /// already rejects every registration.
     pub(crate) fn seal(&self) {
-        let _entries = self.entries.lock();
-        self.sealed.send_replace(true);
+        if let Ok(entries) = self.entries.lock() {
+            self.sealed.send_replace(true);
+            for entry in entries.running.values() {
+                entry.stop_queued(&EngineError::Closed);
+            }
+        }
+    }
+
+    pub(crate) fn stop_table(&self, table: &LogIdentity, reason: &EngineError) {
+        if let Ok(entries) = self.entries.lock() {
+            for entry in entries.running.values().filter(|e| &e.table == table) {
+                entry.stop_queued(reason);
+            }
+        }
     }
 
     /// Wait until every registration has ended. There is no time limit.
@@ -289,6 +313,15 @@ impl Registration {
             .borrow()
             .clone()
             .unwrap_or(EngineError::Cancelled)
+    }
+
+    pub(crate) fn start_running(&self) -> Result<(), EngineError> {
+        let mut progress = self.entry.progress.lock().map_err(|_| poisoned())?;
+        if self.is_cancelled() {
+            return Err(self.stop_reason());
+        }
+        progress.state = QueryState::Running;
+        Ok(())
     }
 
     pub(crate) fn set_state(&self, state: QueryState) {

@@ -35,8 +35,6 @@ impl QueryMemory {
             operator_min_bytes: config.operator_min_bytes,
             admission: Admission {
                 turn: Arc::new(Semaphore::new(1)),
-                waiting: AtomicUsize::new(0),
-                limit: config.queue_limit,
                 released: Arc::default(),
                 #[cfg(test)]
                 hold: Default::default(),
@@ -74,16 +72,14 @@ impl QueryMemory {
                 resource: "query memory grant",
             });
         }
-        let waiting = Waiting::new(&self.admission)?;
         // The acquire future is created once and never restarted.
         // Cancellation abandons this query's place; RAII returns its queue slot.
         let _turn = tokio::select! {
             biased;
-            _ = registration.cancelled() => return Err(EngineError::Cancelled),
+            _ = registration.cancelled() => return Err(registration.stop_reason()),
             _ = registration.sealed() => return Err(EngineError::Closed),
             permit = self.admission.turn.acquire() => permit.expect("admission semaphore is never closed"),
         };
-        drop(waiting);
         loop {
             let notified = self.admission.released.notified();
             tokio::pin!(notified);
@@ -138,7 +134,7 @@ impl QueryMemory {
             // still wakes the head. Only the head captures and reserves again.
             tokio::select! {
                 biased;
-                _ = registration.cancelled() => return Err(EngineError::Cancelled),
+                _ = registration.cancelled() => return Err(registration.stop_reason()),
                 _ = registration.sealed() => return Err(EngineError::Closed),
                 _ = &mut notified => {},
             }
@@ -151,11 +147,6 @@ impl QueryMemory {
     }
 
     #[cfg(test)]
-    pub(crate) fn waiting(&self) -> usize {
-        self.admission.waiting.load(Ordering::Acquire)
-    }
-
-    #[cfg(test)]
     pub(crate) fn reserved(&self) -> usize {
         self.pool.reserved()
     }
@@ -164,37 +155,9 @@ impl QueryMemory {
 /// One FIFO head, bounded waiters, and the shared memory-release signal.
 struct Admission {
     turn: Arc<Semaphore>,
-    waiting: AtomicUsize,
-    limit: usize,
     released: Arc<Notify>,
     #[cfg(test)]
     hold: Mutex<Option<Hold>>,
-}
-
-/// Counts only queries waiting to acquire the head token, including unwind.
-#[must_use]
-struct Waiting<'a> {
-    admission: &'a Admission,
-}
-
-impl<'a> Waiting<'a> {
-    fn new(admission: &'a Admission) -> Result<Self, EngineError> {
-        admission
-            .waiting
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |waiting| {
-                (waiting < admission.limit).then(|| waiting + 1)
-            })
-            .map_err(|_| EngineError::ResourceExhausted {
-                resource: "query admission queue",
-            })?;
-        Ok(Self { admission })
-    }
-}
-
-impl Drop for Waiting<'_> {
-    fn drop(&mut self) {
-        self.admission.waiting.fetch_sub(1, Ordering::AcqRel);
-    }
 }
 
 /// Reserved memory that the query keeps until it ends. Dropping it returns
