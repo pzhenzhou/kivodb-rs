@@ -138,3 +138,50 @@ pub(in crate::write) mod database;
 mod s3_database;
 
 mod execution;
+
+#[tokio::test]
+async fn default_database_checkpoint_restart() {
+    use crate::api::{QueryableTracker, Writer};
+    use crate::catalog::{CreateOptions, TableSpec};
+    use crate::database::Database;
+    use crate::write::publication_tests::{Memory, configured};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = configured(&dir);
+    let store = Arc::new(Memory::default());
+    let db = Database::initialize(store.clone(), config.clone(), "db".into())
+        .await
+        .unwrap();
+    let spec: TableSpec = serde_json::from_value(serde_json::json!({
+        "name":"events","columns":{"id":{"type":"int64"}},"keys":{"pk":["id"]},"primary_key":"pk"
+    }))
+    .unwrap();
+    let created = db
+        .catalog()
+        .create_table(
+            spec,
+            CreateOptions {
+                operation_id: "create".into(),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap();
+    let writer = db.writer(&created.identity).unwrap();
+    let put = writer.put(batch(vec![1, 2])).await.unwrap();
+    writer.await_queryable(put.revision()).await.unwrap();
+    writer.request_checkpoint().unwrap().wait().await.unwrap();
+    writer.publish_checkpoint().unwrap().wait().await.unwrap();
+    db.close().await.unwrap();
+    let reopened = Database::open(store, config, "db".into()).await.unwrap();
+    let writer = reopened.writer(&created.identity).unwrap();
+    assert_eq!(writer.progress().unwrap().checkpoint(), put.revision());
+    let next = writer.put(batch(vec![2, 3])).await.unwrap();
+    writer.await_queryable(next.revision()).await.unwrap();
+    writer.request_checkpoint().unwrap().wait().await.unwrap();
+    assert_eq!(
+        writer.publish_checkpoint().unwrap().wait().await.unwrap(),
+        next.revision()
+    );
+    reopened.close().await.unwrap();
+}

@@ -1,0 +1,172 @@
+use serde::Deserialize;
+use serde_json::Value;
+
+use super::*;
+use crate::checkpoint::analytics::metadata;
+use crate::directory::DirectorySnapshot;
+use crate::format::{Coverage, DirectoryKind, ObjectKind, PackRef, PageRef, SubtreeSummary};
+use crate::index::base::PkSnapshot;
+use crate::object_store::ObjectIdentity;
+use crate::storage::analytics::zonemap;
+use crate::wal::SchemaDefinition;
+use crate::write::recovery::{RecoveryRequest, RecoveryRoots, RecoverySource};
+
+pub(crate) struct Recovery<S> {
+    pub reader: Arc<Reader<S>>,
+    pub primary: Arc<dyn PkSnapshot>,
+}
+
+fn reference(identity: ObjectIdentity, kind: ObjectKind) -> Result<Arc<ObjectRef>, EngineError> {
+    ObjectRef::new(
+        identity.key.as_str().into(),
+        identity.version.0,
+        identity.length,
+        identity.sha256,
+        kind,
+    )
+    .map(Arc::new)
+    .map_err(format_error)
+}
+
+fn root(value: &Value) -> Result<Option<Arc<PageRef>>, EngineError> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let number = |v: &Value| {
+        v.as_u64()
+            .ok_or_else(|| corrupt("directory reference integer"))
+    };
+    let hash = |v: &Value| <[u8; 32]>::deserialize(v).map_err(corrupt);
+    let range = |v: &Value, limit| {
+        ByteRange::new(number(&v["offset"])?, number(&v["length"])?, limit).map_err(format_error)
+    };
+    let pack = &value["pack"];
+    let object = ObjectRef::deserialize(&pack["object"]).map_err(corrupt)?;
+    let length = object.length();
+    let pack = PackRef::new(
+        Arc::new(object),
+        range(&pack["footer"], length)?,
+        hash(&pack["footer_digest"])?,
+    )
+    .map_err(format_error)?;
+    let summary = &value["summary"];
+    let summary = if let Some(count) = summary["Count"].as_u64() {
+        SubtreeSummary::Count(count)
+    } else {
+        let c = &summary["Revisions"];
+        SubtreeSummary::Revisions(
+            Coverage::new(
+                number(&c["first"])?,
+                number(&c["last"])?,
+                number(&c["revisions"])?,
+                number(&c["data"])?,
+                number(&c["schema"])?,
+            )
+            .map_err(format_error)?,
+        )
+    };
+    PageRef::new(
+        Arc::new(pack),
+        range(&value["range"], length)?,
+        hash(&value["sha256"])?,
+        hash(&value["schema"])?,
+        number(&value["decoded_bytes"])?,
+        number(&value["entries"])?,
+        summary,
+    )
+    .map(Arc::new)
+    .map(Some)
+    .map_err(format_error)
+}
+
+impl<S: MetadataObjects> RecoverySource for Recovery<S> {
+    fn load(&self, r: RecoveryRequest) -> BoxFuture<'_, Result<RecoveryRoots, EngineError>> {
+        Box::pin(async move {
+            let value: Value = serde_json::from_slice(r.bytes.as_slice()).map_err(corrupt)?;
+            let limits = self.reader.format.limits();
+            let schema = reference(
+                ObjectIdentity::deserialize(&value["schema"]).map_err(corrupt)?,
+                ObjectKind::Schema,
+            )?;
+            let bytes = self
+                .reader
+                .object(&schema, limits.schema.encoded, r.deadline)
+                .await?;
+            let stored: SchemaDefinition = serde_json::from_slice(&bytes).map_err(corrupt)?;
+            if stored.format_version != 1
+                || stored.definition != serde_json::to_value(r.schema.as_ref()).map_err(corrupt)?
+            {
+                return Err(corrupt("recovered schema identity"));
+            }
+            let operations = root(&value["operations"])?;
+            let revisions = root(&value["revisions"])?;
+            for (kind, root) in [
+                (DirectoryKind::Operation, &operations),
+                (DirectoryKind::Revision, &revisions),
+            ] {
+                if let Some(root) = root {
+                    self.reader
+                        .page(kind, root.clone(), r.deadline, r.lease.clone())
+                        .await?
+                        .page()
+                        .map_err(format_error)?;
+                }
+            }
+            let id = r.schema.identity();
+            let layout = zonemap::Layout::new(
+                &id.table_id,
+                &id.history_epoch,
+                metadata::statistics_schema(&r.schema),
+                self.reader.format.layout().bloom_keys().to_vec(),
+            )
+            .map_err(format_error)?;
+            let (files, _) = zonemap::load(
+                self.reader.objects.as_ref(),
+                zonemap::LoadRequest {
+                    index: Arc::new(
+                        ObjectRef::deserialize(&value["zonemap_index"]).map_err(corrupt)?,
+                    ),
+                    deletions: Arc::new(
+                        ObjectRef::deserialize(&value["deletions"]).map_err(corrupt)?,
+                    ),
+                    layout,
+                    caps: limits.zonemap,
+                    budget: r.output_bytes,
+                    retention: r.lease.clone(),
+                },
+            )
+            .await?;
+            Ok(RecoveryRoots {
+                snapshot: Arc::new(DirectorySnapshot {
+                    identity: id.clone(),
+                    manifest: Some(reference(r.manifest, ObjectKind::Manifest)?),
+                    generation: r.generation,
+                    checkpoint: r.checkpoint,
+                    operations,
+                    revisions,
+                    files: Some(files),
+                    exact: None,
+                    format: self.reader.format.clone(),
+                    lease: Some(r.lease),
+                }),
+                primary: self.primary.clone(),
+                operations: self.reader.clone(),
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn manifest_page_rejects_incomplete_and_overflowing_ranges() {
+        assert!(root(&Value::Null).unwrap().is_none());
+        assert!(root(&serde_json::json!({})).is_err());
+        let value = serde_json::json!({"pack":{
+            "object":{"key":"rust-analytics-1/pack/k","version":"v","kind":"DirectoryPack","length":128,"sha256":vec![0;32]},
+            "footer":{"offset":u64::MAX,"length":2},"footer_digest":vec![0;32]
+        }});
+        assert!(root(&value).is_err());
+    }
+}

@@ -6,6 +6,7 @@ pub(crate) mod compaction;
 mod exact;
 pub use compaction::{PauseReason as CompactionPauseReason, Sample as CompactionSample};
 mod garbage;
+pub(crate) mod readers;
 pub mod recovery;
 pub use backlog::BacklogSample;
 mod maintenance;
