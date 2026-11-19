@@ -64,9 +64,9 @@ pub(crate) fn bad() -> FormatError {
 /// Schema binding comes from the pinned table schema, never from remote bytes.
 #[derive(Clone)]
 pub struct Layout {
-    shard: SchemaRef,
-    index: SchemaRef,
-    deletions: SchemaRef,
+    pub(crate) shard: SchemaRef,
+    pub(crate) index: SchemaRef,
+    pub(crate) deletions: SchemaRef,
     bloom_keys: Vec<u64>,
     statistics: SchemaRef,
 }
@@ -310,13 +310,12 @@ impl Shard {
         if bytes.len() as u64 != object.length() {
             return Err(bad());
         }
-        let shard = Self::checked(codec::decode(
-            bytes,
-            object.digest(),
-            layout.shard.clone(),
-            caps,
-            max_rows,
-        )?)?;
+        let batch = codec::decode(bytes, object.digest(), layout.shard.clone(), caps, max_rows)?;
+        Self::from_batch(batch, layout)
+    }
+
+    pub(crate) fn from_batch(batch: RecordBatch, layout: &Layout) -> Result<Self, FormatError> {
+        let shard = Self::checked(batch)?;
         for row in 0..shard.len() {
             shard.entry(layout, row, usize::MAX)?;
         }
@@ -703,6 +702,10 @@ impl Index {
             caps,
             max_shards,
         )?;
+        Self::from_batch(&batch)
+    }
+
+    pub(crate) fn from_batch(batch: &RecordBatch) -> Result<Self, FormatError> {
         let objects = batch
             .column(0)
             .as_any()
@@ -789,6 +792,13 @@ pub fn read_deletions(
         caps,
         max_files,
     )?;
+    deletions_from_batch(&batch, layout)
+}
+
+pub(crate) fn deletions_from_batch(
+    batch: &RecordBatch,
+    layout: &Layout,
+) -> Result<Vec<Arc<SelectionRoot>>, FormatError> {
     let ids = batch
         .column(0)
         .as_any()

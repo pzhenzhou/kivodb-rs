@@ -9,6 +9,7 @@ use crate::resources::Retained;
 pub(crate) struct Cursor {
     pub request: CompactionRequest,
     input: Box<dyn CompactionInput>,
+    pending: Option<(CompactionBatch, usize)>,
     last: Option<(u64, Vec<u8>)>,
     emitted: u64,
     ended: bool,
@@ -52,6 +53,7 @@ impl Cursor {
             request,
             input,
             last: None,
+            pending: None,
             emitted: 0,
             ended: false,
         })
@@ -73,6 +75,9 @@ impl Cursor {
             return Err(EngineError::MaintenanceDeadline {
                 phase: "compaction input",
             });
+        }
+        if let Some((batch, offset)) = self.pending.take() {
+            return self.head(batch, offset).map(Some);
         }
         match tokio::time::timeout_at(self.request.deadline, self.input.next())
             .await
@@ -109,68 +114,85 @@ impl Cursor {
                     batch.rows.get_array_memory_size() as u64 + n as u64 * 32,
                     self.request.output_bytes,
                 )?;
-                let schema = self.request.schema.clone();
-                let format = self.request.snapshot.format.clone();
-                let output_bytes = self.request.output_bytes;
-                let codec = crate::index::KeyCodec::new(schema.limits());
-                let layout = format.layout();
-                let retained = batch.rows.get_array_memory_size() as u64 + n as u64 * 256;
-                crate::checkpoint::bound("compaction key buffers", retained, output_bytes)?;
-                let mut keys = Vec::with_capacity(n);
-                let mut cluster = Vec::with_capacity(n);
-                codec
-                    .visit_layout_bounded(
-                        &schema,
-                        &batch.rows,
-                        layout,
-                        (output_bytes - retained) as usize,
-                        |key, ordering| {
-                            keys.push(key);
-                            cluster.push(ordering);
-                        },
-                    )
-                    .map_err(crate::checkpoint::key_error)?;
-                let mut rows = Vec::with_capacity(n);
-                for i in 0..n {
-                    let ordinal = batch.ordinals[i];
-                    let stamp = batch.stamps[i];
-                    let cluster = cluster[i].key.as_bytes();
-                    if ordinal >= self.request.file.data().row_count()
-                        || stamp.revision == 0
-                        || stamp.revision > self.request.snapshot.checkpoint
-                        || self
-                            .last
-                            .as_ref()
-                            .is_some_and(|(o, k)| ordinal <= *o || cluster < k.as_slice())
-                        || cluster < self.request.file.data().cluster_bounds().0
-                        || cluster > self.request.file.data().cluster_bounds().1
-                    {
-                        return Err(crate::checkpoint::corrupt(
-                            "compaction row identity or order",
-                        ));
-                    }
-                    self.last = Some((ordinal, cluster.to_vec()));
-                    rows.push(crate::checkpoint::analytics::sort::Row {
-                        cluster: cluster.to_vec(),
-                        primary: keys[i].key.as_bytes().to_vec(),
-                        revision: stamp.revision,
-                        mutation: stamp.mutation_ordinal,
-                        payload_row: 0,
-                    });
-                }
-                self.emitted = self
-                    .emitted
-                    .checked_add(n as u64)
-                    .ok_or_else(|| crate::checkpoint::corrupt("compaction count overflow"))?;
-                if self.emitted
-                    > self.request.file.data().row_count()
-                        - self.request.file.deleted().cardinality()
-                {
-                    return Err(crate::checkpoint::corrupt("compaction live count"));
-                }
-                Ok(Some((batch, rows)))
+                self.head(batch, 0).map(Some)
             }
         }
+    }
+
+    /// Keep the source allocation pinned while successive heads share its
+    /// columns. Each head pays for the entire backing and its own encoded keys.
+    fn head(&mut self, batch: CompactionBatch, offset: usize) -> Result<Head, EngineError> {
+        let total = batch.rows.num_rows();
+        let source_bytes = batch.rows.get_array_memory_size() as u64
+            + (batch.ordinals.capacity() * size_of::<u64>()
+                + batch.stamps.capacity() * size_of::<crate::common::identity::VersionStamp>())
+                as u64;
+        let limit = self.request.output_bytes;
+        let free = limit.saturating_sub(source_bytes);
+        let codec = crate::index::KeyCodec::new(self.request.schema.limits());
+        let mut rows = Vec::new();
+        let slice = batch.rows.slice(offset, total - offset);
+        let result = codec.visit_layout_bounded(
+            &self.request.schema,
+            &slice,
+            self.request.snapshot.format.layout(),
+            free as usize,
+            super::HEAD_ROW_BYTES as usize,
+            |key, ordering| {
+                let stamp = batch.stamps[offset + rows.len()];
+                rows.push(crate::checkpoint::analytics::sort::Row {
+                    cluster: ordering.key.as_bytes().to_vec(),
+                    primary: key.key.as_bytes().to_vec(),
+                    revision: stamp.revision,
+                    mutation: stamp.mutation_ordinal,
+                    payload_row: 0,
+                });
+            },
+        );
+        match result {
+            Err(crate::index::KeyError::ResourceExhausted { .. }) if !rows.is_empty() => {}
+            other => other.map_err(crate::checkpoint::key_error)?,
+        }
+        let end = offset + rows.len();
+        let file = self.request.file.data();
+        for (&ordinal, row) in batch.ordinals[offset..end].iter().zip(&rows) {
+            let cluster = row.cluster.as_slice();
+            if ordinal >= file.row_count()
+                || row.revision == 0
+                || row.revision > self.request.snapshot.checkpoint
+                || self
+                    .last
+                    .as_ref()
+                    .is_some_and(|(o, k)| ordinal <= *o || cluster < k.as_slice())
+                || cluster < file.cluster_bounds().0
+                || cluster > file.cluster_bounds().1
+            {
+                return Err(crate::checkpoint::corrupt(
+                    "compaction row identity or order",
+                ));
+            }
+            self.last = Some((ordinal, cluster.to_vec()));
+        }
+        self.emitted = self
+            .emitted
+            .checked_add(rows.len() as u64)
+            .ok_or_else(|| crate::checkpoint::corrupt("compaction count overflow"))?;
+        if self.emitted > file.row_count() - self.request.file.deleted().cardinality() {
+            return Err(crate::checkpoint::corrupt("compaction live count"));
+        }
+        if offset == 0 && end == total {
+            return Ok((batch, rows));
+        }
+        let head = CompactionBatch {
+            rows: batch.rows.slice(offset, rows.len()),
+            ordinals: batch.ordinals[offset..end].to_vec(),
+            stamps: batch.stamps[offset..end].to_vec(),
+            lease: batch.lease.clone(),
+        };
+        if end < total {
+            self.pending = Some((batch, end));
+        }
+        Ok((head, rows))
     }
 }
 

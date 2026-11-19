@@ -214,47 +214,84 @@ impl PkSnapshot for ExactPkSource {
                     };
                     results.push((key, location));
                 }
-                Ok::<_, EngineError>(results)
+                Ok::<_, EngineError>((results, request.output_bytes - bytes))
             });
-            let results = time::timeout_at(deadline, results)
+            let (results, remaining) = time::timeout_at(deadline, results)
                 .await
                 .map_err(|_| expired())?
                 .map_err(|error| EngineError::ComponentFailed {
                     component: "exact PK lookup",
                     reason: error.to_string(),
                 })??;
-            for (_, location) in &results {
-                let Some(location) = location else { continue };
-                match location.state.deleted().mode() {
-                    SelectionMode::None => {}
-                    SelectionMode::All => return Err(corrupt("exact PK references deleted row")),
-                    SelectionMode::Flat(_) => {
-                        let deleted = time::timeout_at(
-                            deadline,
-                            self.deletions.page(DeletionRequest {
-                                snapshot: snapshot.clone(),
-                                file: location.state.clone(),
-                                number: location.ordinal / SELECTION_PAGE_ROWS as u64,
-                                output_bytes,
-                                deadline,
-                                lease: lease.clone(),
-                            }),
-                        )
-                        .await
-                        .map_err(|_| expired())??;
-                        if deleted
-                            .contains(location.ordinal)
-                            .map_err(|_| corrupt("PK deletion domain"))?
-                        {
-                            return Err(corrupt("exact PK references deleted row"));
-                        }
+            let partial = partial_locations(&results, remaining)?;
+            for group in partial.chunk_by(|a, b| page_key(a) == page_key(b)) {
+                let first = group[0];
+                let deleted = time::timeout_at(
+                    deadline,
+                    self.deletions.page(DeletionRequest {
+                        snapshot: snapshot.clone(),
+                        file: first.state.clone(),
+                        number: page_key(first).1,
+                        output_bytes,
+                        deadline,
+                        lease: lease.clone(),
+                    }),
+                )
+                .await
+                .map_err(|_| expired())??;
+                for location in group {
+                    if deleted
+                        .contains(location.ordinal)
+                        .map_err(|_| corrupt("PK deletion domain"))?
+                    {
+                        return Err(corrupt("exact PK references deleted row"));
                     }
                 }
+            }
+            if Instant::now() >= deadline {
+                return Err(expired());
             }
             Ok(results)
         })
     }
 }
+fn page_key(location: &BaseLocation) -> (&str, u64) {
+    (
+        location.state.data().file_id(),
+        location.ordinal / SELECTION_PAGE_ROWS as u64,
+    )
+}
+
+/// Build an ordered page-validation list without reordering the caller's keys.
+fn partial_locations(
+    results: &PkResults,
+    remaining: u64,
+) -> Result<Vec<&BaseLocation>, EngineError> {
+    let locations = results.iter().filter_map(|(_, value)| value.as_ref());
+    let mut count = 0;
+    for location in locations.clone() {
+        match location.state.deleted().mode() {
+            SelectionMode::All => return Err(corrupt("exact PK references deleted row")),
+            SelectionMode::Flat(_) => count += 1,
+            SelectionMode::None => {}
+        }
+    }
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if count as u64 > remaining / size_of::<&BaseLocation>() as u64 {
+        return Err(EngineError::ResourceExhausted {
+            resource: "exact PK results",
+        });
+    }
+    let mut partial = Vec::with_capacity(count);
+    partial.extend(
+        locations.filter(|loc| matches!(loc.state.deleted().mode(), SelectionMode::Flat(_))),
+    );
+    partial.sort_unstable_by(|a, b| page_key(a).cmp(&page_key(b)));
+    Ok(partial)
+}
+
 fn corrupt(reason: &str) -> EngineError {
     EngineError::Corruption {
         reason: reason.into(),

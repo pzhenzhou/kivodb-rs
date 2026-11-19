@@ -526,7 +526,7 @@ pub(super) fn encode_batch(batch: &RecordBatch) -> Result<Vec<u8>, FormatError> 
     Ok(bytes)
 }
 /// The returned arrays share `bytes`; nothing is copied.
-pub(super) fn decode_batch(
+pub(crate) fn decode_batch(
     bytes: bytes::Bytes,
     schema: arrow_schema::SchemaRef,
 ) -> Result<RecordBatch, FormatError> {

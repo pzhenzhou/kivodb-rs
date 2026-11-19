@@ -303,7 +303,7 @@ impl KeyCodec {
     }
 
     /// Bind once and encode within a shared key-byte allowance. The allowance
-    /// includes one retained copy and one conversion copy of each key. A tuple
+    /// includes per-row storage, one retained copy and one conversion copy of each key. A tuple
     /// stops growing before it exceeds the remaining allowance.
     pub(crate) fn visit_layout_bounded(
         &self,
@@ -311,6 +311,7 @@ impl KeyCodec {
         batch: &RecordBatch,
         layout: &PhysicalLayout,
         mut remaining: usize,
+        per_row: usize,
         mut visit: impl FnMut(PrimaryRow, PrimaryRow),
     ) -> Result<(), KeyError> {
         if !layout.matches(definition) {
@@ -334,6 +335,9 @@ impl KeyCodec {
         let primary = slots(layout.primary_fields())?;
         let cluster = slots(layout.cluster_fields())?;
         for row in 0..batch.num_rows() {
+            remaining = remaining
+                .checked_sub(per_row)
+                .ok_or(KeyError::ResourceExhausted { limit: remaining })?;
             let key = bound.tuple_limited(&primary, row, self.max_bytes.min(remaining / 2))?;
             remaining -= key.as_bytes().len() * 2;
             let cluster = bound.tuple_limited(&cluster, row, self.max_bytes.min(remaining / 2))?;

@@ -81,7 +81,7 @@ pub(crate) fn preflight_layout(
     admit(bytes, schema, declared, encoded_cap, decoded_cap).map(|_| ())
 }
 
-fn admit(
+pub(super) fn admit(
     bytes: &[u8],
     schema: &Schema,
     shape: PageShape,

@@ -1,14 +1,19 @@
 //! Bounded cold loading from manifest-pinned metadata references.
 use std::sync::Arc;
 
+use arrow_array::RecordBatch;
+use arrow_schema::SchemaRef;
 use bytes::Bytes;
 use futures_util::future::try_join_all;
 
 use super::{Index, Layout, Shard, Snapshot};
+use crate::checkpoint::analytics::format_error;
 use crate::common::config::ArtifactCaps;
 use crate::domain::error::EngineError;
 use crate::domain::failure::{bound, corrupt};
-use crate::object_store::{MetadataObjects, Object, ReadTarget};
+use crate::format::page;
+use crate::format::zonemap::codec;
+use crate::object_store::{MetadataObjects, ReadTarget, digest};
 use crate::resources::Retained;
 use crate::storage::analytics::{ObjectRef, references};
 
@@ -31,34 +36,89 @@ pub struct LoadRequest {
     pub retention: Retained,
 }
 
-async fn read<S: MetadataObjects>(
-    objects: &S,
-    reference: &ObjectRef,
+/// Admit transport buffers before scheduling a wave. A wide wave also needs
+/// room for the largest permitted decodes. Under pressure read one object
+/// and reserve only the bound derived from its authenticated IPC message.
+struct BatchRead<'a> {
+    object: &'a ObjectRef,
+    schema: &'a SchemaRef,
+    max_rows: usize,
+}
+
+async fn read_wave(
+    objects: &impl MetadataObjects,
+    requests: &[BatchRead<'_>],
     caps: ArtifactCaps,
-) -> Result<Object, EngineError> {
-    bound("file metadata object", reference.length(), caps.encoded)?;
-    let identity = references::identity(reference)?;
-    let object = objects
-        .read(ReadTarget::Pinned(identity.clone()), caps.encoded as usize)
-        .await?;
-    if object.identity != identity {
-        return Err(corrupt("file metadata identity"));
-    }
-    Ok(object)
+    scratch: &impl Fn(u64) -> Result<Retained, EngineError>,
+    metrics: &mut LoadMetrics,
+) -> Result<Vec<(RecordBatch, Retained)>, EngineError> {
+    let mut count = requests.len();
+    let transport =
+        loop {
+            let bytes = requests[..count].iter().try_fold(0u64, |sum, r| {
+                bound("file metadata object", r.object.length(), caps.encoded)?;
+                Ok::<_, EngineError>(sum.saturating_add(r.object.length().saturating_mul(2)))
+            })?;
+            let reservation = scratch(bytes).and_then(|transport| {
+                if count > 1 {
+                    // Check headroom before starting I/O. Each decoder charges
+                    // its observed shape below, including across concurrent opens.
+                    drop(scratch(caps.decoded.saturating_mul(count as u64))?);
+                }
+                Ok(transport)
+            });
+            match reservation {
+                Ok(lease) => break lease,
+                Err(
+                    EngineError::ReservationRejected(_) | EngineError::ResourceExhausted { .. },
+                ) if count > 1 => count = count.div_ceil(2),
+                Err(error) => return Err(error),
+            }
+        };
+    let wave = &requests[..count];
+    let batches = try_join_all(wave.iter().map(|r| async {
+        let identity = references::identity(r.object)?;
+        let object = objects
+            .read(
+                ReadTarget::Pinned(identity.clone()),
+                usize::try_from(identity.length).map_err(|_| corrupt("metadata length"))?,
+            )
+            .await?;
+        let bytes = object.bytes.as_slice();
+        if object.identity != identity
+            || bytes.len() as u64 != identity.length
+            || digest(bytes) != identity.sha256
+        {
+            return Err(corrupt("file metadata identity"));
+        }
+        let (range, decoded) =
+            codec::inspect(bytes, r.schema, caps, r.max_rows).map_err(format_error)?;
+        let retained = scratch(decoded)?;
+        let batch = page::decode_batch(Bytes::copy_from_slice(&bytes[range]), r.schema.clone())
+            .map_err(format_error)?;
+        Ok((batch, retained))
+    }))
+    .await?;
+    drop(transport);
+    metrics.gets += count;
+    metrics.bytes += wave.iter().map(|r| r.object.length()).sum::<u64>();
+    metrics.waves += 1;
+    Ok(batches)
 }
 
 pub async fn load<S: MetadataObjects>(
     objects: &S,
     request: LoadRequest,
 ) -> Result<(Arc<Snapshot>, LoadMetrics), EngineError> {
-    let retention = request.retention.clone();
-    load_charged(
-        objects,
-        request,
-        |_| Ok(retention.clone()),
-        |_| Ok(retention.clone()),
-    )
-    .await
+    let ledger = Arc::new(crate::resources::Ledger::default());
+    let budget = request.budget;
+    let scratch = |bytes| {
+        let claim = crate::resources::Claim::global("file metadata workspace", bytes, budget);
+        ledger
+            .reserve(&mut ledger.lock(), vec![claim], "file metadata load")
+            .map(Retained::new)
+    };
+    load_charged(objects, request, scratch, scratch).await
 }
 
 pub(crate) async fn load_charged<S: MetadataObjects>(
@@ -68,43 +128,48 @@ pub(crate) async fn load_charged<S: MetadataObjects>(
     scratch: impl Fn(u64) -> Result<Retained, EngineError>,
 ) -> Result<(Arc<Snapshot>, LoadMetrics), EngineError> {
     let mut metrics = LoadMetrics::default();
-    let initial_caps = ArtifactCaps {
-        encoded: request.caps.encoded.min(request.budget / 2),
-        decoded: request.caps.decoded.min(request.budget / 2),
+    let roots_to_read = [
+        BatchRead {
+            object: &request.index,
+            schema: &request.layout.index,
+            max_rows: 65536,
+        },
+        BatchRead {
+            object: &request.deletions,
+            schema: &request.layout.deletions,
+            max_rows: 1 << 24,
+        },
+    ];
+    let mut batches = read_wave(
+        objects,
+        &roots_to_read,
+        request.caps,
+        &scratch,
+        &mut metrics,
+    )
+    .await?
+    .into_iter();
+    let (batch, _index_workspace) = batches
+        .next()
+        .ok_or_else(|| corrupt("missing zonemap index"))?;
+    let index = Index::from_batch(&batch).map_err(format_error)?;
+    drop(batch);
+    let (batch, deletion_workspace) = match batches.next() {
+        Some(deletions) => deletions,
+        None => read_wave(
+            objects,
+            &roots_to_read[1..],
+            request.caps,
+            &scratch,
+            &mut metrics,
+        )
+        .await?
+        .pop()
+        .ok_or_else(|| corrupt("missing deletion directory"))?,
     };
-    // Each read can hold a transport body, an IPC copy, and decoded arrays.
-    let workspace = |object: &ObjectRef, caps: ArtifactCaps| {
-        object
-            .length()
-            .saturating_mul(2)
-            .saturating_add(caps.decoded)
-    };
-    let _index_workspace = scratch(workspace(&request.index, initial_caps))?;
-    let deletion_workspace = scratch(workspace(&request.deletions, initial_caps))?;
-    let (index_bytes, deletion_bytes) = tokio::try_join!(
-        read(objects, &request.index, initial_caps),
-        read(objects, &request.deletions, initial_caps)
-    )?;
-    metrics.gets += 2;
-    metrics.bytes += index_bytes.identity.length + deletion_bytes.identity.length;
-    metrics.waves += 1;
+    let roots = super::deletions_from_batch(&batch, &request.layout).map_err(format_error)?;
+    drop(batch);
     metrics.dependency_layers += 1;
-    let index = Index::decode(
-        Bytes::copy_from_slice(index_bytes.bytes.as_slice()),
-        &request.index,
-        &request.layout,
-        initial_caps,
-        65536,
-    )
-    .map_err(crate::checkpoint::analytics::format_error)?;
-    let roots = super::read_deletions(
-        Bytes::copy_from_slice(deletion_bytes.bytes.as_slice()),
-        &request.deletions,
-        &request.layout,
-        initial_caps,
-        1 << 24,
-    )
-    .map_err(crate::checkpoint::analytics::format_error)?;
     let mut memory = roots
         .iter()
         .map(|root| {
@@ -120,45 +185,29 @@ pub(crate) async fn load_charged<S: MetadataObjects>(
         .sum::<u64>();
     bound("file metadata memory", memory, request.budget)?;
     let root_charge = charge(memory)?;
-    drop((index_bytes, deletion_bytes, deletion_workspace));
+    drop(deletion_workspace);
     let mut shards = Vec::new();
     if !index.entries().is_empty() {
         metrics.dependency_layers += 1;
     }
-    for wave in index.entries().chunks(4) {
-        let wave_caps = ArtifactCaps {
-            encoded: request
-                .caps
-                .encoded
-                .min(request.budget.saturating_sub(memory) / wave.len() as u64),
-            decoded: request
-                .caps
-                .decoded
-                .min(request.budget.saturating_sub(memory) / wave.len() as u64),
-        };
-        let _wave_workspace = scratch(wave.iter().fold(0u64, |bytes, entry| {
-            bytes.saturating_add(workspace(&entry.object, wave_caps))
-        }))?;
-        let loaded = try_join_all(wave.iter().map(|entry| async {
-            let object = read(objects, &entry.object, wave_caps).await?;
-            Shard::decode(
-                Bytes::copy_from_slice(object.bytes.as_slice()),
-                &entry.object,
-                &request.layout,
-                wave_caps,
-                65536,
-            )
-            .map_err(crate::checkpoint::analytics::format_error)
-        }))
-        .await?;
-        metrics.waves += 1;
-        metrics.gets += loaded.len();
-        metrics.bytes += wave.iter().map(|entry| entry.object.length()).sum::<u64>();
-        for shard in loaded {
-            memory += shard.memory_bytes() as u64;
+    while shards.len() < index.entries().len() {
+        let reads = index.entries()[shards.len()..]
+            .iter()
+            .take(4)
+            .map(|entry| BatchRead {
+                object: &entry.object,
+                schema: &request.layout.shard,
+                max_rows: 65536,
+            })
+            .collect::<Vec<_>>();
+        for (batch, _workspace) in
+            read_wave(objects, &reads, request.caps, &scratch, &mut metrics).await?
+        {
+            let shard = Shard::from_batch(batch, &request.layout).map_err(format_error)?;
+            let bytes = shard.memory_bytes() as u64;
+            memory = memory.saturating_add(bytes);
             bound("file metadata memory", memory, request.budget)?;
-            let retained = charge(shard.memory_bytes() as u64)?;
-            shards.push(Arc::new(shard.retain(retained)));
+            shards.push(Arc::new(shard.retain(charge(bytes)?)));
         }
     }
     let directory = index.assemble(shards).map_err(corrupt)?;

@@ -11,6 +11,9 @@ use crate::domain::error::EngineError;
 use crate::resources::Retained;
 use crate::storage::analytics::FileState;
 
+/// Fixed per-row workspace for compaction key conversion and merge records.
+pub(crate) const HEAD_ROW_BYTES: u64 = 256;
+
 pub struct CompactionRequest {
     pub snapshot: Arc<DirectorySnapshot>,
     pub file: FileState,

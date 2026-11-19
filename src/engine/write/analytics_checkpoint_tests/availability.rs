@@ -430,3 +430,133 @@ async fn default_open_replays_a_decided_delete_and_preserves_its_result() {
         db.close().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn compaction_splits_heads_and_preserves_all_live_keys() {
+    use crate::api::{Reader, RecordCursor};
+
+    // 1,800 rows fit a single physical split but exceed one merge head.
+    // 2,048 rows also exercise a Vortex split boundary.
+    for total in [1800, 2048] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = configured(&dir);
+        config.compaction.deleted_percent = 1;
+        config.write.maintenance_bytes += config.compaction.memory_bytes;
+        let store = Arc::new(Memory::default());
+        let db = Database::initialize(store, config, "db".into())
+            .await
+            .unwrap();
+        let writer = create(&db, "events").await;
+        for ids in [
+            (0..total).collect::<Vec<i64>>(),
+            (total - 32..total).collect(),
+        ] {
+            for chunk in ids.chunks(1024) {
+                let put = writer.put(batch(chunk.to_vec())).await.unwrap();
+                writer.await_queryable(put.revision()).await.unwrap();
+            }
+            writer.request_checkpoint().unwrap().wait().await.unwrap();
+            writer.publish_checkpoint().unwrap().wait().await.unwrap();
+            writer.discard_local_checkpoint().await.unwrap();
+        }
+        writer.set_compaction_enabled(true).unwrap();
+        let ready = writer.request_compaction().unwrap().wait().await.unwrap();
+        assert_eq!(ready.compaction.as_ref().unwrap().removed_dead_rows, 32);
+        writer.publish_checkpoint().unwrap().wait().await.unwrap();
+        let mut cursor = writer
+            .query(crate::query::QueryRequest::new(
+                "SELECT id FROM events ORDER BY id",
+            ))
+            .await
+            .unwrap();
+        let mut ids = Vec::<i64>::new();
+        while let Some(batch) = cursor.next().await.unwrap() {
+            ids.extend_from_slice(
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow_array::Int64Array>()
+                    .unwrap()
+                    .values(),
+            );
+        }
+        drop(cursor);
+        assert_eq!(ids, (0..total).collect::<Vec<_>>());
+        db.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cold_open_with_64_mib_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = configured(&dir);
+    config.write.index_retained_bytes = 64 << 20;
+    config.write.index_handoff_bytes = (64 << 20) + (64 << 10);
+    config.validate().unwrap();
+    let store = Arc::new(Memory::default());
+    let db = Database::initialize(store.clone(), config.clone(), "db".into())
+        .await
+        .unwrap();
+    let writer = create(&db, "events").await;
+    let put = writer.put(batch(vec![1, 2])).await.unwrap();
+    writer.await_queryable(put.revision()).await.unwrap();
+    writer.request_checkpoint().unwrap().wait().await.unwrap();
+    writer.publish_checkpoint().unwrap().wait().await.unwrap();
+    db.close().await.unwrap();
+    let id = writer.identity().clone();
+    drop((writer, db));
+    store.reads.lock().unwrap().clear();
+    let reopened = Database::open(store.clone(), config, "db".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened
+            .writer(&id)
+            .unwrap()
+            .progress()
+            .unwrap()
+            .checkpoint(),
+        put.revision()
+    );
+    assert_eq!(
+        store
+            .reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| k.as_str().contains("/zonemap-shard"))
+            .count(),
+        1
+    );
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn exact_batch_reads_shared_selection_page_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = configured(&dir);
+    let store = Arc::new(Memory::default());
+    let db = Database::initialize(store.clone(), config, "db".into())
+        .await
+        .unwrap();
+    let writer = create(&db, "events").await;
+    for ids in [(0..64).collect::<Vec<_>>(), vec![63]] {
+        let put = writer.put(batch(ids)).await.unwrap();
+        writer.await_queryable(put.revision()).await.unwrap();
+        writer.request_checkpoint().unwrap().wait().await.unwrap();
+        writer.publish_checkpoint().unwrap().wait().await.unwrap();
+        writer.discard_local_checkpoint().await.unwrap();
+    }
+    store.reads.lock().unwrap().clear();
+    let put = writer.put(batch((0..32).collect())).await.unwrap();
+    writer.await_queryable(put.revision()).await.unwrap();
+    let reads = store
+        .reads
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|k| k.as_str().contains("/selection-"))
+        .count();
+    assert_eq!(reads, 1);
+    db.close().await.unwrap();
+}

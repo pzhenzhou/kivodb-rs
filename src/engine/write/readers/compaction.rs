@@ -224,7 +224,8 @@ impl<S: MetadataObjects> CompactionSource for Reader<S> {
                 .scan()
                 .map_err(scan_error)?
                 .with_split_by(SplitBy::LayoutSubSplitting {
-                    max_rows: (r.output_bytes / 32).clamp(1, SELECTION_PAGE_ROWS as u64),
+                    max_rows: (r.output_bytes / crate::checkpoint::compaction::HEAD_ROW_BYTES)
+                        .clamp(1, SELECTION_PAGE_ROWS as u64),
                 })
                 .with_concurrency(1)
                 .into_array_stream()

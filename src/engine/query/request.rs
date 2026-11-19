@@ -1,4 +1,6 @@
 //! One query request and its effective bounds (HLD V1, V2, K8).
+mod parameters;
+
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 
@@ -32,6 +34,11 @@ pub struct QueryRequest {
 }
 
 impl QueryRequest {
+    pub(super) fn own_parameters(&mut self, limit: usize) -> Result<(), EngineError> {
+        self.params = parameters::owned(&self.params, limit)?;
+        Ok(())
+    }
+
     /// A real-time query with the configured bounds.
     pub fn new(sql: impl Into<String>) -> Self {
         Self {
@@ -215,6 +222,21 @@ mod tests {
             ..Default::default()
         };
         validate_input(&r, &config).unwrap();
+        let mut copied = r.clone();
+        copied.own_parameters(bytes).unwrap();
+        let nested = copied.params[1]
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        assert_eq!(copied.params[0].to_data(), r.params[0].to_data());
+        assert_eq!(
+            nested.column(0).to_data().buffers()[0].data_ptr(),
+            copied.params[0].to_data().buffers()[0].data_ptr()
+        );
+        assert_ne!(
+            copied.params[0].to_data().buffers()[0].data_ptr(),
+            r.params[0].to_data().buffers()[0].data_ptr()
+        );
         config.max_parameter_bytes -= 1;
         assert!(matches!(
             validate_input(&r, &config),

@@ -14,6 +14,7 @@ mod operations;
 mod view;
 pub use node::{Branch, Contents, Link, LocalRef, Node};
 pub use operations::{BuildError, Candidate, Expectation, Mismatch, Mutation, PageSet, Tree};
+pub(crate) use view::check_page_interval;
 use view::{View, view};
 #[cfg(test)]
 mod tests;

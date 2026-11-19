@@ -1,6 +1,7 @@
 //! Single-batch IPC files. Check the trusted schema and allocation bound before
 //! Arrow constructs arrays. Decoded arrays retain the authenticated input.
 use std::io::Cursor;
+use std::ops::Range;
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
@@ -62,6 +63,17 @@ pub(crate) fn decode_authenticated(
     caps: ArtifactCaps,
     max_rows: usize,
 ) -> Result<RecordBatch, FormatError> {
+    let (range, _) = inspect(&bytes, &schema, caps, max_rows)?;
+    page::decode_batch(bytes.slice(range), schema)
+}
+
+/// Validate the IPC layout and compute the allocation bound before Arrow decodes it.
+pub(crate) fn inspect(
+    bytes: &[u8],
+    schema: &arrow_schema::Schema,
+    caps: ArtifactCaps,
+    max_rows: usize,
+) -> Result<(Range<usize>, u64), FormatError> {
     if bytes.len() as u64 > caps.encoded {
         return Err(FormatError::ResourceExhausted("zonemap encoded bytes"));
     }
@@ -86,7 +98,7 @@ pub(crate) fn decode_authenticated(
     {
         return Err(bad());
     }
-    ipc_schema::check_schema(footer.schema().ok_or_else(bad)?, &schema).map_err(|_| bad())?;
+    ipc_schema::check_schema(footer.schema().ok_or_else(bad)?, schema).map_err(|_| bad())?;
     let blocks = footer.recordBatches().ok_or_else(bad)?;
     if blocks.len() != 1 {
         return Err(bad());
@@ -103,19 +115,10 @@ pub(crate) fn decode_authenticated(
         return Err(bad());
     }
     let message = &bytes[start..end];
-    let shape = preflight::observe_shape(message, &schema)?;
+    let shape = preflight::observe_shape(message, schema)?;
     if shape.rows > max_rows as u64 {
         return Err(FormatError::ResourceExhausted("zonemap rows"));
     }
-    preflight::authenticated_page(
-        message,
-        &schema,
-        PageExpectation {
-            rows: shape.rows,
-            decoded_bytes: caps.decoded,
-        },
-        caps.encoded,
-        caps.decoded,
-    )?;
-    page::decode_batch(bytes.slice(start..end), schema)
+    let bound = preflight::admit(message, schema, shape, caps.encoded, caps.decoded)?;
+    Ok((start..end, bound.decoded))
 }

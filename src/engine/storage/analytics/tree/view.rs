@@ -93,9 +93,31 @@ pub(super) fn view<'a>(
     if actual != level {
         return Err(FormatError::Corruption("child level").into());
     }
-    match &view {
+    check_interval(&view, lower, upper)?;
+    Ok(view)
+}
+
+pub(crate) fn check_page_interval(
+    page: &VerifiedPage,
+    lower: Option<&[u8]>,
+    upper: Option<&[u8]>,
+) -> Result<(), FormatError> {
+    let view = if page.binding().level == 0 {
+        View::RemoteLeaf(page)
+    } else {
+        View::Internal(Children::Remote(page))
+    };
+    check_interval(&view, lower, upper)
+}
+
+fn check_interval(
+    view: &View<'_>,
+    lower: Option<&[u8]>,
+    upper: Option<&[u8]>,
+) -> Result<(), FormatError> {
+    match view {
         View::Leaf(_) | View::RemoteLeaf(_) => {
-            let (first, last) = match &view {
+            let (first, last) = match view {
                 View::Leaf(v) => (
                     v.first().map(|e| e.key.as_slice()),
                     v.last().map(|e| e.key.as_slice()),
@@ -106,7 +128,7 @@ pub(super) fn view<'a>(
             if first.is_some_and(|k| lower.is_some_and(|lo| k < lo))
                 || last.is_some_and(|k| upper.is_some_and(|hi| k >= hi))
             {
-                return Err(FormatError::Corruption("leaf interval").into());
+                return Err(FormatError::Corruption("leaf interval"));
             }
         }
         View::Internal(c) => {
@@ -120,11 +142,11 @@ pub(super) fn view<'a>(
                 || c.lower(0) != lower
                 || (count > 1 && (outside(1) || outside(count - 1)))
             {
-                return Err(FormatError::Corruption("internal interval").into());
+                return Err(FormatError::Corruption("internal interval"));
             }
         }
     }
-    Ok(view)
+    Ok(())
 }
 /// An owned copy of a node for the builder, which rewrites it.
 pub(super) fn load(

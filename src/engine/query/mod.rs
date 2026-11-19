@@ -160,7 +160,7 @@ impl QueryService {
         self: &Arc<Self>,
         table: Arc<TableDef>,
         metrics: Arc<QueryMetrics>,
-        request: QueryRequest,
+        mut request: QueryRequest,
         mut drop_started: watch::Receiver<String>,
         capture: impl FnMut(Visibility) -> Result<QuerySnapshot, EngineError> + Send + 'static,
     ) -> Result<QueryCursor, EngineError> {
@@ -173,6 +173,7 @@ impl QueryService {
                 resource: "query admission queue",
             }
         })?;
+        request.own_parameters(self.config.query.max_parameter_bytes)?;
         let id = self.registry.next_id();
         let registration = self.registry.register(
             id,

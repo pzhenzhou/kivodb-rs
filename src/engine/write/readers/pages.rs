@@ -102,12 +102,19 @@ impl<S: MetadataObjects> Reader<S> {
         lease: &Retained,
     ) -> Result<Option<LeafValue>, EngineError> {
         let mut expected_level = None;
+        let (mut lower, mut upper) = (None, None);
         while let Some(reference) = root {
             let page = self.page(kind, reference, deadline, lease.clone()).await?;
             let level = page.binding().level;
             if expected_level.is_some_and(|n| n != level) {
                 return Err(corrupt("directory child level"));
             }
+            crate::storage::analytics::tree::check_page_interval(
+                &page,
+                lower.as_deref(),
+                upper.as_deref(),
+            )
+            .map_err(format_error)?;
             let page = page.page().map_err(format_error)?;
             match page.entries() {
                 Entries::Leaf(rows) => {
@@ -125,16 +132,15 @@ impl<S: MetadataObjects> Reader<S> {
                     let i = children.partition_point(|child| {
                         child.lower.as_deref().is_none_or(|lower| lower <= key)
                     });
-                    root = Some(
-                        children
-                            .get(
-                                i.checked_sub(1)
-                                    .ok_or_else(|| corrupt("directory lower bound"))?,
-                            )
-                            .ok_or_else(|| corrupt("directory child"))?
-                            .page
-                            .clone(),
-                    );
+                    let index = i
+                        .checked_sub(1)
+                        .ok_or_else(|| corrupt("directory lower bound"))?;
+                    let child = &children[index];
+                    lower = child.lower.clone();
+                    if let Some(next) = children.get(i) {
+                        upper = next.lower.clone();
+                    }
+                    root = Some(child.page.clone());
                 }
             }
         }
@@ -169,3 +175,6 @@ impl<S: MetadataObjects> PageSource for Reader<S> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

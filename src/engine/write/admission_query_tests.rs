@@ -794,8 +794,28 @@ async fn planning_queue_bounds_and_abandoned_future() {
     let second = start();
     entered.remove(0).await.unwrap();
     let waiting = start();
-    let fourth = start();
+    // The fourth query waits for planning with an eight-byte Arrow view
+    // into a 16 MiB external owner. The queue may only pin its owned copy.
+    let backing = Arc::new(vec![7u8; 16 << 20]);
+    struct Owner(Arc<Vec<u8>>);
+    impl AsRef<[u8]> for Owner {
+        fn as_ref(&self) -> &[u8] {
+            self.0.as_slice()
+        }
+    }
+    let bytes = bytes::Bytes::from_owner(Owner(backing.clone())).slice(..8);
+    let mut request = super::indexed("SELECT $1");
+    request.params.push(Arc::new(arrow_array::BinaryArray::new(
+        arrow_buffer::OffsetBuffer::new(vec![0i32, 8].into()),
+        bytes.into(),
+        None,
+    )));
+    let fourth = tokio::spawn({
+        let table = table.clone();
+        async move { table.query(request).await }
+    });
     tests::until(|| db.queries().unwrap().len() == 4).await;
+    assert_eq!(Arc::strong_count(&backing), 1);
     assert!(matches!(
         table.query(super::indexed("SELECT 1")).await,
         Err(EngineError::ResourceExhausted {
@@ -817,7 +837,19 @@ async fn planning_queue_bounds_and_abandoned_future() {
         "active planner retains its slot"
     );
     release.remove(0).send(()).unwrap();
-    drop(fourth.await.unwrap().unwrap());
+    let mut cursor = fourth.await.unwrap().unwrap();
+    let result = cursor.next().await.unwrap().unwrap();
+    assert_eq!(
+        result
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::BinaryArray>()
+            .unwrap()
+            .value(0),
+        &[7; 8]
+    );
+    assert!(cursor.next().await.unwrap().is_none());
+    drop(cursor);
     release.remove(0).send(()).unwrap();
     drop(second.await.unwrap().unwrap());
     tests::until(|| db.queries().unwrap().is_empty()).await;
