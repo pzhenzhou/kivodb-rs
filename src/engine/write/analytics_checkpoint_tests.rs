@@ -173,7 +173,40 @@ async fn default_database_checkpoint_restart() {
     writer.request_checkpoint().unwrap().wait().await.unwrap();
     writer.publish_checkpoint().unwrap().wait().await.unwrap();
     db.close().await.unwrap();
-    let reopened = Database::open(store, config, "db".into()).await.unwrap();
+    store.reads.lock().unwrap().clear();
+    store.ranges.lock().unwrap().requests.clear();
+    let reopened = Database::open(store.clone(), config, "db".into())
+        .await
+        .unwrap();
+    let data = |key: &ObjectKey| {
+        key.as_str()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .starts_with("data-")
+    };
+    assert!(!store.reads.lock().unwrap().iter().any(data));
+    assert!(
+        !store
+            .ranges
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|r| data(&r.key))
+    );
+    let reads = store.reads.lock().unwrap().clone();
+    let shards: Vec<_> = reads
+        .iter()
+        .filter(|k| k.as_str().contains("/zonemap-shard"))
+        .collect();
+    assert_eq!(
+        shards.len(),
+        shards
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    );
     let writer = reopened.writer(&created.identity).unwrap();
     assert_eq!(writer.progress().unwrap().checkpoint(), put.revision());
     let next = writer.put(batch(vec![2, 3])).await.unwrap();

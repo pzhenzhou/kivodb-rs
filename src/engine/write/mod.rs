@@ -8,6 +8,7 @@ pub use compaction::{PauseReason as CompactionPauseReason, Sample as CompactionS
 mod garbage;
 pub(crate) mod readers;
 pub mod recovery;
+mod recovery_coverage;
 pub use backlog::BacklogSample;
 mod maintenance;
 mod retry;

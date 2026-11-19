@@ -10,7 +10,7 @@ use tokio::sync::Semaphore;
 use tokio::task;
 use tokio::time::Instant;
 
-use super::publication::Remote;
+use super::publication::RemoteBounds;
 use super::{ReadView, Table, WriteService, WriteTable};
 use crate::checkpoint;
 use crate::common::config::ArtifactCaps;
@@ -127,8 +127,9 @@ pub(super) async fn install_local(table: &Arc<Table>, view: &ReadView) -> Result
     .map_err(checkpoint::worker_error)?
 }
 
-struct RemoteSource {
-    remote: Arc<Remote>,
+struct RemoteSource<'a, S> {
+    objects: &'a S,
+    bounds: RemoteBounds,
     deadline: Instant,
     limit: usize,
     lease: Arc<Lease>,
@@ -143,16 +144,16 @@ impl AsRef<[u8]> for RecoveryBytes {
         self.bytes.as_slice()
     }
 }
-impl recover::Source for RemoteSource {
+impl<S: crate::catalog::MetadataObjects> recover::Source for RemoteSource<'_, S> {
     fn read(&self, object: Arc<ObjectRef>) -> BoxFuture<'_, Result<Bytes, EngineError>> {
         Box::pin(async move {
             let identity = references::identity(&object)?;
             checkpoint::bound("PK recovery object", identity.length, self.limit as u64)?;
             let value = control::read(
-                self.remote.as_ref(),
+                self.objects,
                 ReadTarget::Pinned(identity.clone()),
                 self.limit,
-                &self.remote.bounds.control,
+                &self.bounds.control,
                 self.deadline,
             )
             .await?;
@@ -182,7 +183,8 @@ impl recover::Source for RemoteSource {
 
 pub(super) async fn recover(
     table: &Arc<Table>,
-    remote: Arc<Remote>,
+    objects: &impl crate::catalog::MetadataObjects,
+    bounds: RemoteBounds,
     value: &serde_json::Value,
     generation: u64,
     checkpoint: u64,
@@ -204,7 +206,8 @@ pub(super) async fn recover(
         "PK recovery",
     )?);
     let source = RemoteSource {
-        remote,
+        objects,
+        bounds,
         deadline,
         limit: object_bytes as usize,
         lease,

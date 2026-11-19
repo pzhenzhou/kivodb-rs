@@ -99,3 +99,73 @@ impl<S: MetadataObjects> Reader<S> {
     }
 }
 pub(crate) use roots::Recovery;
+
+use crate::index::base::{PkRequest, PkResults, PkSnapshot};
+use crate::runtime::RuntimeObjects;
+use crate::storage::analytics::file_write::DataObjects;
+use crate::write::WriteTable;
+use crate::write::recovery::RecoverySource;
+
+// The initial history has no persisted PK entries. After the first checkpoint
+// Binding dispatches to the pinned exact directory.
+struct InitialPrimary;
+impl PkSnapshot for InitialPrimary {
+    fn lookup_batch(&self, r: PkRequest) -> BoxFuture<'_, Result<PkResults, EngineError>> {
+        Box::pin(async move {
+            if r.snapshot.checkpoint != 0 || r.snapshot.files.is_some() {
+                return Err(corrupt("missing exact directory"));
+            }
+            Ok(r.keys.into_iter().map(|key| (key, None)).collect())
+        })
+    }
+}
+
+impl WriteTable {
+    pub(crate) fn install_readers<S: DataObjects>(
+        &self,
+        objects: &RuntimeObjects<S>,
+    ) -> Result<Arc<dyn RecoverySource>, EngineError> {
+        let format = self
+            .inner
+            .history_format
+            .clone()
+            .ok_or_else(|| corrupt("missing analytics format"))?;
+        let reader = |objects: Arc<S>| {
+            Arc::new(Reader {
+                objects,
+                schema: self.inner.definition.clone(),
+                format: format.clone(),
+            })
+        };
+        let checkpoint = reader(objects.checkpoint.clone());
+        let index = reader(objects.index.clone());
+        let write = reader(objects.write.clone());
+        self.bind_analytics_checkpoint(
+            objects,
+            checkpoint.clone(),
+            checkpoint,
+            index,
+            Arc::new(InitialPrimary),
+            write.clone(),
+        )?;
+        let maintenance = reader(objects.maintenance.clone());
+        let work = super::compaction::work(&self.inner)?;
+        work.lock().map_err(|_| super::failed())?.readers =
+            Some(crate::checkpoint::compaction::Readers {
+                files: maintenance.clone(),
+                rows: maintenance,
+            });
+        let primary = self
+            .inner
+            .pk_source
+            .lock()
+            .map_err(|_| super::failed())?
+            .clone();
+        Ok(Arc::new(Recovery {
+            reader: write,
+            primary,
+            ledger: self.inner.service.resources.clone(),
+            limits: self.inner.service.config.write.clone(),
+        }))
+    }
+}

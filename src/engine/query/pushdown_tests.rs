@@ -599,9 +599,10 @@ impl Fixture {
         config.write.index_handoff_bytes = (64 << 30) + (64 << 10);
         config.write.index_handoff_pool_bytes = 256 << 30;
         let objects = Arc::new(Memory::default());
-        let db = Database::initialize(objects.clone(), config.clone(), "pushdown".into())
-            .await
-            .unwrap();
+        let db =
+            Database::initialize_metadata_only(objects.clone(), config.clone(), "pushdown".into())
+                .await
+                .unwrap();
         let spec = serde_json::from_value(serde_json::json!({
             "name":"scan_model", "columns":{"id":{"type":"uint64"},"v":{"type":"int64"}},
             "keys":{"pk":["id"],"scalar":["v"]}, "primary_key":"pk",

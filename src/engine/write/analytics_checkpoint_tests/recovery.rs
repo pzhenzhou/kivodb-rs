@@ -233,7 +233,7 @@ async fn analytics_recovery_database_startup_uses_injected_roots_and_retained_wa
     table.await_queryable(tail.revision()).await.unwrap();
     db.close().await.unwrap();
     assert!(matches!(
-        Database::open(memory.clone(), c.clone(), "recovery".into()).await,
+        Database::open_metadata_only(memory.clone(), c.clone(), "recovery".into()).await,
         Err(CatalogError::Unsupported(_))
     ));
     reader.reads.lock().unwrap().clear();

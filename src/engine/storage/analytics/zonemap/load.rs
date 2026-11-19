@@ -51,6 +51,15 @@ pub async fn load<S: MetadataObjects>(
     objects: &S,
     request: LoadRequest,
 ) -> Result<(Arc<Snapshot>, LoadMetrics), EngineError> {
+    let retention = request.retention.clone();
+    load_charged(objects, request, move |_| Ok(retention.clone())).await
+}
+
+pub(crate) async fn load_charged<S: MetadataObjects>(
+    objects: &S,
+    request: LoadRequest,
+    charge: impl Fn(u64) -> Result<Retained, EngineError>,
+) -> Result<(Arc<Snapshot>, LoadMetrics), EngineError> {
     let mut metrics = LoadMetrics::default();
     let initial_caps = ArtifactCaps {
         encoded: request.caps.encoded.min(request.budget / 2),
@@ -71,7 +80,7 @@ pub async fn load<S: MetadataObjects>(
         initial_caps,
         65536,
     )
-    .map_err(corrupt)?;
+    .map_err(crate::checkpoint::analytics::format_error)?;
     let roots = super::read_deletions(
         Bytes::copy_from_slice(deletion_bytes.bytes.as_slice()),
         &request.deletions,
@@ -79,7 +88,7 @@ pub async fn load<S: MetadataObjects>(
         initial_caps,
         1 << 24,
     )
-    .map_err(corrupt)?;
+    .map_err(crate::checkpoint::analytics::format_error)?;
     let mut memory = roots
         .iter()
         .map(|root| {
@@ -94,6 +103,7 @@ pub async fn load<S: MetadataObjects>(
         })
         .sum::<u64>();
     bound("file metadata memory", memory, request.budget)?;
+    let root_charge = charge(memory)?;
     let mut shards = Vec::new();
     if !index.entries().is_empty() {
         metrics.dependency_layers += 1;
@@ -118,7 +128,7 @@ pub async fn load<S: MetadataObjects>(
                 wave_caps,
                 65536,
             )
-            .map_err(corrupt)
+            .map_err(crate::checkpoint::analytics::format_error)
         }))
         .await?;
         metrics.waves += 1;
@@ -127,7 +137,8 @@ pub async fn load<S: MetadataObjects>(
         for shard in loaded {
             memory += shard.memory_bytes() as u64;
             bound("file metadata memory", memory, request.budget)?;
-            shards.push(Arc::new(shard.retain(request.retention.clone())));
+            let retained = charge(shard.memory_bytes() as u64)?;
+            shards.push(Arc::new(shard.retain(retained)));
         }
     }
     let directory = index.assemble(shards).map_err(corrupt)?;
@@ -136,6 +147,7 @@ pub async fn load<S: MetadataObjects>(
         memory + directory.lookup_bytes() as u64,
         request.budget,
     )?;
+    let lookup_charge = charge(directory.lookup_bytes() as u64)?;
     let snapshot = Arc::new(Snapshot {
         index: request.index,
         deletions: request.deletions,
@@ -145,8 +157,26 @@ pub async fn load<S: MetadataObjects>(
             .into_iter()
             .map(|root| (root.domain().2.to_owned(), root))
             .collect(),
-        retention: request.retention,
+        retention: Retained::new((root_charge, lookup_charge, request.retention)),
     });
-    snapshot.files().map_err(corrupt)?;
+    if snapshot.directory.len() != snapshot.roots.len() {
+        return Err(corrupt("file and deletion directory count"));
+    }
+    for stored in &snapshot.directory.shards {
+        for row in 0..stored.shard.len() {
+            let file = stored
+                .shard
+                .entry(&snapshot.layout, row, usize::MAX)
+                .map_err(corrupt)?
+                .file;
+            let root = snapshot
+                .roots
+                .get(file.file_id())
+                .ok_or_else(|| corrupt("missing file deletion root"))?;
+            if root.domain().3 != file.row_count() {
+                return Err(corrupt("file deletion row count"));
+            }
+        }
+    }
     Ok((snapshot, metrics))
 }

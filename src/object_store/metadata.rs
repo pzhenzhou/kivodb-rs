@@ -10,6 +10,11 @@ use super::{
 };
 
 pub trait MetadataObjects: Send + Sync + 'static {
+    /// True when read_range enforces the requested immutable version and byte range.
+    fn supports_pinned_range(&self) -> bool {
+        false
+    }
+
     /// Create a client for another executor, preserving the shared limits and
     /// Close domain. Adapters with connection pools must return a fresh pool.
     /// Adapters without a transport can share their existing instance.
@@ -43,6 +48,10 @@ pub trait MetadataObjects: Send + Sync + 'static {
     fn close(&self) -> impl Future<Output = ()> + Send;
 }
 impl MetadataObjects for S3Store {
+    fn supports_pinned_range(&self) -> bool {
+        true
+    }
+
     fn sibling(self: &Arc<Self>) -> Result<Arc<Self>, ObjectError> {
         S3Store::sibling(self).map(Arc::new)
     }

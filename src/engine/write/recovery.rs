@@ -200,7 +200,8 @@ impl WriteTable {
         snapshot.exact = Some(Arc::new(
             super::exact::recover(
                 &self.inner,
-                remote.clone(),
+                objects,
+                remote.bounds,
                 &value["pk"],
                 head.current.generation,
                 head.current.checkpoint,
@@ -208,7 +209,8 @@ impl WriteTable {
             )
             .await?,
         ));
-        snapshot.validate_pk_coverage()?;
+        super::recovery_coverage::verify(&self.inner, &snapshot, objects, remote.bounds, deadline)
+            .await?;
         // Keep both source-owned decoded pages and the consumer's reservation.
         let pin = self
             .inner
@@ -248,16 +250,23 @@ impl WriteTable {
         view.tail = runs.pin(self.identity().clone(), c, c)?;
         view.directories = Some(snapshot);
         view.epoch += 1;
-        *self
-            .inner
-            .pk_source
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = roots.primary;
-        *self
+        // Explicit recovery supplies the lookup readers. Automatic composition
+        // installed these same handles when it prepared the private table.
+        let mut primary = self.inner.pk_source.lock().map_err(|_| super::failed())?;
+        if !Arc::ptr_eq(&primary, &roots.primary) {
+            *primary = roots.primary;
+        }
+        let mut operations = self
             .inner
             .operation_source
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(roots.operations);
+            .map_err(|_| super::failed())?;
+        if !operations
+            .as_ref()
+            .is_some_and(|source| Arc::ptr_eq(source, &roots.operations))
+        {
+            *operations = Some(roots.operations);
+        }
         p.runs = runs;
         let old = std::mem::replace(&mut p.index.view, Arc::new(view));
         drop(p);

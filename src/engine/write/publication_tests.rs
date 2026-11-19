@@ -108,6 +108,10 @@ impl Memory {
     }
 }
 impl MetadataObjects for Memory {
+    fn supports_pinned_range(&self) -> bool {
+        true
+    }
+
     async fn read_range(
         &self,
         pin: &ObjectIdentity,

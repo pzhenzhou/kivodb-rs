@@ -11,13 +11,32 @@ use crate::catalog::{ActivationProof, CatalogError, MetadataObjects, RejectedDdl
 use crate::common::config::KivoConfig;
 use crate::common::identity::LogIdentity;
 use crate::common::schema::TableDef;
+use crate::domain::error::EngineError;
 use crate::query::QueryObjects;
 use crate::runtime::{Executors, RuntimeObjects};
 use crate::storage::analytics::read::ObjectRangeSource;
 use crate::wal::{
     RecoveryBaseline, RecoveryReader, RevisionToken, SchemaDefinition, WalStorage, WalStore,
 };
+use crate::write::recovery::RecoverySource;
 use crate::write::{RemoteBounds, WriteService, WriteTable};
+
+pub(crate) enum Readers<O: MetadataObjects> {
+    Explicit(Arc<dyn RecoverySource>),
+    Automatic(fn(&WriteTable, &RuntimeObjects<O>) -> Result<Arc<dyn RecoverySource>, EngineError>),
+}
+impl<O: MetadataObjects> Readers<O> {
+    fn prepare(
+        &self,
+        table: &WriteTable,
+        objects: &RuntimeObjects<O>,
+    ) -> Result<Arc<dyn RecoverySource>, CatalogError> {
+        match self {
+            Self::Explicit(source) => Ok(source.clone()),
+            Self::Automatic(install) => install(table, objects).map_err(recovery_error),
+        }
+    }
+}
 
 const PREPARED: u8 = 0;
 const ACTIVE: u8 = 1;
@@ -47,7 +66,7 @@ pub struct EngineLifecycle<O: MetadataObjects> {
     tables: Arc<Mutex<HashMap<LogIdentity, Arc<TableRuntime>>>>,
     retirement: Arc<retirement::Owner>,
     closed: AtomicBool,
-    recovery: Arc<dyn crate::write::recovery::RecoverySource>,
+    recovery: Readers<O>,
 }
 /// Checkpoint publication reuses the Catalog control-object bounds. This is
 /// the only place that derives them.
@@ -88,14 +107,13 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
             slots: Arc::new(Semaphore::new(config.wal.max_open_logs)),
             tables,
             closed: AtomicBool::new(false),
-            recovery: Arc::new(crate::write::recovery::UnavailableRecoverySource),
+            recovery: Readers::Explicit(Arc::new(
+                crate::write::recovery::UnavailableRecoverySource,
+            )),
         })
     }
 
-    pub(crate) fn with_recovery(
-        mut self,
-        source: Arc<dyn crate::write::recovery::RecoverySource>,
-    ) -> Self {
+    pub(crate) fn with_recovery(mut self, source: Readers<O>) -> Self {
         self.recovery = source;
         self
     }
@@ -257,6 +275,8 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                 remote_bounds(&self.limits),
                 base,
             );
+            self.recovery
+                .prepare(&token.runtime.writer, &self.objects)?;
             Ok::<(), CatalogError>(())
         }
         .await;
@@ -295,19 +315,15 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                 remote_bounds(&self.limits),
                 base,
             );
-            let analytics = crate::storage::analytics::HistoryFormat::from_definition(&definition)
-                .map_err(|e| CatalogError::Unsupported(e.to_string()))?
-                .is_some();
-            let recovered_position = if analytics {
-                token
-                    .runtime
-                    .writer
-                    .recover_analytics(self.recovery.as_ref(), self.objects.write.as_ref())
-                    .await
-                    .map_err(recovery_error)?
-            } else {
-                return Err(CatalogError::Unsupported("legacy checkpoint format".into()));
-            };
+            let source = self
+                .recovery
+                .prepare(&token.runtime.writer, &self.objects)?;
+            let recovered_position = token
+                .runtime
+                .writer
+                .recover_analytics(source.as_ref(), self.objects.write.as_ref())
+                .await
+                .map_err(recovery_error)?;
             let wal = self.wal.clone();
             let id = definition.identity().clone();
             let initial = schema(&definition)?;
@@ -594,6 +610,7 @@ fn recovery_error(error: crate::domain::error::EngineError) -> CatalogError {
             CatalogError::Unsupported(operation.into())
         }
         crate::domain::error::EngineError::ResourceExhausted { .. }
+        | crate::domain::error::EngineError::ReservationRejected(_)
         | crate::domain::error::EngineError::CheckpointCapacity { .. } => {
             CatalogError::ResourceExhausted
         }

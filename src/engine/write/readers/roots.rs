@@ -14,6 +14,8 @@ use crate::write::recovery::{RecoveryRequest, RecoveryRoots, RecoverySource};
 pub(crate) struct Recovery<S> {
     pub reader: Arc<Reader<S>>,
     pub primary: Arc<dyn PkSnapshot>,
+    pub ledger: Arc<crate::resources::Ledger>,
+    pub limits: crate::common::config::WriteConfig,
 }
 
 fn reference(identity: ObjectIdentity, kind: ObjectKind) -> Result<Arc<ObjectRef>, EngineError> {
@@ -84,10 +86,10 @@ impl<S: MetadataObjects> RecoverySource for Recovery<S> {
         Box::pin(async move {
             let value: Value = serde_json::from_slice(r.bytes.as_slice()).map_err(corrupt)?;
             let limits = self.reader.format.limits();
-            let schema = reference(
-                ObjectIdentity::deserialize(&value["schema"]).map_err(corrupt)?,
-                ObjectKind::Schema,
-            )?;
+            let schema = ObjectRef::deserialize(&value["schema"]).map_err(corrupt)?;
+            if schema.kind() != ObjectKind::Schema {
+                return Err(corrupt("manifest schema role"));
+            }
             let bytes = self
                 .reader
                 .object(&schema, limits.schema.encoded, r.deadline)
@@ -120,7 +122,29 @@ impl<S: MetadataObjects> RecoverySource for Recovery<S> {
                 self.reader.format.layout().bloom_keys().to_vec(),
             )
             .map_err(format_error)?;
-            let (files, _) = zonemap::load(
+            let reserve = |dimension, amount, table_limit, global_limit| {
+                use crate::resources::Claim;
+                self.ledger
+                    .reserve(
+                        &mut self.ledger.lock(),
+                        vec![
+                            Claim::global(dimension, amount, global_limit),
+                            Claim::history(dimension, id, amount, table_limit),
+                        ],
+                        "file directory recovery",
+                    )
+                    .map(Retained::new)
+            };
+            // Four concurrent shard decodes. Each holds the transport body,
+            // the IPC input copy and bounded decoded arrays until handoff.
+            let scratch = 4 * (2 * limits.zonemap.encoded + limits.zonemap.decoded);
+            let _workspace = reserve(
+                "recovery decode",
+                scratch,
+                self.limits.index_handoff_bytes,
+                self.limits.index_handoff_pool_bytes,
+            )?;
+            let (files, _) = zonemap::load_charged(
                 self.reader.objects.as_ref(),
                 zonemap::LoadRequest {
                     index: Arc::new(
@@ -131,8 +155,16 @@ impl<S: MetadataObjects> RecoverySource for Recovery<S> {
                     ),
                     layout,
                     caps: limits.zonemap,
-                    budget: r.output_bytes,
-                    retention: r.lease.clone(),
+                    budget: self.limits.index_retained_bytes,
+                    retention: Retained::new(()),
+                },
+                |bytes| {
+                    reserve(
+                        "Q retained",
+                        bytes,
+                        self.limits.index_retained_bytes,
+                        self.limits.index_retained_global_bytes,
+                    )
                 },
             )
             .await?;

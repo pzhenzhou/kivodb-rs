@@ -7,12 +7,13 @@ use crate::catalog::persistence::{self, Limits};
 use crate::catalog::{Catalog, CatalogCloseReport, CatalogError, MetadataObjects, TableLifecycle};
 use crate::common::config::{KivoConfig, SchemaLimits};
 use crate::common::identity::LogIdentity;
-use crate::lifecycle::EngineLifecycle;
+use crate::lifecycle::{EngineLifecycle, Readers};
 pub use crate::query::CacheSample;
 use crate::query::{QueryId, QueryInfo};
 use crate::runtime::{Executors, RuntimeObjects, RuntimeSet};
 use crate::storage::analytics::file_write::DataObjects;
 use crate::wal::{WalStorage, WalStore};
+use crate::write::WriteTable;
 
 #[path = "database/gc_startup.rs"]
 mod gc_startup;
@@ -93,7 +94,57 @@ impl<O: MetadataObjects> Database<O> {
             config,
             database_id,
             Startup::Initialize,
-            source,
+            Readers::Explicit(source),
+            Some(gc_startup::start::<O>),
+        )
+        .await
+    }
+
+    /// Create a new database with checkpoint, recovery and maintenance readers.
+    pub async fn initialize(
+        objects: Arc<O>,
+        config: KivoConfig,
+        database_id: String,
+    ) -> Result<Self, CatalogError>
+    where
+        O: DataObjects,
+    {
+        Self::start_complete(objects, config, database_id, Startup::Initialize).await
+    }
+
+    /// Fence the store, restore the authenticated checkpoint and replay its WAL tail.
+    pub async fn open(
+        objects: Arc<O>,
+        config: KivoConfig,
+        database_id: String,
+    ) -> Result<Self, CatalogError>
+    where
+        O: DataObjects,
+    {
+        Self::start_complete(objects, config, database_id, Startup::Open).await
+    }
+
+    async fn start_complete(
+        objects: Arc<O>,
+        config: KivoConfig,
+        database_id: String,
+        startup: Startup,
+    ) -> Result<Self, CatalogError>
+    where
+        O: DataObjects,
+    {
+        if !objects.supports_pinned_range() {
+            return Err(CatalogError::Unsupported(
+                "default database requires pinned Range reads".into(),
+            ));
+        }
+        let objects = RuntimeObjects::new(objects).map_err(CatalogError::Object)?;
+        Self::start(
+            objects,
+            config,
+            database_id,
+            startup,
+            Readers::Automatic(WriteTable::install_readers),
             Some(gc_startup::start::<O>),
         )
         .await
@@ -101,7 +152,8 @@ impl<O: MetadataObjects> Database<O> {
 
     /// Explicit creation of a new local store and remote Catalog. Existing
     /// authority is never replaced. A partial failure requires operator recovery.
-    pub async fn initialize(
+    /// This restricted entry point does not install analytics readers.
+    pub async fn initialize_metadata_only(
         objects: Arc<O>,
         config: KivoConfig,
         database_id: String,
@@ -111,7 +163,7 @@ impl<O: MetadataObjects> Database<O> {
             config,
             database_id,
             Startup::Initialize,
-            Arc::new(crate::write::recovery::UnavailableRecoverySource),
+            Readers::Explicit(Arc::new(crate::write::recovery::UnavailableRecoverySource)),
             None,
         )
         .await
@@ -119,7 +171,8 @@ impl<O: MetadataObjects> Database<O> {
 
     /// Fence existing local and remote authority before activation. Checkpoint
     /// recovery loads the verified base and replays the retained WAL tail.
-    pub async fn open(
+    /// This restricted entry point cannot recover a nonempty analytics checkpoint.
+    pub async fn open_metadata_only(
         objects: Arc<O>,
         config: KivoConfig,
         database_id: String,
@@ -129,7 +182,7 @@ impl<O: MetadataObjects> Database<O> {
             config,
             database_id,
             Startup::Open,
-            Arc::new(crate::write::recovery::UnavailableRecoverySource),
+            Readers::Explicit(Arc::new(crate::write::recovery::UnavailableRecoverySource)),
             None,
         )
         .await
@@ -154,7 +207,7 @@ impl<O: MetadataObjects> Database<O> {
             config,
             database_id,
             Startup::Open,
-            source,
+            Readers::Explicit(source),
             Some(gc_startup::start::<O>),
         )
         .await
@@ -165,7 +218,7 @@ impl<O: MetadataObjects> Database<O> {
         config: KivoConfig,
         database_id: String,
         startup: Startup,
-        recovery: Arc<dyn crate::write::recovery::RecoverySource>,
+        recovery: Readers<O>,
         gc_start: Option<gc_startup::Start<O>>,
     ) -> Result<Self, CatalogError> {
         config
@@ -211,7 +264,7 @@ impl<O: MetadataObjects> Database<O> {
         config: KivoConfig,
         database_id: String,
         startup: Startup,
-        recovery: Arc<dyn crate::write::recovery::RecoverySource>,
+        recovery: Readers<O>,
         gc_start: Option<gc_startup::Start<O>>,
         runtimes: RuntimeSet,
     ) -> Result<Self, CatalogError> {
