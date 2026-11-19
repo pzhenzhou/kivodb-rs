@@ -1,6 +1,6 @@
 # Rust Checkpoint Design
 
-Scope: This document describes the full v1 checkpoint path, which remains active.
+Scope: This document describes the original v1 full-rewrite checkpoint path.
 The [index refactor](index-structure-decision.md) and
 [persistence format](index-persistence-format.md) define its replacement.
 The [incremental checkpoint proposal](incremental-checkpoint-design.md) is
@@ -184,9 +184,9 @@ per Data revision. It preserves operation ID, digest, status, revision,
 observed_checkpoint, and affected_rows. It never recomputes affected_rows from
 checkpoint row count. With ordered Put, three input mutations can yield two final
 PK winners and still have affected_rows=3. Results are not expired in this design.
-A result-history limit requires a visible terminal cause; accepted writes keep
-their completion contract, and new admission stops for this specific history
-failure. Ordinary checkpoint workspace pressure is not a new tail-memory quota.
+The incremental writer checks the coverage of each new interval and bounds each
+result segment. A table can continue writing and checkpointing after any number
+of prior results, subject to its resource budgets.
 
 Full rewrite cost grows with the base, incoming tail, indexes, and retained result
 history. A large table can exceed these bounds. This design makes no arbitrary

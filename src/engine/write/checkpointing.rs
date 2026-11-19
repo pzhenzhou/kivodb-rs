@@ -504,11 +504,6 @@ impl WriteTable {
             checkpoint::build::Input { view }
         };
         let view = &input.view;
-        checkpoint::bound(
-            "checkpoint revision coverage",
-            view.queryable(),
-            self.inner.service.config.checkpoint.max_result_records as u64,
-        )?;
         let mut state = self.inner.checkpoint.lock().map_err(|_| super::failed())?;
         if let Some(error) = state.capacity_failure() {
             return Err(error);

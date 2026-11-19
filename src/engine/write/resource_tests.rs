@@ -5,10 +5,10 @@ use crate::domain::error::EngineError;
 use crate::wal::LogIdentity;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn coverage_is_reserved_before_prepare_and_rejected_vector_leaves_no_charge() {
+async fn queue_capacity_is_reserved_before_prepare_and_rejection_leaves_no_charge() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = config(&dir);
-    c.checkpoint.max_result_records = 1;
+    c.write.queue_capacity = 1;
     let (_, service, tables) = fixture(&c, &["coverage"]).await;
     let t = &tables[0];
     t.inner.hooks.prepare.lock().unwrap().0 = true;
@@ -16,9 +16,10 @@ async fn coverage_is_reserved_before_prepare_and_rejected_vector_leaves_no_charg
     until(|| t.inner.hooks.prepare.lock().unwrap().1).await;
     let used = service.resources.used("accepted bytes");
     let rejected = t.submit_put(batch(vec![2]));
+    assert_eq!(service.resources.used("accepted bytes"), used);
     t.inner.hooks.release();
     assert!(
-        matches!(rejected, Err(EngineError::ReservationRejected(e)) if e.dimension == "revision coverage")
+        matches!(rejected, Err(EngineError::ReservationRejected(e)) if e.dimension == "accepted requests")
     );
     assert!(used > 0);
     let committed = first.wait().await.unwrap();
@@ -232,7 +233,7 @@ async fn q_capacity_rejects_before_accepted_and_checkpoint_releases_generation()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn recovered_schema_revision_consumes_coverage_headroom() {
+async fn recovered_schema_and_data_share_contiguous_checkpoint_coverage() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = config(&dir);
     c.checkpoint.max_result_records = 2;
@@ -272,92 +273,13 @@ async fn recovered_schema_revision_consumes_coverage_headroom() {
     t.activate().unwrap();
     let data = t.put(batch(vec![1])).await.unwrap();
     assert_eq!(data.original.revision, 2);
-    assert!(
-        matches!(t.submit_put(batch(vec![2])), Err(EngineError::ReservationRejected(e)) if e.dimension == "revision coverage")
-    );
+    let next = t.put(batch(vec![2])).await.unwrap();
+    assert_eq!(next.original.revision, 3);
     super::publication_tests::bind(&t, &c).await;
-    t.await_queryable(data.revision()).await.unwrap();
+    t.await_queryable(next.revision()).await.unwrap();
     let ready = t.request_checkpoint().unwrap().wait().await.unwrap();
-    assert_eq!(ready.target.revision, 2);
+    assert_eq!(ready.target, next.revision());
     close(&service, &[t]).await;
-}
-
-// Model the pre-reservation writer at its durable-decision boundary. This bypass
-// exists only in the fixture: current admission must never produce this history.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn legacy_unreserved_coverage_overflow_cannot_be_checkpointed_or_reclaimed() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut c = config(&dir);
-    c.checkpoint.max_result_records = 1;
-    c.checkpoint.directory = dir
-        .path()
-        .join("checkpoints")
-        .to_string_lossy()
-        .into_owned();
-    let (_, service, tables) = fixture(&c, &["legacy_coverage"]).await;
-    let t = &tables[0];
-    let first = t.put(batch(vec![1])).await.unwrap();
-    t.await_queryable(first.revision()).await.unwrap();
-    let mut record = t
-        .inner
-        .publication
-        .lock()
-        .unwrap()
-        .runs
-        .runs
-        .get(&1)
-        .unwrap()
-        .record
-        .clone();
-    record.revision = 2;
-    if let crate::wal::RecordBody::Data {
-        operation_id,
-        result,
-        ..
-    } = &mut record.body
-    {
-        *operation_id = "legacy-already-accepted".into();
-        result.revision = 2;
-    }
-    service
-        .wal
-        .submit(crate::wal::AppendGroup {
-            identity: t.identity().clone(),
-            records: vec![record.clone()],
-        })
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
-    t.inner
-        .publication
-        .lock()
-        .unwrap()
-        .runs
-        .append(t.identity(), record, c.write.retained_bytes)
-        .unwrap();
-    t.inner.service.scheduler.request(&t.inner);
-    let target = crate::api::RevisionToken {
-        identity: t.identity().clone(),
-        revision: 2,
-    };
-    t.await_queryable(target).await.unwrap();
-    for _ in 0..2 {
-        let result = match t.request_checkpoint() {
-            Ok(ticket) => ticket.wait().await,
-            Err(error) => Err(error),
-        };
-        assert!(matches!(
-            result,
-            Err(EngineError::CheckpointCapacity { .. })
-        ));
-        assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
-        assert_eq!(t.progress().unwrap().ingested().revision, 2);
-        assert!(t.submit_put(batch(vec![3])).is_err());
-    }
-    assert_eq!(t.inner.publication.lock().unwrap().runs.covered, 0);
-    assert_eq!(t.inner.publication.lock().unwrap().runs.runs.len(), 2);
-    close(&service, &tables).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

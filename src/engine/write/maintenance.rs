@@ -29,6 +29,7 @@ pub struct MaintenanceSample {
     pub oldest_unindexed_age: Duration,
     pub result_records: usize,
     pub result_bytes: u64,
+    /// Deprecated. Zero indicates that there is no cumulative result count limit.
     pub result_capacity: usize,
     pub retained_view_bytes: u64,
     pub oldest_retained_view_age: Duration,
@@ -250,7 +251,6 @@ impl WriteTable {
                 .keys()
                 .map(|id| id.as_str().len() as u64 + 256)
                 .sum();
-        sample.result_capacity = self.inner.service.config.checkpoint.max_result_records;
         for (w, bytes, since) in retired.values() {
             if w.strong_count() > 0 {
                 sample.retained_view_bytes += bytes;
@@ -818,7 +818,6 @@ pub(super) fn admission_sample(table: &Table) -> MaintenanceSample {
     MaintenanceSample {
         uncheckpointed_bytes: p.runs.total_raw_bytes - p.index.checkpoint_raw_bytes,
         index_backlog_bytes: p.runs.total_raw_bytes - p.index.queryable_raw_bytes,
-        result_records: result_records(&p.runs, &p.index.view),
         result_bytes: p.runs.result_bytes,
         retained_view_bytes: m.retired_raw_bytes.load(Ordering::Acquire),
         ..MaintenanceSample::default()

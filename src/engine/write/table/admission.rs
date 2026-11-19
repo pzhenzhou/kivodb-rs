@@ -75,15 +75,6 @@ impl Writer for WriteTable {
         }
         self.inner.service.admission.check()?;
         backlog::admit(self, &gate, bytes)?;
-        let ingested = self
-            .inner
-            .publication
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .runs
-            .ingested;
-        let coverage = (self.inner.service.config.checkpoint.max_result_records as u64)
-            .saturating_sub(ingested);
         let lease = self.inner.service.resources.reserve(
             &mut resources,
             vec![
@@ -97,7 +88,6 @@ impl Writer for WriteTable {
                     bytes,
                     self.inner.service.config.write.accepted_bytes,
                 ),
-                Claim::history("revision coverage", self.identity(), 1, coverage),
                 Claim::history(
                     "raw retained",
                     self.identity(),

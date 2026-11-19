@@ -410,6 +410,7 @@ pub struct CheckpointConfig {
     pub max_object_bytes: usize,
     pub max_manifest_bytes: usize,
     pub max_result_bytes: usize,
+    /// Deprecated. Accepted for compatibility with older configurations and ignored.
     pub max_result_records: usize,
 }
 
@@ -470,9 +471,7 @@ impl CheckpointConfig {
                 && self.max_manifest_bytes > 0
                 && self.max_manifest_bytes as u64 <= self.memory_bytes
                 && self.max_result_bytes > 0
-                && self.max_result_bytes <= self.max_object_bytes
-                && self.max_result_records > 0
-                && self.max_result_records <= 1 << 24,
+                && self.max_result_bytes <= self.max_object_bytes,
             "invalid checkpoint artifact/result limits",
         )?;
         validate_duration(self.interval, true, "checkpoint.interval")?;
@@ -874,6 +873,22 @@ mod tests {
         );
         assert_eq!(merged.environment, "prod");
         assert_eq!(merged.wal.dir, "/persistent/wal");
+    }
+
+    #[test]
+    fn legacy_result_limit_is_optional_and_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.toml");
+        for setting in [
+            "",
+            "max_result_records = 4",
+            "max_result_records = 0",
+            "max_result_records = 16777217",
+        ] {
+            std::fs::write(&path, format!("[checkpoint]\n{setting}\n")).unwrap();
+            KivoConfig::load_with_environment(Some(&path), env(&[("KIVODB_S3__BUCKET", "test")]))
+                .unwrap();
+        }
     }
 
     #[test]

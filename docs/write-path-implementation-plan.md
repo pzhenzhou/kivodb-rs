@@ -85,7 +85,7 @@ additional Rust tests.
 | R4: Successive tickets can reorder | State the single-thread A/B counterexample and causal waiting protocol. | Deterministic preparation-order tests; no admission-order guarantee. |
 | R5: Globally serialized WAL | Move pure encoding outside the lease and overlap it with I/O; keep a fair physical write slot initially. | Early overlap/Close/order tests and allocation/queue/sync benchmarks. Cross-history physical batching is a separate experiment. |
 | R6: Full rewrite cost grows with base | Define finite supported envelope, terminal capacity block, and remediation. | Benchmark preloaded bases and continuous C progress; no invented supported size. |
-| R7: Result history grows with operations | State finite active-history capacity and expose usage/limit. Reserve out-of-coverage semantics for any future expiration. | Single-PK long-history test; immutable result segments/on-demand lookup are future design, not current implementation. |
+| R7: Result history grows with operations | Track persistent result count and bound outstanding work. Preserve all original results. | Repeated updates to one PK cross the former limit and survive checkpoint, compaction, and WAL replay. |
 
 ## 3. Implementation stages
 

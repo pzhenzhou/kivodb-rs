@@ -791,8 +791,8 @@ queue and Q=I do not imply that `(C,I]` is small. Advancing Q alone does not rel
 uncheckpointed raw data. Slow checkpoints and old ReadViews are separate debt sources.
 
 Add fault feedback without changing accepted Put success: an unknown checkpoint
-CAS, confirmed publication awaiting failed installation, or a terminal full-rewrite
-or result-history capacity failure sets a table maintenance block. Reject new
+CAS, confirmed publication awaiting failed installation, or a terminal checkpoint
+resource failure sets a table maintenance block. Reject new
 submissions before ID allocation with MaintenanceBlocked and the cause. Already
 accepted writes keep their WAL/I completion responsibility. Successful installed
 resolution can clear its own transient block; permanent capacity failures require
@@ -858,22 +858,19 @@ without inventing an operation for them. Empty history reports `[0,0]`; nonempty
 coverage is `[1,I]`. Checkpoints preserve this entire interval. No expiration or
 history rollover is introduced.
 
-This is a finite active-history capacity contract, even for a fixed-size logical
-table. Repeatedly updating one PK grows operation IDs, digests, and results with
-the number of operations. Full checkpoints repeat the complete result history.
-Expose result count/bytes, limit, and remaining conservative capacity. Fail new
-admission on terminal result-history exhaustion; never expire records silently
-to keep Put running. Capacity remediation must preserve every acknowledged result
-under the existing contract. Increasing a limit is useful only if the bounded
-builder and resident result state can actually fit the larger history.
+Incremental checkpoints store original results in immutable segments and index
+them by operation ID and revision. Updating one PK can grow persistent result
+storage while its live row count stays constant. Installation releases covered
+in-memory results after the new directory roots can serve lookups. Admission
+limits outstanding work and retained bytes. The lifetime revision and operation
+counts are diagnostic values. Each checkpoint verifies continuous coverage
+through its target and enforces its workspace and artifact budgets.
 
-A future scalable result store should use immutable result segments, a bounded
-operation-ID lookup directory, and pinned on-demand reads, so checkpoints can
-reference unchanged result segments. It needs its own publication/recovery and
-coverage design; it is not implemented by the current ResultIndex. If expiration
-is later introduced, requests outside retained coverage must return the matchable
-ResolutionOutOfCoverage result/error, never NotCommitted. This first version has
-complete active coverage and does not normally emit that reserved classification.
+**Upgrade compatibility.** The deprecated `checkpoint.max_result_records`
+setting is accepted and ignored. `MaintenanceSample.result_capacity` reports
+zero for no lifetime count limit. The WAL and checkpoint formats are unchanged.
+After a history crosses its old configured limit, an older binary can reject
+new writes, checkpoint construction, or replay of the outstanding WAL tail.
 
 The resolver checks the history and availability, then pending work and the
 published result root in one coherent state. Pending wins over absence. A WAL

@@ -230,7 +230,7 @@ async fn backlog_hysteresis_preserves_results_and_rechecks_recovered_tail() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn backlog_headroom_retained_view_and_result_capacity_have_distinct_limits() {
+async fn backlog_resumes_after_retained_view_release_past_legacy_result_limit() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = configured(&dir);
     c.backlog.enabled = true;
@@ -252,15 +252,10 @@ async fn backlog_headroom_retained_view_and_result_capacity_have_distinct_limits
     ));
     drop(view);
     until(|| t.maintenance_sample().retained_view_bytes == 0).await;
-    let second = t.put(batch(vec![1])).await.unwrap();
+    t.put(batch(vec![1])).await.unwrap();
     checkpoint(&t).await;
-    assert!(matches!(
-        t.submit_put(batch(vec![3])),
-        Err(EngineError::Backlog {
-            reason: "complete result history capacity"
-        })
-    ));
-    assert_eq!(t.progress().unwrap().ingested(), second.revision());
+    let third = t.put(batch(vec![3])).await.unwrap();
+    assert_eq!(third.original.revision, 3);
     assert!(
         matches!(t.resolve_operation(first.operation).await.unwrap().state, OperationState::Committed(r) if r.result.original.affected_rows == 2)
     );
@@ -671,7 +666,6 @@ async fn profile_automatic_backlog_delivery() {
     c.backlog.enabled = true;
     c.backlog.high_bytes = 64 << 10;
     c.backlog.low_bytes = 16 << 10;
-    c.checkpoint.max_result_records = 300;
     c.checkpoint.memory_bytes = 64 << 20;
     c.checkpoint.resident_bytes = 320 << 20;
     c.write.maintenance_bytes = 512 << 20;

@@ -511,13 +511,13 @@ impl<S: DataObjects + 'static> Ready<S> {
         }
         let mut revision_changes = Vec::new();
         let mut operation_changes = Vec::new();
-        let mut expected = self.view.checkpoint() + 1;
+        let mut covered = self.view.checkpoint();
         let mut records = Vec::new();
         for raw in self.view.tail().records() {
-            if raw.record.revision != expected {
+            if covered.checked_add(1) != Some(raw.record.revision) {
                 return Err(corrupt("checkpoint result gap"));
             }
-            expected += 1;
+            covered = raw.record.revision;
             let body = match &raw.record.body {
                 RecordBody::Schema { definition } => {
                     let reference = self
@@ -564,7 +564,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 .await?;
             }
         }
-        if expected != self.view.queryable() + 1 {
+        if covered != self.view.queryable() {
             return Err(corrupt("incomplete result coverage"));
         }
         if !records.is_empty() {

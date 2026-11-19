@@ -5,31 +5,6 @@ use super::*;
 use crate::api::{CheckpointPhase, QueryableTracker, ServiceLifecycle, Writer};
 use crate::domain::error::EngineError;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn impossible_result_history_blocks_only_new_work() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut c = config(&dir);
-    c.checkpoint.max_result_records = 1;
-    c.checkpoint.directory = dir
-        .path()
-        .join("checkpoints")
-        .to_string_lossy()
-        .into_owned();
-    let (_, service, tables) = fixture(&c, &["one"]).await;
-    let t = &tables[0];
-    super::publication_tests::bind(t, &c).await;
-    let first = t.put(batch(vec![1])).await.unwrap();
-    t.await_queryable(first.revision()).await.unwrap();
-    assert!(matches!(
-        t.submit_put(batch(vec![2])),
-        Err(EngineError::ReservationRejected(e)) if e.dimension == "revision coverage"
-    ));
-    let ready = t.request_checkpoint().unwrap().wait().await.unwrap();
-    assert_eq!(ready.target.revision, 1);
-    assert_eq!(t.progress().unwrap().ingested().revision, 1);
-    close(&service, &tables).await;
-}
-
 #[derive(Default)]
 pub(super) struct Hooks {
     state: Mutex<(bool, bool, bool)>,

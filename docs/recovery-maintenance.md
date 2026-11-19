@@ -54,15 +54,11 @@ service handle. Restart always reconstructs state from authority and durable WAL
 
 ## Building after reclaim
 
-A checkpoint pins its resident base and complete `(C,T]` tail. The builder copies
-base results and appends every tail result or schema position. It seeds PK winners
-from the base and compares each tail mutation by full VersionStamp. Only then does
-it sort surviving rows and assign new file ordinals. Tombstones remove earlier
-base winners. Complete original results survive even when no data row survives.
-
-This is a bounded full rewrite. Base size and complete result history both grow
-its cost. Fixed-input capacity failures stop new admission. The implementation
-does not expire results, add incremental compaction, or promise constant cost.
+An incremental checkpoint pins the previously installed roots and the complete
+`(C,T]` tail. It writes result segments for new Data and Schema revisions,
+updates the directories, and checks coverage through T before publication.
+Reclaiming covered WAL preserves lookup of the original results. Startup can
+replay a consecutive WAL tail above the former result count limit.
 
 Installation and later ingestion release covered raw roots. A prepared Put can
 span installation; its ingestion handoff applies the latest installed coverage.
@@ -158,7 +154,8 @@ Unknown publication remains a named recovery obligation in the close report.
 - I minus Q and I minus C.
 - Uncheckpointed logical bytes and oldest age.
 - Unindexed logical bytes and oldest age.
-- Original result count, conservative resident result bytes, and record capacity.
+- Original result count and conservative resident result bytes. The deprecated
+  `result_capacity` field reports zero.
 - Retained covered raw/base bytes and oldest retention age.
 - Frozen reclaim target, completed boundary, attempts, failure, and retry exhaustion.
 - Shared WAL bytes before and after physical purge.
@@ -168,7 +165,7 @@ Retained-view debt includes raw pins and other surviving owners of replaced stat
 It is not a count of only query readers or a process RSS meter. A single debt
 charge follows each raw or base buffer owner, including escaped Arrow slices.
 The final owner releases that charge. Admission reads published I/Q/C byte
-counters and result counters; it does not enumerate history. Diagnostics capture
+counters without enumerating result history. Diagnostics capture
 immutable roots under the publication lock, then enumerate outside it. Automatic
 diagnostics run on bounded blocking capacity. Resident reservations can exceed decoded byte
 estimates. `CheckpointSample` adds cumulative build queue, upload CPU queue, and

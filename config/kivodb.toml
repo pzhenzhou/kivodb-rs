@@ -50,7 +50,6 @@ max_artifacts = 1024
 max_object_bytes = 8388608
 max_manifest_bytes = 4194304
 max_result_bytes = 8388608
-max_result_records = 65536
 
 [wal]
 dir = "./data/wal"

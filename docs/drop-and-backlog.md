@@ -57,7 +57,7 @@ behavior. Enable and size this policy for a capacity-managed deployment. Neither
 setting alone establishes unattended sustained-service acceptance.
 
 Before assigning an operation ID, admission observes uncheckpointed logical
-bytes, retained-view debt, complete result count, and optional per-history WAL usage.
+bytes, retained-view debt, and optional per-history WAL usage.
 High watermarks pause new acceptance. Admission resumes only after applicable
 low watermarks are met. A pause requests maintenance even when regular byte and
 interval triggers are not due. Unknown publication and terminal checkpoint
@@ -73,12 +73,9 @@ from newly accepted work after a high-watermark observation. This is not an
 Arrow allocation permit or an RSS bound. Existing recovery debt can already be
 above the high watermark and then blocks new acceptance immediately.
 
-The result check includes accepted requests. Complete results never expire to
-make room. Reaching result capacity requires explicit operator remediation or a
-new history. Full checkpoint rewrite still has independent workspace, row, file,
-object, and resident limits. A terminal impossible rewrite blocks admission;
-restarting does not make its data smaller. Existing accepted results remain
-resolvable from WAL and checkpoint recovery.
+Every decided result remains resolvable from the WAL or installed checkpoint.
+A history can cross the former result count limit with backlog control enabled
+or disabled. Checkpoint workspace and object budgets still apply.
 
 Optional WAL watermarks use per-history backend segment-span estimates sampled on the blocking
 maintenance lane. Missing observations, observations older than three retry
@@ -90,13 +87,11 @@ metadata requires operator correction. Restart samples again before accepting.
 
 `backlog_sample` reports pause reason, pending and peak charges, last WAL bytes,
 and observation age. `maintenance_sample` reports Q/C lag, uncovered bytes and
-ages, result capacity, retained-view debt, and reclaim progress. These samples
+ages, result count, retained-view debt, and reclaim progress. These samples
 are observations, not an exported monitoring service.
 
 ## Delivery boundary
 
-Full rewrites and complete resident result history define a finite envelope.
-The measured scenarios do not establish arbitrary table capacity, a hard RSS
-limit, remote-only disaster recovery, SQL execution, or unattended operation.
-SD1 remains a separate protocol/design task for incremental checkpoints, result
-segments, and compaction.
+Persistent result storage grows with the operation history, including repeated
+updates to a single PK. Resource pressure can still delay new writes.
+The [storage design](index-persistence-format.md) describes the incremental format.

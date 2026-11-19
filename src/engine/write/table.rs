@@ -482,13 +482,6 @@ impl WriteTable {
             });
         }
         let config = &self.inner.service.config;
-        if record.revision > config.checkpoint.max_result_records as u64 {
-            return Err(EngineError::CheckpointCapacity {
-                resource: "result records",
-                required: record.revision,
-                limit: config.checkpoint.max_result_records as u64,
-            });
-        }
         let (raw, state, workspace) = match &record.body {
             RecordBody::Data {
                 payload, mutations, ..
