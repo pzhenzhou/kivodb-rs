@@ -657,3 +657,19 @@ fn process_cpu_seconds() -> f64 {
     );
     t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
 }
+
+#[test]
+#[ignore = "requires isolated real S3 fixture"]
+fn analytics_checkpoint_s3_shredded_compaction_and_recovery() {
+    runtime().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = Proxy::start(upstream());
+        let config = config(
+            &proxy.endpoint,
+            &format!("rust-e2e/{}/", uuid::Uuid::new_v4()),
+            &dir,
+        );
+        super::super::query_plan_tests::dynamic_query_tests::shredded_lifecycle(store, config)
+            .await;
+    })
+}

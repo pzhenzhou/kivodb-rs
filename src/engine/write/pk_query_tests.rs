@@ -217,7 +217,7 @@ async fn logical_primary_order_differs_from_exact_order() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn uncovered_misses_are_unsupported_but_hits_return_rows() {
+async fn incomplete_pk_publication_leaves_prior_view_queryable() {
     let dir = tempfile::tempdir().unwrap();
     let db = database(&dir).await;
     let table = maintenance_tests::create(&db, "uncovered_pk").await;
@@ -237,34 +237,27 @@ async fn uncovered_misses_are_unsupported_but_hits_return_rows() {
     );
     let uncovered = table.uncovered_fixture();
     indexed_rows(&table, vec![1, 2, 3]).await;
-    maintenance_tests::checkpoint(&table).await;
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    let failure = table.publish_checkpoint().unwrap().wait().await;
     assert!(
-        table
-            .read_view()
-            .unwrap()
-            .directories()
-            .unwrap()
-            .files
-            .as_ref()
-            .unwrap()
-            .has_uncovered_files()
-            .unwrap()
+        matches!(failure, Err(EngineError::Corruption { .. })),
+        "{failure:?}"
     );
+    assert_eq!(table.read_view().unwrap().checkpoint(), 0);
     assert_eq!(
         values(
             &rows(&table, "SELECT id FROM uncovered_pk WHERE id=2")
                 .await
                 .unwrap()
         ),
-        vec![2]
+        [2]
     );
-    assert!(matches!(
-        rows(&table, "SELECT id FROM uncovered_pk WHERE id=999").await,
-        Err(EngineError::Unsupported { .. })
-    ));
     drop(uncovered);
     until(|| readers(&table) == 0 && db.queries().unwrap().is_empty()).await;
-    db.close().await.unwrap();
+    assert!(matches!(
+        db.close().await,
+        Err(crate::catalog::CatalogError::RecoveryRequired(reason)) if reason.contains("incomplete exact PK directory coverage")
+    ));
 }
 
 async fn checkpoint(table: &WriteTable) {
@@ -433,6 +426,8 @@ async fn pk_io_counts_follow_the_footer_model_and_not_file_count() {
         let dir = tempfile::tempdir().unwrap();
         let objects = Arc::new(Memory::default());
         let mut config = publication_tests::configured(&dir);
+        // This fixture needs exactly one initial file even on a slow debug build.
+        config.checkpoint.interval = std::time::Duration::ZERO;
         if width == 256 {
             // index_revision_cost retains a path-allocation bound per revision.
             // 1,024 wide revisions need this logical capacity until checkpoint.

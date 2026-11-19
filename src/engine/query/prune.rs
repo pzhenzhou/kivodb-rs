@@ -16,8 +16,7 @@ use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_optimizer::pruning::PruningPredicate;
 use datafusion::scalar::ScalarValue;
 use futures_util::{StreamExt, stream};
-use vortex::buffer::Alignment;
-use vortex::io::VortexReadAt;
+use vortex::buffer::ByteBuffer;
 
 use crate::common::schema::{FieldPath, LogicalType, TableDef};
 use crate::domain::error::EngineError;
@@ -27,7 +26,7 @@ use crate::format::zonemap::bloom::Bloom;
 use crate::format::zonemap::{self, Statistic};
 use crate::query::cache::ReadCache;
 use crate::query::error;
-use crate::query::objects::{FileReader, QueryReads};
+use crate::query::objects::QueryReads;
 use crate::query::snapshot::QuerySnapshot;
 use crate::storage::analytics::{FileState, ObjectRef};
 use crate::storage::relation;
@@ -36,6 +35,28 @@ use crate::storage::relation;
 pub(super) struct PruningColumns {
     pub(super) schema: SchemaRef,
     paths: HashMap<String, (FieldPath, DataType)>,
+    dynamic: HashMap<String, crate::query::path_statistics::Path>,
+    strict: Vec<Option<String>>,
+}
+
+impl PruningColumns {
+    pub(super) fn preserve_errors(
+        &self,
+        keep: &mut [bool],
+        snapshot: &zonemap::Snapshot,
+        files: &[FileState],
+    ) {
+        if self.strict.is_empty() {
+            return;
+        }
+        for (keep, file) in keep.iter_mut().zip(files) {
+            *keep |= self.strict.iter().any(|name| {
+                name.as_ref()
+                    .and_then(|n| self.dynamic.get(n))
+                    .is_none_or(|p| !p.complete(snapshot, file.data().file_id()))
+            });
+        }
+    }
 }
 
 /// One container per file, in Snapshot::files() order. Physical statistics
@@ -51,6 +72,19 @@ pub(super) struct ZonemapStatistics<'a> {
 
 impl ZonemapStatistics<'_> {
     fn values(&self, column: &LogicalColumn, kind: Statistic) -> Option<ArrayRef> {
+        if let Some(path) = self.columns.dynamic.get(&column.name) {
+            let dtype = if matches!(kind, Statistic::Nulls) {
+                &DataType::UInt64
+            } else {
+                &path.target
+            };
+            let unknown = ScalarValue::try_new_null(dtype).ok()?;
+            return ScalarValue::iter_to_array(self.files.iter().map(|f| {
+                path.value(self.snapshot, f.data().file_id(), kind)
+                    .unwrap_or_else(|| unknown.clone())
+            }))
+            .ok();
+        }
         let (path, declared) = self.columns.paths.get(&column.name)?;
         let expected = match kind {
             Statistic::Min | Statistic::Max => declared,
@@ -277,6 +311,16 @@ impl BloomReader {
                     }
                     match self.read(&request.object).await {
                         Ok(value) => Ok(Some(CompletedBloom { request, value })),
+                        Err(error @ (EngineError::Corruption { .. } | EngineError::Object(_)))
+                            if !self.reads.registration.is_cancelled()
+                                && !matches!(
+                                    error.retry_class(),
+                                    crate::domain::error::RetryClass::Lifecycle
+                                        | crate::domain::error::RetryClass::Capacity
+                                ) =>
+                        {
+                            Ok(None)
+                        }
                         Err(error) => {
                             stopped.store(true, Ordering::Relaxed);
                             Err(error)
@@ -320,20 +364,18 @@ impl BloomReader {
         let pool: Arc<dyn MemoryPool> = self.reads.registration.memory().clone();
         let charge = MemoryConsumer::new("Bloom object").register(&pool);
         charge.try_grow(length).map_err(error::from_datafusion)?;
-        let reader = FileReader::new(object.clone(), self.reads.clone());
+        let range = crate::storage::analytics::ByteRange::new(0, object.length(), object.length())
+            .map_err(failure::corrupt)?;
         let bloom = self
             .cache
             .object(
                 object,
-                || async {
-                    let bytes = reader
-                        .read_at(0, length, Alignment::none())
+                &self.reads,
+                |deadline| async move {
+                    self.reads
+                        .once(object, range, deadline)
                         .await
-                        .map_err(error::from_vortex)?;
-                    bytes
-                        .as_host_opt()
-                        .cloned()
-                        .ok_or_else(|| failure::corrupt("Bloom not in host memory"))
+                        .map(ByteBuffer::from)
                 },
                 |bytes| {
                     // Encoded and decoded buffers coexist during decoding. Cache hits
@@ -372,11 +414,46 @@ pub(super) fn rewrite(
             )
         })
         .collect();
+    let mut dynamic = HashMap::new();
+    let mut strict = Vec::new();
     let rewritten = predicate
         .transform_up(|expression| {
             let Some(function) = expression.downcast_ref::<ScalarFunctionExpr>() else {
                 return Ok(Transformed::no(expression));
             };
+            if matches!(function.name(), "variant_get" | "try_variant_get")
+                && function.args().len() == 3
+            {
+                let path = crate::query::path_statistics::Path::bind(function, table);
+                let Some(path) = path else {
+                    if function.name() == "variant_get" {
+                        strict.push(None);
+                    }
+                    return Ok(Transformed::no(expression));
+                };
+                let existing = dynamic.iter().find_map(|(name, existing): (&String, _)| {
+                    (existing == &path).then(|| name.clone())
+                });
+                let name = existing.unwrap_or_else(|| {
+                    let mut name = format!("__kivo_dynamic_{}", fields.len());
+                    while fields.iter().any(|f| f.name() == &name) {
+                        name.push('_');
+                    }
+                    fields.push(Arc::new(Field::new(&name, path.target.clone(), true)));
+                    dynamic.insert(name.clone(), path);
+                    name
+                });
+                if function.name() == "variant_get" {
+                    strict.push(Some(name.clone()));
+                }
+                let index = fields
+                    .iter()
+                    .position(|f| f.name() == &name)
+                    .expect("virtual column");
+                return Ok(Transformed::yes(
+                    Arc::new(Column::new(&name, index)) as Arc<dyn PhysicalExpr>
+                ));
+            }
             if function.name() != "get_field" || function.args().len() != 2 {
                 return Ok(Transformed::no(expression));
             }
@@ -434,6 +511,8 @@ pub(super) fn rewrite(
         PruningColumns {
             schema: Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
             paths,
+            dynamic,
+            strict,
         },
     ))
 }

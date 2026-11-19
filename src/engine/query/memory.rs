@@ -58,16 +58,18 @@ impl QueryMemory {
     /// Acquire the FIFO head, then pin and reserve from its snapshot (K9, 3.4).
     /// A failed reservation drops the snapshot before waiting for memory.
     ///
-    /// The grant is the delta resolution memory plus a fixed operator minimum.
-    /// It cannot depend on the plan: planning binds the snapshot, so it runs
-    /// after admission.
+    /// The schema-bound plan supplies the number of operator instances.
     pub(crate) async fn admit(
         &self,
         view: &Arc<QueryMemoryView>,
         registration: &Registration,
+        instances: u64,
         mut capture: impl FnMut() -> Result<QuerySnapshot, EngineError>,
     ) -> Result<(QuerySnapshot, MemoryGrant), EngineError> {
-        if self.operator_min_bytes > view.limit as u64 {
+        let minimum = self.operator_min_bytes.saturating_mul(instances);
+        if minimum > view.limit as u64
+            || matches!(self.pool.memory_limit(), MemoryLimit::Finite(size) if minimum > size as u64)
+        {
             return Err(EngineError::ResourceExhausted {
                 resource: "query memory grant",
             });
@@ -91,7 +93,7 @@ impl QueryMemory {
             // release their memory, the whole pool is available to the head.
             let can_reserve = match self.pool.memory_limit() {
                 MemoryLimit::Finite(size) => {
-                    size.saturating_sub(self.pool.reserved()) as u64 >= self.operator_min_bytes
+                    size.saturating_sub(self.pool.reserved()) as u64 >= minimum
                 }
                 MemoryLimit::Infinite | MemoryLimit::Unknown => true,
             };
@@ -100,7 +102,7 @@ impl QueryMemory {
                 let grant = snapshot
                     .increment()
                     .map_or(Ok(0), |increment| increment.grant_bytes())?
-                    .saturating_add(self.operator_min_bytes);
+                    .saturating_add(minimum);
                 let grant = usize::try_from(grant).unwrap_or(usize::MAX);
                 // Never satisfiable within this query's bound: reject without waiting.
                 if grant > view.limit
@@ -117,7 +119,8 @@ impl QueryMemory {
                     return Ok((
                         snapshot,
                         MemoryGrant {
-                            _reservation: reservation,
+                            operators: reservation.split(minimum as usize),
+                            delta: reservation,
                         },
                     ));
                 }
@@ -198,7 +201,8 @@ impl Drop for Waiting<'_> {
 /// the bytes to the shared pool.
 #[must_use]
 pub(crate) struct MemoryGrant {
-    _reservation: MemoryReservation,
+    pub(super) operators: MemoryReservation,
+    pub(super) delta: MemoryReservation,
 }
 
 /// One query's view of the shared pool. It checks the per-query limit (K8),
@@ -273,3 +277,6 @@ impl MemoryPool for QueryMemoryView {
         MemoryLimit::Finite(self.limit)
     }
 }
+
+mod operators;
+pub(super) use operators::OperatorPool;

@@ -41,17 +41,6 @@ pub(super) enum KeyHit {
     Absent,
 }
 
-/// What the base layer can prove about keys that the exact directory lacks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BaseCoverage {
-    /// The snapshot has no base files.
-    NoFiles,
-    /// The exact directory covers every base file.
-    Covered,
-    /// Some base files are not in the exact directory (L5).
-    Uncovered,
-}
-
 pub(super) struct KeyLookup<'a> {
     snapshot: &'a QuerySnapshot,
     /// The output bound of one exact-directory lookup.
@@ -134,39 +123,13 @@ impl<'a> KeyLookup<'a> {
                 hits[at] = location.map(KeyHit::Base);
             }
         }
-        let coverage = match directories.and_then(|directories| directories.files.as_ref()) {
-            None => BaseCoverage::NoFiles,
-            Some(_) if exact.is_none() => BaseCoverage::Uncovered,
-            Some(files) => {
-                let uncovered =
-                    files
-                        .has_uncovered_files()
-                        .map_err(|error| EngineError::Corruption {
-                            reason: format!("zonemap coverage: {error}"),
-                        })?;
-                if uncovered {
-                    BaseCoverage::Uncovered
-                } else {
-                    BaseCoverage::Covered
-                }
-            }
-        };
-        finish(hits, coverage)
+        // Publication and recovery validate complete exact coverage before a
+        // query can pin the base. An unresolved key is therefore absent.
+        Ok(hits
+            .into_iter()
+            .map(|hit| hit.unwrap_or(KeyHit::Absent))
+            .collect())
     }
-}
-
-/// Resolve the keys that no index layer found.
-fn finish(hits: Vec<Option<KeyHit>>, coverage: BaseCoverage) -> Result<Vec<KeyHit>, EngineError> {
-    if coverage == BaseCoverage::Uncovered && hits.iter().any(Option::is_none) {
-        // Absence is not proven: the key can be in an uncovered file (L5).
-        return Err(EngineError::Unsupported {
-            operation: "PK lookup in data files without exact-directory coverage",
-        });
-    }
-    Ok(hits
-        .into_iter()
-        .map(|hit| hit.unwrap_or(KeyHit::Absent))
-        .collect())
 }
 
 /// The PK lookup operator: one partition.
@@ -301,28 +264,5 @@ impl ExecutionPlan for PkLookupExec {
             self.schema.clone(),
             stream::once(batch).map_err(to_datafusion).try_flatten(),
         ))))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn absence_needs_coverage_of_every_base_file() {
-        let unresolved = || vec![None, Some(KeyHit::Absent)];
-        // (b) No base files and no index hit: the key is absent.
-        assert!(matches!(
-            finish(unresolved(), BaseCoverage::NoFiles).as_deref(),
-            Ok([KeyHit::Absent, KeyHit::Absent])
-        ));
-        assert!(finish(unresolved(), BaseCoverage::Covered).is_ok());
-        // (c) An uncovered file can hold the key: an error, not an empty result.
-        assert!(matches!(
-            finish(unresolved(), BaseCoverage::Uncovered),
-            Err(EngineError::Unsupported { .. })
-        ));
-        // Keys found in the index need no coverage.
-        assert!(finish(vec![Some(KeyHit::Absent)], BaseCoverage::Uncovered).is_ok());
     }
 }

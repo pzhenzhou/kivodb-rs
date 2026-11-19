@@ -15,6 +15,11 @@ mod error;
 mod executor;
 mod memory;
 mod objects;
+mod path_filter;
+#[cfg(test)]
+pub(crate) mod path_probe;
+mod path_projection;
+mod path_statistics;
 mod pk;
 mod pk_fetch;
 #[cfg(test)]
@@ -50,7 +55,7 @@ use self::cursor::Message;
 pub use self::cursor::QueryCursor;
 pub(crate) use self::cursor::RESULT_QUEUE;
 use self::executor::QueryExecutor;
-use self::memory::{MemoryGrant, QueryMemory};
+use self::memory::QueryMemory;
 use self::objects::{QueryReads, ReadRetry};
 pub use self::registry::{QueryId, QueryInfo, QueryState};
 use self::registry::{Registering, Registration, Registry};
@@ -63,7 +68,7 @@ pub(crate) use self::snapshot::{Increment, QuerySnapshot};
 use self::source::BaseScan;
 use self::spill::Spill;
 use crate::common::config::KivoConfig;
-use crate::common::identity::LogIdentity;
+use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
 use crate::object_store::RetryQuota;
 use crate::runtime::Executors;
@@ -140,9 +145,10 @@ impl QueryService {
     /// keeps the registration until it ends.
     pub(crate) async fn query(
         self: &Arc<Self>,
-        table: LogIdentity,
+        table: Arc<TableDef>,
         metrics: Arc<QueryMetrics>,
         request: QueryRequest,
+        drop_started: tokio::sync::watch::Receiver<String>,
         capture: impl FnMut(Visibility) -> Result<QuerySnapshot, EngineError> + Send + 'static,
     ) -> Result<QueryCursor, EngineError> {
         let limits = QueryLimits::for_request(&request, &self.config)?;
@@ -150,17 +156,55 @@ impl QueryService {
         let registration = self.registry.register(
             id,
             Registering {
-                table,
+                table: table.identity().clone(),
                 visibility: request.visibility,
                 memory: self.memory.view(format!("query {id}"), limits.memory_bytes),
                 metrics,
             },
         )?;
         let (planned, outcome) = oneshot::channel();
-        self.read.spawn(
-            self.clone()
-                .run(registration.clone(), request, limits, capture, planned),
-        );
+        let service = self.clone();
+        let owner = registration.clone();
+        self.read.spawn(async move {
+            let provider = Arc::new(table::KivoTable::unbound(relation::table_schema(&table)));
+            let memory = Arc::new(memory::OperatorPool::new(
+                owner.memory().clone(),
+                service.config.query.operator_min_bytes as usize,
+            ));
+            let binding = async {
+                let frame = session::bind(
+                    provider.clone(),
+                    table.name(),
+                    &request.sql,
+                    &request.params,
+                    memory.clone(),
+                    limits.threads.get(),
+                    service.spill_for_query(owner.clone())?,
+                )
+                .await?;
+                let instances = session::operator_instances(&frame).await?;
+                Ok::<_, EngineError>(BoundQuery {
+                    visibility: request.visibility,
+                    limits,
+                    provider,
+                    memory,
+                    frame,
+                    instances,
+                })
+            }
+            .await;
+            match binding {
+                Err(error) => {
+                    owner.fail(&error);
+                    let _ = planned.send(Err(error));
+                }
+                Ok(bound) => {
+                    service
+                        .run(owner, drop_started, capture, planned, bound)
+                        .await
+                }
+            }
+        });
         match outcome.await {
             Ok(Ok(receiver)) => Ok(QueryCursor::new(receiver, registration)),
             Ok(Err(error)) => Err(error),
@@ -258,14 +302,17 @@ impl QueryService {
     async fn run(
         self: Arc<Self>,
         registration: Arc<Registration>,
-        request: QueryRequest,
-        limits: QueryLimits,
+        drop_started: tokio::sync::watch::Receiver<String>,
         capture: impl FnMut(Visibility) -> Result<QuerySnapshot, EngineError>,
         planned: oneshot::Sender<Planned>,
+        bound: BoundQuery,
     ) {
         #[cfg(test)]
         self.probe.record("query");
-        match self.prepare(&registration, &request, limits, capture).await {
+        match self
+            .prepare(&registration, drop_started, capture, bound)
+            .await
+        {
             Err(error) => {
                 registration.fail(&error);
                 let _ = planned.send(Err(error));
@@ -273,7 +320,7 @@ impl QueryService {
             Ok(Prepared {
                 stream,
                 snapshot,
-                grant,
+                operators,
             }) => {
                 let (sender, receiver) = mpsc::channel(RESULT_QUEUE);
                 if planned.send(Ok(receiver)).is_err() {
@@ -298,7 +345,7 @@ impl QueryService {
                         .boxed()
                 };
                 cursor::forward(stream, sender, &registration).await;
-                drop((snapshot, grant));
+                drop((snapshot, operators));
             }
         }
     }
@@ -307,9 +354,9 @@ impl QueryService {
     async fn prepare(
         &self,
         registration: &Arc<Registration>,
-        request: &QueryRequest,
-        limits: QueryLimits,
+        mut drop_started: tokio::sync::watch::Receiver<String>,
         mut capture: impl FnMut(Visibility) -> Result<QuerySnapshot, EngineError>,
+        bound: BoundQuery,
     ) -> Result<Prepared, EngineError> {
         let cancelled = || {
             if registration.is_cancelled() {
@@ -320,11 +367,15 @@ impl QueryService {
         };
         cancelled()?;
         let waiting = Instant::now();
-        let visibility = request.visibility;
-        let (snapshot, grant) = self
-            .memory
-            .admit(registration.memory(), registration, || capture(visibility))
-            .await?;
+
+        let (snapshot, grant) = tokio::select! {
+            biased;
+            changed = drop_started.changed() => {
+                changed.map_err(|_| EngineError::Closed)?;
+                return Err(EngineError::DropPending { operation: drop_started.borrow().clone() });
+            }
+            admitted = self.memory.admit(registration.memory(), registration, bound.instances, || capture(bound.visibility)) => admitted?,
+        };
         registration.metrics().admitted(waiting.elapsed());
         registration.set_state(QueryState::Running);
         #[cfg(test)]
@@ -334,6 +385,7 @@ impl QueryService {
         #[cfg(test)]
         let resolution = self.hooks.resolution_probe();
         let snapshot = snapshot
+            .with_grant(grant.delta)
             .resolve(&self.read, &self.config.write, move || {
                 #[cfg(test)]
                 resolution.check();
@@ -341,25 +393,32 @@ impl QueryService {
             })
             .await?;
         let snapshot = Arc::new(snapshot);
-        let stream = session::plan_params(
-            self.context(registration, &snapshot, limits),
-            &request.sql,
-            &request.params,
-            self.spill_for_query(registration.clone())?,
-        )
-        .await?;
+        bound
+            .provider
+            .bind(self.context(registration, &snapshot, bound.limits))?;
+        bound.memory.install(grant.operators);
+        let stream = session::execute(bound.frame).await?;
         Ok(Prepared {
             stream,
             snapshot,
-            grant,
+            operators: bound.memory,
         })
     }
 }
 
+struct BoundQuery {
+    visibility: Visibility,
+    limits: QueryLimits,
+    provider: Arc<table::KivoTable>,
+    memory: Arc<memory::OperatorPool>,
+    frame: datafusion::dataframe::DataFrame,
+    instances: u64,
+}
+
 struct Prepared {
+    operators: Arc<memory::OperatorPool>,
     stream: BatchStream,
     snapshot: Arc<QuerySnapshot>,
-    grant: MemoryGrant,
 }
 
 impl QueryService {
@@ -370,7 +429,8 @@ impl QueryService {
         snapshot: &Arc<QuerySnapshot>,
         limits: QueryLimits,
     ) -> Arc<ScanContext> {
-        let executor = QueryExecutor::new(self.read.clone(), registration.clone());
+        let executor =
+            QueryExecutor::new(self.read.clone(), registration.clone(), snapshot.clone());
         Arc::new(ScanContext {
             snapshot: snapshot.clone(),
             schema: relation::table_schema(snapshot.view().schema()),

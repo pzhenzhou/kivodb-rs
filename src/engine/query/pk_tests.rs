@@ -340,6 +340,9 @@ async fn released(
 ) {
     use datafusion::execution::memory_pool::MemoryPool;
     tokio::time::timeout(Duration::from_secs(10), async {
+        // A Weak reference stops upgrading before Registration::drop removes the
+        // registry entry. Wait for that removal through the registry protocol.
+        service.registry.drained().await;
         while registration.upgrade().is_some() || memory.reserved() != 0 {
             tokio::task::yield_now().await;
         }

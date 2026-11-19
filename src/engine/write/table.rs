@@ -123,6 +123,7 @@ pub(crate) struct Table {
     pub(super) history_format: Option<Arc<HistoryFormat>>,
     pub(super) backlog: Mutex<backlog::State>,
     pub(super) readers: Arc<AtomicUsize>,
+    pub(super) drop_started: watch::Sender<String>,
     pub(super) query_metrics: Arc<QueryMetrics>,
     pub(super) service: Arc<WriteService>,
     pub(super) gate: Mutex<Gate>,
@@ -185,6 +186,7 @@ impl WriteTable {
             backlog: Mutex::new(backlog::State::default()),
             readers: Arc::new(AtomicUsize::new(0)),
             query_metrics: Arc::default(),
+            drop_started: watch::Sender::default(),
             definition,
             service,
             gate: Mutex::new(Gate {

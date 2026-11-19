@@ -118,6 +118,8 @@ fn statistics_follow_files_across_shards_and_validate_types() {
     let snapshot = snapshot();
     let files = snapshot.files().unwrap();
     let mut columns = PruningColumns {
+        dynamic: HashMap::new(),
+        strict: Vec::new(),
         schema: Arc::new(Schema::new(vec![Field::new("id", DataType::UInt64, false)])),
         paths: HashMap::from([("id".into(), (FieldPath(vec![1]), DataType::UInt64))]),
     };
@@ -294,6 +296,8 @@ fn bloom_contained_is_false_or_unknown_and_requires_exact_types() {
     let snapshot = snapshot();
     let files = snapshot.files().unwrap();
     let columns = PruningColumns {
+        dynamic: HashMap::new(),
+        strict: Vec::new(),
         schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
         paths: HashMap::from([("id".into(), (path.clone(), DataType::Int64))]),
     };

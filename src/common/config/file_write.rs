@@ -6,6 +6,9 @@ use super::{ANALYTICS_DATA_MAX_BYTES, ConfigError};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FileWriteConfig {
+    pub shred_max_fields: usize,
+    pub shred_max_depth: usize,
+    pub shred_min_percent: u8,
     pub target_bytes: u64,
     pub file_bytes: u64,
     pub input_bytes: u64,
@@ -23,6 +26,9 @@ pub struct FileWriteConfig {
 impl Default for FileWriteConfig {
     fn default() -> Self {
         Self {
+            shred_max_fields: 0,
+            shred_max_depth: 4,
+            shred_min_percent: 50,
             target_bytes: 128 << 20,
             file_bytes: ANALYTICS_DATA_MAX_BYTES,
             input_bytes: 256 << 20,
@@ -39,7 +45,11 @@ impl Default for FileWriteConfig {
 }
 impl FileWriteConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.target_bytes == 0
+        if self.shred_max_fields > 1024
+            || self.shred_max_depth == 0
+            || self.shred_max_depth > usize::from(super::MAX_ANALYTICS_DATA_DEPTH) / 3
+            || self.shred_min_percent > 100
+            || self.target_bytes == 0
             || self.target_bytes > self.file_bytes
             || self.file_bytes > ANALYTICS_DATA_MAX_BYTES
             || self.upload_bytes != ANALYTICS_DATA_MAX_BYTES

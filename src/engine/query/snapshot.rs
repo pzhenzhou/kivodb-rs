@@ -39,6 +39,8 @@ pub(crate) struct QuerySnapshot {
 struct Parts {
     view: Arc<ReadView>,
     delta: Delta,
+    // The last snapshot owner releases its resolved increment and its charge together.
+    grant: Option<datafusion::execution::memory_pool::MemoryReservation>,
 }
 
 enum Delta {
@@ -54,8 +56,19 @@ impl QuerySnapshot {
             parts: Some(Parts {
                 view,
                 delta: increment.map_or(Delta::None, Delta::Pinned),
+                grant: None,
             }),
         }
+    }
+
+    pub(super) fn with_grant(
+        mut self,
+        grant: datafusion::execution::memory_pool::MemoryReservation,
+    ) -> Self {
+        if grant.size() > 0 {
+            self.parts.as_mut().expect("captured snapshot").grant = Some(grant);
+        }
+        self
     }
 
     pub(crate) fn increment(&self) -> Option<&Increment> {
@@ -120,6 +133,7 @@ impl QuerySnapshot {
             self.parts = Some(Parts {
                 view: Arc::new(view),
                 delta: Delta::Resolved { after },
+                grant: parts.grant,
             });
             Ok(self)
         })

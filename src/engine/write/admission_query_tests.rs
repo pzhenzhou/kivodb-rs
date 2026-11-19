@@ -100,7 +100,7 @@ async fn t9_fifo_and_release_between_check_and_wait() {
     let registry = Arc::new(Registry::default());
     let first = register(&memory, &registry, &table, config.memory_bytes);
     let first_grant = memory
-        .admit(first.memory(), &first, || {
+        .admit(first.memory(), &first, 1, || {
             table.capture(Visibility::Indexed)
         })
         .await
@@ -111,10 +111,10 @@ async fn t9_fifo_and_release_between_check_and_wait() {
     let second = register(&memory, &registry, &table, config.memory_bytes);
     let third = register(&memory, &registry, &table, minimum);
     let (entered, release) = hold(&memory);
-    let mut second_wait = Box::pin(memory.admit(second.memory(), &second, || {
+    let mut second_wait = Box::pin(memory.admit(second.memory(), &second, 1, || {
         table.capture(Visibility::RealTime)
     }));
-    let mut third_wait = Box::pin(memory.admit(third.memory(), &third, || {
+    let mut third_wait = Box::pin(memory.admit(third.memory(), &third, 1, || {
         table.capture(Visibility::Indexed)
     }));
     assert!(poll!(&mut second_wait).is_pending());
@@ -169,7 +169,7 @@ async fn t10_queue_bounds_and_no_snapshot_for_token_waiters() {
     let registry = Arc::new(Registry::default());
     let first = register(&memory, &registry, &table, minimum);
     let grant = memory
-        .admit(first.memory(), &first, || {
+        .admit(first.memory(), &first, 1, || {
             table.capture(Visibility::Indexed)
         })
         .await
@@ -179,10 +179,10 @@ async fn t10_queue_bounds_and_no_snapshot_for_token_waiters() {
     let fourth = register(&memory, &registry, &table, minimum);
     let small = register(&memory, &registry, &table, minimum - 1);
     {
-        let second_wait = memory.admit(second.memory(), &second, || {
+        let second_wait = memory.admit(second.memory(), &second, 1, || {
             table.capture(Visibility::Indexed)
         });
-        let third_wait = memory.admit(third.memory(), &third, || {
+        let third_wait = memory.admit(third.memory(), &third, 1, || {
             table.capture(Visibility::Indexed)
         });
         tokio::pin!(second_wait, third_wait);
@@ -196,7 +196,7 @@ async fn t10_queue_bounds_and_no_snapshot_for_token_waiters() {
         );
         assert_eq!(second.memory().reserved() + third.memory().reserved(), 0);
         let error = memory
-            .admit(fourth.memory(), &fourth, || {
+            .admit(fourth.memory(), &fourth, 1, || {
                 panic!("queue-full cannot capture")
             })
             .await
@@ -209,7 +209,7 @@ async fn t10_queue_bounds_and_no_snapshot_for_token_waiters() {
             }
         ));
         let error = memory
-            .admit(small.memory(), &small, || {
+            .admit(small.memory(), &small, 1, || {
                 panic!("impossible minimum cannot capture")
             })
             .await
@@ -244,7 +244,7 @@ async fn t11_cancel_seal_capture_error_and_unwind_release_queue() {
         let registry = Arc::new(Registry::default());
         let first = register(&memory, &registry, &table, minimum);
         let grant = memory
-            .admit(first.memory(), &first, || {
+            .admit(first.memory(), &first, 1, || {
                 table.capture(Visibility::Indexed)
             })
             .await
@@ -252,10 +252,10 @@ async fn t11_cancel_seal_capture_error_and_unwind_release_queue() {
         let second = register(&memory, &registry, &table, minimum);
         let third = register(&memory, &registry, &table, minimum);
         {
-            let second_wait = memory.admit(second.memory(), &second, || {
+            let second_wait = memory.admit(second.memory(), &second, 1, || {
                 table.capture(Visibility::Indexed)
             });
-            let third_wait = memory.admit(third.memory(), &third, || {
+            let third_wait = memory.admit(third.memory(), &third, 1, || {
                 table.capture(Visibility::Indexed)
             });
             tokio::pin!(second_wait, third_wait);
@@ -296,7 +296,9 @@ async fn t11_cancel_seal_capture_error_and_unwind_release_queue() {
     ] {
         assert!(
             memory
-                .admit(registration.memory(), &registration, || Err(error.clone()))
+                .admit(registration.memory(), &registration, 1, || Err(
+                    error.clone()
+                ))
                 .await
                 .is_err()
         );
@@ -306,7 +308,7 @@ async fn t11_cancel_seal_capture_error_and_unwind_release_queue() {
         let registration = registration.clone();
         async move {
             let _ = memory
-                .admit(registration.memory(), &registration, || {
+                .admit(registration.memory(), &registration, 1, || {
                     panic!("capture unwind probe")
                 })
                 .await;
@@ -314,7 +316,7 @@ async fn t11_cancel_seal_capture_error_and_unwind_release_queue() {
     });
     assert!(task.await.unwrap_err().is_panic());
     let grant = memory
-        .admit(registration.memory(), &registration, || {
+        .admit(registration.memory(), &registration, 1, || {
             table.capture(Visibility::Indexed)
         })
         .await
@@ -347,7 +349,7 @@ async fn t12_recaptures_after_write_and_does_not_lose_release() {
     reservation.try_grow(minimum as usize).unwrap();
     let registration = register(&memory, &registry, &table, 2 * minimum);
     let (entered, release) = hold(&memory);
-    let mut waiting = Box::pin(memory.admit(registration.memory(), &registration, || {
+    let mut waiting = Box::pin(memory.admit(registration.memory(), &registration, 1, || {
         table.capture(Visibility::RealTime)
     }));
     assert!(poll!(&mut waiting).is_pending());
@@ -500,15 +502,15 @@ async fn t11_public_cancel_close_and_drop_drain_waiters() {
                     }
                     tokio::task::yield_now().await;
                 }
-                release_second.send(()).unwrap();
-                release_first.send(()).unwrap();
-                let mut cursor = first.await.unwrap().unwrap();
-                while cursor.next().await.unwrap().is_some() {}
-                drop(cursor);
+                let _ = release_second.send(());
                 assert!(matches!(
                     second.await.unwrap(),
                     Err(EngineError::Dropped | EngineError::DropPending { .. })
                 ));
+                release_first.send(()).unwrap();
+                let mut cursor = first.await.unwrap().unwrap();
+                while cursor.next().await.unwrap().is_some() {}
+                drop(cursor);
                 dropping.await.unwrap().unwrap();
                 db.close().await.unwrap();
             }
@@ -545,7 +547,7 @@ async fn t11_cancelled_head_releases_third_query() {
     let registry = Arc::new(Registry::default());
     let first = register(&memory, &registry, &table, minimum);
     let first_grant = memory
-        .admit(first.memory(), &first, || {
+        .admit(first.memory(), &first, 1, || {
             table.capture(Visibility::Indexed)
         })
         .await
@@ -553,10 +555,10 @@ async fn t11_cancelled_head_releases_third_query() {
     let second = register(&memory, &registry, &table, minimum);
     let third = register(&memory, &registry, &table, minimum);
     {
-        let second_wait = memory.admit(second.memory(), &second, || {
+        let second_wait = memory.admit(second.memory(), &second, 1, || {
             table.capture(Visibility::Indexed)
         });
-        let third_wait = memory.admit(third.memory(), &third, || {
+        let third_wait = memory.admit(third.memory(), &third, 1, || {
             table.capture(Visibility::Indexed)
         });
         tokio::pin!(second_wait, third_wait);
@@ -600,7 +602,7 @@ async fn t10_delta_grant_above_pool_is_rejected_without_waiting() {
     // The direct view isolates the global-pool bound from the smaller M_q bound.
     let registration = register(&memory, &registry, &table, grant);
     {
-        let waiting = memory.admit(registration.memory(), &registration, || {
+        let waiting = memory.admit(registration.memory(), &registration, 1, || {
             table.capture(Visibility::RealTime)
         });
         tokio::pin!(waiting);
@@ -636,7 +638,7 @@ async fn admission_small_shrinks_do_not_recapture_below_minimum() {
     let registry = Arc::new(Registry::default());
     let first = register(&memory, &registry, &table, config.memory_bytes);
     let first_grant = memory
-        .admit(first.memory(), &first, || {
+        .admit(first.memory(), &first, 1, || {
             table.capture(Visibility::Indexed)
         })
         .await
@@ -647,7 +649,7 @@ async fn admission_small_shrinks_do_not_recapture_below_minimum() {
     let head = register(&memory, &registry, &table, config.memory_bytes);
     let captures = AtomicUsize::new(0);
     let (entered, mut release) = hold(&memory);
-    let mut waiting = Box::pin(memory.admit(head.memory(), &head, || {
+    let mut waiting = Box::pin(memory.admit(head.memory(), &head, 1, || {
         captures.fetch_add(1, Ordering::Relaxed);
         table.capture(Visibility::Indexed)
     }));
@@ -708,4 +710,44 @@ async fn admission_small_shrinks_do_not_recapture_below_minimum() {
     drop((batches, grant, head));
     drained(&memory, &registry, &table).await;
     db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn stateful_query_is_budgeted_before_snapshot_or_object_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let objects = Arc::new(Memory::default());
+    let mut config = publication_tests::configured(&dir);
+    config.threads.total = 7;
+    config.threads.read_ratio = 1.0;
+    assert!(config.threads.groups().unwrap().read > 1);
+    let minimum = config.query.operator_min_bytes;
+    let db = Database::initialize(objects.clone(), config, "budget".into())
+        .await
+        .unwrap();
+    let table = maintenance_tests::create(&db, "budget").await;
+    let put = table.put(tests::batch(vec![1, 2, 3])).await.unwrap();
+    table.await_queryable(put.revision()).await.unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    let sql = "SELECT id,count(*) AS n FROM budget GROUP BY id ORDER BY n,id";
+    let mut request = super::indexed(sql);
+    request.memory_bytes = Some(minimum);
+    objects.ranges.lock().unwrap().requests.clear();
+    assert!(matches!(
+        table.query(request).await,
+        Err(EngineError::ResourceExhausted {
+            resource: "query memory grant"
+        })
+    ));
+    assert!(objects.ranges.lock().unwrap().requests.is_empty());
+    assert_eq!(query_tests::readers(&table), 0);
+    let mut cursor = table.query(super::indexed(sql)).await.unwrap();
+    let mut count = 0;
+    while let Some(batch) = cursor.next().await.unwrap() {
+        count += batch.num_rows();
+    }
+    assert_eq!(count, 3);
+    drop(cursor);
+    db.close().await.unwrap();
+    assert_eq!(table.inner.service.queries.memory().reserved(), 0);
 }

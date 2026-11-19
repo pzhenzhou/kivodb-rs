@@ -16,16 +16,22 @@ use crate::storage::segment_checksum;
 pub(super) struct QueryExecutor {
     runtime: Handle,
     registration: Arc<Registration>,
+    _snapshot: Arc<super::QuerySnapshot>,
     /// Each task holds the executor. A Vortex handle holds only a weak
     /// reference, and it must stay valid while a task can spawn more work.
     this: Weak<QueryExecutor>,
 }
 
 impl QueryExecutor {
-    pub(super) fn new(runtime: Handle, registration: Arc<Registration>) -> Arc<Self> {
+    pub(super) fn new(
+        runtime: Handle,
+        registration: Arc<Registration>,
+        snapshot: Arc<super::QuerySnapshot>,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|this| Self {
             runtime,
             registration,
+            _snapshot: snapshot,
             this: this.clone(),
         })
     }

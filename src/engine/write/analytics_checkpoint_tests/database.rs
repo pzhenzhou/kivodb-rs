@@ -98,6 +98,34 @@ impl<S: MetadataObjects + DataObjects + 'static> Database<S> {
         Ok(Self { database })
     }
 
+    pub(in crate::write) async fn compact(&self, table: &WriteTable) {
+        let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+        let reader = Arc::new(Reader {
+            objects: self.object_clients().maintenance.clone(),
+            definition: table.inner.definition.clone(),
+            format: table.inner.history_format.clone().unwrap(),
+            fail: AtomicBool::new(false),
+            reads: Mutex::new(Vec::new()),
+            pk_reads: AtomicUsize::new(0),
+        });
+        let files = super::fixtures::fixture_files(&reader, snapshot.clone()).await;
+        table
+            .bind_analytics_compaction(crate::checkpoint::compaction::Readers {
+                files: Arc::new(super::fixtures::FilesFixture {
+                    snapshot: snapshot.clone(),
+                    files,
+                }),
+                rows: reader,
+            })
+            .await
+            .unwrap();
+        let result = table.request_compaction().unwrap().wait().await.unwrap();
+        assert!(result.publication.is_some());
+        table.publish_checkpoint().unwrap().wait().await.unwrap();
+        table.discard_local_checkpoint().await.unwrap();
+        assert!(table.read_view().unwrap().directories().unwrap().generation > snapshot.generation);
+    }
+
     pub fn writer(&self, identity: &LogIdentity) -> Result<WriteTable, EngineError> {
         let table = self.database.writer(identity)?;
         let available = table

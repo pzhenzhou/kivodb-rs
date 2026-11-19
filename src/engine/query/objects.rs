@@ -57,35 +57,73 @@ impl ReadRetry {
         registration: &Registration,
         read: &str,
         deadline: Instant,
-        mut attempt: Attempt,
+        attempt: Attempt,
     ) -> Result<T, EngineError>
     where
         Attempt: FnMut() -> Output,
         Output: Future<Output = Result<T, EngineError>>,
     {
-        let mut failures = 0;
-        loop {
+        self.verified(registration, read, deadline, attempt, Ok)
+            .await
+    }
+
+    /// A verification reread consumes the same deadline, quota and attempt
+    /// count as a transient origin failure. Only a decoder can request it.
+    pub(super) async fn verified<T, V, F: Future<Output = Result<T, EngineError>>>(
+        &self,
+        registration: &Registration,
+        read: &str,
+        deadline: Instant,
+        mut fetch: impl FnMut() -> F,
+        mut verify: impl FnMut(T) -> Result<V, EngineError>,
+    ) -> Result<V, EngineError> {
+        let mut reread = false;
+        for attempt in 1..=self.config.attempts {
             if registration.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
-            let error = match attempt().await {
-                Ok(value) => {
-                    self.quota.succeeded(failures > 0);
-                    return Ok(value);
-                }
+            if Instant::now() >= deadline {
+                return Err(read_error(ReadError::Deadline));
+            }
+            let result = fetch().await;
+            if registration.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
+            if Instant::now() >= deadline {
+                return Err(read_error(ReadError::Deadline));
+            }
+            let error = match result {
+                Ok(raw) => match verify(raw) {
+                    Ok(value) => {
+                        self.quota.succeeded(attempt > 1);
+                        return Ok(value);
+                    }
+                    Err(EngineError::Corruption { reason }) => {
+                        if reread {
+                            return Err(failure::corrupt(format!(
+                                "{read}: {reason} after one re-read"
+                            )));
+                        }
+                        if attempt == self.config.attempts || !self.quota.try_retry() {
+                            return Err(failure::corrupt(format!("{read}: {reason}")));
+                        }
+                        reread = true;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                },
                 Err(error) => error,
             };
-            failures += 1;
             if error.retry_class() != RetryClass::Transient {
                 return Err(error);
             }
-            let delay = self.config.backoff(failures, entropy());
-            if failures >= self.config.attempts
+            let delay = self.config.backoff(attempt, entropy());
+            if attempt == self.config.attempts
                 || Instant::now() + delay >= deadline
                 || !self.quota.try_retry()
             {
                 return Err(EngineError::Object(ObjectError::Transient(format!(
-                    "{read}: unavailable after {failures} attempts: {error}"
+                    "{read}: unavailable after {attempt} attempts: {error}"
                 ))));
             }
             tokio::select! {
@@ -93,6 +131,7 @@ impl ReadRetry {
                 () = tokio::time::sleep(delay) => {}
             }
         }
+        Err(read_error(ReadError::Deadline))
     }
 }
 
@@ -126,6 +165,25 @@ impl QueryReads {
         range: ByteRange,
     ) -> Result<bytes::Bytes, EngineError> {
         let deadline = self.retry.deadline();
+        let name = format!(
+            "object {} bytes {}..{}",
+            object.key(),
+            range.offset(),
+            range.end()
+        );
+        self.retry
+            .run(&self.registration, &name, deadline, || {
+                self.once(object, range, deadline)
+            })
+            .await
+    }
+
+    pub(super) async fn once(
+        &self,
+        object: &Arc<ObjectRef>,
+        range: ByteRange,
+        deadline: Instant,
+    ) -> Result<bytes::Bytes, EngineError> {
         let request = ReadRequest {
             object: object.clone(),
             range,
@@ -134,20 +192,13 @@ impl QueryReads {
             deadline,
             cancellation: self.registration.reads().clone(),
         };
-        let name = format!(
-            "object {} bytes {}..{}",
-            object.key(),
-            range.offset(),
-            range.end()
-        );
-        let read = self
-            .retry
-            .run(&self.registration, &name, deadline, || {
-                let request = request.clone();
-                async move { self.source.read(request).await.map_err(read_error) }
-            })
-            .await?;
-        Ok(read.bytes().clone())
+        Ok(self
+            .source
+            .read(request)
+            .await
+            .map_err(read_error)?
+            .bytes()
+            .clone())
     }
 }
 
@@ -172,12 +223,25 @@ fn range_error(error: impl std::fmt::Display) -> EngineError {
 #[derive(Clone)]
 pub(super) struct FileReader {
     object: Arc<ObjectRef>,
-    reads: QueryReads,
+    pub(super) reads: QueryReads,
+    single_attempt: bool,
 }
 
 impl FileReader {
     pub(super) fn new(object: Arc<ObjectRef>, reads: QueryReads) -> Self {
-        Self { object, reads }
+        Self {
+            object,
+            reads,
+            single_attempt: false,
+        }
+    }
+
+    pub(super) fn segment(object: Arc<ObjectRef>, reads: QueryReads) -> Self {
+        Self {
+            object,
+            reads,
+            single_attempt: true,
+        }
     }
 }
 
@@ -197,13 +261,35 @@ impl VortexReadAt for FileReader {
         length: usize,
         alignment: Alignment,
     ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
+        self.positioned(
+            offset,
+            length,
+            alignment,
+            self.single_attempt.then(|| self.reads.deadline()),
+        )
+    }
+}
+
+impl FileReader {
+    pub(super) fn positioned(
+        &self,
+        offset: u64,
+        length: usize,
+        alignment: Alignment,
+        deadline: Option<Instant>,
+    ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
         let object = self.object.clone();
         let reads = self.reads.clone();
         Box::pin(async move {
             let range = ByteRange::new(offset, length as u64, object.length())
                 .map_err(range_error)
                 .map_err(to_vortex)?;
-            let bytes = reads.read(&object, range).await.map_err(to_vortex)?;
+            let bytes = if let Some(deadline) = deadline {
+                reads.once(&object, range, deadline).await
+            } else {
+                reads.read(&object, range).await
+            }
+            .map_err(to_vortex)?;
             let buffer = if alignment.is_ptr_aligned(bytes.as_ptr()) {
                 ByteBuffer::from_bytes_aligned(bytes, alignment)
             } else {
@@ -246,7 +332,13 @@ impl FileDeletions {
             .cache
             .object(
                 object,
-                || async { self.reads.read(object, range).await.map(ByteBuffer::from) },
+                &self.reads,
+                |deadline| async move {
+                    self.reads
+                        .once(object, range, deadline)
+                        .await
+                        .map(ByteBuffer::from)
+                },
                 |bytes| {
                     selection::decode(
                         bytes::Bytes::copy_from_slice(bytes.as_slice()),
@@ -385,4 +477,70 @@ mod tests {
             .await;
         assert!(matches!(result, Err(EngineError::Cancelled)));
     }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn checksum_and_transient_failures_share_attempts_and_deadline() {
+    use std::cell::Cell;
+    use std::time::Duration;
+    let registration = crate::query::tests::registration();
+    let retry = ReadRetry::new(
+        ReadRetryConfig {
+            attempts: 3,
+            total: Duration::from_secs(2),
+            backoff_base: Duration::from_millis(1),
+            backoff_max: Duration::from_millis(1),
+        },
+        Arc::default(),
+    );
+    let calls = Cell::new(0);
+    let result = retry
+        .verified(
+            &registration,
+            "data",
+            retry.deadline(),
+            || {
+                let n = calls.get() + 1;
+                calls.set(n);
+                async move {
+                    if n == 1 {
+                        Err(EngineError::Object(ObjectError::Transient("slow".into())))
+                    } else {
+                        Ok(n)
+                    }
+                }
+            },
+            |n| {
+                if n == 2 {
+                    Err(failure::corrupt("crc"))
+                } else {
+                    Ok(n)
+                }
+            },
+        )
+        .await;
+    assert_eq!(result.unwrap(), 3);
+    calls.set(0);
+    let deadline = retry.deadline();
+    let result = retry
+        .verified(
+            &registration,
+            "data",
+            deadline,
+            || {
+                calls.set(calls.get() + 1);
+                async {
+                    tokio::time::sleep_until(deadline).await;
+                    Ok(())
+                }
+            },
+            |_| Err::<(), _>(failure::corrupt("crc")),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(EngineError::Object(ObjectError::Transient(_)))
+    ));
+    assert_eq!(calls.get(), 1);
 }

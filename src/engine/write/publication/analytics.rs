@@ -127,6 +127,7 @@ pub(super) async fn start_analytics(
     {
         return Err(checkpoint::corrupt("analytics frozen capture"));
     }
+    frozen.snapshot.validate_pk_coverage()?;
     let bounds = remote.bounds.single_attempt();
     let mut remaining = config.retry_attempts;
     let key =

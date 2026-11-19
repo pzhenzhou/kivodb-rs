@@ -48,6 +48,7 @@ pub(super) fn conform(
 }
 
 fn column_to(column: ArrayRef, field: &Field) -> Result<ArrayRef, EngineError> {
+    let column = storage::shredding::decode(column, field).map_err(failure::corrupt)?;
     let mismatch = || {
         failure::corrupt(format!(
             "column {}: actual {:?}, expected {:?}",

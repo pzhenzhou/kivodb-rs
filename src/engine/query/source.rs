@@ -18,6 +18,8 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures_util::{StreamExt, stream};
 use tokio::sync::{OnceCell, oneshot};
+use vortex::array::expr::transform::replace;
+use vortex::array::expr::{Expression, root};
 use vortex::array::stats::StatsSet;
 use vortex::buffer::Buffer;
 use vortex::dtype::{DType, FieldPath};
@@ -269,14 +271,54 @@ impl BaseScan {
             rows,
             charge,
         } = prepared;
+        use vortex::arrow::ArrowSessionExt;
+        let inferred = self
+            .session
+            .arrow()
+            .to_arrow_schema(opened.dtype())
+            .map_err(from_vortex)?;
+        let projection = options
+            .projection
+            .paths
+            .as_ref()
+            .and_then(|paths| paths.projection(options.stored, &inferred, &file.visibility));
+        let dtype = projection
+            .as_ref()
+            .map(|p| p.return_dtype(opened.dtype()))
+            .transpose()
+            .map_err(from_vortex)?;
+        let inferred = match &dtype {
+            Some(dtype) => self
+                .session
+                .arrow()
+                .to_arrow_schema(dtype)
+                .map_err(from_vortex)?,
+            None => inferred,
+        };
+        let stored = crate::storage::shredding::file_schema(options.stored, &inferred);
         let output = options.output;
+        let path_filter = options
+            .pushdown
+            .1
+            .as_ref()
+            .and_then(|p| super::path_filter::for_file(p, &file.visibility));
+        #[cfg(test)]
+        super::path_probe::record(
+            file.visibility.schema.identity(),
+            file.visibility.file().data().file_id(),
+            projection.as_ref(),
+            path_filter.is_some(),
+        );
         let source = Arc::new(VisibleFileSource {
+            path_filter,
+            projection,
+            dtype,
             inner: opened.data_source().map_err(from_vortex)?,
             selection,
             row_range: rows,
         });
         let adapter = VortexDataSource::builder(source, self.session.clone())
-            .with_arrow_schema(options.stored.clone())
+            .with_arrow_schema(stored)
             .with_some_projection(options.projection.for_file(file.visibility.file()))
             .build()
             .await
@@ -337,7 +379,7 @@ impl BaseScan {
             .get_or_try_init(|| async {
                 let footer = self
                     .cache
-                    .open_footer(object, || async {
+                    .open_footer(object, &self.reads.registration, || async {
                         let opened = self
                             .session
                             .open_options()
@@ -369,7 +411,7 @@ impl BaseScan {
                 }))
             })
             .await?;
-        let direct = FileReader::new(object.clone(), self.reads.clone());
+        let direct = FileReader::segment(object.clone(), self.reads.clone());
         let opened = self
             .session
             .open_options()
@@ -400,6 +442,9 @@ fn empty(schema: &SchemaRef) -> SendableRecordBatchStream {
 
 /// One file's Vortex source with its visible-row selection.
 struct VisibleFileSource {
+    path_filter: Option<Expression>,
+    projection: Option<Expression>,
+    dtype: Option<DType>,
     inner: DataSourceRef,
     selection: Selection,
     row_range: Range<u64>,
@@ -409,7 +454,7 @@ type Boxed<'a, T> = Pin<Box<dyn Future<Output = VortexResult<T>> + Send + 'a>>;
 
 impl DataSource for VisibleFileSource {
     fn dtype(&self) -> &DType {
-        self.inner.dtype()
+        self.dtype.as_ref().unwrap_or_else(|| self.inner.dtype())
     }
 
     // `row_count` and `byte_size` keep the default `Absent`: the physical
@@ -418,12 +463,24 @@ impl DataSource for VisibleFileSource {
     // Expanded form of the `#[async_trait]` signature declared by Vortex.
     fn scan<'life0, 'async_trait>(
         &'life0 self,
-        request: ScanRequest,
+        mut request: ScanRequest,
     ) -> Boxed<'async_trait, DataSourceScanRef>
     where
         'life0: 'async_trait,
         Self: 'async_trait,
     {
+        if let Some(projected) = &self.projection {
+            request.projection = replace(request.projection, &root(), projected.clone());
+            request.filter = request
+                .filter
+                .map(|f| replace(f, &root(), projected.clone()));
+        }
+        if let Some(f) = &self.path_filter {
+            request.filter = Some(match request.filter {
+                Some(other) => vortex::array::expr::and(other, f.clone()),
+                None => f.clone(),
+            });
+        }
         self.inner.scan(ScanRequest {
             selection: self.selection.clone(),
             row_range: Some(self.row_range.clone()),

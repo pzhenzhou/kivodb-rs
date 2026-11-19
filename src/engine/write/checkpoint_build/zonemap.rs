@@ -2,8 +2,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow_array::BooleanArray;
-
 use super::{FreezeState, Ready};
 use crate::checkpoint::analytics::{format_error, metadata};
 use crate::checkpoint::compaction::catalog::FileChange;
@@ -19,7 +17,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         &self,
         state: &mut FreezeState,
         previous: &DirectorySnapshot,
-        mut entries: Vec<zonemap::Entry>,
+        entries: Vec<zonemap::Entry>,
         changes: &[FileChange],
     ) -> Result<Arc<zonemap::Snapshot>, EngineError> {
         let layout = zonemap::Layout::new(
@@ -39,43 +37,6 @@ impl<S: DataObjects + 'static> Ready<S> {
             .iter()
             .map(|key| key.file_id().to_owned())
             .collect::<Vec<_>>();
-        // New files are covered in their publication generation. Confirm only
-        // surviving uncovered files written by an earlier format revision.
-        if previous
-            .exact
-            .as_ref()
-            .is_some_and(|exact| exact.generation().0 == previous.generation)
-        {
-            let replaced = entries
-                .iter()
-                .map(|entry| entry.file.file_id().to_owned())
-                .chain(removed.iter().cloned())
-                .collect::<std::collections::HashSet<_>>();
-            for stored in &directory.shards {
-                let covered = stored
-                    .shard
-                    .batch()
-                    .column_by_name("pk_covered")
-                    .and_then(|array| array.as_any().downcast_ref::<BooleanArray>())
-                    .ok_or_else(|| corrupt("file metadata coverage column"))?;
-                if covered.true_count() == covered.len() {
-                    continue;
-                }
-                for row in 0..stored.shard.len() {
-                    if covered.value(row) {
-                        continue;
-                    }
-                    let mut entry = stored
-                        .shard
-                        .entry(&layout, row, self.view.schema().limits().max_key_bytes)
-                        .map_err(format_error)?;
-                    if !entry.pk_covered && !replaced.contains(entry.file.file_id()) {
-                        entry.pk_covered = true;
-                        entries.push(entry);
-                    }
-                }
-            }
-        }
         let updates = directory
             .update(
                 &layout,

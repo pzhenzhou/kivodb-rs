@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType, SchemaRef, TimeUnit};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::datasource::source::DataSource;
 use datafusion::error::Result as DataFusionResult;
 use datafusion::logical_expr::Operator;
@@ -17,7 +17,10 @@ use crate::query::conform;
 
 /// Safe conjuncts over the file schema. DataFusion retains the full predicate.
 #[derive(Default)]
-pub(in crate::query) struct Pushdown(Vec<Arc<dyn PhysicalExpr>>);
+pub(in crate::query) struct Pushdown(
+    Vec<Arc<dyn PhysicalExpr>>,
+    pub(in crate::query) Option<Arc<dyn PhysicalExpr>>,
+);
 
 impl Pushdown {
     pub(in crate::query) fn new(
@@ -28,6 +31,18 @@ impl Pushdown {
         let Some(predicate) = predicate else {
             return Self::default();
         };
+        let mut dynamic = false;
+        let mut strict = false;
+        let _ = predicate.apply(|e| {
+            if let Some(fun) = e.downcast_ref::<datafusion::physical_expr::ScalarFunctionExpr>() {
+                dynamic |= matches!(fun.name(), "variant_get" | "try_variant_get");
+                strict |= fun.name() == "variant_get" && fun.args().len() == 3;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        if strict {
+            return Self(Vec::new(), Some(predicate.clone()));
+        }
         let stored = conform::file_schema(table, relation);
         let filters = utils::split_conjunction(predicate)
             .into_iter()
@@ -52,7 +67,7 @@ impl Pushdown {
                     .map(|rewritten| rewritten.data)
             })
             .collect();
-        Self(filters)
+        Self(filters, dynamic.then(|| predicate.clone()))
     }
 
     /// Keep the existing source if the adapter cannot convert a safe conjunct.

@@ -33,9 +33,13 @@ impl<T: Clone> Flights<T> {
     pub(super) async fn read<F: Future<Output = Outcome<T>>>(
         &self,
         key: StoreKey,
+        registration: &crate::query::registry::Registration,
         fetch: impl FnOnce() -> F,
     ) -> Outcome<T> {
         loop {
+            if registration.is_cancelled() {
+                return Err(registration.stop_reason());
+            }
             let candidate = Arc::new(watch::channel(None).0);
             let existing = {
                 let mut active = self.active.lock().map_err(|_| poisoned())?;
@@ -62,7 +66,11 @@ impl<T: Clone> Flights<T> {
                             other => return other,
                         }
                     }
-                    result.changed().await.map_err(|_| poisoned())?;
+                    tokio::select! {
+                        biased;
+                        _ = registration.cancelled() => return Err(registration.stop_reason()),
+                        changed = result.changed() => changed.map_err(|_| poisoned())?,
+                    }
                 }
             } else {
                 let leader = Leader {

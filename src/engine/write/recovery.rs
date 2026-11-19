@@ -208,6 +208,7 @@ impl WriteTable {
             )
             .await?,
         ));
+        snapshot.validate_pk_coverage()?;
         // Keep both source-owned decoded pages and the consumer's reservation.
         let pin = self
             .inner

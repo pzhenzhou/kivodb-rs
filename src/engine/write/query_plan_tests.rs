@@ -319,4 +319,4 @@ mod pk_query_tests;
 mod count_query_tests;
 
 #[path = "dynamic_query_tests.rs"]
-mod dynamic_query_tests;
+pub(super) mod dynamic_query_tests;

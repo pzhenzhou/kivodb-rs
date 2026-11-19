@@ -10,7 +10,10 @@ use crate::common::identity::OperationId;
 use crate::domain::error::EngineError;
 use crate::wal::{RevisionToken, WalStore};
 
-pub(super) async fn create(db: &Database<Memory>, name: &str) -> WriteTable {
+pub(super) async fn create<S: crate::storage::analytics::file_write::DataObjects + 'static>(
+    db: &Database<S>,
+    name: &str,
+) -> WriteTable {
     let spec: TableSpec = serde_json::from_value(serde_json::json!({"name":name,"columns":{"id":{"type":"int64"}},"keys":{"pk":["id"]},"primary_key":"pk","value":{"nullable":true}})).unwrap();
     let r = db
         .catalog()

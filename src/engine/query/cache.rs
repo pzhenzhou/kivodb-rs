@@ -20,16 +20,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use datafusion::execution::memory_pool::MemoryReservation;
 use futures_util::FutureExt;
 use tokio::runtime::Handle;
+use tokio::time::Instant;
 use vortex::array::buffer::BufferHandle;
 use vortex::buffer::{Alignment, ByteBuffer};
 use vortex::file::{Footer, SegmentSpec};
-use vortex::io::VortexReadAt;
 use vortex::layout::segments::{SegmentFuture, SegmentId, SegmentSource};
 
 use self::flight::Flights;
 use self::store::{CacheValue, Store, StoreKey};
 use super::error::{from_vortex, to_vortex};
-use super::objects::FileReader;
+use super::objects::{FileReader, QueryReads};
 use super::registry::Registration;
 use super::sample::{CacheMetrics, CacheSample};
 use crate::common::config::KivoConfig;
@@ -65,6 +65,13 @@ impl CacheKey<'_> {
 enum BytesSource {
     Cache,
     Origin,
+}
+
+struct CachedRange<'a> {
+    key: StoreKey,
+    length: u64,
+    identity: &'a str,
+    alignment: Alignment,
 }
 
 /// One database owns the tiers, byte metrics and origin-read elections.
@@ -122,20 +129,25 @@ impl ReadCache {
     pub(super) async fn open_footer<F: Future<Output = Result<Footer, EngineError>>>(
         &self,
         object: &Arc<ObjectRef>,
+        registration: &Registration,
         fetch: impl FnOnce() -> F,
     ) -> Result<Footer, EngineError> {
         if let Some(footer) = self.footer(object) {
             return Ok(footer);
         }
         self.footer_flights
-            .read(CacheKey::Footer { object }.stored(), || async {
-                if let Some(footer) = self.footer(object) {
-                    return Ok(footer);
-                }
-                let footer = fetch().await?;
-                self.put_footer(object, footer.clone());
-                Ok(footer)
-            })
+            .read(
+                CacheKey::Footer { object }.stored(),
+                registration,
+                || async {
+                    if let Some(footer) = self.footer(object) {
+                        return Ok(footer);
+                    }
+                    let footer = fetch().await?;
+                    self.put_footer(object, footer.clone());
+                    Ok(footer)
+                },
+            )
             .await
     }
 
@@ -143,14 +155,18 @@ impl ReadCache {
     pub(super) async fn object<T, F: Future<Output = Result<ByteBuffer, EngineError>>>(
         &self,
         object: &Arc<ObjectRef>,
-        fetch: impl Fn() -> F,
+        reads: &QueryReads,
+        fetch: impl Fn(Instant) -> F,
         mut decode: impl FnMut(&ByteBuffer) -> Result<T, EngineError>,
     ) -> Result<T, EngineError> {
         self.read(
-            CacheKey::Object { object }.stored(),
-            object.length(),
-            object.key(),
-            Alignment::none(),
+            CachedRange {
+                key: CacheKey::Object { object }.stored(),
+                length: object.length(),
+                identity: object.key(),
+                alignment: Alignment::none(),
+            },
+            reads,
             fetch,
             |bytes, _| decode(bytes),
         )
@@ -159,13 +175,17 @@ impl ReadCache {
 
     async fn read<T, F: Future<Output = Result<ByteBuffer, EngineError>>>(
         &self,
-        key: StoreKey,
-        length: u64,
-        identity: &str,
-        alignment: Alignment,
-        fetch: impl Fn() -> F,
+        range: CachedRange<'_>,
+        reads: &QueryReads,
+        fetch: impl Fn(Instant) -> F,
         mut decode: impl FnMut(&ByteBuffer, BytesSource) -> Result<T, EngineError>,
     ) -> Result<T, EngineError> {
+        let CachedRange {
+            key,
+            length,
+            identity,
+            alignment,
+        } = range;
         for tier in 0..2 {
             let cached = if tier == 0 {
                 self.store.memory(&key)
@@ -186,7 +206,7 @@ impl ReadCache {
         let mut decoded = None;
         let bytes = self
             .flights
-            .read(key, || async {
+            .read(key, &reads.registration, || async {
                 // Another reader can finish between our lookup and this election.
                 if let Some(CacheValue::Bytes(bytes)) = self.store.memory(&key) {
                     let bytes = bytes.aligned(alignment);
@@ -194,24 +214,24 @@ impl ReadCache {
                     self.metrics.hit(0, bytes.len() as u64);
                     return Ok(bytes);
                 }
-                for attempt in 0..2 {
-                    let bytes = fetch().await?.aligned(alignment);
-                    match decode(&bytes, BytesSource::Origin) {
-                        Ok(value) => {
-                            decoded = Some(value);
-                            self.store.admit(key, CacheValue::Bytes(bytes.clone()));
-                            return Ok(bytes);
-                        }
-                        Err(EngineError::Corruption { reason }) if attempt == 1 => {
-                            return Err(failure::corrupt(format!(
-                                "{identity}: {reason} after one re-read"
-                            )));
-                        }
-                        Err(EngineError::Corruption { .. }) => {}
-                        Err(error) => return Err(error),
-                    }
-                }
-                unreachable!("two attempts either decode or return corruption")
+                let deadline = reads.deadline();
+                let (bytes, value) = reads
+                    .retry
+                    .verified(
+                        &reads.registration,
+                        identity,
+                        deadline,
+                        || fetch(deadline),
+                        |bytes| {
+                            let bytes = bytes.aligned(alignment);
+                            let value = decode(&bytes, BytesSource::Origin)?;
+                            Ok((bytes, value))
+                        },
+                    )
+                    .await?;
+                decoded = Some(value);
+                self.store.admit(key, CacheValue::Bytes(bytes.clone()));
+                Ok(bytes)
             })
             .await?;
         match decoded {
@@ -299,25 +319,38 @@ impl SegmentSource for FileSegments {
             .stored();
             let identity = format!("data object {} segment {id}", cache.object.key());
             let read = cache.cache.read(
-                key,
-                u64::from(spec.length),
-                &identity,
-                spec.alignment,
-                || async {
-                    let buffer = if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
-                        inner.request(id).await
-                    } else {
-                        // Vortex shares only an in-progress future. Bypass it for E7
-                        // so an overlapping request cannot supply the first bad bytes.
-                        direct
-                            .read_at(spec.offset, spec.length as usize, spec.alignment)
-                            .await
+                CachedRange {
+                    key,
+                    length: u64::from(spec.length),
+                    identity: &identity,
+                    alignment: spec.alignment,
+                },
+                &direct.reads,
+                |deadline| {
+                    let attempts = &attempts;
+                    let direct = &direct;
+                    let inner = &inner;
+                    async move {
+                        let buffer = if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                            inner.request(id).await
+                        } else {
+                            // Vortex shares only an in-progress future. Bypass it for E7
+                            // so an overlapping request cannot supply the first bad bytes.
+                            direct
+                                .positioned(
+                                    spec.offset,
+                                    spec.length as usize,
+                                    spec.alignment,
+                                    Some(deadline),
+                                )
+                                .await
+                        }
+                        .map_err(from_vortex)?;
+                        buffer
+                            .as_host_opt()
+                            .cloned()
+                            .ok_or_else(|| failure::corrupt("segment not in host memory"))
                     }
-                    .map_err(from_vortex)?;
-                    buffer
-                        .as_host_opt()
-                        .cloned()
-                        .ok_or_else(|| failure::corrupt("segment not in host memory"))
                 },
                 |bytes, source| {
                     if matches!(source, BytesSource::Cache) || valid(bytes) {

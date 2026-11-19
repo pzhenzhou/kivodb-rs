@@ -206,84 +206,35 @@ fn batch(values: ArrayRef) -> Put {
 }
 
 async fn update_base(column: serde_json::Value, values: ArrayRef) {
-    for uncovered in [false, true] {
-        let fixture = Fixture::new(column.clone(), "id").await;
-        let first = fixture.table.put(batch(values.clone())).await.unwrap();
-        fixture
-            .table
-            .await_queryable(first.revision())
-            .await
-            .unwrap();
-        fixture.checkpoint().await;
-        let view = fixture.table.read_view().unwrap();
-        assert!(
-            view.roots().primary().is_empty(),
-            "the old PK must be in base"
-        );
-        let files = view
-            .directories()
-            .unwrap()
-            .files
-            .as_ref()
-            .unwrap()
-            .files()
-            .unwrap();
-        if uncovered {
-            // Exercise the existing uncovered-file fallback through the real Q
-            // owner. Only the fixture's coverage metadata changes; file bytes,
-            // exact entries and the production PK source stay unchanged.
-            let mut installed = (*view).clone();
-            installed.directories = Some(exact::changed_files(
-                view.directories().unwrap(),
-                false,
-                false,
-            ));
-            let installed = Arc::new(installed);
-            fixture.table.inner.publication.lock().unwrap().index.view = installed;
-        }
-        drop(view);
-        fixture.objects.reads.lock().unwrap().clear();
-        let second = fixture.table.put(batch(values.clone())).await.unwrap();
-        let outcome = fixture.table.await_queryable(second.revision()).await;
-        let sample = fixture.table.index_sample();
-        let failure = fixture
-            .table
-            .inner
-            .publication
-            .lock()
-            .unwrap()
-            .index
-            .failure
-            .clone();
-        let data_reads = fixture
-            .objects
-            .reads
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|key| {
-                files
-                    .iter()
-                    .any(|file| file.data().data().key() == key.as_str())
-            })
-            .count();
-        println!(
-            "PK_BASE_UPDATE type={:?} uncovered={uncovered} outcome={outcome:?} failure={failure:?} phase={:?} data_reads={data_reads}",
-            values.data_type(),
-            sample.failure_phase
-        );
-        let closed = fixture.close().await;
-        assert!(
-            outcome.is_ok(),
-            "base PK update must reach Q: {outcome:?}; phase={:?}",
-            sample.failure_phase
-        );
-        closed.unwrap();
-        assert!(failure.is_none(), "index must not fail: {failure:?}");
-        if uncovered {
-            assert!(data_reads > 0, "the update must exercise PK file decoding");
-        }
-    }
+    let fixture = Fixture::new(column, "id").await;
+    let first = fixture.table.put(batch(values.clone())).await.unwrap();
+    fixture
+        .table
+        .await_queryable(first.revision())
+        .await
+        .unwrap();
+    fixture.checkpoint().await;
+    let view = fixture.table.read_view().unwrap();
+    assert!(
+        view.roots().primary().is_empty(),
+        "the old PK must be in base"
+    );
+    let directory = view.directories().unwrap();
+    directory.validate_pk_coverage().unwrap();
+    let incomplete = exact::changed_files(directory, false, false);
+    assert!(matches!(
+        incomplete.validate_pk_coverage(),
+        Err(crate::domain::error::EngineError::Corruption { .. })
+    ));
+    drop(view);
+
+    let second = fixture.table.put(batch(values)).await.unwrap();
+    fixture
+        .table
+        .await_queryable(second.revision())
+        .await
+        .unwrap();
+    fixture.close().await.unwrap();
 }
 
 // Real checkpoint and Q executors run concurrently with the test runtime.

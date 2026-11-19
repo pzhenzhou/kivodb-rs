@@ -170,10 +170,11 @@ fn unaliased(expr: &Expr) -> &Expr {
 }
 
 fn is_variant(field: &FieldRef) -> bool {
-    field
-        .metadata()
-        .get("ARROW:extension:name")
-        .is_some_and(|name| name == VARIANT_EXTENSION)
+    matches!(field.data_type(), DataType::Struct(_))
+        && field
+            .metadata()
+            .get("ARROW:extension:name")
+            .is_some_and(|name| name == VARIANT_EXTENSION)
 }
 
 fn is_variant_expr(expr: &Expr, schema: &DFSchema) -> bool {
@@ -222,26 +223,48 @@ fn invalid(reason: impl Into<String>) -> DataFusionError {
 
 /// Validate a path at plan time (2.4). The path is a string constant that
 /// selects one value: `$`, `.name`, `['name']` and `[n]`.
-fn parse_path(path: &str) -> DataFusionResult<VariantPath<'_>> {
-    let Some(rest) = path.strip_prefix('$') else {
-        return Err(invalid(format!(
-            "Dynamic path {path:?} must start with '$'"
-        )));
-    };
-    // Wildcards, recursive descent, filters, slices and negative indexes can
-    // select several values. The check is conservative: a quoted field name
-    // with one of these characters is rejected too.
-    if rest.contains(['*', '?', ':']) || rest.contains("..") || rest.contains("[-") {
-        return Err(invalid(format!(
-            "Dynamic path {path:?} can select more than one value"
-        )));
+pub(super) fn parse_path(path: &str) -> DataFusionResult<VariantPath<'_>> {
+    let bad = || invalid(format!("invalid single-value Dynamic path {path:?}"));
+    let mut rest = path.strip_prefix('$').ok_or_else(bad)?;
+    let mut result = VariantPath::default();
+    while !rest.is_empty() {
+        if let Some(fields) = rest.strip_prefix('.') {
+            let end = fields.find(['.', '[', ']']).unwrap_or(fields.len());
+            let name = &fields[..end];
+            if name.is_empty() || name.contains(['*', '?', ':']) {
+                return Err(bad());
+            }
+            result.push(name);
+            rest = &fields[end..];
+        } else {
+            let bracket = rest.strip_prefix('[').ok_or_else(bad)?;
+            if let Some(quote @ ('\'' | '"')) = bracket.chars().next() {
+                let mut chars = bracket[1..].chars();
+                let mut field = String::new();
+                loop {
+                    match chars.next().ok_or_else(bad)? {
+                        c if c == quote => break,
+                        '\\' => field.push(chars.next().ok_or_else(bad)?),
+                        c => field.push(c),
+                    }
+                }
+                rest = chars.as_str().strip_prefix(']').ok_or_else(bad)?;
+                result.push(parquet_variant::VariantPathElement::field(field));
+            } else {
+                let (index, tail) = bracket.split_once(']').ok_or_else(bad)?;
+                if !index.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(bad());
+                }
+                result.push(index.parse::<usize>().map_err(|_| bad())?);
+                rest = tail;
+            }
+        }
     }
-    VariantPath::try_from(rest.strip_prefix('.').unwrap_or(rest))
-        .map_err(|error| invalid(format!("Dynamic path {path:?}: {error}")))
+    Ok(result)
 }
 
 /// The SQL target types of a typed extraction.
-fn target_type(name: &str) -> DataFusionResult<DataType> {
+pub(super) fn target_type(name: &str) -> DataFusionResult<DataType> {
     Ok(match name.to_ascii_uppercase().as_str() {
         "BOOLEAN" => DataType::Boolean,
         "INT" | "INTEGER" => DataType::Int32,
@@ -443,10 +466,28 @@ mod tests {
 
     #[test]
     fn paths_select_one_value() {
-        for path in ["$", "$.a", "$.a.b", "$['b.c'].d[2]", "$[0]"] {
+        for path in [
+            "$",
+            "$.a",
+            "$.a.b",
+            "$['b.c'].d[2]",
+            "$[0]",
+            "$['a..*?:[-']",
+            "$['x]y'][0]",
+        ] {
             assert!(parse_path(path).is_ok(), "{path}");
         }
-        for path in ["a.b", "$.a[*]", "$..a", "$.a[-1]", "$.a[0:2]", "$[?(@.a)]"] {
+        for path in [
+            "a.b",
+            "$abc",
+            "$.",
+            "$[1]foo",
+            "$.a[*]",
+            "$..a",
+            "$.a[-1]",
+            "$.a[0:2]",
+            "$[?(@.a)]",
+        ] {
             assert!(parse_path(path).is_err(), "{path}");
         }
     }

@@ -23,6 +23,30 @@ pub struct DirectorySnapshot {
     pub lease: Option<Retained>,
 }
 impl DirectorySnapshot {
+    /// Check the published file set against the exact version before CURRENT
+    /// publication or admission of a recovered history.
+    pub(crate) fn validate_pk_coverage(&self) -> Result<(), EngineError> {
+        let files = self
+            .files
+            .as_ref()
+            .ok_or_else(|| crate::checkpoint::corrupt("missing file directory"))?;
+        let exact = self
+            .exact
+            .as_ref()
+            .ok_or_else(|| crate::checkpoint::corrupt("missing exact PK directory"))?;
+        if exact.identity() != &self.identity
+            || exact.generation().0 != self.generation
+            || files
+                .has_uncovered_files()
+                .map_err(crate::checkpoint::corrupt)?
+        {
+            return Err(crate::checkpoint::corrupt(
+                "incomplete exact PK directory coverage",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self, schema: &TableDef) -> Result<(), EngineError> {
         if self.identity != *schema.identity()
             || !self.format.layout().matches(schema)

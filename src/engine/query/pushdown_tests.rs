@@ -70,6 +70,9 @@ async fn adapter(batch: RecordBatch, visible: &[u64]) -> VortexDataSource {
     assert_eq!(file.footer().layout().nchildren(), 0);
     let excluded = (0..rows).filter(|row| !visible.contains(row)).collect();
     let source = Arc::new(VisibleFileSource {
+        path_filter: None,
+        dtype: None,
+        projection: None,
         inner: file.data_source().unwrap(),
         selection: Selection::ExcludeRoaring(excluded),
         row_range: 0..rows,
@@ -706,13 +709,15 @@ impl Fixture {
                 },
             )
             .unwrap();
-        let executor = QueryExecutor::new(Handle::current(), registration.clone());
+        let snapshot = Arc::new(QuerySnapshot::new(view, None));
+        let executor =
+            QueryExecutor::new(Handle::current(), registration.clone(), snapshot.clone());
         let cache = Arc::new(ReadCache::new(&self.config, Handle::current()));
         cache.open().await.unwrap();
         cache.ready().await;
         self.objects.ranges.lock().unwrap().requests.clear();
         Arc::new(ScanContext {
-            snapshot: Arc::new(QuerySnapshot::new(view, None)),
+            snapshot,
             schema,
             base: BaseScan {
                 reads: QueryReads {
@@ -802,3 +807,33 @@ impl crate::index::base::OperationSource for NoPriorCheckpoint {
 
 #[path = "scan_limit_tests.rs"]
 mod scan_limit_tests;
+
+#[tokio::test]
+async fn detached_file_work_holds_snapshot_until_completion() {
+    use vortex::io::session::RuntimeSessionExt;
+    let fixture = Fixture::new(256).await;
+    let context = fixture.context(1).await;
+    let pin = Arc::downgrade(&context.snapshot);
+    let (release, gate) = tokio::sync::oneshot::channel::<()>();
+    let (done, ended) = tokio::sync::oneshot::channel();
+    context
+        .base
+        .session
+        .handle()
+        .spawn(async move {
+            let _ = gate.await;
+            let _ = done.send(());
+        })
+        .detach();
+    drop(context);
+    assert!(
+        pin.upgrade().is_some(),
+        "accepted file work lost its snapshot"
+    );
+    release.send(()).unwrap();
+    ended.await.unwrap();
+    while pin.upgrade().is_some() {
+        tokio::task::yield_now().await;
+    }
+    fixture.db.close().await.unwrap();
+}

@@ -197,7 +197,7 @@ impl Candidates {
         else {
             return Ok(Selected { files, pruned: 0 });
         };
-        let keep = pruning
+        let mut keep = pruning
             .prune(&ZonemapStatistics {
                 snapshot: zonemap,
                 files: &files,
@@ -206,6 +206,7 @@ impl Candidates {
                 blooms: None,
             })
             .map_err(super::error::from_datafusion)?;
+        columns.preserve_errors(&mut keep, zonemap, &files);
         let mut pruned = keep.iter().filter(|keep| !**keep).count() as u64;
         let files: Vec<_> = files
             .into_iter()
@@ -220,7 +221,7 @@ impl Candidates {
                 .enumerate()
                 .filter_map(|(index, keep)| keep.then_some(index as u64)),
         );
-        let keep = pruning
+        let mut keep = pruning
             .prune(&ZonemapStatistics {
                 snapshot: zonemap,
                 files: &files,
@@ -229,6 +230,7 @@ impl Candidates {
                 blooms: Some(&loaded),
             })
             .map_err(super::error::from_datafusion)?;
+        columns.preserve_errors(&mut keep, zonemap, &files);
         pruned += keep.iter().filter(|keep| !**keep).count() as u64;
         let files = files
             .into_iter()
@@ -243,12 +245,21 @@ impl Candidates {
 #[derive(Clone)]
 pub(super) struct FileProjection {
     columns: Option<Vec<usize>>,
+    pub(super) paths: Option<Arc<super::path_projection::Paths>>,
 }
 
 impl FileProjection {
     /// `columns` are table column indices; `None` reads every column.
     pub(super) fn new(columns: Option<Vec<usize>>) -> Self {
-        Self { columns }
+        Self {
+            columns,
+            paths: None,
+        }
+    }
+
+    pub(super) fn with_paths(mut self, paths: Option<&Arc<super::path_projection::Paths>>) -> Self {
+        self.paths = paths.cloned();
+        self
     }
 
     /// Tail payloads have declaration-order columns, with no internal columns.
@@ -261,8 +272,7 @@ impl FileProjection {
         })
     }
 
-    /// No file has shredded Dynamic paths yet, so every file reads the table
-    /// projection.
+    /// Top-level columns in the projected file schema.
     pub(super) fn for_file(&self, _file: &FileState) -> Option<Vec<usize>> {
         self.columns.clone()
     }

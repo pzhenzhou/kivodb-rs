@@ -156,6 +156,7 @@ impl<S: DataObjects> FileWriter<S> {
                         path,
                         digest,
                         rows: 0,
+                        dynamic_layout: None,
                         lease: Arc::new(completed),
                         registry: owner.registry.clone(),
                     });
@@ -259,6 +260,7 @@ impl<S: DataObjects> FileWriter<S> {
                 });
             }
             let mut rows = batch.num_rows() - offset;
+            let mut allow_shredding = self.config.shred_max_fields > 0;
             loop {
                 // take materializes only this row range; Arrow slices can retain the whole input.
                 let indices =
@@ -315,9 +317,54 @@ impl<S: DataObjects> FileWriter<S> {
                         .expect("a new temporary path owns its growth lease"),
                     failure: None,
                 };
+                let logical = compact.schema();
+                let workspace = self
+                    .config
+                    .scratch_bytes
+                    .saturating_sub(shape.canonical_bytes().saturating_mul(2));
+                let mut dynamic_layout = None;
+                let compact = if allow_shredding
+                    && logical
+                        .fields()
+                        .iter()
+                        .any(|f| f.metadata().contains_key("kivodb.variant_encoding"))
+                {
+                    let shredded =
+                        crate::storage::shredding::encode(&compact, &self.config, workspace)
+                            .map_err(storage)?;
+                    if shredded
+                        .schema_ref()
+                        .fields()
+                        .iter()
+                        .zip(logical.fields())
+                        .all(|(after, before)| {
+                            after.data_type() == before.data_type()
+                                || after.data_type().size() as u64 <= FILE_METADATA_BYTES / 2
+                        })
+                        && DataInput::inspect(&shredded).is_ok_and(|s| {
+                            s.canonical_bytes().saturating_mul(2) <= self.config.scratch_bytes
+                        })
+                    {
+                        dynamic_layout = logical
+                            .fields()
+                            .iter()
+                            .zip(shredded.schema_ref().fields())
+                            .find_map(|(before, after)| {
+                                (before.metadata().contains_key("kivodb.variant_encoding")
+                                    && before.data_type() != after.data_type())
+                                .then(|| after.data_type().clone())
+                            });
+                        shredded
+                    } else {
+                        compact
+                    }
+                } else {
+                    compact
+                };
                 let written = runtime.block_on(data_write::encode_bounded(
                     &session,
                     compact,
+                    logical,
                     &mut sink,
                     self.config.footer_bytes,
                 ));
@@ -329,6 +376,17 @@ impl<S: DataObjects> FileWriter<S> {
                             resource: "analytics file limit"
                         })
                     );
+                    let footer_limit = matches!(
+                        error,
+                        crate::storage::StorageError::ResourceExhausted {
+                            resource: "data file footer",
+                            ..
+                        }
+                    );
+                    if dynamic_layout.is_some() && (footer_limit || (rows == 1 && over_limit)) {
+                        allow_shredding = false;
+                        continue;
+                    }
                     if !over_limit {
                         return Err(failure.unwrap_or_else(|| storage(error)));
                     }
@@ -352,6 +410,7 @@ impl<S: DataObjects> FileWriter<S> {
                     path: guard.path.clone(),
                     digest,
                     rows: rows as u64,
+                    dynamic_layout,
                     lease: temporary.clone(),
                     registry: self.registry.clone(),
                 });
@@ -461,6 +520,7 @@ impl<S: DataObjects> FileWriter<S> {
                 Ok(Arc::new(EncodedFile {
                     path,
                     digest: encoded,
+                    dynamic_layout: None,
                     rows,
                     lease,
                     registry: owner.registry.clone(),

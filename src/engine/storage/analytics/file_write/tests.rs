@@ -338,3 +338,55 @@ async fn transport_handoff_preserves_upload_budget_and_close_owner() {
     close.await.unwrap();
     original.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn split_output_selects_paths_from_its_own_final_range() {
+    use arrow_array::{Array, StructArray, UInt64Array};
+    use arrow_schema::{DataType, Field};
+    let dir = tempfile::tempdir().unwrap();
+    let groups: Vec<_> = ["first", "other"]
+        .into_iter()
+        .map(|name| {
+            let column = Arc::new(Int64Array::from(vec![1i64; 32])) as ArrayRef;
+            let object = Arc::new(StructArray::from(vec![(
+                Arc::new(Field::new(name, DataType::Int64, false)),
+                column,
+            )])) as ArrayRef;
+            let (field, column) = crate::storage::convert_dynamic(
+                &Field::new("f_2", object.data_type().clone(), true),
+                &object,
+                &Default::default(),
+            )
+            .unwrap();
+            RecordBatch::try_new(
+                Arc::new(arrow_schema::Schema::new(vec![field])),
+                vec![column],
+            )
+            .unwrap()
+        })
+        .collect();
+    let batch = arrow_select::concat::concat_batches(&groups[0].schema(), &groups).unwrap();
+    let half = arrow_select::take::take_record_batch(&batch, &UInt64Array::from_iter_values(0..32))
+        .unwrap();
+    let config = FileWriteConfig {
+        target_bytes: DataInput::inspect(&half).unwrap().canonical_bytes(),
+        shred_max_fields: 1,
+        shred_min_percent: 100,
+        ..Default::default()
+    };
+    let writer = writer(dir.path().into(), config, Arc::default());
+    let files = writer.encode(batch).unwrap().wait().await.unwrap();
+    assert_eq!(files.iter().map(|f| f.rows()).collect::<Vec<_>>(), [32, 32]);
+    for (file, name) in files.iter().zip(["first", "other"]) {
+        let DataType::Struct(root) = file.dynamic_layout.as_ref().unwrap() else {
+            panic!("shredded root")
+        };
+        let DataType::Struct(children) = root.find("typed_value").unwrap().1.data_type() else {
+            panic!("typed object")
+        };
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].name(), name);
+    }
+    drop(files);
+    writer.close().await.unwrap();
+}

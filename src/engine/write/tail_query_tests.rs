@@ -333,9 +333,10 @@ async fn a4_tail_corruption_is_sticky_error_and_cancellation_stops_between_pages
             .service
             .queries
             .query(
-                table.identity().clone(),
+                table.inner.definition.clone(),
                 Arc::default(),
                 indexed("SELECT * FROM tail_bad"),
+                table.inner.drop_started.subscribe(),
                 move |_| Ok(QuerySnapshot::new(view.clone(), None)),
             )
             .await

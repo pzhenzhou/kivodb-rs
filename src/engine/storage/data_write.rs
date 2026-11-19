@@ -155,7 +155,7 @@ pub(super) async fn encode_into<W: vortex::io::VortexWrite>(
     batch: RecordBatch,
     output: &mut W,
 ) -> Result<WriteSummary, StorageError> {
-    encode_bounded(session, batch, output, 64 << 20).await
+    encode_bounded(session, batch.clone(), batch.schema(), output, 64 << 20).await
 }
 
 /// Write `batch` as one data file. `output` enforces the file byte cap; this
@@ -163,13 +163,14 @@ pub(super) async fn encode_into<W: vortex::io::VortexWrite>(
 pub(super) async fn encode_bounded<W: vortex::io::VortexWrite>(
     session: &VortexSession,
     batch: RecordBatch,
+    logical: arrow_schema::SchemaRef,
     output: &mut W,
     footer_bytes: u64,
 ) -> Result<WriteSummary, StorageError> {
     DataInput::inspect(&batch)?;
     let schema = batch.schema();
     let mut metadata = Vec::new();
-    let mut writer = arrow_ipc::writer::StreamWriter::try_new(&mut metadata, &schema)
+    let mut writer = arrow_ipc::writer::StreamWriter::try_new(&mut metadata, &logical)
         .map_err(|e| StorageError::Encoding(e.to_string()))?;
     writer
         .finish()

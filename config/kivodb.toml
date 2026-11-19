@@ -197,3 +197,9 @@ attempts = 3
 total = "30s"
 backoff_base = "100ms"
 backoff_max = "5s"
+
+[analytics_write]
+# Zero disables path selection. Each selected ancestor and leaf uses one slot.
+shred_max_fields = 0
+shred_max_depth = 4
+shred_min_percent = 50

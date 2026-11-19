@@ -16,13 +16,11 @@ pub(crate) const RESULT_QUEUE: usize = 2;
 /// One message from the query task. Only `Finished` ends a stream successfully.
 pub(crate) enum Message {
     Batch(RecordBatch),
-    Failed(EngineError),
     Finished,
 }
 
 /// Exclusive result stream. It holds the query registration, so Close waits
-/// until the caller releases it (R8a). Dropping it stops observation only:
-/// accepted work keeps its resources until it ends (3.5).
+/// until the caller releases it (R8a). Dropping an unfinished cursor signals its producers.
 pub struct QueryCursor {
     receiver: mpsc::Receiver<Message>,
     registration: Arc<Registration>,
@@ -59,21 +57,32 @@ impl QueryCursor {
     }
 }
 
+impl Drop for QueryCursor {
+    fn drop(&mut self) {
+        if self.terminal.is_none() {
+            self.registration.cancel();
+        }
+    }
+}
+
 impl RecordCursor for QueryCursor {
     async fn next(&mut self) -> Result<Option<RecordBatch>, EngineError> {
         if let Some(terminal) = &self.terminal {
             return terminal.clone().map(|()| None);
         }
-        let terminal = match self.receiver.recv().await {
+        let terminal = tokio::select! {
+            biased;
+            () = self.registration.cancelled() => Err(self.registration.stop_reason()),
+            message = self.receiver.recv() => match message {
             Some(Message::Batch(batch)) => return Ok(Some(batch)),
             Some(Message::Finished) => Ok(()),
-            Some(Message::Failed(error)) => Err(error),
             // The task ended without a terminal message: a panic, or a
             // runtime shutdown. This is never a successful end of stream.
             None => Err(EngineError::ComponentFailed {
                 component: "query task",
                 reason: "ended without a result".into(),
             }),
+            }
         };
         self.terminal = Some(terminal.clone());
         terminal.map(|()| None)
@@ -88,29 +97,76 @@ pub(crate) async fn forward(
     registration: &Registration,
 ) {
     loop {
-        let next = tokio::select! {
+        let message = tokio::select! {
             biased;
-            () = registration.cancelled() => Err(EngineError::Cancelled),
+            () = registration.cancelled() => Err(registration.stop_reason()),
             next = stream.next() => next.transpose(),
         };
-        match next {
-            Ok(Some(batch)) => {
-                if sender.send(Message::Batch(batch)).await.is_err() {
-                    // The caller released the cursor before the end.
+        let message = match message {
+            Ok(Some(batch)) => Message::Batch(batch),
+            Ok(None) => Message::Finished,
+            Err(error) => {
+                registration.fail(&error);
+                return;
+            }
+        };
+        let finished = matches!(message, Message::Finished);
+        tokio::select! {
+            biased;
+            () = registration.cancelled() => {
+                registration.fail(&registration.stop_reason());
+                return;
+            }
+            sent = sender.send(message) => {
+                if sent.is_err() {
                     registration.fail(&EngineError::Cancelled);
                     return;
                 }
             }
-            Ok(None) => {
-                registration.set_state(QueryState::Finishing);
-                let _ = sender.send(Message::Finished).await;
-                return;
+        }
+        if finished {
+            registration.set_state(QueryState::Finishing);
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_schema::Schema;
+    use futures_util::{poll, stream};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_full_result_queue_releases_the_producer_on_cancel_drop_or_failure() {
+        for action in ["cancel", "drop", "failure"] {
+            let registration = crate::query::tests::registration();
+            let (sender, receiver) = mpsc::channel(1);
+            let batch = RecordBatch::new_empty(Arc::new(Schema::empty()));
+            let mut producer = Box::pin(forward(stream::repeat(Ok(batch)), sender, &registration));
+            let mut cursor = QueryCursor::new(receiver, registration.clone());
+            assert!(poll!(&mut producer).is_pending());
+            assert_eq!(cursor.receiver.len(), 1);
+            match action {
+                "drop" => drop(cursor),
+                "cancel" => {
+                    cursor.cancel();
+                    assert!(matches!(cursor.next().await, Err(EngineError::Cancelled)));
+                }
+                _ => {
+                    registration.fail(&EngineError::Corruption {
+                        reason: "partition".into(),
+                    });
+                    cursor.cancel();
+                    assert!(matches!(
+                        cursor.next().await,
+                        Err(EngineError::Corruption { .. })
+                    ));
+                }
             }
-            Err(error) => {
-                registration.fail(&error);
-                let _ = sender.send(Message::Failed(error)).await;
-                return;
-            }
+            assert!(registration.reads().is_cancelled());
+            assert!(poll!(&mut producer).is_ready());
         }
     }
 }

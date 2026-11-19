@@ -768,7 +768,7 @@ async fn t4_bloom_not_in_retains_matching_rows() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn t5_bloom_failures_are_query_errors() {
+async fn t5_bloom_failure_scans_min_max_survivors() {
     let fixture = bloom_fixture().await;
     for action in [ReadFault::Unavailable, ReadFault::Corrupt] {
         cache_tests::clear(&fixture.table.inner.service.queries).await;
@@ -783,36 +783,27 @@ async fn t5_bloom_failures_are_query_errors() {
                 ..QueryRequest::new("SELECT id FROM pruning_model WHERE id = 11")
             })
             .await;
-        let error = match result {
-            Err(error) => error,
-            Ok(_) => panic!("T5 Bloom error must fail the query"),
-        };
+        let mut cursor = result.unwrap();
+        let mut actual = Vec::new();
+        while let Some(batch) = cursor.next().await.unwrap() {
+            actual.extend_from_slice(
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values(),
+            );
+        }
+        drop(cursor);
+        assert_eq!(actual, [11]);
         let attempts = fixture.faults.calls.load(Ordering::SeqCst) - before;
-        match action {
-            ReadFault::Unavailable => {
-                assert!(
-                    matches!(error, EngineError::Object(ObjectError::Transient(_))),
-                    "{error:?}"
-                );
-                assert_eq!(attempts, 1);
-            }
-            ReadFault::Corrupt => {
-                assert!(matches!(error, EngineError::Corruption { .. }), "{error:?}");
-                assert_eq!(attempts, 2, "one corruption reread");
-            }
-            _ => unreachable!(),
-        }
-        while query_tests::readers(&fixture.table) != 0 || !fixture.db.queries().unwrap().is_empty()
-        {
-            task::yield_now().await;
-        }
-        let after = fixture.table.read_sample();
-        assert_eq!(after.scan_files - sample.scan_files, 0);
-        assert_eq!(fixture.faults.active.load(Ordering::SeqCst), 0);
-        println!(
-            "T5 error={error:?} bloom_requests={attempts} scan_files=0 scan_bytes={}",
-            after.scan_bytes - sample.scan_bytes
+        assert_eq!(attempts, 3);
+        assert_eq!(
+            fixture.table.read_sample().scan_files - sample.scan_files,
+            3
         );
+        assert_eq!(fixture.faults.active.load(Ordering::SeqCst), 0);
     }
     *fixture.faults.action.lock().unwrap() = ReadFault::None;
     check_bloom(

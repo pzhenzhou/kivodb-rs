@@ -70,14 +70,20 @@ struct Entry {
 /// schedule new work (`RangeSource` contract, K5).
 #[derive(Default)]
 struct Cancel {
-    watch: watch::Sender<bool>,
+    watch: watch::Sender<Option<EngineError>>,
     reads: ReadCancellation,
 }
 
 impl Cancel {
-    fn set(&self) {
-        self.reads.cancel();
-        self.watch.send_replace(true);
+    fn set(&self, reason: &EngineError) {
+        self.watch.send_if_modified(|first| {
+            if first.is_some() {
+                return false;
+            }
+            self.reads.cancel();
+            *first = Some(reason.clone());
+            true
+        });
     }
 }
 
@@ -201,7 +207,7 @@ impl Registry {
             .get(&id)
             .cloned()
             .ok_or(EngineError::NotFound)?;
-        entry.cancel.set();
+        entry.cancel.set(&EngineError::Cancelled);
         Ok(())
     }
 
@@ -257,11 +263,11 @@ impl Registration {
     }
 
     pub(crate) fn cancel(&self) {
-        self.entry.cancel.set();
+        self.entry.cancel.set(&EngineError::Cancelled);
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
-        *self.entry.cancel.watch.borrow()
+        self.entry.cancel.watch.borrow().is_some()
     }
 
     /// The flag that this query's object reads check.
@@ -273,7 +279,16 @@ impl Registration {
     pub(crate) async fn cancelled(&self) {
         let mut cancel = self.entry.cancel.watch.subscribe();
         // The sender lives in the entry, which this registration holds.
-        let _ = cancel.wait_for(|cancelled| *cancelled).await;
+        let _ = cancel.wait_for(Option::is_some).await;
+    }
+
+    pub(crate) fn stop_reason(&self) -> EngineError {
+        self.entry
+            .cancel
+            .watch
+            .borrow()
+            .clone()
+            .unwrap_or(EngineError::Cancelled)
     }
 
     pub(crate) fn set_state(&self, state: QueryState) {
@@ -284,9 +299,11 @@ impl Registration {
 
     /// Record the first failure of this query and move it to `Finishing`.
     pub(crate) fn fail(&self, error: &EngineError) {
+        self.entry.cancel.set(error);
+        let error = self.stop_reason();
         if let Ok(mut progress) = self.entry.progress.lock() {
             progress.state = QueryState::Finishing;
-            progress.error.get_or_insert(ErrorClass::of(error));
+            progress.error.get_or_insert(ErrorClass::of(&error));
         }
     }
 }

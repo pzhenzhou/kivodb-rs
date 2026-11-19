@@ -135,7 +135,13 @@ impl VortexCodec {
         if metadata.as_slice() != self.encode_schema(&schema)?.as_slice() {
             return Err(corrupt("physical schema mismatch"));
         }
-        let storage = super::variant::storage_schema(&schema);
+        let expected = Arc::new(super::variant::storage_schema(&schema));
+        let physical = self
+            .session
+            .arrow()
+            .to_arrow_schema(file.dtype())
+            .map_err(corrupt)?;
+        let storage = super::shredding::file_schema(&expected, &physical);
         let dtype = self
             .session
             .arrow()
@@ -177,8 +183,17 @@ impl VortexCodec {
             return Err(corrupt("invalid data root validity or length"));
         }
         let options = RecordBatchOptions::new().with_row_count(Some(rows));
-        let batch = RecordBatch::try_new_with_options(schema, root.columns().to_vec(), &options)
-            .map_err(corrupt)?;
+        let batch = RecordBatch::try_new_with_options(
+            schema.clone(),
+            root.columns()
+                .iter()
+                .zip(schema.fields())
+                .map(|(c, f)| super::shredding::decode(c.clone(), f))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(corrupt)?,
+            &options,
+        )
+        .map_err(corrupt)?;
         self.validate_batch(&batch).map_err(|e| match e {
             StorageError::ResourceExhausted { .. } => e,
             _ => corrupt(e),

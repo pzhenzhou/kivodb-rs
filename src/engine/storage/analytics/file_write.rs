@@ -143,6 +143,7 @@ struct FileDigest {
 /// A completed local artifact. The last source or transport owner removes the file.
 #[must_use]
 pub struct EncodedFile {
+    pub(crate) dynamic_layout: Option<arrow_schema::DataType>,
     path: PathBuf,
     digest: FileDigest,
     rows: u64,

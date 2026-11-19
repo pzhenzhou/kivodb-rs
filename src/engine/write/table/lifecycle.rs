@@ -16,15 +16,17 @@ impl Reader for WriteTable {
     type Output = QueryCursor;
 
     async fn query(&self, request: QueryRequest) -> Result<QueryCursor, EngineError> {
+        let drop_started = self.inner.drop_started.subscribe();
         self.available()?;
         let table = self.clone();
         self.inner
             .service
             .queries
             .query(
-                self.identity().clone(),
+                self.inner.definition.clone(),
                 self.inner.query_metrics.clone(),
                 request,
+                drop_started,
                 move |visibility| table.capture(visibility),
             )
             .await
@@ -185,6 +187,7 @@ impl WriteTable {
         {
             return Err(input::invalid("another DROP owns barrier"));
         }
+        self.inner.drop_started.send_replace(operation.clone());
         gate.drop_pending = Some(operation);
         Ok(())
     }

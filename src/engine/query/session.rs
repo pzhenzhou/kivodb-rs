@@ -6,18 +6,22 @@
 use std::sync::Arc;
 
 use arrow_array::ArrayRef;
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{ScalarValue, TableReference};
+use datafusion::dataframe::DataFrame;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::disk_manager::DiskManager;
 #[cfg(test)]
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::execute_stream;
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 use futures_util::StreamExt;
 
 use super::error::from_datafusion;
+#[cfg(test)]
 use super::scan::ScanContext;
 use super::table::KivoTable;
 use super::{BatchStream, dynamic};
@@ -33,22 +37,36 @@ pub(super) async fn plan(context: Arc<ScanContext>, sql: &str) -> Result<BatchSt
             .build()
             .map_err(from_datafusion)?,
     );
-    plan_params(context, sql, &[], disk).await
+    let table = Arc::new(KivoTable::new(context.clone()));
+    let frame = bind(
+        table,
+        context.snapshot.view().schema().name(),
+        sql,
+        &[],
+        context.base.reads.registration.memory().clone(),
+        context.partitions,
+        disk,
+    )
+    .await?;
+    execute(frame).await
 }
 
-/// Bind Arrow parameters before optimization and access-path selection.
-pub(super) async fn plan_params(
-    context: Arc<ScanContext>,
+/// Bind SQL once using the table definition. Physical scan preparation starts
+/// after the table has a snapshot and execution has an operator pool.
+pub(super) async fn bind(
+    provider: Arc<KivoTable>,
+    name: &str,
     sql: &str,
     params: &[ArrayRef],
+    memory: Arc<dyn MemoryPool>,
+    partitions: usize,
     disk: Arc<DiskManager>,
-) -> Result<BatchStream, EngineError> {
-    let memory: Arc<dyn MemoryPool> = context.base.reads.registration.memory().clone();
+) -> Result<DataFrame, EngineError> {
     let mut builder = RuntimeEnvBuilder::new().with_memory_pool(memory);
     builder.disk_manager = Some(disk);
     let runtime = builder.build_arc().map_err(from_datafusion)?;
     let config = SessionConfig::new()
-        .with_target_partitions(context.partitions)
+        .with_target_partitions(partitions)
         .with_information_schema(false);
     let state = SessionStateBuilder::new()
         .with_config(config)
@@ -59,9 +77,9 @@ pub(super) async fn plan_params(
     for function in dynamic::functions() {
         session.register_udf(function);
     }
-    let table = TableReference::bare(context.snapshot.view().schema().name());
+    let table = TableReference::bare(name);
     session
-        .register_table(table, Arc::new(KivoTable::new(context.clone())))
+        .register_table(table, provider.clone())
         .map_err(from_datafusion)?;
     // DDL, DML (`INSERT`, `COPY`) and statements (`SET`) are plan errors (D1).
     let options = SQLOptions::new()
@@ -102,6 +120,67 @@ pub(super) async fn plan_params(
             reason: error.to_string(),
         })?;
     dynamic::check(frame.logical_plan())?;
+    provider
+        .collect_paths(frame.logical_plan())
+        .map_err(from_datafusion)?;
+    Ok(frame)
+}
+
+/// Count independent stateful operator instances before a scan can open any
+/// objects. A stateless pipeline keeps a single admission minimum.
+pub(super) async fn operator_instances(frame: &DataFrame) -> Result<u64, EngineError> {
+    let mut stateful = false;
+    frame
+        .logical_plan()
+        .apply_with_subqueries(|node| {
+            match node {
+                LogicalPlan::Explain(_) => return Ok(TreeNodeRecursion::Jump),
+                LogicalPlan::Aggregate(_)
+                | LogicalPlan::Sort(_)
+                | LogicalPlan::Window(_)
+                | LogicalPlan::Distinct(_)
+                | LogicalPlan::Join(_) => {
+                    stateful = true;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                _ => {}
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .map_err(from_datafusion)?;
+    if !stateful {
+        return Ok(1);
+    }
+    let plan = frame
+        .create_physical_plan()
+        .await
+        .map_err(from_datafusion)?;
+    fn count(plan: &dyn datafusion::physical_plan::ExecutionPlan) -> u64 {
+        use datafusion::physical_plan::ExecutionPlanProperties;
+        let mut total = match plan.name() {
+            "AggregateExec"
+            | "SortExec"
+            | "PartialSortExec"
+            | "SortPreservingMergeExec"
+            | "WindowAggExec"
+            | "BoundedWindowAggExec"
+            | "HashJoinExec"
+            | "SortMergeJoinExec"
+            | "SymmetricHashJoinExec"
+            | "NestedLoopJoinExec"
+            | "CrossJoinExec"
+            | "PiecewiseMergeJoinExec" => plan.output_partitioning().partition_count() as u64,
+            _ => 0,
+        };
+        for child in plan.children() {
+            total = total.saturating_add(count(child.as_ref()));
+        }
+        total
+    }
+    Ok(count(plan.as_ref()).max(1))
+}
+
+pub(super) async fn execute(frame: DataFrame) -> Result<BatchStream, EngineError> {
     let plan = frame
         .create_physical_plan()
         .await

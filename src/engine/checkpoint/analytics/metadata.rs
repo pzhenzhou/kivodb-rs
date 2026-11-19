@@ -9,6 +9,7 @@ use crate::common::config::ArtifactCaps;
 use crate::common::schema::{Field as DeclaredField, FieldPath, LogicalType, TableDef};
 use crate::domain::error::EngineError;
 use crate::format::zonemap::{self, Statistic};
+use crate::storage::shredding::statistics as dynamic;
 
 /// One row per file, with original Arrow scalar types. Field identities, not
 /// display names, bind nested statistics across schema renames.
@@ -16,6 +17,7 @@ pub(crate) fn statistics(
     definition: &TableDef,
     rows: &RecordBatch,
     caps: ArtifactCaps,
+    layout: Option<&DataType>,
 ) -> Result<RecordBatch, EngineError> {
     struct Extremum {
         key: Vec<u8>,
@@ -126,6 +128,29 @@ pub(crate) fn statistics(
     };
     for (field, array) in definition.fields().iter().zip(rows.columns()) {
         collector.field(field, array, &mut Vec::new(), &mut Vec::new())?;
+    }
+    if let Some((i, _)) = definition
+        .fields()
+        .iter()
+        .enumerate()
+        .find(|(_, f)| matches!(f.logical_type, LogicalType::Dynamic))
+    {
+        let payload = layout
+            .map(|layout| {
+                dynamic::collect(
+                    layout,
+                    rows.column(i),
+                    (caps.decoded.min(caps.encoded) / 8) as usize,
+                )
+            })
+            .transpose()
+            .map_err(corrupt)?;
+        collector
+            .fields
+            .push(Field::new(dynamic::COLUMN, DataType::Binary, true));
+        collector.arrays.push(Arc::new(BinaryArray::from(vec![
+            payload.as_deref().filter(|b| !b.is_empty()),
+        ])));
     }
     let schema = statistics_schema(definition);
     if schema.fields().len() != collector.fields.len()
@@ -318,6 +343,7 @@ mod statistics_tests {
             &definition,
             &rows,
             crate::common::config::AnalyticsFormatLimits::correctness_profile().file_descriptor,
+            None,
         )
         .unwrap();
         assert_eq!(stats.num_rows(), 1);
@@ -454,6 +480,13 @@ pub(crate) fn statistics_schema(definition: &TableDef) -> Arc<Schema> {
     }
     let mut output = Vec::new();
     fields(definition.fields(), &mut Vec::new(), &mut output);
+    if definition
+        .fields()
+        .iter()
+        .any(|f| matches!(f.logical_type, LogicalType::Dynamic))
+    {
+        output.push(Field::new(dynamic::COLUMN, DataType::Binary, true));
+    }
     Arc::new(Schema::new_with_metadata(
         output,
         std::collections::HashMap::from([(

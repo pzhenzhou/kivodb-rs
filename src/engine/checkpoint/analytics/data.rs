@@ -309,9 +309,15 @@ pub(crate) async fn encode_block<
         let logical = batch.slice(offset, length);
         let definition = view.schema().clone();
         let caps = format.limits().file_descriptor;
+        let dynamic_layout = data.dynamic_layout.clone();
         let statistics = writer
             .encode_artifact(caps.encoded, caps.decoded, move || {
-                let stats = super::metadata::statistics(&definition, &logical, caps)?;
+                let stats = super::metadata::statistics(
+                    &definition,
+                    &logical,
+                    caps,
+                    dynamic_layout.as_ref(),
+                )?;
                 Ok(ArtifactBytes {
                     bytes: super::metadata::ipc(&stats, caps)?,
                     metadata: stats,

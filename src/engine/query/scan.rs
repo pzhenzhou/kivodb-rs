@@ -280,30 +280,43 @@ impl ExecutionPlan for ScanExec {
         let limit = self.limit;
         let fetch_queue = queue.clone();
         let completed = queue.clone();
-        let batches = stream::iter(std::iter::from_fn(move || queue.next(limit)))
-            .then(move |task| {
-                run(
-                    context.clone(),
-                    projection.clone(),
-                    output.clone(),
-                    task,
-                    task_context.clone(),
-                    pushdown.clone(),
-                    fetch_queue.remaining(limit),
-                )
-            })
-            .map_err(to_datafusion)
-            .try_flatten()
-            .map_ok(move |batch| {
-                if limit.is_some() {
-                    // Publish completed output before another partition admits
-                    // more work. Already accepted tasks retain their owners.
-                    completed
-                        .emitted
-                        .fetch_add(batch.num_rows() as u64, Ordering::AcqRel);
-                }
-                batch
-            });
+        let reads = context.base.reads.registration.clone();
+        let registration = reads.clone();
+        let batches = stream::iter(std::iter::from_fn(move || {
+            if reads.is_cancelled() {
+                None
+            } else {
+                queue.next(limit)
+            }
+        }))
+        .then(move |task| {
+            run(
+                context.clone(),
+                projection.clone(),
+                output.clone(),
+                task,
+                task_context.clone(),
+                pushdown.clone(),
+                fetch_queue.remaining(limit),
+            )
+        })
+        .map_err(to_datafusion)
+        .try_flatten()
+        .map_err(move |error| {
+            let error = super::error::from_datafusion(error);
+            registration.fail(&error);
+            to_datafusion(error)
+        })
+        .map_ok(move |batch| {
+            if limit.is_some() {
+                // Publish completed output before another partition admits
+                // more work. Already accepted tasks retain their owners.
+                completed
+                    .emitted
+                    .fetch_add(batch.num_rows() as u64, Ordering::AcqRel);
+            }
+            batch
+        });
         Ok(make_cooperative(Box::pin(RecordBatchStreamAdapter::new(
             self.schema.clone(),
             batches,

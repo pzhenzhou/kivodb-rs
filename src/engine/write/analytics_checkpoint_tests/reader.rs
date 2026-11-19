@@ -8,7 +8,6 @@ use arrow_ipc::reader::FileReader;
 use bytes::Bytes;
 use vortex::io::runtime::tokio::TokioRuntime;
 
-use super::super::input;
 use super::super::publication_tests::Memory;
 use super::*;
 use crate::checkpoint;
@@ -444,10 +443,7 @@ impl<S: MetadataObjects> CompactionSource for Reader<S> {
         Box::pin(async move {
             let object = self.object(request.file.data().data()).await?;
             let empty =
-                input::prepare(&request.schema, batch(vec![0]).records, &Default::default())
-                    .unwrap()
-                    .0
-                    .slice(0, 0);
+                RecordBatch::new_empty(crate::storage::relation::table_schema(&request.schema));
             let physical_schema = crate::checkpoint::analytics::data::physical(
                 &request.schema,
                 &empty,

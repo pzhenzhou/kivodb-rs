@@ -29,6 +29,15 @@ use crate::storage::analytics::read::ObjectRangeSource;
 use crate::storage::analytics::{FileState, ObjectKind, ObjectRef};
 use crate::write::publication_tests::Memory;
 
+fn reads() -> QueryReads {
+    QueryReads {
+        source: Arc::new(ObjectRangeSource::new(Arc::new(Memory::default()))),
+        registration: tests::registration(),
+        retry: Arc::new(ReadRetry::new(ReadRetryConfig::default(), Arc::default())),
+        concurrency: 1,
+    }
+}
+
 fn object(bytes: &[u8]) -> Arc<ObjectRef> {
     Arc::new(
         ObjectRef::new(
@@ -307,7 +316,8 @@ async fn whole_object_other_errors_are_not_evicted_or_retried() {
     let outcome = cache
         .object(
             &object,
-            || async {
+            &reads(),
+            |_| async {
                 calls.fetch_add(1, Ordering::Relaxed);
                 Ok(ByteBuffer::from(model.clone()))
             },
@@ -330,7 +340,8 @@ async fn whole_object_other_errors_are_not_evicted_or_retried() {
     let _ = cache
         .object(
             &object,
-            || async {
+            &reads(),
+            |_| async {
                 calls.fetch_add(1, Ordering::Relaxed);
                 Ok(ByteBuffer::from(model.clone()))
             },
@@ -404,13 +415,16 @@ async fn disk_bytes_round_trip_and_format_error_propagates() {
             Err(failure::corrupt("test bytes"))
         }
     };
-    cache.object(&object, fetch, decode).await.unwrap();
+    cache
+        .object(&object, &reads(), |_| fetch(), decode)
+        .await
+        .unwrap();
     assert!(cache.store.flush_bytes().await > 0);
     let key = CacheKey::Object { object: &object }.stored();
     assert!(cache.store.memory(&key).is_none());
     assert_eq!(
         cache
-            .object(&object, fetch, decode)
+            .object(&object, &reads(), |_| fetch(), decode)
             .await
             .unwrap()
             .as_slice(),
@@ -426,7 +440,7 @@ async fn disk_bytes_round_trip_and_format_error_propagates() {
     cache.store.flush_bytes().await;
     assert!(cache.store.memory(&key).is_none());
     assert!(matches!(
-        cache.object(&object, fetch, decode).await,
+        cache.object(&object, &reads(), |_| fetch(), decode).await,
         Err(EngineError::Corruption { .. })
     ));
     assert_eq!(calls.load(Ordering::Relaxed), 1);
@@ -476,13 +490,14 @@ async fn non_cancelled_origin_error_is_shared_without_new_read() {
     let key = CacheKey::Object { object: &object }.stored();
     let hold = Semaphore::new(0);
     let calls = AtomicUsize::new(0);
-    let mut first = Box::pin(flights.read(key, || async {
+    let registration = tests::registration();
+    let mut first = Box::pin(flights.read(key, &registration, || async {
         calls.fetch_add(1, Ordering::Relaxed);
         hold.acquire().await.unwrap().forget();
         Err(EngineError::Object(ObjectError::PreconditionFailed))
     }));
     assert!(poll!(&mut first).is_pending());
-    let mut second = Box::pin(flights.read(key, || async {
+    let mut second = Box::pin(flights.read(key, &registration, || async {
         calls.fetch_add(1, Ordering::Relaxed);
         Ok(ByteBuffer::from(vec![1]))
     }));
@@ -534,7 +549,9 @@ pub(crate) async fn shared_footer(service: &QueryService, memory: Arc<Memory>, f
             Ok(opened.footer().clone())
         }
     };
-    let mut first = Box::pin(cache.open_footer(object, || async {
+    let owner = reads.registration.clone();
+    let waiter = other.registration.clone();
+    let mut first = Box::pin(cache.open_footer(object, &owner, || async {
         let footer = fetch(reads).await?;
         hold.entered.add_permits(1);
         hold.release.acquire().await.unwrap().forget();
@@ -546,7 +563,7 @@ pub(crate) async fn shared_footer(service: &QueryService, memory: Arc<Memory>, f
     }
     let before = memory.ranges.lock().unwrap().requests.len();
     assert!(before > 0);
-    let mut second = Box::pin(cache.open_footer(object, || fetch(other)));
+    let mut second = Box::pin(cache.open_footer(object, &waiter, || fetch(other)));
     tokio::select! {
         result = &mut second => panic!("footer waiter did not join: {result:?}"),
         _ = cache.footer_flights.waiter_entered.notified() => {},
@@ -586,7 +603,7 @@ async fn lookups_do_not_wait_for_cache_recovery() {
     for _ in 0..2 {
         let read = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            cache.object(&object, fetch, whole),
+            cache.object(&object, &reads(), |_| fetch(), whole),
         )
         .await
         .expect("a lookup must not wait for recovery")
@@ -598,7 +615,13 @@ async fn lookups_do_not_wait_for_cache_recovery() {
     gate.add_permits(1);
     cache.ready().await;
     for _ in 0..2 {
-        assert_eq!(cache.object(&object, fetch, whole).await.unwrap(), model);
+        assert_eq!(
+            cache
+                .object(&object, &reads(), |_| fetch(), whole)
+                .await
+                .unwrap(),
+            model
+        );
     }
     assert_eq!(calls.load(Ordering::Relaxed), 3);
     assert_eq!(cache.sample().hit_bytes[0], model.len() as u64);

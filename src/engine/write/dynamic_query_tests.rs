@@ -566,3 +566,300 @@ async fn t22_whole_values_nested_results_and_json_preserve_logical_values() {
     released(&db, &table).await;
     db.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shredded_checkpoint_and_restart_match_tail_and_pk() {
+    let dir = tempfile::tempdir().unwrap();
+    let objects = Arc::new(Memory::default());
+    let config = crate::write::publication_tests::configured(&dir);
+    shredded_lifecycle(|_| objects.clone(), config).await;
+}
+
+pub(in crate::write) async fn shredded_lifecycle<
+    S: crate::storage::analytics::file_write::DataObjects + 'static,
+>(
+    open_store: impl Fn(&crate::common::config::KivoConfig) -> Arc<S>,
+    mut config: crate::common::config::KivoConfig,
+) {
+    config.analytics_write.shred_max_fields = 6;
+    config.analytics_write.shred_min_percent = 1;
+    config.analytics_write.shred_max_depth = 3;
+    config.compaction.enabled = true;
+    config.write.maintenance_bytes += config.compaction.memory_bytes;
+    let db = Database::initialize(open_store(&config), config.clone(), "shredding".into())
+        .await
+        .unwrap();
+    let table = maintenance_tests::create(&db, "devices").await;
+    let model = vec![
+        None,
+        Some(Value::Null),
+        Some(json!({})),
+        Some(json!({"device":{}})),
+        Some(json!({"device":{"id":null}})),
+        Some(json!({"device":{"id":7,"os":"ios"}})),
+        Some(json!({"device":{"id":"bad"}})),
+        Some(json!({"device":{"id":8},"a..*":[4]})),
+    ];
+    let input = encoded_json(&model);
+    let revision = put(&table, (0..model.len() as i64).collect(), input.clone()).await;
+    table.await_queryable(revision).await.unwrap();
+    async fn verify(table: &WriteTable, input: &ArrayRef) {
+        let sql = "SELECT value, try_variant_get(value, '$.device.id', 'BIGINT'), variant_get(value, '$[''a..*''][0]', 'BIGINT') FROM devices ORDER BY id";
+        let result = run(table, sql).await.unwrap();
+        let mut row = 0;
+        for b in result {
+            for at in 0..b.num_rows() {
+                assert_eq!(b.column(0).is_null(at), input.is_null(row));
+                if !input.is_null(row) {
+                    assert_eq!(variant_at(b.column(0), at), variant_at(input, row));
+                }
+                let expected = if input.is_valid(row) {
+                    let root = variant_at(input, row);
+                    root.get_path(&VariantPath::from_iter(["device".into(), "id".into()]))
+                        .and_then(|v| cast_model(&v, "BIGINT"))
+                } else {
+                    None
+                };
+                assert_eq!(
+                    ScalarValue::try_from_array(b.column(1), at).unwrap(),
+                    expected.unwrap_or(ScalarValue::Int64(None))
+                );
+                assert_eq!(b.column(2).is_valid(at), row == 7);
+                row += 1;
+            }
+        }
+        assert_eq!(row, input.len());
+        let hit = run(table, "SELECT value FROM devices WHERE id=5")
+            .await
+            .unwrap();
+        assert_eq!(variant_at(hit[0].column(0), 0), variant_at(input, 5));
+        assert!(matches!(
+            run(
+                table,
+                "SELECT variant_get(value, '$.device.id','BIGINT') FROM devices WHERE id=6"
+            )
+            .await,
+            Err(EngineError::InvalidInput { .. })
+        ));
+    }
+    verify(&table, &input).await;
+    checkpoint(&table).await;
+    verify(&table, &input).await;
+    let mut model = model;
+    model[5] = Some(json!({"device":{"id":"7","os":"ios"}}));
+    model[7] = Some(json!({"device":{"id":"8"},"a..*":[4]}));
+    let input = encoded_json(&model);
+    let revision = put(&table, vec![5, 6, 7], input.slice(5, 3)).await;
+    table.await_queryable(revision).await.unwrap();
+    checkpoint(&table).await;
+    verify(&table, &input).await;
+    db.compact(&table).await;
+    verify(&table, &input).await;
+    let identity = table.identity().clone();
+    db.close().await.unwrap();
+    drop((db, table));
+    config.analytics_write.shred_max_fields = 0;
+    let db = Database::open(open_store(&config), config, "shredding".into())
+        .await
+        .unwrap();
+    let table = db.writer(&identity).unwrap();
+    verify(&table, &input).await;
+    let revision = put(&table, vec![5, 6, 7], input.slice(5, 3)).await;
+    table.await_queryable(revision).await.unwrap();
+    checkpoint(&table).await;
+    db.compact(&table).await;
+    verify(&table, &input).await;
+    let view = table.read_view().unwrap();
+    let directory = view.directories().unwrap().files.as_ref().unwrap();
+    for shard in &directory.directory.shards {
+        let batch = shard.shard.batch();
+        let stats = batch
+            .column_by_name(crate::storage::shredding::statistics::COLUMN)
+            .unwrap();
+        assert_eq!(
+            stats.null_count(),
+            batch.num_rows(),
+            "rewritten files use disabled shredding configuration"
+        );
+    }
+    drop(view);
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dynamic_path_scan_matches_full_scan_and_selects_files_and_columns() {
+    use crate::query::path_probe::Trace;
+    let dir = tempfile::tempdir().unwrap();
+    let objects = Arc::new(Memory::default());
+    let mut config = crate::write::publication_tests::configured(&dir);
+    config.analytics_write.shred_max_fields = 4;
+    config.analytics_write.target_bytes = 12 << 10;
+    config.analytics_write.shred_min_percent = 1;
+    config.checkpoint.interval = std::time::Duration::ZERO;
+    let db = Database::initialize(objects.clone(), config, "paths".into())
+        .await
+        .unwrap();
+    let table = maintenance_tests::create(&db, "scores").await;
+    let scores = [
+        json!(5000000010i64),
+        json!(5000000020i64),
+        json!(5000000070i64),
+        json!(5000000080i64),
+        json!(5000000005i64),
+        json!("bad"),
+    ];
+    let values = scores.map(|score| Some(json!({"score":score,"unrelated":"x".repeat(4096)})));
+    let rev = put(&table, (0..6).collect(), encoded_json(&values)).await;
+    table.await_queryable(rev).await.unwrap();
+    checkpoint(&table).await;
+    let files = table
+        .read_view()
+        .unwrap()
+        .directories()
+        .unwrap()
+        .files
+        .as_ref()
+        .unwrap()
+        .files()
+        .unwrap();
+    assert_eq!(
+        files
+            .iter()
+            .map(|f| f.data().row_count())
+            .collect::<Vec<_>>(),
+        [2, 2, 2],
+        "one checkpoint splits the three path distributions"
+    );
+    let trace = Trace::new(table.identity());
+    for (filter, expected_files) in [
+        (
+            "try_variant_get(value,'$.score','BIGINT') > 5000000050",
+            Some(2),
+        ),
+        ("try_variant_get(value,'$.score','BIGINT') IS NULL", Some(1)),
+        (
+            "try_variant_get(value,'$.score','BIGINT') IS NOT NULL",
+            Some(3),
+        ),
+        (
+            "try_variant_get(value,'$.score','BIGINT') < 5000000020 OR try_variant_get(value,'$.score','BIGINT') > 5000000070",
+            Some(3),
+        ),
+        (
+            "try_variant_get(value,'$.score','BIGINT') > 5000000000 AND try_variant_get(value,'$.score','BIGINT') < 5000000020",
+            Some(2),
+        ),
+        ("variant_get(value,'$.score','BIGINT') > 5000000100", None),
+        ("try_variant_get(value,'$.score','STRING')='bad'", Some(3)),
+    ] {
+        let sql = format!(
+            "SELECT id, try_variant_get(value,'$.score','BIGINT') FROM scores WHERE {filter} ORDER BY id"
+        );
+        trace.reference(true);
+        let full = run(&table, &sql).await;
+        trace.scans();
+        trace.reference(false);
+        let narrow = run(&table, &sql).await;
+        let scans = trace.scans();
+        match (full, narrow) {
+            (Ok(full), Ok(narrow)) => {
+                assert_eq!(cells(&full, 0), cells(&narrow, 0), "{filter}");
+                assert_eq!(cells(&full, 1), cells(&narrow, 1), "{filter}");
+                assert_eq!(scans.len(), expected_files.unwrap(), "{filter} {scans:?}");
+            }
+            (Err(EngineError::InvalidInput { .. }), Err(EngineError::InvalidInput { .. }))
+                if expected_files.is_none() => {}
+            (full, narrow) => panic!("predicate {filter}: reference={full:?} projected={narrow:?}"),
+        }
+        if filter.ends_with("> 5000000050") {
+            let pure = scans.iter().find(|s| s.2).expect("typed block predicate");
+            let projection = pure.1.as_ref().expect("typed path projection");
+            assert!(
+                projection.contains("score") && !projection.contains("unrelated"),
+                "{projection}"
+            );
+            assert!(scans.iter().any(|s| !s.2), "mixed file retains residual");
+        }
+    }
+    let rev = put(
+        &table,
+        vec![5],
+        encoded_json(&[Some(json!({"score":5000000099i64}))]),
+    )
+    .await;
+    table.await_queryable(rev).await.unwrap();
+    for query in [
+        "SELECT variant_get(value,'$.score','BIGINT') FROM scores WHERE id=5",
+        "SELECT id FROM scores WHERE variant_get(value,'$.score','BIGINT')=5000000099 LIMIT 1",
+    ] {
+        assert_eq!(cells(&run(&table, query).await.unwrap(), 0).len(), 1);
+    }
+    let sql = "WITH x AS (SELECT try_variant_get(value,'$.score','BIGINT') AS n FROM scores) SELECT n, count(*) AS c, row_number() OVER (ORDER BY n) AS r FROM x GROUP BY n ORDER BY n";
+    assert_eq!(cells(&run(&table, sql).await.unwrap(), 0).len(), 6);
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dynamic_block_filter_skips_payload_bytes_in_one_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let objects = Arc::new(Memory::default());
+    let mut config = crate::write::publication_tests::configured(&dir);
+    config.compaction.enabled = false;
+    config.checkpoint.interval = std::time::Duration::ZERO;
+    config.checkpoint.rows_per_file = 16_384;
+    config.checkpoint.max_rows = 131_072;
+    config.checkpoint.max_files = 8;
+    config.checkpoint.memory_bytes = 256 << 20;
+    config.write.maintenance_bytes += 256 << 20;
+    config.compaction.target_rows = 32_768;
+    config.analytics_write.shred_max_fields = 2;
+    config.query.cache.disk_bytes = 0;
+    config.write.index_retained_bytes = 64 << 30;
+    config.write.index_retained_global_bytes = 128 << 30;
+    config.write.index_handoff_bytes = (64 << 30) + (64 << 10);
+    config.write.index_handoff_pool_bytes = 256 << 30;
+    let db = Database::initialize(objects.clone(), config, "blocks".into())
+        .await
+        .unwrap();
+    let table = maintenance_tests::create(&db, "blocks").await;
+    for start in (0..16_384i64).step_by(256) {
+        let ids: Vec<_> = (start..start + 256).collect();
+        let values=ids.iter().map(|id| Some(json!({"score":5000000000i64+id,"payload":format!("{:016x}",(*id as u64).wrapping_mul(0x9e3779b97f4a7c15)).repeat(8)}))).collect::<Vec<_>>();
+        let rev = put(&table, ids, encoded_json(&values)).await;
+        table.await_queryable(rev).await.unwrap();
+    }
+    checkpoint(&table).await;
+    let trace = crate::query::path_probe::Trace::new(table.identity());
+    let mut bytes = Vec::new();
+    for reference in [true, false] {
+        trace.reference(reference);
+        crate::query::cache_tests::clear(&table.inner.service.queries).await;
+        objects.ranges.lock().unwrap().requests.clear();
+        let result=run(&table,"SELECT id,value FROM blocks WHERE variant_get(value,'$.score','BIGINT') < 5000000128 ORDER BY id").await.unwrap();
+        assert_eq!(
+            cells(&result, 0),
+            (0..128)
+                .map(|id| ScalarValue::Int64(Some(id)))
+                .collect::<Vec<_>>()
+        );
+        let scans = trace.scans();
+        assert_eq!(scans.len(), 1, "one file spans both row blocks");
+        assert_eq!(scans[0].2, !reference);
+        bytes.push(
+            objects
+                .ranges
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .map(|r| r.range.end - r.range.start)
+                .sum::<u64>(),
+        );
+    }
+    assert!(
+        bytes[1] < bytes[0],
+        "full scan and block filter origin bytes {bytes:?}"
+    );
+    eprintln!("Dynamic block probe origin bytes {bytes:?}");
+    db.close().await.unwrap();
+}

@@ -4,6 +4,7 @@
 pub mod analytics;
 mod dynamic;
 pub(crate) mod relation;
+pub(crate) mod shredding;
 mod variant;
 mod vortex_file;
 

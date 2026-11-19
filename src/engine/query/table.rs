@@ -1,7 +1,7 @@
 //! The table provider: one table at one query snapshot (HLD 1.5, L1, T3, D4).
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow_schema::SchemaRef;
 use datafusion::catalog::{Session, TableProvider};
@@ -22,12 +22,54 @@ use super::tail;
 /// this snapshot (D2).
 #[derive(Debug)]
 pub(super) struct KivoTable {
-    context: Arc<ScanContext>,
+    schema: SchemaRef,
+    context: OnceLock<Arc<ScanContext>>,
+    paths: OnceLock<Arc<super::path_projection::Paths>>,
 }
 
 impl KivoTable {
+    pub(super) fn unbound(schema: SchemaRef) -> Self {
+        Self {
+            schema,
+            paths: OnceLock::new(),
+            context: OnceLock::new(),
+        }
+    }
+
+    pub(super) fn collect_paths(
+        &self,
+        plan: &datafusion::logical_expr::LogicalPlan,
+    ) -> DataFusionResult<()> {
+        if let Some(f) = self
+            .schema
+            .fields()
+            .iter()
+            .find(|f| f.metadata().contains_key("kivodb.variant_encoding"))
+        {
+            let paths = super::path_projection::Paths::collect(plan, f.name())?;
+            self.paths
+                .set(Arc::new(paths))
+                .expect("query SQL bound once");
+        }
+        Ok(())
+    }
+
+    pub(super) fn bind(
+        &self,
+        context: Arc<ScanContext>,
+    ) -> Result<(), crate::domain::error::EngineError> {
+        self.context
+            .set(context)
+            .map_err(|_| crate::domain::failure::corrupt("query table bound twice"))
+    }
+
+    #[cfg(test)]
     pub(super) fn new(context: Arc<ScanContext>) -> Self {
-        Self { context }
+        Self {
+            schema: context.schema.clone(),
+            paths: OnceLock::new(),
+            context: OnceLock::from(context),
+        }
     }
 
     async fn plan(
@@ -37,18 +79,37 @@ impl KivoTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        let schema = self.context.schema.clone();
+        let Some(context) = self.context.get() else {
+            // Use the same partition ceiling as the real scan. The budget plan
+            // has no snapshot, file statistics, range source or executable input.
+            use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
+            let partition: Arc<dyn PartitionStream> =
+                Arc::new(BudgetPartition(self.schema.clone()));
+            let partitions = vec![partition; state.config().target_partitions()];
+            return Ok(Arc::new(StreamingTableExec::try_new(
+                self.schema.clone(),
+                partitions,
+                projection,
+                [],
+                false,
+                limit,
+            )?));
+        };
+        let schema = context.schema.clone();
         let projected = match projection {
             Some(columns) => Arc::new(schema.project(columns)?),
             None => schema.clone(),
         };
-        let table = self.context.snapshot.view().schema();
+        let table = context.snapshot.view().schema();
+        let paths = self.paths.get();
+        #[cfg(test)]
+        let paths = paths.filter(|_| !super::path_probe::reference(table.identity()));
         if let Some(keys) = PkKeys::recognize(filters, table, &schema) {
             return Ok(Arc::new(PkLookupExec::new(
-                self.context.clone(),
+                context.clone(),
                 keys,
                 projected,
-                FileProjection::new(projection.cloned()),
+                FileProjection::new(projection.cloned()).with_paths(paths),
             )));
         }
         let predicate = conjunction(filters.iter().cloned())
@@ -57,7 +118,9 @@ impl KivoTable {
                 state.create_physical_expr(filter, &input)
             })
             .transpose()?;
-        let rows = self.context.snapshot.visible_rows();
+        #[cfg(test)]
+        let predicate = predicate.filter(|_| !super::path_probe::reference(table.identity()));
+        let rows = context.snapshot.visible_rows();
         let count = if filters.is_empty() && limit.is_none() {
             Some(rows.count().map_err(to_datafusion)?)
         } else {
@@ -67,16 +130,16 @@ impl KivoTable {
         let limit = limit.filter(|_| filters.is_empty());
         let pushdown = Pushdown::new(predicate.as_ref(), table, &schema);
         let blooms = BloomReader {
-            cache: self.context.base.cache.clone(),
-            reads: self.context.base.reads.clone(),
-            partitions: self.context.partitions,
+            cache: context.base.cache.clone(),
+            reads: context.base.reads.clone(),
+            partitions: context.partitions,
         };
-        let selected = Candidates::select(&self.context.snapshot, predicate, &schema, &blooms)
+        let selected = Candidates::select(&context.snapshot, predicate, &schema, &blooms)
             .await
             .map_err(to_datafusion)?;
         debug_assert_eq!(
             selected.files.len() as u64 + selected.pruned,
-            self.context
+            context
                 .snapshot
                 .view()
                 .directories()
@@ -115,13 +178,14 @@ impl KivoTable {
             tasks.extend(tail.into_iter().map(ScanTask::Tail));
         }
         Ok(Arc::new(ScanExec::new(
-            self.context.clone(),
+            context.clone(),
             tasks,
             FileProjection::new(Some(
                 projection
                     .cloned()
                     .unwrap_or_else(|| (0..schema.fields().len()).collect()),
-            )),
+            ))
+            .with_paths(paths),
             projected,
             pushdown,
             limit,
@@ -134,7 +198,7 @@ type Boxed<'a, T> = Pin<Box<dyn Future<Output = DataFusionResult<T>> + Send + 'a
 
 impl TableProvider for KivoTable {
     fn schema(&self) -> SchemaRef {
-        self.context.schema.clone()
+        self.schema.clone()
     }
 
     fn table_type(&self) -> TableType {
@@ -166,5 +230,28 @@ impl TableProvider for KivoTable {
         filters: &[&Expr],
     ) -> DataFusionResult<Vec<TableProviderFilterPushDown>> {
         Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
+    }
+}
+
+#[derive(Debug)]
+struct BudgetPartition(SchemaRef);
+impl datafusion::physical_plan::streaming::PartitionStream for BudgetPartition {
+    fn schema(&self) -> &SchemaRef {
+        &self.0
+    }
+
+    fn execute(
+        &self,
+        _context: Arc<datafusion::execution::TaskContext>,
+    ) -> datafusion::execution::SendableRecordBatchStream {
+        let error = datafusion::error::DataFusionError::Internal(
+            "executed the memory planning input".into(),
+        );
+        Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                self.0.clone(),
+                futures_util::stream::once(async { Err(error) }),
+            ),
+        )
     }
 }

@@ -275,16 +275,22 @@ async fn data_write_rejects_empty_input_and_an_oversized_footer() {
     assert!(DataInput::inspect(&batch.slice(0, 0)).is_err());
     let mut output = Vec::new();
     assert!(matches!(
-        data_write::encode_bounded(&session, batch.clone(), &mut output, 1).await,
+        data_write::encode_bounded(&session, batch.clone(), batch.schema(), &mut output, 1).await,
         Err(StorageError::ResourceExhausted {
             resource: "data file footer",
             ..
         })
     ));
     let mut output = Vec::new();
-    let written = data_write::encode_bounded(&session, batch, &mut output, 64 << 20)
-        .await
-        .unwrap();
+    let written = data_write::encode_bounded(
+        &session,
+        batch.clone(),
+        batch.schema(),
+        &mut output,
+        64 << 20,
+    )
+    .await
+    .unwrap();
     assert_eq!(output.len() as u64, written.size());
 }
 
@@ -392,4 +398,125 @@ async fn segmented_file_checks_each_segment_and_isolates_a_corrupt_column() {
     assert!(read_column(&file, "b").await.is_ok());
     let error = read_column(&file, "a").await.unwrap_err();
     assert!(error.to_string().contains("checksum mismatch"), "{error}");
+}
+
+#[tokio::test]
+async fn shredded_scalars_keep_variant_types_across_vortex_row_blocks() {
+    let scalars = physical_batch();
+    let mut children = Vec::new();
+    for i in [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15] {
+        let column = scalars.column(i).clone();
+        children.push((
+            Arc::new(Field::new(
+                format!("field.[{i}]"),
+                column.data_type().clone(),
+                true,
+            )),
+            column,
+        ));
+    }
+    for (name, column) in [
+        (
+            "micro_local",
+            Arc::new(TimestampMicrosecondArray::from_iter_values(0..8)) as ArrayRef,
+        ),
+        (
+            "nano_utc",
+            Arc::new(
+                TimestampNanosecondArray::from(vec![1000, 1, 2, 3, 4, 5, 6, 7])
+                    .with_timezone("UTC"),
+            ) as ArrayRef,
+        ),
+    ] {
+        children.push((
+            Arc::new(Field::new(name, column.data_type().clone(), true)),
+            column,
+        ));
+    }
+    let object = Arc::new(StructArray::from(children)) as ArrayRef;
+    let (field, column) = super::super::convert_dynamic(
+        &Field::new("f_1", object.data_type().clone(), true),
+        &object,
+        &Default::default(),
+    )
+    .unwrap();
+    let schema = Arc::new(Schema::new(vec![field]));
+    let indices = UInt64Array::from_iter_values((0..8193).map(|i| i % 8));
+    let column = arrow_select::take::take(&column, &indices, None).unwrap();
+    let batch = RecordBatch::try_new(schema.clone(), vec![column]).unwrap();
+    let config = crate::common::config::FileWriteConfig {
+        shred_max_fields: 32,
+        shred_min_percent: 1,
+        ..Default::default()
+    };
+    let physical = super::super::shredding::encode(&batch, &config, config.scratch_bytes).unwrap();
+    let DataType::Struct(parts) = physical.column(0).data_type() else {
+        panic!("physical object")
+    };
+    let DataType::Struct(selected) = parts
+        .find("typed_value")
+        .expect("paths selected")
+        .1
+        .data_type()
+    else {
+        panic!("typed object")
+    };
+    assert_eq!(selected.len(), 16);
+    let root = physical
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap();
+    let object = root
+        .column_by_name("typed_value")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap();
+    let stamp = object
+        .column_by_name("nano_utc")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap();
+    assert!(stamp.column_by_name("value").unwrap().is_valid(0));
+    assert!(stamp.column_by_name("typed_value").unwrap().is_valid(1));
+    let session = vortex_session(TokioRuntime::current());
+    let mut bytes = Vec::new();
+    data_write::encode_bounded(
+        &session,
+        physical,
+        schema.clone(),
+        &mut bytes,
+        config.footer_bytes,
+    )
+    .await
+    .unwrap();
+    let codec = VortexCodec::new(StorageLimits::default(), TokioRuntime::current()).unwrap();
+    let actual = codec
+        .restore(bytes, schema, batch.num_rows())
+        .await
+        .unwrap();
+    assert_values(&batch, &actual);
+    let column = |b: &RecordBatch| {
+        b.column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap()
+            .clone()
+    };
+    let (expected, actual) = (column(&batch), column(&actual));
+    for i in [0, 1, 8191, 8192] {
+        let left = variant_at(&expected, i);
+        let right = variant_at(&actual, i);
+        for (name, value) in left.as_object().unwrap().iter() {
+            let actual = right.get_object_field(name).unwrap();
+            assert_eq!(
+                std::mem::discriminant(&value),
+                std::mem::discriminant(&actual),
+                "{name} at {i}"
+            );
+            assert_eq!(value, actual);
+        }
+    }
 }

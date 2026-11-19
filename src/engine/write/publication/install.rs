@@ -33,6 +33,9 @@ pub(super) async fn install(
         .bundle()
         .filter(|bundle| bundle.proposal.physical_rewrite())
         .map(|bundle| bundle.proposal.stats().attempt_bytes);
+    if let Some(directory) = pending.prepared.directories() {
+        directory.validate_pk_coverage()?;
+    }
     super::super::exact::install_local(table, &pending.prepared).await?;
     let old = {
         let mut publication = table.publication.lock().unwrap_or_else(|e| e.into_inner());
