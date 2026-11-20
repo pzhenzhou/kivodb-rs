@@ -20,6 +20,7 @@ pub(crate) use publication::RemoteBounds;
 mod indexing;
 pub use checkpointing::{CheckpointSample, CheckpointTicket};
 mod input;
+mod input_shape;
 pub(crate) mod operation_id;
 pub use indexing::{IndexSample, ReadView};
 mod runs;
@@ -109,3 +110,6 @@ mod mutation;
 
 #[cfg(test)]
 mod mutation_tests;
+
+#[cfg(test)]
+mod core_path_tests;

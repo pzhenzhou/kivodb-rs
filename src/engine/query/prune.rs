@@ -28,7 +28,7 @@ use crate::query::cache::ReadCache;
 use crate::query::error;
 use crate::query::objects::QueryReads;
 use crate::query::snapshot::QuerySnapshot;
-use crate::storage::analytics::{FileState, ObjectRef};
+use crate::storage::analytics::ObjectRef;
 use crate::storage::relation;
 
 /// Column names belong to the pruning schema, including virtual Struct fields.
@@ -44,7 +44,7 @@ impl PruningColumns {
         &self,
         keep: &mut [bool],
         snapshot: &zonemap::Snapshot,
-        files: &[FileState],
+        files: &[zonemap::FileRow<'_>],
     ) {
         if self.strict.is_empty() {
             return;
@@ -53,7 +53,7 @@ impl PruningColumns {
             *keep |= self.strict.iter().any(|name| {
                 name.as_ref()
                     .and_then(|n| self.dynamic.get(n))
-                    .is_none_or(|p| !p.complete(snapshot, file.data().file_id()))
+                    .is_none_or(|p| !p.complete(snapshot, file.id))
             });
         }
     }
@@ -63,7 +63,7 @@ impl PruningColumns {
 /// cover visible rows even after deletions, so their bounds remain conservative.
 pub(super) struct ZonemapStatistics<'a> {
     pub(super) snapshot: &'a zonemap::Snapshot,
-    pub(super) files: &'a [FileState],
+    pub(super) files: &'a [zonemap::FileRow<'a>],
     pub(super) columns: &'a PruningColumns,
     /// Original shard row ordinals for the second pass's surviving files.
     pub(super) selection: Option<&'a UInt64Array>,
@@ -80,7 +80,7 @@ impl ZonemapStatistics<'_> {
             };
             let unknown = ScalarValue::try_new_null(dtype).ok()?;
             return ScalarValue::iter_to_array(self.files.iter().map(|f| {
-                path.value(self.snapshot, f.data().file_id(), kind)
+                path.value(self.snapshot, f.id, kind)
                     .unwrap_or_else(|| unknown.clone())
             }))
             .ok();
@@ -130,7 +130,7 @@ impl PruningStatistics for ZonemapStatistics<'_> {
 
     fn row_counts(&self) -> Option<ArrayRef> {
         Some(Arc::new(UInt64Array::from_iter_values(
-            self.files.iter().map(|file| file.data().row_count()),
+            self.files.iter().map(|file| file.rows),
         )))
     }
 
@@ -209,7 +209,7 @@ impl BloomReader {
         snapshot: &QuerySnapshot,
         columns: &PruningColumns,
         predicate: &PruningPredicate,
-        files: &[FileState],
+        files: &[zonemap::FileRow<'_>],
     ) -> Result<Option<LoadedBlooms>, EngineError> {
         let view = snapshot.view();
         let Some(format) = view.history_format() else {
@@ -277,24 +277,22 @@ impl BloomReader {
         };
         let mut requests = Vec::with_capacity(count);
         for (file, state) in files.iter().enumerate() {
-            let position = zonemap
-                .directory
-                .position(state.data().file_id())
-                .ok_or_else(|| failure::corrupt("Bloom file position"))?;
-            let entry = zonemap.directory.shards[position.shard]
-                .shard
-                .entry(
-                    &zonemap.layout,
-                    position.row,
-                    definition.limits().max_key_bytes,
-                )
-                .map_err(failure::corrupt)?;
+            let position = state.position;
             for (column, (_, key)) in wanted.iter().enumerate() {
-                if let Some(object) = entry.blooms.get(key) {
+                if let Some(object) = zonemap.directory.shards[position.shard]
+                    .shard
+                    .bloom(
+                        &zonemap.layout,
+                        position.row,
+                        *key,
+                        definition.limits().max_key_bytes,
+                    )
+                    .map_err(failure::corrupt)?
+                {
                     requests.push(BloomRequest {
                         file,
                         column,
-                        object: object.clone(),
+                        object,
                     });
                 }
             }

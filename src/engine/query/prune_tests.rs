@@ -116,7 +116,7 @@ fn integers(array: Option<ArrayRef>) -> Vec<u64> {
 #[test]
 fn statistics_follow_files_across_shards_and_validate_types() {
     let snapshot = snapshot();
-    let files = snapshot.files().unwrap();
+    let files = snapshot.rows().unwrap();
     let mut columns = PruningColumns {
         dynamic: HashMap::new(),
         strict: Vec::new(),
@@ -133,14 +133,7 @@ fn statistics_follow_files_across_shards_and_validate_types() {
     };
     let indices: Vec<u64> = files
         .iter()
-        .map(|file| {
-            file.data()
-                .file_id()
-                .strip_prefix("file-")
-                .unwrap()
-                .parse()
-                .unwrap()
-        })
+        .map(|file| file.id.strip_prefix("file-").unwrap().parse().unwrap())
         .collect();
     assert_eq!(stats.num_containers(), indices.len());
     assert_eq!(
@@ -157,10 +150,7 @@ fn statistics_follow_files_across_shards_and_validate_types() {
     assert_eq!(integers(stats.null_counts(&column)), indices);
     assert_eq!(
         integers(stats.row_counts()),
-        files
-            .iter()
-            .map(|file| file.data().row_count())
-            .collect::<Vec<_>>()
+        files.iter().map(|file| file.rows).collect::<Vec<_>>()
     );
     assert!(
         stats
@@ -294,7 +284,7 @@ fn bloom_contained_is_false_or_unknown_and_requires_exact_types() {
         Bloom::decode(&bytes, &object).unwrap()
     };
     let snapshot = snapshot();
-    let files = snapshot.files().unwrap();
+    let files = snapshot.rows().unwrap();
     let columns = PruningColumns {
         dynamic: HashMap::new(),
         strict: Vec::new(),

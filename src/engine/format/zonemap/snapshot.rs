@@ -3,12 +3,20 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use arrow_array::BooleanArray;
+use arrow_array::{BooleanArray, UInt64Array};
 
-use super::{Directory, Layout};
+use super::{Directory, FilePosition, Layout};
 use crate::format::page::FileKey;
 use crate::format::{FileState, FormatError, ObjectRef, SelectionRoot};
 use crate::resources::Retained;
+
+/// Borrowed directory columns used by pruning before descriptor decoding.
+#[derive(Clone, Copy)]
+pub(crate) struct FileRow<'a> {
+    pub id: &'a str,
+    pub rows: u64,
+    pub position: FilePosition,
+}
 
 pub struct Snapshot {
     pub index: Arc<ObjectRef>,
@@ -51,27 +59,49 @@ impl Snapshot {
         FileState::new(root.domain().0, root.domain().1, entry.file, root.clone()).map(Some)
     }
 
-    pub fn files(&self) -> Result<Vec<FileState>, FormatError> {
-        let mut files = Vec::new();
-        for stored in &self.directory.shards {
+    pub(crate) fn rows(&self) -> Result<Vec<FileRow<'_>>, FormatError> {
+        let mut rows = Vec::with_capacity(self.directory.len());
+        for (shard, stored) in self.directory.shards.iter().enumerate() {
+            let ids = stored.shard.ids()?;
+            let counts = stored
+                .shard
+                .batch()
+                .column_by_name("row_count")
+                .and_then(|a| a.as_any().downcast_ref::<UInt64Array>())
+                .ok_or_else(super::bad)?;
             for row in 0..stored.shard.len() {
-                let entry = stored.shard.entry(&self.layout, row, usize::MAX)?;
-                let root = self
-                    .roots
-                    .get(entry.file.file_id())
-                    .ok_or_else(super::bad)?;
-                files.push(FileState::new(
-                    root.domain().0,
-                    root.domain().1,
-                    entry.file,
-                    root.clone(),
-                )?);
+                rows.push(FileRow {
+                    id: ids.value(row),
+                    rows: counts.value(row),
+                    position: FilePosition { shard, row },
+                });
             }
         }
-        if files.len() != self.roots.len() {
+        if rows.len() != self.roots.len() {
             return Err(super::bad());
         }
-        Ok(files)
+        Ok(rows)
+    }
+
+    pub(crate) fn materialize(&self, row: FileRow<'_>) -> Result<FileState, FormatError> {
+        #[cfg(test)]
+        self.directory
+            .materialized
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let entry = self.directory.shards[row.position.shard].shard.entry(
+            &self.layout,
+            row.position.row,
+            usize::MAX,
+        )?;
+        let root = self.roots.get(row.id).ok_or_else(super::bad)?;
+        FileState::new(root.domain().0, root.domain().1, entry.file, root.clone())
+    }
+
+    pub fn files(&self) -> Result<Vec<FileState>, FormatError> {
+        self.rows()?
+            .into_iter()
+            .map(|row| self.materialize(row))
+            .collect()
     }
 }
 impl PartialEq for Snapshot {

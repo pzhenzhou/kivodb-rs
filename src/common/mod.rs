@@ -1,3 +1,4 @@
+pub(crate) mod arrow_memory;
 pub mod config;
 pub mod identity;
 pub mod log;

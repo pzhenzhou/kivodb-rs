@@ -183,6 +183,19 @@ fn conjunctions_nested_fields_and_in_lists_use_complete_keys() {
     );
     assert!(PkKeys::recognize(&[col("a").eq(lit(9i64))], &table, batch.schema_ref()).is_none());
 
+    let alternatives = col("a")
+        .eq(lit(9i64))
+        .and(col("b").eq(lit("first")))
+        .or(col("b").eq(lit("second")).and(col("a").eq(lit(10i64))));
+    assert_eq!(
+        PkKeys::recognize(&[alternatives], &table, batch.schema_ref())
+            .unwrap()
+            .keys
+            .len(),
+        2
+    );
+    let incomplete = col("a").eq(lit(9i64)).or(col("b").eq(lit("first")));
+    assert!(PkKeys::recognize(&[incomplete], &table, batch.schema_ref()).is_none());
     let nested = field(
         1,
         "nested",
@@ -249,7 +262,7 @@ fn incomplete_or_ambiguous_predicates_scan() {
         col("id").eq(lit(ScalarValue::Int64(None))),
         col("id").in_list(vec![lit(1i64)], true),
         col("id").in_list(vec![lit(1i64), lit(ScalarValue::Int64(None))], false),
-        col("id").eq(lit(1i64)).or(col("id").eq(lit(2i64))),
+        col("id").eq(lit(1i64)).or(col("id").gt(lit(2i64))),
         col("id").eq(lit(1i64)).and(col("id").eq(lit(2i64))),
     ] {
         assert!(

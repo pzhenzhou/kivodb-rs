@@ -128,11 +128,9 @@ impl RunStore {
                 self.result_leases
                     .insert(id.clone(), Arc::new(raw.split_amount("raw retained", 512)));
             }
-            charge = charge.saturating_add(
-                payload
-                    .as_ref()
-                    .map_or(0, |b| b.get_array_memory_size() as u64),
-            );
+            charge = charge.saturating_add(payload.as_ref().map_or(0, |b| {
+                crate::common::arrow_memory::retained_bytes(b.columns()) as u64
+            }));
             charge = charge.saturating_add(
                 mutations
                     .iter()

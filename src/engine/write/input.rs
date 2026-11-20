@@ -32,15 +32,24 @@ fn dynamic_error(e: crate::storage::StorageError) -> EngineError {
 }
 
 pub(super) fn input_bytes(batch: &RecordBatch) -> u64 {
-    batch.schema_ref().metadata().iter().fold(
-        (batch.get_array_memory_size() as u64)
-            .saturating_add(batch.schema_ref().fields().size() as u64),
-        |n, (k, v)| {
-            n.saturating_add(k.capacity() as u64)
-                .saturating_add(v.capacity() as u64)
-                .saturating_add(64)
-        },
-    )
+    retained_input_bytes(std::slice::from_ref(batch))
+}
+
+/// Source batches from a lookup can share an IPC allocation.
+pub(super) fn retained_input_bytes(batches: &[RecordBatch]) -> u64 {
+    let buffers =
+        crate::common::arrow_memory::retained_bytes(batches.iter().flat_map(RecordBatch::columns));
+    batches.iter().fold(buffers as u64, |bytes, batch| {
+        let schema = batch.schema_ref();
+        schema.metadata().iter().fold(
+            bytes.saturating_add(schema.fields().size() as u64),
+            |n, (k, v)| {
+                n.saturating_add(k.capacity() as u64)
+                    .saturating_add(v.capacity() as u64)
+                    .saturating_add(64)
+            },
+        )
+    })
 }
 
 pub(super) fn index_cost(
@@ -51,6 +60,11 @@ pub(super) fn index_cost(
     let codec = KeyCodec::new(def.limits());
     let bound = codec.bind(def, batch).map_err(invalid)?;
     let mut bytes = 0_u64;
+    // Each adjacent run contributes at most one final PK. This bound uses
+    // one live key even when the entire batch is unique.
+    let mut runs = 0;
+    let mut ordered = true;
+    let mut previous = None;
     for ordinal in 0..batch.num_rows() {
         let keys = bound.encode_row(ordinal as u64).map_err(invalid)?;
         bytes = bytes
@@ -62,19 +76,49 @@ pub(super) fn index_cost(
         for (_, key) in &keys.fields {
             bytes = bytes.saturating_add(key.as_bytes().len() as u64);
         }
+        if previous.as_ref() != Some(&keys.primary) {
+            ordered &= previous.as_ref().is_none_or(|last| last < &keys.primary);
+            runs += 1;
+            previous = Some(keys.primary);
+        }
+    }
+    // Ordered input needs no set. Bound the extra work on unordered input.
+    // If the set fills, the run count remains a safe upper bound on tree edits.
+    if !ordered {
+        let mut seen = std::collections::HashSet::new();
+        let mut remaining = 64 * 1024usize;
+        let mut complete = true;
+        for row in 0..batch.num_rows() {
+            let key = bound.primary_at(row).map_err(key_error)?;
+            if !seen.contains(&key) {
+                let Some(next) = remaining.checked_sub(key.as_bytes().len() + 64) else {
+                    complete = false;
+                    break;
+                };
+                remaining = next;
+                seen.insert(key);
+            }
+        }
+        if complete {
+            runs = seen.len() as u64;
+        }
     }
     let fields = def
         .keys()
         .iter()
         .flat_map(|k| k.fields.iter())
         .collect::<std::collections::BTreeSet<_>>();
-    Ok(crate::common::config::index_revision_cost(
-        batch.num_rows() as u64,
+    let (state, scratch) = crate::common::config::index_revision_cost(
+        runs,
         bytes,
         fields.len() as u64,
         def.keys().len() as u64,
         fields.iter().map(|p| p.0.len() as u64).max().unwrap_or(1),
         retained,
+    );
+    Ok((
+        state,
+        scratch.saturating_add((batch.num_rows() as u64).saturating_mul(64)),
     ))
 }
 
@@ -593,56 +637,7 @@ fn variant(value: parquet_variant::Variant<'_, '_>, hash: &mut Sha256) -> Result
     Ok(())
 }
 
-/// Count physical structure before obtaining Accepted. This does not encode or
-/// copy data. Whole backing buffers are charged even for a small Arrow slice.
-pub(super) fn shape(batch: &RecordBatch) -> Result<crate::common::config::WriteShape, EngineError> {
-    fn walk(data: &arrow_data::ArrayData, depth: usize) -> Result<(u64, u64, u64), EngineError> {
-        if depth > 64 {
-            return Err(invalid("input nesting exceeds 64"));
-        }
-        let mut bytes = data
-            .buffers()
-            .iter()
-            .fold(0_u64, |n, b| n.saturating_add(b.len() as u64));
-        let mut cells = data.len() as u64;
-        let mut names = 0_u64;
-        if let DataType::Struct(fields) = data.data_type() {
-            names = fields
-                .iter()
-                .fold(0_u64, |n, f| n.saturating_add(f.name().len() as u64 + 8))
-                .saturating_mul(data.len() as u64);
-        }
-        for child in data.child_data() {
-            let (b, c, n) = walk(child, depth + 1)?;
-            let repeats = if matches!(data.data_type(), DataType::Dictionary(..)) {
-                data.len() as u64
-            } else {
-                1
-            };
-            bytes = bytes.saturating_add(b.saturating_mul(repeats));
-            cells = cells.saturating_add(c.saturating_mul(repeats));
-            names = names.saturating_add(n.saturating_mul(repeats));
-        }
-        Ok((bytes, cells, names))
-    }
-    let mut shape = crate::common::config::WriteShape {
-        retained: input_bytes(batch),
-        schema: batch.schema_ref().fields().size() as u64,
-        ..Default::default()
-    };
-    for (k, v) in batch.schema_ref().metadata() {
-        shape.schema = shape
-            .schema
-            .saturating_add((k.capacity() + v.capacity() + 64) as u64);
-    }
-    for array in batch.columns() {
-        let (b, c, n) = walk(&array.to_data(), 0)?;
-        shape.expanded = shape.expanded.saturating_add(b);
-        shape.cells = shape.cells.saturating_add(c);
-        shape.names = shape.names.saturating_add(n);
-    }
-    Ok(shape)
-}
+pub(super) use super::input_shape::shape;
 
 /// Normalize and hash the ordered request, including keys that may not match
 /// any row. Declaration order makes the digest independent of Arrow column order.

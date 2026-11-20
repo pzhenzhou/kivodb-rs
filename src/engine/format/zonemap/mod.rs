@@ -21,6 +21,7 @@ pub(crate) mod graph;
 
 pub mod selection;
 mod snapshot;
+pub(crate) use snapshot::FileRow;
 pub use snapshot::Snapshot;
 
 // Shard columns: the data file descriptor fields, then sparse, pk_covered,
@@ -163,37 +164,7 @@ impl Shard {
 
     /// Actual Arrow backing allocation retained by this shard.
     pub fn memory_bytes(&self) -> usize {
-        // IPC decoding can give hundreds of columns slices of one allocation.
-        // Arrow's recursive size includes that allocation once per buffer.
-        fn duplicates(
-            data: &arrow_data::ArrayData,
-            seen: &mut HashSet<std::ptr::NonNull<u8>>,
-        ) -> usize {
-            let buffers = data
-                .buffers()
-                .iter()
-                .chain(data.nulls().map(|n| n.buffer()));
-            let repeated = buffers
-                .filter(|b| !seen.insert(b.data_ptr()))
-                .map(|b| b.capacity())
-                .sum::<usize>();
-            repeated
-                + data
-                    .child_data()
-                    .iter()
-                    .map(|child| duplicates(child, seen))
-                    .sum::<usize>()
-        }
-        let mut seen = HashSet::new();
-        self.batch
-            .columns()
-            .iter()
-            .map(|array| {
-                array
-                    .get_array_memory_size()
-                    .saturating_sub(duplicates(&array.to_data(), &mut seen))
-            })
-            .sum()
+        crate::common::arrow_memory::retained_bytes(self.batch.columns())
     }
 
     pub fn batch(&self) -> &RecordBatch {
@@ -352,6 +323,45 @@ impl Shard {
         Ok(shard)
     }
 
+    fn object(&self, row: usize, column: usize) -> Result<Option<Arc<ObjectRef>>, FormatError> {
+        let array = self
+            .batch
+            .column(column)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .ok_or_else(bad)?;
+        if array.is_null(row) {
+            return Ok(None);
+        }
+        values::Objects::new(&array.slice(row, 1))?.get(0).map(Some)
+    }
+
+    pub(crate) fn bloom(
+        &self,
+        layout: &Layout,
+        row: usize,
+        key: u64,
+        key_cap: usize,
+    ) -> Result<Option<Arc<ObjectRef>>, FormatError> {
+        if row >= self.len()
+            || self.lower()?.value(row).len() > key_cap
+            || self.upper()?.value(row).len() > key_cap
+        {
+            return Err(bad());
+        }
+        let Some(i) = layout.bloom_keys.iter().position(|k| *k == key) else {
+            return Ok(None);
+        };
+        let value = self.object(row, BLOOMS + i)?;
+        if value
+            .as_ref()
+            .is_some_and(|v| v.kind() != super::ObjectKind::Bloom)
+        {
+            return Err(bad());
+        }
+        Ok(value)
+    }
+
     pub fn entry(&self, layout: &Layout, row: usize, key_cap: usize) -> Result<Entry, FormatError> {
         if row >= self.len() || self.batch.schema() != layout.shard {
             return Err(bad());
@@ -366,25 +376,13 @@ impl Shard {
         )
         .map_err(|_| bad())?;
         let file = values::DataFiles::new(&descriptor)?.get(row, key_cap)?;
-        let object = |column: usize| -> Result<Option<Arc<ObjectRef>>, FormatError> {
-            let array = self
-                .batch
-                .column(column)
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .ok_or_else(bad)?;
-            if array.is_null(row) {
-                return Ok(None);
-            }
-            values::Objects::new(&array.slice(row, 1))?.get(0).map(Some)
-        };
-        let sparse = object(SPARSE)?.ok_or_else(bad)?;
+        let sparse = self.object(row, SPARSE)?.ok_or_else(bad)?;
         if sparse.kind() != super::ObjectKind::Sparse {
             return Err(bad());
         }
         let mut blooms = BTreeMap::new();
         for (offset, key) in layout.bloom_keys.iter().enumerate() {
-            if let Some(value) = object(BLOOMS + offset)? {
+            if let Some(value) = self.object(row, BLOOMS + offset)? {
                 if value.kind() != super::ObjectKind::Bloom {
                     return Err(bad());
                 }
@@ -434,11 +432,14 @@ pub struct StoredShard {
     pub object: Arc<ObjectRef>,
     pub shard: Arc<Shard>,
 }
+#[derive(Clone, Copy)]
 pub struct FilePosition {
     pub shard: usize,
     pub row: usize,
 }
 pub struct Directory {
+    #[cfg(test)]
+    pub(crate) materialized: std::sync::atomic::AtomicUsize,
     pub shards: Vec<StoredShard>,
     positions: HashMap<String, FilePosition>,
 }
@@ -460,7 +461,12 @@ impl Directory {
                 previous = Some(key);
             }
         }
-        Ok(Self { shards, positions })
+        Ok(Self {
+            shards,
+            positions,
+            #[cfg(test)]
+            materialized: Default::default(),
+        })
     }
 
     pub fn len(&self) -> usize {

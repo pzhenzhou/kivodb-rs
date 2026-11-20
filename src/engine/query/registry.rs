@@ -5,11 +5,13 @@
 //! both accepted work and an unreleased result stream.
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use datafusion::execution::memory_pool::MemoryPool;
+use datafusion::execution::spill_file::SpillFile;
 use tokio::sync::watch;
 
 use super::memory::QueryMemoryView;
@@ -51,7 +53,7 @@ pub struct QueryInfo {
     pub elapsed: Duration,
     /// Bytes reserved through this query's memory view.
     pub memory_bytes: u64,
-    /// Reserved for per-query spill accounting. Currently always zero.
+    /// Current bytes in live temporary spill files owned by this query.
     pub spill_bytes: u64,
 }
 
@@ -61,6 +63,7 @@ struct Entry {
     visibility: Visibility,
     started: Instant,
     memory: Arc<QueryMemoryView>,
+    spill: Mutex<BTreeMap<PathBuf, Weak<dyn SpillFile>>>,
     cancel: Cancel,
     progress: Mutex<Progress>,
 }
@@ -102,20 +105,38 @@ impl Entry {
         }
     }
 
-    fn info(&self) -> QueryInfo {
+    fn info(&self) -> Result<QueryInfo, EngineError> {
+        let files: Vec<_> = self
+            .spill
+            .lock()
+            .map_err(|_| poisoned())?
+            .values()
+            .cloned()
+            .collect();
+        let spill_bytes = files
+            .into_iter()
+            .filter_map(|file| file.upgrade())
+            .try_fold(0u64, |total, file| {
+                file.size()
+                    .and_then(|size| total.checked_add(size))
+                    .ok_or_else(|| EngineError::ComponentFailed {
+                        component: "query spill accounting",
+                        reason: "invalid local file size".into(),
+                    })
+            })?;
         let state = self
             .progress
             .lock()
             .map_or(QueryState::Finishing, |progress| progress.state);
-        QueryInfo {
+        Ok(QueryInfo {
             id: self.id,
             table: self.table.clone(),
             visibility: self.visibility,
             state,
             elapsed: self.started.elapsed(),
             memory_bytes: self.memory.reserved() as u64,
-            spill_bytes: 0,
-        }
+            spill_bytes,
+        })
     }
 }
 
@@ -173,6 +194,7 @@ impl Registry {
             visibility: input.visibility,
             started: Instant::now(),
             memory: input.memory,
+            spill: Mutex::default(),
             cancel: Cancel::default(),
             progress: Mutex::new(Progress {
                 state: QueryState::Queued,
@@ -205,7 +227,7 @@ impl Registry {
             .values()
             .cloned()
             .collect();
-        Ok(entries.iter().map(|entry| entry.info()).collect())
+        entries.iter().map(|entry| entry.info()).collect()
     }
 
     /// Signal the query's cancellation mark. It uses the same mark as the
@@ -267,6 +289,25 @@ pub(crate) struct Registration {
 }
 
 impl Registration {
+    pub(super) fn register_spill(
+        &self,
+        path: &Path,
+        file: Weak<dyn SpillFile>,
+    ) -> Result<(), EngineError> {
+        self.entry
+            .spill
+            .lock()
+            .map_err(|_| poisoned())?
+            .insert(path.to_owned(), file);
+        Ok(())
+    }
+
+    pub(super) fn remove_spill(&self, path: &Path) {
+        if let Ok(mut files) = self.entry.spill.lock() {
+            files.remove(path);
+        }
+    }
+
     /// Complete after the registry seals. Cancellation safe; a late subscriber
     /// observes the retained value too.
     pub(crate) async fn sealed(&self) {

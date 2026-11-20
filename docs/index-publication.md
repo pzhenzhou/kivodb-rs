@@ -140,8 +140,16 @@ Debt includes logical bytes and the oldest unindexed ingestion age. Build time
 includes final field-page installation. It is elapsed time, not OS thread CPU
 accounting. Publication duration includes lock acquisition and the root swap.
 
-Production uses sequential private mutation updates. A test-only candidate keeps
-the final mutation per PK within one complete revision. It still validates every
-row. Tests compare full PK, ordered, and field roots, including deletes and old
-views. The candidate is not enabled in production. Its duplicate benefit does
-not establish a benefit for unique keys, larger schema spans, or every workload.
+The builder validates every mutation of a complete revision. It applies the
+last mutation for each primary key to the private index roots. Strictly
+increasing keys use the sequential loop directly. Other key orders use a
+temporary map of final input ordinals. The WAL retains every mutation in its
+original order. Each winning entry carries its original ordinal and row
+location. A reader can pin the earlier generation throughout publication.
+
+Admission accounts for encoded input keys and preparation workspace for all
+rows. It bounds persistent tree edits by the count of distinct primary keys.
+For unordered input the estimator limits its temporary key set to a 64 KiB
+budget. If the set fills, the number of adjacent key runs provides a safe upper
+bound. Replay uses the same estimator. The sequential builder remains available
+as a test oracle for identical raw revisions.

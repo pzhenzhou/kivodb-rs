@@ -4,8 +4,8 @@
 // for its dirty-page entry. Keep the page-copy bound in this cost model.
 const LIVE_PAGE_WORK_BYTES: u64 = 8192 + 256;
 
-/// Counts come from a bounded metadata walk of the physical Arrow shape.
-/// Dictionary child counts include worst-case expansion through every index.
+/// Retained bytes count shared backing allocations. Logical costs include
+/// every selected value each time the output materializes it.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct WriteShape {
     pub retained: u64,

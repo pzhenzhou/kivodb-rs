@@ -541,11 +541,10 @@ async fn backlog_reserves_pending_completion_before_assigning_another_id() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = configured(&dir);
     c.backlog.enabled = true;
-    c.backlog.pending_bytes = input::shape(&batch(vec![-1]).records).unwrap().reservation(
-        true,
-        1,
-        c.wal.max_record_bytes,
-    );
+    let records = batch(vec![-1]).records;
+    c.backlog.pending_bytes = input::shape(&records, input::input_bytes(&records))
+        .unwrap()
+        .reservation(true, 1, c.wal.max_record_bytes);
     let db = Database::initialize(Arc::new(Memory::default()), c, "db".into())
         .await
         .unwrap();

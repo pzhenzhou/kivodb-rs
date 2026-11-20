@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use arrow_array::RecordBatch;
+use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
 use sha2::{Digest, Sha256};
 
 use super::{Accepted, WriteSample, WriteTable, failed, input, wal_rejected, worker};
+use crate::common::config::WriteShape;
 use crate::domain::error::EngineError;
 use crate::index::{EncodedKey, KeyCodec};
 use crate::query::{Increment, MutationRows, QuerySnapshot, Visibility};
@@ -30,12 +31,16 @@ pub(super) fn delete_digest(mutations: &[Mutation]) -> [u8; 32] {
     hash.finalize().into()
 }
 
-fn merge(
+struct MatchedRows {
+    patch: UInt64Array,
+    stored: Vec<(usize, usize)>,
+}
+
+fn match_rows(
     source: &MutationRows,
-    patch: &RecordBatch,
     keys: &[EncodedKey],
     definition: &crate::common::schema::TableDef,
-) -> Result<Option<RecordBatch>, EngineError> {
+) -> Result<MatchedRows, EngineError> {
     let codec = KeyCodec::new(definition.limits());
     let mut positions = BTreeMap::new();
     for (batch_index, batch) in source.batches.iter().enumerate() {
@@ -65,36 +70,45 @@ fn merge(
             old.push(position);
         }
     }
-    if rows.is_empty() {
-        return Ok(None);
+    Ok(MatchedRows {
+        patch: rows.into(),
+        stored: old,
+    })
+}
+
+// Both sizing and materialization use these same sources and row positions.
+enum ColumnSource<'a> {
+    Patch(&'a ArrayRef),
+    Stored(Vec<&'a ArrayRef>),
+}
+
+impl ColumnSource<'_> {
+    fn measure(&self, rows: &MatchedRows, shape: &mut WriteShape) -> Result<(), EngineError> {
+        match self {
+            Self::Patch(column) => {
+                for &row in rows.patch.values() {
+                    super::input_shape::selected(shape, column, row as usize)?;
+                }
+            }
+            Self::Stored(columns) => {
+                for &(batch, row) in &rows.stored {
+                    super::input_shape::selected(shape, columns[batch], row)?;
+                }
+            }
+        }
+        Ok(())
     }
-    let schema = crate::storage::relation::table_schema(definition);
-    let indices = arrow_array::UInt64Array::from(rows);
-    let primary = definition
-        .key(definition.primary_key())
-        .ok_or_else(|| input::invalid("missing primary key"))?;
-    let mut columns = Vec::new();
-    for (i, field) in schema.fields().iter().enumerate() {
-        let locator = primary
-            .fields
-            .iter()
-            .any(|path| path.0[0] == definition.fields()[i].id);
-        columns.push(
-            if let Some(col) = patch.column_by_name(field.name()).filter(|_| !locator) {
-                arrow_select::take::take(col.as_ref(), &indices, None).map_err(input::invalid)?
-            } else {
-                let arrays = source
-                    .batches
-                    .iter()
-                    .map(|b| b.column(i).as_ref())
-                    .collect::<Vec<_>>();
-                arrow_select::interleave::interleave(&arrays, &old).map_err(input::invalid)?
-            },
-        );
+
+    fn gather(&self, rows: &MatchedRows) -> Result<ArrayRef, EngineError> {
+        match self {
+            Self::Patch(column) => arrow_select::take::take(column.as_ref(), &rows.patch, None),
+            Self::Stored(columns) => {
+                let arrays: Vec<_> = columns.iter().map(|col| col.as_ref()).collect();
+                arrow_select::interleave::interleave(&arrays, &rows.stored)
+            }
+        }
+        .map_err(input::invalid)
     }
-    Ok(Some(
-        RecordBatch::try_new(schema, columns).map_err(input::invalid)?,
-    ))
 }
 
 pub(super) async fn prepare(
@@ -151,33 +165,47 @@ pub(super) async fn prepare(
             (None, mutations, effect)
         }
         Kind::Update => {
-            // Repeated input keys can duplicate a large stored row in the output.
-            // Reserve a conservative bound before allocating the merged arrays.
-            let mut counts = BTreeMap::new();
-            for key in keys.iter().filter(|key| found.present.contains(*key)) {
-                *counts.entry(key).or_insert(0u64) += 1;
+            let rows = match_rows(&found, &keys, &table.definition)?;
+            let schema = crate::storage::relation::table_schema(&table.definition);
+            let primary = table
+                .definition
+                .key(table.definition.primary_key())
+                .ok_or_else(|| input::invalid("missing primary key"))?;
+            let mut columns = Vec::with_capacity(schema.fields().len());
+            let mut shape = WriteShape {
+                schema: schema.fields().size() as u64,
+                ..Default::default()
+            };
+            for (i, field) in schema.fields().iter().enumerate() {
+                let locator = primary
+                    .fields
+                    .iter()
+                    .any(|path| path.0[0] == table.definition.fields()[i].id);
+                let source = match patch.column_by_name(field.name()).filter(|_| !locator) {
+                    Some(col) => ColumnSource::Patch(col),
+                    None => {
+                        ColumnSource::Stored(found.batches.iter().map(|b| b.column(i)).collect())
+                    }
+                };
+                source.measure(&rows, &mut shape)?;
+                columns.push(source);
             }
-            let repetitions = counts.values().copied().max().unwrap_or(1);
             let key_fields = table
                 .definition
                 .keys()
                 .iter()
-                .map(|key| key.fields.len() as u64)
+                .map(|k| k.fields.len() as u64)
                 .sum();
-            let mut required = accepted.bytes.load(Ordering::Acquire);
-            for batch in &found.batches {
-                required = required.saturating_add(
-                    input::shape(batch)?
-                        .reservation(
-                            table.definition.value_mode()
-                                == crate::common::schema::ValueMode::Dynamic,
-                            key_fields,
-                            config.wal.max_record_bytes,
-                        )
-                        .saturating_mul(repetitions),
-                );
-            }
             let previous = accepted.bytes.load(Ordering::Acquire);
+            let mut required = previous;
+            if !rows.stored.is_empty() {
+                shape.retained = input::retained_input_bytes(&found.batches);
+                required = required.saturating_add(shape.reservation(
+                    table.definition.value_mode() == crate::common::schema::ValueMode::Dynamic,
+                    key_fields,
+                    config.wal.max_record_bytes,
+                ));
+            }
             accepted.lease.lock().map_err(|_| failed())?.resize(
                 "accepted bytes",
                 required,
@@ -194,7 +222,12 @@ pub(super) async fn prepare(
                 gate.pending_bytes = pending;
                 accepted.bytes.store(required, Ordering::Release);
             }
-            if let Some(batch) = merge(&found, &patch, &keys, &table.definition)? {
+            if !rows.stored.is_empty() {
+                let arrays = columns
+                    .iter()
+                    .map(|column| column.gather(&rows))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let batch = RecordBatch::try_new(schema, arrays).map_err(input::invalid)?;
                 let limits = crate::common::config::DynamicLimits {
                     max_input_bytes: usize::try_from(required).unwrap_or(usize::MAX),
                     ..config.dynamic.clone()

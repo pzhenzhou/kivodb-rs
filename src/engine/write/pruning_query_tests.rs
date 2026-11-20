@@ -249,6 +249,11 @@ impl Fixture {
         cache_tests::clear(&self.table.inner.service.queries).await;
         self.memory.reads.lock().unwrap().clear();
         self.memory.ranges.lock().unwrap().requests.clear();
+        let view = self.table.read_view().unwrap();
+        let files = view.directories().unwrap().files.as_ref().unwrap().clone();
+        drop(view);
+        let directory = &files.directory;
+        let decoded = directory.materialized.load(Ordering::Relaxed);
         let before = self.table.read_sample();
         let mut cursor = self
             .table
@@ -303,6 +308,11 @@ impl Fixture {
             "{label}: groups={} result_rows={} {reads:?}",
             self.groups.len(),
             actual.len()
+        );
+        let decoded = directory.materialized.load(Ordering::Relaxed) - decoded;
+        assert_eq!(
+            decoded as u64, expected_files,
+            "{label}: full file descriptors"
         );
         assert_eq!(reads.files, expected_files, "{label}: scan_files model");
         reads

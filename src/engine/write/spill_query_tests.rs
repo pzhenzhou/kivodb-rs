@@ -231,6 +231,10 @@ async fn t15_cancel_releases_spill_and_open_cleans_only_owned_child() {
     assert!(cursor.next().await.unwrap().is_some());
     let progress = table.inner.service.queries.spill_progress();
     assert!(progress.active_files_count > 0);
+    let live = db.queries().unwrap();
+    assert_eq!(live.len(), 1);
+    assert!(live[0].spill_bytes > 0);
+
     eprintln!(
         "T15 cancellation active_files={} bytes={}",
         progress.active_files_count, progress.current_bytes
@@ -329,6 +333,41 @@ fn t15_buffered_read_retains_registration_until_file_deletion() {
             queries.spill_progress().active_files_count,
             queries.spill_progress().current_bytes
         );
+        let live = db.queries().unwrap();
+        assert_eq!(live.len(), 1);
+        assert!(live[0].spill_bytes > 0);
+        assert_eq!(live[0].spill_bytes, fs::metadata(&path).unwrap().len());
+        assert_eq!(live[0].spill_bytes, queries.spill_progress().current_bytes);
+        {
+            use std::io::Write;
+            let id = registry.next_id();
+            let second = registry
+                .register(
+                    id,
+                    Registering {
+                        table: table.identity().clone(),
+                        visibility: Visibility::Indexed,
+                        memory: queries.memory().view("second spill".into(), 1 << 20),
+                        metrics: Arc::default(),
+                    },
+                )
+                .unwrap();
+            let disk = queries.spill_for_query(second).unwrap();
+            let other = disk.create_tmp_file("independent file").unwrap();
+            let mut writer = other.open_writer().unwrap();
+            writer.write_all(b"second").unwrap();
+            writer.finish().unwrap();
+            let both = db.queries().unwrap();
+            assert_eq!(both.len(), 2);
+            assert_eq!(both[0].spill_bytes, live[0].spill_bytes);
+            assert_eq!(both[1].id, id);
+            assert_eq!(both[1].spill_bytes, 6);
+            assert_eq!(
+                queries.spill_progress().current_bytes,
+                live[0].spill_bytes + 6
+            );
+        }
+        assert_eq!(db.queries().unwrap().len(), 1);
         let completed = async {
             empty(&db, &table).await;
             assert!(!path.exists());

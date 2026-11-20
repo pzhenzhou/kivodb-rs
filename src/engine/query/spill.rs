@@ -70,10 +70,17 @@ struct QuerySpillFiles {
 
 impl TempFileFactory for QuerySpillFiles {
     fn create_temp_file(&self, description: &str) -> DataFusionResult<Arc<dyn SpillFile>> {
-        Ok(Arc::new(QuerySpillFile {
+        let file: Arc<dyn SpillFile> = Arc::new(QuerySpillFile {
             file: self.shared.create_tmp_file(description)?,
-            _registration: self.registration.clone(),
-        }))
+            registration: self.registration.clone(),
+        });
+        let path = file.path().ok_or_else(|| {
+            datafusion::error::DataFusionError::Internal("local spill file has no path".into())
+        })?;
+        self.registration
+            .register_spill(path, Arc::downgrade(&file))
+            .map_err(error::to_datafusion)?;
+        Ok(file)
     }
 }
 
@@ -82,7 +89,15 @@ struct QuerySpillFile {
     // Rust drops fields in declaration order. Delete the file before releasing
     // the registration, so registry drain cannot finish while this file remains.
     file: Arc<dyn SpillFile>,
-    _registration: Arc<Registration>,
+    registration: Arc<Registration>,
+}
+
+impl Drop for QuerySpillFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.file.path() {
+            self.registration.remove_spill(path);
+        }
+    }
 }
 
 impl SpillFile for QuerySpillFile {

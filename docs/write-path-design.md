@@ -1251,3 +1251,17 @@ once. Each matched row in an Update counts, and later occurrences win. Even a
 zero-match request commits one result. Repeated observation of its ticket or
 resolution of its operation ID returns the original result. Validation,
 old-row lookup, or resource failure before WAL leaves the revision unchanged.
+
+### Native request sizing
+
+The writer checks lifecycle state before sizing an input and again under the
+admission lock. The retained input cost counts shared Arrow allocations once.
+The materialization cost counts logical values at their selected positions.
+Fixed-width dictionary values cost their width per index. Variable-width values
+use the referenced offsets. Both costs contribute to the reservation.
+
+Partial Update resolves the patch ordinals and stored row locations once.
+For each output column, the same source and positions determine both the size
+estimate and the Arrow gather. Retained lookup batches contribute their memory
+once. Each selected stored value contributes once per output occurrence.
+The writer reserves this bound before constructing the output batch.

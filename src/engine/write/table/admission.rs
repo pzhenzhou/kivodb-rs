@@ -41,7 +41,25 @@ impl WriteTable {
         records: arrow_array::RecordBatch,
         kind: Option<crate::write::mutation::Kind>,
     ) -> Result<PutTicket, EngineError> {
-        let shape = input::shape(&records)?;
+        self.available()?;
+        let config = &self.inner.service.config;
+        let retained = input::input_bytes(&records);
+        if retained > config.dynamic.max_input_bytes as u64 {
+            return Err(EngineError::ReservationRejected(Arc::new(
+                ResourceRejection {
+                    dimension: "input bytes",
+                    history: Some(self.identity().clone()),
+                    required: retained,
+                    available: config.dynamic.max_input_bytes as u64,
+                    limit: config.dynamic.max_input_bytes as u64,
+                    phase: "submit",
+                },
+            )));
+        }
+        if records.num_rows() == 0 || records.num_rows() > config.dynamic.max_rows {
+            return Err(input::invalid("empty or oversized write batch"));
+        }
+        let shape = input::shape(&records, retained)?;
         let key_fields = self
             .inner
             .definition
@@ -79,6 +97,23 @@ impl WriteTable {
             path_depth,
             self.inner.service.config.write.index_retained_bytes,
         );
+        let q_work = q_work.saturating_add((records.num_rows() as u64).saturating_mul(64));
+        // Tighten a coarse estimate only when it would exclude the batch.
+        // The key codec binds declared key leaves without converting payloads.
+        let (q_state, q_work) = if kind.is_none()
+            && (q_work.saturating_add(bytes)
+                > self.inner.service.config.write.index_workspace_bytes
+                || q_state > self.inner.service.config.write.index_retained_bytes)
+        {
+            input::index_cost(
+                &self.inner.definition,
+                &records,
+                self.inner.service.config.write.index_retained_bytes,
+            )
+            .unwrap_or((q_state, q_work))
+        } else {
+            (q_state, q_work)
+        };
         let q_work = q_work.saturating_add(bytes);
         if q_work > self.inner.service.config.write.index_workspace_bytes {
             return Err(EngineError::ReservationRejected(Arc::new(
@@ -95,9 +130,6 @@ impl WriteTable {
         let mut resources = self.inner.service.resources.lock();
         let mut gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
         check_available(&self.inner, &gate)?;
-        if records.num_rows() == 0 {
-            return Err(input::invalid("empty write batch"));
-        }
         self.inner.service.admission.check()?;
         backlog::admit(self, &gate, bytes)?;
         let lease = self.inner.service.resources.reserve(

@@ -41,24 +41,72 @@ impl PkKeys {
             return None;
         }
         let fields = &table.key(table.primary_key())?.fields;
+        let mut budget = 1 << 20; // Bound temporary encoded literal bytes for access selection.
+        Self::conjunction(
+            filters.iter().collect(),
+            table,
+            relation,
+            fields,
+            &mut budget,
+            0,
+        )
+    }
+
+    fn conjunction(
+        mut pending: Vec<&Expr>,
+        table: &TableDef,
+        relation: &SchemaRef,
+        fields: &[FieldPath],
+        budget: &mut usize,
+        depth: usize,
+    ) -> Option<Self> {
+        if depth > 64 {
+            return None;
+        }
         let codec = KeyCodec::new(table.limits());
         let mut equal = BTreeMap::new();
         let mut list = None;
-        let mut pending: Vec<_> = filters.iter().collect();
+
         while let Some(expr) = pending.pop() {
             match expr {
                 Expr::BinaryExpr(binary) if binary.op == Operator::And => {
                     pending.extend([binary.left.as_ref(), binary.right.as_ref()]);
+                }
+                Expr::BinaryExpr(binary) if binary.op == Operator::Or => {
+                    let mut branches = vec![expr];
+                    let mut union = BTreeSet::new();
+                    while let Some(term) = branches.pop() {
+                        if let Expr::BinaryExpr(b) = term
+                            && b.op == Operator::Or
+                        {
+                            branches.extend([b.left.as_ref(), b.right.as_ref()]);
+                        } else if let Some(candidate) = Self::conjunction(
+                            vec![term],
+                            table,
+                            relation,
+                            fields,
+                            budget,
+                            depth + 1,
+                        ) {
+                            union.extend(candidate.keys);
+                        } else {
+                            union.clear();
+                            break;
+                        }
+                    }
+                    if !union.is_empty() {
+                        list = Some(union.into_iter().collect());
+                    }
                 }
                 Expr::BinaryExpr(binary) if binary.op == Operator::Eq => {
                     let candidate = typed_literal(&binary.left, &binary.right, table, relation)
                         .or_else(|| typed_literal(&binary.right, &binary.left, table, relation));
                     if let Some((path, value)) = candidate.filter(|(path, _)| fields.contains(path))
                     {
-                        if equal.get(&path).is_some_and(|previous| previous != value) {
+                        if equal.get(&path).is_some_and(|&previous| previous != value) {
                             return None;
                         }
-                        equal.insert(path, value.clone());
+                        equal.insert(path, value);
                     }
                 }
                 Expr::InList(in_list) if fields.len() == 1 && !in_list.negated => {
@@ -76,7 +124,9 @@ impl PkKeys {
                             break;
                         }
                         let value = value.to_array_of_size(1).ok()?;
-                        keys.insert(codec.primary_tuple(table, &[value]).ok()?);
+                        let key = codec.primary_tuple(table, &[value]).ok()?;
+                        *budget = budget.checked_sub(key.as_bytes().len() + 64)?;
+                        keys.insert(key);
                     }
                     if valid && !in_list.list.is_empty() {
                         list = Some(keys.into_iter().collect());
@@ -91,9 +141,9 @@ impl PkKeys {
                 .map(|path| equal[path].to_array_of_size(1))
                 .collect::<Result<Vec<_>, _>>()
                 .ok()?;
-            return Some(Self {
-                keys: vec![codec.primary_tuple(table, &values).ok()?],
-            });
+            let key = codec.primary_tuple(table, &values).ok()?;
+            *budget = budget.checked_sub(key.as_bytes().len() + 64)?;
+            return Some(Self { keys: vec![key] });
         }
         list.map(|keys| Self { keys })
     }
@@ -183,11 +233,19 @@ impl Candidates {
                 pruned: 0,
             });
         };
-        let files = zonemap.files().map_err(|error| EngineError::Corruption {
+        let files = zonemap.rows().map_err(|error| EngineError::Corruption {
             reason: format!("zonemap files: {error}"),
         })?;
+        let selected = |rows: Vec<crate::format::zonemap::FileRow<'_>>, pruned| {
+            let files = rows
+                .into_iter()
+                .map(|row| zonemap.materialize(row))
+                .collect::<Result<_, _>>()
+                .map_err(crate::domain::failure::corrupt)?;
+            Ok(Selected { files, pruned })
+        };
         let Some(predicate) = predicate.filter(|_| !files.is_empty()) else {
-            return Ok(Selected { files, pruned: 0 });
+            return selected(files, 0);
         };
         let (predicate, columns) = prune::rewrite(predicate, snapshot.view().schema(), schema)?;
         let Some(pruning) = PruningPredicateBuilder::new()
@@ -195,7 +253,7 @@ impl Candidates {
             .build(predicate)
             .filter(|pruning| !pruning.always_true())
         else {
-            return Ok(Selected { files, pruned: 0 });
+            return selected(files, 0);
         };
         let mut keep = pruning
             .prune(&ZonemapStatistics {
@@ -214,7 +272,7 @@ impl Candidates {
             .filter_map(|(file, keep)| keep.then_some(file))
             .collect();
         let Some(loaded) = blooms.load(snapshot, &columns, &pruning, &files).await? else {
-            return Ok(Selected { files, pruned });
+            return selected(files, pruned);
         };
         let selection = UInt64Array::from_iter_values(
             keep.iter()
@@ -237,7 +295,7 @@ impl Candidates {
             .zip(keep)
             .filter_map(|(file, keep)| keep.then_some(file))
             .collect();
-        Ok(Selected { files, pruned })
+        selected(files, pruned)
     }
 }
 

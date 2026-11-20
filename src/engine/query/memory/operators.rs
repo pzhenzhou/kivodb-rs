@@ -8,7 +8,7 @@ use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
 
-use super::QueryMemoryView;
+use crate::query::registry::Registration;
 
 #[derive(Debug)]
 struct Consumer {
@@ -24,18 +24,18 @@ struct Usage {
 
 /// Each consumer borrows up to one operator minimum. Only its excess reaches
 /// the shared pool. The execution tasks keep the grant until their last drop.
-#[derive(Debug)]
 pub(in crate::query) struct OperatorPool {
-    shared: Arc<QueryMemoryView>,
     minimum: usize,
     grant: OnceLock<MemoryReservation>,
     usage: Mutex<Usage>,
+    // Drop the grant and excess reservations before removing the registry entry.
+    owner: Arc<Registration>,
 }
 
 impl OperatorPool {
-    pub(in crate::query) fn new(shared: Arc<QueryMemoryView>, minimum: usize) -> Self {
+    pub(in crate::query) fn new(owner: Arc<Registration>, minimum: usize) -> Self {
         Self {
-            shared,
+            owner,
             minimum,
             grant: OnceLock::new(),
             usage: Mutex::default(),
@@ -70,19 +70,28 @@ impl OperatorPool {
     }
 }
 
+impl fmt::Debug for OperatorPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OperatorPool")
+            .field("query", &self.owner.id())
+            .field("minimum", &self.minimum)
+            .finish_non_exhaustive()
+    }
+}
+
 impl fmt::Display for OperatorPool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.shared.fmt(f)
+        self.owner.memory().fmt(f)
     }
 }
 
 impl MemoryPool for OperatorPool {
     fn name(&self) -> &str {
-        self.shared.name()
+        self.owner.memory().name()
     }
 
     fn register(&self, consumer: &MemoryConsumer) {
-        let pool: Arc<dyn MemoryPool> = self.shared.clone();
+        let pool: Arc<dyn MemoryPool> = self.owner.memory().clone();
         let excess = consumer.clone_with_new_id().register(&pool);
         self.usage
             .lock()
@@ -123,11 +132,11 @@ impl MemoryPool for OperatorPool {
     }
 
     fn reserved(&self) -> usize {
-        self.shared.reserved()
+        self.owner.memory().reserved()
     }
 
     fn memory_limit(&self) -> MemoryLimit {
-        self.shared.memory_limit()
+        self.owner.memory().memory_limit()
     }
 }
 
@@ -139,7 +148,8 @@ fn operator_credit_is_charged_once_and_returns_on_last_release() {
     let underlying: Arc<dyn MemoryPool> = shared.clone();
     let grant = MemoryConsumer::new("admission").register(&underlying);
     grant.try_grow(1024).unwrap();
-    let operators = Arc::new(OperatorPool::new(shared.clone(), 512));
+    let owner = Arc::downgrade(&registration);
+    let operators = Arc::new(OperatorPool::new(registration, 512));
     operators.install(grant);
     let pool: Arc<dyn MemoryPool> = operators;
     let a = MemoryConsumer::new("sort")
@@ -153,6 +163,12 @@ fn operator_credit_is_charged_once_and_returns_on_last_release() {
     assert_eq!(shared.reserved(), 1212);
     b.shrink(188);
     assert_eq!(shared.reserved(), 1024);
-    drop((a, b, pool));
+    drop(pool);
+    assert!(
+        owner.upgrade().is_some(),
+        "an outstanding consumer keeps the grant registered"
+    );
+    drop((a, b));
+    assert!(owner.upgrade().is_none());
     assert_eq!(shared.reserved(), 0);
 }

@@ -1083,3 +1083,6 @@ async fn correctness_dynamic_consumers_and_derived_fields() {
     }
     db.close().await.unwrap();
 }
+
+#[path = "dynamic_binding_tests.rs"]
+mod binding;

@@ -321,6 +321,8 @@ impl Builder {
     }
 }
 pub(crate) struct Built {
+    #[cfg(test)]
+    pub edits: usize,
     pub roots: IndexSnapshot,
     pub through: u64,
     pub revisions: usize,
@@ -336,16 +338,16 @@ pub(crate) fn build(
     config: &WriteConfig,
     stopped: impl Fn() -> bool,
 ) -> Result<Built, EngineError> {
-    build_mode(previous, def, pin, config, stopped, false)
+    build_mode(previous, def, pin, config, stopped, true)
 }
 #[cfg(test)]
-pub(crate) fn build_reduced(
+pub(crate) fn build_sequential(
     previous: &IndexSnapshot,
     def: &TableDef,
     pin: &RunPin,
     config: &WriteConfig,
 ) -> Result<Built, EngineError> {
-    build_mode(previous, def, pin, config, || false, true)
+    build_mode(previous, def, pin, config, || false, false)
 }
 fn build_mode(
     previous: &IndexSnapshot,
@@ -366,6 +368,8 @@ fn build_mode(
     let mut through = pin.interval().0;
     let mut revisions = 0;
     let mut rows = 0;
+    #[cfg(test)]
+    let mut edits = 0;
     let mut bytes: u64 = 0;
     let mut reserved_workspace = 0_u64;
     for raw in pin.records() {
@@ -410,8 +414,13 @@ fn build_mode(
                     .map(|b| codec.bind(def, b))
                     .transpose()
                     .map_err(key_error)?;
-                // Test-only candidate: one complete revision is a schema-compatible span.
-                // Production always takes the sequential path. Every row is still validated.
+                // Strictly ordered keys are unique. Other revisions retain one
+                // final position per PK while validation still visits every row.
+                let reduce = reduce
+                    && mutations.len() > 1
+                    && !mutations
+                        .windows(2)
+                        .all(|pair| pair[0].primary_key < pair[1].primary_key);
                 let mut finals = HashMap::new();
                 if reduce {
                     for (ordinal, mutation) in mutations.iter().enumerate() {
@@ -419,6 +428,7 @@ fn build_mode(
                         finals.insert(mutation.primary_key.as_slice(), ordinal);
                     }
                 }
+                let has_duplicates = reduce && finals.len() < mutations.len();
                 for (ordinal, mutation) in mutations.iter().enumerate() {
                     if ordinal % 256 == 0 && stopped() {
                         return Err(EngineError::Closed);
@@ -456,7 +466,9 @@ fn build_mode(
                         return Err(corrupt("non-increasing mutation stamp"));
                     }
                     rows += 1;
-                    if reduce && finals.get(mutation.primary_key.as_slice()) != Some(&ordinal) {
+                    if has_duplicates
+                        && finals.get(mutation.primary_key.as_slice()) != Some(&ordinal)
+                    {
                         continue;
                     }
                     let cost = 512
@@ -498,6 +510,10 @@ fn build_mode(
                     });
                     builder.memberships(&version, true)?;
                     builder.roots.primary.insert(primary, version);
+                    #[cfg(test)]
+                    {
+                        edits += 1;
+                    }
                 }
             }
         }
@@ -511,6 +527,8 @@ fn build_mode(
     let roots = builder.finish();
     let cpu = start.elapsed();
     Ok(Built {
+        #[cfg(test)]
+        edits,
         roots,
         through,
         revisions,

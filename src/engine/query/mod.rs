@@ -263,7 +263,7 @@ impl QueryService {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let provider = Arc::new(table::KivoTable::unbound(relation::table_schema(table)));
         let memory = Arc::new(memory::OperatorPool::new(
-            owner.memory().clone(),
+            owner.clone(),
             self.config.query.operator_min_bytes as usize,
         ));
         let frame = session::bind(

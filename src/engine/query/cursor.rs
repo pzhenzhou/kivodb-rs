@@ -81,18 +81,26 @@ impl RecordCursor for QueryCursor {
             message = self.receiver.recv() => match message {
             Some(Message::Batch(batch)) => return Ok(Some(batch)),
             Some(Message::Finished) => Ok(()),
-            // The task ended without a terminal message: a panic, or a
-            // runtime shutdown. This is never a successful end of stream.
-            None => Err(EngineError::ComponentFailed {
-                component: "query task",
-                reason: "ended without a result".into(),
-            }),
+            None => Err(closed_error(registration)),
             }
         };
         self.receiver.close();
         while self.receiver.try_recv().is_ok() {}
         self.state = CursorState::Finished(terminal.clone());
         terminal.map(|()| None)
+    }
+}
+
+// The producer can publish a failure and close its channel between the two
+// select polls. Check its recorded reason before reporting an unexpected exit.
+fn closed_error(registration: &Registration) -> EngineError {
+    if registration.is_cancelled() {
+        registration.stop_reason()
+    } else {
+        EngineError::ComponentFailed {
+            component: "query task",
+            reason: "ended without a result".into(),
+        }
     }
 }
 
@@ -144,6 +152,35 @@ mod tests {
     use futures_util::{poll, stream};
 
     use super::*;
+
+    #[tokio::test]
+    async fn channel_close_reports_the_producer_failure_if_published() {
+        let registration = crate::query::tests::registration();
+        let (sender, mut receiver) = mpsc::channel::<Message>(1);
+        // Reproduce the order of observations in a single select poll.
+        assert!(poll!(Box::pin(registration.cancelled())).is_pending());
+        let failure = EngineError::InvalidInput {
+            reason: "strict conversion".into(),
+        };
+        registration.fail(&failure);
+        drop(sender);
+        assert!(receiver.recv().await.is_none());
+        assert!(
+            matches!(closed_error(&registration), EngineError::InvalidInput { reason } if reason == "strict conversion")
+        );
+
+        let registration = crate::query::tests::registration();
+        let (sender, receiver) = mpsc::channel(1);
+        drop(sender);
+        let mut cursor = QueryCursor::new(receiver, registration);
+        assert!(matches!(
+            cursor.next().await,
+            Err(EngineError::ComponentFailed {
+                component: "query task",
+                ..
+            })
+        ));
+    }
 
     #[tokio::test]
     async fn a_full_result_queue_releases_the_producer_on_cancel_drop_or_failure() {
