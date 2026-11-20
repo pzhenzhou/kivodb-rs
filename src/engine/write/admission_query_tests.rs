@@ -853,6 +853,7 @@ async fn planning_queue_bounds_and_abandoned_future() {
     release.remove(0).send(()).unwrap();
     drop(second.await.unwrap().unwrap());
     tests::until(|| db.queries().unwrap().is_empty()).await;
+    released_readers(&table, 0).await;
     assert_eq!(service.hooks.sessions.load(Ordering::Relaxed), 2);
     assert_eq!(service.memory().reserved(), 0);
     assert_eq!(query_tests::readers(&table), 0);
