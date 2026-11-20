@@ -39,6 +39,14 @@ pub struct Delete {
     pub keys: RecordBatch,
 }
 
+/// Full primary keys and the top-level columns to replace on existing rows.
+#[derive(Debug)]
+pub struct Update {
+    /// Key columns identify the row. Omitted top-level columns keep their value.
+    /// For a nested key, the containing struct serves as the locator.
+    pub records: RecordBatch,
+}
+
 /// Completion observer shared by all native writes.
 pub type WriteTicket = PutTicket;
 
@@ -89,6 +97,16 @@ pub trait Writer: Send + Sync {
     ) -> impl Future<Output = Result<CommitResult, EngineError>> + Send {
         async move { self.submit_delete(input)?.wait().await }
     }
+    /// Accept one atomic batch of replacements. Each matched input row counts.
+    fn submit_update(&self, input: Update) -> Result<WriteTicket, EngineError>;
+    /// Wait for the original result of this partial update.
+    fn update(
+        &self,
+        input: Update,
+    ) -> impl Future<Output = Result<CommitResult, EngineError>> + Send {
+        async move { self.submit_update(input)?.wait().await }
+    }
+
     /// Reserved SQL write interface. Reject as Unsupported before admission.
     /// Closed or removed table status takes precedence over Unsupported.
     fn exec(&self, sql: String) -> impl Future<Output = Result<CommitResult, EngineError>> + Send;

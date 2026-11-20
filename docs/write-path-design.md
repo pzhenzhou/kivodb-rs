@@ -1234,3 +1234,20 @@ They do not replace Kivo's publication or failure contracts.
 | Elasticsearch [translog](https://www.elastic.co/docs/reference/elasticsearch/index-settings/translog) and [refresh](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/refresh-parameter) | Default request durability syncs primary and allocated replica translogs; search visibility has a separate refresh barrier. | This supports separating I and Q conceptually. Replica durability is not equivalent to Kivo's local WAL or complete remote checkpoint C. |
 | [ClickHouse async inserts](https://clickhouse.com/docs/concepts/features/operations/insert/asyncinserts) | Buffered insertion can wait for successful flush, or acknowledge buffering with weaker failure feedback. | Acceptance-only tickets must be clearly distinguished from successful Put. Do not use buffering as evidence of durability. |
 | [SlateDB writes](https://slatedb.io/docs/design/writes/) | A write handle can separately await durability in object storage. | Handle/observation separation is useful; remote WAL durability is not Kivo's checkpoint C. |
+
+## Native primary-key Delete and partial Update
+
+The public Writer accepts an Arrow batch for each operation. Delete requires the
+top-level columns containing the complete primary key. Update requires those
+columns and at least one other declared column. The key columns locate a row.
+A nested key uses its containing struct as a locator. Each supplied non-key
+column replaces its complete value, including a nullable value set to SQL NULL.
+Omitted columns preserve their previously committed values.
+
+One table commit owner serializes decisions on an immutable snapshot through I.
+Delete checks exact membership. Update fetches old rows only for matched keys.
+Both skip absent keys. The first occurrence of a present key in a Delete counts
+once. Each matched row in an Update counts, and later occurrences win. Even a
+zero-match request commits one result. Repeated observation of its ticket or
+resolution of its operation ID returns the original result. Validation,
+old-row lookup, or resource failure before WAL leaves the revision unchanged.

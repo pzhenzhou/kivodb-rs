@@ -106,3 +106,6 @@ pub(crate) mod checkpoint_build;
 mod base_query_tests;
 
 mod mutation;
+
+#[cfg(test)]
+mod mutation_tests;

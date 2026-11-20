@@ -23,6 +23,10 @@ impl Writer for WriteTable {
         self.submit(input.keys, Some(crate::write::mutation::Kind::Delete))
     }
 
+    fn submit_update(&self, input: crate::api::Update) -> Result<PutTicket, EngineError> {
+        self.submit(input.records, Some(crate::write::mutation::Kind::Update))
+    }
+
     async fn exec(&self, _sql: String) -> Result<CommitResult, EngineError> {
         self.available()?;
         Err(EngineError::Unsupported {
