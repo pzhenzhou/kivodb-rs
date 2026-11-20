@@ -941,3 +941,44 @@ async fn shredded_double_comparison_preserves_both_signed_zeros() {
     }
     db.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nullif_requires_typed_dynamic_operands() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = query_tests::database(&dir).await;
+    let table = maintenance_tests::create(&db, "events").await;
+    for (id, value) in [
+        (1, Arc::new(Int8Array::from(vec![7])) as ArrayRef),
+        (2, Arc::new(Int64Array::from(vec![7])) as ArrayRef),
+    ] {
+        let records = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(vec![id])) as ArrayRef),
+            ("value", value),
+        ])
+        .unwrap();
+        let result = table.put(Put { records }).await.unwrap();
+        table.await_queryable(result.revision()).await.unwrap();
+    }
+    for sql in [
+        "SELECT NULLIF(a.value,b.value) IS NULL FROM events a CROSS JOIN events b WHERE a.id=1 AND b.id=2",
+        "SELECT NULLIF(v,v) FROM (SELECT value AS v FROM events) t",
+        "SELECT NULLIF(variant_get(value,'$'),value) FROM events",
+    ] {
+        let error = table.query(QueryRequest::new(sql)).await.unwrap_err();
+        assert!(
+            matches!(error, EngineError::Unsupported { .. }),
+            "{sql}: {error:?}"
+        );
+    }
+    let batches = run(
+        &table,
+        "SELECT NULLIF(x,y), NULLIF(x,y+1) FROM
+        (SELECT variant_get(a.value,'$','BIGINT') AS x, variant_get(b.value,'$','BIGINT') AS y
+         FROM events a CROSS JOIN events b WHERE a.id=1 AND b.id=2) t",
+    )
+    .await
+    .unwrap();
+    assert_eq!(cells(&batches, 0), [ScalarValue::Int64(None)]);
+    assert_eq!(cells(&batches, 1), [ScalarValue::Int64(Some(7))]);
+    db.close().await.unwrap();
+}

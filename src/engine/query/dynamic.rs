@@ -142,6 +142,11 @@ fn rejected_expr(expr: &Expr, dynamic: &impl Fn(&Expr) -> bool) -> Option<&'stat
         {
             Some("field access on a Dynamic value; use variant_get")
         }
+        Expr::ScalarFunction(function)
+            if function.name() == "nullif" && function.args.iter().any(dynamic) =>
+        {
+            Some("a comparison of Dynamic values")
+        }
         Expr::BinaryExpr(binary) if dynamic(&binary.left) || dynamic(&binary.right) => {
             Some("a comparison of Dynamic values")
         }
