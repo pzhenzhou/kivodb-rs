@@ -100,5 +100,4 @@ split it before you attribute the effect.
   requests or read latency.
 - W1 counts compaction output only. It is not total system write
   amplification (WAL, checkpoint and index writes are not included).
-- Read benefit is a structural proxy (fanout, files). Query latency needs the
-  read path, which is not implemented.
+- Read benefit is a structural proxy (fanout, files). This historical run did not execute SQL queries.

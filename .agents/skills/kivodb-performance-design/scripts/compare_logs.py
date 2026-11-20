@@ -2,14 +2,15 @@
 """Compare `KIND key=value ...` lines from two profile logs.
 
 Rows are joined on the key fields. Each numeric field prints as
-`before -> after (ratio)`, where ratio = before / after (above 1 means faster or
-smaller). Missing rows or fields print as `-`.
+`before -> after (ratio)`, where ratio = before / after. A ratio above 1 means the
+candidate value decreased. Missing rows or fields print as `-`.
 
 Example:
   compare_logs.py --kind F3_BUILD --key distribution,delta \
     --fields build_us,cpu_us,hash_bytes,puts baseline.log candidate.log
 """
 import argparse
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 
@@ -29,6 +30,19 @@ def parse(path, kind):
                 item[key] = value
         rows.append(item)
     return rows
+
+
+def format_change(before, after):
+    cell = f'{before if before is not None else "-"} -> {after if after is not None else "-"}'
+    if before is None or after is None:
+        return cell
+    try:
+        old, new = Decimal(before), Decimal(after)
+    except InvalidOperation:
+        return cell
+    if old.is_finite() and new.is_finite() and new:
+        return f'{cell} ({old / new:.1f}x)'
+    return cell
 
 
 def main():
@@ -60,6 +74,8 @@ def main():
             if key in rows:
                 raise SystemExit(f'{path}: duplicate key {key}; add --key fields or a --where filter')
             rows[key] = r
+        if not rows:
+            raise SystemExit(f'{path}: no matching {args.kind} records for the selected filters')
         return rows
 
     before = index(args.before)
@@ -71,11 +87,7 @@ def main():
         for field in fields:
             a = before.get(key, {}).get(field)
             b = after.get(key, {}).get(field)
-            if isinstance(a, int) and isinstance(b, int):
-                ratio = f' ({a / b:.1f}x)' if b else ''
-                cells.append(f'{a} -> {b}{ratio}')
-            else:
-                cells.append(f'{a if a is not None else "-"} -> {b if b is not None else "-"}')
+            cells.append(format_change(a, b))
         print('| ' + ' | '.join(cells) + ' |')
 
 

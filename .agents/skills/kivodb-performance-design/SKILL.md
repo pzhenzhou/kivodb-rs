@@ -1,28 +1,28 @@
 ---
 name: kivodb-performance-design
-description: Performance coding practices and measurement method for kivodb-rs (index tree, scheduler, pages and packs, WAL, checkpoint, compaction, object store, resource accounting). Use this skill whenever a kivodb-rs task designs, reviews, changes or measures a hot path, ports or adapts an algorithm from a reference implementation or paper (bbolt, PostgreSQL, InnoDB), a byte or CPU budget, a resource ledger charge, a page/pack/IPC size bound, hashing or verification, retries and chunking, caching, object-store requests, a maintenance policy, or F3/benchmark/matrix results — and whenever someone asks why something is slow, how to make it faster, or whether a change regressed performance, even if they do not say "performance".
+description: Design, review, or measure changes to KivoDB query, ingestion, maintenance, and shared-resource costs. Use for hot paths, algorithm ports, caching, CPU or byte budgets, object I/O, performance regressions, and benchmark interpretation. One change can affect several operations.
 ---
 
 # KivoDB performance design
 
-This skill has two parts with different jobs:
+## Identify the affected operations
 
-- **Performance coding practices** (Part 1) are rules about what the code
-  does: how it is designed and written so that it does no unnecessary work. A
-  practice tells you what to change.
-- **Measurement method** (Part 2) is the procedure that produces evidence
-  about cost: what to run, what to count, how to compare, how to report. A
-  measurement tells you whether a change helped.
+1. Start from the proposed behavior during design or the actual diff during review.
+   Trace the changed work through its callers. For a change to stored data, follow
+   both the producer and its consumers. For a change to a limit, identify which
+   operations acquire the same resource.
+2. For each affected operation, name the change, its expected effect, and the
+   observable completion point or counter. A WAL grouping delay can affect Put
+   completion. Checkpoint file sizing can affect both checkpoint output and the
+   files opened by a later SQL scan. Revisit this mapping if the implementation changes.
+3. Open the relevant entries in the [measurement guide](references/measurement.md#2-select-evidence-by-operation).
+   Run each affected path in isolation first. Add a concurrent case when the
+   question concerns interference or the call paths contend for a shared resource.
 
-Do not use a practice as evidence. "The code now follows practice 2" is not a
-measured gain. Do not use a measurement as a rule. A number shows the effect on
-one workload; the practice is the reusable rule behind it.
-
-The practices come from the S5/F3 performance fix. Almost all of its gain came
-from removing unnecessary work, not from parallelism or cleverer algorithms
-([case-study-s5.md](references/case-study-s5.md) has the numbers). Apply the same
-order of thinking: first remove work, then make the remaining work cheaper,
-then add parallelism.
+Use the practices below to identify unnecessary work. Use Part 2 to test the
+cost prediction. First remove work, then reduce its cost, then consider
+parallelism. The [S5 case study](references/case-study-s5.md) records how that
+order worked on a historical directory implementation.
 
 The repository rules in AGENTS.md still apply: correctness contracts come first,
 performance claims need a stated workload, and facts, estimates and proposals
@@ -32,13 +32,13 @@ stay separate. Write findings with trigger, consequence and evidence.
 
 | File | Part | Contents |
 |---|---|---|
-| [references/case-study-s5.md](references/case-study-s5.md) | Evidence | Measured symptom, cause, fix and result for each practice. |
+| [references/case-study-s5.md](references/case-study-s5.md) | Evidence | Historical evidence for practices 1–10. |
 | [references/code-anchors.md](references/code-anchors.md) | 1 | Where practices 2, 3, 4 and 11 are implemented in the code today. |
 | [references/rust-practices.md](references/rust-practices.md) | 1 | General Rust performance practices from external guides, with a KivoDB verdict for each. |
 | [references/measurement.md](references/measurement.md) | 2 | Instruments, commands, counters, comparison rules and the report checklist. |
 | [references/example-compaction-ablation.md](references/example-compaction-ablation.md) | 2 | A complete example report: a deterministic ablation matrix. |
-| [scripts/compare_logs.py](scripts/compare_logs.py) | 2 | Compares `KIND key=value` profile logs (F3). |
-| [scripts/compare_matrix.py](scripts/compare_matrix.py) | 2 | Compares `MATRIX,...` CSV logs exactly and fails on any regression. |
+| [scripts/compare_logs.py](scripts/compare_logs.py) | 2 | Compares matching rows in space-separated `KIND key=value` logs. |
+| [scripts/compare_matrix.py](scripts/compare_matrix.py) | 2 | Checks reported costs in deterministic `MATRIX,...` logs against a baseline. |
 
 Lock, async and concurrency performance rules are in the `kivodb-rust-style`
 skill, `references/concurrency.md` §3. This skill does not repeat them.
@@ -185,15 +185,15 @@ Write the request count per operation in the design: GET, PUT, HEAD, LIST,
 DELETE, and retries. A retry is a request. Practice 9 reduces PUTs by grouping;
 this practice covers the rest of the remote path:
 
-- Reuse one client per store. The store builds one backend client and shares
-  it. A new remote path uses that store; it does not build its own client.
+- Reuse the client supplied by composition. Read, write and maintenance can
+  use separate connection pools while sharing the store’s resource limits.
 - Bound requests in flight and bytes in flight with the store's request and
   byte limits. A new fan-out acquires these limits; it does not add an
   unbounded loop around them.
 - Bound each response body before you read it, with the store's object-size
   limit and the limit argument of the read call. An unbounded body is an
   unbounded allocation.
-- Give each operation a deadline (the store's timeout) and a retry budget with
+- Bound queueing and I/O for the operation. Give logical retries a budget with
   one owner (AGENTS.md). The store sets the transport retries of the client to
   zero, so a hidden transport retry cannot repeat a conditional write. Keep it
   that way.
@@ -206,7 +206,7 @@ implements practices 2, 3, 4 and 11 today.
 [references/rust-practices.md](references/rust-practices.md) lists practices
 from the Microsoft Pragmatic Rust Guidelines and the Rust Performance Book
 (initial capacity, buffer reuse, telemetry cost, async future size, and
-others). KivoDB has no measurement for them yet. Apply them in new code where
+others). Apply them in new code where
 they cost nothing in clarity. Change existing code for them only on a hot path
 that a profile or a counter has identified (Part 2).
 
@@ -220,8 +220,8 @@ The short form:
 **M1 Write the analytic model first.** Before you measure, write what a simple
 model predicts for the workload. Example: uniform random updates touch
 L·(1 − e^(−k/L)) of L leaves for k updates. If the measurement matches the
-model, the cost is structural and needs a parameter or architecture change. If
-it does not, the gap is implementation waste.
+model, check the predicted scaling on another workload size. Investigate
+differences in both the implementation and the model assumptions.
 
 **M2 Fix the conditions.** Use the same host, toolchain, release profile,
 workload matrix and parameters as the baseline. Run cases sequentially with no
@@ -236,8 +236,9 @@ bytes and calls, requests and upload bytes, node constructions, retained bytes,
 tree height, rows rewritten. Counters explain time.
 
 **M5 Compare by the kind of value.** A deterministic counter (same input and
-seed give the same value) needs no tolerance: compare exactly, and any increase
-is a regression. A timing needs five or more samples when the difference is
+seed give the same value) permits exact comparison. Specify the expected
+direction of each cost or throughput metric. Treat workload and context
+counts as explanatory. A timing needs five or more samples when the difference is
 small relative to noise; report the median and spread. A single timing sample
 is acceptable only for a large effect, and the report must say "one sample".
 
