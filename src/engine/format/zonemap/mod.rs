@@ -163,7 +163,37 @@ impl Shard {
 
     /// Actual Arrow backing allocation retained by this shard.
     pub fn memory_bytes(&self) -> usize {
-        self.batch.get_array_memory_size()
+        // IPC decoding can give hundreds of columns slices of one allocation.
+        // Arrow's recursive size includes that allocation once per buffer.
+        fn duplicates(
+            data: &arrow_data::ArrayData,
+            seen: &mut HashSet<std::ptr::NonNull<u8>>,
+        ) -> usize {
+            let buffers = data
+                .buffers()
+                .iter()
+                .chain(data.nulls().map(|n| n.buffer()));
+            let repeated = buffers
+                .filter(|b| !seen.insert(b.data_ptr()))
+                .map(|b| b.capacity())
+                .sum::<usize>();
+            repeated
+                + data
+                    .child_data()
+                    .iter()
+                    .map(|child| duplicates(child, seen))
+                    .sum::<usize>()
+        }
+        let mut seen = HashSet::new();
+        self.batch
+            .columns()
+            .iter()
+            .map(|array| {
+                array
+                    .get_array_memory_size()
+                    .saturating_sub(duplicates(&array.to_data(), &mut seen))
+            })
+            .sum()
     }
 
     pub fn batch(&self) -> &RecordBatch {
