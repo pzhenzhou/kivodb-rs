@@ -552,3 +552,123 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod insert_prototype {
+    use datafusion::catalog::MemTable;
+    use datafusion::logical_expr::create_udf;
+    use datafusion::prelude::SessionContext;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn sql_insert_prototype_round_trips_dynamic_and_parameters() {
+        let session = SessionContext::new();
+        for function in functions() {
+            session.register_udf(function);
+        }
+        let target = variant_field("value", true);
+        session.register_udf(create_udf(
+            "variant_from_json",
+            vec![DataType::Utf8],
+            target.data_type().clone(),
+            Volatility::Immutable,
+            Arc::new(|args| {
+                let input = args[0].to_array(match &args[0] {
+                    ColumnarValue::Array(a) => a.len(),
+                    ColumnarValue::Scalar(_) => 1,
+                })?;
+                let value: ArrayRef = variant_compute::json_to_variant(&input)
+                    .map_err(|e| invalid(e.to_string()))?
+                    .into();
+                let array = canonical(&value)?;
+                match &args[0] {
+                    ColumnarValue::Scalar(_) => Ok(ColumnarValue::Scalar(
+                        ScalarValue::try_from_array(&array, 0)?,
+                    )),
+                    ColumnarValue::Array(_) => Ok(ColumnarValue::Array(array)),
+                }
+            }),
+        ));
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            target,
+        ]));
+        session
+            .register_table(
+                "events",
+                Arc::new(MemTable::try_new(schema, vec![vec![]]).unwrap()),
+            )
+            .unwrap();
+        let insert = "INSERT INTO events (id,value) VALUES (CAST($1 AS BIGINT),variant_from_json(CAST($2 AS VARCHAR)))";
+        for (id, json) in [
+            (1, Some(r#"{"region":"SG"}"#)),
+            (2, Some("[3,4]")),
+            (3, Some("7")),
+            (4, None),
+            (5, Some("null")),
+        ] {
+            session
+                .sql(insert)
+                .await
+                .unwrap()
+                .with_param_values(vec![
+                    ScalarValue::Int64(Some(id)),
+                    ScalarValue::Utf8(json.map(str::to_owned)),
+                ])
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+        }
+        let frame = session
+            .sql("INSERT INTO events VALUES (6,variant_from_json('6')), (7,variant_from_json('{'))")
+            .await;
+        if let Ok(frame) = frame {
+            assert!(frame.collect().await.is_err());
+        }
+        let rows = session
+            .sql("SELECT variant_to_json(value),value IS NULL FROM events ORDER BY id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let actual = rows
+            .iter()
+            .flat_map(|b| {
+                (0..b.num_rows()).map(|i| {
+                    (
+                        ScalarValue::try_from_array(b.column(0), i).unwrap(),
+                        ScalarValue::try_from_array(b.column(1), i).unwrap(),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let expected = [
+            (Some(r#"{"region":"SG"}"#), false),
+            (Some("[3,4]"), false),
+            (Some("7"), false),
+            (None, true),
+            (Some("null"), false),
+        ];
+        assert_eq!(
+            actual,
+            expected.map(|(v, n)| (
+                ScalarValue::Utf8(v.map(str::to_owned)),
+                ScalarValue::Boolean(Some(n))
+            ))
+        );
+        let b = session
+            .sql("SELECT variant_get(value,'$.region','STRING') FROM events WHERE id=1")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            ScalarValue::try_from_array(b[0].column(0), 0).unwrap(),
+            ScalarValue::Utf8(Some("SG".into()))
+        );
+    }
+}
