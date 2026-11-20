@@ -9,13 +9,13 @@ use tokio::time::Instant;
 use super::retirement::Reservation;
 use super::transaction::{Changes, Transaction};
 use super::{GcReport, Registry};
-use crate::api::EngineError;
-use crate::checkpoint;
+use crate::domain::error::EngineError;
+use crate::domain::failure;
+use crate::format::page::gc_work::{WorkRecord, WorkState};
+use crate::format::page::{LeafEntry, LeafValue};
 use crate::object_store::{ListedObject, MaintenanceObjects, ObjectError, Presence};
 use crate::resources::{Claim, Lease};
 use crate::storage::analytics::file_write::DataObjects;
-use crate::storage::analytics::page::gc_work::{WorkRecord, WorkState};
-use crate::storage::analytics::page::{LeafEntry, LeafValue};
 use crate::storage::analytics::tree::{Expectation, Mutation};
 
 #[derive(Default)]
@@ -131,7 +131,7 @@ impl Collector {
                         work.state,
                         WorkState::DeleteIntent | WorkState::Unknown | WorkState::CompletionPending
                     ) {
-                        return Err(checkpoint::corrupt(
+                        return Err(failure::corrupt(
                             "durable intent conflicts with recovered protection",
                         ));
                     }
@@ -199,7 +199,7 @@ impl Collector {
                 let old = transaction
                     .lookup(transaction.current.work(), key.clone())
                     .await?
-                    .ok_or_else(|| checkpoint::corrupt("intent disappeared before completion"))?;
+                    .ok_or_else(|| failure::corrupt("intent disappeared before completion"))?;
                 let value = match result {
                     Ok(()) => {
                         report.deleted += 1;
@@ -248,7 +248,7 @@ impl Collector {
                     }
                 };
                 self.completed
-                    .push(String::from_utf8(key.clone()).map_err(checkpoint::corrupt)?);
+                    .push(String::from_utf8(key.clone()).map_err(failure::corrupt)?);
                 changes.work.push(Mutation {
                     key,
                     expected: Expectation::Value(old),
@@ -295,7 +295,7 @@ async fn prove<S: DataObjects>(
 fn record(row: &LeafEntry) -> Result<&WorkRecord, EngineError> {
     match &row.value {
         LeafValue::GcWork(record) => Ok(record),
-        _ => Err(checkpoint::corrupt("GC work row")),
+        _ => Err(failure::corrupt("GC work row")),
     }
 }
 fn replace(row: &LeafEntry, value: Option<WorkRecord>) -> Mutation {
@@ -335,7 +335,7 @@ pub(super) async fn protected<S: DataObjects>(
         .await?;
     if let Some(row) = rows.first().filter(|row| row.key.starts_with(&prefix)) {
         let LeafValue::GcGraph(record) = &row.value else {
-            return Err(checkpoint::corrupt("graph proof row"));
+            return Err(failure::corrupt("graph proof row"));
         };
         if record.object.key != object.key
             || record.object.version != object.version

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::catalog::{CatalogError, MetadataObjects, persistence as io};
+use crate::common::config::CURRENT_POINTER_BYTES;
 use crate::object_store::{ObjectBytes, ObjectError, ReadTarget};
 use crate::storage::analytics::{FormatError, StoreRole, check_marker, encode_marker};
 
@@ -27,9 +28,8 @@ pub(crate) async fn check<O: MetadataObjects>(
     objects: &O,
     directory: String,
     database: String,
-    required: bool,
     limits: &io::Limits,
-) -> Result<bool, CatalogError> {
+) -> Result<(), CatalogError> {
     let expected = database.clone();
     let found = tokio::task::spawn_blocking(move || {
         let file = match std::fs::File::open(PathBuf::from(directory).join(LOCAL)) {
@@ -47,12 +47,9 @@ pub(crate) async fn check<O: MetadataObjects>(
     .await
     .map_err(|e| CatalogError::Lifecycle(e.to_string()))??;
     if !found {
-        if required {
-            return Err(CatalogError::Unsupported(
-                "missing analytics local discriminator".into(),
-            ));
-        }
-        return Ok(false);
+        return Err(CatalogError::Unsupported(
+            "missing analytics local discriminator".into(),
+        ));
     }
     let marker = io::read(
         objects,
@@ -69,7 +66,7 @@ pub(crate) async fn check<O: MetadataObjects>(
         error => error,
     })?;
     check_marker(marker.bytes.as_slice(), StoreRole::Catalog, &database).map_err(format_error)?;
-    Ok(true)
+    Ok(())
 }
 
 /// The caller already owns a newly initialized WAL directory. Check remote
@@ -85,7 +82,7 @@ pub(crate) async fn initialize<O: MetadataObjects>(
         match io::read(
             objects,
             ReadTarget::Latest(io::key(key)?),
-            64 << 10,
+            CURRENT_POINTER_BYTES,
             limits,
             deadline,
         )

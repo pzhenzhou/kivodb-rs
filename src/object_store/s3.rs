@@ -1,12 +1,15 @@
 mod maintenance;
+#[cfg(test)]
+mod sibling_tests;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use bytes::Bytes;
 use futures_util::TryStreamExt;
 use object_store_client::aws::{AmazonS3, AmazonS3Builder, S3ConditionalPut};
 use object_store_client::{
-    ClientOptions, GetOptions, ObjectStore, PutMode, RetryConfig, UpdateVersion,
+    ClientOptions, GetOptions, GetRange, ObjectStore, PutMode, RetryConfig, UpdateVersion,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
@@ -66,15 +69,6 @@ enum BodyDigest {
     /// The digest of these exact immutable bytes, from `VerifiedBytes`.
     Verified([u8; 32]),
 }
-// Blocking jobs retain the request and byte leases even if their observer drops.
-async fn hash_bytes(
-    body: ObjectBytes,
-    lease: RequestLease,
-) -> Result<([u8; 32], RequestLease), ObjectError> {
-    tokio::task::spawn_blocking(move || (digest(body.as_slice()), lease))
-        .await
-        .map_err(|e| ObjectError::Corruption(format!("hash worker failed: {e}")))
-}
 impl Drop for Entered {
     fn drop(&mut self) {
         let mut gate = self.0.gate.lock().unwrap_or_else(|e| e.into_inner());
@@ -88,7 +82,11 @@ impl Drop for Entered {
 /// Single PUTs and owned outputs are bounded; multipart is not enabled.
 pub struct S3Store {
     backend: AmazonS3,
-    http: object_store_client::client::HttpClient,
+    http: Arc<object_store_client::client::HttpClient>,
+    // The resolved builder freezes environment configuration before siblings exist.
+    // It contains no connector, so a sibling cannot inherit a connection pool.
+    builder: AmazonS3Builder,
+    client_options: ClientOptions,
     bucket_url: String,
     region: String,
     prefix: String,
@@ -123,9 +121,8 @@ impl S3Store {
         ));
         let mut builder = AmazonS3Builder::from_env()
             .with_bucket_name(&config.bucket)
-            .with_http_connector(ClassifiedConnector(http.clone()))
             .with_virtual_hosted_style_request(!config.force_path_style)
-            .with_client_options(client)
+            .with_client_options(client.clone())
             .with_conditional_put(S3ConditionalPut::ETagMatch)
             .with_retry(RetryConfig {
                 max_retries: 0,
@@ -154,6 +151,8 @@ impl S3Store {
         let endpoint =
             builder.get_config_value(&object_store_client::aws::AmazonS3ConfigKey::Endpoint);
         let backend = builder
+            .clone()
+            .with_http_connector(ClassifiedConnector(http.clone()))
             .build()
             .map_err(|e| ObjectError::Configuration(e.to_string()))?;
         let prefix = config.prefix.trim_end_matches('/').to_owned();
@@ -174,7 +173,9 @@ impl S3Store {
         let bucket_url = format!("{}/?versioning", bucket_endpoint.trim_end_matches('/'));
         Ok(Self {
             backend,
-            http,
+            http: Arc::new(http),
+            builder,
+            client_options: client,
             bucket_url,
             region,
             prefix,
@@ -190,6 +191,38 @@ impl S3Store {
                 }),
                 changed: watch::channel(0).0,
             }),
+        })
+    }
+
+    /// Build an independent connection pool with the same resolved configuration.
+    /// All siblings share request limits, byte limits, admission, and Close drain.
+    pub fn sibling(&self) -> Result<Self, ObjectError> {
+        use object_store_client::client::{HttpClient, HttpConnector, ReqwestConnector};
+        let http = HttpClient::new(ClassifiedHttp(
+            ReqwestConnector::default()
+                .connect(&self.client_options)
+                .map_err(|e| ObjectError::Configuration(e.to_string()))?,
+        ));
+        let backend = self
+            .builder
+            .clone()
+            .with_http_connector(ClassifiedConnector(http.clone()))
+            .build()
+            .map_err(|e| ObjectError::Configuration(e.to_string()))?;
+        Ok(Self {
+            backend,
+            http: Arc::new(http),
+            builder: self.builder.clone(),
+            client_options: self.client_options.clone(),
+            bucket_url: self.bucket_url.clone(),
+            region: self.region.clone(),
+            prefix: self.prefix.clone(),
+            scope: self.scope.clone(),
+            limits: self.limits.clone(),
+            slots: self.slots.clone(),
+            data_slots: self.data_slots.clone(),
+            bytes: self.bytes.clone(),
+            shared: self.shared.clone(),
         })
     }
 
@@ -282,6 +315,79 @@ impl S3Store {
         })
     }
 
+    /// Read one nonempty half-open range of a pinned object, without retries.
+    /// The request holds the store's request and byte permits through the
+    /// response body. NotFound and PreconditionFailed retain their transport
+    /// meaning; the consumer owns referenced-object error classification.
+    pub async fn read_range(
+        &self,
+        pin: &ObjectIdentity,
+        start: u64,
+        end: u64,
+        limit: usize,
+    ) -> Result<Bytes, ObjectError> {
+        if start >= end || end > pin.length {
+            return Err(ObjectError::InvalidInput(
+                "range exceeds pinned object".into(),
+            ));
+        }
+        let length = usize::try_from(end - start).map_err(|_| ObjectError::ResourceExhausted)?;
+        if length > limit {
+            return Err(ObjectError::ResourceExhausted);
+        }
+        let lease = self.acquire(length).await?;
+        tokio::time::timeout(self.limits.timeout, async {
+            let _lease = lease;
+            let token = self.decode_token(&pin.version)?;
+            let mut options = GetOptions {
+                if_match: Some(token.etag),
+                version: token.version,
+                ..GetOptions::default()
+            };
+            if start != 0 || end != pin.length {
+                options.range = Some(GetRange::Bounded(start..end));
+            }
+            let result = self
+                .backend
+                .get_opts(&self.path(&pin.key)?, options)
+                .await
+                .map_err(|error| classify(error, false))?;
+            // The SDK has already validated a partial response's Content-Range.
+            if result.meta.size != pin.length {
+                return Err(ObjectError::Corruption(
+                    "range object length differs from pin".into(),
+                ));
+            }
+            if self.token(result.meta.e_tag.clone(), result.meta.version.clone())? != pin.version {
+                return Err(ObjectError::PreconditionFailed);
+            }
+            let mut body = Vec::new();
+            body.try_reserve_exact(length)
+                .map_err(|_| ObjectError::ResourceExhausted)?;
+            let mut stream = result.into_stream();
+            while let Some(chunk) = stream
+                .try_next()
+                .await
+                .map_err(|error| classify(error, false))?
+            {
+                if chunk.len() > length.saturating_sub(body.len()) {
+                    return Err(ObjectError::Corruption(
+                        "short or oversized range body".into(),
+                    ));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            if body.len() != length {
+                return Err(ObjectError::Corruption(
+                    "short or oversized range body".into(),
+                ));
+            }
+            Ok(body.into())
+        })
+        .await
+        .map_err(|_| ObjectError::Transient("read deadline".into()))?
+    }
+
     pub async fn read(&self, target: ReadTarget, limit: usize) -> Result<Object, ObjectError> {
         let lease = self.acquire(limit).await?;
         tokio::time::timeout(self.limits.timeout, self.read_inner(target, limit, lease))
@@ -329,7 +435,8 @@ impl S3Store {
             return Err(ObjectError::Corruption("response length".into()));
         }
         let body = ObjectBytes::new(body, limit)?;
-        let (sha256, _lease) = hash_bytes(body.clone(), lease).await?;
+        let _lease = lease;
+        let sha256 = super::digest(body.as_slice());
         let identity = ObjectIdentity {
             key,
             version,
@@ -410,7 +517,7 @@ impl S3Store {
         if length == 0 || length > crate::common::config::ANALYTICS_DATA_MAX_BYTES {
             return Err(ObjectError::ResourceExhausted);
         }
-        let mut lease = self.acquire(64 << 10).await?;
+        let _lease = self.acquire(64 << 10).await?;
         let result = self
             .backend
             .get_opts(&self.path(&key)?, GetOptions::default())
@@ -428,12 +535,7 @@ impl S3Store {
             if received > length {
                 return Err(ObjectError::Corruption("data response grew".into()));
             }
-            (hash, lease) = tokio::task::spawn_blocking(move || {
-                hash.update(&chunk);
-                (hash, lease)
-            })
-            .await
-            .map_err(|e| ObjectError::Corruption(format!("data verification worker: {e}")))?;
+            hash.update(&chunk);
         }
         let sha256: [u8; 32] = hash.finalize().into();
         if received != length || sha256 != expected {
@@ -469,9 +571,9 @@ impl S3Store {
         let length = body.len() as u64;
         let (sha256, _lease) = match digest {
             BodyDigest::Verified(sha256) => (sha256, lease),
-            BodyDigest::Compute => hash_bytes(body.clone(), lease).await?,
+            BodyDigest::Compute => (super::digest(body.as_slice()), lease),
             BodyDigest::Expect(expected) => {
-                let (sha256, lease) = hash_bytes(body.clone(), lease).await?;
+                let sha256 = super::digest(body.as_slice());
                 if expected != sha256 {
                     return Err(ObjectError::Corruption(
                         "upload source identity changed".into(),
@@ -588,6 +690,8 @@ impl S3Store {
     }
 }
 fn classify(error: object_store_client::Error, writing: bool) -> ObjectError {
+    use std::error::Error as _;
+
     use object_store_client::Error as E;
     use object_store_client::client::{HttpError, HttpErrorKind};
     let message = error.to_string();
@@ -595,6 +699,12 @@ fn classify(error: object_store_client::Error, writing: bool) -> ObjectError {
     let mut transient = false;
     while let Some(e) = cause {
         if let Some(http) = e.downcast_ref::<HttpError>() {
+            if http
+                .source()
+                .is_some_and(|source| source.downcast_ref::<RangeIgnored>().is_some())
+            {
+                return ObjectError::Unsupported("S3 endpoint ignored Range".into());
+            }
             transient = matches!(
                 http.kind(),
                 HttpErrorKind::Connect
@@ -643,6 +753,10 @@ impl object_store_client::client::HttpConnector for ClassifiedConnector {
         Ok(self.0.clone())
     }
 }
+#[derive(Debug, thiserror::Error)]
+#[error("S3 endpoint ignored Range")]
+struct RangeIgnored;
+
 #[derive(Debug)]
 struct ClassifiedHttp(object_store_client::client::HttpClient);
 impl object_store_client::client::HttpService for ClassifiedHttp {
@@ -666,7 +780,11 @@ impl object_store_client::client::HttpService for ClassifiedHttp {
     {
         Box::pin(async move {
             use object_store_client::client::{HttpError, HttpErrorKind};
+            let ranged = request.headers().contains_key("range");
             let response = self.0.execute(request).await?;
+            if ranged && response.status().is_success() && response.status().as_u16() != 206 {
+                return Err(HttpError::new(HttpErrorKind::Unknown, RangeIgnored));
+            }
             if response.status().is_server_error() || response.status().as_u16() == 429 {
                 return Err(HttpError::new(
                     HttpErrorKind::Request,

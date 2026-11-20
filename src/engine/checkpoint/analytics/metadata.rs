@@ -5,27 +5,27 @@ use arrow_array::{Array, ArrayRef, BinaryArray, RecordBatch, StructArray, UInt64
 use arrow_schema::{DataType, Field, Schema};
 
 use super::super::{bound, corrupt};
-use crate::api::EngineError;
 use crate::common::config::ArtifactCaps;
-use crate::common::schema::{Field as DeclaredField, LogicalType, TableDef};
+use crate::common::schema::{Field as DeclaredField, FieldPath, LogicalType, TableDef};
+use crate::domain::error::EngineError;
+use crate::format::zonemap::{self, Statistic};
+use crate::storage::shredding::statistics as dynamic;
 
-#[derive(Debug)]
-pub(crate) struct Statistic {
-    pub path: Vec<u64>,
-    pub nulls: u64,
-    pub minimum: Option<Vec<u8>>,
-    pub maximum: Option<Vec<u8>>,
-}
-
+/// One row per file, with original Arrow scalar types. Field identities, not
+/// display names, bind nested statistics across schema renames.
 pub(crate) fn statistics(
     definition: &TableDef,
     rows: &RecordBatch,
     caps: ArtifactCaps,
+    layout: Option<&DataType>,
 ) -> Result<RecordBatch, EngineError> {
+    struct Extremum {
+        key: Vec<u8>,
+        row: u64,
+    }
     struct Collector {
-        values: Vec<Statistic>,
-        bytes: u64,
-        cap: u64,
+        fields: Vec<Field>,
+        arrays: Vec<ArrayRef>,
         key_cap: usize,
     }
     impl Collector {
@@ -50,64 +50,77 @@ pub(crate) fn statistics(
                     self.field(field, child, path, parents)?;
                 }
                 parents.pop();
-            } else {
-                let mut value = Statistic {
-                    path: path.clone(),
-                    nulls: 0,
-                    minimum: None,
-                    maximum: None,
-                };
-                let mut comparable = declared.logical_type.is_key_type();
+            } else if declared.logical_type.is_key_type() {
+                let mut nulls = 0;
+                let mut minimum: Option<Extremum> = None;
+                let mut maximum: Option<Extremum> = None;
+                let mut comparable = true;
                 for row in 0..array.len() {
                     if array.is_null(row) || parents.iter().any(|p| p.is_null(row)) {
-                        value.nulls += 1;
-                    } else if comparable {
-                        match crate::index::scalar_value(
-                            array.as_ref(),
-                            &declared.logical_type,
-                            row,
-                            self.key_cap,
-                        ) {
-                            Ok(key) => {
-                                if value.minimum.as_ref().is_none_or(|v| &key < v) {
-                                    value.minimum = Some(key.clone());
-                                }
-                                if value.maximum.as_ref().is_none_or(|v| &key > v) {
-                                    value.maximum = Some(key);
-                                }
+                        nulls += 1;
+                        continue;
+                    }
+                    if !comparable {
+                        continue;
+                    }
+                    match crate::index::scalar_value(
+                        array.as_ref(),
+                        &declared.logical_type,
+                        row,
+                        self.key_cap,
+                    ) {
+                        Ok(key) => {
+                            if minimum.as_ref().is_none_or(|value| key < value.key) {
+                                minimum = Some(Extremum {
+                                    key: key.clone(),
+                                    row: row as u64,
+                                });
                             }
-                            Err(
-                                crate::index::KeyError::ResourceExhausted { .. }
-                                | crate::index::KeyError::Unsupported(_),
-                            ) => {
-                                comparable = false;
-                                value.minimum = None;
-                                value.maximum = None;
+                            if maximum.as_ref().is_none_or(|value| key > value.key) {
+                                maximum = Some(Extremum {
+                                    key,
+                                    row: row as u64,
+                                });
                             }
-                            Err(error) => return Err(super::super::key_error(error)),
                         }
+                        Err(
+                            crate::index::KeyError::ResourceExhausted { .. }
+                            | crate::index::KeyError::Unsupported(_),
+                        ) => {
+                            comparable = false;
+                            minimum = None;
+                            maximum = None;
+                        }
+                        Err(error) => return Err(super::super::key_error(error)),
                     }
                 }
-                let bytes = value.path.len() as u64 * 8
-                    + 128
-                    + value.minimum.as_ref().map_or(0, |v| v.len() as u64)
-                    + value.maximum.as_ref().map_or(0, |v| v.len() as u64);
-                bound(
-                    "file statistics",
-                    self.bytes.saturating_add(bytes),
-                    self.cap,
-                )?;
-                self.bytes += bytes;
-                self.values.push(value);
+                let field_path = FieldPath(path.clone());
+                for (kind, value) in [(Statistic::Min, minimum), (Statistic::Max, maximum)] {
+                    self.fields.push(Field::new(
+                        zonemap::statistic_name(kind, &field_path),
+                        array.data_type().clone(),
+                        true,
+                    ));
+                    let indices = UInt64Array::from(vec![value.map(|value| value.row)]);
+                    self.arrays.push(
+                        arrow_select::take::take(array.as_ref(), &indices, None)
+                            .map_err(corrupt)?,
+                    );
+                }
+                self.fields.push(Field::new(
+                    zonemap::statistic_name(Statistic::Nulls, &field_path),
+                    DataType::UInt64,
+                    false,
+                ));
+                self.arrays.push(Arc::new(UInt64Array::from(vec![nulls])));
             }
             path.pop();
             Ok(())
         }
     }
     let mut collector = Collector {
-        values: Vec::new(),
-        bytes: 0,
-        cap: caps.decoded / 4,
+        fields: Vec::new(),
+        arrays: Vec::new(),
         key_cap: definition
             .limits()
             .max_key_bytes
@@ -116,45 +129,46 @@ pub(crate) fn statistics(
     for (field, array) in definition.fields().iter().zip(rows.columns()) {
         collector.field(field, array, &mut Vec::new(), &mut Vec::new())?;
     }
-    let paths: Vec<Vec<u8>> = collector
-        .values
+    if let Some((i, _)) = definition
+        .fields()
         .iter()
-        .map(|v| v.path.iter().flat_map(|n| n.to_le_bytes()).collect())
-        .collect();
-    RecordBatch::try_new(
-        Arc::new(Schema::new_with_metadata(
-            vec![
-                Field::new("field_path", DataType::Binary, false),
-                Field::new("physical_rows", DataType::UInt64, false),
-                Field::new("null_count", DataType::UInt64, false),
-                Field::new("minimum", DataType::Binary, true),
-                Field::new("maximum", DataType::Binary, true),
-            ],
-            std::collections::HashMap::from([(
-                "kivodb.format".into(),
-                "analytics-statistics/1".into(),
-            )]),
-        )),
-        vec![
-            Arc::new(BinaryArray::from_iter_values(
-                paths.iter().map(Vec::as_slice),
-            )),
-            Arc::new(UInt64Array::from(vec![
-                rows.num_rows() as u64;
-                collector.values.len()
-            ])),
-            Arc::new(UInt64Array::from_iter_values(
-                collector.values.iter().map(|v| v.nulls),
-            )),
-            Arc::new(BinaryArray::from_iter(
-                collector.values.iter().map(|v| v.minimum.as_deref()),
-            )),
-            Arc::new(BinaryArray::from_iter(
-                collector.values.iter().map(|v| v.maximum.as_deref()),
-            )),
-        ],
-    )
-    .map_err(corrupt)
+        .enumerate()
+        .find(|(_, f)| matches!(f.logical_type, LogicalType::Dynamic))
+    {
+        let payload = layout
+            .map(|layout| {
+                dynamic::collect(
+                    layout,
+                    rows.column(i),
+                    (caps.decoded.min(caps.encoded) / 8) as usize,
+                )
+            })
+            .transpose()
+            .map_err(corrupt)?;
+        collector
+            .fields
+            .push(Field::new(dynamic::COLUMN, DataType::Binary, true));
+        collector.arrays.push(Arc::new(BinaryArray::from(vec![
+            payload.as_deref().filter(|b| !b.is_empty()),
+        ])));
+    }
+    let schema = statistics_schema(definition);
+    if schema.fields().len() != collector.fields.len()
+        || schema
+            .fields()
+            .iter()
+            .zip(&collector.fields)
+            .any(|(expected, actual)| expected.as_ref() != actual)
+    {
+        return Err(corrupt("statistics type binding"));
+    }
+    let batch = RecordBatch::try_new(schema, collector.arrays).map_err(corrupt)?;
+    bound(
+        "file statistics",
+        batch.get_array_memory_size() as u64,
+        caps.decoded,
+    )?;
+    Ok(batch)
 }
 
 /// Last entry is the exclusive file end. Equal adjacent tuples deliberately
@@ -191,39 +205,6 @@ pub(crate) fn sparse(rows: &[super::sort::Row]) -> Result<RecordBatch, EngineErr
         ],
     )
     .map_err(corrupt)
-}
-
-/// File-bound filters use a versioned library bit layout and stable typed-key
-/// hashes. Rust's Hash trait and randomized default seeds never define the wire.
-pub(crate) fn bloom(
-    rows: u64,
-    keys: impl IntoIterator<Item = Result<Vec<u8>, EngineError>>,
-    cap: u64,
-) -> Result<Vec<u8>, EngineError> {
-    let bits = rows
-        .checked_mul(crate::common::config::ANALYTICS_BLOOM_BITS_PER_ROW)
-        .ok_or_else(|| corrupt("Bloom size overflow"))?
-        .max(512);
-    bound(
-        "file Bloom bytes",
-        bits.div_ceil(512).saturating_mul(64).saturating_add(24),
-        cap,
-    )?;
-    let mut filter = fastbloom::BloomFilter::with_num_bits(bits as usize)
-        .seed(&0)
-        .hashes(crate::common::config::ANALYTICS_BLOOM_HASHES);
-    for key in keys {
-        let digest = crate::object_store::digest(&key?);
-        filter.insert_hash(u64::from_le_bytes(digest[..8].try_into().map_err(corrupt)?));
-    }
-    let mut bytes = b"KIVOBL01".to_vec();
-    bytes.extend_from_slice(&filter.num_hashes().to_le_bytes());
-    bytes.extend_from_slice(&(filter.as_slice().len() as u64).to_le_bytes());
-    for word in filter.as_slice() {
-        bytes.extend_from_slice(&word.to_le_bytes());
-    }
-    bound("file Bloom bytes", bytes.len() as u64, cap)?;
-    Ok(bytes)
 }
 
 pub(crate) fn ipc(batch: &RecordBatch, caps: ArtifactCaps) -> Result<Vec<u8>, EngineError> {
@@ -300,7 +281,9 @@ mod tests {
         let keys = (0u64..10000)
             .map(|n| n.to_be_bytes().to_vec())
             .collect::<Vec<_>>();
-        let encoded = bloom(keys.len() as u64, keys.iter().cloned().map(Ok), 1 << 20).unwrap();
+        let encoded =
+            zonemap::bloom::encode(keys.len() as u64, keys.iter().cloned().map(Ok), 1 << 20)
+                .unwrap();
         assert_eq!(&encoded[..8], b"KIVOBL01");
         let hashes = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
         let count = u64::from_le_bytes(encoded[12..20].try_into().unwrap()) as usize;
@@ -316,7 +299,7 @@ mod tests {
             let digest = crate::object_store::digest(&key);
             assert!(filter.contains_hash(u64::from_le_bytes(digest[..8].try_into().unwrap())));
         }
-        assert!(bloom(u64::MAX, std::iter::empty(), 1).is_err());
+        assert!(zonemap::bloom::encode(u64::MAX, std::iter::empty(), 1).is_err());
     }
 }
 
@@ -360,31 +343,155 @@ mod statistics_tests {
             &definition,
             &rows,
             crate::common::config::AnalyticsFormatLimits::correctness_profile().file_descriptor,
+            None,
         )
         .unwrap();
-        assert_eq!(stats.num_rows(), 2);
-        let nulls = stats
-            .column(2)
+        assert_eq!(stats.num_rows(), 1);
+        let minimum = stats
+            .column(0)
             .as_any()
             .downcast_ref::<UInt64Array>()
             .unwrap();
-        assert_eq!(nulls.values().as_ref(), &[0, 2]);
-        let lo = stats
+        let maximum = stats
+            .column(1)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        assert_eq!(minimum.value(0), 0);
+        assert_eq!(maximum.value(0), u64::MAX);
+        let nulls = stats
+            .column(5)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        assert_eq!(nulls.value(0), 2);
+        let minimum = stats
             .column(3)
             .as_any()
-            .downcast_ref::<BinaryArray>()
+            .downcast_ref::<arrow_array::Int64Array>()
             .unwrap();
-        let hi = stats
+        let maximum = stats
             .column(4)
             .as_any()
-            .downcast_ref::<BinaryArray>()
+            .downcast_ref::<arrow_array::Int64Array>()
             .unwrap();
-        assert!(lo.value(0) < hi.value(0));
-        assert_eq!(lo.value(1), hi.value(1));
-        let scalar = arrow_array::Int64Array::from(vec![i64::MAX]);
-        assert_eq!(
-            lo.value(1),
-            crate::index::scalar_value(&scalar, &LogicalType::Int64, 0, 64).unwrap()
-        );
+        assert_eq!(minimum.value(0), i64::MAX);
+        assert_eq!(maximum.value(0), i64::MAX);
+        use crate::storage::analytics::{DataFileRef, ObjectKind, ObjectRef, zonemap};
+        let reference = |kind| {
+            Arc::new(
+                ObjectRef::new(
+                    "rust-analytics-1/checkpoint/test/fixture".into(),
+                    "v1".into(),
+                    64,
+                    [1; 32],
+                    kind,
+                )
+                .unwrap(),
+            )
+        };
+        let layout =
+            zonemap::Layout::new("t", "h", statistics_schema(&definition), vec![]).unwrap();
+        let entry = zonemap::Entry {
+            file: Arc::new(
+                DataFileRef::new(
+                    "file".into(),
+                    reference(ObjectKind::Data),
+                    rows.num_rows() as u64,
+                    [2; 32],
+                    1,
+                    [3; 32],
+                    vec![0],
+                    vec![255],
+                    reference(ObjectKind::FileMetadata),
+                    64,
+                )
+                .unwrap(),
+            ),
+            sparse: reference(ObjectKind::Sparse),
+            blooms: Default::default(),
+            pk_covered: true,
+            statistics: stats.clone(),
+        };
+        let shard = zonemap::Shard::build(&layout, &[entry]).unwrap();
+        let caps = crate::common::config::AnalyticsFormatLimits::correctness_profile().zonemap;
+        let bytes = shard.encode(caps).unwrap();
+        let object = ObjectRef::new(
+            "rust-analytics-1/checkpoint/test/shard".into(),
+            "v1".into(),
+            bytes.len() as u64,
+            crate::object_store::digest(&bytes),
+            ObjectKind::FileMetadata,
+        )
+        .unwrap();
+        let restored = zonemap::Shard::decode(bytes.into(), &object, &layout, caps, 4096).unwrap();
+        let actual = restored.entry(&layout, 0, 64).unwrap().statistics;
+        assert_eq!(actual, stats);
+        assert_eq!(actual.column(0).data_type(), &DataType::UInt64);
+        assert_eq!(actual.column(3).data_type(), &DataType::Int64);
     }
+}
+
+/// Expected statistics schema is derived from the pinned table definition.
+pub(crate) fn statistics_schema(definition: &TableDef) -> Arc<Schema> {
+    fn fields(declared: &[DeclaredField], path: &mut Vec<u64>, output: &mut Vec<Field>) {
+        for field in declared {
+            path.push(field.id);
+            let data_type = match &field.logical_type {
+                LogicalType::Struct { fields: children } => {
+                    fields(children, path, output);
+                    None
+                }
+                LogicalType::Bool => Some(DataType::Boolean),
+                LogicalType::Int32 => Some(DataType::Int32),
+                LogicalType::Int64 => Some(DataType::Int64),
+                LogicalType::Uint64 => Some(DataType::UInt64),
+                LogicalType::Utf8 => Some(DataType::Utf8),
+                LogicalType::Binary => Some(DataType::Binary),
+                LogicalType::Timestamp => Some(DataType::Timestamp(
+                    arrow_schema::TimeUnit::Microsecond,
+                    Some("UTC".into()),
+                )),
+                LogicalType::Decimal { precision, scale } => {
+                    Some(DataType::Decimal128(*precision, *scale as i8))
+                }
+                _ => None,
+            };
+            if let Some(data_type) = data_type {
+                let field_path = FieldPath(path.clone());
+                output.push(Field::new(
+                    zonemap::statistic_name(Statistic::Min, &field_path),
+                    data_type.clone(),
+                    true,
+                ));
+                output.push(Field::new(
+                    zonemap::statistic_name(Statistic::Max, &field_path),
+                    data_type,
+                    true,
+                ));
+                output.push(Field::new(
+                    zonemap::statistic_name(Statistic::Nulls, &field_path),
+                    DataType::UInt64,
+                    false,
+                ));
+            }
+            path.pop();
+        }
+    }
+    let mut output = Vec::new();
+    fields(definition.fields(), &mut Vec::new(), &mut output);
+    if definition
+        .fields()
+        .iter()
+        .any(|f| matches!(f.logical_type, LogicalType::Dynamic))
+    {
+        output.push(Field::new(dynamic::COLUMN, DataType::Binary, true));
+    }
+    Arc::new(Schema::new_with_metadata(
+        output,
+        std::collections::HashMap::from([(
+            "kivodb.format".into(),
+            "analytics-statistics/2".into(),
+        )]),
+    ))
 }

@@ -20,6 +20,7 @@ pub struct KivoConfig {
     pub format_version: u32,
     #[serde(rename = "env")]
     pub environment: String,
+    pub threads: super::ThreadConfig,
     pub s3: S3Config,
     pub objects: super::ObjectLimits,
     pub catalog: CatalogConfig,
@@ -32,6 +33,8 @@ pub struct KivoConfig {
     pub backlog: super::BacklogConfig,
     pub analytics_write: super::FileWriteConfig,
     pub analytics_tree: super::TreeBuildConfig,
+    pub exact: super::ExactConfig,
+    pub query: super::QueryConfig,
 }
 
 impl Default for KivoConfig {
@@ -39,6 +42,7 @@ impl Default for KivoConfig {
         Self {
             format_version: FORMAT_VERSION,
             environment: "dev".into(),
+            threads: super::ThreadConfig::default(),
             s3: S3Config::default(),
             objects: super::ObjectLimits::default(),
             catalog: CatalogConfig::default(),
@@ -51,6 +55,8 @@ impl Default for KivoConfig {
             backlog: super::BacklogConfig::default(),
             analytics_write: super::FileWriteConfig::default(),
             analytics_tree: super::TreeBuildConfig::default(),
+            exact: super::ExactConfig::default(),
+            query: super::QueryConfig::default(),
         }
     }
 }
@@ -135,11 +141,12 @@ impl KivoConfig {
             ),
             "KIVODB_ENV must be dev, test, staging, or prod",
         )?;
+        self.threads.groups()?;
         self.s3.validate()?;
         self.objects.validate()?;
         self.catalog.validate()?;
         ensure(
-            self.objects.max_object_bytes >= 64 << 10
+            self.objects.max_object_bytes >= super::CURRENT_POINTER_BYTES
                 && self.catalog.max_snapshot_bytes <= self.objects.max_object_bytes as u64,
             "objects.max_object_bytes must cover Catalog snapshots and 64 KiB pointers",
         )?;
@@ -151,7 +158,9 @@ impl KivoConfig {
         self.backlog.validate()?;
         self.analytics_write.validate()?;
         self.analytics_tree.validate()?;
+        self.exact.validate()?;
         self.dynamic.validate()?;
+        self.query.validate()?;
         super::WalExecutionLimits::derive(&self.wal, &self.write)?;
         ensure(
             self.write.max_group_records <= self.wal.max_group_records
@@ -218,6 +227,10 @@ fn check_shape(
             check_shape(fields, children, &format!("{path}."), check_values)?;
         } else if check_values {
             let valid = match (&expected.kind, &value.kind) {
+                // Nil defaults mean optional nonnegative integers. Currently only
+                // query.cache.disk_io_threads uses this rule. Adding an optional
+                // field of another type requires changing this rule.
+                (ValueKind::Nil, ValueKind::Nil) => true,
                 (ValueKind::String(_), ValueKind::String(_))
                 | (ValueKind::Boolean(_), ValueKind::Boolean(_)) => true,
                 (ValueKind::Boolean(_), ValueKind::String(text)) => {
@@ -227,11 +240,18 @@ fn check_shape(
                 (ValueKind::Float(_), ValueKind::String(text)) => {
                     text.trim() == text && text.parse::<f64>().is_ok_and(f64::is_finite)
                 }
-                (ValueKind::I64(_) | ValueKind::U64(_), ValueKind::I64(number)) => *number >= 0,
-                (ValueKind::I64(_) | ValueKind::U64(_), ValueKind::U64(number)) => {
-                    *number <= i64::MAX as u64
-                }
-                (ValueKind::I64(_) | ValueKind::U64(_), ValueKind::String(text)) => {
+                (
+                    ValueKind::Nil | ValueKind::I64(_) | ValueKind::U64(_),
+                    ValueKind::I64(number),
+                ) => *number >= 0,
+                (
+                    ValueKind::Nil | ValueKind::I64(_) | ValueKind::U64(_),
+                    ValueKind::U64(number),
+                ) => *number <= i64::MAX as u64,
+                (
+                    ValueKind::Nil | ValueKind::I64(_) | ValueKind::U64(_),
+                    ValueKind::String(text),
+                ) => {
                     !text.is_empty()
                         && (text == "0" || !text.starts_with('0'))
                         && text.bytes().all(|byte| byte.is_ascii_digit())
@@ -377,16 +397,21 @@ pub struct CheckpointConfig {
     pub workers: usize,
     pub directory: String,
     pub memory_bytes: u64,
-    /// Global resident checkpoint budget, retained by prepared installs and readers.
+    /// Accepted for configuration compatibility; the removed resident path used it.
+    /// Analytics checkpoint accounting does not use this value.
     pub resident_bytes: u64,
     pub temp_bytes: u64,
     pub max_rows: usize,
     pub rows_per_file: usize,
+    /// Maximum files in one checkpoint statistics read.
     pub max_files: usize,
+    /// Maximum rows per immutable zonemap shard; byte caps still apply.
+    pub zonemap_shard_rows: usize,
     pub max_artifacts: usize,
     pub max_object_bytes: usize,
     pub max_manifest_bytes: usize,
     pub max_result_bytes: usize,
+    /// Deprecated. Accepted for compatibility with older configurations and ignored.
     pub max_result_records: usize,
 }
 
@@ -409,6 +434,7 @@ impl Default for CheckpointConfig {
             max_rows: 32768,
             rows_per_file: 8192,
             max_files: 4,
+            zonemap_shard_rows: 4096,
             max_artifacts: 1024,
             max_object_bytes: 8 << 20,
             max_manifest_bytes: 4 << 20,
@@ -437,10 +463,6 @@ impl CheckpointConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        ensure(
-            self.resident_bytes / 2 >= self.memory_bytes && self.resident_bytes <= u32::MAX as u64,
-            "checkpoint resident_bytes must cover two memory_bytes reservations and fit u32",
-        )?;
         ensure(!self.base_bloom, "checkpoint.base_bloom is unsupported")?;
         ensure(
             self.max_artifacts > 0
@@ -450,9 +472,7 @@ impl CheckpointConfig {
                 && self.max_manifest_bytes > 0
                 && self.max_manifest_bytes as u64 <= self.memory_bytes
                 && self.max_result_bytes > 0
-                && self.max_result_bytes <= self.max_object_bytes
-                && self.max_result_records > 0
-                && self.max_result_records <= 1 << 24,
+                && self.max_result_bytes <= self.max_object_bytes,
             "invalid checkpoint artifact/result limits",
         )?;
         validate_duration(self.interval, true, "checkpoint.interval")?;
@@ -495,11 +515,8 @@ impl CheckpointConfig {
             (1..=1 << 24).contains(&self.max_rows)
                 && (1..=self.max_rows).contains(&self.rows_per_file)
                 && (1..=1024).contains(&self.max_files)
-                && self
-                    .rows_per_file
-                    .checked_mul(self.max_files)
-                    .is_some_and(|rows| rows >= self.max_rows),
-            "checkpoint row/file limits must cover max_rows (max_rows <= 2^24, max_files <= 1024)",
+                && (2..=65536).contains(&self.zonemap_shard_rows),
+            "invalid checkpoint row, file segment, or zonemap shard limit",
         )
     }
 }
@@ -757,6 +774,17 @@ mod tests {
             KivoConfig::load_with_environment(None, variables.clone()).unwrap(),
             expected
         );
+        let derived = KivoConfig::load_with_environment(
+            None,
+            env(&[
+                ("KIVODB_S3__BUCKET", "test-bucket"),
+                ("KIVODB_THREADS__TOTAL", "12"),
+            ]),
+        )
+        .unwrap();
+        let workers = derived.threads.groups().unwrap().read;
+        assert_eq!(derived.query.cache.disk_io_threads, None);
+        assert_eq!(derived.query.cache.disk_io_threads(workers), workers);
         let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/kivodb.toml");
         assert_eq!(
             KivoConfig::load_with_environment(Some(&example), variables).unwrap(),
@@ -774,13 +802,36 @@ mod tests {
             [s3]
             bucket = "file-bucket"
             endpoint = "http://localhost:9000"
+            [threads]
+            total = 12
+            read_ratio = 0.5
             [checkpoint]
             interval = "30s"
             workers = 2
+            [query.cache]
+            disk_io_threads = 8
         "#,
         )
         .unwrap();
         let file = KivoConfig::load_with_environment(Some(&path), env(&[])).unwrap();
+        assert_eq!(file.threads.total, 12);
+        assert_eq!(file.query.cache.disk_io_threads, Some(8));
+        assert_eq!(
+            file.query
+                .cache
+                .disk_io_threads(file.threads.groups().unwrap().read),
+            8
+        );
+        let environment_only = KivoConfig::load_with_environment(
+            None,
+            env(&[
+                ("KIVODB_S3__BUCKET", "test"),
+                ("KIVODB_QUERY__CACHE__DISK_IO_THREADS", "8"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(environment_only.query.cache.disk_io_threads, Some(8));
+        assert_eq!(file.threads.read_ratio, 0.5);
         assert_eq!(file.s3.bucket, "file-bucket");
         assert_eq!(file.checkpoint.interval, Duration::from_secs(30));
         let merged = KivoConfig::load_with_environment(
@@ -791,6 +842,9 @@ mod tests {
                 ("KIVODB_S3__FORCE_PATH_STYLE", "true"),
                 ("KIVODB_CHECKPOINT__INTERVAL", "2m"),
                 ("KIVODB_WRITE__MAX_RPS", "23"),
+                ("KIVODB_THREADS__TOTAL", "8"),
+                ("KIVODB_QUERY__CACHE__DISK_IO_THREADS", "3"),
+                ("KIVODB_THREADS__READ_RATIO", "0.75"),
                 ("KIVODB_DYNAMIC__MAX_NODES", "4096"),
                 ("KIVODB_COMPACTION__MIN_READ_GAIN", "0.125"),
                 ("KIVODB_ENV", "prod"),
@@ -799,6 +853,9 @@ mod tests {
             ]),
         )
         .unwrap();
+        assert_eq!(merged.threads.total, 8);
+        assert_eq!(merged.query.cache.disk_io_threads, Some(3));
+        assert_eq!(merged.threads.read_ratio, 0.75);
         assert_eq!(merged.s3.bucket, "env-bucket");
         assert!(merged.s3.endpoint.is_empty());
         assert!(merged.s3.force_path_style);
@@ -816,7 +873,45 @@ mod tests {
     }
 
     #[test]
+    fn legacy_result_limit_is_optional_and_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.toml");
+        for setting in [
+            "",
+            "max_result_records = 4",
+            "max_result_records = 0",
+            "max_result_records = 16777217",
+        ] {
+            std::fs::write(&path, format!("[checkpoint]\n{setting}\n")).unwrap();
+            KivoConfig::load_with_environment(Some(&path), env(&[("KIVODB_S3__BUCKET", "test")]))
+                .unwrap();
+        }
+    }
+
+    #[test]
     fn basic_validation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cache.toml");
+        for value in ["0", "-1", "invalid"] {
+            let error = KivoConfig::load_with_environment(
+                None,
+                env(&[
+                    ("KIVODB_S3__BUCKET", "test"),
+                    ("KIVODB_QUERY__CACHE__DISK_IO_THREADS", value),
+                ]),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("disk_io_threads"), "{error}");
+        }
+        for value in ["0", "-1", "\"invalid\"", "1.5", "true"] {
+            std::fs::write(
+                &path,
+                format!("[s3]\nbucket = \"test\"\n[query.cache]\ndisk_io_threads = {value}\n"),
+            )
+            .unwrap();
+            let error = KivoConfig::load_with_environment(Some(&path), env(&[])).unwrap_err();
+            assert!(error.to_string().contains("disk_io_threads"), "{error}");
+        }
         assert!(
             KivoConfig::load_with_environment(None, env(&[]))
                 .unwrap_err()

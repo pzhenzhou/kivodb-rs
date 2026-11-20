@@ -4,40 +4,12 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 
 use super::EncodedKey;
-use crate::api::{EngineError, LogIdentity};
 use crate::common::identity::VersionStamp;
-use crate::common::schema::TableDef;
-use crate::storage::analytics::page::FileKey;
-use crate::storage::analytics::{FileState, HistoryFormat, ObjectRef, PageRef};
-
-/// Directory roots are one capture. No consumer can substitute a newer root.
-#[derive(Clone)]
-pub struct DirectorySnapshot {
-    pub identity: LogIdentity,
-    pub manifest: Option<Arc<ObjectRef>>,
-    pub generation: u64,
-    pub checkpoint: u64,
-    pub primary: Option<Arc<PageRef>>,
-    pub files: Option<Arc<PageRef>>,
-    pub operations: Option<Arc<PageRef>>,
-    pub revisions: Option<Arc<PageRef>>,
-    pub format: Arc<HistoryFormat>,
-    /// The snapshot retains its root-reference allocation charge.
-    pub lease: Option<Arc<dyn Send + Sync>>,
-}
-impl DirectorySnapshot {
-    pub fn validate(&self, schema: &TableDef) -> Result<(), EngineError> {
-        if self.identity != *schema.identity()
-            || !self.format.layout().matches(schema)
-            || (self.checkpoint > 0 && self.manifest.is_none())
-        {
-            return Err(EngineError::Corruption {
-                reason: "directory capture identity".into(),
-            });
-        }
-        Ok(())
-    }
-}
+pub use crate::directory::DirectorySnapshot;
+use crate::domain::error::EngineError;
+use crate::format::page::FileKey;
+use crate::resources::Retained;
+use crate::storage::analytics::FileState;
 /// A live result includes the same-manifest FileState needed for domain checks.
 #[derive(Clone)]
 pub struct BaseLocation {
@@ -51,7 +23,7 @@ pub struct PkRequest {
     pub keys: Vec<EncodedKey>,
     pub output_bytes: u64,
     pub deadline: tokio::time::Instant,
-    pub lease: Arc<dyn Send + Sync>,
+    pub lease: Retained,
 }
 /// Results associate exactly one live/absent value with each requested key.
 /// Implementations validate the persistent deletion set and same-manifest file
@@ -85,12 +57,12 @@ pub struct DescriptorRequest {
     pub max_files: usize,
     pub output_bytes: u64,
     pub deadline: tokio::time::Instant,
-    pub lease: Arc<dyn Send + Sync>,
+    pub lease: Retained,
 }
 pub struct DescriptorBatch {
     pub snapshot: Arc<DirectorySnapshot>,
     pub files: Vec<FileState>,
-    pub lease: Arc<dyn Send + Sync>,
+    pub lease: Retained,
 }
 /// None means authenticated end of the pinned directory. Errors never mean EOF.
 /// The cursor and every returned batch retain their input and allocation leases.
@@ -125,7 +97,7 @@ pub struct DeletionRequest {
     pub number: u64,
     pub output_bytes: u64,
     pub deadline: tokio::time::Instant,
-    pub lease: Arc<dyn Send + Sync>,
+    pub lease: Retained,
 }
 pub trait DeletionSource: Send + Sync {
     fn available(&self) -> bool {
@@ -134,7 +106,7 @@ pub trait DeletionSource: Send + Sync {
     fn page(
         &self,
         request: DeletionRequest,
-    ) -> BoxFuture<'_, Result<crate::storage::analytics::row_selection::RowSelection, EngineError>>;
+    ) -> BoxFuture<'_, Result<crate::format::row_selection::RowSelection, EngineError>>;
 }
 pub struct UnavailableDeletionSource;
 impl DeletionSource for UnavailableDeletionSource {
@@ -145,8 +117,7 @@ impl DeletionSource for UnavailableDeletionSource {
     fn page(
         &self,
         _: DeletionRequest,
-    ) -> BoxFuture<'_, Result<crate::storage::analytics::row_selection::RowSelection, EngineError>>
-    {
+    ) -> BoxFuture<'_, Result<crate::format::row_selection::RowSelection, EngineError>> {
         Box::pin(async {
             Err(EngineError::Unsupported {
                 operation: "analytics deletion reader",
@@ -161,7 +132,7 @@ pub struct OperationRequest {
     pub operation: String,
     pub output_bytes: u64,
     pub deadline: tokio::time::Instant,
-    pub lease: Arc<dyn Send + Sync>,
+    pub lease: Retained,
 }
 pub trait OperationSource: Send + Sync {
     fn available(&self) -> bool {

@@ -1,7 +1,13 @@
-use std::sync::atomic::AtomicUsize;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use super::tests::{batch, close, config, fixture, until};
 use super::*;
+use crate::api::{
+    OperationState, OperationTracker, Put, QueryableTracker, ServiceLifecycle, Writer,
+};
+use crate::domain::error::EngineError;
+use crate::wal::LogIdentity;
 
 #[derive(Default)]
 pub(super) struct Hooks {
@@ -82,9 +88,9 @@ async fn fixed_capture_coalescing_fairness_stale_and_retained_view() {
     // Same Q, changed epoch: the captured output must not publish.
     {
         let mut p = a.inner.publication.lock().unwrap();
-        let mut view = (*p.2.view).clone();
+        let mut view = (*p.index.view).clone();
         view.epoch += 1;
-        p.2.view = Arc::new(view);
+        p.index.view = Arc::new(view);
     }
     a.inner.index_hooks.step();
     until(|| a.inner.index_hooks.entered.load(Ordering::Acquire) == 3).await;
@@ -93,14 +99,14 @@ async fn fixed_capture_coalescing_fairness_stale_and_retained_view() {
     // A different manifest at the same Q and epoch is independently stale.
     {
         let mut p = a.inner.publication.lock().unwrap();
-        let mut view = (*p.2.view).clone();
+        let mut view = (*p.index.view).clone();
         view.base = Some(crate::object_store::ObjectIdentity {
             key: crate::object_store::ObjectKey::new("test/manifest").unwrap(),
             version: crate::object_store::ObjectVersion("v2".into()),
             length: 10,
             sha256: [3; 32],
         });
-        p.2.view = Arc::new(view);
+        p.index.view = Arc::new(view);
     }
     a.inner.index_hooks.step();
     until(|| a.inner.index_hooks.entered.load(Ordering::Acquire) == 4).await;
@@ -178,6 +184,7 @@ fn raw_store(def: &TableDef, inputs: Vec<Put>) -> runs::RunStore {
             revision,
             schema_version: def.schema_version(),
             body: crate::wal::RecordBody::Data {
+                effect_digest: None,
                 operation_id: format!("op-{revision}"),
                 request_digest: digest,
                 result: crate::wal::OperationResult {
@@ -209,8 +216,9 @@ fn roots_equal(a: &crate::index::IndexSnapshot, b: &crate::index::IndexSnapshot,
             .map(|(id, page)| {
                 (
                     *id,
-                    page.encode(&crate::common::config::PostingLimits::default())
-                        .unwrap(),
+                    (0..page.span())
+                        .filter(|offset| page.contains(*offset as u16))
+                        .collect::<Vec<_>>(),
                 )
             })
             .collect::<Vec<_>>()
@@ -318,8 +326,8 @@ fn complete_revision_budgets_live_selections_and_tombstones() {
     assert_eq!(timed.through, 1);
     assert!(timed.overrun);
     cfg2.index_cpu_budget = Duration::from_secs(1);
-    let sequential = crate::index::snapshot::build(&empty, &def, &pin, &cfg2, || false).unwrap();
-    let reduced = crate::index::snapshot::build_reduced(&empty, &def, &pin, &cfg2).unwrap();
+    let sequential = crate::index::snapshot::build_sequential(&empty, &def, &pin, &cfg2).unwrap();
+    let reduced = crate::index::snapshot::build(&empty, &def, &pin, &cfg2, || false).unwrap();
     roots_equal(&sequential.roots, &reduced.roots, &def);
     assert_eq!(
         built
@@ -339,6 +347,7 @@ fn complete_revision_budgets_live_selections_and_tombstones() {
             schema_version: 1,
             body: crate::wal::RecordBody::Data {
                 operation_id: "delete".into(),
+                effect_digest: None,
                 request_digest: [0; 32],
                 result: crate::wal::OperationResult {
                     status: crate::wal::OperationStatus::Succeeded,
@@ -373,9 +382,9 @@ fn complete_revision_budgets_live_selections_and_tombstones() {
             .sum::<u64>(),
         1
     );
-    let reduced =
-        crate::index::snapshot::build_reduced(&sequential.roots, &def, &pin, &cfg2).unwrap();
-    roots_equal(&deleted.roots, &reduced.roots, &def);
+    let sequential_delete =
+        crate::index::snapshot::build_sequential(&sequential.roots, &def, &pin, &cfg2).unwrap();
+    roots_equal(&deleted.roots, &sequential_delete.roots, &def);
     assert!(retained_page.contains(1));
     cfg2.index_workspace_bytes = 4096;
     assert!(matches!(
@@ -390,13 +399,14 @@ fn complete_revision_budgets_live_selections_and_tombstones() {
     ));
 }
 
+fn percentile(values: &mut [u128], numerator: usize) -> u128 {
+    values.sort_unstable();
+    values[(values.len() - 1) * numerator / 100]
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "release Q-active write/index profile"]
 async fn profile_index_publication() {
-    fn percentile(values: &mut [u128], numerator: usize) -> u128 {
-        values.sort_unstable();
-        values[(values.len() - 1) * numerator / 100]
-    }
     for (name, rows, duplicate, count) in [
         ("tiny", 1, false, 256),
         ("small", 8, false, 256),
@@ -492,7 +502,12 @@ async fn profile_index_publication() {
         debt.oldest_unindexed_age.as_nanos()
     );
     close(&service, &tables).await;
-    // Test-only final-mutation candidate, measured on identical fixed raw input.
+}
+
+#[test]
+#[ignore = "compare index builders on identical revisions"]
+fn profile_revision_reduction() {
+    // Final-mutation reduction, measured on identical fixed raw input.
     let def = super::tests::definition("comparison");
     let cfg = crate::common::config::WriteConfig {
         index_cpu_budget: Duration::from_secs(1),
@@ -505,15 +520,33 @@ async fn profile_index_publication() {
         let empty = crate::index::IndexSnapshot::empty(&def);
         let mut baseline = Vec::new();
         let mut reduced = Vec::new();
-        for _ in 0..40 {
-            let a = crate::index::snapshot::build(&empty, &def, &pin, &cfg, || false).unwrap();
-            let b = crate::index::snapshot::build_reduced(&empty, &def, &pin, &cfg).unwrap();
+        for sample in 0..10 {
+            let sequential =
+                || crate::index::snapshot::build_sequential(&empty, &def, &pin, &cfg).unwrap();
+            let reduced_build =
+                || crate::index::snapshot::build(&empty, &def, &pin, &cfg, || false).unwrap();
+            let (a, b) = if sample % 2 == 0 {
+                (sequential(), reduced_build())
+            } else {
+                let b = reduced_build();
+                (sequential(), b)
+            };
             roots_equal(&a.roots, &b.roots, &def);
+            assert_eq!(a.edits, 2048);
+            assert_eq!(b.edits, if duplicate { 1 } else { 2048 });
+
             baseline.push(a.cpu.as_nanos());
             reduced.push(b.cpu.as_nanos());
+            eprintln!(
+                "index_sample,{name},rep={sample},sequential_ns={},reduced_ns={},rows={},tree_updates={}",
+                a.cpu.as_nanos(),
+                b.cpu.as_nanos(),
+                b.rows,
+                b.edits
+            );
         }
         eprintln!(
-            "q_reduction,{name},rows=2048,samples=40,sequential_p50_ns={},reduced_p50_ns={},sequential_p95_ns={},reduced_p95_ns={}",
+            "q_reduction,{name},rows=2048,samples=10,sequential_p50_ns={},reduced_p50_ns={},sequential_p95_ns={},reduced_p95_ns={}",
             percentile(&mut baseline, 50),
             percentile(&mut reduced, 50),
             percentile(&mut baseline, 95),

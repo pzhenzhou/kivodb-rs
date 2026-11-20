@@ -6,6 +6,12 @@ Numbers come from release runs on one 10-core, 32 GiB macOS laptop, one sample
 per row, 10M-row synthetic base unless noted. They are component measurements,
 not Query latency. Code: commit `c9dc847` (fix) against `d8051e1` (S5 baseline).
 
+## Headline result
+
+The fix made random 32K directory updates about 28x faster and hot updates
+about 370x faster, without a change to persisted page bytes. On the same
+laptop, one software SHA-256 pass cost about 3 ms per MiB.
+
 ## Findings, causes and fixes
 
 | Practice or method | S5 symptom | Root cause in code | Fix | S5 → fixed |
@@ -31,17 +37,16 @@ not Query latency. Code: commit `c9dc847` (fix) against `d8051e1` (S5 baseline).
 
 ## Remaining porting gap
 
-Kivo still copies a touched node once per scheduler chunk (32 keys by default),
+At the measured revision, Kivo copied a touched node once per scheduler chunk (32 keys by default),
 not once per transaction as bbolt does. A hot batch therefore constructs about
 one path per chunk. Reusing uniquely owned local nodes across chunks
-(`Arc::get_mut`) is a candidate next step; it is not implemented or measured.
+(`Arc::get_mut`) was a proposed follow-up at that revision.
 
 ## Remaining cost after the fix
 
-SHA-256 is about 48% of random 32K CPU. The remaining passes (read verification,
-block digest, pack digest, upload reread check) are design requirements. The
-`sha2` crate needs its `asm` feature to use ARMv8 SHA2 instructions; that is a
-dependency change that needs separate approval.
+SHA-256 accounted for about 48% of random 32K CPU in this run. Its remaining
+passes covered read verification, the block digest, the pack digest, and the
+upload reread check. The experiment did not compare digest implementations.
 
 ## Design references
 

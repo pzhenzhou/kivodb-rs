@@ -3,7 +3,37 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::api::{EngineError, LogIdentity, ResourceRejection};
+use crate::common::identity::LogIdentity;
+use crate::domain::error::{EngineError, ResourceRejection};
+
+/// Opaque ownership of a resource charge, such as a `Lease`, a `Loan` or a
+/// reservation. It exposes no ledger operation. Clones share the same charge,
+/// and the charge is released when the last clone drops.
+#[must_use]
+#[derive(Clone)]
+pub struct Retained {
+    _resource: Arc<dyn Send + Sync>,
+}
+impl Retained {
+    /// Take ownership of `resource` and share it from now on.
+    pub fn new<T: Send + Sync + 'static>(resource: T) -> Self {
+        Self {
+            _resource: Arc::new(resource),
+        }
+    }
+
+    /// Share a resource that other owners can already hold.
+    pub fn from_arc<T: Send + Sync + 'static>(resource: Arc<T>) -> Self {
+        Self {
+            _resource: resource,
+        }
+    }
+}
+impl std::fmt::Debug for Retained {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Retained")
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Key {
@@ -48,18 +78,38 @@ impl Claim {
 pub(crate) struct Ledger {
     state: Mutex<HashMap<Key, u64>>,
 }
+/// A counter transaction. Callers can inspect usage and reserve atomically,
+/// but cannot insert, remove, or change counters directly.
+#[must_use]
+pub(crate) struct Transaction<'a> {
+    ledger: &'a Ledger,
+    state: MutexGuard<'a, HashMap<Key, u64>>,
+}
+impl Transaction<'_> {
+    pub fn get(&self, key: &Key) -> Option<&u64> {
+        self.state.get(key)
+    }
+}
 impl Ledger {
     /// Acquire before a history gate. The guard only checks or moves counters.
-    pub fn lock(&self) -> MutexGuard<'_, HashMap<Key, u64>> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    pub fn lock(&self) -> Transaction<'_> {
+        Transaction {
+            ledger: self,
+            state: self.state.lock().unwrap_or_else(|e| e.into_inner()),
+        }
     }
 
     pub fn reserve(
         self: &Arc<Self>,
-        state: &mut HashMap<Key, u64>,
+        transaction: &mut Transaction<'_>,
         claims: Vec<Claim>,
         phase: &'static str,
     ) -> Result<Lease, EngineError> {
+        assert!(
+            std::ptr::eq(self.as_ref(), transaction.ledger),
+            "reservation ledger mismatch"
+        );
+        let state = &mut transaction.state;
         // Validate the whole vector before modifying any counter. Callers use
         // one claim per key so a dimension is never sold twice in one vector.
         for (index, claim) in claims.iter().enumerate() {
@@ -102,6 +152,7 @@ impl Ledger {
             .unwrap_or(0)
     }
 }
+#[must_use]
 #[derive(Debug)]
 pub(crate) struct Lease {
     ledger: Arc<Ledger>,
@@ -115,10 +166,6 @@ pub(crate) struct Pool {
     limit: u64,
 }
 impl Pool {
-    pub fn try_acquire_owned(&self) -> Result<Lease, EngineError> {
-        self.try_acquire_many_owned(1)
-    }
-
     pub fn new(ledger: Arc<Ledger>, dimension: &'static str, limit: u64) -> Self {
         Self {
             ledger,
@@ -138,14 +185,6 @@ impl Pool {
             .copied()
             .unwrap_or(0);
         self.limit.saturating_sub(used) as usize
-    }
-
-    pub fn try_acquire_many_owned(&self, amount: u32) -> Result<Lease, EngineError> {
-        self.ledger.reserve(
-            &mut self.ledger.lock(),
-            vec![Claim::global(self.dimension, amount as u64, self.limit)],
-            "pool acquisition",
-        )
     }
 }
 impl Lease {
@@ -219,7 +258,8 @@ impl Lease {
         amount: u64,
         phase: &'static str,
     ) -> Result<(), EngineError> {
-        let mut state = self.ledger.lock();
+        let mut transaction = self.ledger.lock();
+        let state = &mut transaction.state;
         for claim in self.claims.iter().filter(|c| c.key.dimension == dimension) {
             let used = state.get(&claim.key).copied().unwrap_or(0);
             let available = claim.limit.saturating_sub(used - claim.amount);
@@ -250,7 +290,8 @@ impl Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut state = self.ledger.lock();
+        let mut transaction = self.ledger.lock();
+        let state = &mut transaction.state;
         for claim in &self.claims {
             if claim.amount == 0 {
                 continue;
@@ -266,17 +307,30 @@ impl Drop for Lease {
 
 /// A service completion reservation divided among actual workers. Its lease is
 /// the only counter; borrowing does not reserve the same bytes a second time.
+#[derive(Debug)]
 pub(crate) struct ReservedPool {
     lease: Mutex<Lease>,
     dimension: &'static str,
     capacity: u64,
     changed: tokio::sync::watch::Sender<u64>,
 }
+#[must_use]
+#[derive(Debug)]
 pub(crate) struct Loan {
     lease: Option<Lease>,
     pool: Arc<ReservedPool>,
 }
 impl ReservedPool {
+    pub(crate) fn available_bytes(&self) -> Result<u64, EngineError> {
+        self.lease
+            .lock()
+            .map(|lease| lease.amount(self.dimension))
+            .map_err(|_| EngineError::ComponentFailed {
+                component: "reserved pool",
+                reason: "poisoned capacity".into(),
+            })
+    }
+
     pub fn try_borrow(self: &Arc<Self>, bytes: u64) -> Result<Loan, EngineError> {
         let mut lease = self.lease.lock().unwrap_or_else(|e| e.into_inner());
         if lease.amount(self.dimension) < bytes {

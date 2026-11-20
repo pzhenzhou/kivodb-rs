@@ -7,6 +7,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use super::TableSpec;
 use super::contracts::*;
 use super::persistence::{self as disk, CURRENT, Limits, Pointer, View};
+use crate::common::config::CURRENT_POINTER_BYTES;
 use crate::common::identity::{LogIdentity, fresh_id};
 use crate::common::schema::TableDef;
 use crate::object_store::*;
@@ -455,7 +456,7 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
             fence: self.view.pointer.fence.clone(),
             snapshot: snapshot_id,
         };
-        let bytes = match disk::encode(&pointer, 64 << 10) {
+        let bytes = match disk::encode(&pointer, CURRENT_POINTER_BYTES) {
             Ok(bytes) => bytes,
             Err(error) => {
                 if let Some(token) = &prepared {
@@ -592,7 +593,7 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
                 fence: self.view.pointer.fence.clone(),
                 snapshot: snapshot_id,
             };
-            let bytes = disk::encode(&pointer, 64 << 10)?;
+            let bytes = disk::encode(&pointer, CURRENT_POINTER_BYTES)?;
             Ok::<_, CatalogError>((pointer, bytes))
         }
         .await;
@@ -756,7 +757,7 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
             if let Ok(object) = disk::read(
                 self.objects.as_ref(),
                 ReadTarget::Latest(disk::key(CURRENT)?),
-                64 << 10,
+                CURRENT_POINTER_BYTES,
                 &self.limits,
                 deadline,
             )
@@ -821,7 +822,7 @@ impl<O: MetadataObjects, L: TableLifecycle> Owner<O, L> {
             if let Ok(object) = disk::read(
                 self.objects.as_ref(),
                 ReadTarget::Latest(disk::key(CURRENT)?),
-                64 << 10,
+                CURRENT_POINTER_BYTES,
                 &self.limits,
                 deadline,
             )

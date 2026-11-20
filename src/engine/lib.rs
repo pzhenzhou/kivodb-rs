@@ -4,6 +4,9 @@ pub mod api;
 pub mod catalog;
 #[path = "../common/mod.rs"]
 pub mod common;
+pub(crate) mod directory;
+pub(crate) mod domain;
+pub(crate) mod format;
 pub mod index;
 #[path = "../object_store/mod.rs"]
 pub mod object_store;
@@ -20,4 +23,14 @@ pub mod write;
 
 pub mod checkpoint;
 
-mod resources;
+pub mod resources;
+
+pub(crate) mod visibility;
+
+mod query;
+
+mod protection;
+
+mod runtime;
+
+pub use runtime::RuntimeObjects;

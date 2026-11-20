@@ -1,8 +1,8 @@
 //! Scheduling state for one owner. A completed round keeps its error until success.
 use std::time::{Duration, Instant};
 
-use crate::api::{EngineError, RetryClass};
 use crate::common::config::CheckpointConfig;
+use crate::domain::error::{EngineError, RetryClass};
 
 #[derive(Clone, Debug, Default)]
 pub struct RetrySample {

@@ -2,41 +2,9 @@
 pub(crate) mod analytics;
 pub(crate) mod build;
 pub mod compaction;
-mod format;
-mod physical;
-pub use build::validate;
-pub(crate) use build::{Bundle, build};
-pub use format::{Artifact, ArtifactKind, KeyRange, Manifest, ResultRecord, ResultSegment};
 
-use crate::api::EngineError;
-pub(crate) fn corrupt(e: impl std::fmt::Display) -> EngineError {
-    EngineError::Corruption {
-        reason: e.to_string(),
-    }
-}
-pub(crate) fn capacity(resource: &'static str, required: u64, limit: u64) -> EngineError {
-    EngineError::CheckpointCapacity {
-        resource,
-        required,
-        limit,
-    }
-}
-pub(crate) fn bound(resource: &'static str, required: u64, limit: u64) -> Result<(), EngineError> {
-    if required > limit {
-        Err(capacity(resource, required, limit))
-    } else {
-        Ok(())
-    }
-}
-pub(crate) fn io(e: std::io::Error) -> EngineError {
-    EngineError::LocalIo(std::sync::Arc::new(e))
-}
-pub(crate) fn worker_error(e: impl std::fmt::Display) -> EngineError {
-    EngineError::ComponentFailed {
-        component: "checkpoint worker",
-        reason: e.to_string(),
-    }
-}
+use crate::domain::error::EngineError;
+pub(crate) use crate::domain::failure::{bound, capacity, corrupt, io, worker_error};
 
 /// Utilization of the fixed input and owned local output. These are logical
 /// accounting bounds and measured file sizes, not an allocator/RSS meter.
@@ -60,14 +28,6 @@ pub struct LocalReady {
     pub utilization: Utilization,
     pub compaction: Option<compaction::plan::Evidence>,
 }
-
-#[cfg(test)]
-mod tests;
-
-mod resident;
-pub(crate) use build::read as read_local;
-pub(crate) use resident::load_resident;
-pub use resident::{BaseState, FileRow};
 
 /// A bounded codec refusal is capacity exhaustion, not corrupt input.
 pub(crate) fn key_error(error: crate::index::KeyError) -> EngineError {

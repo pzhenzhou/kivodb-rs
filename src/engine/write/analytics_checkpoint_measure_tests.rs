@@ -22,18 +22,20 @@ use super::super::WriteTable;
 use super::super::compaction_layout_tests::cluster_id;
 use super::super::publication_tests::configured;
 use super::{FilesStreamFixture, Reader, batch, fixture_files};
-use crate::api::{EngineError, QueryableTracker, Writer};
-use crate::catalog::MetadataObjects;
+use crate::api::{QueryableTracker, Writer};
 use crate::catalog::persistence::Limits;
 use crate::checkpoint::compaction::fanout::Bounds;
 use crate::checkpoint::compaction::plan::Rejection;
 use crate::checkpoint::compaction::{CompactionRequest, Cursor, Readers, plan, sim};
 use crate::common::config::KivoConfig;
+use crate::domain::error::EngineError;
 use crate::index::base::{DescriptorRequest, DescriptorSource, DescriptorStream};
+use crate::lifecycle;
 use crate::object_store::{
-    Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ReadTarget, VerifiedBytes,
-    WriteCondition,
+    MetadataObjects, Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ReadTarget,
+    VerifiedBytes, WriteCondition,
 };
+use crate::resources::Retained;
 use crate::storage::analytics::PACK_KEY_PREFIX;
 use crate::storage::analytics::file_write::DataObjects;
 
@@ -68,7 +70,6 @@ enum Request {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Class {
     Data,
-    Integrity,
     FileMetadata,
     Pack,
     Manifest,
@@ -84,8 +85,6 @@ impl Class {
             Self::Manifest
         } else if key.starts_with(PACK_KEY_PREFIX) {
             Self::Pack
-        } else if key.ends_with(".integrity") {
-            Self::Integrity
         } else if key.contains("/data-") {
             Self::Data
         } else if key.contains("/metadata-") {
@@ -355,11 +354,12 @@ impl<S: DataObjects + 'static> Harness<S> {
             .await
             .unwrap();
         table.bind_base(&head).unwrap();
-        table.bind_remote(objects.clone(), limits, head);
+        table.bind_remote(objects.clone(), lifecycle::remote_bounds(&limits), head);
         let reader = reader(objects.clone(), &table);
         table
             .bind_analytics_checkpoint(
-                objects.clone(),
+                &crate::RuntimeObjects::new(objects.clone()).unwrap(),
+                reader.clone(),
                 reader.clone(),
                 reader.clone(),
                 reader.clone(),
@@ -434,7 +434,7 @@ impl<S: DataObjects + 'static> Harness<S> {
                     schema: view.schema().clone(),
                     output_bytes: 4 << 20,
                     deadline: Instant::now() + Duration::from_secs(60),
-                    lease: Arc::new(()),
+                    lease: Retained::new(()),
                 },
             )
             .await

@@ -4,8 +4,25 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 
 use super::fanout::Bounds;
-use super::plan::{Evidence, LiveWitness};
-use crate::write::compaction;
+use super::mapping::{Mapping, Position, Record};
+use super::plan::{Candidate, Evidence, LiveWitness};
+use super::{CompactionRequest, Readers, cursor};
+use crate::common::config::CompactionConfig;
+use crate::directory::DirectorySnapshot;
+use crate::domain::error::EngineError;
+use crate::format::page::FileKey;
+use crate::resources::Retained;
+
+/// Fixed compaction selection and retained workspace. The live check preserves
+/// runtime disable semantics at each merge iteration.
+pub(crate) struct Input<'a> {
+    pub settings: CompactionConfig,
+    pub deadline: tokio::time::Instant,
+    pub snapshot: Arc<DirectorySnapshot>,
+    pub lease: Retained,
+    pub candidate: Arc<Candidate>,
+    pub check_enabled: &'a (dyn Fn() -> Result<(), EngineError> + Send + Sync),
+}
 
 pub(crate) struct Built {
     pub commit_lease: Arc<crate::resources::Lease>,
@@ -15,20 +32,16 @@ pub(crate) struct Built {
     pub mapping: Arc<super::mapping::Mapping>,
 }
 
-use super::mapping::{Mapping, Position, Record};
-use super::{CompactionRequest, Readers, cursor};
-use crate::api::EngineError;
-use crate::storage::analytics::page::FileKey;
 pub(crate) async fn build<S: crate::storage::analytics::file_write::DataObjects + 'static>(
-    table: &crate::write::WriteTable,
-    view: Arc<crate::write::ReadView>,
+    input: Input<'_>,
+    view: Arc<crate::visibility::ReadView>,
     directory: &mut crate::checkpoint::build::Directory,
     config: &crate::common::config::CheckpointConfig,
     writer: Arc<crate::storage::analytics::file_write::FileWriter<S>>,
     readers: Readers,
 ) -> Result<Built, EngineError> {
     let mut owners = tokio::task::JoinSet::new();
-    let result = build_inner(table, view, directory, config, writer, readers, &mut owners).await;
+    let result = build_inner(input, view, directory, config, writer, readers, &mut owners).await;
     let mut failure = None;
     while let Some(joined) = owners.join_next().await {
         if let Err(error) = joined
@@ -45,25 +58,22 @@ pub(crate) async fn build<S: crate::storage::analytics::file_write::DataObjects 
 }
 #[allow(clippy::too_many_arguments)]
 async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'static>(
-    table: &crate::write::WriteTable,
-    view: Arc<crate::write::ReadView>,
+    input: Input<'_>,
+    view: Arc<crate::visibility::ReadView>,
     directory: &mut crate::checkpoint::build::Directory,
     config: &crate::common::config::CheckpointConfig,
     writer: Arc<crate::storage::analytics::file_write::FileWriter<S>>,
     readers: Readers,
     owners: &mut tokio::task::JoinSet<Result<(), EngineError>>,
 ) -> Result<Built, EngineError> {
-    let settings = table.compaction_config();
-    let deadline = tokio::time::Instant::now() + config.retry_round_timeout;
-    let snapshot = view
-        .directories()
-        .ok_or_else(|| crate::checkpoint::corrupt("missing compaction base"))?
-        .clone();
-    let lease = table.reserve_compaction_workspace()?;
-    let candidate = compaction::lock(&table.inner)?
-        .candidate
-        .clone()
-        .ok_or_else(|| crate::checkpoint::corrupt("compaction plan missing"))?;
+    let Input {
+        settings,
+        deadline,
+        snapshot,
+        lease,
+        candidate,
+        check_enabled,
+    } = input;
     let files: Vec<_> = candidate.inputs.iter().map(|f| f.state.clone()).collect();
     let removed = candidate.inputs.iter().map(|f| f.key.clone()).collect();
     let mut moved = vec![0u64; files.len()];
@@ -106,7 +116,7 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
         ..Default::default()
     };
     loop {
-        table.check_compaction_enabled()?;
+        (check_enabled)()?;
         if output.rows.len() == config.rows_per_file {
             output.emit(&view, directory, config, &writer).await?;
         }
@@ -184,7 +194,7 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
             .iter()
             .map(|h| h.as_ref().map(|(b, _)| b.rows.clone()))
             .collect();
-        let batch = tokio::task::spawn_blocking(move || {
+        let batch = {
             let exemplar = batches
                 .iter()
                 .flatten()
@@ -195,10 +205,8 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
                 .map(|b| b.as_ref().unwrap_or(exemplar))
                 .collect();
             arrow_select::interleave::interleave_record_batch(&sources, &selected)
-                .map_err(crate::checkpoint::corrupt)
-        })
-        .await
-        .map_err(crate::checkpoint::worker_error)??;
+                .map_err(crate::checkpoint::corrupt)?
+        };
         let bytes = batch.get_array_memory_size() as u64
             + rows
                 .iter()
@@ -321,7 +329,7 @@ struct Output {
 impl Output {
     async fn emit<S: crate::storage::analytics::file_write::DataObjects + 'static>(
         &mut self,
-        view: &Arc<crate::write::ReadView>,
+        view: &Arc<crate::visibility::ReadView>,
         directory: &mut crate::checkpoint::build::Directory,
         config: &crate::common::config::CheckpointConfig,
         writer: &Arc<crate::storage::analytics::file_write::FileWriter<S>>,
@@ -332,7 +340,7 @@ impl Output {
         let batches = std::mem::take(&mut self.batches);
         let rows = std::mem::take(&mut self.rows);
         let definition = view.schema().clone();
-        let (batch, physical, rows) = tokio::task::spawn_blocking(move || {
+        let (batch, physical) = {
             let batch = arrow_select::concat::concat_batches(&batches[0].schema(), &batches)
                 .map_err(crate::checkpoint::corrupt)?;
             let physical = crate::checkpoint::analytics::data::physical(
@@ -341,10 +349,8 @@ impl Output {
                 arrow_array::UInt64Array::from_iter_values(rows.iter().map(|r| r.revision)),
                 arrow_array::UInt64Array::from_iter_values(rows.iter().map(|r| r.mutation)),
             )?;
-            Ok::<_, EngineError>((batch, physical, rows))
-        })
-        .await
-        .map_err(crate::checkpoint::worker_error)??;
+            (batch, physical)
+        };
         crate::checkpoint::bound(
             "compaction merge blocks",
             self.runs.len() as u64 + 1,
@@ -368,13 +374,17 @@ impl Output {
         crate::checkpoint::analytics::data::encode_block(
             view,
             writer,
-            config,
             &mut self.files,
             rows,
             batch,
             physical,
         )
         .await?;
+        crate::checkpoint::bound(
+            "compaction output files",
+            self.files.len() as u64,
+            config.max_files as u64,
+        )?;
         let mut mapping = self.mapping.take().expect("build mapping");
         let mut records = vec![Vec::new(); mapping.inputs.len()];
         let mut origins = std::mem::take(&mut self.origins).into_iter();

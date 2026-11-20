@@ -6,11 +6,12 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use super::*;
-use crate::api::EngineError;
 use crate::common::config::TreeBuildConfig;
-use crate::resources::{Claim, Ledger};
+use crate::domain::error::EngineError;
+use crate::resources::{Claim, Ledger, Retained};
 use crate::storage::analytics::file_write::Registry;
 use crate::storage::analytics::read::ReadCancellation;
+use crate::storage::analytics::{FormatError, PageRef, PageSchema, ReferenceBound};
 
 /// A source must authenticate the footer and decode every requested block with
 /// `VerifiedPage::decode`, in request order. It cannot replace a missing
@@ -23,7 +24,7 @@ pub struct PageRequest {
     pub decoded_bytes: u64,
     pub deadline: Instant,
     pub cancellation: ReadCancellation,
-    pub lease: Arc<dyn Send + Sync>,
+    pub lease: Retained,
 }
 pub trait PageSource: Send + Sync {
     fn load(&self, request: PageRequest) -> BoxFuture<'_, Result<Vec<VerifiedPage>, EngineError>>;
@@ -152,11 +153,11 @@ impl Scheduler {
         Ok(())
     }
 
-    async fn workspace(&self) -> Result<Arc<dyn Send + Sync>, ScheduleError> {
+    async fn workspace(&self) -> Result<Retained, ScheduleError> {
         let config = &self.config;
         Ok(match &self.workspace {
-            Some(pool) => Arc::new(pool.borrow(config.workspace_bytes).await?),
-            None => Arc::new(self.ledger.reserve(
+            Some(pool) => Retained::new(pool.borrow(config.workspace_bytes).await?),
+            None => Retained::new(self.ledger.reserve(
                 &mut self.ledger.lock(),
                 vec![Claim::global(
                     "Q workspace",
@@ -296,27 +297,12 @@ impl Scheduler {
                     vec![Claim::global("directory CPU", 1, config.workers)],
                     "directory CPU",
                 )?;
-                let input = tree.clone();
-                let changes = chunk.to_vec();
                 let budget = config
                     .workspace_bytes
                     .checked_sub(decoded)
                     .ok_or(FormatError::ResourceExhausted("decoded page workspace"))?;
-                let work_lease = workspace.clone();
-                let joined = tokio::task::spawn_blocking(move || {
-                    let _cpu = cpu;
-                    let _workspace = work_lease;
-                    let result = input.apply_reserved(&changes, &pages, budget, &mut reservation);
-                    (result, pages, reservation)
-                })
-                .await
-                .map_err(|e| EngineError::ComponentFailed {
-                    component: "directory CPU",
-                    reason: e.to_string(),
-                })?;
-                let (result, returned_pages, returned_reservation) = joined;
-                pages = returned_pages;
-                reservation = returned_reservation;
+                let result = tree.apply_reserved(chunk, &pages, budget, &mut reservation);
+                drop(cpu);
                 self.check(deadline, &cancellation)?;
                 match result {
                     Ok(mut candidate) => {
@@ -390,7 +376,7 @@ impl Scheduler {
         needed: Vec<Arc<PageRef>>,
         pages: &mut PageSet,
         decoded: &mut u64,
-        lease: Arc<dyn Send + Sync>,
+        lease: Retained,
         deadline: Instant,
         cancellation: &ReadCancellation,
     ) -> Result<(), ScheduleError> {

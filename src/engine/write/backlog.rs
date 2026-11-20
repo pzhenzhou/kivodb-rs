@@ -1,6 +1,7 @@
 //! Admission hysteresis is independent of request rate limiting. Accepted work
 //! retains its reservation until actual completion and never rechecks this gate.
 use super::*;
+use crate::domain::error::EngineError;
 #[derive(Clone, Debug, Default)]
 pub struct BacklogSample {
     pub paused: bool,
@@ -59,20 +60,17 @@ pub(super) fn admit(table: &WriteTable, gate: &Gate, charge: u64) -> Result<(), 
         b.paused = false;
         b.reason = None;
     }
-    let reason =
-        if m.result_records.saturating_add(gate.accepted) >= cfg.checkpoint.max_result_records {
-            Some("complete result history capacity")
-        } else if wal_stale {
-            Some("WAL observation unavailable or stale")
-        } else if wal_high {
-            Some("history WAL high watermark")
-        } else if m.retained_view_bytes >= c.retained_high_bytes {
-            Some("retained view high watermark")
-        } else if m.uncheckpointed_bytes >= c.high_bytes {
-            Some("uncheckpointed high watermark")
-        } else {
-            None
-        };
+    let reason = if wal_stale {
+        Some("WAL observation unavailable or stale")
+    } else if wal_high {
+        Some("history WAL high watermark")
+    } else if m.retained_view_bytes >= c.retained_high_bytes {
+        Some("retained view high watermark")
+    } else if m.uncheckpointed_bytes >= c.high_bytes {
+        Some("uncheckpointed high watermark")
+    } else {
+        None
+    };
     if let Some(reason) = reason {
         b.paused = true;
         b.reason = Some(reason);

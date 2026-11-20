@@ -4,12 +4,14 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 
-use crate::api::EngineError;
-use crate::common::config::{FileWriteConfig, FlatEncodingBound};
+use crate::common::config::FileWriteConfig;
 use crate::common::schema::TableDef;
+use crate::domain::error::EngineError;
+use crate::format::zonemap::bloom;
 use crate::index::KeyCodec;
 use crate::storage::analytics::HistoryFormat;
-use crate::storage::flat_probe::FlatInput;
+use crate::storage::analytics::file_write::{self, ArtifactBytes};
+use crate::storage::data_write::DataInput;
 
 /// Keep user arrays and their extension metadata. FieldID determines the
 /// physical top-level name; nested container names and types remain unchanged.
@@ -135,26 +137,12 @@ fn fits(
     format: &HistoryFormat,
     writer: &FileWriteConfig,
 ) -> Result<bool, EngineError> {
-    let shape = FlatInput::inspect(batch).map_err(storage)?;
-    let bound = FlatEncodingBound::derive(
-        shape.retained_input,
-        shape.array_nodes,
-        shape.schema_bytes,
-        shape.depth,
-    )
-    .map_err(|error| EngineError::InvalidInput {
-        reason: error.to_string(),
-    })?;
-    let scratch = bound
-        .scratch_bytes
-        .saturating_add(shape.retained_input)
-        .saturating_add(shape.array_elements.saturating_mul(16));
+    let shape = DataInput::inspect(batch).map_err(storage)?;
+    // The file sink enforces `file_bytes` while the file is written.
     Ok(shape.depth <= u64::from(format.limits().data_depth)
         && shape.array_nodes <= u64::from(format.limits().data_nodes)
-        && bound.file_bytes <= writer.file_bytes
-        && bound.footer_bytes <= writer.footer_bytes
-        && shape.retained_input <= writer.input_bytes
-        && scratch <= writer.scratch_bytes)
+        && shape.canonical_bytes() <= writer.file_bytes
+        && file_write::admits(&shape, writer))
 }
 
 fn storage(error: crate::storage::StorageError) -> EngineError {
@@ -176,6 +164,8 @@ pub(crate) struct LocalFile {
     pub id: String,
     pub data: Arc<crate::storage::analytics::file_write::EncodedFile>,
     pub statistics: Arc<crate::storage::analytics::file_write::EncodedFile>,
+    pub statistics_bytes: u64,
+    pub statistics_block: std::ops::Range<usize>,
     pub sparse: Arc<crate::storage::analytics::file_write::EncodedFile>,
     pub blooms: Vec<(u64, Arc<crate::storage::analytics::file_write::EncodedFile>)>,
     pub cluster_min: Vec<u8>,
@@ -187,11 +177,11 @@ pub(crate) struct LocalData {
 }
 struct Materializer {
     reader: super::sort::Reader,
-    view: Arc<crate::write::ReadView>,
+    view: Arc<crate::visibility::ReadView>,
     pending: Option<(super::sort::Row, RecordBatch)>,
 }
 impl Materializer {
-    fn next(
+    async fn next(
         &mut self,
         bytes: u64,
         count: usize,
@@ -204,12 +194,13 @@ impl Materializer {
                 Some(value) => Some(value),
                 None => self
                     .reader
-                    .next()?
+                    .next_async()
+                    .await?
                     .map(|row| {
                         let raw = self.view.tail().record(row.revision).ok_or_else(|| {
                             super::super::corrupt("missing captured winner revision")
                         })?;
-                        let crate::wal::RecordBody::Data {
+                        let crate::domain::record::RecordBody::Data {
                             payload: Some(payload),
                             mutations,
                             ..
@@ -260,51 +251,26 @@ impl Materializer {
 /// The caller owns the checkpoint workspace and temporary directory until this
 /// operation and all encoding tickets finish. Files carry independent leases.
 pub(crate) async fn encode<S: crate::storage::analytics::file_write::DataObjects + 'static>(
-    view: Arc<crate::write::ReadView>,
+    view: Arc<crate::visibility::ReadView>,
     sorted: super::sort::Run,
     writer: Arc<crate::storage::analytics::file_write::FileWriter<S>>,
     config: crate::common::config::CheckpointConfig,
 ) -> Result<LocalData, EngineError> {
     let chunk = config.analytics_sort_chunk_bytes();
-    let materialized_view = view.clone();
-    let (sorted, mut materializer) = tokio::task::spawn_blocking(move || {
-        let reader = sorted.open(chunk)?;
-        Ok::<_, EngineError>((
-            sorted,
-            Materializer {
-                reader,
-                view: materialized_view,
-                pending: None,
-            },
-        ))
-    })
-    .await
-    .map_err(super::super::worker_error)??;
+    let mut materializer = Materializer {
+        reader: sorted.open_async(chunk).await?,
+        view: view.clone(),
+        pending: None,
+    };
     let mut files = Vec::new();
-    loop {
-        let rows_per_file = config.rows_per_file;
-        let (returned, next) = tokio::task::spawn_blocking(move || {
-            let next = materializer.next(chunk, rows_per_file).and_then(|next| {
-                next.map(|(rows, batch)| {
-                    let encoded = physical(
-                        materializer.view.schema(),
-                        &batch,
-                        UInt64Array::from_iter_values(rows.iter().map(|r| r.revision)),
-                        UInt64Array::from_iter_values(rows.iter().map(|r| r.mutation)),
-                    )?;
-                    Ok((rows, batch, encoded))
-                })
-                .transpose()
-            });
-            (materializer, next)
-        })
-        .await
-        .map_err(super::super::worker_error)?;
-        materializer = returned;
-        let Some((rows, batch, physical)) = next? else {
-            break;
-        };
-        encode_block(&view, &writer, &config, &mut files, rows, batch, physical).await?;
+    while let Some((rows, batch)) = materializer.next(chunk, config.rows_per_file).await? {
+        let physical = physical(
+            materializer.view.schema(),
+            &batch,
+            UInt64Array::from_iter_values(rows.iter().map(|row| row.revision)),
+            UInt64Array::from_iter_values(rows.iter().map(|row| row.mutation)),
+        )?;
+        encode_block(&view, &writer, &mut files, rows, batch, physical).await?;
     }
     Ok(LocalData { files, sorted })
 }
@@ -313,9 +279,8 @@ pub(crate) async fn encode<S: crate::storage::analytics::file_write::DataObjects
 pub(crate) async fn encode_block<
     S: crate::storage::analytics::file_write::DataObjects + 'static,
 >(
-    view: &Arc<crate::write::ReadView>,
+    view: &Arc<crate::visibility::ReadView>,
     writer: &Arc<crate::storage::analytics::file_write::FileWriter<S>>,
-    config: &crate::common::config::CheckpointConfig,
     files: &mut Vec<LocalFile>,
     rows: Vec<super::sort::Row>,
     batch: RecordBatch,
@@ -327,11 +292,6 @@ pub(crate) async fn encode_block<
     let encoded = writer.encode(physical)?.wait().await?;
     let mut offset = 0_usize;
     for data in encoded {
-        super::super::bound(
-            "incremental data files",
-            files.len() as u64 + 1,
-            config.max_files as u64,
-        )?;
         let length = data.rows() as usize;
         let end = offset
             .checked_add(length)
@@ -344,25 +304,43 @@ pub(crate) async fn encode_block<
         let logical = batch.slice(offset, length);
         let definition = view.schema().clone();
         let caps = format.limits().file_descriptor;
+        let dynamic_layout = data.dynamic_layout.clone();
         let statistics = writer
             .encode_artifact(caps.encoded, caps.decoded, move || {
-                let stats = super::metadata::statistics(&definition, &logical, caps)?;
-                Ok((super::metadata::ipc(&stats, caps)?, ()))
+                let stats = super::metadata::statistics(
+                    &definition,
+                    &logical,
+                    caps,
+                    dynamic_layout.as_ref(),
+                )?;
+                let bytes = super::metadata::ipc(&stats, caps)?;
+                // The file writer already bounded the encoded input. Measure the
+                // staging decoder's own allocation bound before reserving it at freeze.
+                let metadata = crate::format::zonemap::codec::inspect(
+                    &bytes,
+                    stats.schema_ref(),
+                    crate::common::config::ArtifactCaps {
+                        encoded: u64::MAX,
+                        decoded: u64::MAX,
+                    },
+                    1,
+                )
+                .map_err(super::format_error)?;
+                Ok(ArtifactBytes { bytes, metadata })
             })?
             .wait()
-            .await?
-            .0;
+            .await?;
         let sparse_rows = file_rows.clone();
         let sparse = writer
             .encode_artifact(caps.encoded, caps.decoded, move || {
-                Ok((
-                    super::metadata::ipc(&super::metadata::sparse(&sparse_rows)?, caps)?,
-                    (),
-                ))
+                Ok(ArtifactBytes {
+                    bytes: super::metadata::ipc(&super::metadata::sparse(&sparse_rows)?, caps)?,
+                    metadata: (),
+                })
             })?
             .wait()
             .await?
-            .0;
+            .file;
         let mut blooms = Vec::new();
         for key_id in format.layout().bloom_keys() {
             let logical = batch.slice(offset, length);
@@ -384,20 +362,22 @@ pub(crate) async fn encode_block<
                             .map(|(_, key)| key.as_bytes().to_vec())
                             .ok_or_else(|| super::super::corrupt("missing declared Bloom key"))
                     });
-                    Ok((
-                        super::metadata::bloom(logical.num_rows() as u64, keys, caps.encoded)?,
-                        (),
-                    ))
+                    Ok(ArtifactBytes {
+                        bytes: bloom::encode(logical.num_rows() as u64, keys, caps.encoded)?,
+                        metadata: (),
+                    })
                 })?
                 .wait()
                 .await?
-                .0;
+                .file;
             blooms.push((key_id, bloom));
         }
         files.push(LocalFile {
             id: crate::common::identity::fresh_id(),
             data,
-            statistics,
+            statistics: statistics.file,
+            statistics_block: statistics.metadata.0,
+            statistics_bytes: statistics.metadata.1,
             sparse,
             blooms,
             cluster_min: file_rows[0].cluster.clone(),

@@ -10,12 +10,14 @@ use arrow_array::{BinaryArray, RecordBatch, UInt64Array};
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use tokio::task;
 
 use super::super::{bound, corrupt, io};
-use crate::api::EngineError;
+use crate::checkpoint;
 use crate::common::config::CheckpointConfig;
+use crate::domain::error::EngineError;
 use crate::index::KeyCodec;
-use crate::write::ReadView;
+use crate::visibility::ReadView;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Row {
@@ -35,7 +37,7 @@ pub(crate) struct Run {
     rows: u64,
 }
 pub(crate) struct Reader {
-    reader: StreamReader<File>,
+    reader: Option<StreamReader<File>>,
     batch: Option<RecordBatch>,
     index: usize,
     remaining: u64,
@@ -49,48 +51,102 @@ impl Run {
             return Err(corrupt("checkpoint sort schema"));
         }
         Ok(Reader {
-            reader,
+            reader: Some(reader),
             batch: None,
             index: 0,
             remaining: self.rows,
             chunk_bytes,
         })
     }
+
+    /// Open the spill file without blocking the publication worker.
+    pub(crate) async fn open_async(&self, chunk_bytes: u64) -> Result<Reader, EngineError> {
+        let run = Self {
+            path: self.path.clone(),
+            rows: self.rows,
+        };
+        task::spawn_blocking(move || run.open(chunk_bytes))
+            .await
+            .map_err(checkpoint::worker_error)?
+    }
+}
+struct ReadBatch {
+    reader: StreamReader<File>,
+    batch: Result<Option<RecordBatch>, EngineError>,
 }
 impl Reader {
-    pub(crate) fn next(&mut self) -> Result<Option<Row>, EngineError> {
-        if self
-            .batch
+    fn needs_batch(&self) -> bool {
+        self.batch
             .as_ref()
-            .is_none_or(|b| self.index == b.num_rows())
-        {
-            self.batch = self.reader.next().transpose().map_err(corrupt)?;
-            self.index = 0;
-            if let Some(batch) = &self.batch {
-                if batch.num_rows() == 0 || batch.num_rows() as u64 > self.remaining {
-                    return Err(corrupt("checkpoint sort row coverage"));
-                }
-                bound(
-                    "sort decoded batch",
-                    batch
-                        .columns()
-                        .iter()
-                        .map(|a| {
-                            a.to_data()
-                                .buffers()
-                                .iter()
-                                .map(|b| b.len() as u64)
-                                .sum::<u64>()
-                        })
-                        .sum::<u64>()
-                        + 4096,
-                    self.chunk_bytes.saturating_add(8192),
-                )?;
-                if batch.columns().iter().any(|a| a.null_count() != 0) {
-                    return Err(corrupt("null checkpoint sort reference"));
-                }
+            .is_none_or(|batch| self.index == batch.num_rows())
+    }
+
+    fn install_batch(&mut self, batch: Option<RecordBatch>) -> Result<(), EngineError> {
+        self.batch = batch;
+        self.index = 0;
+        if let Some(batch) = &self.batch {
+            if batch.num_rows() == 0 || batch.num_rows() as u64 > self.remaining {
+                return Err(corrupt("checkpoint sort row coverage"));
+            }
+            bound(
+                "sort decoded batch",
+                batch
+                    .columns()
+                    .iter()
+                    .map(|a| {
+                        a.to_data()
+                            .buffers()
+                            .iter()
+                            .map(|b| b.len() as u64)
+                            .sum::<u64>()
+                    })
+                    .sum::<u64>()
+                    + 4096,
+                self.chunk_bytes.saturating_add(8192),
+            )?;
+            if batch.columns().iter().any(|a| a.null_count() != 0) {
+                return Err(corrupt("null checkpoint sort reference"));
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn next(&mut self) -> Result<Option<Row>, EngineError> {
+        if self.needs_batch() {
+            let batch = self
+                .reader
+                .as_mut()
+                .ok_or_else(|| corrupt("sort reader has no file"))?
+                .next()
+                .transpose()
+                .map_err(corrupt)?;
+            self.install_batch(batch)?;
+        }
+        self.row()
+    }
+
+    /// Only the next IPC batch crosses the blocking boundary. Row decoding
+    /// consumes that bounded batch on the owning runtime worker. The caller
+    /// owns completion; cancelling a batch read leaves this reader unusable.
+    pub(crate) async fn next_async(&mut self) -> Result<Option<Row>, EngineError> {
+        if self.needs_batch() {
+            let mut reader = self
+                .reader
+                .take()
+                .ok_or_else(|| corrupt("sort reader has no file"))?;
+            let ReadBatch { reader, batch } = task::spawn_blocking(move || {
+                let batch = reader.next().transpose().map_err(corrupt);
+                ReadBatch { reader, batch }
+            })
+            .await
+            .map_err(checkpoint::worker_error)?;
+            self.reader = Some(reader);
+            self.install_batch(batch?)?;
+        }
+        self.row()
+    }
+
+    fn row(&mut self) -> Result<Option<Row>, EngineError> {
         let Some(batch) = &self.batch else {
             return if self.remaining == 0 {
                 Ok(None)
@@ -251,7 +307,7 @@ pub(crate) fn winners(
             .tail()
             .record(location.revision)
             .ok_or_else(|| corrupt("winner run absent"))?;
-        let crate::wal::RecordBody::Data { mutations, .. } = &raw.record.body else {
+        let crate::domain::record::RecordBody::Data { mutations, .. } = &raw.record.body else {
             return Err(corrupt("winner in schema record"));
         };
         let mutation = mutations
@@ -261,7 +317,7 @@ pub(crate) fn winners(
             || winner.stamp.revision != location.revision
             || mutation.payload_row != Some(location.row)
             || mutation.primary_key.as_slice() != primary.as_bytes()
-            || mutation.kind != crate::wal::MutationKind::Put
+            || mutation.kind != crate::domain::record::MutationKind::Put
         {
             return Err(corrupt("winner run or mutation identity"));
         }
@@ -416,3 +472,7 @@ mod tests {
         directory.cleanup().unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "sort_tests.rs"]
+mod async_tests;

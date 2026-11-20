@@ -1,5 +1,6 @@
 use super::tests::{batch, close, config, fixture, until};
 use super::*;
+use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn independent_history_sync_reaches_i_and_close_drains_canceled_observers() {
@@ -49,9 +50,9 @@ async fn independent_history_sync_reaches_i_and_close_drains_canceled_observers(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "release profile of parallel WAL with checkpoint and reclaim"]
 async fn profile_parallel_wal_with_maintenance() {
+    use super::analytics_checkpoint_tests::database::Database;
     use super::maintenance_tests::{checkpoint, create};
     use super::publication_tests::{Memory, configured};
-    use crate::database::Database;
     for count in [1, 4, 16] {
         for slots in [1, 2, 4] {
             for mixed in [false, true] {

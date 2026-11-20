@@ -7,9 +7,13 @@ use crate::catalog::persistence::{self, Limits};
 use crate::catalog::{Catalog, CatalogCloseReport, CatalogError, MetadataObjects, TableLifecycle};
 use crate::common::config::{KivoConfig, SchemaLimits};
 use crate::common::identity::LogIdentity;
-use crate::lifecycle::EngineLifecycle;
+use crate::lifecycle::{EngineLifecycle, Readers};
+pub use crate::query::CacheSample;
+use crate::query::{QueryId, QueryInfo};
+use crate::runtime::{Executors, RuntimeObjects, RuntimeSet};
 use crate::storage::analytics::file_write::DataObjects;
 use crate::wal::{WalStorage, WalStore};
+use crate::write::WriteTable;
 
 #[path = "database/gc_startup.rs"]
 mod gc_startup;
@@ -18,17 +22,38 @@ mod gc_startup;
 #[path = "database/gc_tests.rs"]
 mod gc_tests;
 
+/// Whether startup creates new local and remote authority or fences existing authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Startup {
+    Initialize,
+    Open,
+}
+
 pub struct Database<O: MetadataObjects> {
     inner: Arc<Inner<O>>,
 }
 struct Inner<O: MetadataObjects> {
     catalog: Catalog,
     lifecycle: Arc<EngineLifecycle<O>>,
-    objects: Arc<O>,
+    objects: RuntimeObjects<O>,
     gc: Option<gc_startup::Owner>,
-    closing: Mutex<bool>,
+    // Taking the runtime owner seals Close exactly once.
+    runtimes: Mutex<Option<RuntimeSet>>,
+    executors: Executors,
+    drained: watch::Sender<Option<Result<CatalogCloseReport, CatalogError>>>,
+    internal_closes: watch::Sender<usize>,
     complete: watch::Sender<Option<Result<CatalogCloseReport, CatalogError>>>,
 }
+// An internal Close must observe drain before shutdown can cancel its task.
+// Cancellation releases the observation; it never cancels the drain owner.
+#[must_use]
+struct InternalClose(watch::Sender<usize>);
+impl Drop for InternalClose {
+    fn drop(&mut self) {
+        self.0.send_modify(|active| *active -= 1);
+    }
+}
+
 impl<O: MetadataObjects> Clone for Database<O> {
     fn clone(&self) -> Self {
         Self {
@@ -37,13 +62,26 @@ impl<O: MetadataObjects> Clone for Database<O> {
     }
 }
 impl<O: MetadataObjects> Database<O> {
+    /// Return cumulative memory and disk cache byte counters for this database.
+    /// These counters include all tables and do not reset when a query ends.
+    pub fn cache_sample(&self) -> CacheSample {
+        self.inner.lifecycle.queries().cache_sample()
+    }
+
+    /// Clients for injected analytics readers and writers. Reuse these across tables.
+    pub fn object_clients(&self) -> &RuntimeObjects<O> {
+        &self.inner.objects
+    }
+
     /// Explicit analytics composition for a new store. This does not install
     /// data readers or checkpoint writers. Bind those before accepting work.
+    /// Build recovery readers with `objects.write`; retained index readers use
+    /// `objects.index`. The database keeps this same client group.
     /// Existing local or remote authority is never replaced.
     /// With GC enabled, initialize its metadata after Catalog recovery. This
     /// metadata bootstrap does not grant object deletion authority.
     pub async fn initialize_with_analytics_recovery(
-        objects: Arc<O>,
+        objects: RuntimeObjects<O>,
         config: KivoConfig,
         database_id: String,
         source: Arc<dyn crate::write::recovery::RecoverySource>,
@@ -55,9 +93,58 @@ impl<O: MetadataObjects> Database<O> {
             objects,
             config,
             database_id,
-            true,
-            source,
-            true,
+            Startup::Initialize,
+            Readers::Explicit(source),
+            Some(gc_startup::start::<O>),
+        )
+        .await
+    }
+
+    /// Create a new database with checkpoint, recovery and maintenance readers.
+    pub async fn initialize(
+        objects: Arc<O>,
+        config: KivoConfig,
+        database_id: String,
+    ) -> Result<Self, CatalogError>
+    where
+        O: DataObjects,
+    {
+        Self::start_complete(objects, config, database_id, Startup::Initialize).await
+    }
+
+    /// Fence the store, restore the authenticated checkpoint and replay its WAL tail.
+    pub async fn open(
+        objects: Arc<O>,
+        config: KivoConfig,
+        database_id: String,
+    ) -> Result<Self, CatalogError>
+    where
+        O: DataObjects,
+    {
+        Self::start_complete(objects, config, database_id, Startup::Open).await
+    }
+
+    async fn start_complete(
+        objects: Arc<O>,
+        config: KivoConfig,
+        database_id: String,
+        startup: Startup,
+    ) -> Result<Self, CatalogError>
+    where
+        O: DataObjects,
+    {
+        if !objects.supports_pinned_range() {
+            return Err(CatalogError::Unsupported(
+                "default database requires pinned Range reads".into(),
+            ));
+        }
+        let objects = RuntimeObjects::new(objects).map_err(CatalogError::Object)?;
+        Self::start(
+            objects,
+            config,
+            database_id,
+            startup,
+            Readers::Automatic(WriteTable::install_readers),
             Some(gc_startup::start::<O>),
         )
         .await
@@ -65,18 +152,18 @@ impl<O: MetadataObjects> Database<O> {
 
     /// Explicit creation of a new local store and remote Catalog. Existing
     /// authority is never replaced. A partial failure requires operator recovery.
-    pub async fn initialize(
+    /// This restricted entry point does not install analytics readers.
+    pub async fn initialize_metadata_only(
         objects: Arc<O>,
         config: KivoConfig,
         database_id: String,
     ) -> Result<Self, CatalogError> {
         Self::start(
-            objects,
+            RuntimeObjects::new(objects).map_err(CatalogError::Object)?,
             config,
             database_id,
-            true,
-            Arc::new(crate::write::recovery::UnavailableRecoverySource),
-            false,
+            Startup::Initialize,
+            Readers::Explicit(Arc::new(crate::write::recovery::UnavailableRecoverySource)),
             None,
         )
         .await
@@ -84,18 +171,18 @@ impl<O: MetadataObjects> Database<O> {
 
     /// Fence existing local and remote authority before activation. Checkpoint
     /// recovery loads the verified base and replays the retained WAL tail.
-    pub async fn open(
+    /// This restricted entry point cannot recover a nonempty analytics checkpoint.
+    pub async fn open_metadata_only(
         objects: Arc<O>,
         config: KivoConfig,
         database_id: String,
     ) -> Result<Self, CatalogError> {
         Self::start(
-            objects,
+            RuntimeObjects::new(objects).map_err(CatalogError::Object)?,
             config,
             database_id,
-            false,
-            Arc::new(crate::write::recovery::UnavailableRecoverySource),
-            false,
+            Startup::Open,
+            Readers::Explicit(Arc::new(crate::write::recovery::UnavailableRecoverySource)),
             None,
         )
         .await
@@ -107,7 +194,7 @@ impl<O: MetadataObjects> Database<O> {
     /// With GC enabled, existing GC metadata must be present and valid. Missing
     /// metadata requires explicit repair; this method never initializes it.
     pub async fn open_with_analytics_recovery(
-        objects: Arc<O>,
+        objects: RuntimeObjects<O>,
         config: KivoConfig,
         database_id: String,
         source: Arc<dyn crate::write::recovery::RecoverySource>,
@@ -119,21 +206,19 @@ impl<O: MetadataObjects> Database<O> {
             objects,
             config,
             database_id,
-            false,
-            source,
-            true,
+            Startup::Open,
+            Readers::Explicit(source),
             Some(gc_startup::start::<O>),
         )
         .await
     }
 
     async fn start(
-        objects: Arc<O>,
+        objects: RuntimeObjects<O>,
         config: KivoConfig,
         database_id: String,
-        initialize: bool,
-        recovery: Arc<dyn crate::write::recovery::RecoverySource>,
-        require_analytics: bool,
+        startup: Startup,
+        recovery: Readers<O>,
         gc_start: Option<gc_startup::Start<O>>,
     ) -> Result<Self, CatalogError> {
         config
@@ -149,16 +234,18 @@ impl<O: MetadataObjects> Database<O> {
                 "database identity length".into(),
             ));
         }
+        let runtimes =
+            RuntimeSet::new(&config).map_err(|error| CatalogError::Lifecycle(error.to_string()))?;
         let (reply, wait) = oneshot::channel();
-        tokio::spawn(async move {
+        runtimes.executors.write.clone().spawn(async move {
             let result = Self::boot(
                 objects,
                 config,
                 database_id,
-                initialize,
+                startup,
                 recovery,
-                require_analytics,
                 gc_start,
+                runtimes,
             )
             .await;
             // Startup is service-owned. If its observer disappeared, join an
@@ -173,79 +260,97 @@ impl<O: MetadataObjects> Database<O> {
     }
 
     async fn boot(
-        objects: Arc<O>,
+        objects: RuntimeObjects<O>,
         config: KivoConfig,
         database_id: String,
-        initialize: bool,
-        recovery: Arc<dyn crate::write::recovery::RecoverySource>,
-        require_analytics: bool,
+        startup: Startup,
+        recovery: Readers<O>,
         gc_start: Option<gc_startup::Start<O>>,
+        runtimes: RuntimeSet,
     ) -> Result<Self, CatalogError> {
         let limits = Limits {
             catalog: config.catalog.clone(),
             objects: config.objects.clone(),
             schema: SchemaLimits::default(),
         };
-        let require_analytics = if initialize {
-            require_analytics
-        } else {
+        if startup == Startup::Open {
             crate::startup_format::check(
-                objects.as_ref(),
+                objects.write.as_ref(),
                 config.wal.dir.clone(),
                 database_id.clone(),
-                require_analytics,
                 &limits,
             )
-            .await?
-        };
+            .await?;
+        }
         let wal_config = config.wal.clone();
         let id = database_id.clone();
         let wal = Arc::new(
-            tokio::task::spawn_blocking(move || {
-                if initialize {
-                    WalStore::initialize(wal_config, id)
-                } else {
-                    WalStore::open(wal_config, id)
-                }
+            tokio::task::spawn_blocking(move || match startup {
+                Startup::Initialize => WalStore::initialize(wal_config, id),
+                Startup::Open => WalStore::open(wal_config, id),
             })
             .await
             .map_err(|e| CatalogError::Lifecycle(e.to_string()))?
             .map_err(|e| CatalogError::LocalStorage(Arc::new(e)))?,
         );
         let lifecycle = Arc::new(
-            EngineLifecycle::new(objects.clone(), wal, &config, limits.clone())?
-                .with_recovery(recovery, require_analytics),
+            EngineLifecycle::new(
+                objects.clone(),
+                wal,
+                &config,
+                limits.clone(),
+                runtimes.executors.clone(),
+            )?
+            .with_recovery(recovery),
         );
         let mut gc = None;
         let result = async {
-            if initialize {
-                if require_analytics {
-                    crate::startup_format::initialize(
-                        objects.as_ref(),
-                        config.wal.dir.clone(),
-                        database_id.clone(),
-                        &limits,
-                    )
-                    .await?;
-                }
-                persistence::initialize(objects.as_ref(), &database_id, &limits).await?;
+            lifecycle
+                .queries()
+                .open_spill()
+                .await
+                .map_err(|error| CatalogError::LocalStorage(Arc::new(error)))?;
+            lifecycle
+                .queries()
+                .open_cache()
+                .await
+                .map_err(|error| CatalogError::LocalStorage(Arc::new(error)))?;
+            if startup == Startup::Initialize {
+                crate::startup_format::initialize(
+                    objects.write.as_ref(),
+                    config.wal.dir.clone(),
+                    database_id.clone(),
+                    &limits,
+                )
+                .await?;
+                persistence::initialize(objects.write.as_ref(), &database_id, &limits).await?;
             }
-            let catalog =
-                Catalog::start(objects.clone(), lifecycle.clone(), &database_id, limits).await?;
+            let catalog = Catalog::start(
+                objects.write.clone(),
+                lifecycle.clone(),
+                &database_id,
+                limits,
+            )
+            .await?;
             if config.gc.enabled {
                 let request = gc_startup::Request {
-                    objects: objects.clone(),
+                    objects: objects.maintenance.clone(),
                     database: database_id.clone(),
-                    mode: if initialize {
-                        gc_startup::Mode::Initialize
-                    } else {
-                        gc_startup::Mode::Open
-                    },
+                    startup,
                     config: config.clone(),
                     ledger: lifecycle.resources(),
                     protection: lifecycle.protection(),
+                    client: lifecycle.gc_client(),
                 };
-                match gc_start.expect("validated GC startup capability")(request).await {
+                let start = gc_start.expect("validated GC startup capability");
+                let started = runtimes.executors.maintenance.spawn(start(request)).await;
+                let started = started.unwrap_or_else(|error| {
+                    Err(crate::domain::error::EngineError::ComponentFailed {
+                        component: "GC startup",
+                        reason: error.to_string(),
+                    })
+                });
+                match started {
                     Ok(owner) => gc = Some(owner),
                     Err(error) => {
                         catalog.close().await?;
@@ -269,14 +374,19 @@ impl<O: MetadataObjects> Database<O> {
                         lifecycle,
                         objects,
                         gc,
-                        closing: Mutex::new(false),
+                        executors: runtimes.executors.clone(),
+                        runtimes: Mutex::new(Some(runtimes)),
+                        drained: watch::channel(None).0,
+                        internal_closes: watch::channel(0).0,
                         complete: watch::channel(None).0,
                     }),
                 })
             }
             Err(error) => {
+                // Join cache recovery before the runtimes can close.
+                lifecycle.queries().drained().await;
                 let close = lifecycle.close().await;
-                objects.close().await;
+                objects.write.close().await;
                 close?;
                 Err(error)
             }
@@ -291,9 +401,15 @@ impl<O: MetadataObjects> Database<O> {
     pub fn writer(
         &self,
         identity: &LogIdentity,
-    ) -> Result<crate::write::WriteTable, crate::api::EngineError> {
-        if *self.inner.closing.lock().unwrap_or_else(|e| e.into_inner()) {
-            return Err(crate::api::EngineError::Closed);
+    ) -> Result<crate::write::WriteTable, crate::domain::error::EngineError> {
+        if self
+            .inner
+            .runtimes
+            .lock()
+            .map_err(|_| crate::domain::error::EngineError::Closed)?
+            .is_none()
+        {
+            return Err(crate::domain::error::EngineError::Closed);
         }
         self.inner.lifecycle.writer(identity)
     }
@@ -302,35 +418,57 @@ impl<O: MetadataObjects> Database<O> {
         self.inner.lifecycle.is_active(identity)
     }
 
+    /// Registered queries of all tables, including queued and finishing ones (O1).
+    pub fn queries(&self) -> Result<Vec<QueryInfo>, crate::domain::error::EngineError> {
+        self.inner.lifecycle.queries().list()
+    }
+
+    /// Cancel one query with the same mark as its cursor (O2). Returns
+    /// `NotFound` when the query has already ended.
+    pub fn cancel_query(&self, id: QueryId) -> Result<(), crate::domain::error::EngineError> {
+        self.inner.lifecycle.queries().cancel(id)
+    }
+
     /// Run once in a service-owned task. Drain DDL, join lifecycle/WAL calls,
     /// then seal/join object I/O. Dropped close observers cannot stop this work.
     pub async fn close(&self) -> Result<CatalogCloseReport, CatalogError> {
-        let start = {
-            let mut closing = self
+        let internal = self.inner.executors.contains_current();
+        let _observation = if internal {
+            self.inner
+                .internal_closes
+                .send_modify(|active| *active += 1);
+            Some(InternalClose(self.inner.internal_closes.clone()))
+        } else {
+            None
+        };
+        let runtimes = {
+            let mut owner = self
                 .inner
-                .closing
+                .runtimes
                 .lock()
                 .map_err(|_| CatalogError::Closed)?;
-            if *closing {
-                false
-            } else {
-                *closing = true;
-                true
+            if owner.is_some() {
+                self.inner.lifecycle.queries().seal();
             }
+            owner.take()
         };
-        if start {
-            self.inner.lifecycle.seal_writes();
+        if let Some(runtimes) = runtimes {
             let inner = self.inner.clone();
             let complete = inner.complete.clone();
-            tokio::spawn(async move {
+            let drained = inner.drained.clone();
+            let mut internal_closes = inner.internal_closes.subscribe();
+            self.inner.executors.write.spawn(async move {
                 let owner = tokio::spawn(async move {
+                    inner.lifecycle.seal_writes();
                     let catalog = inner.catalog.close().await;
                     let gc = match &inner.gc {
                         Some(owner) => owner.close().await.map_err(gc_startup::error),
                         None => Ok(()),
                     };
+                    // Readers keep table state; they end before the tables close (R8a).
+                    inner.lifecycle.queries().drained().await;
                     let lifecycle = inner.lifecycle.close().await;
-                    inner.objects.close().await;
+                    inner.objects.write.close().await;
                     match (catalog, gc, lifecycle) {
                         (Ok(report), Ok(()), Ok(())) => Ok(report),
                         (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
@@ -341,10 +479,28 @@ impl<O: MetadataObjects> Database<O> {
                         "close owner ended unexpectedly: {error}"
                     )))
                 });
-                complete.send_replace(Some(result));
+                drained.send_replace(Some(result.clone()));
+                while *internal_closes.borrow_and_update() != 0 {
+                    if internal_closes.changed().await.is_err() {
+                        break;
+                    }
+                }
+                let completed = complete.clone();
+                if let Err(error) = runtimes.shutdown(move || {
+                    completed.send_replace(Some(result));
+                }) {
+                    complete
+                        .send_replace(Some(Err(CatalogError::RecoveryRequired(error.to_string()))));
+                }
             });
         }
-        let mut complete = self.inner.complete.subscribe();
+        // An owned worker cannot wait for its own runtime to join. External
+        // observers always wait for both drain and runtime shutdown.
+        let mut complete = if internal {
+            self.inner.drained.subscribe()
+        } else {
+            self.inner.complete.subscribe()
+        };
         loop {
             if let Some(result) = complete.borrow_and_update().clone() {
                 return result;

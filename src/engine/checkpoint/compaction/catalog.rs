@@ -5,14 +5,20 @@ use std::sync::Arc;
 use imbl::OrdMap;
 use tokio::time::{self, Instant};
 
-use crate::api::{EngineError, LogIdentity};
 use crate::checkpoint;
 use crate::common::config::CompactionConfig;
+use crate::common::identity::LogIdentity;
+use crate::domain::error::EngineError;
+use crate::format::page::FileKey;
 use crate::index::base::{DescriptorRequest, DescriptorSource, DirectorySnapshot};
-use crate::resources::{Claim, Lease, Ledger};
-use crate::storage::analytics::page::{FileKey, LeafValue};
-use crate::storage::analytics::tree::Mutation;
+use crate::resources::{Claim, Lease, Ledger, Retained};
 use crate::storage::analytics::{FileState, SelectionMode};
+
+/// One file insertion, replacement, or removal in a new metadata generation.
+pub(crate) struct FileChange {
+    pub key: FileKey,
+    pub value: Option<FileState>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Generation(pub u64);
@@ -33,19 +39,7 @@ impl Accounting {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct Entry {
-    pub key: FileKey,
-    pub state: FileState,
-    pub charge: u64,
-    _lease: Option<Arc<Lease>>,
-}
-impl PartialEq for Entry {
-    fn eq(&self, other: &Self) -> bool {
-        self.key == other.key && self.state == other.state
-    }
-}
-impl Eq for Entry {}
+pub(crate) use crate::domain::plan::Entry;
 impl Entry {
     pub fn new(
         state: FileState,
@@ -61,22 +55,21 @@ impl Entry {
             + min.len()
             + max.len()
             + data.file_id().len()) as u64;
-        for object in [data.data(), data.metadata(), data.integrity()] {
+        for object in [data.data(), data.metadata()] {
             charge += (object.key().len() + object.version().len() + 128) as u64;
         }
         let (table, history, file, _) = state.deleted().domain();
         charge += (table.len() + history.len() + file.len()) as u64;
-        if let SelectionMode::Paged(page) = state.deleted().mode() {
-            charge += (page.pack().object().key().len()
-                + page.pack().object().version().len()
-                + 512) as u64;
+        if let SelectionMode::Flat(object) = state.deleted().mode() {
+            charge += object.object_bytes() as u64 + 128;
         }
+
         let lease = accounting.map(|a| a.reserve(charge)).transpose()?;
         Ok(Arc::new(Self {
             key,
             state,
             charge,
-            _lease: lease,
+            _lease: lease.map(Retained::from_arc),
         }))
     }
 
@@ -154,7 +147,7 @@ impl Catalog {
     pub fn apply(
         &self,
         generation: Generation,
-        changes: &[Mutation],
+        changes: &[FileChange],
         limit: u64,
     ) -> Result<Self, EngineError> {
         if self.generation.0.checked_add(1) != Some(generation.0) {
@@ -163,14 +156,13 @@ impl Catalog {
         let mut next = self.clone();
         for change in changes {
             match &change.value {
-                Some(LeafValue::File(state)) => next.insert(state.clone(), limit)?,
+                Some(state) => next.insert(state.clone(), limit)?,
                 None => {
-                    let old = next.entries.remove(&change.key).ok_or_else(|| {
+                    let old = next.entries.remove(&change.key.encoded()).ok_or_else(|| {
                         checkpoint::corrupt("compaction catalog missing retirement")
                     })?;
                     next.bytes -= old.charge;
                 }
-                _ => return Err(checkpoint::corrupt("compaction catalog mutation kind")),
             }
         }
         next.generation = generation;
@@ -182,7 +174,7 @@ impl Catalog {
         snapshot: Arc<DirectorySnapshot>,
         config: &CompactionConfig,
         deadline: Instant,
-        lease: Arc<dyn Send + Sync>,
+        lease: Retained,
         accounting: Option<Arc<Accounting>>,
     ) -> Result<Self, EngineError> {
         let expired = || EngineError::MaintenanceDeadline {
@@ -231,11 +223,10 @@ impl Catalog {
                 catalog.insert(state, config.catalog_bytes)?;
             }
         }
-        let expected = match snapshot.files.as_ref().map(|root| root.summary()) {
-            Some(crate::storage::analytics::SubtreeSummary::Files { count, .. }) => *count,
-            None => 0,
-            _ => return Err(checkpoint::corrupt("compaction file directory summary")),
-        };
+        let expected = snapshot
+            .files
+            .as_ref()
+            .map_or(0, |files| files.directory.len() as u64);
         if catalog.entries.len() as u64 != expected {
             return Err(checkpoint::corrupt("compaction catalog EOF coverage"));
         }
@@ -247,6 +238,35 @@ impl Catalog {
 mod tests {
     use super::super::tests::{catalog, entry};
     use super::*;
+
+    #[test]
+    fn rejected_plan_retains_catalog_lease_until_last_error_is_released() {
+        use crate::domain::plan::PlanIdentity;
+
+        let ledger = Arc::new(Ledger::default());
+        let accounting = Accounting {
+            ledger: ledger.clone(),
+            limit: u64::MAX,
+        };
+        let file = entry("a", 1, 100, 100, 0, 1000);
+        let retained = Entry::new(file.state.clone(), Some(&accounting)).unwrap();
+        assert_eq!(retained.as_ref(), file.as_ref());
+        let charge = retained.charge;
+        let error = EngineError::CompactionNoBenefit {
+            plan: Arc::new(PlanIdentity {
+                inputs: vec![retained.key.clone()],
+                cuts: Vec::new(),
+                layout: vec![retained.clone()],
+            }),
+        };
+        let observer = error.clone();
+        drop(retained);
+        drop(error);
+        assert_eq!(ledger.used("compaction state"), charge);
+        drop(observer);
+        assert_eq!(ledger.used("compaction state"), 0);
+    }
+
     #[test]
     fn catalog_applies_changes_without_mutating_old_generation() {
         let first = entry("a", 1, 100, 100, 0, 1000);
@@ -255,20 +275,17 @@ mod tests {
         let replacement = entry("b", 200, 300, 100, 100, 1000);
         let added = entry("c", 400, 500, 100, 0, 1000);
         let changes = vec![
-            Mutation {
-                expected: Default::default(),
-                key: first.key.encoded(),
+            FileChange {
+                key: first.key.clone(),
                 value: None,
             },
-            Mutation {
-                expected: Default::default(),
-                key: replacement.key.encoded(),
-                value: Some(LeafValue::File(replacement.state.clone())),
+            FileChange {
+                key: replacement.key.clone(),
+                value: Some(replacement.state.clone()),
             },
-            Mutation {
-                expected: Default::default(),
-                key: added.key.encoded(),
-                value: Some(LeafValue::File(added.state.clone())),
+            FileChange {
+                key: added.key.clone(),
+                value: Some(added.state.clone()),
             },
         ];
         let new = old.apply(Generation(2), &changes, u64::MAX).unwrap();

@@ -9,7 +9,7 @@ here, and review.
 
 | Google rule | KivoDB practice | Reason class | Reason |
 |---|---|---|---|
-| Libraries prefer generics over `dyn Trait` | Function parameters use generics. A dependency that composition injects and that a struct stores uses `Arc<dyn Trait>`. | Scope of the Google rule | The Google rule addresses function parameters. Turning stored, injected dependencies into type parameters would spread them into every signature of `Table`, `WriteTable` and `Database`, which hurts readability. AGENTS.md requires that business logic not construct concrete backends, and tests replace these dependencies with fixtures. |
+| Libraries prefer generics over `dyn Trait` | Static dispatch is the default. `Arc<dyn Trait>` is used only at a demonstrated dynamic injection boundary, where a type parameter would spread into the signatures of a non-generic owner. | Scope of the Google rule | The Google rule addresses function parameters. AGENTS.md requires that business logic not construct concrete backends, and tests replace these dependencies with fixtures. |
 | Prefer small crates and a flat file layout | One crate with five top-level directories | Project structure contract; Chromium-only rule | AGENTS.md defines the source layout. |
 
 ## 2 Rules that do not apply

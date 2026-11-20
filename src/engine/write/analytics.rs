@@ -3,7 +3,12 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::common::config::MaintenanceLimits;
-use crate::storage::analytics::file_write::FileWriter;
+use crate::domain::error::EngineError;
+use crate::index::exact_source::ExactPkSource;
+use crate::index::pk_files::{Binding, PkFiles};
+use crate::resources::Retained;
+use crate::runtime::RuntimeObjects;
+use crate::storage::analytics::file_write::{FileWriter, Registry};
 
 impl WriteTable {
     /// Create a directory builder on the service ledger. Table Close drains it.
@@ -69,6 +74,23 @@ impl WriteTable {
         Ok(writer)
     }
 
+    /// Private protocol nodes borrow pre-reserved maintenance capacity, so a full
+    /// Q retained budget cannot prevent checkpoint completion.
+    pub(crate) fn reserve_checkpoint_nodes(
+        &self,
+        limits: &crate::common::config::AnalyticsFormatLimits,
+    ) -> Result<crate::storage::analytics::tree::NodeReservation, EngineError> {
+        let node_bytes = crate::common::config::index_node_charge(limits.directory_page.decoded)
+            .map_err(input::invalid)?;
+        Ok(
+            crate::storage::analytics::tree::NodeReservation::checkpoint(
+                self.identity().clone(),
+                node_bytes,
+                self.inner.service.checkpoint_workspace.clone(),
+            ),
+        )
+    }
+
     /// Reserve a local tree build's node capacity in this history's resource ledger.
     /// This does not accept a Put, allocate a revision or publish an index root.
     pub fn reserve_index_nodes(
@@ -114,13 +136,18 @@ impl WriteTable {
     /// Supply analytics checkpoint dependencies explicitly. This does not change
     /// a history's format or provide a production reader. The caller supplies
     /// readers that authenticate immutable captures, including newly built roots.
+    /// `ExactPkSource` accepts the exact version pinned in each directory capture;
+    /// its deletion reader must use that same capture.
+    /// Pages and `deletions` use the checkpoint client. `index_deletions` and
+    /// `primary` use the index client. `operations` uses the write client.
     pub fn bind_analytics_checkpoint<
         S: crate::storage::analytics::file_write::DataObjects + 'static,
     >(
         &self,
-        objects: Arc<S>,
+        objects: &RuntimeObjects<S>,
         pages: Arc<dyn crate::storage::analytics::tree::scheduler::PageSource>,
         deletions: Arc<dyn crate::index::base::DeletionSource>,
+        index_deletions: Arc<dyn crate::index::base::DeletionSource>,
         primary: Arc<dyn crate::index::base::PkSnapshot>,
         operations: Arc<dyn crate::index::base::OperationSource>,
     ) -> Result<(), EngineError> {
@@ -135,7 +162,11 @@ impl WriteTable {
                 operation: "analytics checkpoint on legacy history",
             });
         }
-        if !primary.available() || !deletions.available() || !operations.available() {
+        if !primary.available()
+            || !deletions.available()
+            || !index_deletions.available()
+            || !operations.available()
+        {
             return Err(EngineError::Unsupported {
                 operation: "analytics checkpoint readers",
             });
@@ -145,24 +176,40 @@ impl WriteTable {
             .checkpoint
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if state.analytics_backend.is_some() || state.phase != CheckpointPhase::Idle {
+        if state.analytics_backend.available() || !state.idle() {
             return Err(EngineError::Conflict {
                 reason: "checkpoint dependencies already bound or active".into(),
             });
         }
-        let reference = crate::storage::analytics::ReferenceBound::new(objects.version_bytes())
-            .map_err(input::invalid)?;
+        let reference =
+            crate::storage::analytics::ReferenceBound::new(objects.checkpoint.version_bytes())
+                .map_err(input::invalid)?;
         let limits =
             MaintenanceLimits::for_config(&self.inner.service.config).map_err(input::invalid)?;
         let compaction_writer = FileWriter::new(
-            objects.clone(),
+            objects.maintenance.clone(),
             self.inner.service.resources.clone(),
             limits.compaction_writer,
             PathBuf::from(&self.inner.service.config.checkpoint.directory).join("compaction-files"),
             self.identity().clone(),
         )?;
+        let pk_registry = Arc::new(Registry::default());
+        let pk_files = Arc::new(PkFiles {
+            objects: objects.index.clone(),
+            schema: self.inner.definition.clone(),
+            deletions: index_deletions.clone(),
+            ledger: self.inner.service.resources.clone(),
+            limits: self.inner.service.config.analytics_write.clone(),
+            work: self.inner.service.exact_work.clone(),
+            registry: pk_registry.clone(),
+        });
+        let primary = Arc::new(Binding {
+            initial: primary,
+            exact: ExactPkSource::new(index_deletions, self.inner.service.exact_work.clone())
+                .with_uncovered(pk_files),
+        });
         let writer = crate::storage::analytics::file_write::FileWriter::new(
-            objects,
+            objects.checkpoint.clone(),
             self.inner.service.resources.clone(),
             self.inner.service.config.analytics_write.clone(),
             std::path::PathBuf::from(&self.inner.service.config.checkpoint.directory)
@@ -177,13 +224,14 @@ impl WriteTable {
             reference,
         )?;
         self.inner
-            .file_writers
+            .checkpoint_writers
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .map_err(|_| super::failed())?
             .extend([
                 writer.registry(),
                 compaction_writer.registry(),
                 scheduler.registry(),
+                pk_registry,
             ]);
         *self
             .inner
@@ -195,13 +243,22 @@ impl WriteTable {
             .operation_source
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(operations);
-        state.analytics_backend = Some(Arc::new(crate::checkpoint::analytics::Builder {
+        self.inner.service.exact_maintenance.register(&self.inner)?;
+        state.analytics_backend = Arc::new(crate::write::checkpoint_build::Builder {
             table: Arc::downgrade(&self.inner),
             writer,
+            compaction_publication_writer: compaction_writer
+                .with_objects(objects.checkpoint.clone()),
             compaction_writer,
             scheduler,
             deletions,
-        }));
+            exact_resources: self.inner.service.exact_resources.clone(),
+            exact_work: self.inner.service.exact_work.clone(),
+            exact_directory: crate::directory::bbtree::local::directory(
+                std::path::Path::new(&self.inner.service.config.checkpoint.directory),
+                self.identity(),
+            ),
+        });
         Ok(())
     }
 }
@@ -220,16 +277,12 @@ impl WriteTable {
                 .checkpoint
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if self.inner.history_format.is_none() || state.analytics_backend.is_none() {
+            if self.inner.history_format.is_none() || !state.analytics_backend.available() {
                 return Err(EngineError::Unsupported {
                     operation: "analytics compaction writer",
                 });
             }
-            if state.phase != CheckpointPhase::Idle
-                || state.active
-                || state.cleaning
-                || state.pending.is_some()
-            {
+            if !state.idle() || state.pending.is_some() {
                 return Err(EngineError::Conflict {
                     reason: "compaction dependencies active".into(),
                 });
@@ -245,7 +298,7 @@ impl WriteTable {
         check_available(&self.inner, &gate)?;
         let work = super::compaction::work(&self.inner)?;
         let mut state = work.lock().map_err(|_| super::failed())?;
-        if state.phase != CheckpointPhase::Idle || state.active || state.bundle.is_some() {
+        if state.busy() {
             return Err(EngineError::Conflict {
                 reason: "compaction dependencies active".into(),
             });
@@ -260,39 +313,27 @@ impl WriteTable {
 }
 
 impl WriteTable {
-    pub(crate) fn reserve_compaction_workspace(&self) -> Result<Arc<dyn Send + Sync>, EngineError> {
+    pub(crate) fn reserve_compaction_workspace(&self) -> Result<Retained, EngineError> {
         let config = &self.inner.service.config.compaction;
         if !config.enabled {
             // Runtime activation has no startup pool. Charge the workspace to
             // the same remaining maintenance budget as catalog and retry state.
             return super::compaction::accounting(&self.inner)?
                 .reserve(config.memory_bytes)
-                .map(|lease| lease as Arc<dyn Send + Sync>);
+                .map(Retained::from_arc);
         }
         self.inner
             .service
             .compaction_workspace
             .try_borrow(config.memory_bytes)
-            .map(|loan| Arc::new(loan) as Arc<dyn Send + Sync>)
+            .map(Retained::new)
     }
 }
 
 impl WriteTable {
-    /// Admit a fresh producer only while this table can accept work. The build
-    /// owner retains the capability through uploads and publication resolution.
-    pub(crate) fn new_output(&self) -> Result<Arc<crate::gc::Output>, EngineError> {
-        let output = self.inner.service.protection.output()?;
-        {
-            let gate = self
-                .inner
-                .gate
-                .lock()
-                .map_err(|_| EngineError::ComponentFailed {
-                    component: "table output admission",
-                    reason: "poisoned table gate".into(),
-                })?;
-            check_available(&self.inner, &gate)?;
-        }
-        Ok(output)
+    /// The checkpoint scheduler has accepted this work. Close drains that owner;
+    /// it must not revoke its ability to protect newly constructed artifacts.
+    pub(crate) fn new_output(&self) -> Result<Arc<crate::protection::Output>, EngineError> {
+        self.inner.service.protection.output()
     }
 }

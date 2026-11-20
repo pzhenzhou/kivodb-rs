@@ -18,7 +18,10 @@ path = "test/bench/wal_prepare.rs"
 harness = false
 
 [dependencies]
-object_store_client = { package = "object_store", version = "=0.13.1", default-features = false, features = ["aws", "tls-webpki-roots"] }
+foyer = { version = "=0.22.6" }
+bbtree = { git = "https://github.com/XiangpengHao/bbtree", rev = "1c72bd27994ed0a38694b029618e80115e22644f", default-features = false, features = ["file"] }
+memmap2 = { version = "=0.9.12", default-features = false }
+object_store_client = { package = "object_store", version = "=0.13.2", default-features = false, features = ["aws", "tls-webpki-roots"] }
 bytes = "1"
 log = { version = "=0.4.34", features = ["kv"] }
 getrandom = "=0.4.3"
@@ -38,9 +41,9 @@ config = { version = "0.15", default-features = false, features = ["toml"] }
 humantime-serde = "1"
 governor = { version = "=0.10.4", default-features = false, features = ["std"] }
 imbl = { version = "=7.0.0", default-features = false }
-roaring = { version = "=0.11.5", default-features = false, features = ["std"] }
 fastbloom = { version = "=0.17.0", default-features = false, features = ["std"] }
 parquet-variant = { version = "=59.3.0", default-features = false }
+parquet-variant-compute = { version = "=59.3.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 quick-xml = { version = "=0.38.4", features = ["serialize"] }
 serde_json = { version = "1", features = ["unbounded_depth"] }
@@ -48,7 +51,9 @@ sha2 = { version = "=0.10.9", default-features = false }
 thiserror = "2"
 tokio = { version = "=1.53.2", default-features = false, features = ["rt-multi-thread", "sync", "time", "net", "macros"] }
 url = "2"
-vortex = { version = "=0.88.0", default-features = false, features = ["files", "parquet-variant", "tokio"] }
+vortex = { version = "=0.90.0", default-features = false, features = ["files", "parquet-variant", "tokio"] }
+datafusion = { version = "=55.2.0", default-features = false, features = ["sql"] }
+vortex-datafusion = { version = "=0.90.0", default-features = false }
 
 [build-dependencies]
 protobuf-codegen-pure = "=2.28.0"

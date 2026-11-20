@@ -11,10 +11,12 @@ use super::analytics_checkpoint_tests::{
     FilesStreamFixture, Reader, compaction_flush_values, compaction_potential, fixture_files, setup,
 };
 use super::publication_tests::Memory;
-use crate::api::{EngineError, ServiceLifecycle};
+use crate::api::ServiceLifecycle;
 use crate::checkpoint::compaction::sim::{self, FileShape, Mirror, RealFile, SplitPlan};
 use crate::checkpoint::compaction::{CompactionRequest, Cursor, Readers};
+use crate::domain::error::EngineError;
 use crate::index::base::{DescriptorRequest, DescriptorSource, DescriptorStream};
+use crate::resources::Retained;
 
 /// Reads the file directory of each requested snapshot, so that repeated
 /// compaction checks see the current files.
@@ -84,7 +86,7 @@ async fn live_keys(table: &WriteTable, reader: &Reader<Memory>) -> Vec<u64> {
                 schema: view.schema().clone(),
                 output_bytes: 4 << 20,
                 deadline: Instant::now() + Duration::from_secs(30),
-                lease: Arc::new(()),
+                lease: Retained::new(()),
             },
         )
         .await
@@ -138,7 +140,6 @@ async fn analytics_compaction_layout_model_matches_write_path() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = super::publication_tests::configured(&directory);
         config.checkpoint.rows_per_file = 64;
-        // Keep rows_per_file * max_files >= max_rows.
         config.checkpoint.max_files = 1024;
         config.compaction.enabled = true;
         config.compaction.target_rows = 128;

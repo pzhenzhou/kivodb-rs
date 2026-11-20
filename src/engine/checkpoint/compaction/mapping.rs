@@ -3,8 +3,8 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::PathBuf;
 
-use crate::api::EngineError;
 use crate::checkpoint;
+use crate::domain::error::EngineError;
 use crate::storage::analytics::FileState;
 
 const RECORD_BYTES: u64 = 24;

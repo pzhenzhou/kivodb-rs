@@ -1,10 +1,10 @@
 //! Logical durable-record accounting. Physical IPC envelopes have format caps.
-use crate::api::EngineError;
-use crate::checkpoint;
+use crate::domain::error::EngineError;
+use crate::domain::failure;
+use crate::format::page::LeafValue;
+use crate::format::page::gc_graph::GraphValue;
+use crate::format::page::gc_work::WorkSource;
 use crate::object_store::ObjectIdentity;
-use crate::storage::analytics::page::LeafValue;
-use crate::storage::analytics::page::gc_graph::GraphValue;
-use crate::storage::analytics::page::gc_work::WorkSource;
 use crate::storage::analytics::tree::{Expectation, Mutation};
 
 fn identity(object: &ObjectIdentity) -> u64 {
@@ -55,7 +55,7 @@ pub(super) fn bytes(key: &[u8], value: &LeafValue) -> Result<u64, EngineError> {
                 .as_ref()
                 .map_or(0, |key| key.as_str().len() as u64)
         }
-        _ => return Err(checkpoint::corrupt("non-GC durable record")),
+        _ => return Err(failure::corrupt("non-GC durable record")),
     };
     Ok(key.len() as u64 + value + 16)
 }
@@ -66,7 +66,7 @@ pub(super) fn apply(mut used: u64, changes: &[&[Mutation]]) -> Result<u64, Engin
             Expectation::Absent => 0,
             Expectation::Value(value) => bytes(&change.key, value)?,
             Expectation::Unchecked => {
-                return Err(checkpoint::corrupt("unchecked GC accounting mutation"));
+                return Err(failure::corrupt("unchecked GC accounting mutation"));
             }
         };
         let added = change
@@ -76,7 +76,7 @@ pub(super) fn apply(mut used: u64, changes: &[&[Mutation]]) -> Result<u64, Engin
         used = used
             .checked_sub(previous)
             .and_then(|used| used.checked_add(added))
-            .ok_or_else(|| checkpoint::corrupt("GC durable accounting overflow"))?;
+            .ok_or_else(|| failure::corrupt("GC durable accounting overflow"))?;
     }
     Ok(used)
 }

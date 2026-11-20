@@ -1,9 +1,15 @@
+use super::analytics_checkpoint_tests::database::Database;
 use super::maintenance_tests::{checkpoint, create};
 use super::publication_tests::{Memory, configured};
 use super::tests::{batch, until};
 use super::*;
+use crate::api::{
+    CheckpointTracker, OperationState, OperationTracker, Put, QueryableTracker, ServiceLifecycle,
+    Writer,
+};
 use crate::catalog::{CatalogError, DropOptions};
-use crate::database::Database;
+use crate::domain::error::EngineError;
+use crate::wal::RevisionToken;
 fn drop_options(id: &str) -> DropOptions {
     DropOptions {
         operation_id: id.into(),
@@ -27,14 +33,8 @@ async fn durable_drop_detaches_name_before_accepted_work_and_retires_after_reade
     checkpoint(&t).await;
     let view = t.read_view().unwrap();
     let consumer = t.retain_wal(first.revision()).unwrap();
-    let original_base = view.resident_base().unwrap().clone();
-    let escaped = original_base
-        .data
-        .values()
-        .next()
-        .unwrap()
-        .column(0)
-        .slice(0, 1);
+    let original_base = view.directories().unwrap().exact.as_ref().unwrap().clone();
+    let escaped = original_base.clone();
     *t.inner.hooks.prepare.lock().unwrap() = (true, false, false);
     let accepted = t.submit_put(batch(vec![-1])).unwrap();
     until(|| t.inner.hooks.prepare.lock().unwrap().1).await;
@@ -86,7 +86,7 @@ async fn durable_drop_detaches_name_before_accepted_work_and_retires_after_reade
             .unwrap()
             .retired
     );
-    assert_eq!(view.resident_base().unwrap().primary.len(), 1);
+    assert_eq!(super::tests::base_values(&view).len(), 1);
     drop(view);
     assert!(!t.retirement_ready());
     drop(consumer);
@@ -102,25 +102,10 @@ async fn durable_drop_detaches_name_before_accepted_work_and_retires_after_reade
             .retired
     })
     .await;
-    assert_eq!(original_base.primary.len(), 1);
+    assert_eq!(original_base.scan_prefix(&[], 1 << 20).count(), 1);
     drop(original_base);
-    assert!(
-        t.inner.service.resident_space.available_permits() < c.checkpoint.resident_bytes as usize
-    );
-    assert_eq!(escaped.len(), 1);
-    assert_eq!(
-        escaped
-            .as_any()
-            .downcast_ref::<arrow_array::Int64Array>()
-            .unwrap()
-            .value(0),
-        1
-    );
+    assert_eq!(escaped.scan_prefix(&[], 1 << 20).count(), 1);
     drop(escaped);
-    until(|| {
-        t.inner.service.resident_space.available_permits() == c.checkpoint.resident_bytes as usize
-    })
-    .await;
     let survived = other.put(batch(vec![7])).await.unwrap();
     db.close().await.unwrap();
     let db = Database::open(objects, c, "db".into()).await.unwrap();
@@ -245,7 +230,7 @@ async fn backlog_hysteresis_preserves_results_and_rechecks_recovered_tail() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn backlog_headroom_retained_view_and_result_capacity_have_distinct_limits() {
+async fn backlog_resumes_after_retained_view_release_past_legacy_result_limit() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = configured(&dir);
     c.backlog.enabled = true;
@@ -267,15 +252,10 @@ async fn backlog_headroom_retained_view_and_result_capacity_have_distinct_limits
     ));
     drop(view);
     until(|| t.maintenance_sample().retained_view_bytes == 0).await;
-    let second = t.put(batch(vec![1])).await.unwrap();
+    t.put(batch(vec![1])).await.unwrap();
     checkpoint(&t).await;
-    assert!(matches!(
-        t.submit_put(batch(vec![3])),
-        Err(EngineError::Backlog {
-            reason: "complete result history capacity"
-        })
-    ));
-    assert_eq!(t.progress().unwrap().ingested(), second.revision());
+    let third = t.put(batch(vec![3])).await.unwrap();
+    assert_eq!(third.original.revision, 3);
     assert!(
         matches!(t.resolve_operation(first.operation).await.unwrap().state, OperationState::Committed(r) if r.result.original.affected_rows == 2)
     );
@@ -488,7 +468,7 @@ async fn profile_integrated_delivery() {
                 matches!(t.resolve_operation(r.operation).await.unwrap().state,OperationState::Committed(saved) if saved.result.original==r.original)
             );
         }
-        assert_eq!(retained.resident_base().unwrap().primary.len(), base_rows);
+        assert_eq!(super::tests::base_values(&retained).len(), base_rows);
         db.close().await.unwrap();
     }
 }
@@ -523,7 +503,7 @@ async fn definite_drop_rejection_reopens_only_a_live_handle() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn near_capacity_base_preserves_committed_result_when_rewrite_cannot_finish() {
+async fn incremental_checkpoint_does_not_rewrite_full_base_at_row_limit() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = configured(&dir);
     c.checkpoint.max_rows = 256;
@@ -538,19 +518,16 @@ async fn near_capacity_base_preserves_committed_result_when_rewrite_cannot_finis
     let old = t.read_view().unwrap();
     let last = t.put(batch(vec![256])).await.unwrap();
     t.await_queryable(last.revision()).await.unwrap();
-    let result = t.request_checkpoint().unwrap().wait().await;
-    assert!(matches!(
-        result,
-        Err(EngineError::CheckpointCapacity { .. })
-    ));
-    assert_eq!(t.progress().unwrap().checkpoint(), first.revision());
-    assert_eq!(t.progress().unwrap().ingested(), last.revision());
-    assert!(t.submit_put(batch(vec![257])).is_err());
-    assert_eq!(old.resident_base().unwrap().primary.len(), 256);
-    assert!(matches!(
-        db.close().await,
-        Err(CatalogError::RecoveryRequired(_))
-    ));
+    t.request_checkpoint().unwrap().wait().await.unwrap();
+    t.publish_checkpoint().unwrap().wait().await.unwrap();
+    assert_eq!(t.progress().unwrap().checkpoint(), last.revision());
+    assert_eq!(old.checkpoint(), first.original.revision);
+    assert_eq!(super::tests::base_values(&old).len(), 256);
+    assert_eq!(
+        super::tests::base_values(&t.read_view().unwrap()).len(),
+        257
+    );
+    db.close().await.unwrap();
     let db = Database::open(objects, c, "db".into()).await.unwrap();
     let t = db.writer(t.identity()).unwrap();
     assert!(
@@ -564,11 +541,10 @@ async fn backlog_reserves_pending_completion_before_assigning_another_id() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = configured(&dir);
     c.backlog.enabled = true;
-    c.backlog.pending_bytes = input::shape(&batch(vec![-1]).records).unwrap().reservation(
-        true,
-        1,
-        c.wal.max_record_bytes,
-    );
+    let records = batch(vec![-1]).records;
+    c.backlog.pending_bytes = input::shape(&records, input::input_bytes(&records))
+        .unwrap()
+        .reservation(true, 1, c.wal.max_record_bytes);
     let db = Database::initialize(Arc::new(Memory::default()), c, "db".into())
         .await
         .unwrap();
@@ -689,7 +665,6 @@ async fn profile_automatic_backlog_delivery() {
     c.backlog.enabled = true;
     c.backlog.high_bytes = 64 << 10;
     c.backlog.low_bytes = 16 << 10;
-    c.checkpoint.max_result_records = 300;
     c.checkpoint.memory_bytes = 64 << 20;
     c.checkpoint.resident_bytes = 320 << 20;
     c.write.maintenance_bytes = 512 << 20;
@@ -768,7 +743,7 @@ async fn profile_automatic_backlog_delivery() {
             matches!(t.resolve_operation(r.operation).await.unwrap().state,OperationState::Committed(saved) if saved.result.original==r.original)
         );
     }
-    assert_eq!(held.resident_base().unwrap().primary.len(), 64);
+    assert_eq!(super::tests::base_values(&held).len(), 64);
     db.close().await.unwrap();
 }
 
@@ -879,62 +854,6 @@ async fn blocked_reclaim_keeps_other_observations_fresh_and_close_drains() {
     fault.release();
     assert!(closing.await.unwrap().unwrap().failures.is_empty());
     db.close().await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn resident_base_admission_preserves_handoff_and_recovery_capacity() {
-    for count in [3, 4] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut c = configured(&dir);
-        c.checkpoint.resident_bytes = (count + 1) * c.checkpoint.memory_bytes;
-        let memory = Arc::new(Memory::default());
-        let db = Database::initialize(memory.clone(), c.clone(), "bases".into())
-            .await
-            .unwrap();
-        let mut tables = Vec::new();
-        for n in 0..count {
-            let t = create(&db, &format!("t{n}")).await;
-            t.put(batch(vec![1])).await.unwrap();
-            checkpoint(&t).await;
-            tables.push(t);
-        }
-        for t in &tables {
-            t.put(batch(vec![2])).await.unwrap();
-            checkpoint(t).await;
-        }
-        let extra = create(&db, "extra").await;
-        let put = extra.put(batch(vec![1])).await.unwrap();
-        extra.await_queryable(put.revision()).await.unwrap();
-        extra.request_checkpoint().unwrap().wait().await.unwrap();
-        let objects = memory.objects.lock().unwrap().len();
-        assert!(matches!(
-            extra.publish_checkpoint().unwrap().wait().await,
-            Err(EngineError::ReservationRejected(e)) if e.dimension == "resident histories"
-        ));
-        assert_eq!(memory.objects.lock().unwrap().len(), objects);
-        extra.discard_local_checkpoint().await.unwrap();
-        // The explicit failed attempt remains in the close report.
-        let _ = db.close().await;
-        drop(tables);
-        drop(extra);
-        drop(db);
-        let reopened = Database::open(memory.clone(), c.clone(), "bases".into())
-            .await
-            .unwrap();
-        reopened.close().await.unwrap();
-        drop(reopened);
-        if count == 4 {
-            c.checkpoint.resident_bytes = 64 << 20;
-            assert!(
-                Database::open(memory.clone(), c.clone(), "bases".into())
-                    .await
-                    .is_err()
-            );
-            c.checkpoint.resident_bytes = 80 << 20;
-            let recovered = Database::open(memory, c, "bases".into()).await.unwrap();
-            recovered.close().await.unwrap();
-        }
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

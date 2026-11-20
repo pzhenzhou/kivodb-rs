@@ -1,0 +1,392 @@
+use std::fs;
+use std::fs::OpenOptions;
+
+use arrow_array::{ArrayRef, BinaryArray, Int64Array, RecordBatch};
+
+use super::{tests, *};
+use crate::object_store::{Object, ObjectBytes, WriteCondition};
+use crate::storage::data_write::DataInput;
+struct Unavailable;
+impl MetadataObjects for Unavailable {
+    async fn read(&self, _: ReadTarget, _: usize) -> Result<Object, ObjectError> {
+        Err(ObjectError::Unsupported("test adapter".into()))
+    }
+
+    async fn put(
+        &self,
+        _: ObjectKey,
+        _: ObjectBytes,
+        _: WriteCondition,
+    ) -> Result<ObjectIdentity, ObjectError> {
+        Err(ObjectError::Unsupported("test adapter".into()))
+    }
+
+    async fn close(&self) {}
+}
+impl DataObjects for Unavailable {
+    async fn put_data(
+        &self,
+        _: ObjectKey,
+        _: VerifiedBytes,
+    ) -> Result<ObjectIdentity, ObjectError> {
+        Err(ObjectError::Unsupported("test adapter".into()))
+    }
+
+    async fn verify_data(
+        &self,
+        _: ObjectKey,
+        _: u64,
+        _: [u8; 32],
+    ) -> Result<ObjectIdentity, ObjectError> {
+        Err(ObjectError::Unsupported("test adapter".into()))
+    }
+}
+fn batch(rows: usize, size: usize) -> RecordBatch {
+    let values = vec![vec![7_u8; size]; rows];
+    let array = BinaryArray::from_iter_values(values.iter().map(Vec::as_slice));
+    RecordBatch::try_from_iter([("value", Arc::new(array) as arrow_array::ArrayRef)]).unwrap()
+}
+fn writer(
+    directory: PathBuf,
+    config: FileWriteConfig,
+    ledger: Arc<Ledger>,
+) -> Arc<FileWriter<Unavailable>> {
+    FileWriter::new(
+        Arc::new(Unavailable),
+        ledger,
+        config,
+        directory,
+        LogIdentity {
+            table_id: "t".into(),
+            history_epoch: "h".into(),
+        },
+    )
+    .unwrap()
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retained_outputs_charge_actual_bytes_and_allow_next_encoding() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(Ledger::default());
+    let writer = writer(
+        dir.path().join("files"),
+        FileWriteConfig::default(),
+        ledger.clone(),
+    );
+    let first = writer.encode(batch(1, 64)).unwrap().wait().await.unwrap();
+    let first_bytes = first.iter().map(|f| f.length()).sum::<u64>();
+    assert_eq!(ledger.used("file temporary"), first_bytes);
+    let second = writer.encode(batch(1, 64)).unwrap().wait().await.unwrap();
+    let second_bytes = second.iter().map(|f| f.length()).sum::<u64>();
+    let EncodedArtifact { file: metadata, .. } = writer
+        .encode_artifact(4096, 4096, || {
+            Ok(ArtifactBytes {
+                bytes: vec![1; 128],
+                metadata: (),
+            })
+        })
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(
+        ledger.used("file temporary"),
+        first_bytes + second_bytes + 128
+    );
+    let retained = first[0].clone();
+    drop(first);
+    assert_eq!(
+        ledger.used("file temporary"),
+        first_bytes + second_bytes + 128
+    );
+    drop((retained, second, metadata));
+    assert_eq!(ledger.used("file temporary"), 0);
+    writer.close().await.unwrap();
+}
+
+/// One row in 1,000 columns. Each column has its own segments, so the file is
+/// larger than the canonical input plus the per-file metadata allowance.
+fn wide_row() -> RecordBatch {
+    RecordBatch::try_from_iter((0..1000).map(|c| {
+        (
+            format!("c{c}"),
+            Arc::new(Int64Array::from(vec![c])) as ArrayRef,
+        )
+    }))
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_sink_claims_bytes_beyond_admission_and_rejects_without_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(Ledger::default());
+    let c = FileWriteConfig {
+        target_bytes: 1 << 20,
+        file_bytes: 1 << 20,
+        temporary_bytes: 1 << 20,
+        max_files: 1,
+        ..Default::default()
+    };
+    let admitted =
+        DataInput::inspect(&wide_row()).unwrap().canonical_bytes() + encode::FILE_METADATA_BYTES;
+    let writer = writer(dir.path().join("files"), c, ledger.clone());
+    let first = writer.encode(wide_row()).unwrap().wait().await.unwrap();
+    let length = first[0].length();
+    assert!(length > admitted, "{length} <= {admitted}");
+    assert_eq!(ledger.used("file temporary"), length);
+
+    // The retained file leaves room for the admission claim but not for the
+    // whole second file.
+    assert!(admitted <= (1 << 20) - length && 2 * length > 1 << 20);
+    assert!(matches!(
+        writer.encode(wide_row()).unwrap().wait().await,
+        Err(EngineError::ResourceExhausted {
+            resource: "analytics temporary files"
+        })
+    ));
+    assert_eq!(ledger.used("file temporary"), length);
+    assert_eq!(fs::read_dir(dir.path().join("files")).unwrap().count(), 1);
+    drop(first);
+    assert_eq!(ledger.used("file temporary"), 0);
+    writer.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_local_cleanup_retains_quota_until_retry_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(Ledger::default());
+    let owner = writer(
+        dir.path().join("files"),
+        FileWriteConfig::default(),
+        ledger.clone(),
+    );
+    let mut files = owner.encode(batch(1, 64)).unwrap().wait().await.unwrap();
+    let file = files.pop().unwrap();
+    let path = file.path().to_owned();
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    drop(file);
+    assert!(!owner.registry.releasable());
+    assert!(matches!(owner.close().await, Err(EngineError::LocalIo(_))));
+    assert!(ledger.used("file temporary") > 0);
+    fs::remove_dir(path).unwrap();
+    owner.close().await.unwrap();
+    assert!(owner.registry.releasable());
+    assert_eq!(ledger.used("file temporary"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bounded_split_releases_scratch_but_retains_files_and_rejects_single_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(Ledger::default());
+    let c = FileWriteConfig {
+        target_bytes: 200 << 10,
+        file_bytes: 256 << 10,
+        temporary_bytes: 4 << 20,
+        ..Default::default()
+    };
+    let writer = writer(dir.path().join("files"), c, ledger.clone());
+    let files = writer
+        .encode(batch(16, 64 << 10))
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(files.len() > 1);
+    assert_eq!(files.iter().map(|f| f.rows()).sum::<u64>(), 16);
+    assert!(
+        files
+            .iter()
+            .all(|f| f.length() <= 256 << 10 && f.path().exists())
+    );
+    assert_eq!(ledger.used("file scratch"), 0);
+    assert!(ledger.used("file temporary") > 0);
+    let paths = files
+        .iter()
+        .map(|f| f.path().to_owned())
+        .collect::<Vec<_>>();
+    drop(files);
+    assert!(paths.iter().all(|p| !p.exists()));
+    assert_eq!(ledger.used("file temporary"), 0);
+    assert!(matches!(
+        writer.encode(batch(1, 512 << 10)).unwrap().wait().await,
+        Err(EngineError::ResourceExhausted {
+            resource: "single analytics row"
+        })
+    ));
+    writer.close().await.unwrap();
+    assert_eq!(ledger.used("file temporary"), 0);
+    assert!(matches!(
+        writer.encode(batch(1, 8)),
+        Err(EngineError::Closed)
+    ));
+
+    // Incompressible rows pass the canonical check at full size, but the file
+    // adds segment structure, so the sink overflows and the rows are halved.
+    let input = noise_batch(4, 64 << 10);
+    let canonical = DataInput::inspect(&input).unwrap().canonical_bytes();
+    let c = FileWriteConfig {
+        target_bytes: canonical,
+        file_bytes: canonical,
+        ..Default::default()
+    };
+    let directory = dir.path().join("overflow");
+    let writer = tests::writer(directory.clone(), c, ledger.clone());
+    let files = writer.encode(input).unwrap().wait().await.unwrap();
+    assert_eq!(files.iter().map(|f| f.rows()).collect::<Vec<_>>(), [2, 2]);
+    assert!(files.iter().all(|f| f.length() <= canonical));
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+    assert_eq!(
+        ledger.used("file temporary"),
+        files.iter().map(|f| f.length()).sum::<u64>()
+    );
+    drop(files);
+    assert_eq!(ledger.used("file temporary"), 0);
+    writer.close().await.unwrap();
+}
+
+/// Rows of pseudo-random bytes that BtrBlocks cannot compress.
+fn noise_batch(rows: usize, size: usize) -> RecordBatch {
+    let mut state = 0_u64;
+    let values = (0..rows)
+        .map(|_| {
+            (0..size / 8)
+                .flat_map(|_| {
+                    state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                    let mut z = state;
+                    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                    (z ^ (z >> 31)).to_le_bytes()
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let array = BinaryArray::from_iter_values(values.iter().map(Vec::as_slice));
+    RecordBatch::try_from_iter([("value", Arc::new(array) as ArrayRef)]).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancellation_drains_encoding_and_source_mutation_is_detected_before_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(Ledger::default());
+    let writer = writer(
+        dir.path().join("files"),
+        FileWriteConfig::default(),
+        ledger.clone(),
+    );
+    let ticket = writer.encode(batch(64, 64 << 10)).unwrap();
+    drop(ticket);
+    writer.close().await.unwrap();
+    assert_eq!(ledger.used("file encoding jobs"), 0);
+    assert_eq!(ledger.used("file temporary"), 0);
+    assert_eq!(fs::read_dir(dir.path().join("files")).unwrap().count(), 0);
+    let writer = tests::writer(
+        dir.path().join("more"),
+        FileWriteConfig::default(),
+        ledger.clone(),
+    );
+    let mut files = writer.encode(batch(1, 64)).unwrap().wait().await.unwrap();
+    let file = files.pop().unwrap();
+    let mut source = OpenOptions::new().write(true).open(file.path()).unwrap();
+    source.write_all(b"mutated").unwrap();
+    drop(source);
+    assert!(matches!(
+        writer
+            .upload(
+                file.clone(),
+                ObjectKey::new("rust-analytics-1/data").unwrap()
+            )
+            .unwrap()
+            .wait()
+            .await,
+        Err(EngineError::Corruption { .. })
+    ));
+    assert!(file.path().exists());
+    assert_eq!(ledger.used("file upload"), 0);
+    drop(file);
+    writer.close().await.unwrap();
+    assert_eq!(ledger.used("file temporary"), 0);
+}
+
+#[tokio::test]
+async fn transport_handoff_preserves_upload_budget_and_close_owner() {
+    use futures_util::poll;
+
+    let dir = tempfile::tempdir().unwrap();
+    let original = writer(
+        dir.path().into(),
+        FileWriteConfig::default(),
+        Arc::new(Ledger::default()),
+    );
+    let publication = original.with_objects(Arc::new(Unavailable));
+    original
+        .limit_upload_work(Arc::new(WorkLimit::new("handoff upload", 10)))
+        .unwrap();
+    original.charge_upload(6).unwrap();
+    publication.charge_upload(4).unwrap();
+    assert!(
+        publication.charge_upload(1).is_err(),
+        "handoff must not reset the upload allowance"
+    );
+    let accepted = original.registry.enter().unwrap();
+    let mut close = Box::pin(publication.close());
+    assert!(poll!(&mut close).is_pending());
+    assert!(
+        original.registry.enter().is_err(),
+        "Close must seal both transports"
+    );
+    drop(accepted);
+    close.await.unwrap();
+    original.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn split_output_selects_paths_from_its_own_final_range() {
+    use arrow_array::{Array, StructArray, UInt64Array};
+    use arrow_schema::{DataType, Field};
+    let dir = tempfile::tempdir().unwrap();
+    let groups: Vec<_> = ["first", "other"]
+        .into_iter()
+        .map(|name| {
+            let column = Arc::new(Int64Array::from(vec![1i64; 32])) as ArrayRef;
+            let object = Arc::new(StructArray::from(vec![(
+                Arc::new(Field::new(name, DataType::Int64, false)),
+                column,
+            )])) as ArrayRef;
+            let (field, column) = crate::storage::convert_dynamic(
+                &Field::new("f_2", object.data_type().clone(), true),
+                &object,
+                &Default::default(),
+            )
+            .unwrap();
+            RecordBatch::try_new(
+                Arc::new(arrow_schema::Schema::new(vec![field])),
+                vec![column],
+            )
+            .unwrap()
+        })
+        .collect();
+    let batch = arrow_select::concat::concat_batches(&groups[0].schema(), &groups).unwrap();
+    let half = arrow_select::take::take_record_batch(&batch, &UInt64Array::from_iter_values(0..32))
+        .unwrap();
+    let config = FileWriteConfig {
+        target_bytes: DataInput::inspect(&half).unwrap().canonical_bytes(),
+        shred_max_fields: 1,
+        shred_min_percent: 100,
+        ..Default::default()
+    };
+    let writer = writer(dir.path().into(), config, Arc::default());
+    let files = writer.encode(batch).unwrap().wait().await.unwrap();
+    assert_eq!(files.iter().map(|f| f.rows()).collect::<Vec<_>>(), [32, 32]);
+    for (file, name) in files.iter().zip(["first", "other"]) {
+        let DataType::Struct(root) = file.dynamic_layout.as_ref().unwrap() else {
+            panic!("shredded root")
+        };
+        let DataType::Struct(children) = root.find("typed_value").unwrap().1.data_type() else {
+            panic!("typed object")
+        };
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].name(), name);
+    }
+    drop(files);
+    writer.close().await.unwrap();
+}

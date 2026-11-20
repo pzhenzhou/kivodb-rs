@@ -1,10 +1,19 @@
+use super::analytics_checkpoint_tests::database::Database;
 use super::publication_tests::{Memory, bind, configured};
 use super::tests::{batch, close, fixture, until};
 use super::*;
+use crate::api::{
+    CheckpointPhase, CheckpointTracker, OperationState, OperationTracker, QueryableTracker, Writer,
+};
 use crate::catalog::{CreateOptions, TableSpec};
-use crate::database::Database;
+use crate::common::identity::OperationId;
+use crate::domain::error::EngineError;
+use crate::wal::{RevisionToken, WalStore};
 
-pub(super) async fn create(db: &Database<Memory>, name: &str) -> WriteTable {
+pub(super) async fn create<S: crate::storage::analytics::file_write::DataObjects + 'static>(
+    db: &Database<S>,
+    name: &str,
+) -> WriteTable {
     let spec: TableSpec = serde_json::from_value(serde_json::json!({"name":name,"columns":{"id":{"type":"int64"}},"keys":{"pk":["id"]},"primary_key":"pk","value":{"nullable":true}})).unwrap();
     let r = db
         .catalog()
@@ -71,28 +80,14 @@ async fn compacted_base_tail_results_and_next_rewrite_survive_restart() {
         matches!(resolution.state, OperationState::Committed(r) if r.result.original == first.original)
     );
     t.await_queryable(second.revision()).await.unwrap();
-    assert_eq!(
-        t.read_view()
-            .unwrap()
-            .resident_base()
-            .unwrap()
-            .primary
-            .len(),
-        2
-    );
+    assert_eq!(super::tests::base_values(&t.read_view().unwrap()).len(), 2);
     checkpoint(&t).await;
     let view = t.read_view().unwrap();
-    let base = view.resident_base().unwrap();
-    assert_eq!(base.primary.len(), 3);
-    assert_eq!(base.manifest.generation, 3);
-    assert_eq!(base.results.records.len(), 2);
-    assert_eq!(
-        base.primary
-            .values()
-            .filter(|r| r.stamp.revision == 2)
-            .count(),
-        2
-    );
+    let base = super::tests::base_values(&view);
+    assert_eq!(base.len(), 3);
+    assert_eq!(view.directories().unwrap().generation, 3);
+    assert_eq!(view.checkpoint(), 2);
+    assert_eq!(base.iter().filter(|r| r.stamp.revision == 2).count(), 2);
     until(|| t.maintenance_sample().reclaimed_through == 2).await;
     db.close().await.unwrap();
     let db = Database::open(memory, c, "db".into()).await.unwrap();
@@ -193,7 +188,7 @@ async fn automatic_byte_and_interval_triggers_progress_and_manual_requests_coale
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn resident_quota_waits_and_release_recovers_without_manual_request() {
+async fn handoff_quota_waits_and_release_recovers_without_manual_request() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = configured(&dir);
     c.checkpoint.retry_interval = Duration::from_millis(20);
@@ -202,9 +197,16 @@ async fn resident_quota_waits_and_release_recovers_without_manual_request() {
     let t = &tables[0];
     bind(t, &c).await;
     let all = service
-        .resident_space
-        .clone()
-        .try_acquire_many_owned(c.checkpoint.resident_bytes as u32)
+        .resources
+        .reserve(
+            &mut service.resources.lock(),
+            vec![crate::resources::Claim::global(
+                "index handoff",
+                c.write.index_handoff_pool_bytes,
+                c.write.index_handoff_pool_bytes,
+            )],
+            "test handoff exhaustion",
+        )
         .unwrap();
     let put = t.put(batch(vec![1])).await.unwrap();
     t.request_maintenance().unwrap();
@@ -212,12 +214,9 @@ async fn resident_quota_waits_and_release_recovers_without_manual_request() {
         t.maintenance_sample().checkpoint_retry.class == Some(crate::api::RetryClass::Capacity)
     })
     .await;
-    let before = t.checkpoint_sample().manifest.map(|m| m.publication);
+    let before = t.checkpoint_sample().publication_id;
     tokio::time::sleep(Duration::from_millis(80)).await;
-    assert_eq!(
-        t.checkpoint_sample().manifest.map(|m| m.publication),
-        before
-    );
+    assert_eq!(t.checkpoint_sample().publication_id, before);
     assert!(t.await_checkpoint(put.revision()).await.is_err());
     assert_eq!(t.progress().unwrap().ingested().revision, 1);
     drop(all);
@@ -239,9 +238,18 @@ async fn corrupted_remote_artifact_cannot_activate_compacted_history() {
     let put = t.put(batch(vec![1])).await.unwrap();
     t.await_queryable(put.revision()).await.unwrap();
     checkpoint(&t).await;
-    let data = t.read_view().unwrap().resident_base().unwrap().objects[0]
-        .key
-        .clone();
+    let data = crate::object_store::ObjectKey::new(
+        t.read_view()
+            .unwrap()
+            .directories()
+            .unwrap()
+            .files
+            .as_ref()
+            .unwrap()
+            .index
+            .key(),
+    )
+    .unwrap();
     until(|| t.maintenance_sample().reclaimed_through == 1).await;
     db.close().await.unwrap();
     {
@@ -343,6 +351,7 @@ async fn result_only_checkpoint_recovers_without_any_retained_entries() {
                     schema_version: 1,
                     body: RecordBody::Data {
                         operation_id: "original_rejection".into(),
+                        effect_digest: None,
                         request_digest: [9; 32],
                         result,
                         mutations: vec![],
@@ -363,14 +372,7 @@ async fn result_only_checkpoint_recovers_without_any_retained_entries() {
         .await
         .unwrap();
     checkpoint(&t).await;
-    assert!(
-        t.read_view()
-            .unwrap()
-            .resident_base()
-            .unwrap()
-            .data
-            .is_empty()
-    );
+    assert!(super::tests::base_values(&t.read_view().unwrap()).is_empty());
     db.close().await.unwrap();
     let db = Database::open(memory, c, "db".into()).await.unwrap();
     let t = db.writer(&id).unwrap();
@@ -433,7 +435,6 @@ async fn unresolved_automatic_publication_releases_workers_and_keeps_original_ow
 pub(super) fn assert_admission_counters(t: &WriteTable) {
     let cheap = super::maintenance::admission_sample(&t.inner);
     let full = t.maintenance_sample();
-    assert_eq!(cheap.result_records, full.result_records);
     assert_eq!(cheap.result_bytes, full.result_bytes);
     assert_eq!(cheap.uncheckpointed_bytes, full.uncheckpointed_bytes);
     assert_eq!(cheap.index_backlog_bytes, full.index_backlog_bytes);
@@ -472,30 +473,20 @@ async fn admission_counters_follow_i_q_c_recovery_and_last_buffer_owner() {
     drop(escaped);
     until(|| super::maintenance::admission_sample(&t.inner).retained_view_bytes == 0).await;
     let base = t.read_view().unwrap();
-    let escaped = base
-        .resident_base()
-        .unwrap()
-        .data
-        .values()
-        .next()
-        .unwrap()
-        .column(0)
-        .slice(0, 1);
+    let escaped = base.directories().unwrap().exact.as_ref().unwrap().clone();
+    let old_generation = escaped.generation();
     t.put(batch(vec![1])).await.unwrap();
     checkpoint(&t).await;
     drop(base);
     assert_admission_counters(&t);
-    assert!(super::maintenance::admission_sample(&t.inner).retained_view_bytes > 0);
+    assert_eq!(escaped.generation(), old_generation);
+    assert_eq!(escaped.scan_prefix(&[], 1 << 20).count(), 1);
     drop(escaped);
-    until(|| super::maintenance::admission_sample(&t.inner).retained_view_bytes == 0).await;
     db.close().await.unwrap();
     let reopened = Database::open(memory, c, "counters".into()).await.unwrap();
     let restored = reopened.writer(t.identity()).unwrap();
     assert_admission_counters(&restored);
-    assert_eq!(
-        super::maintenance::admission_sample(&restored.inner).result_records,
-        2
-    );
+    assert_eq!(restored.maintenance_sample().result_records, 2);
     restored.put(batch(vec![1])).await.unwrap();
     checkpoint(&restored).await;
     assert_admission_counters(&restored);
@@ -538,7 +529,7 @@ async fn profile_admission_result_history() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upload_rounds_recover_and_terminal_sources_stay_stopped() {
-    use crate::api::{RemotePhase, RetryClass};
+    use crate::domain::error::{RemotePhase, RetryClass};
     use crate::object_store::ObjectError;
     for terminal in [false, true] {
         let dir = tempfile::tempdir().unwrap();

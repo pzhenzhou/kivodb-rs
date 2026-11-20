@@ -1,11 +1,12 @@
 //! Engine-owned C=0 manifest authority. Catalog CURRENT is a separate protocol.
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::persistence::{self as io, Limits};
-use crate::catalog::{CatalogError, MetadataObjects};
+use crate::catalog::CatalogError;
+use crate::catalog::persistence::Limits;
+use crate::common::config::CURRENT_POINTER_BYTES;
 use crate::common::identity::{LogIdentity, fresh_id};
 use crate::common::schema::{Definition, TableDef};
-use crate::object_store::*;
+use crate::object_store::{control, *};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,14 +35,14 @@ struct InitialManifest {
     results_from: u64,
     results_through: u64,
 }
-pub(crate) fn current_key(id: &LogIdentity) -> Result<ObjectKey, CatalogError> {
-    io::key(format!(
+pub(crate) fn current_key(id: &LogIdentity) -> Result<ObjectKey, ObjectError> {
+    ObjectKey::new(format!(
         "rust-v1/tables/{}/{}/CURRENT.json",
         id.table_id, id.history_epoch
     ))
 }
-pub(crate) fn manifest_key(id: &LogIdentity, publication: &str) -> Result<ObjectKey, CatalogError> {
-    io::key(format!(
+pub(crate) fn manifest_key(id: &LogIdentity, publication: &str) -> Result<ObjectKey, ObjectError> {
+    ObjectKey::new(format!(
         "rust-v1/tables/{}/{}/manifests/{publication}.json",
         id.table_id, id.history_epoch
     ))
@@ -65,11 +66,11 @@ pub(crate) async fn initialize<O: MetadataObjects>(
         results_from: 0,
         results_through: 0,
     };
-    let descriptor = io::immutable(
+    let descriptor = control::immutable(
         objects,
         manifest_key(def.identity(), &publication)?,
-        io::encode(&manifest, limits.max())?,
-        limits,
+        control::encode(&manifest, limits.max())?,
+        &limits.control(),
         deadline,
     )
     .await?;
@@ -86,11 +87,11 @@ pub(crate) async fn initialize<O: MetadataObjects>(
         manifest: descriptor.clone(),
     };
     // Initial table CURRENT is create-only. It cannot adopt some other history.
-    let identity = io::immutable(
+    let identity = control::immutable(
         objects,
         current_key(def.identity())?,
-        io::encode(&current, 64 << 10)?,
-        limits,
+        control::encode(&current, CURRENT_POINTER_BYTES)?,
+        &limits.control(),
         deadline,
     )
     .await?;
@@ -103,16 +104,16 @@ pub(crate) async fn restore<O: MetadataObjects>(
 ) -> Result<Head, CatalogError> {
     let deadline = limits.deadline();
     for _ in 0..limits.objects.resolution_attempts {
-        let object = io::read(
+        let object = control::read(
             objects,
             ReadTarget::Latest(current_key(def.identity())?),
-            64 << 10,
-            limits,
+            CURRENT_POINTER_BYTES,
+            &limits.control(),
             deadline,
         )
         .await
-        .map_err(io::required)?;
-        let mut current: Current = io::decode(object.bytes.as_slice(), 64 << 10)?;
+        .map_err(|e| CatalogError::Object(e).required())?;
+        let mut current: Current = control::decode(object.bytes.as_slice(), CURRENT_POINTER_BYTES)?;
         if current.format != 1 {
             return Err(CatalogError::Unsupported("table CURRENT format".into()));
         }
@@ -132,13 +133,13 @@ pub(crate) async fn restore<O: MetadataObjects>(
         }
         // Fence before trusting the chosen manifest as stable authority.
         current.fence = fresh_id();
-        let bytes = io::encode(&current, 64 << 10)?;
-        let confirmed = match io::put(
+        let bytes = control::encode(&current, CURRENT_POINTER_BYTES)?;
+        let confirmed = match control::put(
             objects,
             current_key(def.identity())?,
             bytes.clone(),
             WriteCondition::IfVersion(object.identity.version),
-            limits,
+            &limits.control(),
             deadline,
         )
         .await
@@ -147,11 +148,11 @@ pub(crate) async fn restore<O: MetadataObjects>(
             Err(ObjectError::PreconditionFailed) => None,
             Err(
                 ObjectError::OutcomeUnknown(_) | ObjectError::Unclassified { writing: true, .. },
-            ) => io::read(
+            ) => control::read(
                 objects,
                 ReadTarget::Latest(current_key(def.identity())?),
-                64 << 10,
-                limits,
+                CURRENT_POINTER_BYTES,
+                &limits.control(),
                 deadline,
             )
             .await
@@ -166,16 +167,22 @@ pub(crate) async fn restore<O: MetadataObjects>(
         if current.checkpoint != 0 {
             return Ok(Head::bootstrap(current, version));
         }
-        let object = io::read(
+        let object = control::read(
             objects,
             ReadTarget::Pinned(current.manifest.clone()),
             limits.max(),
-            limits,
+            &limits.control(),
             deadline,
         )
         .await
-        .map_err(io::required)?;
-        let manifest: InitialManifest = io::decode(object.bytes.as_slice(), limits.max())?;
+        .map_err(|e| CatalogError::Object(e).required())?;
+        if object.identity != current.manifest
+            || object.bytes.len() as u64 != current.manifest.length
+            || digest(object.bytes.as_slice()) != current.manifest.sha256
+        {
+            return Err(CatalogError::Corruption("initial manifest identity".into()));
+        }
+        let manifest: InitialManifest = control::decode(object.bytes.as_slice(), limits.max())?;
         if manifest.format != 1 {
             return Err(CatalogError::Unsupported("manifest format".into()));
         }
@@ -233,15 +240,15 @@ impl Head {
 /// C=0 uses the existing create-only bootstrap. Nonempty analytics histories
 /// use a disjoint manifest prefix and cannot fall through to the legacy decoder.
 fn expected_manifest_key(def: &TableDef, current: &Current) -> Result<ObjectKey, CatalogError> {
-    let analytics = crate::storage::analytics::HistoryFormat::from_definition(def)
+    let analytics = crate::format::HistoryFormat::from_definition(def)
         .map_err(|e| CatalogError::Unsupported(e.to_string()))?
         .is_some();
     if analytics && current.checkpoint > 0 {
-        io::key(format!(
+        Ok(ObjectKey::new(format!(
             "rust-analytics-1/checkpoint/{}/manifest.json",
             current.publication
-        ))
+        ))?)
     } else {
-        manifest_key(def.identity(), &current.publication)
+        Ok(manifest_key(def.identity(), &current.publication)?)
     }
 }

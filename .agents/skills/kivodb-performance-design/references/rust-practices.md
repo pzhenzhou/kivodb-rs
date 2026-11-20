@@ -1,9 +1,8 @@
 # General Rust performance practices
 
 This file is part of Part 1 (performance coding practices). It lists practices
-from external Rust guides and gives a KivoDB verdict for each. KivoDB has no
-measurement for these practices yet; the practices in `SKILL.md` have
-measured evidence in `case-study-s5.md`.
+from external Rust guides and gives a KivoDB verdict for each. The S5 case study records measurements for its directory workload. Measure
+the relevant operation before attributing a gain to a general guideline.
 
 Use these rules:
 
@@ -36,7 +35,7 @@ Use these rules:
 | M-AVOID-INDIRECTION | Nested type hierarchies should avoid needless indirection | Apply to hot types that are built and dropped often. Do not remove the `Arc` that shares immutable published state (concurrency P1); that indirection is the design. |
 | M-BOX-DST | Use boxed slices and strings for immutable owned sequences | Apply to long-lived, never-resized sequences in retained state (for example keys held by a snapshot). Low priority. |
 | M-SHRINK-TO-FIT | Shrink collections to fit after building | Apply once at freeze to long-lived collections that a snapshot retains, so retained bytes match the charge (practice 4). Do not call it in a loop: it can reallocate and copy. |
-| M-FAST-HASHER | Use a fast hasher where possible | Not applied by default. The standard library has no fast hasher, so this needs a new dependency and AGENTS.md approval. Use it only for keys that external input cannot choose; record and primary keys come from users. |
+| M-FAST-HASHER | Use a fast hasher where possible | Not applied by default. Evaluate a different hasher against the workload and the repository dependency contract. Use it only for keys that external input cannot choose; record and primary keys come from users. |
 | M-INITIAL-CAPACITY | Collections are created with sufficient initial capacity | Apply when the count is known (`Vec::with_capacity(batch.len())`). Take the capacity from the actual count, not from a format cap (practice 3). |
 | M-ASYNC-STACK-SIZE | Hot `async` functions reduce stack size | Apply to async functions on the Put and publication paths. Large values held across `.await` enlarge every future that contains them. Check with `std::mem::size_of_val(&future)` in a test before and after the change. |
 
@@ -44,6 +43,6 @@ Use these rules:
 
 | Chapter | What applies to KivoDB |
 |---|---|
-| Heap Allocations | The method: count allocations before you reduce them. The tools it names (DHAT, `dhat-rs`) are not in the repository; `dhat-rs` is a new dependency and needs approval. See `measurement.md` §7. |
+| Heap Allocations | The method: count allocations before you reduce them. The WAL and write profiles already use an opt-in counting allocator. See `measurement.md` §7. |
 | Hashing | The chapter names the default hasher (SipHash 1-3) and faster crates (`rustc-hash`, `fnv`, `ahash`), and limits the faster ones to programs where HashDoS is not a concern. This gives the same verdict as M-FAST-HASHER. SHA-256 for content digests is a separate cost; see practice 2 and `case-study-s5.md`. |
 | Type Sizes | Measure before you box a field or shrink a type. The pinned nightly toolchain supports the flag the chapter uses: `RUSTFLAGS=-Zprint-type-sizes cargo build --release --locked` prints size, alignment and field layout. The flag rebuilds the whole crate, so do not run it during a measurement. The chapter's size-regression assertion uses `static_assertions`, a new dependency; a plain `assert!(size_of::<T>() <= N)` test needs none. Boxing a field of a rare, large enum variant shrinks the enum but adds a heap allocation. |

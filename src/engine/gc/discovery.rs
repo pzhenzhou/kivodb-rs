@@ -6,24 +6,24 @@ use tokio::time::Instant;
 
 use super::transaction::{Changes, Transaction};
 use super::{collector, sweep};
-use crate::api::EngineError;
-use crate::checkpoint;
+use crate::domain::error::EngineError;
+use crate::domain::failure;
+use crate::format::page::LeafValue;
+use crate::format::page::gc_sweep::{SweepId, SweepPrefix, SweepRecord, SweepState};
+use crate::format::page::gc_work::{WorkRecord, WorkSource, WorkState};
 use crate::object_store::{ListedObject, MaintenanceObjects, ObjectKey};
 use crate::storage::analytics::SubtreeSummary;
 use crate::storage::analytics::file_write::DataObjects;
-use crate::storage::analytics::page::LeafValue;
-use crate::storage::analytics::page::gc_sweep::{SweepId, SweepPrefix, SweepRecord, SweepState};
-use crate::storage::analytics::page::gc_work::{WorkRecord, WorkSource, WorkState};
 use crate::storage::analytics::tree::{Expectation, Link, Mutation};
 
 pub(super) fn now_ms() -> Result<u64, EngineError> {
     u64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(checkpoint::corrupt)?
+            .map_err(failure::corrupt)?
             .as_millis(),
     )
-    .map_err(checkpoint::corrupt)
+    .map_err(failure::corrupt)
 }
 
 pub(super) async fn step<S: DataObjects>(
@@ -55,7 +55,7 @@ pub(super) async fn step<S: DataObjects>(
                 retry_at_ms: 0,
                 error_code: 0,
             },
-            _ => return Err(checkpoint::corrupt("sweep row")),
+            _ => return Err(failure::corrupt("sweep row")),
         };
         if record.state == SweepState::Paused || record.retry_at_ms > now {
             continue;
@@ -66,7 +66,7 @@ pub(super) async fn step<S: DataObjects>(
                     .sweep
                     .0
                     .checked_add(1)
-                    .ok_or_else(|| checkpoint::corrupt("sweep identity exhausted"))?,
+                    .ok_or_else(|| failure::corrupt("sweep identity exhausted"))?,
             );
             record.after_key = None;
             record.state = SweepState::Scanning;
@@ -110,7 +110,7 @@ pub(super) async fn step<S: DataObjects>(
                         let count = match transaction.current.work().summary() {
                             Some(SubtreeSummary::Count(count)) => *count,
                             None => 0,
-                            _ => return Err(checkpoint::corrupt("work count")),
+                            _ => return Err(failure::corrupt("work count")),
                         };
                         if count.saturating_add(changes.work.len() as u64)
                             >= transaction.config.durable_objects as u64
@@ -133,7 +133,7 @@ pub(super) async fn step<S: DataObjects>(
                             }))),
                         });
                     }
-                    _ => return Err(checkpoint::corrupt("sweep work identity conflict")),
+                    _ => return Err(failure::corrupt("sweep work identity conflict")),
                 }
             }
             admitted += 1;
@@ -146,7 +146,7 @@ pub(super) async fn step<S: DataObjects>(
                     .sweep_interval
                     .as_millis()
                     .try_into()
-                    .map_err(checkpoint::corrupt)?,
+                    .map_err(failure::corrupt)?,
             );
         }
         scanned += admitted;
@@ -215,7 +215,7 @@ async fn source_protected<S: DataObjects>(
         }
         for row in &rows {
             let LeafValue::GcSource(source) = &row.value else {
-                return Err(checkpoint::corrupt("source proof row"));
+                return Err(failure::corrupt("source proof row"));
             };
             if source.traversal.is_some()
                 || source

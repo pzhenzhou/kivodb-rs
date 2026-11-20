@@ -3,9 +3,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::retry::Retry;
-use super::{EngineError, WriteTable, check_available};
+use super::{WriteTable, check_available};
+use crate::domain::error::EngineError;
 use crate::gc::{GcReport, GraphSource};
 use crate::object_store::MaintenanceObjects;
+use crate::resources::Retained;
 
 #[derive(Clone)]
 struct Readers {
@@ -121,49 +123,61 @@ impl WriteTable {
         state.last = Some(Instant::now());
         let table = self.inner.clone();
         let registry = table.service.protection.clone();
+        let client = table.service.gc_client.clone();
         let (send, receive) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let _active = active;
-            let work = tokio::spawn(async move {
-                registry
-                    .collect(readers.objects, readers.graph, config, Arc::new(()))
-                    .await
-            })
-            .await;
-            let result = match work {
-                Ok(result) => result,
-                Err(error) => {
-                    table.service.mark_failed();
-                    Err(crate::checkpoint::worker_error(error))
+        table
+            .service
+            .executors
+            .maintenance
+            .clone()
+            .spawn(async move {
+                let _active = active;
+                let work = tokio::spawn(async move {
+                    client
+                        .collect(
+                            &registry,
+                            readers.objects,
+                            readers.graph,
+                            config,
+                            Retained::new(()),
+                        )
+                        .await
+                })
+                .await;
+                let result = match work {
+                    Ok(result) => result,
+                    Err(error) => {
+                        table.service.mark_failed();
+                        Err(crate::checkpoint::worker_error(error))
+                    }
+                };
+                let mut state = table.garbage.lock().unwrap_or_else(|e| e.into_inner());
+                state.active = false;
+                match &result {
+                    Ok(report) => {
+                        state.report = Some(report.clone());
+                        state.retry.success();
+                    }
+                    Err(error) => {
+                        state.retry.fail(
+                            error.clone(),
+                            1,
+                            &table.service.config.checkpoint,
+                            Instant::now(),
+                        );
+                    }
                 }
-            };
-            let mut state = table.garbage.lock().unwrap_or_else(|e| e.into_inner());
-            state.active = false;
-            match &result {
-                Ok(report) => {
-                    state.report = Some(report.clone());
-                    state.retry.success();
-                }
-                Err(error) => {
-                    state.retry.fail(
-                        error.clone(),
-                        1,
-                        &table.service.config.checkpoint,
-                        Instant::now(),
-                    );
-                }
-            }
-            drop(state);
-            match &result {
-                Ok(report) => log::debug!(target: "kivodb::gc",
+                drop(state);
+                match &result {
+                    Ok(report) => log::debug!(target: "kivodb::gc",
                     deleted = report.deleted, scanned = report.scanned,
                     epoch_changed = report.epoch_changed; "GC turn completed"),
-                Err(error) => {
-                    log::warn!(target: "kivodb::gc", error:display = error; "GC turn failed")
+                    Err(error) => {
+                        log::warn!(target: "kivodb::gc", error:display = error; "GC turn failed")
+                    }
                 }
-            }
-            let _ = send.send(result);
-        });
+                let _ = send.send(result);
+            });
         Ok(receive)
     }
 }

@@ -39,7 +39,7 @@ impl Owner {
             done: watch::channel(None).0,
         });
         let work = owner.clone();
-        tokio::spawn(async move {
+        owner.writers.executors.maintenance.spawn(async move {
             let child = work.clone();
             let failures = match tokio::spawn(async move { child.run().await }).await {
                 Ok(failures) => failures,
@@ -134,6 +134,12 @@ impl Owner {
                                 entry.failed = true;
                             }
                         }
+                    }
+                    if !entry.failed
+                        && let Err(error) = self.writers.retire_exact(&entry.identity).await
+                    {
+                        failures.push(format!("DROP {:?} PK cleanup: {error}", entry.identity));
+                        entry.failed = true;
                     }
                     entry.drained = true;
                 }

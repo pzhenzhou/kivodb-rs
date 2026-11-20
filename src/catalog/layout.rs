@@ -237,6 +237,7 @@ mod tests {
             .unwrap()
             .name = "renamed".into();
         definition.fingerprint = [7; 32];
+        definition.history_format = None;
         let renamed = TableDef::new(definition.clone(), &SchemaLimits::default()).unwrap();
         let after = PhysicalLayoutSpec::default().compile(&renamed).unwrap();
         assert_eq!(before.primary_fields(), after.primary_fields());
@@ -360,6 +361,7 @@ mod tests {
         ));
         let mut other = table.definition();
         other.identity.history_epoch = "another-history".into();
+        other.history_format = None;
         let other = TableDef::new(other, &SchemaLimits::default()).unwrap();
         assert!(
             codec

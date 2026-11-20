@@ -3,76 +3,13 @@ use std::sync::Arc;
 
 use imbl::{HashMap, OrdMap};
 
-use crate::api::{EngineError, RetainedResult};
+use crate::api::RetainedResult;
 use crate::common::identity::{LogIdentity, OperationId};
+use crate::domain::error::EngineError;
+pub(crate) use crate::storage::runs::ReaderLease;
+use crate::storage::runs::interval;
+pub use crate::storage::runs::{RawRecord, RunPin};
 use crate::wal::DecidedRecord;
-
-/// A complete raw logical record; row order is the mutation-vector order.
-#[derive(Debug)]
-pub struct RawRecord {
-    pub record: DecidedRecord,
-    pub(crate) q_workspace: u64,
-    pub(crate) q_lease: Option<Arc<crate::resources::Lease>>,
-    /// Fresh memory domain, including when this record is reconstructed from WAL.
-    pub run: crate::common::identity::RunId,
-    logical_bytes: u64,
-    cumulative_bytes: u64,
-    pub(crate) retention: Arc<crate::storage::Retention>,
-    pub(crate) ingested_at: std::time::Instant,
-}
-/// A fixed, fully ingested interval (after, through] in one history.
-/// This is an ingestion consumer interface, not a query ReadView at Q.
-#[derive(Clone)]
-pub struct RunPin {
-    pub(super) reader: Option<Arc<ReaderLease>>,
-    identity: LogIdentity,
-    after: u64,
-    through: u64,
-    root: OrdMap<u64, Arc<RawRecord>>,
-}
-impl RunPin {
-    pub(crate) fn record(&self, revision: u64) -> Option<&Arc<RawRecord>> {
-        if revision <= self.after || revision > self.through {
-            return None;
-        }
-        self.root.get(&revision)
-    }
-
-    pub(crate) fn subinterval(&self, after: u64, through: u64) -> Result<Self, EngineError> {
-        if after < self.after || through > self.through || after > through {
-            return Err(EngineError::InvalidInput {
-                reason: "invalid subinterval".into(),
-            });
-        }
-        Ok(Self {
-            reader: self.reader.clone(),
-            identity: self.identity.clone(),
-            after,
-            through,
-            root: interval(&self.root, after, through),
-        })
-    }
-
-    /// History whose complete ingestion prefix owns this pin.
-    pub fn identity(&self) -> &LogIdentity {
-        &self.identity
-    }
-
-    /// Exclusive lower and inclusive upper revision bounds.
-    pub fn interval(&self) -> (u64, u64) {
-        (self.after, self.through)
-    }
-
-    /// Enumerate complete raw records without holding a publication lock.
-    pub fn records(&self) -> impl Iterator<Item = &Arc<RawRecord>> {
-        self.root
-            .range((
-                std::ops::Bound::Excluded(self.after),
-                std::ops::Bound::Included(self.through),
-            ))
-            .map(|(_, r)| r)
-    }
-}
 #[derive(Clone, Default)]
 pub(super) struct RunStore {
     pub ingested: u64,
@@ -86,57 +23,6 @@ pub(super) struct RunStore {
     covered_raw_bytes: u64,
 }
 impl RunStore {
-    pub fn restore_results(
-        &mut self,
-        base: &crate::checkpoint::BaseState,
-        budget: u64,
-        ledger: &Arc<crate::resources::Ledger>,
-    ) -> Result<(), EngineError> {
-        for record in &base.results.records {
-            if let crate::checkpoint::ResultRecord::Data {
-                operation,
-                digest,
-                original,
-                ..
-            } = record
-            {
-                let id = OperationId::new(operation.clone()).map_err(crate::checkpoint::corrupt)?;
-                let lease = ledger.reserve(
-                    &mut ledger.lock(),
-                    vec![crate::resources::Claim::history(
-                        "raw retained",
-                        &base.manifest.history,
-                        operation.len() as u64 + 512,
-                        budget,
-                    )],
-                    "restore original results",
-                )?;
-                self.result_leases.insert(id.clone(), Arc::new(lease));
-                self.results.insert(
-                    id.clone(),
-                    RetainedResult {
-                        result: crate::api::CommitResult {
-                            identity: base.manifest.history.clone(),
-                            operation: id,
-                            original: original.clone(),
-                        },
-                        request_digest: *digest,
-                    },
-                );
-                self.bytes = self.bytes.saturating_add(operation.len() as u64 + 256);
-                self.result_bytes += operation.len() as u64 + 256;
-            }
-        }
-        if self.bytes > budget {
-            return Err(EngineError::ResourceExhausted {
-                resource: "restored result history",
-            });
-        }
-        self.ingested = base.manifest.target;
-        self.covered = base.manifest.target;
-        Ok(())
-    }
-
     /// Readers own their interval roots; removing covered entries cannot revoke a pin.
     pub fn trim(&mut self, covered: u64) -> Vec<Arc<RawRecord>> {
         let removed: Vec<_> = self
@@ -226,6 +112,7 @@ impl RunStore {
             result,
             mutations,
             payload,
+            ..
         } = &record.body
         {
             let id =
@@ -241,11 +128,9 @@ impl RunStore {
                 self.result_leases
                     .insert(id.clone(), Arc::new(raw.split_amount("raw retained", 512)));
             }
-            charge = charge.saturating_add(
-                payload
-                    .as_ref()
-                    .map_or(0, |b| b.get_array_memory_size() as u64),
-            );
+            charge = charge.saturating_add(payload.as_ref().map_or(0, |b| {
+                crate::common::arrow_memory::retained_bytes(b.columns()) as u64
+            }));
             charge = charge.saturating_add(
                 mutations
                     .iter()
@@ -321,11 +206,6 @@ pub(super) struct RevisionReservation {
     pub workspace: u64,
 }
 
-impl RawRecord {
-    pub(crate) fn logical_bytes(&self) -> u64 {
-        self.logical_bytes
-    }
-}
 impl RunStore {
     /// Prefix sums live in immutable roots. Published counters exclude private preparation.
     pub(super) fn prefix_bytes(&self, revision: u64) -> u64 {
@@ -336,31 +216,5 @@ impl RunStore {
                 .get(&revision)
                 .map_or(self.total_raw_bytes, |r| r.cumulative_bytes)
         }
-    }
-}
-
-fn interval(
-    root: &OrdMap<u64, Arc<RawRecord>>,
-    after: u64,
-    through: u64,
-) -> OrdMap<u64, Arc<RawRecord>> {
-    let (_, _, tail) = root.split_lookup(&after);
-    let (mut selected, last, _) = tail.split_lookup(&through);
-    if let Some(last) = last {
-        selected.insert(through, last);
-    }
-    selected
-}
-
-pub(super) struct ReaderLease(Arc<std::sync::atomic::AtomicUsize>);
-impl ReaderLease {
-    pub fn new(count: Arc<std::sync::atomic::AtomicUsize>) -> Self {
-        count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        Self(count)
-    }
-}
-impl Drop for ReaderLease {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }

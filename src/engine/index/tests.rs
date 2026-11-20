@@ -167,7 +167,7 @@ fn bounded_layout_encoding_stops_dictionary_expansion_before_allocating_all_keys
     let mut visited = 0;
     let mut retained = 0;
     let result =
-        codec.visit_layout_bounded(&definition, &input, &layout, 8192, |primary, cluster| {
+        codec.visit_layout_bounded(&definition, &input, &layout, 8192, 0, |primary, cluster| {
             visited += 1;
             retained += 2 * (primary.key.as_bytes().len() + cluster.key.as_bytes().len());
             assert!(retained <= 8192);

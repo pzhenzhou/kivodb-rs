@@ -112,6 +112,7 @@ fn prepared_data_binds_late_decision_and_combined_record_limit() {
     fn input(record: DecidedRecord) -> codec::DataInput {
         let RecordBody::Data {
             operation_id,
+            effect_digest,
             request_digest,
             mutations,
             payload,
@@ -124,6 +125,7 @@ fn prepared_data_binds_late_decision_and_combined_record_limit() {
             identity: identity(),
             schema_version: record.schema_version,
             operation_id,
+            effect_digest,
             request_digest,
             mutations,
             payload,

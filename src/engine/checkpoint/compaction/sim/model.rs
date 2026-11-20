@@ -7,7 +7,6 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::mirror::FileShape;
-use crate::api::EngineError;
 use crate::checkpoint::compaction::catalog::Catalog;
 use crate::checkpoint::compaction::fanout::Bounds;
 use crate::checkpoint::compaction::plan::{
@@ -15,6 +14,7 @@ use crate::checkpoint::compaction::plan::{
 };
 use crate::checkpoint::compaction::{select, tests};
 use crate::common::config::CompactionConfig;
+use crate::domain::error::EngineError;
 
 /// Mirrors `write::compaction::DEAD_WAIT_ROUNDS`.
 const DEAD_WAIT_ROUNDS: usize = 8;

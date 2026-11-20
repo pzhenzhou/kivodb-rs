@@ -7,13 +7,15 @@ use futures_util::future::BoxFuture;
 use tokio::time::Instant;
 
 use super::{FilesFixture, Reader, batch, fixture_files, proxy, s3_setup_configured};
-use crate::api::{EngineError, QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{CheckpointPhase, QueryableTracker, ServiceLifecycle, Writer};
 use crate::checkpoint::compaction::Readers;
 use crate::common::config::AnalyticsFormatLimits;
 use crate::common::identity::LogIdentity;
+use crate::domain::error::EngineError;
 use crate::gc::snapshot::recovery::Recovery;
 use crate::gc::{GraphRequest, GraphSource, owner};
 use crate::object_store::{ObjectError, ObjectIdentity, ReadTarget};
+use crate::resources::Retained;
 use crate::storage::analytics::file_write::FileWriter;
 
 struct CachedGraph;
@@ -54,6 +56,9 @@ async fn analytics_checkpoint_s3_compaction_gc_unknown_restart_and_reader_releas
     });
     let files = fixture_files(&reader, snapshot.clone()).await;
     let retired_data = files[0].data().data().clone();
+    let old_shard = snapshot.files.as_ref().unwrap().directory.shards[0]
+        .object
+        .clone();
     table
         .bind_analytics_compaction(Readers {
             files: Arc::new(FilesFixture {
@@ -81,6 +86,28 @@ async fn analytics_checkpoint_s3_compaction_gc_unknown_restart_and_reader_releas
         .await
         .unwrap();
     table.discard_local_checkpoint().await.unwrap();
+    // Coverage confirmation is a separate publication. Finish that owner before
+    // the GC fixture replaces compaction dependencies below.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let covered = !table
+                .read_view()
+                .unwrap()
+                .directories()
+                .unwrap()
+                .files
+                .as_ref()
+                .unwrap()
+                .has_uncovered_files()
+                .unwrap();
+            if covered && table.checkpoint_sample().phase == CheckpointPhase::Idle {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     assert!(table.read_view().unwrap().directories().unwrap().generation > snapshot.generation);
     let writer = FileWriter::new(
         store.clone(),
@@ -99,7 +126,7 @@ async fn analytics_checkpoint_s3_compaction_gc_unknown_restart_and_reader_releas
         "gc-compaction".into(),
         AnalyticsFormatLimits::correctness_profile(),
         config.gc.persistence.clone(),
-        Arc::new(()),
+        Retained::new(()),
     )
     .unwrap();
     let current = recovery
@@ -113,6 +140,7 @@ async fn analytics_checkpoint_s3_compaction_gc_unknown_restart_and_reader_releas
         writer.clone(),
         store.clone(),
         table.inner.service.protection.clone(),
+        table.inner.service.gc_client.clone(),
         config.gc.clone(),
     )
     .await
@@ -136,6 +164,20 @@ async fn analytics_checkpoint_s3_compaction_gc_unknown_restart_and_reader_releas
             .await
             .is_ok()
     );
+    let shard_object = reader.object(&old_shard).await.unwrap();
+    let old_metadata = snapshot.files.as_ref().unwrap();
+    let decoded = crate::storage::analytics::zonemap::Shard::decode(
+        bytes::Bytes::copy_from_slice(shard_object.bytes.as_slice()),
+        &old_shard,
+        &old_metadata.layout,
+        snapshot.format.limits().zonemap,
+        4096,
+    )
+    .unwrap();
+    assert_eq!(
+        decoded.batch(),
+        old_metadata.directory.shards[0].shard.batch()
+    );
     gc.close().await.unwrap();
     drop(gc);
     // Compaction input fixtures retain their snapshot too. Rebind the fixture
@@ -158,7 +200,7 @@ async fn analytics_checkpoint_s3_compaction_gc_unknown_restart_and_reader_releas
         writer.clone(),
         "gc-compaction".into(),
         config.gc.persistence.clone(),
-        Arc::new(()),
+        Retained::new(()),
     )
     .unwrap();
     let current = recovery
@@ -173,6 +215,7 @@ async fn analytics_checkpoint_s3_compaction_gc_unknown_restart_and_reader_releas
         writer.clone(),
         store.clone(),
         table.inner.service.protection.clone(),
+        table.inner.service.gc_client.clone(),
         config.gc.clone(),
     )
     .await
@@ -199,7 +242,7 @@ async fn analytics_checkpoint_s3_compaction_gc_unknown_restart_and_reader_releas
         writer.clone(),
         "gc-compaction".into(),
         config.gc.persistence.clone(),
-        Arc::new(()),
+        Retained::new(()),
     )
     .unwrap();
     let current = recovery
@@ -213,6 +256,7 @@ async fn analytics_checkpoint_s3_compaction_gc_unknown_restart_and_reader_releas
         writer.clone(),
         store.clone(),
         table.inner.service.protection.clone(),
+        table.inner.service.gc_client.clone(),
         config.gc.clone(),
     )
     .await

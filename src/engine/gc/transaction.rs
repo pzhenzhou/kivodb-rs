@@ -6,14 +6,14 @@ use tokio::time::Instant;
 
 use super::snapshot::reader::PageReader;
 use super::snapshot::{Candidates, Commit, Recovered};
-use crate::api::EngineError;
-use crate::checkpoint;
 use crate::common::config::GcConfig;
+use crate::domain::error::EngineError;
+use crate::domain::failure;
+use crate::format::page::{Entries, LeafEntry, LeafValue};
 use crate::object_store::{ListedObject, ObjectIdentity};
-use crate::resources::{Claim, Lease, Ledger};
+use crate::resources::{Claim, Lease, Ledger, Retained};
 use crate::storage::analytics::FormatError;
 use crate::storage::analytics::file_write::{DataObjects, FileWriter};
-use crate::storage::analytics::page::{Entries, LeafEntry, LeafValue};
 use crate::storage::analytics::read::ReadCancellation;
 use crate::storage::analytics::tree::scheduler::{PageRequest, PageSource};
 use crate::storage::analytics::tree::{BuildError, Candidate, Link, Mutation, PageSet, Tree};
@@ -51,12 +51,12 @@ impl<S: DataObjects> Transaction<S> {
     /// may publish while this proof and the corresponding delete are running.
     pub async fn metadata_protected(&self, object: &ListedObject) -> Result<bool, EngineError> {
         if self.pending.is_some() {
-            return Err(checkpoint::corrupt("metadata sweep during pending CAS"));
+            return Err(failure::corrupt("metadata sweep during pending CAS"));
         }
         let snapshot = self.current.current().snapshot();
         if snapshot.key == object.key {
             if snapshot.version != object.version || snapshot.length != object.length {
-                return Err(checkpoint::corrupt("snapshot identity conflict"));
+                return Err(failure::corrupt("snapshot identity conflict"));
             }
             return Ok(true);
         }
@@ -78,7 +78,7 @@ impl<S: DataObjects> Transaction<S> {
                 let pack = reference.pack().object();
                 if pack.key() == object.key.as_str() {
                     if pack.version() != object.version.0 || pack.length() != object.length {
-                        return Err(checkpoint::corrupt("metadata pack identity conflict"));
+                        return Err(failure::corrupt("metadata pack identity conflict"));
                     }
                     return Ok(true);
                 }
@@ -90,17 +90,17 @@ impl<S: DataObjects> Transaction<S> {
                         decoded_bytes: reference.decoded_bytes(),
                         deadline: Instant::now() + self.config.timeout,
                         cancellation: ReadCancellation::default(),
-                        lease: self.lease.clone(),
+                        lease: Retained::from_arc(self.lease.clone()),
                     })
                     .await?;
                 for page in pages {
                     if let Entries::Internal(children) =
-                        page.page().map_err(checkpoint::corrupt)?.entries()
+                        page.page().map_err(failure::corrupt)?.entries()
                     {
                         pending.extend(children.iter().map(|child| child.page.clone()));
                     }
                 }
-                checkpoint::bound(
+                failure::bound(
                     "GC metadata sweep paths",
                     pending.len() as u64 * 16384,
                     self.config.scan_bytes / 4,
@@ -155,35 +155,21 @@ impl<S: DataObjects> Transaction<S> {
         let mut pages = PageSet::default();
         let lease = self.lease.clone();
         let deadline = Instant::now() + self.config.timeout;
-        let action = Arc::new(action);
         loop {
-            let tree_owned = tree.clone();
-            let action = action.clone();
-            let held = lease.clone();
-            let (result, retained) = tokio::task::spawn_blocking(move || {
-                let _lease = held;
-                (action(&tree_owned, &pages), pages)
-            })
-            .await
-            .map_err(checkpoint::worker_error)?;
-            pages = retained;
+            let result = action(tree, &pages);
             match result {
                 Ok(value) => return Ok(value),
                 Err(BuildError::NeedPages(references)) => {
                     for reference in references {
                         if pages.contains(&reference) {
-                            return Err(checkpoint::corrupt("GC repeated missing page"));
+                            return Err(failure::corrupt("GC repeated missing page"));
                         }
                         let required = pages
                             .decoded_bytes()
-                            .map_err(checkpoint::corrupt)?
+                            .map_err(failure::corrupt)?
                             .checked_add(reference.decoded_bytes())
-                            .ok_or_else(|| checkpoint::corrupt("GC page accounting overflow"))?;
-                        checkpoint::bound(
-                            "GC path workspace",
-                            required,
-                            self.config.scan_bytes / 4,
-                        )?;
+                            .ok_or_else(|| failure::corrupt("GC page accounting overflow"))?;
+                        failure::bound("GC path workspace", required, self.config.scan_bytes / 4)?;
                         let loaded = self
                             .reader
                             .load(PageRequest {
@@ -192,11 +178,11 @@ impl<S: DataObjects> Transaction<S> {
                                 decoded_bytes: reference.decoded_bytes(),
                                 deadline,
                                 cancellation: ReadCancellation::default(),
-                                lease: lease.clone(),
+                                lease: Retained::from_arc(lease.clone()),
                             })
                             .await?;
                         if loaded.len() != 1 || loaded[0].reference() != &reference {
-                            return Err(checkpoint::corrupt("GC page response"));
+                            return Err(failure::corrupt("GC page response"));
                         }
                         for page in loaded {
                             pages.insert(page);
@@ -207,7 +193,7 @@ impl<S: DataObjects> Transaction<S> {
                 Err(BuildError::Format(FormatError::ResourceExhausted(resource))) => {
                     return Err(EngineError::ResourceExhausted { resource });
                 }
-                Err(error) => return Err(checkpoint::corrupt(error)),
+                Err(error) => return Err(failure::corrupt(error)),
             }
         }
     }
@@ -218,7 +204,7 @@ impl<S: DataObjects> Transaction<S> {
     ) -> Result<Arc<Vec<ObjectIdentity>>, EngineError> {
         if let Some(cached) = self.children.get(object.key.as_str()) {
             if cached.object != *object {
-                return Err(checkpoint::corrupt("cached graph identity conflict"));
+                return Err(failure::corrupt("cached graph identity conflict"));
             }
             return Ok(cached.children.clone());
         }
@@ -231,7 +217,7 @@ impl<S: DataObjects> Transaction<S> {
             .map(|object| object.key.as_str().len() as u64 + object.version.0.len() as u64 + 256)
             .sum::<u64>();
         let capacity = self.config.scan_bytes / 4;
-        checkpoint::bound("GC child cache", bytes, capacity)?;
+        failure::bound("GC child cache", bytes, capacity)?;
         while self.child_bytes.saturating_add(bytes) > capacity {
             let Some((_, old)) = self.children.pop_first() else {
                 break;
@@ -293,7 +279,7 @@ impl<S: DataObjects> Transaction<S> {
     /// response resolves the original commit before a new change is admitted.
     pub async fn commit(&mut self, changes: Changes) -> Result<(), EngineError> {
         if self.pending.is_some() {
-            return Err(checkpoint::corrupt("unresolved GC transaction"));
+            return Err(failure::corrupt("unresolved GC transaction"));
         }
         let used = self.durable_bytes().await?;
         let next_bytes = super::accounting::apply(
@@ -306,7 +292,7 @@ impl<S: DataObjects> Transaction<S> {
                 &changes.sweep,
             ],
         )?;
-        checkpoint::bound(
+        failure::bound(
             "GC durable records",
             next_bytes,
             used.max(self.config.durable_record_bytes),
@@ -320,32 +306,32 @@ impl<S: DataObjects> Transaction<S> {
             Some(crate::storage::analytics::SubtreeSummary::Count(count)) => *count,
             _ => 0,
         };
-        checkpoint::bound(
+        failure::bound(
             "GC retirement candidates",
             work_count(&work.tree),
             work_count(self.current.work()).max(self.config.durable_objects as u64),
         )?;
         budget = budget
             .checked_sub(work.workspace_charged)
-            .ok_or_else(|| checkpoint::corrupt("GC candidate accounting"))?;
+            .ok_or_else(|| failure::corrupt("GC candidate accounting"))?;
         let source = self
             .candidate(self.current.source(), changes.source, budget)
             .await?;
         budget = budget
             .checked_sub(source.workspace_charged)
-            .ok_or_else(|| checkpoint::corrupt("GC candidate accounting"))?;
+            .ok_or_else(|| failure::corrupt("GC candidate accounting"))?;
         let graph = self
             .candidate(self.current.graph(), changes.graph, budget)
             .await?;
         budget = budget
             .checked_sub(graph.workspace_charged)
-            .ok_or_else(|| checkpoint::corrupt("GC candidate accounting"))?;
+            .ok_or_else(|| failure::corrupt("GC candidate accounting"))?;
         let graph_job = self
             .candidate(self.current.graph_job(), changes.jobs, budget)
             .await?;
         budget = budget
             .checked_sub(graph_job.workspace_charged)
-            .ok_or_else(|| checkpoint::corrupt("GC candidate accounting"))?;
+            .ok_or_else(|| failure::corrupt("GC candidate accounting"))?;
         let sweep = self
             .candidate(self.current.sweep(), changes.sweep, budget)
             .await?;
@@ -363,7 +349,7 @@ impl<S: DataObjects> Transaction<S> {
             self.current.current().fence().into(),
             candidates,
             self.config.persistence.clone(),
-            lease,
+            Retained::from_arc(lease),
         )?);
         self.pending_bytes = Some(next_bytes);
         self.resolve().await
@@ -405,7 +391,7 @@ impl<S: DataObjects> Transaction<S> {
                 for row in &rows {
                     used = used
                         .checked_add(super::accounting::bytes(&row.key, &row.value)?)
-                        .ok_or_else(|| checkpoint::corrupt("GC durable accounting overflow"))?;
+                        .ok_or_else(|| failure::corrupt("GC durable accounting overflow"))?;
                 }
                 cursor = rows.last().map(|row| {
                     let mut key = row.key.clone();

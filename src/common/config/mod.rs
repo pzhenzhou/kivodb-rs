@@ -10,13 +10,12 @@ pub(crate) use analytics::{
 };
 pub use analytics::{AnalyticsFormatLimits, ArtifactCaps, MAX_ANALYTICS_DATA_DEPTH};
 pub use analytics_io::{
-    ANALYTICS_DATA_MAX_BYTES, AnalyticsIoLimits, INTEGRITY_BLOCK_BYTES, index_node_charge,
-    validate_analytics_handoff,
+    ANALYTICS_DATA_MAX_BYTES, AnalyticsIoLimits, index_node_charge, validate_analytics_handoff,
 };
 
 mod objects;
 mod wal_execution;
-pub use objects::ObjectLimits;
+pub use objects::{CURRENT_POINTER_BYTES, ObjectLimits};
 pub use wal_execution::WalExecutionLimits;
 pub(crate) use wal_execution::encoded_wal_bytes;
 mod dynamic;
@@ -38,12 +37,12 @@ pub use storage::StorageLimits;
 
 mod backlog;
 pub use backlog::BacklogConfig;
+mod query;
+pub use query::{CacheConfig, QueryConfig, ReadRetryConfig};
 
 mod tuple_budget;
 pub use tuple_budget::TuplePageBudget;
 
-mod flat_encoding;
-pub(crate) use flat_encoding::{FlatEncodingBound, FlatWriteLimits};
 mod file_write;
 pub use file_write::FileWriteConfig;
 
@@ -63,3 +62,12 @@ pub use compaction::{CompactionConfig, GcConfig, GcPersistenceConfig};
 
 /// Maximum simultaneous artifact uploads for one compaction build.
 pub(crate) const COMPACTION_UPLOADS: usize = 4;
+
+mod exact;
+pub use exact::{
+    EXACT_L0_BATCH_ENTRIES, EXACT_L0_LAYERS, EXACT_MIN_MEMORY_BYTES, EXACT_SHARD_ENTRIES,
+    ExactConfig,
+};
+
+mod threads;
+pub use threads::{ThreadConfig, ThreadGroups};

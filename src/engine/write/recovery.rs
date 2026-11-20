@@ -5,9 +5,13 @@ use futures_util::future::BoxFuture;
 use serde::Deserialize;
 
 use super::*;
+use crate::domain::error::EngineError;
 use crate::index::base::{DirectorySnapshot, OperationSource, PkSnapshot};
-use crate::object_store::{ObjectBytes, ObjectIdentity};
+use crate::object_store::{MetadataObjects, ObjectBytes, ObjectIdentity, control};
+use crate::resources::Retained;
 use crate::storage::analytics::{Coverage, ObjectKind, ObjectRef, SubtreeSummary};
+#[cfg(test)]
+use crate::wal::LogIdentity;
 
 /// Authenticated control bytes under the fenced CURRENT identity. The reader
 /// validates schema and the four necessary root pages, without walking all
@@ -20,7 +24,7 @@ pub struct RecoveryRequest {
     pub checkpoint: u64,
     pub deadline: tokio::time::Instant,
     pub output_bytes: u64,
-    pub lease: Arc<dyn Send + Sync>,
+    pub lease: Retained,
 }
 /// Same-capture root decoding and lazy lookup dependencies. A missing reader
 /// is Unsupported, never an empty history or a missing operation.
@@ -49,6 +53,7 @@ impl WriteTable {
     pub(crate) async fn recover_analytics(
         &self,
         source: &dyn RecoverySource,
+        objects: &impl MetadataObjects,
     ) -> Result<(u64, u64), EngineError> {
         let (head, remote) = {
             let state = self
@@ -85,28 +90,50 @@ impl WriteTable {
             .saturating_add(format.limits().schema.decoded)
             .saturating_add(format.limits().directory_page.decoded.saturating_mul(4))
             .saturating_add(format.limits().pack_footer.decoded.saturating_mul(4));
-        let lease = Arc::new(self.inner.service.resources.reserve(
-            &mut self.inner.service.resources.lock(),
-            vec![crate::resources::Claim::global(
+        let ledger = &self.inner.service.resources;
+        let limits = &self.inner.service.config.write;
+        let reserve = |name, bytes, table_cap, global_cap| {
+            use crate::resources::Claim;
+            ledger.reserve(
+                &mut ledger.lock(),
+                vec![
+                    Claim::history(name, self.identity(), bytes, table_cap),
+                    Claim::global(name, bytes, global_cap),
+                ],
                 "analytics recovery roots",
-                root_budget,
-                self.inner.service.config.write.index_handoff_pool_bytes,
-            )],
-            "analytics recovery roots",
+            )
+        };
+        let lease = Arc::new(reserve(
+            "recovery decode",
+            root_budget,
+            limits.index_handoff_bytes,
+            limits.index_handoff_pool_bytes,
         )?);
-        let deadline = remote.limits.deadline();
-        let object = crate::catalog::persistence::read(
-            remote.as_ref(),
+        let deadline = remote.bounds.deadline();
+        let object = control::read(
+            objects,
             crate::object_store::ReadTarget::Pinned(head.current.manifest.clone()),
             max,
-            &remote.limits,
+            &remote.bounds.control,
             deadline,
         )
-        .await
-        .map_err(publication::remote_error)?;
+        .await?;
+        let pin = self
+            .inner
+            .publication
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .index
+            .view
+            .protection
+            .clone()
+            .ok_or_else(|| crate::checkpoint::corrupt("missing recovered root capability"))?;
+        if object.identity != head.current.manifest || pin.object() != &head.current.manifest {
+            return Err(crate::checkpoint::corrupt("fenced manifest identity"));
+        }
+        pin.authenticate(object.bytes.as_slice())?;
         let value: serde_json::Value =
-            crate::catalog::persistence::decode(object.bytes.as_slice(), max)
-                .map_err(publication::remote_error)?;
+            control::decode(object.bytes.as_slice(), max).map_err(publication::remote_error)?;
         check_header(&value, &head.current, format.limits())?;
         let coverage = coverage(&value["coverage"])?;
         let operations = value["operation_count"]
@@ -125,7 +152,7 @@ impl WriteTable {
                 checkpoint: head.current.checkpoint,
                 deadline,
                 output_bytes: root_budget,
-                lease: lease.clone(),
+                lease: Retained::from_arc(lease.clone()),
             }),
         )
         .await
@@ -156,8 +183,6 @@ impl WriteTable {
             return Err(crate::checkpoint::corrupt("recovered root capture"));
         }
         for (name, root) in [
-            ("primary", &snapshot.primary),
-            ("files", &snapshot.files),
             ("operations", &snapshot.operations),
             ("revisions", &snapshot.revisions),
         ] {
@@ -166,6 +191,19 @@ impl WriteTable {
                     "recovered root differs from manifest",
                 ));
             }
+        }
+        let files = snapshot
+            .files
+            .as_ref()
+            .ok_or_else(|| crate::checkpoint::corrupt("recovered file metadata missing"))?;
+        if serde_json::to_value(&files.index).map_err(crate::checkpoint::corrupt)?
+            != value["zonemap_index"]
+            || serde_json::to_value(&files.deletions).map_err(crate::checkpoint::corrupt)?
+                != value["deletions"]
+        {
+            return Err(crate::checkpoint::corrupt(
+                "recovered file metadata differs from manifest",
+            ));
         }
         if snapshot.revisions.as_ref().map(|r| r.summary())
             != Some(&SubtreeSummary::Revisions(coverage))
@@ -183,19 +221,30 @@ impl WriteTable {
             });
         }
         let mut snapshot = (**snapshot).clone();
-        // Keep both source-owned decoded pages and the consumer's reservation.
-        let pin = self
-            .inner
-            .publication
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .2
-            .view
-            .protection
-            .clone()
-            .ok_or_else(|| crate::checkpoint::corrupt("missing recovered root capability"))?;
-        pin.authenticate(object.bytes.as_slice())?;
-        snapshot.lease = Some(Arc::new((snapshot.lease.take(), lease, pin)));
+        snapshot.exact = Some(Arc::new(
+            super::exact::recover(
+                &self.inner,
+                objects,
+                remote.bounds,
+                &value["pk"],
+                head.current.generation,
+                head.current.checkpoint,
+                deadline,
+            )
+            .await?,
+        ));
+        super::recovery_coverage::verify(&self.inner, &snapshot, objects, remote.bounds, deadline)
+            .await?;
+        super::exact::install_snapshot(&self.inner, &snapshot).await?;
+        // The manifest bounds the decoded root references and the pin's child list.
+        // Custom sources retain their own lease if they keep decoded pages.
+        let retained = reserve(
+            "Q retained",
+            allocation,
+            limits.index_retained_bytes,
+            limits.index_retained_global_bytes,
+        )?;
+        snapshot.lease = Some(Retained::new((snapshot.lease.take(), retained, pin)));
         let snapshot = Arc::new(snapshot);
         let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
         if gate.active || gate.closed {
@@ -208,7 +257,7 @@ impl WriteTable {
             .publication
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if p.0.ingested != 0 || p.2.view.queryable != 0 {
+        if p.runs.ingested != 0 || p.index.view.queryable != 0 {
             return Err(crate::checkpoint::corrupt(
                 "recovery baseline already installed",
             ));
@@ -217,23 +266,30 @@ impl WriteTable {
         let mut runs = super::RunStore::default();
         runs.ingested = c;
         runs.covered = c;
-        let mut view = (*p.2.view).clone();
+        let mut view = (*p.index.view).clone();
         view.queryable = c;
         view.tail = runs.pin(self.identity().clone(), c, c)?;
         view.directories = Some(snapshot);
         view.epoch += 1;
-        *self
-            .inner
-            .pk_source
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = roots.primary;
-        *self
+        // Explicit recovery supplies the lookup readers. Automatic composition
+        // installed these same handles when it prepared the private table.
+        let mut primary = self.inner.pk_source.lock().map_err(|_| super::failed())?;
+        if !Arc::ptr_eq(&primary, &roots.primary) {
+            *primary = roots.primary;
+        }
+        let mut operations = self
             .inner
             .operation_source
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(roots.operations);
-        p.0 = runs;
-        let old = std::mem::replace(&mut p.2.view, Arc::new(view));
+            .map_err(|_| super::failed())?;
+        if !operations
+            .as_ref()
+            .is_some_and(|source| Arc::ptr_eq(source, &roots.operations))
+        {
+            *operations = Some(roots.operations);
+        }
+        p.runs = runs;
+        let old = std::mem::replace(&mut p.index.view, Arc::new(view));
         drop(p);
         drop(gate);
         drop(old);

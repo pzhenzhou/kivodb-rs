@@ -13,8 +13,9 @@ use super::{
     ROWS_PER_FILE, S3_FLUSHES, TIMING_SAMPLES, UNKNOWN_SAMPLES, measurement_config, print,
     selected, workload,
 };
-use crate::api::{EngineError, QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
 use crate::checkpoint::compaction::{Readers, sim};
+use crate::domain::error::EngineError;
 use crate::object_store::S3Store;
 use crate::storage::analytics::file_write::DataObjects;
 

@@ -11,10 +11,11 @@ use std::sync::Arc;
 use tokio::time::Instant;
 
 use self::publication::SnapshotPublication;
-use crate::api::EngineError;
-use crate::checkpoint;
 use crate::common::config::{AnalyticsFormatLimits, GcPersistenceConfig};
+use crate::domain::error::EngineError;
+use crate::domain::failure;
 use crate::gc::control::{self, ConfirmedRoot, GcRevision};
+use crate::resources::Retained;
 use crate::storage::analytics::DirectoryKind;
 use crate::storage::analytics::file_write::{DataObjects, FileWriter};
 use crate::storage::analytics::pack::{PackProposal, PackedCandidate};
@@ -31,7 +32,7 @@ pub struct Recovered {
     graph: Tree,
     graph_job: Tree,
     sweep: Tree,
-    _lease: Arc<dyn Send + Sync>,
+    _lease: Retained,
 }
 impl Recovered {
     pub fn current(&self) -> &ConfirmedRoot {
@@ -78,7 +79,7 @@ impl Recovered {
 
 /// Construct the canonical empty work index before explicit initialization.
 pub fn empty_work(database: &str, limits: AnalyticsFormatLimits) -> Result<Tree, EngineError> {
-    Tree::empty(format::binding(database, 0), limits).map_err(checkpoint::corrupt)
+    Tree::empty(format::binding(database, 0), limits).map_err(failure::corrupt)
 }
 
 /// Construct the source index for explicit initialization.
@@ -87,7 +88,7 @@ pub fn empty_source(database: &str, limits: AnalyticsFormatLimits) -> Result<Tre
         format::index_binding(database, DirectoryKind::GcSource, 0)?,
         limits,
     )
-    .map_err(checkpoint::corrupt)
+    .map_err(failure::corrupt)
 }
 
 /// Construct the graph index for explicit initialization.
@@ -96,7 +97,7 @@ pub fn empty_graph(database: &str, limits: AnalyticsFormatLimits) -> Result<Tree
         format::index_binding(database, DirectoryKind::GcGraph, 0)?,
         limits,
     )
-    .map_err(checkpoint::corrupt)
+    .map_err(failure::corrupt)
 }
 
 /// Construct the graph job index for explicit initialization.
@@ -105,7 +106,7 @@ pub fn empty_graph_job(database: &str, limits: AnalyticsFormatLimits) -> Result<
         format::index_binding(database, DirectoryKind::GcGraphJob, 0)?,
         limits,
     )
-    .map_err(checkpoint::corrupt)
+    .map_err(failure::corrupt)
 }
 
 /// Construct the sweep index for explicit initialization.
@@ -114,7 +115,7 @@ pub fn empty_sweep(database: &str, limits: AnalyticsFormatLimits) -> Result<Tree
         format::index_binding(database, DirectoryKind::GcSweep, 0)?,
         limits,
     )
-    .map_err(checkpoint::corrupt)
+    .map_err(failure::corrupt)
 }
 
 /// All five indexes are required. The caller builds changes from one recovered
@@ -136,7 +137,7 @@ impl IndexCommit {
     fn new(candidate: Candidate) -> Result<Self, EngineError> {
         Ok(Self {
             level: candidate.tree.binding().level,
-            packs: PackProposal::new(candidate).map_err(checkpoint::corrupt)?,
+            packs: PackProposal::new(candidate).map_err(failure::corrupt)?,
             packed: None,
         })
     }
@@ -183,7 +184,7 @@ impl<S: DataObjects> Commit<S> {
         fence: String,
         candidates: Candidates,
         config: GcPersistenceConfig,
-        lease: Arc<dyn Send + Sync>,
+        lease: Retained,
     ) -> Result<Self, EngineError> {
         config
             .validate()
@@ -203,7 +204,7 @@ impl<S: DataObjects> Commit<S> {
                 || candidate.tree.limits() != candidates.work.tree.limits()
                 || !candidate.mismatches.is_empty()
             {
-                return Err(checkpoint::corrupt(
+                return Err(failure::corrupt(
                     "GC index candidate binding or expectations",
                 ));
             }
@@ -211,12 +212,12 @@ impl<S: DataObjects> Commit<S> {
         if *binding != format::binding(&binding.table, binding.level)
             || !candidates.work.mismatches.is_empty()
         {
-            return Err(checkpoint::corrupt(
+            return Err(failure::corrupt(
                 "GC work candidate binding or expectations",
             ));
         }
         if parent.is_some_and(|parent| parent.database() != binding.table) {
-            return Err(checkpoint::corrupt("GC candidate database"));
+            return Err(failure::corrupt("GC candidate database"));
         }
         let snapshot = format::Snapshot::new(
             binding.table.clone(),
@@ -276,7 +277,7 @@ pub async fn recover<S: DataObjects>(
         })?;
     let control_lease = writer.reserve_artifact_metadata(config.snapshot_decoded_bytes)?;
     let current = control::load(objects, database, config.snapshot_bytes, deadline).await?;
-    checkpoint::bound(
+    failure::bound(
         "GC snapshot bytes",
         current.snapshot().length,
         config.snapshot_bytes as u64,
@@ -287,20 +288,13 @@ pub async fn recover<S: DataObjects>(
     let bytes = writer
         .read_metadata_before(current.snapshot().clone(), config.snapshot_bytes, deadline)
         .await?;
-    // Decode under the reserved metadata budget off the async worker.
-    let owned_config = config.clone();
-    let held = lease.clone();
-    let snapshot = tokio::task::spawn_blocking(move || {
-        let _lease = held;
-        format::Snapshot::decode(bytes.bytes(), &owned_config)
-    })
-    .await
-    .map_err(checkpoint::worker_error)??;
+    // The recovered snapshot keeps the metadata reservation through decoding.
+    let snapshot = format::Snapshot::decode(bytes.bytes(), config)?;
     if snapshot.database != database
         || snapshot.revision != current.revision()
         || snapshot.fence != current.fence()
     {
-        return Err(checkpoint::corrupt("GC snapshot authority binding"));
+        return Err(failure::corrupt("GC snapshot authority binding"));
     }
     let tree = snapshot.tree()?;
     let source = snapshot.source_tree()?;
@@ -315,7 +309,7 @@ pub async fn recover<S: DataObjects>(
         graph,
         graph_job,
         sweep,
-        _lease: lease,
+        _lease: Retained::from_arc(lease),
     })
 }
 
@@ -323,8 +317,8 @@ fn snapshot_allocation(encoded: u64, config: &GcPersistenceConfig) -> Result<u64
     let decoded = encoded
         .checked_mul(32)
         .and_then(|bytes| bytes.checked_add(4096))
-        .ok_or_else(|| checkpoint::corrupt("GC snapshot allocation overflow"))?;
-    checkpoint::bound("GC snapshot decode", decoded, config.snapshot_decoded_bytes)?;
+        .ok_or_else(|| failure::corrupt("GC snapshot allocation overflow"))?;
+    failure::bound("GC snapshot decode", decoded, config.snapshot_decoded_bytes)?;
     Ok(decoded)
 }
 

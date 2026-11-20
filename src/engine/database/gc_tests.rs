@@ -8,9 +8,9 @@ use tokio::sync::{Semaphore, watch};
 use tokio::time::Instant;
 
 use super::Database;
-use crate::api::EngineError;
 use crate::catalog::{CatalogError, MetadataObjects};
 use crate::common::config::KivoConfig;
+use crate::domain::error::EngineError;
 use crate::gc::{GraphRequest, GraphSource, control};
 use crate::object_store::{
     self, ListedObject, MaintenanceObjects, Object, ObjectBytes, ObjectError, ObjectIdentity,
@@ -25,7 +25,10 @@ struct Store {
     objects: Mutex<HashMap<ObjectKey, Object>>,
     version: AtomicUsize,
     gc_writes: AtomicUsize,
+    gc_threads: Mutex<Vec<String>>,
     block: AtomicBool,
+    close_block: AtomicBool,
+    close_thread: Mutex<Option<String>>,
     lose_reply: AtomicBool,
     entered: Semaphore,
     release: Semaphore,
@@ -37,7 +40,10 @@ impl Default for Store {
             objects: Mutex::new(HashMap::new()),
             version: AtomicUsize::new(0),
             gc_writes: AtomicUsize::new(0),
+            gc_threads: Mutex::new(Vec::new()),
             block: AtomicBool::new(false),
+            close_block: AtomicBool::new(false),
+            close_thread: Mutex::new(None),
             lose_reply: AtomicBool::new(false),
             entered: Semaphore::new(0),
             release: Semaphore::new(0),
@@ -73,6 +79,10 @@ impl MetadataObjects for Store {
     ) -> Result<ObjectIdentity, ObjectError> {
         let is_gc = key.as_str() == CURRENT;
         if is_gc {
+            self.gc_threads
+                .lock()
+                .unwrap()
+                .push(std::thread::current().name().unwrap_or("unnamed").into());
             self.gc_writes.fetch_add(1, Ordering::SeqCst);
             if self.block.swap(false, Ordering::SeqCst) {
                 self.entered.add_permits(1);
@@ -109,6 +119,11 @@ impl MetadataObjects for Store {
     }
 
     async fn close(&self) {
+        *self.close_thread.lock().unwrap() = std::thread::current().name().map(str::to_owned);
+        if self.close_block.swap(false, Ordering::SeqCst) {
+            self.entered.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+        }
         self.closed.send_modify(|count| *count += 1);
     }
 }
@@ -161,13 +176,22 @@ async fn gc_database_bootstrap_creates_and_fences_metadata_without_tables() {
     let config = config(&directory);
     let store = Arc::new(Store::default());
     let database = Database::initialize_with_analytics_recovery(
-        store.clone(),
+        crate::RuntimeObjects::new(store.clone()).unwrap(),
         config.clone(),
         "database".into(),
         Arc::new(UnavailableRecoverySource),
     )
     .await
     .unwrap();
+    assert!(!store.gc_threads.lock().unwrap().is_empty());
+    assert!(
+        store
+            .gc_threads
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|name| name == "kivodb-maintenance")
+    );
     let root = control::load(
         store.as_ref(),
         "database",
@@ -194,7 +218,7 @@ async fn gc_database_bootstrap_creates_and_fences_metadata_without_tables() {
             .is_some()
     );
     let duplicate = Database::open_with_analytics_recovery(
-        store.clone(),
+        crate::RuntimeObjects::new(store.clone()).unwrap(),
         config.clone(),
         "database".into(),
         Arc::new(UnavailableRecoverySource),
@@ -220,7 +244,7 @@ async fn gc_database_bootstrap_creates_and_fences_metadata_without_tables() {
     assert_eq!(ledger.used("file metadata"), 0);
     assert_eq!(ledger.used("file temporary"), 0);
     let reopened = Database::open_with_analytics_recovery(
-        store.clone(),
+        crate::RuntimeObjects::new(store.clone()).unwrap(),
         config.clone(),
         "database".into(),
         Arc::new(UnavailableRecoverySource),
@@ -260,7 +284,7 @@ async fn initialize(
     config: KivoConfig,
 ) -> Result<Database<Store>, CatalogError> {
     Database::initialize_with_analytics_recovery(
-        store,
+        crate::RuntimeObjects::new(store).unwrap(),
         config,
         "database".into(),
         Arc::new(UnavailableRecoverySource),
@@ -270,7 +294,7 @@ async fn initialize(
 
 async fn open(store: Arc<Store>, config: KivoConfig) -> Result<Database<Store>, CatalogError> {
     Database::open_with_analytics_recovery(
-        store,
+        crate::RuntimeObjects::new(store).unwrap(),
         config,
         "database".into(),
         Arc::new(UnavailableRecoverySource),
@@ -537,4 +561,115 @@ async fn gc_database_complete_graph_still_requires_backend_delete_capability() {
         Err(EngineError::Object(ObjectError::Unsupported(_)))
     ));
     database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn database_close_cancellation_and_concurrent_observers_join_owned_runtimes() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = config(&directory);
+    config.gc.enabled = false;
+    config.threads.total = 5;
+    let store = Arc::new(Store::default());
+    let database = initialize(store.clone(), config).await.unwrap();
+    let executors = database.inner.executors.clone();
+    store.close_block.store(true, Ordering::SeqCst);
+    let observer = database.clone();
+    let closing = tokio::spawn(async move { observer.close().await });
+    store.entered.acquire().await.unwrap().forget();
+    assert_eq!(
+        store.close_thread.lock().unwrap().as_deref(),
+        Some("kivodb-write")
+    );
+    closing.abort();
+    assert!(closing.await.unwrap_err().is_cancelled());
+    assert!(database.inner.complete.borrow().is_none());
+    // A second Close observes the accepted work; cancellation did not revoke it.
+    let second = database.clone();
+    let waiting = tokio::spawn(async move { second.close().await });
+    store.release.add_permits(1);
+    database.close().await.unwrap();
+    waiting.await.unwrap().unwrap();
+    assert_eq!(*store.closed.borrow(), 1);
+    for handle in [
+        executors.write,
+        executors.index,
+        executors.checkpoint,
+        executors.maintenance,
+    ] {
+        assert!(handle.spawn(async {}).await.unwrap_err().is_cancelled());
+    }
+    database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn database_close_from_owned_runtime_drains_without_self_join() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = config(&directory);
+    config.gc.enabled = false;
+    let store = Arc::new(Store::default());
+    let database = initialize(store, config).await.unwrap();
+    let owner = database.clone();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    database.inner.executors.write.spawn(async move {
+        let result = owner.close().await;
+        let _ = send.send(result);
+    });
+    receive.await.unwrap().unwrap();
+    database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn database_drop_without_close_is_safe_inside_async_context() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = config(&directory);
+    config.gc.enabled = false;
+    let database = initialize(Arc::new(Store::default()), config)
+        .await
+        .unwrap();
+    let owner = Arc::downgrade(&database.inner);
+    let (retained, released) = tokio::sync::oneshot::channel::<()>();
+    let (started, start) = tokio::sync::oneshot::channel();
+    database.inner.executors.index.spawn(async move {
+        let _retained = retained;
+        started.send(()).unwrap();
+        std::future::pending::<()>().await;
+    });
+    start.await.unwrap();
+    drop(database);
+    assert!(owner.upgrade().is_none());
+    assert!(released.await.is_err());
+}
+
+#[tokio::test]
+async fn default_startup_checks_range_capability_before_side_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(&dir);
+    config.gc.enabled = false;
+    let store = Arc::new(Store::default());
+    for initialize in [true, false] {
+        let result = if initialize {
+            Database::initialize(store.clone(), config.clone(), "database".into()).await
+        } else {
+            Database::open(store.clone(), config.clone(), "database".into()).await
+        };
+        assert!(matches!(result, Err(CatalogError::Unsupported(_))));
+        assert!(store.objects.lock().unwrap().is_empty());
+        assert!(
+            !std::path::Path::new(&config.wal.dir)
+                .join("STORE.json")
+                .exists()
+        );
+    }
+    Database::initialize_metadata_only(store.clone(), config.clone(), "database".into())
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    Database::open_metadata_only(store, config, "database".into())
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
 }

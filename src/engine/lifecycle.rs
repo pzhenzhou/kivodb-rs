@@ -11,10 +11,35 @@ use crate::catalog::{ActivationProof, CatalogError, MetadataObjects, RejectedDdl
 use crate::common::config::KivoConfig;
 use crate::common::identity::LogIdentity;
 use crate::common::schema::TableDef;
+use crate::domain::error::EngineError;
+use crate::query::QueryObjects;
+use crate::runtime::{Executors, RuntimeObjects};
+use crate::storage::analytics::read::ObjectRangeSource;
 use crate::wal::{
     RecoveryBaseline, RecoveryReader, RevisionToken, SchemaDefinition, WalStorage, WalStore,
 };
-use crate::write::{WriteService, WriteTable};
+use crate::write::recovery::RecoverySource;
+use crate::write::{RemoteBounds, WriteService, WriteTable};
+
+type InstallReaders<O> =
+    fn(&WriteTable, &RuntimeObjects<O>) -> Result<Arc<dyn RecoverySource>, EngineError>;
+
+pub(crate) enum Readers<O: MetadataObjects> {
+    Explicit(Arc<dyn RecoverySource>),
+    Automatic(InstallReaders<O>),
+}
+impl<O: MetadataObjects> Readers<O> {
+    fn prepare(
+        &self,
+        table: &WriteTable,
+        objects: &RuntimeObjects<O>,
+    ) -> Result<Arc<dyn RecoverySource>, CatalogError> {
+        match self {
+            Self::Explicit(source) => Ok(source.clone()),
+            Self::Automatic(install) => install(table, objects).map_err(recovery_error),
+        }
+    }
+}
 
 const PREPARED: u8 = 0;
 const ACTIVE: u8 = 1;
@@ -36,7 +61,7 @@ struct TableRuntime {
 }
 /// Fenced authority and private base/tail replay. Admission opens only at activation.
 pub struct EngineLifecycle<O: MetadataObjects> {
-    objects: Arc<O>,
+    objects: RuntimeObjects<O>,
     wal: Arc<WalStore>,
     limits: Limits,
     writers: Arc<WriteService>,
@@ -44,22 +69,36 @@ pub struct EngineLifecycle<O: MetadataObjects> {
     tables: Arc<Mutex<HashMap<LogIdentity, Arc<TableRuntime>>>>,
     retirement: Arc<retirement::Owner>,
     closed: AtomicBool,
-    recovery: Arc<dyn crate::write::recovery::RecoverySource>,
-    require_analytics: bool,
+    recovery: Readers<O>,
 }
+/// Checkpoint publication reuses the Catalog control-object bounds. This is
+/// the only place that derives them.
+pub(crate) fn remote_bounds(limits: &Limits) -> RemoteBounds {
+    RemoteBounds {
+        control: limits.control(),
+        operation_timeout: limits.catalog.operation_timeout,
+    }
+}
+
 impl<O: MetadataObjects> EngineLifecycle<O> {
     pub(crate) fn new(
-        objects: Arc<O>,
+        objects: RuntimeObjects<O>,
         wal: Arc<WalStore>,
         config: &KivoConfig,
         limits: Limits,
+        executors: Executors,
     ) -> Result<Self, CatalogError> {
         let operation_ids = Arc::new(
             crate::write::operation_id::TimeOrderedIds::new()
                 .map_err(|e| CatalogError::Lifecycle(e.to_string()))?,
         );
-        let writers = WriteService::new_with_ids(wal.clone(), config, operation_ids)
-            .map_err(|e| CatalogError::Lifecycle(e.to_string()))?;
+        let queries = QueryObjects {
+            source: Arc::new(ObjectRangeSource::new(objects.read.clone())),
+            retry_quota: objects.retry_quota.clone(),
+        };
+        let writers =
+            WriteService::with_executors(wal.clone(), config, operation_ids, executors, queries)
+                .map_err(|e| CatalogError::Lifecycle(e.to_string()))?;
         let tables = Arc::new(Mutex::new(HashMap::new()));
         let retirement = retirement::Owner::start(wal.clone(), tables.clone(), writers.clone());
         Ok(Self {
@@ -71,18 +110,14 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
             slots: Arc::new(Semaphore::new(config.wal.max_open_logs)),
             tables,
             closed: AtomicBool::new(false),
-            recovery: Arc::new(crate::write::recovery::UnavailableRecoverySource),
-            require_analytics: false,
+            recovery: Readers::Explicit(Arc::new(
+                crate::write::recovery::UnavailableRecoverySource,
+            )),
         })
     }
 
-    pub(crate) fn with_recovery(
-        mut self,
-        source: Arc<dyn crate::write::recovery::RecoverySource>,
-        require_analytics: bool,
-    ) -> Self {
+    pub(crate) fn with_recovery(mut self, source: Readers<O>) -> Self {
         self.recovery = source;
-        self.require_analytics = require_analytics;
         self
     }
 
@@ -90,12 +125,20 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
         self.writers.protection.recovered();
     }
 
-    pub(crate) fn protection(&self) -> Arc<crate::gc::Registry> {
+    pub(crate) fn gc_client(&self) -> Arc<crate::gc::Client> {
+        self.writers.gc_client.clone()
+    }
+
+    pub(crate) fn protection(&self) -> Arc<crate::protection::Registry> {
         self.writers.protection.clone()
     }
 
     pub(crate) fn resources(&self) -> Arc<crate::resources::Ledger> {
         self.writers.resources.clone()
+    }
+
+    pub(crate) fn queries(&self) -> &Arc<crate::query::QueryService> {
+        &self.writers.queries
     }
 
     pub(crate) fn seal_writes(&self) {
@@ -107,16 +150,19 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
         }
     }
 
-    pub fn writer(&self, identity: &LogIdentity) -> Result<WriteTable, crate::api::EngineError> {
+    pub fn writer(
+        &self,
+        identity: &LogIdentity,
+    ) -> Result<WriteTable, crate::domain::error::EngineError> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(crate::api::EngineError::Closed);
+            return Err(crate::domain::error::EngineError::Closed);
         }
         let tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
         let runtime = tables
             .get(identity)
-            .ok_or(crate::api::EngineError::NotFound)?;
+            .ok_or(crate::domain::error::EngineError::NotFound)?;
         if runtime.state.load(Ordering::Acquire) != ACTIVE {
-            return Err(crate::api::EngineError::NotFound);
+            return Err(crate::domain::error::EngineError::NotFound);
         }
         Ok(runtime.writer.clone())
     }
@@ -202,14 +248,9 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
         definition: Arc<TableDef>,
         operation: String,
     ) -> Result<PreparedTable, CatalogError> {
-        if self.require_analytics && definition.history_format_control().is_none() {
+        if definition.history_format_control().is_none() {
             return Err(CatalogError::Unsupported(
                 "legacy table in analytics composition".into(),
-            ));
-        }
-        if definition.history_format_control().is_some() && !self.require_analytics {
-            return Err(CatalogError::Unsupported(
-                "analytics checkpoint initialization is not installed".into(),
             ));
         }
         let initial = schema(&definition)?;
@@ -221,18 +262,24 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                 .create_history(id, initial)
                 .await
                 .map_err(wal_error)?;
-            let base =
-                super::authority::initialize(self.objects.as_ref(), &definition, &self.limits)
-                    .await?;
+            let base = super::authority::initialize(
+                self.objects.write.as_ref(),
+                &definition,
+                &self.limits,
+            )
+            .await?;
             token
                 .runtime
                 .writer
                 .bind_base(&base)
                 .map_err(|error| CatalogError::Lifecycle(error.to_string()))?;
-            token
-                .runtime
-                .writer
-                .bind_remote(self.objects.clone(), self.limits.clone(), base);
+            token.runtime.writer.bind_remote(
+                self.objects.checkpoint.clone(),
+                remote_bounds(&self.limits),
+                base,
+            );
+            self.recovery
+                .prepare(&token.runtime.writer, &self.objects)?;
             Ok::<(), CatalogError>(())
         }
         .await;
@@ -248,10 +295,9 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
         definition: Arc<TableDef>,
         operation: String,
     ) -> Result<PreparedTable, CatalogError> {
-        if self.require_analytics
-            && crate::storage::analytics::HistoryFormat::from_definition(&definition)
-                .map_err(|e| CatalogError::Unsupported(e.to_string()))?
-                .is_none()
+        if crate::storage::analytics::HistoryFormat::from_definition(&definition)
+            .map_err(|e| CatalogError::Unsupported(e.to_string()))?
+            .is_none()
         {
             return Err(CatalogError::Unsupported(
                 "legacy table in analytics startup".into(),
@@ -260,39 +306,27 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
         let token = self.reserve(definition.clone(), operation)?;
         let result = async {
             let base =
-                super::authority::restore(self.objects.as_ref(), &definition, &self.limits).await?;
+                super::authority::restore(self.objects.write.as_ref(), &definition, &self.limits)
+                    .await?;
             token
                 .runtime
                 .writer
                 .bind_base(&base)
                 .map_err(|error| CatalogError::Lifecycle(error.to_string()))?;
-            token
+            token.runtime.writer.bind_remote(
+                self.objects.checkpoint.clone(),
+                remote_bounds(&self.limits),
+                base,
+            );
+            let source = self
+                .recovery
+                .prepare(&token.runtime.writer, &self.objects)?;
+            let recovered_position = token
                 .runtime
                 .writer
-                .bind_remote(self.objects.clone(), self.limits.clone(), base);
-            let analytics = crate::storage::analytics::HistoryFormat::from_definition(&definition)
-                .map_err(|e| CatalogError::Unsupported(e.to_string()))?
-                .is_some();
-            let (recovered_base, recovered_position) = if analytics {
-                let position = token
-                    .runtime
-                    .writer
-                    .recover_analytics(self.recovery.as_ref())
-                    .await
-                    .map_err(recovery_error)?;
-                (None, position)
-            } else {
-                let base = token
-                    .runtime
-                    .writer
-                    .recover_base()
-                    .await
-                    .map_err(recovery_error)?;
-                let position = base
-                    .as_ref()
-                    .map_or((0, 1), |b| (b.manifest.target, b.manifest.generation));
-                (base, position)
-            };
+                .recover_analytics(source.as_ref(), self.objects.write.as_ref())
+                .await
+                .map_err(recovery_error)?;
             let wal = self.wal.clone();
             let id = definition.identity().clone();
             let initial = schema(&definition)?;
@@ -315,11 +349,6 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                     ));
                 }
                 let (checkpoint, generation) = recovered_position;
-                if let Some(base) = recovered_base {
-                    writer
-                        .restore_checkpoint(base)
-                        .map_err(|e| CatalogError::Corruption(e.to_string()))?;
-                }
                 let mut reader = wal
                     .recover(RecoveryBaseline {
                         checkpoint: RevisionToken {
@@ -335,14 +364,17 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                     .map_err(wal_error)?;
                 while let Some(record) = reader.next().map_err(wal_error)? {
                     writer.replay(record).map_err(|e| match e {
-                        crate::api::EngineError::Unsupported { operation } => {
+                        crate::domain::error::EngineError::Unsupported { operation } => {
                             CatalogError::Unsupported(operation.into())
                         }
-                        crate::api::EngineError::ResourceExhausted { .. } => {
+                        crate::domain::error::EngineError::ResourceExhausted { .. }
+                        | crate::domain::error::EngineError::ReservationRejected(_) => {
                             CatalogError::ResourceExhausted
                         }
                         e => CatalogError::Corruption(e.to_string()),
                     })?;
+                    #[cfg(test)]
+                    crate::write::recovery_crashpoint("during_replay");
                 }
                 #[cfg(test)]
                 crate::write::recovery_crashpoint("before_finish");
@@ -486,7 +518,8 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
             }
             // Fence any old checkpoint writer even though DROP no longer needs its data.
             let head =
-                super::authority::restore(self.objects.as_ref(), &definition, &self.limits).await?;
+                super::authority::restore(self.objects.write.as_ref(), &definition, &self.limits)
+                    .await?;
             let authority = head.bootstrap.as_ref().ok_or_else(|| {
                 CatalogError::Corruption("missing retired bootstrap authority".into())
             })?;
@@ -577,14 +610,27 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
     }
 }
 
-fn recovery_error(error: crate::api::EngineError) -> CatalogError {
+fn recovery_error(error: crate::domain::error::EngineError) -> CatalogError {
     match error {
-        crate::api::EngineError::Unsupported { operation } => {
+        crate::domain::error::EngineError::Unsupported { operation } => {
             CatalogError::Unsupported(operation.into())
         }
-        crate::api::EngineError::ResourceExhausted { .. }
-        | crate::api::EngineError::CheckpointCapacity { .. } => CatalogError::ResourceExhausted,
-        crate::api::EngineError::Corruption { reason } => CatalogError::Corruption(reason),
+        crate::domain::error::EngineError::Object(
+            crate::object_store::ObjectError::ResourceExhausted,
+        )
+        | crate::domain::error::EngineError::ResourceExhausted { .. }
+        | crate::domain::error::EngineError::ReservationRejected(_)
+        | crate::domain::error::EngineError::CheckpointCapacity { .. } => {
+            CatalogError::ResourceExhausted
+        }
+        crate::domain::error::EngineError::Corruption { reason } => {
+            CatalogError::Corruption(reason)
+        }
+        crate::domain::error::EngineError::Object(
+            source @ (crate::object_store::ObjectError::NotFound
+            | crate::object_store::ObjectError::PreconditionFailed
+            | crate::object_store::ObjectError::Corruption(_)),
+        ) => CatalogError::Corruption(source.to_string()),
         error => CatalogError::RecoveryRequired(error.to_string()),
     }
 }

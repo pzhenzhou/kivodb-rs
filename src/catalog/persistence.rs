@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use super::{CatalogError, DdlReceipt, MetadataObjects};
-use crate::common::config::{CatalogConfig, ObjectLimits, SchemaLimits};
+use crate::common::config::{CURRENT_POINTER_BYTES, CatalogConfig, ObjectLimits, SchemaLimits};
 use crate::common::identity::fresh_id;
 use crate::common::schema::{Definition, TableDef};
+use crate::object_store::control::{self, ControlBounds};
 use crate::object_store::*;
 
 pub(crate) const CURRENT: &str = "rust-v1/catalog/CURRENT.json";
@@ -55,69 +56,26 @@ impl Limits {
     pub fn deadline(&self) -> Instant {
         Instant::now() + self.catalog.operation_timeout
     }
+
+    /// Per-request bounds for Catalog control objects.
+    pub fn control(&self) -> ControlBounds {
+        ControlBounds {
+            attempts: self.objects.resolution_attempts,
+            io_timeout: self.catalog.io_timeout,
+        }
+    }
 }
 pub(crate) fn key(key: impl Into<String>) -> Result<ObjectKey, CatalogError> {
     Ok(ObjectKey::new(key)?)
 }
 pub(crate) fn encode<T: Serialize>(value: &T, max: usize) -> Result<ObjectBytes, CatalogError> {
-    // Enforce the limit while serializing, before an oversized snapshot exists.
-    struct Bounded {
-        bytes: Vec<u8>,
-        max: usize,
-        exhausted: bool,
-    }
-    impl std::io::Write for Bounded {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if bytes.len() > self.max.saturating_sub(self.bytes.len()) {
-                self.exhausted = true;
-                return Err(std::io::Error::other("metadata capacity exceeded"));
-            }
-            let required = self.bytes.len() + bytes.len();
-            if required > self.bytes.capacity() {
-                let capacity = required
-                    .max(self.bytes.capacity().saturating_mul(2))
-                    .min(self.max);
-                if self
-                    .bytes
-                    .try_reserve_exact(capacity - self.bytes.len())
-                    .is_err()
-                {
-                    self.exhausted = true;
-                    return Err(std::io::Error::other("metadata allocation failed"));
-                }
-            }
-            self.bytes.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut output = Bounded {
-        bytes: Vec::new(),
-        max,
-        exhausted: false,
-    };
-    if let Err(error) = serde_json::to_writer(&mut output, value) {
-        return Err(if output.exhausted {
-            CatalogError::ResourceExhausted
-        } else {
-            CatalogError::InvalidInput(error.to_string())
-        });
-    }
-    ObjectBytes::new(output.bytes, max).map_err(CatalogError::from)
+    Ok(control::encode(value, max)?)
 }
 pub(crate) fn decode<T: serde::de::DeserializeOwned>(
     bytes: &[u8],
     max: usize,
 ) -> Result<T, CatalogError> {
-    let limits = SchemaLimits {
-        max_definition_bytes: max,
-        ..SchemaLimits::default()
-    };
-    crate::common::schema::decode_json(bytes, &limits)
-        .map_err(|e| CatalogError::Corruption(e.to_string()))
+    Ok(control::decode(bytes, max)?)
 }
 pub(crate) async fn read<O: MetadataObjects>(
     objects: &O,
@@ -126,24 +84,7 @@ pub(crate) async fn read<O: MetadataObjects>(
     limits: &Limits,
     deadline: Instant,
 ) -> Result<Object, CatalogError> {
-    let mut last = ObjectError::Transient("read deadline".into());
-    for _ in 0..limits.objects.resolution_attempts {
-        if Instant::now() >= deadline {
-            break;
-        }
-        match tokio::time::timeout_at(
-            deadline.min(Instant::now() + limits.catalog.io_timeout),
-            objects.read(target.clone(), max),
-        )
-        .await
-        {
-            Ok(Ok(object)) => return Ok(object),
-            Ok(Err(e @ ObjectError::Transient(_))) => last = e,
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) => last = ObjectError::Transient("read deadline".into()),
-        }
-    }
-    Err(last.into())
+    Ok(control::read(objects, target, max, &limits.control(), deadline).await?)
 }
 pub(crate) async fn put<O: MetadataObjects>(
     objects: &O,
@@ -153,15 +94,7 @@ pub(crate) async fn put<O: MetadataObjects>(
     limits: &Limits,
     deadline: Instant,
 ) -> Result<ObjectIdentity, ObjectError> {
-    if Instant::now() >= deadline {
-        return Err(ObjectError::OutcomeUnknown("operation deadline".into()));
-    }
-    tokio::time::timeout_at(
-        deadline.min(Instant::now() + limits.catalog.io_timeout),
-        objects.put(key, bytes, condition),
-    )
-    .await
-    .map_err(|_| ObjectError::OutcomeUnknown("write deadline".into()))?
+    control::put(objects, key, bytes, condition, &limits.control(), deadline).await
 }
 /// Create-only object resolution may confirm matching bytes. Absence after an
 /// unknown write is not a rejection. Never delete a possibly committed artifact.
@@ -172,47 +105,7 @@ pub(crate) async fn immutable<O: MetadataObjects>(
     limits: &Limits,
     deadline: Instant,
 ) -> Result<ObjectIdentity, CatalogError> {
-    let mut unknown = false;
-    for _ in 0..limits.objects.resolution_attempts {
-        match put(
-            objects,
-            key.clone(),
-            bytes.clone(),
-            WriteCondition::IfAbsent,
-            limits,
-            deadline,
-        )
-        .await
-        {
-            Ok(id) => return Ok(id),
-            Err(ObjectError::OutcomeUnknown(_)) => unknown = true,
-            Err(e @ ObjectError::Unclassified { .. }) => return Err(e.into()),
-            Err(ObjectError::PreconditionFailed) => {}
-            Err(e) if !unknown => return Err(e.into()),
-            Err(_) => {}
-        }
-        match read(
-            objects,
-            ReadTarget::Latest(key.clone()),
-            bytes.len(),
-            limits,
-            deadline,
-        )
-        .await
-        {
-            Ok(object) if object.bytes.as_slice() == bytes.as_slice() => return Ok(object.identity),
-            Ok(_) => {
-                return Err(CatalogError::Conflict(
-                    "immutable object bytes differ".into(),
-                ));
-            }
-            Err(e) if !unknown => return Err(e),
-            Err(_) => {}
-        }
-    }
-    Err(CatalogError::OutcomeUnknown {
-        operation: key.as_str().into(),
-    })
+    Ok(control::immutable(objects, key, bytes, &limits.control(), deadline).await?)
 }
 pub(crate) fn definitions(
     snapshot: &Snapshot,
@@ -297,12 +190,12 @@ pub(crate) async fn load<O: MetadataObjects>(
     let current = read(
         objects,
         ReadTarget::Latest(key(CURRENT)?),
-        64 << 10,
+        CURRENT_POINTER_BYTES,
         limits,
         deadline,
     )
     .await?;
-    let pointer: Pointer = decode(current.bytes.as_slice(), 64 << 10)?;
+    let pointer: Pointer = decode(current.bytes.as_slice(), CURRENT_POINTER_BYTES)?;
     if pointer.format != 1 {
         return Err(CatalogError::Unsupported("catalog CURRENT format".into()));
     }
@@ -323,7 +216,7 @@ pub(crate) async fn load<O: MetadataObjects>(
         deadline,
     )
     .await
-    .map_err(required)?;
+    .map_err(CatalogError::required)?;
     let snapshot: Snapshot = decode(object.bytes.as_slice(), limits.max())?;
     if snapshot.database != database || snapshot.generation != pointer.generation {
         return Err(CatalogError::Corruption(
@@ -338,14 +231,6 @@ pub(crate) async fn load<O: MetadataObjects>(
         definitions,
     })
 }
-pub(crate) fn required(error: CatalogError) -> CatalogError {
-    match error {
-        CatalogError::Object(ObjectError::NotFound | ObjectError::PreconditionFailed) => {
-            CatalogError::Corruption("required authority missing or replaced".into())
-        }
-        e => e,
-    }
-}
 pub(crate) async fn fence<O: MetadataObjects>(
     objects: &O,
     database: &str,
@@ -355,7 +240,7 @@ pub(crate) async fn fence<O: MetadataObjects>(
     for _ in 0..limits.objects.resolution_attempts {
         let mut view = load(objects, database, limits, deadline).await?;
         view.pointer.fence = fresh_id();
-        let bytes = encode(&view.pointer, 64 << 10)?;
+        let bytes = encode(&view.pointer, CURRENT_POINTER_BYTES)?;
         match put(
             objects,
             key(CURRENT)?,
@@ -377,7 +262,7 @@ pub(crate) async fn fence<O: MetadataObjects>(
                 let current = read(
                     objects,
                     ReadTarget::Latest(key(CURRENT)?),
-                    64 << 10,
+                    CURRENT_POINTER_BYTES,
                     limits,
                     deadline,
                 )
@@ -431,7 +316,7 @@ pub(crate) async fn initialize<O: MetadataObjects>(
         fence: fresh_id(),
         snapshot: descriptor,
     };
-    let bytes = encode(&pointer, 64 << 10)?;
+    let bytes = encode(&pointer, CURRENT_POINTER_BYTES)?;
     match put(
         objects,
         key(CURRENT)?,
@@ -447,7 +332,7 @@ pub(crate) async fn initialize<O: MetadataObjects>(
             if let Ok(current) = read(
                 objects,
                 ReadTarget::Latest(key(CURRENT)?),
-                64 << 10,
+                CURRENT_POINTER_BYTES,
                 limits,
                 deadline,
             )

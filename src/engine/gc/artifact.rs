@@ -4,9 +4,9 @@ use std::sync::Arc;
 use tokio::time::Instant;
 
 use super::edges;
-use crate::api::EngineError;
-use crate::checkpoint;
 use crate::common::config::{AnalyticsFormatLimits, GcConfig};
+use crate::domain::error::EngineError;
+use crate::domain::failure;
 use crate::object_store::{ObjectIdentity, VerifiedBytes};
 use crate::resources::Lease;
 use crate::storage::analytics::file_write::{DataObjects, FileWriter};
@@ -18,7 +18,7 @@ pub(super) async fn bytes<S: DataObjects>(
     config: &GcConfig,
 ) -> Result<VerifiedBytes, EngineError> {
     let maximum = (config.scan_bytes / 4).min(config.persistence.pack_read_bytes);
-    checkpoint::bound("graph object read", object.length, maximum)?;
+    failure::bound("graph object read", object.length, maximum)?;
     writer
         .read_metadata_before(
             object.clone(),
@@ -42,23 +42,37 @@ pub(super) async fn children<S: DataObjects>(
             .rsplit('/')
             .next()
             .is_some_and(|name| name.starts_with("metadata-"));
-    if !manifest && !attachments && !matches!(kind, ObjectKind::DirectoryPack | ObjectKind::Results)
+    let zonemap = object.key.as_str().rsplit('/').next().is_some_and(|name| {
+        name.starts_with("zonemap-") || name == "deletions" || name == "pk-index"
+    });
+    if !manifest
+        && !attachments
+        && !zonemap
+        && !matches!(kind, ObjectKind::DirectoryPack | ObjectKind::Results)
     {
         return Ok(Vec::new());
     }
     let bytes = bytes(writer, object, config).await?;
     let budget = config.scan_bytes / 4;
     if manifest || attachments {
-        checkpoint::bound(
+        failure::bound(
             "graph metadata decode",
             object.length.saturating_mul(32).saturating_add(4096),
             budget,
         )?;
     }
-    tokio::task::spawn_blocking(move || {
+    {
         let _lease = lease;
         if manifest {
             edges::manifest(bytes.bytes().as_slice())
+        } else if zonemap {
+            crate::storage::analytics::zonemap::graph::children(
+                &bytes,
+                crate::common::config::ArtifactCaps {
+                    encoded: budget,
+                    decoded: budget,
+                },
+            )
         } else if attachments {
             edges::attachments(bytes.bytes().as_slice())
         } else {
@@ -68,7 +82,5 @@ pub(super) async fn children<S: DataObjects>(
                 budget,
             )
         }
-    })
-    .await
-    .map_err(checkpoint::worker_error)?
+    }
 }

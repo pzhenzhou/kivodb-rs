@@ -11,15 +11,16 @@ use super::{
     Fixture, MetadataObjects, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, PageSet,
     ReadTarget, Recovered, Store, WriteCondition, deadline,
 };
-use crate::api::EngineError;
 use crate::common::config::GcConfig;
+use crate::domain::error::EngineError;
+use crate::format::page::LeafValue;
+use crate::format::page::gc_graph_job::JobPhase;
+use crate::format::page::gc_work::{WorkRecord, WorkSource, WorkState};
 use crate::gc::collector::Collector;
 use crate::gc::transaction::{Changes, Transaction};
 use crate::gc::{Registry, discovery, graph};
 use crate::object_store::{ListedObject, MaintenanceObjects, ObjectPage, Presence};
-use crate::storage::analytics::page::LeafValue;
-use crate::storage::analytics::page::gc_graph_job::JobPhase;
-use crate::storage::analytics::page::gc_work::{WorkRecord, WorkSource, WorkState};
+use crate::resources::Retained;
 use crate::storage::analytics::tree::{Expectation, Mutation};
 
 pub(super) struct Maintenance {
@@ -29,6 +30,8 @@ pub(super) struct Maintenance {
     unsupported: AtomicBool,
     errors: Mutex<BTreeMap<String, u8>>,
     block: AtomicBool,
+    block_key: Mutex<Option<ObjectKey>>,
+    blocked_keys: Mutex<Vec<ObjectKey>>,
     entered: Semaphore,
     release: Semaphore,
     active: AtomicUsize,
@@ -46,6 +49,8 @@ impl Default for Maintenance {
             unsupported: AtomicBool::new(false),
             errors: Mutex::new(BTreeMap::new()),
             block: AtomicBool::new(false),
+            block_key: Mutex::new(None),
+            blocked_keys: Mutex::new(Vec::new()),
             entered: Semaphore::new(0),
             release: Semaphore::new(0),
             active: AtomicUsize::new(0),
@@ -137,7 +142,19 @@ impl MaintenanceObjects for Store {
             let active = self.maintenance.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.maintenance.peak.fetch_max(active, Ordering::SeqCst);
             self.maintenance.deletes.fetch_add(1, Ordering::SeqCst);
-            if self.maintenance.block.load(Ordering::SeqCst) {
+            let selected = self
+                .maintenance
+                .block_key
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|key| key == &object.key);
+            if self.maintenance.block.load(Ordering::SeqCst) && selected {
+                self.maintenance
+                    .blocked_keys
+                    .lock()
+                    .unwrap()
+                    .push(object.key.clone());
                 self.maintenance.entered.add_permits(1);
                 self.maintenance.release.acquire().await.unwrap().forget();
             }
@@ -245,7 +262,7 @@ pub(super) async fn run(
     registry: &Arc<Registry>,
     fixture: &Fixture,
 ) -> Result<crate::gc::GcReport, EngineError> {
-    let epoch = registry.state.lock().unwrap().epoch;
+    let epoch = registry.epoch();
     collector
         .turn(transaction, registry, fixture.store.clone(), epoch)
         .await
@@ -272,7 +289,7 @@ async fn completed_deletions_do_not_consume_lifetime_capacity() {
                 .deleted;
         }
         assert!(transaction.current.work().root().is_none());
-        assert!(registry.state.lock().unwrap().retiring.is_empty());
+        assert!(registry.retirement_count() == 0);
         assert_eq!(fixture.ledger.used("GC retirement metadata"), 0);
         assert_eq!(fixture.ledger.used("GC completion"), 0);
     }
@@ -390,7 +407,7 @@ async fn stale_epoch_output_and_graph_protection_prevent_retirement() {
     let output = registry.output().unwrap();
     let protected = object(&fixture, &format!("{}/schema", output.publication())).await;
     admit(&mut transaction, slice::from_ref(&protected)).await;
-    let epoch = registry.state.lock().unwrap().epoch;
+    let epoch = registry.epoch();
     let pin = registry.root(protected.clone()).unwrap();
     let mut collector = Collector::default();
     assert!(
@@ -471,7 +488,7 @@ async fn exhausted_completion_reserve_admits_no_intent_or_delete() {
         Err(EngineError::ReservationRejected(_))
     ));
     assert_eq!(fixture.store.maintenance.deletes.load(Ordering::SeqCst), 0);
-    assert!(registry.state.lock().unwrap().retiring.is_empty());
+    assert!(registry.retirement_count() == 0);
 }
 
 #[tokio::test]
@@ -526,7 +543,7 @@ async fn intent_and_completion_crash_windows_resume_original_work() {
                     .await,
                 Err(ObjectError::NotFound)
             ));
-            assert!(registry.state.lock().unwrap().retiring.is_empty());
+            assert!(registry.retirement_count() == 0);
             assert_eq!(fixture.ledger.used("GC retirement metadata"), 0);
             assert_eq!(fixture.ledger.used("GC completion"), 0);
         }
@@ -617,7 +634,7 @@ async fn bounded_delete_concurrency_retains_completion_through_barrier() {
 
 #[tokio::test]
 async fn tiny_sweep_pages_resume_and_later_round_finds_earlier_upload() {
-    use crate::storage::analytics::page::gc_sweep::{SweepPrefix, SweepState};
+    use crate::format::page::gc_sweep::{SweepPrefix, SweepState};
     let fixture = Fixture::new();
     let mut settings = config();
     settings.list_page = 1;
@@ -734,6 +751,7 @@ impl crate::gc::GraphSource for CachedGraph {
 async fn cancelled_observer_queue_capacity_and_close_keep_actual_owner() {
     use crate::gc::owner;
     let fixture = Fixture::new();
+    let client = Arc::new(crate::gc::Client::default());
     let registry = Arc::new(Registry::with_ledger(fixture.ledger.clone(), config()));
     let mut transaction = transaction(&fixture, initialize(&fixture).await, config());
     let candidate = object(&fixture, "cancel/data").await;
@@ -747,6 +765,7 @@ async fn cancelled_observer_queue_capacity_and_close_keep_actual_owner() {
             fixture.writer.clone(),
             fixture.store.clone(),
             registry.clone(),
+            client.clone(),
             config(),
         )
         .await
@@ -758,10 +777,17 @@ async fn cancelled_observer_queue_capacity_and_close_keep_actual_owner() {
         .block
         .store(true, Ordering::SeqCst);
     let request_registry = registry.clone();
+    let request_client = client.clone();
     let store = fixture.store.clone();
     let observer = tokio::spawn(async move {
-        request_registry
-            .collect(store, Arc::new(CachedGraph), config(), Arc::new(()))
+        request_client
+            .collect(
+                &request_registry,
+                store,
+                Arc::new(CachedGraph),
+                config(),
+                Retained::new(()),
+            )
             .await
     });
     fixture
@@ -776,7 +802,7 @@ async fn cancelled_observer_queue_capacity_and_close_keep_actual_owner() {
     assert!(observer.await.unwrap_err().is_cancelled());
     assert_eq!(fixture.store.maintenance.active.load(Ordering::SeqCst), 1);
     assert!(fixture.ledger.used("GC completion") > 0);
-    let sender = registry.collector.lock().unwrap().clone().unwrap();
+    let sender = client.sender.lock().unwrap().clone().unwrap();
     let (send, receive) = tokio::sync::oneshot::channel();
     sender
         .try_send(owner::Request {
@@ -828,6 +854,7 @@ async fn cancelled_observer_queue_capacity_and_close_keep_actual_owner() {
 async fn static_history_final_reader_release_wakes_database_owner() {
     use crate::gc::owner;
     let fixture = Fixture::new();
+    let client = Arc::new(crate::gc::Client::default());
     let registry = Arc::new(Registry::with_ledger(fixture.ledger.clone(), config()));
     let mut transaction = transaction(&fixture, initialize(&fixture).await, config());
     let candidate = object(&fixture, "held/schema").await;
@@ -841,16 +868,18 @@ async fn static_history_final_reader_release_wakes_database_owner() {
         fixture.writer.clone(),
         fixture.store.clone(),
         registry.clone(),
+        client.clone(),
         config(),
     )
     .await
     .unwrap();
-    registry
+    client
         .collect(
+            &registry,
             fixture.store.clone(),
             Arc::new(CachedGraph),
             config(),
-            Arc::new(()),
+            Retained::new(()),
         )
         .await
         .unwrap();
@@ -895,9 +924,12 @@ async fn static_history_final_reader_release_wakes_database_owner() {
 
 #[tokio::test]
 async fn dropped_history_retains_reader_then_service_finishes_without_table() {
+    use futures_util::FutureExt;
+
     use crate::common::identity::LogIdentity;
     use crate::gc::owner;
     let fixture = Fixture::new();
+    let client = Arc::new(crate::gc::Client::default());
     let registry = Arc::new(Registry::with_ledger(fixture.ledger.clone(), config()));
     let initial = initialize(&fixture).await;
     let leaf = object(&fixture, "drop/schema").await;
@@ -911,7 +943,9 @@ async fn dropped_history_retains_reader_then_service_finishes_without_table() {
         2,
     )
     .await;
-    let root = registry.constructed(head, vec![leaf.clone()]).unwrap();
+    let root = registry
+        .constructed_for_test(head, vec![leaf.clone()])
+        .unwrap();
     let history = LogIdentity {
         table_id: "table".into(),
         history_epoch: "history".into(),
@@ -923,27 +957,30 @@ async fn dropped_history_retains_reader_then_service_finishes_without_table() {
         fixture.writer.clone(),
         fixture.store.clone(),
         registry.clone(),
+        client.clone(),
         config(),
     )
     .await
     .unwrap();
-    registry
+    client
         .collect(
+            &registry,
             fixture.store.clone(),
             Arc::new(CachedGraph),
             config(),
-            Arc::new(()),
+            Retained::new(()),
         )
         .await
         .unwrap();
     registry.retired(&history);
     drop(root);
-    registry
+    client
         .collect(
+            &registry,
             fixture.store.clone(),
             Arc::new(CachedGraph),
             config(),
-            Arc::new(()),
+            Retained::new(()),
         )
         .await
         .unwrap();
@@ -954,11 +991,25 @@ async fn dropped_history_retains_reader_then_service_finishes_without_table() {
             .await
             .is_ok()
     );
+    // Metadata cleanup can still be in flight after an explicit turn replies.
+    // Wait for this history's data DELETE, not an unrelated metadata DELETE.
+    *fixture.store.maintenance.block_key.lock().unwrap() = Some(leaf.key.clone());
     fixture
         .store
         .maintenance
         .block
         .store(true, Ordering::SeqCst);
+    // Force an unrelated DELETE while the data barrier is armed. The hook
+    // must not report it as the final reader's data reclamation.
+    let unrelated = object(&fixture, "unrelated/delete-hook").await;
+    assert!(matches!(
+        fixture
+            .store
+            .clone()
+            .delete(listed(&unrelated), deadline())
+            .now_or_never(),
+        Some(Ok(()))
+    ));
     drop(reader);
     fixture
         .store
@@ -968,6 +1019,10 @@ async fn dropped_history_retains_reader_then_service_finishes_without_table() {
         .await
         .unwrap()
         .forget();
+    assert_eq!(
+        *fixture.store.maintenance.blocked_keys.lock().unwrap(),
+        vec![leaf.key.clone()]
+    );
     fixture
         .store
         .maintenance

@@ -1,0 +1,579 @@
+//! Owned encoding, file bounds, and scratch-resource lifetimes.
+use std::fs;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use arrow_array::{RecordBatch, UInt64Array};
+use sha2::{Digest, Sha256};
+use tokio::runtime::Handle;
+use tokio::sync::oneshot;
+use tokio::task;
+use vortex::io::runtime::tokio::TokioRuntime;
+
+use super::super::row_selection::SelectionPage;
+use super::{
+    ArtifactBytes, DataObjects, EncodedArtifact, EncodedFile, FileDigest, FileSink, FileTicket,
+    FileWriter, TempPath, format_error, invalid, join_error, local, storage,
+};
+use crate::common::config::{ANALYTICS_DATA_MAX_BYTES, ArtifactCaps, FileWriteConfig};
+use crate::common::identity;
+use crate::domain::error::EngineError;
+use crate::object_store;
+use crate::resources::{Claim, Lease};
+use crate::storage::analytics::FormatError;
+use crate::storage::data_write::DataInput;
+use crate::storage::{data_write, segment_checksum};
+
+/// Per-file allowance for the footer, segment headers, zone maps and padding.
+pub(super) const FILE_METADATA_BYTES: u64 = 64 << 10;
+
+/// Temporary disk claimed for one batch at admission. Encoded arrays are never
+/// larger than their canonical form. Per-segment structure is not bounded by
+/// the input, so the file sink claims bytes beyond this amount as it writes.
+fn temporary_claim(shape: &DataInput, config: &FileWriteConfig) -> u64 {
+    shape
+        .canonical_bytes()
+        .saturating_add(config.max_files as u64 * FILE_METADATA_BYTES)
+}
+
+/// Return whether one encoding job can hold the input, one canonical copy with
+/// the encoded output (which is never larger), and the admission claim.
+pub(crate) fn admits(shape: &DataInput, config: &FileWriteConfig) -> bool {
+    shape.retained_input <= config.input_bytes
+        && shape.canonical_bytes().saturating_mul(2) <= config.scratch_bytes
+        && temporary_claim(shape, config) <= config.temporary_bytes
+}
+
+impl<S: DataObjects> FileWriter<S> {
+    /// Encode one domain-bound selection page for an immutable selection object.
+    pub fn encode_selection(
+        self: &Arc<Self>,
+        page: SelectionPage,
+        caps: ArtifactCaps,
+    ) -> Result<FileTicket<Arc<EncodedFile>>, EngineError> {
+        Ok(self
+            .encode_artifact(caps.encoded, caps.decoded, move || {
+                let (bytes, _) = page.encode(caps).map_err(format_error)?;
+                Ok(ArtifactBytes {
+                    bytes,
+                    metadata: (),
+                })
+            })?
+            .map(|artifact| Ok(artifact.file)))
+    }
+
+    /// Encode a bounded binary artifact under the same temporary and CPU owner.
+    /// The codec supplies a proven encoded bound and decoded scratch bound.
+    pub(crate) fn encode_artifact<T: Send + 'static>(
+        self: &Arc<Self>,
+        bound: u64,
+        scratch: u64,
+        encode: impl FnOnce() -> Result<ArtifactBytes<T>, EngineError> + Send + 'static,
+    ) -> Result<FileTicket<EncodedArtifact<T>>, EngineError> {
+        if bound == 0
+            || bound > self.config.file_bytes
+            || scratch.saturating_add(bound) > self.config.scratch_bytes
+        {
+            return Err(EngineError::ResourceExhausted {
+                resource: "binary artifact encoding",
+            });
+        }
+        let active = self.registry.enter()?;
+        let mut lease = self.reserve(
+            vec![
+                Claim::global("file encoding jobs", 1, self.config.jobs as u64),
+                Claim::global(
+                    "file scratch",
+                    scratch + bound,
+                    self.config.scratch_bytes * self.config.jobs as u64,
+                ),
+                Claim::global(
+                    "file temporary",
+                    bound,
+                    self.config.temporary_bytes * self.config.jobs as u64,
+                ),
+            ],
+            "binary artifact encoding",
+        )?;
+        let temporary = Arc::new(lease.take("file temporary"));
+        let owner = self.clone();
+        let (reply, result) = oneshot::channel();
+        tokio::spawn(async move {
+            let held = active.clone();
+            let joined = async move {
+                let ArtifactBytes { bytes, metadata } = encode()?;
+                if bytes.is_empty() || bytes.len() as u64 > bound {
+                    return Err(EngineError::Corruption {
+                        reason: "binary artifact bound violated".into(),
+                    });
+                }
+                if bytes.len() as u64 > ANALYTICS_DATA_MAX_BYTES {
+                    return Err(format_error(FormatError::ResourceExhausted(
+                        "encoded artifact length",
+                    )));
+                }
+                let digest = FileDigest {
+                    length: bytes.len() as u64,
+                    whole: object_store::digest(&bytes),
+                };
+                task::spawn_blocking(move || {
+                    let _active = held;
+                    let _scratch = lease;
+                    fs::create_dir_all(&owner.directory).map_err(local)?;
+                    let path = owner
+                        .directory
+                        .join(format!("{}.ipc", identity::fresh_id()));
+                    let mut file = OpenOptions::new()
+                        .create_new(true)
+                        .read(true)
+                        .write(true)
+                        .open(&path)
+                        .map_err(local)?;
+                    let mut guard = TempPath {
+                        path: path.clone(),
+                        lease: temporary.clone(),
+                        growth: None,
+                        registry: owner.registry.clone(),
+                        armed: true,
+                    };
+                    file.write_all(&bytes).map_err(local)?;
+                    file.sync_all().map_err(local)?;
+                    guard.armed = false;
+                    drop(guard);
+                    // No observer can hold this private artifact yet. Shrinking
+                    // succeeds without acquiring capacity; failed writes retain
+                    // the original bound through their armed cleanup guard.
+                    let mut completed = Arc::try_unwrap(temporary)
+                        .map_err(|_| invalid("escaped artifact reservation"))?;
+                    completed.resize(
+                        "file temporary",
+                        bytes.len() as u64,
+                        "completed artifact bytes",
+                    )?;
+                    let artifact = Arc::new(EncodedFile {
+                        path,
+                        digest,
+                        rows: 0,
+                        dynamic_layout: None,
+                        lease: Arc::new(completed),
+                        registry: owner.registry.clone(),
+                    });
+                    Ok(EncodedArtifact {
+                        file: artifact,
+                        metadata,
+                    })
+                })
+                .await
+                .map_err(join_error)
+                .and_then(|r| r)
+            }
+            .await;
+            let _ = reply.send(joined);
+            drop(active);
+        });
+        Ok(FileTicket { result })
+    }
+
+    /// Admit one immutable batch before any conversion or file allocation.
+    pub fn encode(
+        self: &Arc<Self>,
+        batch: RecordBatch,
+    ) -> Result<FileTicket<Vec<Arc<EncodedFile>>>, EngineError> {
+        let shape = DataInput::inspect(&batch).map_err(storage)?;
+        let config = &self.config;
+        if !admits(&shape, config) {
+            return Err(EngineError::ResourceExhausted {
+                resource: "analytics encoding shape",
+            });
+        }
+        let active = self.registry.enter()?;
+        let mut lease = self.reserve(
+            vec![
+                Claim::global("file encoding jobs", 1, config.jobs as u64),
+                Claim::global(
+                    "file input",
+                    shape.retained_input,
+                    config.input_bytes * config.jobs as u64,
+                ),
+                Claim::global(
+                    "file scratch",
+                    config.scratch_bytes,
+                    config.scratch_bytes * config.jobs as u64,
+                ),
+                Claim::global(
+                    "file footer",
+                    config.footer_bytes,
+                    config.footer_bytes * config.jobs as u64,
+                ),
+                Claim::global(
+                    "file temporary",
+                    temporary_claim(&shape, config),
+                    config.temporary_bytes * config.jobs as u64,
+                ),
+                Claim::global(
+                    "file metadata",
+                    config.max_files as u64 * FILE_METADATA_BYTES,
+                    config.footer_bytes * config.jobs as u64,
+                ),
+            ],
+            "file encode",
+        )?;
+        let temporary = Arc::new(lease.take_many(&["file temporary", "file metadata"]));
+        let owner = self.clone();
+        let runtime = Handle::current();
+        let (reply, result) = oneshot::channel();
+        tokio::spawn(async move {
+            let work_active = active.clone();
+            let joined = task::spawn_blocking(move || {
+                let _active = work_active;
+                let _lease = lease;
+                owner.encode_blocking(batch, temporary, &runtime)
+            })
+            .await;
+            let _ = reply.send(joined.map_err(join_error).and_then(|r| r));
+            drop(active);
+        });
+        Ok(FileTicket { result })
+    }
+
+    fn encode_blocking(
+        &self,
+        batch: RecordBatch,
+        temporary: Arc<Lease>,
+        runtime: &Handle,
+    ) -> Result<Vec<Arc<EncodedFile>>, EngineError> {
+        fs::create_dir_all(&self.directory).map_err(local)?;
+        let session =
+            runtime.block_on(async { segment_checksum::vortex_session(TokioRuntime::current()) });
+        // Growth leases drop after the files in `output`, so a removed file
+        // releases its bytes only after the removal.
+        let mut grown = Vec::new();
+        let mut output = Vec::new();
+        let mut offset = 0;
+        let mut remaining = temporary.amount("file temporary");
+        while offset < batch.num_rows() {
+            if output.len() == self.config.max_files {
+                return Err(EngineError::ResourceExhausted {
+                    resource: "analytics file count",
+                });
+            }
+            let mut rows = batch.num_rows() - offset;
+            let mut allow_shredding = self.config.shred_max_fields > 0;
+            loop {
+                // take materializes only this row range; Arrow slices can retain the whole input.
+                let indices =
+                    UInt64Array::from_iter_values((offset..offset + rows).map(|n| n as u64));
+                let compact =
+                    arrow_select::take::take_record_batch(&batch, &indices).map_err(invalid)?;
+                let shape = DataInput::inspect(&compact).map_err(storage)?;
+                let target = if rows == 1 {
+                    self.config.file_bytes
+                } else {
+                    self.config.target_bytes
+                };
+                if shape.canonical_bytes() > target {
+                    if rows == 1 {
+                        return Err(EngineError::ResourceExhausted {
+                            resource: "single analytics row",
+                        });
+                    }
+                    rows = rows.div_ceil(2);
+                    continue;
+                }
+                let path = self
+                    .directory
+                    .join(format!("{}.vortex", identity::fresh_id()));
+                let file = OpenOptions::new()
+                    .create_new(true)
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .map_err(local)?;
+                let growth = self.reserve(
+                    vec![Claim::global(
+                        "file temporary",
+                        0,
+                        self.config.temporary_bytes * self.config.jobs as u64,
+                    )],
+                    "file temporary growth",
+                )?;
+                let mut guard = TempPath {
+                    path: path.clone(),
+                    lease: temporary.clone(),
+                    growth: Some(growth),
+                    registry: self.registry.clone(),
+                    armed: true,
+                };
+                let mut sink = FileSink {
+                    file,
+                    bytes: 0,
+                    limit: self.config.file_bytes,
+                    reserved: remaining,
+                    growth: guard
+                        .growth
+                        .as_mut()
+                        .expect("a new temporary path owns its growth lease"),
+                    failure: None,
+                };
+                let logical = compact.schema();
+                let workspace = self
+                    .config
+                    .scratch_bytes
+                    .saturating_sub(shape.canonical_bytes().saturating_mul(2));
+                let mut dynamic_layout = None;
+                let compact = if allow_shredding
+                    && logical
+                        .fields()
+                        .iter()
+                        .any(|f| f.metadata().contains_key("kivodb.variant_encoding"))
+                {
+                    let shredded =
+                        crate::storage::shredding::encode(&compact, &self.config, workspace)
+                            .map_err(storage)?;
+                    if shredded
+                        .schema_ref()
+                        .fields()
+                        .iter()
+                        .zip(logical.fields())
+                        .all(|(after, before)| {
+                            after.data_type() == before.data_type()
+                                || after.data_type().size() as u64 <= FILE_METADATA_BYTES / 2
+                        })
+                        && DataInput::inspect(&shredded).is_ok_and(|s| {
+                            s.canonical_bytes().saturating_mul(2) <= self.config.scratch_bytes
+                        })
+                    {
+                        dynamic_layout = logical
+                            .fields()
+                            .iter()
+                            .zip(shredded.schema_ref().fields())
+                            .find_map(|(before, after)| {
+                                (before.metadata().contains_key("kivodb.variant_encoding")
+                                    && before.data_type() != after.data_type())
+                                .then(|| after.data_type().clone())
+                            });
+                        shredded
+                    } else {
+                        compact
+                    }
+                } else {
+                    compact
+                };
+                let written = runtime.block_on(data_write::encode_bounded(
+                    &session,
+                    compact,
+                    logical,
+                    &mut sink,
+                    self.config.footer_bytes,
+                ));
+                if let Err(error) = written {
+                    let failure = sink.failure.take();
+                    let over_limit = matches!(
+                        failure,
+                        Some(EngineError::ResourceExhausted {
+                            resource: "analytics file limit"
+                        })
+                    );
+                    let footer_limit = matches!(
+                        error,
+                        crate::storage::StorageError::ResourceExhausted {
+                            resource: "data file footer",
+                            ..
+                        }
+                    );
+                    if dynamic_layout.is_some() && (footer_limit || (rows == 1 && over_limit)) {
+                        allow_shredding = false;
+                        continue;
+                    }
+                    if !over_limit {
+                        return Err(failure.unwrap_or_else(|| storage(error)));
+                    }
+                    if rows == 1 {
+                        return Err(EngineError::ResourceExhausted {
+                            resource: "single analytics row",
+                        });
+                    }
+                    // The encoded file exceeded the cap. Drop the partial
+                    // file through its armed guard and retry with half the rows.
+                    rows = rows.div_ceil(2);
+                    continue;
+                }
+                sink.file.sync_all().map_err(local)?;
+                let length = sink.bytes;
+                sink.file.seek(SeekFrom::Start(0)).map_err(local)?;
+                let digest = digest_file(&mut sink.file, length)?;
+                drop(sink);
+                // The completed owner now has the same path and lease; disarm the temporary guard.
+                let artifact = Arc::new(EncodedFile {
+                    path: guard.path.clone(),
+                    digest,
+                    rows: rows as u64,
+                    dynamic_layout,
+                    lease: temporary.clone(),
+                    registry: self.registry.clone(),
+                });
+                guard.armed = false;
+                grown.push(
+                    guard
+                        .growth
+                        .take()
+                        .expect("a temporary path keeps its growth lease until completion"),
+                );
+                remaining = remaining.saturating_sub(length);
+                output.push(artifact);
+                offset += rows;
+                break;
+            }
+        }
+        // The result is still private. Transfer every file to the completed
+        // group's actual charge without a release/reacquire gap. Failed paths
+        // retain the original upper bound through their TempPath cleanup debt.
+        let empty = Arc::new(self.reserve(Vec::new(), "completed file handoff")?);
+        for file in &mut output {
+            Arc::get_mut(file)
+                .ok_or_else(|| invalid("escaped private file"))?
+                .lease = empty.clone();
+        }
+        let mut completed =
+            Arc::try_unwrap(temporary).map_err(|_| invalid("escaped temporary reservation"))?;
+        for growth in grown {
+            completed.merge(growth);
+        }
+        completed.resize(
+            "file temporary",
+            output.iter().map(|f| f.length()).sum(),
+            "completed file bytes",
+        )?;
+        completed.resize(
+            "file metadata",
+            output.len() as u64 * FILE_METADATA_BYTES,
+            "completed file metadata",
+        )?;
+        let completed = Arc::new(completed);
+        for file in &mut output {
+            Arc::get_mut(file)
+                .ok_or_else(|| invalid("escaped private file"))?
+                .lease = completed.clone();
+        }
+        Ok(output)
+    }
+
+    /// Transfer a completed encoded file into this owner. The caller must stop mutating it.
+    /// The worker verifies its declared length and digest before taking ownership by rename.
+    pub fn take_encoded_file(
+        self: &Arc<Self>,
+        source: PathBuf,
+        length: u64,
+        digest: [u8; 32],
+        rows: u64,
+    ) -> Result<FileTicket<Arc<EncodedFile>>, EngineError> {
+        if length == 0 || length > self.config.file_bytes {
+            return Err(EngineError::ResourceExhausted {
+                resource: "encoded file length",
+            });
+        }
+        let active = self.registry.enter()?;
+        let mut work = self.reserve(
+            vec![
+                Claim::global("file encoding jobs", 1, self.config.jobs as u64),
+                Claim::global(
+                    "file scratch",
+                    256 << 10,
+                    self.config.scratch_bytes * self.config.jobs as u64,
+                ),
+                Claim::global(
+                    "file metadata",
+                    FILE_METADATA_BYTES,
+                    self.config.footer_bytes * self.config.jobs as u64,
+                ),
+                Claim::global(
+                    "file temporary",
+                    length,
+                    self.config.temporary_bytes * self.config.jobs as u64,
+                ),
+            ],
+            "take encoded file",
+        )?;
+        let lease = Arc::new(work.take_many(&["file temporary", "file metadata"]));
+        let owner = self.clone();
+        let (reply, result) = oneshot::channel();
+        tokio::spawn(async move {
+            let work_active = active.clone();
+            let joined = task::spawn_blocking(move || {
+                let _active = work_active;
+                let _work = work;
+                let mut file = File::open(&source).map_err(local)?;
+                let encoded = digest_file(&mut file, length)?;
+                if encoded.whole != digest {
+                    return Err(EngineError::Corruption {
+                        reason: "encoded source digest changed".into(),
+                    });
+                }
+                drop(file);
+                fs::create_dir_all(&owner.directory).map_err(local)?;
+                let path = owner
+                    .directory
+                    .join(format!("{}.encoded", identity::fresh_id()));
+                fs::rename(source, &path).map_err(local)?;
+                Ok(Arc::new(EncodedFile {
+                    path,
+                    digest: encoded,
+                    dynamic_layout: None,
+                    rows,
+                    lease,
+                    registry: owner.registry.clone(),
+                }))
+            })
+            .await;
+            let _ = reply.send(joined.map_err(join_error).and_then(|r| r));
+            drop(active);
+        });
+        Ok(FileTicket { result })
+    }
+}
+
+/// Hash a completed local encoding without buffering the whole file. The owner
+/// runs this blocking operation off async workers and retains its file lease.
+fn digest_file(source: &mut impl Read, expected_length: u64) -> Result<FileDigest, EngineError> {
+    if expected_length == 0 || expected_length > ANALYTICS_DATA_MAX_BYTES {
+        return Err(format_error(FormatError::ResourceExhausted(
+            "encoded data file length",
+        )));
+    }
+    let mut whole = Sha256::new();
+    let mut buffer = [0; 64 << 10];
+    let mut remaining = expected_length;
+    while remaining != 0 {
+        let length = remaining.min(buffer.len() as u64) as usize;
+        let n = read_retrying(source, &mut buffer[..length])?;
+        if n == 0 {
+            return Err(format_error(FormatError::Corruption(
+                "encoded data file shrank",
+            )));
+        }
+        #[cfg(test)]
+        let _span = crate::object_store::hash_probe::measure(n as u64);
+        whole.update(&buffer[..n]);
+        remaining -= n as u64;
+    }
+    if read_retrying(source, &mut buffer[..1])? != 0 {
+        return Err(format_error(FormatError::Corruption(
+            "encoded data file grew",
+        )));
+    }
+    Ok(FileDigest {
+        length: expected_length,
+        whole: whole.finalize().into(),
+    })
+}
+
+fn read_retrying(source: &mut impl Read, buffer: &mut [u8]) -> Result<usize, EngineError> {
+    loop {
+        match source.read(buffer) {
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            result => return result.map_err(local),
+        }
+    }
+}

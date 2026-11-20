@@ -2,23 +2,23 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use roaring::RoaringTreemap;
 use tokio::time::Instant;
 
 use super::catalog::{Catalog, Generation};
 use super::fanout::Bounds;
 use super::mapping::Mapping;
 use super::plan::{Candidate, Reason};
-use crate::api::EngineError;
 use crate::checkpoint;
 use crate::common::config::CompactionConfig;
+use crate::domain::error::EngineError;
 use crate::index::base::{DeletionRequest, DeletionSource, DirectorySnapshot};
+use crate::resources::Retained;
 use crate::storage::analytics::{FileState, SelectionMode};
 
 pub(crate) struct Commit {
     pub live_inputs: Vec<Bounds>,
     pub origins: BTreeMap<(usize, u64), Origin>,
-    pub deleted: Vec<RoaringTreemap>,
+    pub deleted: Vec<Vec<u64>>,
 }
 #[derive(Clone, Copy)]
 pub(crate) struct Origin {
@@ -37,7 +37,7 @@ pub(crate) async fn prepare(
     source: &dyn DeletionSource,
     config: &CompactionConfig,
     deadline: Instant,
-    lease: Arc<dyn Send + Sync>,
+    lease: Retained,
     work: Arc<crate::resources::WorkLimit>,
 ) -> Result<Commit, EngineError> {
     if catalog.generation != Generation(head.generation)
@@ -58,12 +58,26 @@ pub(crate) async fn prepare(
     let mut added = Vec::new();
     let mut capture_dead = 0u64;
     let mut old_deleted = Vec::new();
+    let mut deletion_bytes = 0u64;
     for old in &mapping.inputs {
-        let key = crate::storage::analytics::page::FileKey::from_file(old.data());
+        let key = crate::format::page::FileKey::from_file(old.data());
         let current = catalog.entries.get(&key.encoded()).ok_or_else(reject)?;
         if current.state.data() != old.data() {
             return Err(reject());
         }
+        // A dense selection now needs one u64 per deleted row. Check the
+        // input vectors before materializing an All selection.
+        deletion_bytes = deletion_bytes.saturating_add(
+            old.deleted()
+                .cardinality()
+                .saturating_add(current.state.deleted().cardinality())
+                .saturating_mul(size_of::<u64>() as u64),
+        );
+        checkpoint::bound(
+            "compaction deletion positions",
+            deletion_bytes,
+            config.memory_bytes,
+        )?;
         let before = deleted(
             source,
             capture.clone(),
@@ -82,11 +96,8 @@ pub(crate) async fn prepare(
             &work,
         )
         .await?;
-        if !before.is_subset(&after) {
-            return Err(checkpoint::corrupt("compaction deletions decreased"));
-        }
-        capture_dead += before.len();
-        added.push(after - &before);
+        capture_dead += before.len() as u64;
+        added.push(added_deletions(&before, &after)?);
         old_deleted.push(before);
         inputs.push(current.clone());
     }
@@ -95,7 +106,7 @@ pub(crate) async fn prepare(
     let output_rows: Vec<_> = outputs.iter().map(|(_, rows)| *rows).collect();
     let mut commit = tokio::task::spawn_blocking(move || {
         let mut origins = BTreeMap::new();
-        let mut output_deleted = vec![RoaringTreemap::new(); output_rows.len()];
+        let mut output_deleted = vec![Vec::new(); output_rows.len()];
         for (index, new_deleted) in added.iter().enumerate() {
             let mut reader = old_mapping.open(index)?;
             reader.work = Some(work.clone());
@@ -104,10 +115,12 @@ pub(crate) async fn prepare(
                 return Err(checkpoint::corrupt("compaction mapping coverage"));
             }
             let mut previous = None;
-            let mut mapped_deletes = RoaringTreemap::new();
+            let mut mapped_deletes = Vec::new();
             for offset in 0..reader.count {
                 let record = reader.record(offset)?;
-                if old_deleted[index].contains(record.old_ordinal)
+                if old_deleted[index]
+                    .binary_search(&record.old_ordinal)
+                    .is_ok()
                     || record.old_ordinal >= input.data().row_count()
                     || previous.is_some_and(|old| old >= record.old_ordinal)
                     || output_rows
@@ -117,10 +130,10 @@ pub(crate) async fn prepare(
                     return Err(checkpoint::corrupt("compaction mapping order or domain"));
                 }
                 previous = Some(record.old_ordinal);
-                let is_deleted = new_deleted.contains(record.old_ordinal);
+                let is_deleted = new_deleted.binary_search(&record.old_ordinal).is_ok();
                 if is_deleted {
-                    mapped_deletes.insert(record.old_ordinal);
-                    output_deleted[record.position.output].insert(record.position.ordinal);
+                    mapped_deletes.push(record.old_ordinal);
+                    output_deleted[record.position.output].push(record.position.ordinal);
                 }
                 if origins
                     .insert(
@@ -140,6 +153,11 @@ pub(crate) async fn prepare(
                 return Err(checkpoint::corrupt("compaction D_new mapping coverage"));
             }
         }
+        // Inputs are traversed in old ordinal order. Relocation can reorder
+        // output positions, so normalize each output once after mapping.
+        for positions in &mut output_deleted {
+            positions.sort_unstable();
+        }
         if origins.len() as u64 != output_rows.iter().sum::<u64>() {
             return Err(checkpoint::corrupt("compaction output mapping coverage"));
         }
@@ -154,7 +172,7 @@ pub(crate) async fn prepare(
     let live_outputs: Vec<_> = outputs
         .iter()
         .zip(&commit.deleted)
-        .filter(|((_, rows), deleted)| *rows > deleted.len())
+        .filter(|((_, rows), deleted)| *rows > deleted.len() as u64)
         .map(|((bounds, _), _)| bounds.clone())
         .collect();
     let live_inputs: Vec<_> = inputs
@@ -236,23 +254,45 @@ fn covered(minimum: &[u8], maximum: &[u8], inputs: &[Bounds]) -> bool {
         cursor = end;
     }
 }
+/// Merge sorted, unique deletion positions. A missing captured deletion means
+/// that the newer head violates the monotonic-deletion contract.
+fn added_deletions(before: &[u64], after: &[u64]) -> Result<Vec<u64>, EngineError> {
+    let mut captured = before.iter().peekable();
+    let mut added = Vec::new();
+    for &ordinal in after {
+        match captured.peek() {
+            Some(&&old) if old < ordinal => {
+                return Err(checkpoint::corrupt("compaction deletions decreased"));
+            }
+            Some(&&old) if old == ordinal => {
+                captured.next();
+            }
+            _ => added.push(ordinal),
+        }
+    }
+    if captured.next().is_some() {
+        return Err(checkpoint::corrupt("compaction deletions decreased"));
+    }
+    Ok(added)
+}
+
 async fn deleted(
     source: &dyn DeletionSource,
     snapshot: Arc<DirectorySnapshot>,
     file: FileState,
     deadline: Instant,
-    lease: Arc<dyn Send + Sync>,
+    lease: Retained,
     work: &crate::resources::WorkLimit,
-) -> Result<RoaringTreemap, EngineError> {
-    let mut result = RoaringTreemap::new();
+) -> Result<Vec<u64>, EngineError> {
+    let mut result = Vec::new();
     let rows = file.data().row_count();
     match file.deleted().mode() {
         SelectionMode::None => return Ok(result),
         SelectionMode::All => {
-            result.insert_range(0..rows);
+            result.extend(0..rows);
             return Ok(result);
         }
-        SelectionMode::Paged(_) => {}
+        SelectionMode::Flat(_) => {}
     }
     for number in 0..rows.div_ceil(65536) {
         work.charge(1)?;
@@ -266,12 +306,10 @@ async fn deleted(
                 lease: lease.clone(),
             })
             .await?;
-        let domain = crate::storage::analytics::row_selection::Domain::new(
+        let domain = crate::format::row_selection::Domain::new(
             snapshot.identity.table_id.clone(),
             snapshot.identity.history_epoch.clone(),
-            crate::storage::analytics::row_selection::DomainKind::File(
-                file.data().file_id().into(),
-            ),
+            crate::format::row_selection::DomainKind::File(file.data().file_id().into()),
             rows,
         )
         .map_err(checkpoint::corrupt)?;
@@ -280,11 +318,14 @@ async fn deleted(
         }
         for ordinal in number * 65536..((number + 1) * 65536).min(rows) {
             if page.contains(ordinal).map_err(checkpoint::corrupt)? {
-                result.insert(ordinal);
+                if result.len() as u64 == file.deleted().cardinality() {
+                    return Err(checkpoint::corrupt("compaction deletion cardinality"));
+                }
+                result.push(ordinal);
             }
         }
     }
-    if result.len() != file.deleted().cardinality() {
+    if result.len() as u64 != file.deleted().cardinality() {
         return Err(checkpoint::corrupt("compaction deletion cardinality"));
     }
     Ok(result)
@@ -301,6 +342,34 @@ pub(crate) fn live_overlap(inputs: &[Bounds], cluster: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deletion_merge_matches_set_difference_and_rejects_removed_positions() {
+        use std::collections::BTreeSet;
+
+        for seed in 0..20 {
+            let before: Vec<u64> = (0..200).filter(|n| (n + seed) % 7 == 0).collect();
+            let after: Vec<u64> = (0..200)
+                .filter(|n| (n + seed) % 7 == 0 || (n + seed) % 11 == 0)
+                .collect();
+            let old: BTreeSet<_> = before.iter().copied().collect();
+            let new: BTreeSet<_> = after.iter().copied().collect();
+            assert_eq!(
+                added_deletions(&before, &after).unwrap(),
+                new.difference(&old).copied().collect::<Vec<_>>()
+            );
+            for removed in &before {
+                let decreased: Vec<_> = after.iter().copied().filter(|n| n != removed).collect();
+                assert!(matches!(
+                    added_deletions(&before, &decreased),
+                    Err(EngineError::Corruption { .. })
+                ));
+            }
+        }
+        assert!(added_deletions(&[], &[]).unwrap().is_empty());
+        assert_eq!(added_deletions(&[], &[0, u64::MAX]).unwrap(), [0, u64::MAX]);
+        assert!(added_deletions(&[u64::MAX], &[]).is_err());
+    }
+
     #[test]
     fn live_overlap_requires_two_head_inputs_covering_the_witness() {
         let overlapping = Bounds {

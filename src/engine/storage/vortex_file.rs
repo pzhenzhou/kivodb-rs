@@ -1,20 +1,20 @@
 use std::io::{self, Write};
+use std::sync::Arc;
 
 use arrow_array::{Array, RecordBatch, RecordBatchOptions, StructArray};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use thiserror::Error;
-use vortex::VortexSessionDefault;
 use vortex::array::VortexSessionExecute;
 use vortex::array::stream::ArrayStreamExt;
 use vortex::arrow::ArrowSessionExt;
 use vortex::buffer::ByteBuffer;
-use vortex::file::{OpenOptionsSessionExt, WriteOptionsSessionExt};
+use vortex::file::{OpenOptionsSessionExt, WriteOptionsSessionExt, WriteStrategyBuilder};
 use vortex::io::runtime::Handle;
-use vortex::io::session::RuntimeSessionExt;
 use vortex::io::{IoBuf, VortexWrite};
 use vortex::session::VortexSession;
 
+use super::segment_checksum::{self, ChecksumStrategy};
 use crate::common::config::StorageLimits;
 
 const SCHEMA_KEY: &str = "kivodb.arrow-schema/1";
@@ -68,22 +68,9 @@ impl VortexCodec {
     pub fn new(limits: StorageLimits, runtime: Handle) -> Result<Self, StorageError> {
         limits.validate().map_err(invalid)?;
         Ok(Self {
-            session: VortexSession::default().with_handle(runtime),
+            session: segment_checksum::vortex_session(runtime),
             limits,
         })
-    }
-
-    /// Narrow known codec buffers to the checkpoint worker's remaining lease.
-    /// The session and its execution owner remain shared.
-    pub(crate) fn with_output_limit(&self, bytes: usize) -> Self {
-        let mut limits = self.limits.clone();
-        limits.max_file_bytes = limits.max_file_bytes.min(bytes);
-        limits.max_schema_bytes = limits.max_schema_bytes.min(bytes);
-        limits.max_input_bytes = limits.max_input_bytes.min(bytes);
-        Self {
-            session: self.session.clone(),
-            limits,
-        }
     }
 
     /// Encode an already normalized physical batch in its supplied row order.
@@ -96,16 +83,16 @@ impl VortexCodec {
         let array = self
             .session
             .arrow()
-            .from_arrow_record_batch(batch, &schema)
+            .from_arrow_record_batch(batch, &super::variant::storage_schema(&schema))
             .map_err(|e| StorageError::Encoding(e.to_string()))?;
         let mut sink = BoundedSink::new(self.limits.max_file_bytes);
         let result = self
             .session
             .write_options()
-            // Nested Variant has no min/max builder in Vortex 0.88. Business
-            // index ranges are validated separately by the checkpoint owner.
-            .with_file_statistics(Vec::new())
             .with_metadata_segment(SCHEMA_KEY, ByteBuffer::from(metadata))
+            .with_strategy(Arc::new(ChecksumStrategy::new(
+                WriteStrategyBuilder::from_session(&self.session).build(),
+            )))
             .write(&mut sink, array.to_array_stream())
             .await;
         if sink.exceeded {
@@ -137,6 +124,7 @@ impl VortexCodec {
             .include_metadata()
             .open_buffer(ByteBuffer::from(bytes))
             .map_err(corrupt)?;
+        segment_checksum::require_checksums(&file).map_err(corrupt)?;
         let metadata = file
             .metadata_segment(SCHEMA_KEY)
             .ok_or_else(|| corrupt("missing physical schema"))?;
@@ -147,17 +135,24 @@ impl VortexCodec {
         if metadata.as_slice() != self.encode_schema(&schema)?.as_slice() {
             return Err(corrupt("physical schema mismatch"));
         }
+        let expected = Arc::new(super::variant::storage_schema(&schema));
+        let physical = self
+            .session
+            .arrow()
+            .to_arrow_schema(file.dtype())
+            .map_err(corrupt)?;
+        let storage = super::shredding::file_schema(&expected, &physical);
         let dtype = self
             .session
             .arrow()
-            .from_arrow_schema(&schema)
+            .from_arrow_schema(&storage)
             .map_err(corrupt)?;
         if file.row_count() != rows as u64 || file.dtype() != &dtype {
             return Err(corrupt("manifest rows or dtype mismatch"));
         }
         if rows == 0 {
-            // Vortex 0.88 cannot materialize Canonical::empty(Variant). The
-            // verified empty relation is fully described by the pinned schema.
+            // The verified empty relation is fully described by the pinned
+            // schema; no scan is needed.
             return Ok(RecordBatch::new_empty(schema));
         }
         let array = file
@@ -168,7 +163,9 @@ impl VortexCodec {
             .read_all()
             .await
             .map_err(corrupt)?;
-        let target = Field::new("", DataType::Struct(schema.fields().clone()), false);
+        // Export the plain storage struct; the batch below attaches the
+        // pinned schema, including the Variant extension, without a copy.
+        let target = Field::new("", DataType::Struct(storage.fields().clone()), false);
         let arrow = self
             .session
             .arrow()
@@ -186,8 +183,17 @@ impl VortexCodec {
             return Err(corrupt("invalid data root validity or length"));
         }
         let options = RecordBatchOptions::new().with_row_count(Some(rows));
-        let batch = RecordBatch::try_new_with_options(schema, root.columns().to_vec(), &options)
-            .map_err(corrupt)?;
+        let batch = RecordBatch::try_new_with_options(
+            schema.clone(),
+            root.columns()
+                .iter()
+                .zip(schema.fields())
+                .map(|(c, f)| super::shredding::decode(c.clone(), f))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(corrupt)?,
+            &options,
+        )
+        .map_err(corrupt)?;
         self.validate_batch(&batch).map_err(|e| match e {
             StorageError::ResourceExhausted { .. } => e,
             _ => corrupt(e),

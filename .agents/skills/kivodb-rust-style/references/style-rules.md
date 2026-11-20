@@ -4,6 +4,21 @@ Source: [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.
 Each rule follows Google unless [deviations.md](deviations.md) records a
 deviation. Concurrency rules are in [concurrency.md](concurrency.md).
 
+## Contents
+
+1. Code organization and imports
+2. Formatting
+3. Ownership and borrowing
+4. Function inputs and outputs
+5. Error reporting
+6. Types
+7. Traits
+8. Macros
+9. Naming
+10. Documentation and comments
+11. Other language features and implementation details
+12. Tests
+
 ## 1 Code organization and imports
 
 | Rule | KivoDB requirement |

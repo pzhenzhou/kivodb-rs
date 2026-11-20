@@ -1,9 +1,9 @@
-//! Write service contracts and completion observation.
+//! Write and query service contracts and completion observation.
 //!
-//! Query capabilities declare interfaces only. Service implementations must
-//! check availability, then reject SQL with Unsupported before write admission.
+//! The SQL write capability (`Writer::exec`) is reserved: implementations check
+//! availability, then reject it with Unsupported before write admission.
 
-mod error;
+use crate::domain::error;
 mod ticket;
 mod tracking;
 
@@ -19,14 +19,36 @@ pub use self::tracking::{
     UnresolvedPublication,
 };
 pub use crate::common::identity::{LogIdentity, OperationId, RevisionToken};
-pub use crate::wal::OperationResult;
+pub use crate::domain::record::OperationResult;
+pub use crate::query::{
+    QueryCursor, QueryErrorCounts, QueryId, QueryInfo, QueryRequest, QueryState, ReadSample,
+    Visibility,
+};
 
 /// One complete atomic batch. Input order includes repeated primary keys.
 #[derive(Debug)]
 pub struct Put {
-    /// Owned Arrow references. Acceptance transfers their lifetime to the service.
+    /// The writer takes its own copy of the input buffers at admission.
     pub records: RecordBatch,
 }
+
+/// A batch of complete primary keys. Missing rows are skipped.
+#[derive(Debug)]
+pub struct Delete {
+    /// Supply the declared top-level columns containing the primary key.
+    pub keys: RecordBatch,
+}
+
+/// Full primary keys and the top-level columns to replace on existing rows.
+#[derive(Debug)]
+pub struct Update {
+    /// Key columns identify the row. Omitted top-level columns keep their value.
+    /// For a nested key, the containing struct serves as the locator.
+    pub records: RecordBatch,
+}
+
+/// Completion observer shared by all native writes.
+pub type WriteTicket = PutTicket;
 
 /// The original result, observable only after durable WAL and publication at I.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,21 +88,45 @@ pub trait Writer: Send + Sync {
         async move { self.submit_put(input)?.wait().await }
     }
 
+    /// Accept one keyed delete. Repeated and absent keys count only when deleted.
+    fn submit_delete(&self, input: Delete) -> Result<WriteTicket, EngineError>;
+    /// Wait for the original result of this keyed delete.
+    fn delete(
+        &self,
+        input: Delete,
+    ) -> impl Future<Output = Result<CommitResult, EngineError>> + Send {
+        async move { self.submit_delete(input)?.wait().await }
+    }
+    /// Accept one atomic batch of replacements. Each matched input row counts.
+    fn submit_update(&self, input: Update) -> Result<WriteTicket, EngineError>;
+    /// Wait for the original result of this partial update.
+    fn update(
+        &self,
+        input: Update,
+    ) -> impl Future<Output = Result<CommitResult, EngineError>> + Send {
+        async move { self.submit_update(input)?.wait().await }
+    }
+
     /// Reserved SQL write interface. Reject as Unsupported before admission.
     /// Closed or removed table status takes precedence over Unsupported.
     fn exec(&self, sql: String) -> impl Future<Output = Result<CommitResult, EngineError>> + Send;
 }
 
-/// Reserved query capability. No query execution is provided by this module.
+/// Query capability. Query work runs on kivodb's read runtime, not on the
+/// caller's runtime.
 pub trait Reader: Send + Sync {
-    /// Future query output with its retained snapshot ownership.
+    /// The result stream. It retains the query's snapshot ownership.
     type Output: Send;
 
-    /// Reject as Unsupported after checking table availability.
-    fn query(&self, sql: String) -> impl Future<Output = Result<Self::Output, EngineError>> + Send;
+    /// Register, admit and plan one query. Admission and planning errors
+    /// return here; execution errors return from the result stream.
+    fn query(
+        &self,
+        request: QueryRequest,
+    ) -> impl Future<Output = Result<Self::Output, EngineError>> + Send;
 }
 
-/// Reserved exclusive query cursor. Failure must never become successful EOF.
+/// Exclusive query cursor. Failure must never become successful EOF.
 pub trait RecordCursor: Send {
     /// Return the next complete batch, or None only after successful exhaustion.
     fn next(&mut self) -> impl Future<Output = Result<Option<RecordBatch>, EngineError>> + Send;

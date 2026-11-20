@@ -1,6 +1,6 @@
 use super::advance;
+use crate::format::page::gc_sweep::{SweepId, SweepPrefix, SweepRecord, SweepState};
 use crate::object_store::{ListedObject, ObjectKey, ObjectPage, ObjectVersion};
-use crate::storage::analytics::page::gc_sweep::{SweepId, SweepPrefix, SweepRecord, SweepState};
 
 fn record() -> SweepRecord {
     SweepRecord {

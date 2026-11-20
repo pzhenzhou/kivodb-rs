@@ -14,6 +14,8 @@
 # Each log starts with the source identity (revision and diff digest).
 set -eu
 
+cd "$(dirname "$0")/.."
+checker=scripts/check-test-paths.py
 command=${1:?command}
 out=${2:-tmp/cp-d}
 mkdir -p "$out"
@@ -45,15 +47,13 @@ for line in sys.stdin:
 run() {
 	log=$1
 	shift
+	python3 "$checker" select --list "$out/ignored-tests.txt" --exact "$test_name"
 	{
 		echo "$source"
 		echo "ENV,CP_SIM_CONFIG=${CP_SIM_CONFIG:-},CP_SIM_ROWS=${CP_SIM_ROWS:-},CP_MEASURE_WORKLOADS=${CP_MEASURE_WORKLOADS:-},CP_MEASURE_SCENARIOS=${CP_MEASURE_SCENARIOS:-}"
 		/usr/bin/time -p "$@" 2>&1
 	} >"$log" 2>&1
-	grep -q 'test result: ok' "$log" || {
-		echo "FAILED: $log" >&2
-		return 1
-	}
+	python3 "$checker" select --list "$out/ignored-tests.txt" --exact "$test_name" --log "$log"
 	echo "$log"
 }
 
@@ -83,30 +83,40 @@ max_inputs_4|max_inputs = 4; merge_base = 2; fan_in = 4'
 
 # The identity of the sources that the binary is built from. Do not edit
 # sources between this line and the end of the build.
+case "$command" in
+matrix|sweep) test_name=checkpoint::compaction::sim::matrix::compaction_matrix ;;
+scale) test_name=checkpoint::compaction::sim::scale::compaction_simulation ;;
+fidelity) test_name=write::compaction_layout_tests::analytics_compaction_layout_model_matches_write_path ;;
+real) test_name=write::analytics_checkpoint_tests::measure_tests::scenarios::compaction_measure_controlled ;;
+s3) test_name=write::analytics_checkpoint_tests::measure_tests::scenarios::compaction_measure_s3 ;;
+*) echo "unknown command: $command" >&2; exit 2 ;;
+esac
+
 source=$(identity)
 bin=$(binary)
+"$bin" --list --ignored > "$out/ignored-tests.txt"
 case "$command" in
 matrix)
-	run "$out/matrix.log" "$bin" checkpoint::compaction::sim::matrix::compaction_matrix --exact --ignored --nocapture
+	run "$out/matrix.log" "$bin" "$test_name" --exact --ignored --nocapture --test-threads=1
 	;;
 scale)
-	run "$out/scale.log" "$bin" checkpoint::compaction::sim::scale::compaction_simulation --exact --ignored --nocapture
+	run "$out/scale.log" "$bin" "$test_name" --exact --ignored --nocapture --test-threads=1
 	;;
 fidelity)
-	run "$out/fidelity.log" "$bin" write::compaction_layout_tests::analytics_compaction_layout_model_matches_write_path --exact --ignored --nocapture
+	run "$out/fidelity.log" "$bin" "$test_name" --exact --ignored --nocapture --test-threads=1
 	;;
 sweep)
 	mkdir -p "$out/sweep"
 	echo "$VARIANTS" | while IFS='|' read -r name settings; do
-		CP_SIM_CONFIG=$settings run "$out/sweep/$name.log" "$bin" checkpoint::compaction::sim::matrix::compaction_matrix --exact --ignored --nocapture
+		CP_SIM_CONFIG=$settings run "$out/sweep/$name.log" "$bin" "$test_name" --exact --ignored --nocapture --test-threads=1
 	done
 	;;
 real)
-	run "$out/real.log" "$bin" write::analytics_checkpoint_tests::measure_tests::scenarios::compaction_measure_controlled --exact --ignored --nocapture --test-threads=1
+	run "$out/real.log" "$bin" "$test_name" --exact --ignored --nocapture --test-threads=1
 	;;
 s3)
 	: "${KIVODB_E2E_S3_ADDR:?KIVODB_E2E_S3_ADDR}"
-	run "$out/s3.log" "$bin" write::analytics_checkpoint_tests::measure_tests::scenarios::compaction_measure_s3 --exact --ignored --nocapture --test-threads=1
+	run "$out/s3.log" "$bin" "$test_name" --exact --ignored --nocapture --test-threads=1
 	;;
 *)
 	echo "unknown command: $command" >&2

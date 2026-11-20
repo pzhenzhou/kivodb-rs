@@ -1,17 +1,19 @@
 //! Private ordered upserts and immutable, complete index generations.
 use std::collections::HashMap;
+use std::collections::btree_map::Entry;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use arrow_buffer::{BooleanBufferBuilder, bit_util};
 use imbl::OrdMap;
 
-use super::{EncodedKey, KeyCodec, PostingPage, RowKeys};
-use crate::api::EngineError;
+use super::{EncodedKey, KeyCodec, LivePage, RowKeys};
 use crate::common::config::WriteConfig;
 use crate::common::identity::VersionStamp;
 use crate::common::schema::TableDef;
-use crate::wal::{MutationKind, RecordBody};
-use crate::write::RunPin;
+use crate::domain::error::EngineError;
+use crate::domain::record::{MutationKind, RecordBody};
+use crate::storage::runs::RunPin;
 
 /// A memory location, meaningful only in the containing history. Never a file ordinal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,8 +43,8 @@ pub struct TailVersion {
 #[derive(Clone)]
 pub struct FileOverlay {
     remap_lease: Option<Arc<crate::resources::Lease>>,
-    pub domain: crate::storage::analytics::row_selection::Domain,
-    pub pages: OrdMap<u64, Arc<crate::storage::analytics::row_selection::RowSelection>>,
+    pub domain: crate::format::row_selection::Domain,
+    pub pages: OrdMap<u64, Arc<crate::format::row_selection::RowSelection>>,
 }
 
 /// Immutable roots. All access paths describe the same complete revision prefix.
@@ -51,8 +53,8 @@ pub struct IndexSnapshot {
     charges: imbl::Vector<Arc<crate::resources::Lease>>,
     pub(crate) handoff: Option<Arc<crate::resources::Lease>>,
     pub(crate) primary: OrdMap<EncodedKey, Arc<TailVersion>>,
-    live: OrdMap<MemPageId, Arc<PostingPage>>,
-    pub(crate) overlay: OrdMap<crate::storage::analytics::page::FileKey, FileOverlay>,
+    live: OrdMap<MemPageId, Arc<LivePage>>,
+    pub(crate) overlay: OrdMap<crate::format::page::FileKey, FileOverlay>,
     pub(crate) estimated_bytes: u64,
 }
 impl IndexSnapshot {
@@ -77,7 +79,7 @@ impl IndexSnapshot {
         &self.primary
     }
 
-    pub fn base_overlay(&self) -> &OrdMap<crate::storage::analytics::page::FileKey, FileOverlay> {
+    pub fn base_overlay(&self) -> &OrdMap<crate::format::page::FileKey, FileOverlay> {
         &self.overlay
     }
 
@@ -86,11 +88,9 @@ impl IndexSnapshot {
         schema: &TableDef,
         location: &super::base::BaseLocation,
     ) -> Result<(), EngineError> {
-        use crate::storage::analytics::row_selection::{
-            Domain, DomainKind, Membership, RowSelection,
-        };
+        use crate::format::row_selection::{Domain, DomainKind, Membership, RowSelection};
         let file = location.state.data();
-        if location.file_key != crate::storage::analytics::page::FileKey::from_file(file)
+        if location.file_key != crate::format::page::FileKey::from_file(file)
             || location.ordinal >= file.row_count()
             || location.stamp.revision == 0
         {
@@ -128,13 +128,14 @@ impl IndexSnapshot {
             .page(number)
             .map_err(index_error)?;
         let page = overlay.pages.get(&number).map_or(&empty, |p| p.as_ref());
-        let mut bits = match page.membership() {
-            Membership::Bitmap(bits) => bits.as_ref().clone(),
-            Membership::None => roaring::RoaringTreemap::new(),
+        let mut bits = BooleanBufferBuilder::new(page.domain().rows() as usize);
+        match page.membership() {
+            Membership::Bitmap(previous) => bits.append_buffer(previous),
+            Membership::None => bits.append_n(page.domain().rows() as usize, false),
             _ => return Err(corrupt("overlay page encoding")),
-        };
-        bits.insert(location.ordinal % 65536);
-        let next = RowSelection::new(page.domain().clone(), Membership::Bitmap(Arc::new(bits)))
+        }
+        bits.set_bit((location.ordinal % 65536) as usize, true);
+        let next = RowSelection::new(page.domain().clone(), Membership::Bitmap(bits.finish()))
             .map_err(index_error)?;
         overlay.pages.insert(number, Arc::new(next));
         self.overlay.insert(location.file_key.clone(), overlay);
@@ -152,13 +153,10 @@ impl IndexSnapshot {
         mut lease: crate::resources::Lease,
         limit: u64,
     ) -> Result<(Self, u64), EngineError> {
-        use crate::storage::analytics::page::FileKey;
-        use crate::storage::analytics::row_selection::{
-            Domain, DomainKind, Membership, RowSelection,
-        };
+        use crate::format::page::FileKey;
+        use crate::format::row_selection::{Domain, DomainKind, Membership, RowSelection};
         let mut roots = self.clone();
-        let mut changed =
-            std::collections::BTreeMap::<(usize, u64), roaring::RoaringTreemap>::new();
+        let mut changed = std::collections::BTreeMap::<(usize, u64), BooleanBufferBuilder>::new();
         let mut rows = 0u64;
         let mut cost = 0u64;
         for (index, input) in inputs.iter().enumerate() {
@@ -188,24 +186,40 @@ impl IndexSnapshot {
                 let Membership::Bitmap(bits) = page.membership() else {
                     return Err(corrupt("compaction overlay encoding"));
                 };
-                for local in bits.iter() {
+                for local in bits.set_indices() {
                     cost = cost.saturating_add(256);
                     if cost > limit {
                         return Err(EngineError::ResourceExhausted {
                             resource: "compaction overlay work",
                         });
                     }
-                    let (output, ordinal) = lookup(index, number * 65536 + local)?;
+                    let (output, ordinal) = lookup(index, number * 65536 + local as u64)?;
                     let file = outputs
                         .get(output)
                         .ok_or_else(|| corrupt("compaction overlay output"))?;
                     if ordinal >= file.data().row_count() {
                         return Err(corrupt("compaction overlay output ordinal"));
                     }
-                    changed
-                        .entry((output, ordinal / 65536))
-                        .or_default()
-                        .insert(ordinal % 65536);
+                    let bits = match changed.entry((output, ordinal / 65536)) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => {
+                            let span = (file.data().row_count() - ordinal / 65536 * 65536)
+                                .min(65536) as usize;
+                            // Arrow rounds buffer capacity to 64 bytes. Charge
+                            // each new output page before allocating its bits.
+                            let bytes = bit_util::round_upto_multiple_of_64(span.div_ceil(8));
+                            cost = cost.saturating_add(bytes as u64);
+                            if cost > limit {
+                                return Err(EngineError::ResourceExhausted {
+                                    resource: "compaction overlay work",
+                                });
+                            }
+                            let mut bits = BooleanBufferBuilder::new(span);
+                            bits.append_n(span, false);
+                            entry.insert(bits)
+                        }
+                    };
+                    bits.set_bit((ordinal % 65536) as usize, true);
                     rows += 1;
                 }
             }
@@ -213,7 +227,7 @@ impl IndexSnapshot {
         }
         lease.resize("index handoff", cost, "compaction overlay remap")?;
         let lease = Arc::new(lease);
-        for ((output, number), bits) in changed {
+        for ((output, number), mut bits) in changed {
             let file = outputs[output].data();
             let key = FileKey::from_file(file);
             let domain = Domain::new(
@@ -227,9 +241,8 @@ impl IndexSnapshot {
                 .map_err(index_error)?
                 .page(number)
                 .map_err(index_error)?;
-            let page =
-                RowSelection::new(empty.domain().clone(), Membership::Bitmap(Arc::new(bits)))
-                    .map_err(index_error)?;
+            let page = RowSelection::new(empty.domain().clone(), Membership::Bitmap(bits.finish()))
+                .map_err(index_error)?;
             let mut overlay = roots.overlay.get(&key).cloned().unwrap_or(FileOverlay {
                 remap_lease: None,
                 domain,
@@ -243,14 +256,14 @@ impl IndexSnapshot {
     }
 
     /// Live raw-run positions at this complete Q prefix. No predicate postings.
-    pub fn live(&self) -> &OrdMap<MemPageId, Arc<PostingPage>> {
+    pub fn live(&self) -> &OrdMap<MemPageId, Arc<LivePage>> {
         &self.live
     }
 }
 
 struct Builder {
     roots: IndexSnapshot,
-    dirty: HashMap<MemPageId, PostingPage>,
+    dirty: HashMap<MemPageId, LivePage>,
     work: u64,
     limit: u64,
 }
@@ -276,13 +289,10 @@ impl Builder {
         };
         if !self.dirty.contains_key(&id) {
             let old = self.roots.live.get(&id).cloned();
-            self.charge(
-                old.as_ref()
-                    .map_or(256, |p| (p.cardinality() * 4 + 256).min(16640)),
-            )?;
+            self.charge(LivePage::allocation_bytes(version.rows, id.page)? + 256)?;
             let page = match old {
                 Some(p) => p.as_ref().clone(),
-                None => PostingPage::empty_for(version.rows, id.page).map_err(index_error)?,
+                None => LivePage::empty_for(version.rows, id.page).map_err(index_error)?,
             };
             self.dirty.insert(id, page);
         }
@@ -296,9 +306,14 @@ impl Builder {
 
     fn finish(mut self) -> IndexSnapshot {
         for (id, page) in self.dirty {
+            if let Some(old) = self.roots.live.get(&id) {
+                self.roots.estimated_bytes = self.roots.estimated_bytes.saturating_sub(old.bytes());
+            }
             if page.cardinality() == 0 {
                 self.roots.live.remove(&id);
             } else {
+                self.roots.estimated_bytes =
+                    self.roots.estimated_bytes.saturating_add(page.bytes());
                 self.roots.live.insert(id, Arc::new(page));
             }
         }
@@ -306,6 +321,8 @@ impl Builder {
     }
 }
 pub(crate) struct Built {
+    #[cfg(test)]
+    pub edits: usize,
     pub roots: IndexSnapshot,
     pub through: u64,
     pub revisions: usize,
@@ -321,16 +338,16 @@ pub(crate) fn build(
     config: &WriteConfig,
     stopped: impl Fn() -> bool,
 ) -> Result<Built, EngineError> {
-    build_mode(previous, def, pin, config, stopped, false)
+    build_mode(previous, def, pin, config, stopped, true)
 }
 #[cfg(test)]
-pub(crate) fn build_reduced(
+pub(crate) fn build_sequential(
     previous: &IndexSnapshot,
     def: &TableDef,
     pin: &RunPin,
     config: &WriteConfig,
 ) -> Result<Built, EngineError> {
-    build_mode(previous, def, pin, config, || false, true)
+    build_mode(previous, def, pin, config, || false, false)
 }
 fn build_mode(
     previous: &IndexSnapshot,
@@ -351,6 +368,8 @@ fn build_mode(
     let mut through = pin.interval().0;
     let mut revisions = 0;
     let mut rows = 0;
+    #[cfg(test)]
+    let mut edits = 0;
     let mut bytes: u64 = 0;
     let mut reserved_workspace = 0_u64;
     for raw in pin.records() {
@@ -395,8 +414,13 @@ fn build_mode(
                     .map(|b| codec.bind(def, b))
                     .transpose()
                     .map_err(key_error)?;
-                // Test-only candidate: one complete revision is a schema-compatible span.
-                // Production always takes the sequential path. Every row is still validated.
+                // Strictly ordered keys are unique. Other revisions retain one
+                // final position per PK while validation still visits every row.
+                let reduce = reduce
+                    && mutations.len() > 1
+                    && !mutations
+                        .windows(2)
+                        .all(|pair| pair[0].primary_key < pair[1].primary_key);
                 let mut finals = HashMap::new();
                 if reduce {
                     for (ordinal, mutation) in mutations.iter().enumerate() {
@@ -404,6 +428,7 @@ fn build_mode(
                         finals.insert(mutation.primary_key.as_slice(), ordinal);
                     }
                 }
+                let has_duplicates = reduce && finals.len() < mutations.len();
                 for (ordinal, mutation) in mutations.iter().enumerate() {
                     if ordinal % 256 == 0 && stopped() {
                         return Err(EngineError::Closed);
@@ -441,7 +466,9 @@ fn build_mode(
                         return Err(corrupt("non-increasing mutation stamp"));
                     }
                     rows += 1;
-                    if reduce && finals.get(mutation.primary_key.as_slice()) != Some(&ordinal) {
+                    if has_duplicates
+                        && finals.get(mutation.primary_key.as_slice()) != Some(&ordinal)
+                    {
                         continue;
                     }
                     let cost = 512
@@ -457,7 +484,7 @@ fn build_mode(
                                     .sum::<u64>()
                         });
                     // Persistent path allocations consume the revision lease.
-                    // Temporary key and posting buffers remain in workspace.
+                    // Temporary key and bitmap buffers remain in workspace.
                     builder.charge(mutation.primary_key.len() as u64)?;
                     if let Some(old) = builder.roots.primary.get(&primary).cloned() {
                         if stamp <= old.stamp {
@@ -483,6 +510,10 @@ fn build_mode(
                     });
                     builder.memberships(&version, true)?;
                     builder.roots.primary.insert(primary, version);
+                    #[cfg(test)]
+                    {
+                        edits += 1;
+                    }
                 }
             }
         }
@@ -496,6 +527,8 @@ fn build_mode(
     let roots = builder.finish();
     let cpu = start.elapsed();
     Ok(Built {
+        #[cfg(test)]
+        edits,
         roots,
         through,
         revisions,

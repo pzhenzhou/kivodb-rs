@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::catalog::Entry;
-use crate::api::EngineError;
+use crate::domain::error::EngineError;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Bounds {

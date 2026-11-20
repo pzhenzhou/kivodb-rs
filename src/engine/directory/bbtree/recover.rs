@@ -1,0 +1,209 @@
+//! Recovery uses a fixed remote capture. It cannot install a partial directory.
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use futures_util::future::BoxFuture;
+use tokio::sync::Semaphore;
+use tokio::task;
+
+use super::local::Installed;
+use super::persist::{self, Remote};
+use super::shard::Shard;
+use super::{BbtreeDirectory, ExactResources, decode};
+use crate::common::config::ArtifactCaps;
+use crate::common::identity::LogIdentity;
+use crate::directory::Generation;
+use crate::domain::error::EngineError;
+use crate::domain::failure;
+use crate::format::{ObjectKind, ObjectRef, references};
+
+pub(crate) trait Source: Send + Sync {
+    /// Authenticate the pinned identity and bound both bytes and total duration.
+    fn read(&self, object: Arc<ObjectRef>) -> BoxFuture<'_, Result<Bytes, EngineError>>;
+}
+pub(crate) struct Request {
+    pub identity: LogIdentity,
+    pub generation: u64,
+    pub checkpoint: u64,
+    pub remote: Remote,
+    pub directory: PathBuf,
+    pub resources: Arc<ExactResources>,
+    pub caps: ArtifactCaps,
+    pub work: Arc<Semaphore>,
+}
+impl Request {
+    pub(crate) async fn load(self, source: &dyn Source) -> Result<BbtreeDirectory, EngineError> {
+        if self.remote.snapshot_generation > self.generation
+            || self
+                .remote
+                .snapshot_generation
+                .checked_add(self.remote.deltas.len() as u64)
+                != Some(self.generation)
+            || (self.remote.snapshot.is_none() && self.remote.snapshot_generation != 1)
+        {
+            return Err(failure::corrupt("PK recovery generation coverage"));
+        }
+        let mut keys = HashSet::new();
+        for (object, kind) in self
+            .remote
+            .snapshot
+            .iter()
+            .map(|o| (o, ObjectKind::PkIndex))
+            .chain(self.remote.deltas.iter().map(|o| (o, ObjectKind::PkDelta)))
+            .chain(
+                self.remote
+                    .covered_delta
+                    .iter()
+                    .map(|o| (o, ObjectKind::PkDelta)),
+            )
+        {
+            references::identity(object)?;
+            if object.kind() != kind || !keys.insert(object.key().to_owned()) {
+                return Err(failure::corrupt("PK duplicate or wrong object role"));
+            }
+        }
+        failure::bound(
+            "PK recovery download",
+            self.remote.recovery_bytes(),
+            persist::RECOVERY_BYTES,
+        )?;
+        let directory = self.directory.clone();
+        let identity = self.identity.clone();
+        let generation = self.generation;
+        let installed = self
+            .blocking(move || Installed::load(&directory, &identity, generation))
+            .await?;
+        let mut view = BbtreeDirectory::empty(
+            self.identity.clone(),
+            Generation(self.remote.snapshot_generation),
+            self.directory.clone(),
+            self.resources.clone(),
+        );
+        if let Some(object) = &self.remote.snapshot {
+            let bytes = source.read(object.clone()).await?;
+            let identity = self.identity.clone();
+            let generation = self.remote.snapshot_generation;
+            let checkpoint = self.checkpoint;
+            let caps = self.caps;
+            let snapshot = {
+                let _permit = self
+                    .work
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| EngineError::Closed)?;
+                decode::snapshot(bytes, &identity, generation, checkpoint, caps)?
+            };
+            let total =
+                snapshot
+                    .shards
+                    .iter()
+                    .try_fold(self.remote.recovery_bytes(), |bytes, shard| {
+                        bytes
+                            .checked_add(shard.object.length())
+                            .ok_or_else(|| failure::corrupt("PK recovery bytes overflow"))
+                    })?;
+            failure::bound("PK recovery download", total, persist::RECOVERY_BYTES)?;
+            view.files = snapshot.files;
+            let mut objects = Vec::new();
+            for spec in snapshot.shards {
+                if !keys.insert(spec.object.key().to_owned()) {
+                    return Err(failure::corrupt("duplicate PK shard"));
+                }
+                let object_identity = references::identity(&spec.object)?;
+                let path = installed
+                    .as_ref()
+                    .and_then(|local| local.path(&self.directory, &object_identity));
+                let shard = if let Some(path) = path {
+                    let object = spec.object.clone();
+                    let lower = spec.lower.clone();
+                    let files = self.resources.local_files.clone();
+                    self.blocking(move || {
+                        Shard::restore(&path, lower, spec.layout, &object, &files)
+                    })
+                    .await?
+                } else {
+                    None
+                };
+                let shard = match shard {
+                    Some(shard) => shard,
+                    None => {
+                        let bytes = source.read(spec.object.clone()).await?;
+                        let object = spec.object.clone();
+                        let lower = spec.lower;
+                        let files = self.resources.local_files.clone();
+                        let directory = self.directory.clone();
+                        self.blocking(move || {
+                            Shard::download(&directory, lower, spec.layout, &object, &bytes, &files)
+                        })
+                        .await?
+                    }
+                };
+                objects.push(spec.object);
+                view.shards.push(shard);
+            }
+            let files = view.files.clone();
+            let shards = view.shards.clone();
+            {
+                let _permit = self
+                    .work
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| EngineError::Closed)?;
+                for (index, shard) in shards.iter().enumerate() {
+                    for (key, value) in shard.open()?.iter() {
+                        if key < shard.lower.as_slice()
+                            || shards
+                                .get(index + 1)
+                                .is_some_and(|next| key >= next.lower.as_slice())
+                            || files.decode(&value, u64::MAX)?.is_none()
+                        {
+                            return Err(failure::corrupt("PK shard bounds or live value"));
+                        }
+                    }
+                }
+            }
+            view.bind_shards(objects)?;
+        }
+        let shards = std::mem::take(&mut view.remote.shards);
+        view.remote = self.remote.clone();
+        view.remote.shards = shards;
+        for (offset, object) in self.remote.deltas.iter().enumerate() {
+            let bytes = source.read(object.clone()).await?;
+            let identity = self.identity.clone();
+            let generation = self.remote.snapshot_generation + offset as u64 + 1;
+            let checkpoint = self.checkpoint;
+            let caps = self.caps;
+            let _permit = self
+                .work
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| EngineError::Closed)?;
+            let entries = decode::delta(bytes, &identity, generation, checkpoint, caps)?;
+            view = view.updated(Generation(generation), &entries)?;
+        }
+        Ok(view)
+    }
+
+    async fn blocking<T: Send + 'static>(
+        &self,
+        action: impl FnOnce() -> Result<T, EngineError> + Send + 'static,
+    ) -> Result<T, EngineError> {
+        let permit = self
+            .work
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| EngineError::Closed)?;
+        task::spawn_blocking(move || {
+            let _permit = permit;
+            action()
+        })
+        .await
+        .map_err(failure::worker_error)?
+    }
+}

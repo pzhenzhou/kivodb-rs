@@ -3,8 +3,9 @@ use std::sync::Arc;
 
 use super::measure_tests::LiveFiles;
 use super::{FilesFixture, batch, fixture_files, setup};
-use crate::api::{EngineError, QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
 use crate::checkpoint::compaction::Readers;
+use crate::domain::error::EngineError;
 
 /// The compaction writer caps every object at `compaction.target_bytes`,
 /// including index packs and control metadata, whose bounds are the format
@@ -78,8 +79,16 @@ async fn analytics_compaction_io_window_settles_actual_bytes() {
     let reservation = config.compaction.target_bytes * 3 * attempts;
     config.compaction.io_budget_bytes_per_window = reservation * 3 / 2;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
-    let (_service, table, _memory, reader) = setup(&config).await;
+    let (service, table, _memory, reader) = setup(&config).await;
     for job in 0..2i64 {
+        // Keep automatic compaction out of fixture construction. Release the
+        // work permit before the job that exercises the real I/O budget.
+        let fixture = service
+            .compaction_space
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
         // Three interleaved, equally sized files overlap completely.
         for offset in 0..3 {
             let values = (0..64).map(|row| job * 1000 + row * 3 + offset).collect();
@@ -100,6 +109,7 @@ async fn analytics_compaction_io_window_settles_actual_bytes() {
                 .await
                 .unwrap();
         }
+        drop(fixture);
         let ready = table.request_compaction().unwrap().wait().await.unwrap();
         assert!(ready.compaction.is_some(), "job {job} must build");
         table.publish_checkpoint().unwrap().wait().await.unwrap();

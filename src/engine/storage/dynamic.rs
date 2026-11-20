@@ -49,7 +49,7 @@ pub fn convert_dynamic(
     let node = bind(field, array.as_ref(), 0, &mut fields, limits)?;
     bound(
         "Dynamic input bytes",
-        array.get_array_memory_size(),
+        crate::common::arrow_memory::retained_bytes(std::iter::once(array)),
         limits.max_input_bytes,
     )?;
 
@@ -142,7 +142,7 @@ pub fn convert_dynamic_batch(
     // Validate the Dynamic tree before Arrow's recursive size calculation.
     bound(
         "Dynamic input bytes",
-        batch.get_array_memory_size(),
+        crate::common::arrow_memory::retained_bytes(batch.columns()),
         limits.max_input_bytes,
     )?;
 

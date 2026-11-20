@@ -1,4 +1,9 @@
+use std::sync::mpsc;
 use std::time::Duration;
+
+use tokio::runtime::Builder;
+use tokio::sync::oneshot;
+use tokio::task;
 
 use super::*;
 use crate::wal::tests::{config, definition, result_only};
@@ -239,5 +244,36 @@ fn encoded_fifo_does_not_let_small_groups_pass_waiting_large_group() {
         }
         executor.close().await.unwrap();
         assert_eq!(executor.resources.used("WAL bytes"), 0);
+    });
+}
+
+// A single blocking slot is held until both CPU phases have completed. This
+// distinguishes worker execution from the blocking lane without timing claims.
+#[test]
+fn encoding_completes_while_blocking_pool_is_occupied() {
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = setup(&directory);
+        let executor = WalExecutor::new(store, &WriteConfig::default()).unwrap();
+        let (release, blocked) = mpsc::channel::<()>();
+        let (entered, entry) = oneshot::channel();
+        let blocking = task::spawn_blocking(move || {
+            let _ = entered.send(());
+            let _ = blocked.recv();
+        });
+        entry.await.unwrap();
+        let ticket = executor.submit(group("a", 1)).unwrap();
+        ready(&executor, 1).await;
+        assert_eq!(executor.completed_phases(), (1, 1));
+        drop(release);
+        blocking.await.unwrap();
+        ticket.wait().await.unwrap();
+        executor.close().await.unwrap();
     });
 }

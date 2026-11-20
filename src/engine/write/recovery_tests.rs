@@ -1,11 +1,16 @@
 //! Abrupt child-process exits bypass Drop at protocol boundaries. This proves
 //! process restart behavior, not power-loss durability of the test object store.
+use std::sync::Mutex;
+
 use super::publication_tests::configured;
 use super::tests::{batch, until};
 use super::*;
+use crate::api::{CheckpointTracker, OperationState, OperationTracker, QueryableTracker, Writer};
 use crate::catalog::{CreateOptions, MetadataObjects, TableSpec};
+use crate::common::config::KivoConfig;
 use crate::database::Database;
 use crate::object_store::*;
+use crate::wal::LogIdentity;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Stored {
@@ -36,6 +41,28 @@ impl Disk {
     }
 }
 impl MetadataObjects for Disk {
+    fn supports_pinned_range(&self) -> bool {
+        true
+    }
+
+    async fn read_range(
+        &self,
+        pin: &ObjectIdentity,
+        start: u64,
+        end: u64,
+        limit: usize,
+    ) -> Result<bytes::Bytes, ObjectError> {
+        if end <= start || end > pin.length || end - start > limit as u64 {
+            return Err(ObjectError::ResourceExhausted);
+        }
+        let read = self
+            .read(ReadTarget::Pinned(pin.clone()), pin.length as usize)
+            .await?;
+        Ok(bytes::Bytes::copy_from_slice(
+            &read.bytes.as_slice()[start as usize..end as usize],
+        ))
+    }
+
     async fn read(&self, target: ReadTarget, limit: usize) -> Result<Object, ObjectError> {
         let _gate = self.gate.lock().unwrap();
         let s = self.load(target.key())?;
@@ -140,6 +167,7 @@ async fn process_restart_windows_preserve_remote_baseline_full_results_and_tail(
         "after_install",
         "before_reclaim",
         "after_reclaim",
+        "during_replay",
         "before_finish",
         "after_finish",
     ] {
@@ -153,12 +181,13 @@ async fn process_restart_windows_preserve_remote_baseline_full_results_and_tail(
         let t = create(&db).await;
         let first = t.put(batch(vec![8, 8])).await.unwrap();
         t.await_queryable(first.revision()).await.unwrap();
-        let is_recovery = point.ends_with("finish");
+        let is_recovery = point.ends_with("finish") || point == "during_replay";
         if is_recovery {
             t.request_maintenance().unwrap();
             t.await_checkpoint(first.revision()).await.unwrap();
             until(|| t.maintenance_sample().reclaimed_through == 1).await;
             t.put(batch(vec![9])).await.unwrap();
+            t.put(batch(vec![10])).await.unwrap();
         }
         let id = t.identity().clone();
         db.close().await.unwrap();
@@ -198,7 +227,7 @@ async fn process_restart_windows_preserve_remote_baseline_full_results_and_tail(
         );
         assert_eq!(
             p.ingested().revision,
-            if is_recovery { 2 } else { 1 },
+            if is_recovery { 3 } else { 1 },
             "{point}"
         );
         assert!(
@@ -212,3 +241,37 @@ async fn process_restart_windows_preserve_remote_baseline_full_results_and_tail(
         reopened.close().await.unwrap();
     }
 }
+
+impl crate::storage::analytics::file_write::DataObjects for Disk {
+    async fn put_data(
+        &self,
+        key: ObjectKey,
+        bytes: crate::object_store::VerifiedBytes,
+    ) -> Result<ObjectIdentity, ObjectError> {
+        self.put(
+            key,
+            ObjectBytes::new(bytes.bytes().as_slice().to_vec(), usize::MAX)?,
+            WriteCondition::IfAbsent,
+        )
+        .await
+    }
+
+    async fn verify_data(
+        &self,
+        key: ObjectKey,
+        length: u64,
+        sha256: [u8; 32],
+    ) -> Result<ObjectIdentity, ObjectError> {
+        let object = self.read(ReadTarget::Latest(key), usize::MAX).await?;
+        if object.identity.length != length || object.identity.sha256 != sha256 {
+            return Err(ObjectError::Corruption("fixture data identity".into()));
+        }
+        Ok(object.identity)
+    }
+
+    fn version_bytes(&self) -> usize {
+        32
+    }
+}
+
+mod revision_limit;

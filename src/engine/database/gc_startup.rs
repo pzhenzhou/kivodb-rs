@@ -6,32 +6,29 @@ use std::sync::{Arc, Mutex};
 use futures_util::future::BoxFuture;
 use tokio::time::Instant;
 
-use crate::api::EngineError;
+use super::Startup;
 use crate::catalog::{CatalogError, MetadataObjects};
 use crate::common::config::{AnalyticsFormatLimits, KivoConfig};
 use crate::common::identity::LogIdentity;
+use crate::domain::error::EngineError;
 use crate::gc::snapshot::Recovered;
 use crate::gc::snapshot::recovery::Recovery;
 use crate::object_store::ObjectError;
-use crate::resources::Ledger;
+use crate::resources::{Ledger, Retained};
 use crate::storage::analytics::file_write::{DataObjects, FileWriter, Registry};
 
 // The analytics entry point supplies this function only for DataObjects. The
 // legacy Database entry points still require MetadataObjects alone.
 pub(super) type Start<O> = fn(Request<O>) -> BoxFuture<'static, Result<Owner, EngineError>>;
 
-pub(super) enum Mode {
-    Initialize,
-    Open,
-}
-
 pub(super) struct Request<O: MetadataObjects> {
     pub objects: Arc<O>,
     pub database: String,
-    pub mode: Mode,
+    pub startup: Startup,
     pub config: KivoConfig,
     pub ledger: Arc<Ledger>,
-    pub protection: Arc<crate::gc::Registry>,
+    pub client: Arc<crate::gc::Client>,
+    pub protection: Arc<crate::protection::Registry>,
 }
 
 /// Retains the confirmed five-index snapshot even when no WriteTable exists.
@@ -75,21 +72,21 @@ pub(super) fn start<S: DataObjects>(
                 history_epoch: "gc-metadata".into(),
             },
         )?;
-        let mut recovery = match request.mode {
-            Mode::Initialize => Recovery::initialize(
+        let mut recovery = match request.startup {
+            Startup::Initialize => Recovery::initialize(
                 request.objects.clone(),
                 writer.clone(),
                 request.database,
                 AnalyticsFormatLimits::correctness_profile(),
                 config.gc.persistence.clone(),
-                Arc::new(()),
+                Retained::new(()),
             ),
-            Mode::Open => Recovery::new(
+            Startup::Open => Recovery::new(
                 request.objects.clone(),
                 writer.clone(),
                 request.database,
                 config.gc.persistence.clone(),
-                Arc::new(()),
+                Retained::new(()),
             ),
         }?;
         // The database startup task owns this future. Observer cancellation
@@ -111,6 +108,7 @@ pub(super) fn start<S: DataObjects>(
                     writer.clone(),
                     request.objects,
                     request.protection,
+                    request.client,
                     config.gc.clone(),
                 )
                 .await

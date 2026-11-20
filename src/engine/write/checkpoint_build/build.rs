@@ -1,0 +1,268 @@
+//! Build entry points for local checkpoint and compaction proposals.
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use futures_util::future::BoxFuture;
+use tokio::sync::Mutex;
+use tokio::task;
+
+use super::{Backend, Builder, Bundle, FreezeState, Ready};
+use crate::checkpoint::analytics::sort;
+use crate::checkpoint::build::{Directory, Failure, Input};
+use crate::checkpoint::compaction::Readers;
+use crate::checkpoint::{LocalReady, Utilization};
+use crate::common::config::CheckpointConfig;
+use crate::common::identity::RevisionToken;
+use crate::domain::error::EngineError;
+use crate::storage::analytics::file_write::DataObjects;
+use crate::write::WriteTable;
+
+impl<S: DataObjects + 'static> Backend for Builder<S> {
+    fn compact(
+        &self,
+        input: Input,
+        mut directory: Directory,
+        config: CheckpointConfig,
+        readers: Option<Readers>,
+    ) -> BoxFuture<'_, Result<Bundle, Failure>> {
+        Box::pin(async move {
+            self.compaction_writer.reset_upload_stats();
+            let started = Instant::now();
+            let view = input.view;
+            let result = async {
+                let readers = readers.ok_or(EngineError::Unsupported {
+                    operation: "analytics compaction readers",
+                })?;
+                let table = WriteTable {
+                    inner: self.table.upgrade().ok_or(EngineError::Closed)?,
+                };
+                let settings = table.compaction_config();
+                let deadline = tokio::time::Instant::now() + config.retry_round_timeout;
+                let snapshot = view
+                    .directories()
+                    .ok_or_else(|| crate::checkpoint::corrupt("missing compaction base"))?
+                    .clone();
+                let lease = table.reserve_compaction_workspace()?;
+                let candidate = crate::write::compaction::lock(&table.inner)?
+                    .candidate
+                    .clone()
+                    .ok_or_else(|| crate::checkpoint::corrupt("compaction plan missing"))?;
+                let check_enabled = || table.check_compaction_enabled();
+                let input = crate::checkpoint::compaction::BuildInput {
+                    settings,
+                    deadline,
+                    snapshot,
+                    lease,
+                    candidate,
+                    check_enabled: &check_enabled,
+                };
+                crate::checkpoint::compaction::build(
+                    input,
+                    view.clone(),
+                    &mut directory,
+                    &config,
+                    self.compaction_writer.clone(),
+                    readers,
+                )
+                .await
+            }
+            .await
+            .and_then(|built| {
+                let table = self.table.upgrade().ok_or(EngineError::Closed)?;
+                Ok((built, WriteTable { inner: table }.new_output()?))
+            });
+            match result {
+                Ok((built, output)) => {
+                    let data = built.data;
+                    let removed = built.removed;
+                    let evidence = built.evidence;
+                    let id = output.publication().to_owned();
+                    let report = LocalReady {
+                        compaction: Some(evidence.clone()),
+                        target: RevisionToken {
+                            identity: view.identity().clone(),
+                            revision: view.queryable(),
+                        },
+                        publication: Some(id.clone()),
+                        utilization: Utilization {
+                            winners: data.files.iter().map(|f| f.data.rows()).sum(),
+                            result_records: view.queryable() - view.checkpoint(),
+                            artifact_bytes: data.files.iter().map(|f| f.data.length()).sum(),
+                            artifact_count: data.files.len(),
+                            workspace_bytes: config.memory_bytes,
+                            build_time: started.elapsed(),
+                            ..Default::default()
+                        },
+                    };
+                    let proposal = Arc::new(Ready {
+                        exact_resources: self.exact_resources.clone(),
+                        exact_work: self.exact_work.clone(),
+                        exact_directory: self.exact_directory.clone(),
+                        commit_lease: Some(built.commit_lease),
+                        view,
+                        removed,
+                        mapping: Some(built.mapping),
+                        evidence: Some(evidence),
+                        output,
+                        config,
+                        writer: self.compaction_publication_writer.clone(),
+                        scheduler: self.scheduler.clone(),
+                        table: self.table.clone(),
+                        deletions: self.deletions.clone(),
+                        state: Mutex::new(FreezeState {
+                            exact: None,
+                            data,
+                            artifacts: BTreeMap::new(),
+                            objects: BTreeMap::new(),
+                            packs: BTreeMap::new(),
+                            roots: BTreeMap::new(),
+                            frozen: None,
+                            page_work: None,
+                            upload_work: None,
+                            deadline: None,
+                        }),
+                    });
+                    if let Err(error) = proposal.upload_build(&self.compaction_writer).await {
+                        drop(proposal);
+                        let cleanup_failure = directory
+                            .blocking(|directory| directory.cleanup())
+                            .await
+                            .err();
+                        return Err(Failure {
+                            error,
+                            debt: cleanup_failure.as_ref().map(|_| directory),
+                            cleanup_failure,
+                            utilization: Utilization::default(),
+                        });
+                    }
+                    Ok(Bundle {
+                        report,
+                        directory,
+                        proposal,
+                    })
+                }
+                Err(error) => {
+                    let cleanup_failure = directory.blocking(|d| d.cleanup()).await.err();
+                    Err(Failure {
+                        error,
+                        debt: cleanup_failure.as_ref().map(|_| directory),
+                        cleanup_failure,
+                        utilization: Utilization::default(),
+                    })
+                }
+            }
+        })
+    }
+
+    fn build(
+        &self,
+        input: Input,
+        directory: Directory,
+        config: CheckpointConfig,
+    ) -> BoxFuture<'_, Result<Bundle, Failure>> {
+        Box::pin(async move {
+            self.writer.reset_upload_stats();
+            let started = Instant::now();
+            let view = input.view;
+            let work_view = view.clone();
+            let work_config = config.clone();
+            let result = task::spawn_blocking(move || {
+                let mut directory = directory;
+                let sorted = sort::winners(&work_view, &mut directory, &work_config);
+                (directory, sorted)
+            })
+            .await;
+            let (mut directory, sorted) = match result {
+                Ok(value) => value,
+                Err(e) => {
+                    return Err(Failure {
+                        error: crate::checkpoint::worker_error(e),
+                        debt: None,
+                        cleanup_failure: None,
+                        utilization: Utilization::default(),
+                    });
+                }
+            };
+            let encoded = match sorted {
+                Ok(sorted) => {
+                    crate::checkpoint::analytics::data::encode(
+                        view.clone(),
+                        sorted,
+                        self.writer.clone(),
+                        config.clone(),
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+            let encoded = encoded.and_then(|data| {
+                let table = self.table.upgrade().ok_or(EngineError::Closed)?;
+                Ok((data, WriteTable { inner: table }.new_output()?))
+            });
+            match encoded {
+                Ok((data, output)) => {
+                    let id = output.publication().to_owned();
+                    let report = LocalReady {
+                        compaction: None,
+                        target: RevisionToken {
+                            identity: view.identity().clone(),
+                            revision: view.queryable(),
+                        },
+                        publication: Some(id.clone()),
+                        utilization: Utilization {
+                            winners: data.files.iter().map(|f| f.data.rows()).sum(),
+                            result_records: view.queryable() - view.checkpoint(),
+                            artifact_bytes: data.files.iter().map(|f| f.data.length()).sum(),
+                            artifact_count: data.files.len(),
+                            workspace_bytes: config.memory_bytes,
+                            build_time: started.elapsed(),
+                            ..Default::default()
+                        },
+                    };
+                    Ok(Bundle {
+                        report,
+                        directory,
+                        proposal: Arc::new(Ready {
+                            exact_resources: self.exact_resources.clone(),
+                            exact_work: self.exact_work.clone(),
+                            exact_directory: self.exact_directory.clone(),
+                            commit_lease: None,
+                            view,
+                            removed: Vec::new(),
+                            mapping: None,
+                            evidence: None,
+                            output,
+                            config,
+                            writer: self.writer.clone(),
+                            scheduler: self.scheduler.clone(),
+                            table: self.table.clone(),
+                            deletions: self.deletions.clone(),
+                            state: Mutex::new(FreezeState {
+                                exact: None,
+                                data,
+                                artifacts: BTreeMap::new(),
+                                objects: BTreeMap::new(),
+                                packs: BTreeMap::new(),
+                                roots: BTreeMap::new(),
+                                frozen: None,
+                                page_work: None,
+                                upload_work: None,
+                                deadline: None,
+                            }),
+                        }),
+                    })
+                }
+                Err(error) => {
+                    let cleanup_failure = directory.blocking(|d| d.cleanup()).await.err();
+                    Err(Failure {
+                        error,
+                        debt: cleanup_failure.as_ref().map(|_| directory),
+                        cleanup_failure,
+                        utilization: Utilization::default(),
+                    })
+                }
+            }
+        })
+    }
+}

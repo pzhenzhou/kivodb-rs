@@ -165,15 +165,22 @@ impl WalExecutor {
     /// Construct once on a running Tokio runtime, after startup recovery. This
     /// executor owns explicit WAL close. Do not bypass its runtime write queue.
     pub fn new(store: Arc<WalStore>, write: &WriteConfig) -> Result<Self, WalError> {
-        Self::with_resources(store, write, Arc::new(crate::resources::Ledger::default()))
+        let executor = tokio::runtime::Handle::try_current()
+            .map_err(|e| super::codec::invalid(e.to_string()))?;
+        Self::with_resources(
+            store,
+            write,
+            Arc::new(crate::resources::Ledger::default()),
+            executor,
+        )
     }
 
     pub(crate) fn with_resources(
         store: Arc<WalStore>,
         write: &WriteConfig,
         resources: Arc<crate::resources::Ledger>,
+        executor: tokio::runtime::Handle,
     ) -> Result<Self, WalError> {
-        tokio::runtime::Handle::try_current().map_err(|e| super::codec::invalid(e.to_string()))?;
         // Validate before permanently claiming the store's single executor.
         let config = store.execution_config();
         let limits = WalExecutionLimits::derive(&config, write)
@@ -203,7 +210,7 @@ impl WalExecutor {
             limits: limits.clone(),
             resources,
         };
-        tokio::spawn(async move {
+        executor.spawn(async move {
             let owner = tokio::spawn(run(
                 store.clone(),
                 control.clone(),
@@ -315,7 +322,7 @@ impl WalExecutor {
                 "WAL admission",
             )
             .map_err(|error| match error {
-                crate::api::EngineError::ReservationRejected(rejected) => {
+                crate::domain::error::EngineError::ReservationRejected(rejected) => {
                     capacity(rejected.dimension, rejected.required, rejected.limit)
                 }
                 _ => WalError::Failed,
@@ -530,23 +537,10 @@ async fn encode(
         job.timings.prepare_queue = job.accepted.elapsed();
         let input = job.group.take().expect("accepted group");
         let start = Instant::now();
-        let work = job.work.clone();
-        let (prepared, elapsed, queued) = tokio::task::spawn_blocking(move || {
-            let _work = work;
-            let _permit = permit;
-            let queued = start.elapsed();
-            let run = Instant::now();
-            let result = PreparedGroup::new(input, &config);
-            (result, run.elapsed(), queued)
-        })
-        .await
-        .map_err(|e| ExecutionError::WorkerFailed {
-            phase: "prepare",
-            reason: e.to_string(),
-        })?;
+        let prepared = PreparedGroup::new(input, &config);
+        job.timings.prepare = start.elapsed();
+        drop(permit);
         let prepared = prepared.map_err(reject)?;
-        job.timings.prepare = elapsed;
-        job.timings.prepare_queue += queued;
         job.work
             .reservation
             .control
@@ -559,23 +553,10 @@ async fn encode(
             .map_err(|_| reject(WalError::Closed))?;
         job.timings.finalize_queue = start.elapsed();
         let start = Instant::now();
-        let work = job.work.clone();
-        let (output, elapsed, queued) = tokio::task::spawn_blocking(move || {
-            let _work = work;
-            let _permit = permit;
-            let queued = start.elapsed();
-            let run = Instant::now();
-            let result = prepared.finalize();
-            (result, run.elapsed(), queued)
-        })
-        .await
-        .map_err(|e| ExecutionError::WorkerFailed {
-            phase: "finalize",
-            reason: e.to_string(),
-        })?;
+        let output = prepared.finalize();
+        job.timings.finalize = start.elapsed();
+        drop(permit);
         let output = output.map_err(reject)?;
-        job.timings.finalize = elapsed;
-        job.timings.finalize_queue += queued;
         Ok(output)
     }
     .await;

@@ -1,0 +1,89 @@
+//! Stable named-key Bloom encoding shared by checkpoint writers and queries.
+use crate::common::config::{ANALYTICS_BLOOM_BITS_PER_ROW, ANALYTICS_BLOOM_HASHES};
+use crate::domain::error::EngineError;
+use crate::domain::failure;
+use crate::format::{FormatError, ObjectKind, ObjectRef};
+use crate::object_store;
+
+/// File-bound filters use a versioned library bit layout and stable typed-key
+/// hashes. Rust's Hash trait and randomized default seeds never define the wire.
+pub(crate) fn encode(
+    rows: u64,
+    keys: impl IntoIterator<Item = Result<Vec<u8>, EngineError>>,
+    cap: u64,
+) -> Result<Vec<u8>, EngineError> {
+    let bits = rows
+        .checked_mul(ANALYTICS_BLOOM_BITS_PER_ROW)
+        .ok_or_else(|| failure::corrupt("Bloom size overflow"))?
+        .max(512);
+    failure::bound(
+        "file Bloom bytes",
+        bits.div_ceil(512).saturating_mul(64).saturating_add(24),
+        cap,
+    )?;
+    let mut filter = fastbloom::BloomFilter::with_num_bits(bits as usize)
+        .seed(&0)
+        .hashes(ANALYTICS_BLOOM_HASHES);
+    for key in keys {
+        let digest = object_store::digest(&key?);
+        filter.insert_hash(u64::from_le_bytes(
+            digest[..8].try_into().map_err(failure::corrupt)?,
+        ));
+    }
+    let mut bytes = b"KIVOBL01".to_vec();
+    bytes.extend_from_slice(&filter.num_hashes().to_le_bytes());
+    bytes.extend_from_slice(&(filter.as_slice().len() as u64).to_le_bytes());
+    for word in filter.as_slice() {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    failure::bound("file Bloom bytes", bytes.len() as u64, cap)?;
+    Ok(bytes)
+}
+
+/// A validated KIVOBL01 filter. A hit proves only possible membership.
+pub(crate) struct Bloom(fastbloom::BloomFilter);
+
+impl Bloom {
+    pub(crate) fn decode(bytes: &[u8], object: &ObjectRef) -> Result<Self, FormatError> {
+        let bad = || FormatError::Corruption("file Bloom");
+        if object.kind() != ObjectKind::Bloom
+            || bytes.len() as u64 != object.length()
+            || &object_store::digest(bytes) != object.digest()
+            || bytes.len() < 20
+            || &bytes[..8] != b"KIVOBL01"
+        {
+            return Err(bad());
+        }
+        let hashes = u32::from_le_bytes(bytes[8..12].try_into().map_err(|_| bad())?);
+        let words = u64::from_le_bytes(bytes[12..20].try_into().map_err(|_| bad())?);
+        if hashes != ANALYTICS_BLOOM_HASHES
+            || words == 0
+            || words
+                .checked_mul(8)
+                .and_then(|length| length.checked_add(20))
+                != Some(object.length())
+        {
+            return Err(bad());
+        }
+        let words = bytes[20..]
+            .chunks_exact(8)
+            .map(|word| word.try_into().map(u64::from_le_bytes).map_err(|_| bad()))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self(
+            fastbloom::BloomFilter::from_vec(words)
+                .seed(&0)
+                .hashes(hashes),
+        ))
+    }
+
+    pub(crate) fn may_contain(&self, key: &[u8]) -> bool {
+        let digest = object_store::digest(key);
+        let mut prefix = [0; 8];
+        prefix.copy_from_slice(&digest[..8]);
+        self.0.contains_hash(u64::from_le_bytes(prefix))
+    }
+
+    pub(crate) fn memory_bytes(&self) -> usize {
+        std::mem::size_of_val(self.0.as_slice())
+    }
+}

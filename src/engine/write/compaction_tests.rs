@@ -4,13 +4,14 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::{DEAD_WAIT_ROUNDS, PauseReason, Queue, Queued, State};
-use crate::api::{EngineError, ServiceLifecycle};
+use crate::api::ServiceLifecycle;
 use crate::checkpoint;
 use crate::checkpoint::compaction::catalog::{Catalog, Generation};
 use crate::checkpoint::compaction::plan::{Candidate, Reason};
 use crate::checkpoint::compaction::select;
 use crate::checkpoint::compaction::tests::entry;
 use crate::common::config::CompactionConfig;
+use crate::domain::error::EngineError;
 
 fn candidate(config: &CompactionConfig) -> Candidate {
     let files = vec![entry("a", 1, 2, 2, 0, 200), entry("b", 5, 6, 2, 0, 200)];
@@ -316,10 +317,7 @@ async fn competing_histories_use_the_highest_score_after_slot_release() {
         let view = tables[index].read_view().unwrap();
         Queued {
             table: tables[index].inner.clone(),
-            input: checkpoint::build::Input {
-                records: tables[index].pin_ingested(0, 0).unwrap(),
-                view,
-            },
+            input: checkpoint::build::Input { view },
             score,
         }
     };

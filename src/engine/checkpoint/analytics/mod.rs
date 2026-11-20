@@ -1,12 +1,13 @@
 //! Incremental analytics checkpoint construction on one captured ReadView.
 pub(crate) mod data;
-mod metadata;
-mod runtime;
-pub(crate) mod sort;
-pub(crate) use runtime::*;
+pub(crate) mod metadata;
 
-fn format_error(error: crate::storage::analytics::FormatError) -> crate::api::EngineError {
-    use crate::api::EngineError;
+pub(crate) mod sort;
+
+pub(crate) fn format_error(
+    error: crate::storage::analytics::FormatError,
+) -> crate::domain::error::EngineError {
+    use crate::domain::error::EngineError;
     use crate::storage::analytics::FormatError;
     match error {
         FormatError::ResourceExhausted(resource) => EngineError::ResourceExhausted { resource },
@@ -17,9 +18,9 @@ fn format_error(error: crate::storage::analytics::FormatError) -> crate::api::En
         FormatError::Corruption(reason) => super::corrupt(reason),
     }
 }
-fn schedule_error(
+pub(crate) fn schedule_error(
     error: crate::storage::analytics::tree::scheduler::ScheduleError,
-) -> crate::api::EngineError {
+) -> crate::domain::error::EngineError {
     use crate::storage::analytics::tree::BuildError;
     use crate::storage::analytics::tree::scheduler::ScheduleError;
     match error {
@@ -28,9 +29,9 @@ fn schedule_error(
         ScheduleError::Build(BuildError::NeedPages(_)) => {
             super::corrupt("scheduler returned missing pages")
         }
-        ScheduleError::Deadline => crate::api::EngineError::MaintenanceDeadline {
+        ScheduleError::Deadline => crate::domain::error::EngineError::MaintenanceDeadline {
             phase: "checkpoint directories",
         },
-        ScheduleError::Cancelled => crate::api::EngineError::Closed,
+        ScheduleError::Cancelled => crate::domain::error::EngineError::Closed,
     }
 }

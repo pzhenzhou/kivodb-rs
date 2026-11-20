@@ -1,4 +1,4 @@
-//! Consumer-owned positioned input boundary. No remote reader is installed.
+//! Consumer-owned positioned input boundary and pinned object adapter.
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -6,8 +6,10 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use tokio::time::Instant;
 
-use super::{ByteRange, ObjectRef};
-use crate::object_store::ObjectError;
+use super::{ByteRange, ObjectRef, references};
+use crate::domain::error::EngineError;
+use crate::object_store::{MetadataObjects, ObjectError};
+use crate::resources::Retained;
 
 /// Cancellation stops new work. It does not revoke accepted I/O ownership.
 #[derive(Clone, Default)]
@@ -63,7 +65,7 @@ impl ReadRequest {
 struct ReadOwner {
     bytes: Bytes,
     _object: Arc<ObjectRef>,
-    _lease: Arc<dyn Send + Sync>,
+    _lease: Retained,
 }
 impl AsRef<[u8]> for ReadOwner {
     fn as_ref(&self) -> &[u8] {
@@ -75,11 +77,7 @@ impl AsRef<[u8]> for ReadOwner {
 /// This transport result does not assert whole-object or block verification.
 pub struct ReadBytes(Bytes);
 impl ReadBytes {
-    pub fn new(
-        request: &ReadRequest,
-        bytes: Bytes,
-        lease: Arc<dyn Send + Sync>,
-    ) -> Result<Self, ReadError> {
+    pub fn new(request: &ReadRequest, bytes: Bytes, lease: Retained) -> Result<Self, ReadError> {
         request.validate()?;
         if bytes.len() as u64 != request.range.length() {
             return Err(ObjectError::Corruption("short or oversized range body".into()).into());
@@ -103,7 +101,45 @@ pub trait RangeSource: Send + Sync {
     fn read(&self, request: ReadRequest) -> BoxFuture<'_, Result<ReadBytes, ReadError>>;
 }
 
-/// Explicit capability boundary until the separate read implementation lands.
+/// Positioned object reads. Retry policy and collector registration belong to
+/// the consumer; returned bytes retain the immutable identity.
+pub struct ObjectRangeSource<O: MetadataObjects> {
+    objects: Arc<O>,
+}
+
+impl<O: MetadataObjects> ObjectRangeSource<O> {
+    /// Use the database's object client for the read executor.
+    pub fn new(objects: Arc<O>) -> Self {
+        Self { objects }
+    }
+}
+
+impl<O: MetadataObjects> RangeSource for ObjectRangeSource<O> {
+    fn read(&self, request: ReadRequest) -> BoxFuture<'_, Result<ReadBytes, ReadError>> {
+        Box::pin(async move {
+            request.validate()?;
+            let pin = references::identity(&request.object).map_err(|error| match error {
+                EngineError::Object(error) => error,
+                error => ObjectError::Corruption(error.to_string()),
+            })?;
+            let limit = usize::try_from(request.range.length())
+                .map_err(|_| ObjectError::ResourceExhausted)?;
+            let bytes = self
+                .objects
+                .read_range(&pin, request.range.offset(), request.range.end(), limit)
+                .await
+                .map_err(|error| match error {
+                    ObjectError::NotFound => {
+                        ObjectError::Corruption("referenced object missing".into())
+                    }
+                    error => error,
+                })?;
+            ReadBytes::new(&request, bytes, Retained::from_arc(request.object.clone()))
+        })
+    }
+}
+
+/// Explicit capability boundary for consumers without an object adapter.
 pub struct UnavailableRangeSource;
 impl RangeSource for UnavailableRangeSource {
     fn read(&self, request: ReadRequest) -> BoxFuture<'_, Result<ReadBytes, ReadError>> {
@@ -176,8 +212,20 @@ mod tests {
         let lease = Arc::new(());
         let weak_lease = Arc::downgrade(&lease);
         let weak_pin = Arc::downgrade(&r.object);
-        assert!(ReadBytes::new(&r, Bytes::from_static(b"short"), lease.clone()).is_err());
-        let result = ReadBytes::new(&r, Bytes::from_static(b"01234567"), lease).unwrap();
+        assert!(
+            ReadBytes::new(
+                &r,
+                Bytes::from_static(b"short"),
+                Retained::from_arc(lease.clone())
+            )
+            .is_err()
+        );
+        let result = ReadBytes::new(
+            &r,
+            Bytes::from_static(b"01234567"),
+            Retained::from_arc(lease),
+        )
+        .unwrap();
         let slice = result.bytes().slice(2..4);
         drop(result);
         drop(r);
@@ -194,7 +242,7 @@ mod tests {
         entered: Arc<tokio::sync::Semaphore>,
         resume: Arc<tokio::sync::Semaphore>,
         finished: Arc<tokio::sync::Semaphore>,
-        lease: Arc<dyn Send + Sync>,
+        lease: Retained,
     }
     impl RangeSource for PausedSource {
         fn read(&self, request: ReadRequest) -> BoxFuture<'_, Result<ReadBytes, ReadError>> {
@@ -231,7 +279,7 @@ mod tests {
             entered: entered.clone(),
             resume: resume.clone(),
             finished: finished.clone(),
-            lease,
+            lease: Retained::from_arc(lease),
         };
         let observer = tokio::spawn(async move { source.read(request()).await });
         entered.acquire().await.unwrap().forget();

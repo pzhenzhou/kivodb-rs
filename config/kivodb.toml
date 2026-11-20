@@ -6,6 +6,13 @@
 # Byte sizes are integers; durations use strings such as "200us", "30s", "1m".
 format_version = 1
 
+[threads]
+# total defaults to max(available CPU parallelism, 5). Includes reserved read workers.
+# total = 10
+# Read share of (total - 3); round down and keep read/write at least one each.
+read_ratio = 0.75
+# Blocking I/O and the shutdown coordinator are outside the async worker total.
+
 [s3]
 bucket = ""
 prefix = "kivodb/"
@@ -36,12 +43,14 @@ resident_bytes = 67108864
 temp_bytes = 33554432
 max_rows = 32768
 rows_per_file = 8192
+# Maximum files per statistics read during checkpoint publication.
 max_files = 4
+# Maximum file rows in a zonemap shard. Encoded and decoded byte caps also apply.
+zonemap_shard_rows = 4096
 max_artifacts = 1024
 max_object_bytes = 8388608
 max_manifest_bytes = 4194304
 max_result_bytes = 8388608
-max_result_records = 65536
 
 [wal]
 dir = "./data/wal"
@@ -151,3 +160,50 @@ warn_fanout = 16
 deleted_percent = 30
 # Interval between candidate checks.
 interval = "1m"
+
+# Immutable exact PK directory. Memory is global across active tables.
+[exact]
+memory_bytes = 512000000
+# Local immutable shard files, including files pinned by older views.
+local_bytes = 8589934592
+
+[query]
+# Maximum requests waiting for planning, planning, or waiting for an execution grant.
+queue_limit = 64
+max_sql_bytes = 1048576
+max_parameters = 1024
+# Shared Arrow backing buffers count once per request.
+max_parameter_bytes = 8388608
+# One logical DataFusion pool shared by all queries; not a process RSS limit.
+memory_bytes = 1073741824
+# Default and maximum per query. A request can only lower it.
+max_query_memory_bytes = 536870912
+# Reserved by every admitted query before planning.
+operator_min_bytes = 16777216
+
+# All queries share this limit. Startup removes only <dir>/kivodb-spill.
+[query.spill]
+dir = "query-spill"
+max_bytes = 8589934592
+
+[query.cache]
+memory_bytes = 268435456
+disk_bytes = 8589934592
+# Relative to the database's local WAL directory.
+disk_dir = "query-cache"
+# Omitted disk_io_threads uses the derived threads.read worker count.
+
+[query.read_retry]
+# One cache-miss object read: attempts include the first one; `total` includes
+# backoff. Backoff is full jitter under a ceiling that doubles from
+# `backoff_base` to `backoff_max`.
+attempts = 3
+total = "30s"
+backoff_base = "100ms"
+backoff_max = "5s"
+
+[analytics_write]
+# Zero disables path selection. Each selected ancestor and leaf uses one slot.
+shred_max_fields = 0
+shred_max_depth = 4
+shred_min_percent = 50

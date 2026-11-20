@@ -1,5 +1,5 @@
 //! Attach the existing resident reservation to Arrow backing storage without
-//! copying its contents. Descendant arrays can escape their BaseState owner.
+//! copying its contents. Descendant arrays can escape their original owner.
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

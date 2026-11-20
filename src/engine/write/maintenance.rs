@@ -4,10 +4,13 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use super::checkpointing::{self, RoundSnapshot};
 use super::indexing::Scheduler;
 use super::retry::Retry;
 use super::{RawRecord, Table, WriteTable};
-use crate::api::{CheckpointPhase, EngineError, RetryClass, RevisionToken};
+use crate::api::CheckpointPhase;
+use crate::common::identity::RevisionToken;
+use crate::domain::error::{EngineError, RetryClass};
 use crate::wal::ReclaimBoundary;
 
 #[derive(Clone, Debug, Default)]
@@ -26,6 +29,7 @@ pub struct MaintenanceSample {
     pub oldest_unindexed_age: Duration,
     pub result_records: usize,
     pub result_bytes: u64,
+    /// Deprecated. Zero indicates that there is no cumulative result count limit.
     pub result_capacity: usize,
     pub retained_view_bytes: u64,
     pub oldest_retained_view_age: Duration,
@@ -56,10 +60,8 @@ pub(super) struct State {
     authorized: u64,
     consumers: HashMap<u64, u64>,
     next_consumer: u64,
-    retained_bytes: Arc<std::sync::atomic::AtomicU64>,
     retired_raw_bytes: Arc<std::sync::atomic::AtomicU64>,
     retired: imbl::HashMap<u64, (Weak<crate::storage::Retention>, u64, Instant)>,
-    bases: imbl::HashMap<u64, (Weak<crate::storage::Retention>, u64, Instant)>,
     sample: MaintenanceSample,
     queued_at: Option<Instant>,
 }
@@ -77,10 +79,8 @@ impl Default for State {
             authorized: 0,
             consumers: HashMap::new(),
             next_consumer: 0,
-            retained_bytes: Arc::default(),
             retired_raw_bytes: Arc::default(),
             retired: imbl::HashMap::new(),
-            bases: imbl::HashMap::new(),
             sample: MaintenanceSample::default(),
             queued_at: None,
         }
@@ -100,7 +100,7 @@ impl WalRetention {
             return Err(super::input::invalid("consumer history mismatch"));
         }
         let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-        if safe.revision > p.0.ingested {
+        if safe.revision > p.runs.ingested {
             return Err(super::input::invalid("consumer exceeds ingestion"));
         }
         let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
@@ -141,7 +141,7 @@ impl WriteTable {
             .unwrap_or_else(|e| e.into_inner());
         let token = RevisionToken {
             identity: self.identity().clone(),
-            revision: p.0.ingested,
+            revision: p.runs.ingested,
         };
         let mut m = self
             .inner
@@ -181,7 +181,7 @@ impl WriteTable {
             .maintenance
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if safe.revision < m.authorized || safe.revision > p.0.ingested {
+        if safe.revision < m.authorized || safe.revision > p.runs.ingested {
             return Err(super::input::invalid(
                 "consumer starts outside retained WAL",
             ));
@@ -214,11 +214,10 @@ impl WriteTable {
             .maintenance
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let snapshot = (p.0.clone(), p.2.view.clone());
+        let snapshot = (p.runs.clone(), p.index.view.clone());
         drop(p);
         let p = snapshot;
         let retired = m.retired.clone();
-        let bases = m.bases.clone();
         let mut sample = m.sample.clone();
         drop(m);
 
@@ -246,13 +245,12 @@ impl WriteTable {
                     sample.oldest_unindexed_age.max(raw.ingested_at.elapsed());
             }
         }
-        sample.result_records = p.0.results.len();
+        sample.result_records = result_records(&p.0, &p.1);
         sample.result_bytes =
             p.0.results
                 .keys()
                 .map(|id| id.as_str().len() as u64 + 256)
                 .sum();
-        sample.result_capacity = self.inner.service.config.checkpoint.max_result_records;
         for (w, bytes, since) in retired.values() {
             if w.strong_count() > 0 {
                 sample.retained_view_bytes += bytes;
@@ -260,13 +258,7 @@ impl WriteTable {
                     sample.oldest_retained_view_age.max(since.elapsed());
             }
         }
-        for (w, bytes, since) in bases.values() {
-            if w.strong_count() > 0 {
-                sample.retained_view_bytes += bytes;
-                sample.oldest_retained_view_age =
-                    sample.oldest_retained_view_age.max(since.elapsed());
-            }
-        }
+
         // Remove only dead entries from the captured generation. Concurrent additions survive.
         let dead: Vec<_> = retired
             .iter()
@@ -283,18 +275,7 @@ impl WriteTable {
                 .remove(&revision);
             drop(removed);
         }
-        for (generation, (owner, _, _)) in &bases {
-            if owner.strong_count() == 0 {
-                let removed = self
-                    .inner
-                    .maintenance
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .bases
-                    .remove(generation);
-                drop(removed);
-            }
-        }
+
         let m = self
             .inner
             .maintenance
@@ -319,14 +300,12 @@ impl WriteTable {
             Ok(compaction) => sample.compaction = compaction,
             Err(error) => sample.failure = Some(error),
         }
-        sample.compaction_active = (s.compacting() && s.phase != CheckpointPhase::Idle)
-            || super::compaction::work(&self.inner).is_ok_and(|work| {
-                work.lock()
-                    .is_ok_and(|state| state.phase != CheckpointPhase::Idle)
-            });
-        sample.last_orphan = s.last_orphan.clone();
-        sample.orphan_rounds = s.orphan_rounds;
-        sample.possible_orphan_bytes = s.possible_orphan_bytes;
+        sample.compaction_active = s.compacting()
+            || super::compaction::work(&self.inner)
+                .is_ok_and(|work| work.lock().is_ok_and(|state| state.busy()));
+        sample.last_orphan = s.stats.last_orphan.clone();
+        sample.orphan_rounds = s.stats.orphan_rounds;
+        sample.possible_orphan_bytes = s.stats.possible_orphan_bytes;
         sample
     }
 }
@@ -344,15 +323,9 @@ pub(super) fn remember(table: &Table, removed: &[Arc<RawRecord>]) {
         });
     }
 }
-pub(super) fn installed(table: &Table, old: &super::ReadView, c: u64) {
+pub(super) fn installed(table: &Table, _old: &super::ReadView, c: u64) {
     let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(base) = old.resident_base() {
-        base._lease.retire(&m.retained_bytes, base.bytes);
-        m.bases.insert(
-            base.manifest.generation,
-            (Arc::downgrade(&base._lease), base.bytes, Instant::now()),
-        );
-    }
+
     m.last_checkpoint = Instant::now();
     m.checkpoint_retry.success();
     if m.requested <= c {
@@ -388,7 +361,7 @@ impl Scheduler {
         if q.workers < table.service.config.checkpoint.workers {
             q.workers += 1;
             let scheduler = self.clone();
-            tokio::spawn(async move {
+            table.service.executors.checkpoint.spawn(async move {
                 scheduler.maintenance_turns().await;
             });
         }
@@ -444,7 +417,7 @@ impl Scheduler {
 pub(super) fn start_timer(table: &Arc<Table>) {
     table.timer_done.send_replace(false);
     let weak = Arc::downgrade(table);
-    tokio::spawn(async move {
+    table.service.executors.checkpoint.spawn(async move {
         loop {
             let Some(t) = weak.upgrade() else {
                 return;
@@ -517,7 +490,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
     // Pending authority resolution has priority over admission and reclaim debt.
     let pending = {
         let s = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        s.pending.as_ref().map(|p| (p.id.clone(), s.active))
+        s.pending.as_ref().map(|p| (p.id.clone(), s.active()))
     };
     if let Some((id, active)) = pending {
         if !active
@@ -535,28 +508,21 @@ pub(super) async fn turn(table: &Arc<Table>) {
     // Release covered memory independently of physical WAL consumer retention.
     let removed = {
         let mut p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-        let c = p.2.view.checkpoint();
-        let removed = p.0.trim(c);
+        let c = p.index.view.checkpoint();
+        let removed = p.runs.trim(c);
         remember(table, &removed);
-        let results = if p.2.view.directories.is_some() {
-            p.0.trim_results(c)
+        let results = if p.index.view.directories.is_some() {
+            p.runs.trim_results(c)
         } else {
             Vec::new()
         };
         (removed, results)
     };
     drop(removed);
-    let diagnostic = writer.clone();
-    let sample = match tokio::task::spawn_blocking(move || diagnostic.maintenance_sample()).await {
-        Ok(sample) => sample,
-        Err(_) => {
-            table.service.mark_failed();
-            return;
-        }
-    };
+    let sample = writer.maintenance_sample();
     let (c, q) = {
         let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-        (p.2.view.checkpoint(), p.2.view.queryable())
+        (p.index.view.checkpoint(), p.index.view.queryable())
     };
     let boundary = {
         let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
@@ -630,41 +596,15 @@ pub(super) async fn turn(table: &Arc<Table>) {
     }
 
     let cfg = &table.service.config.checkpoint;
-    let (active, phase, pending, failure, used, bound, blocked, attempts) = {
-        let s = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            s.active || s.input.is_some() || s.cleaning,
-            s.phase,
-            s.pending.is_some(),
-            s.cleanup_failure.clone().or_else(|| s.failure.clone()),
-            s.used,
-            s.remote.is_some(),
-            s.blocked.is_some(),
-            s.attempts as usize,
-        )
-    };
-    if active || pending || blocked || !cfg.publish || !bound {
-        return;
-    }
-    let failed_compaction = {
-        let state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        state.compacting()
-            && phase == CheckpointPhase::Idle
-            && failure.is_some()
-            && state.debt.is_none()
-            && state.cleanup_failure.is_none()
-    };
-    if failed_compaction {
-        // Compaction owns its bounded retry policy. Its capacity cannot stop flush.
-        let mut state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        state.failure = None;
-        drop(state);
-        table
-            .maintenance
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .checkpoint_retry
-            .success();
+    let Capture {
+        round,
+        pending,
+        blocked,
+        bound,
+        attempts,
+        failure,
+    } = Capture::new(&table.checkpoint.lock().unwrap_or_else(|e| e.into_inner()));
+    if round.working || pending || blocked || !cfg.publish || !bound {
         return;
     }
     let backlog_driving = super::backlog::needs_checkpoint(table);
@@ -685,7 +625,11 @@ pub(super) async fn turn(table: &Arc<Table>) {
             return;
         }
     }
-    if phase == CheckpointPhase::Install {
+    // An installed round and a cleanup debt both own a directory whose cleanup is due.
+    if matches!(
+        round.phase,
+        CheckpointPhase::Install | CheckpointPhase::CleanupDebt
+    ) {
         if let Err(e) = writer.discard_local_checkpoint().await {
             table
                 .maintenance
@@ -697,8 +641,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
         return;
     }
     let compacting = {
-        let s = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        (s.compacting() && (phase != CheckpointPhase::Idle || failure.is_some()))
+        round.compacting
             || (!driving
                 && c > 0
                 && super::compaction::sample(table).is_ok_and(|s| s.enabled)
@@ -713,18 +656,38 @@ pub(super) async fn turn(table: &Arc<Table>) {
                         .elapsed()
                         >= table.service.config.compaction.interval))
     };
-    if !compacting && (!driving || c == q) {
+    let exact_rewrite = match table
+        .publication
+        .lock()
+        .map_err(|_| super::failed())
+        .map(|publication| publication.index.view.clone())
+        .and_then(|view| writer.index_metadata_requested(&view))
+    {
+        Ok(requested) => requested,
+        Err(_) => {
+            table.service.mark_failed();
+            return;
+        }
+    };
+    if !compacting && !exact_rewrite && (!driving || c == q) {
         return;
     }
     if let Some(error) = failure {
         // These permits are known temporary competition, not a static capacity failure.
         let quota = matches!(&error, EngineError::ReservationRejected(e)
-            if matches!(e.dimension, "resident base" | "resident histories" | "index handoff"));
+            if matches!(e.dimension, "index handoff" | "exact memory layers"));
         if quota {
             let available = match &error {
-                EngineError::ReservationRejected(e) if e.dimension == "resident histories" => {
-                    table.service.resident_bases.available_permits() > 0
+                EngineError::ReservationRejected(e) if e.dimension == "exact memory layers" => {
+                    e.history.as_ref().is_some_and(|history| {
+                        table
+                            .service
+                            .exact_maintenance
+                            .requested(history)
+                            .is_ok_and(|requested| !requested)
+                    })
                 }
+
                 EngineError::ReservationRejected(e) if e.dimension == "index handoff" => {
                     let pool = crate::resources::Pool::new(
                         table.service.resources.clone(),
@@ -734,7 +697,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
                     pool.available_permits() as u64
                         >= table.service.config.write.index_handoff_bytes
                 }
-                _ => table.service.resident_space.available_permits() >= cfg.memory_bytes as usize,
+                _ => false,
             };
             if !available {
                 let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
@@ -766,6 +729,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
                     .checkpoint
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
+                    .outcome
                     .failure = None;
                 if !quota && !matches!(error, EngineError::PublicationExcluded { .. }) {
                     table
@@ -785,15 +749,12 @@ pub(super) async fn turn(table: &Arc<Table>) {
         }
         return;
     }
-    let compaction_ready = super::compaction::work(table).is_ok_and(|work| {
-        work.lock()
-            .is_ok_and(|state| state.phase == CheckpointPhase::LocalReady)
-    });
-    let result = if (phase == CheckpointPhase::LocalReady && !used)
-        || (phase == CheckpointPhase::Idle && compaction_ready)
+    let compaction_ready = super::compaction::work(table)
+        .is_ok_and(|work| work.lock().is_ok_and(|state| state.ready()));
+    let result = if round.publishable || (round.phase == CheckpointPhase::Idle && compaction_ready)
     {
         writer.publish_checkpoint().map(|_| ())
-    } else if phase == CheckpointPhase::Idle {
+    } else if round.phase == CheckpointPhase::Idle {
         if compacting {
             writer.request_compaction().map(|_| ())
         } else {
@@ -813,6 +774,34 @@ pub(super) async fn turn(table: &Arc<Table>) {
     drop(slot);
 }
 
+/// One capture of the checkpoint owner for the automatic checkpoint decision.
+struct Capture {
+    round: RoundSnapshot,
+    pending: bool,
+    blocked: bool,
+    /// Checkpoint objects are bound.
+    bound: bool,
+    attempts: usize,
+    /// The cleanup failure first, then the last round failure.
+    failure: Option<EngineError>,
+}
+impl Capture {
+    fn new(state: &checkpointing::State) -> Self {
+        Self {
+            round: state.snapshot(),
+            pending: state.pending.is_some(),
+            blocked: state.blocked.is_some(),
+            bound: state.remote.is_some(),
+            attempts: state.attempts as usize,
+            failure: state
+                .outcome
+                .cleanup_failure
+                .clone()
+                .or_else(|| state.outcome.failure.clone()),
+        }
+    }
+}
+
 pub(super) fn retained_debt(table: &Table, _covered: u64) -> u64 {
     table
         .maintenance
@@ -827,12 +816,10 @@ pub(super) fn admission_sample(table: &Table) -> MaintenanceSample {
     let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
     let m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
     MaintenanceSample {
-        uncheckpointed_bytes: p.0.total_raw_bytes - p.2.checkpoint_raw_bytes,
-        index_backlog_bytes: p.0.total_raw_bytes - p.2.queryable_raw_bytes,
-        result_records: p.0.results.len(),
-        result_bytes: p.0.result_bytes,
-        retained_view_bytes: m.retained_bytes.load(Ordering::Acquire)
-            + m.retired_raw_bytes.load(Ordering::Acquire),
+        uncheckpointed_bytes: p.runs.total_raw_bytes - p.index.checkpoint_raw_bytes,
+        index_backlog_bytes: p.runs.total_raw_bytes - p.index.queryable_raw_bytes,
+        result_bytes: p.runs.result_bytes,
+        retained_view_bytes: m.retired_raw_bytes.load(Ordering::Acquire),
         ..MaintenanceSample::default()
     }
 }
@@ -844,6 +831,19 @@ pub(super) fn failure(table: &Table) -> Option<EngineError> {
         .failure
         .clone()
         .or_else(|| m.reclaim_retry.sample.failure.clone())
+}
+
+/// Close still reports reclaim failures and unresolved publication. A cleanly
+/// abandoned capacity-limited checkpoint leaves the authoritative WAL intact.
+pub(super) fn close_failure(table: &Table) -> Option<EngineError> {
+    let m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
+    m.reclaim_retry.sample.failure.clone().or_else(|| {
+        m.checkpoint_retry
+            .sample
+            .failure
+            .clone()
+            .filter(|e| e.retry_class() != crate::api::RetryClass::Capacity)
+    })
 }
 
 pub(super) fn consumers_empty(table: &Table) -> bool {
@@ -880,12 +880,23 @@ pub(super) fn publication_finished(
 }
 
 pub(super) fn file_count(view: &super::ReadView) -> u64 {
-    match view
+    view.directories()
+        .and_then(|directory| directory.files.as_ref())
+        .map_or(0, |files| files.directory.len() as u64)
+}
+
+fn result_records(runs: &super::RunStore, view: &super::ReadView) -> usize {
+    let persisted = view
         .directories()
-        .and_then(|d| d.files.as_ref())
-        .map(|r| r.summary())
-    {
-        Some(crate::storage::analytics::SubtreeSummary::Files { count, .. }) => *count,
-        _ => 0,
-    }
+        .and_then(|snapshot| snapshot.operations.as_ref())
+        .map_or(0, |root| match root.summary() {
+            crate::storage::analytics::SubtreeSummary::Count(count) => *count as usize,
+            _ => 0,
+        });
+    persisted.saturating_add(
+        runs.results
+            .values()
+            .filter(|result| result.result.original.revision > view.checkpoint())
+            .count(),
+    )
 }
