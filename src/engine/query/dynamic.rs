@@ -56,6 +56,14 @@ fn check_node(node: &LogicalPlan) -> Result<(), EngineError> {
     let dynamic = |expr: &Expr| inputs.iter().any(|schema| is_variant_expr(expr, schema));
     let sorted = |sort: &[SortExpr]| sort.iter().any(|sort| dynamic(&sort.expr));
     match node {
+        LogicalPlan::Unnest(unnest)
+            if unnest
+                .struct_type_columns
+                .iter()
+                .any(|&index| is_variant(&unnest.input.schema().fields()[index])) =>
+        {
+            return unsupported("field access on a Dynamic value; use variant_get");
+        }
         LogicalPlan::Aggregate(aggregate) => {
             if aggregate.group_expr.iter().any(dynamic) {
                 return unsupported("GROUP BY a Dynamic value");

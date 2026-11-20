@@ -320,3 +320,77 @@ mod count_query_tests;
 
 #[path = "dynamic_query_tests.rs"]
 pub(super) mod dynamic_query_tests;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unnest_checks_only_the_expanded_dynamic_column() {
+    use super::analytics_checkpoint_tests::database::Database;
+    use super::publication_tests::{Memory, configured};
+
+    let dir = tempfile::tempdir().unwrap();
+    let objects = Arc::new(Memory::default());
+    let db = Database::initialize(objects.clone(), configured(&dir), "unnest".into())
+        .await
+        .unwrap();
+    let table = create(&db, "events").await;
+    indexed_rows(&table, vec![1]).await;
+    super::maintenance_tests::checkpoint(&table).await;
+    let before = objects.ranges.lock().unwrap().requests.len();
+    for sql in [
+        "SELECT UNNEST(value) FROM events",
+        "SELECT UNNEST(v) FROM (SELECT value AS v FROM events) t",
+        "SELECT UNNEST(variant_get(value,'$')) FROM events",
+    ] {
+        let error = table.query(indexed(sql)).await.unwrap_err();
+        assert!(
+            matches!(error, EngineError::Unsupported { .. }),
+            "{sql}: {error:?}"
+        );
+    }
+    assert_eq!(objects.ranges.lock().unwrap().requests.len(), before);
+
+    let expanded = rows(
+        &table,
+        "SELECT UNNEST(named_struct('metadata', id, 'value', id + 1)) FROM events",
+    )
+    .await
+    .unwrap();
+    let batch = &expanded[0];
+    assert_eq!(batch.num_columns(), 2);
+    for (i, (name, expected)) in [("metadata", 1), ("value", 2)].into_iter().enumerate() {
+        assert_eq!(
+            batch.schema().field(i).name().rsplit('.').next(),
+            Some(name)
+        );
+        assert_eq!(
+            batch
+                .column(i)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values()
+                .as_ref(),
+            &[expected]
+        );
+    }
+    let expanded = rows(
+        &table,
+        "SELECT UNNEST(xs), value FROM events CROSS JOIN
+        (SELECT array_agg(n ORDER BY n) AS xs FROM (VALUES (1), (2)) AS v(n)) t",
+    )
+    .await
+    .unwrap();
+    let ids: Vec<_> = expanded
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_eq!(ids, [1, 2]);
+    db.close().await.unwrap();
+}
