@@ -349,17 +349,17 @@ impl BaseScan {
         let schema = output.clone();
         let batches = batches.map(move |batch| {
             let _charge = &charge;
-            batch.and_then(|batch| {
-                if schema.fields().is_empty() {
-                    return RecordBatch::try_new_with_options(
-                        schema.clone(),
-                        Vec::new(),
-                        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
-                    )
-                    .map_err(Into::into);
-                }
-                conform::conform(batch.columns().to_vec(), &schema).map_err(to_datafusion)
-            })
+            // Classify file errors before the PK or scan stream reaches SQL evaluation.
+            let batch = batch.map_err(|error| to_datafusion(from_datafusion(error)))?;
+            if schema.fields().is_empty() {
+                return RecordBatch::try_new_with_options(
+                    schema.clone(),
+                    Vec::new(),
+                    &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+                )
+                .map_err(Into::into);
+            }
+            conform::conform(batch.columns().to_vec(), &schema).map_err(to_datafusion)
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             output.clone(),

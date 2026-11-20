@@ -20,7 +20,7 @@ use datafusion::physical_plan::execute_stream;
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 use futures_util::StreamExt;
 
-use super::error::from_datafusion;
+use super::error::{from_datafusion, from_sql};
 #[cfg(test)]
 use super::scan::ScanContext;
 use super::table::KivoTable;
@@ -89,7 +89,7 @@ pub(super) async fn bind(
     let frame = session
         .sql_with_options(sql, options)
         .await
-        .map_err(from_datafusion)?;
+        .map_err(from_sql)?;
     let names = frame
         .logical_plan()
         .get_parameter_names()
@@ -151,10 +151,7 @@ pub(super) async fn operator_instances(frame: &DataFrame) -> Result<u64, EngineE
     if !stateful {
         return Ok(1);
     }
-    let plan = frame
-        .create_physical_plan()
-        .await
-        .map_err(from_datafusion)?;
+    let plan = frame.create_physical_plan().await.map_err(from_sql)?;
     fn count(plan: &dyn datafusion::physical_plan::ExecutionPlan) -> u64 {
         use datafusion::physical_plan::ExecutionPlanProperties;
         let mut total = match plan.name() {
@@ -184,13 +181,10 @@ pub(super) async fn execute(
     frame: DataFrame,
     registration: &super::Registration,
 ) -> Result<BatchStream, EngineError> {
-    let plan = frame
-        .create_physical_plan()
-        .await
-        .map_err(from_datafusion)?;
+    let plan = frame.create_physical_plan().await.map_err(from_sql)?;
     if registration.is_cancelled() {
         return Err(registration.stop_reason());
     }
-    let stream = execute_stream(plan, Arc::new(frame.task_ctx())).map_err(from_datafusion)?;
-    Ok(stream.map(|batch| batch.map_err(from_datafusion)).boxed())
+    let stream = execute_stream(plan, Arc::new(frame.task_ctx())).map_err(from_sql)?;
+    Ok(stream.map(|batch| batch.map_err(from_sql)).boxed())
 }

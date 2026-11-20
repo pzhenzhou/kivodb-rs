@@ -296,3 +296,65 @@ mod realtime_query_tests;
 mod admission_query_tests;
 #[path = "spill_query_tests.rs"]
 mod spill_query_tests;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sql_value_errors_preserve_cursor_and_service_contracts() {
+    use arrow_array::Array;
+
+    use crate::api::QueryableTracker;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(&dir).await;
+    let table = create(&db, "events").await;
+    let write = table.put(batch(vec![1])).await.unwrap();
+    table.await_queryable(write.revision()).await.unwrap();
+
+    let error = table
+        .query(indexed("SELECT CAST('bad' AS BIGINT)"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, EngineError::InvalidInput { reason } if reason.contains("bad")),
+        "{error:?}"
+    );
+    let mut cursor = table
+        .query(indexed("SELECT 100 / (id-1) FROM events"))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let error = cursor.next().await.unwrap_err();
+        assert!(
+            matches!(&error, EngineError::InvalidInput { reason } if reason.to_lowercase().contains("zero")),
+            "{error:?}"
+        );
+    }
+    until(|| {
+        db.queries().unwrap().is_empty()
+            && readers(&table) == 0
+            && table.inner.service.queries.memory().reserved() == 0
+    })
+    .await;
+
+    let write = table.put(batch(vec![2])).await.unwrap();
+    table.await_queryable(write.revision()).await.unwrap();
+    let mut cursor = table
+        .query(indexed(
+            "SELECT TRY_CAST('bad' AS BIGINT), 100 / id FROM events WHERE id=2",
+        ))
+        .await
+        .unwrap();
+    let result = cursor.next().await.unwrap().unwrap();
+    assert_eq!(result.num_rows(), 1);
+    assert!(result.column(0).is_null(0));
+    assert_eq!(
+        result
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        50
+    );
+    assert!(cursor.next().await.unwrap().is_none());
+    db.close().await.unwrap();
+}

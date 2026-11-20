@@ -25,10 +25,35 @@ pub(super) fn to_vortex(error: EngineError) -> VortexError {
 /// Return the KivoDB error in the source chain, or classify a DataFusion
 /// error. A failure never becomes an empty result.
 pub(super) fn from_datafusion(error: DataFusionError) -> EngineError {
+    classify(error, Origin::Engine)
+}
+
+/// SQL planning can evaluate constants; the result stream evaluates row expressions.
+pub(super) fn from_sql(error: DataFusionError) -> EngineError {
+    classify(error, Origin::Sql)
+}
+
+enum Origin {
+    Engine,
+    Sql,
+}
+
+fn classify(error: DataFusionError, origin: Origin) -> EngineError {
     if let Some(engine) = find_engine(&error) {
         return engine.clone();
     }
     match error.find_root() {
+        DataFusionError::ArrowError(arrow, _)
+            if matches!(origin, Origin::Sql)
+                && matches!(
+                    arrow.as_ref(),
+                    ArrowError::CastError(_) | ArrowError::DivideByZero
+                ) =>
+        {
+            EngineError::InvalidInput {
+                reason: error.to_string(),
+            }
+        }
         DataFusionError::IoError(_) => EngineError::ResourceExhausted {
             resource: "query spill",
         },
@@ -81,6 +106,42 @@ fn find_engine<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a EngineError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sql_classifies_value_errors_and_preserves_engine_failures() {
+        for arrow in [
+            ArrowError::CastError("bad integer".into()),
+            ArrowError::DivideByZero,
+        ] {
+            let error = DataFusionError::from(arrow).context("while evaluating expression");
+            assert!(
+                matches!(from_sql(error), EngineError::InvalidInput { reason }
+                if reason.contains("while evaluating expression"))
+            );
+        }
+        let storage = from_datafusion(ArrowError::CastError("file type".into()).into());
+        assert!(matches!(
+            from_sql(to_datafusion(storage)),
+            EngineError::ComponentFailed { .. }
+        ));
+        let corrupt = EngineError::Corruption {
+            reason: "invalid segment".into(),
+        };
+        assert!(
+            matches!(from_sql(to_datafusion(corrupt).context("reading a file")),
+            EngineError::Corruption { reason } if reason == "invalid segment")
+        );
+        assert!(matches!(
+            from_sql(DataFusionError::Internal("bad plan".into())),
+            EngineError::ComponentFailed { .. }
+        ));
+        assert!(matches!(
+            from_sql(DataFusionError::ResourcesExhausted("sort".into())),
+            EngineError::ResourceExhausted {
+                resource: "query memory"
+            }
+        ));
+    }
 
     #[test]
     fn engine_errors_survive_datafusion_and_vortex() {
