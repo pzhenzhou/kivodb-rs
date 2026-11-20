@@ -92,6 +92,7 @@ fn pin(definition: &TableDef) -> RunPin {
                     revision,
                     schema_version: definition.schema_version(),
                     body: RecordBody::Data {
+                        effect_digest: None,
                         operation_id: format!("revision-{revision}"),
                         request_digest: [0; 32],
                         result: OperationResult {

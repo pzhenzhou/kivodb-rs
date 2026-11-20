@@ -367,7 +367,7 @@ async fn default_open_replays_a_decided_delete_and_preserves_its_result() {
         revision,
         observed_checkpoint: put.revision().revision,
     };
-    // Writer exposes Put. Supply an already decided Delete at the WAL boundary.
+    // Exercise recovery of a legacy Delete without a separate effect digest.
     writer
         .inner
         .service
@@ -379,6 +379,7 @@ async fn default_open_replays_a_decided_delete_and_preserves_its_result() {
                 schema_version: definition.schema_version(),
                 body: RecordBody::Data {
                     operation_id: "delete-2".into(),
+                    effect_digest: None,
                     request_digest: [2; 32],
                     result: result.clone(),
                     mutations: vec![Mutation {
@@ -849,5 +850,47 @@ async fn failed_checkpoint_capacity_keeps_reads_writes_and_retry_available() {
         target
     );
     assert_eq!(read_ids_after_open(&writer).await.len(), 65);
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accepted_delete_finishes_through_close_and_resolves_after_replay() {
+    use std::sync::atomic::Ordering;
+
+    use crate::api::{Delete, OperationState, OperationTracker};
+    let dir = tempfile::tempdir().unwrap();
+    let config = configured(&dir);
+    let store = Arc::new(Memory::default());
+    let db = Database::initialize(store.clone(), config.clone(), "db".into())
+        .await
+        .unwrap();
+    let writer = create(&db, "events").await;
+    let put = writer.put(batch(vec![1, 2])).await.unwrap();
+    writer.await_queryable(put.revision()).await.unwrap();
+    writer.request_checkpoint().unwrap().wait().await.unwrap();
+    writer.publish_checkpoint().unwrap().wait().await.unwrap();
+    let id = writer.identity().clone();
+    let keys = batch(vec![1, 1, 3]).records.project(&[0]).unwrap();
+    writer
+        .inner
+        .hooks
+        .pause_ingest
+        .store(true, Ordering::Release);
+    let ticket = writer.submit_delete(Delete { keys }).unwrap();
+    let operation = ticket.operation_id().clone();
+    crate::write::tests::until(|| writer.inner.hooks.ingest_entered.load(Ordering::Acquire)).await;
+    drop(ticket);
+    let close = db.close();
+    tokio::pin!(close);
+    assert!(futures_util::poll!(close.as_mut()).is_pending());
+    writer.inner.hooks.release();
+    close.await.unwrap();
+    let db = Database::open(store, config, "db".into()).await.unwrap();
+    let writer = db.writer(&id).unwrap();
+    assert_eq!(read_ids_after_open(&writer).await, [2]);
+    assert!(
+        matches!(writer.resolve_operation(operation).await.unwrap().state,
+        OperationState::Committed(found) if found.result.original.affected_rows == 1)
+    );
     db.close().await.unwrap();
 }

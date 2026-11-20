@@ -83,6 +83,7 @@ fn dynamic_typed_conversion_preserves_values_through_files_and_wal_restart() {
         schema_version: 1,
         body: RecordBody::Data {
             operation_id: "original".into(),
+            effect_digest: None,
             request_digest: [17; 32],
             result: OperationResult {
                 status: OperationStatus::Succeeded,

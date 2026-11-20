@@ -100,7 +100,7 @@ pub(super) struct Gate {
     pub(super) closed: bool,
     pub(super) dropped: bool,
     pub(super) drop_pending: Option<String>,
-    pub(super) sender: Option<mpsc::Sender<worker::Prepared>>,
+    pub(super) sender: Option<mpsc::Sender<worker::Work>>,
     pub(super) pending:
         HashMap<OperationId, watch::Sender<Option<Result<CommitResult, EngineError>>>>,
     pub(super) accepted: usize,
@@ -376,6 +376,15 @@ impl WriteTable {
         if gate.closed {
             return Err(EngineError::Closed);
         }
+        self.pin_active_write(visibility)
+    }
+
+    // Accepted writes own their completion through Close. Capture under the
+    // publication lock even when the foreground admission gate has sealed.
+    pub(super) fn pin_active_write(
+        &self,
+        visibility: Visibility,
+    ) -> Result<(Arc<ReadView>, Option<RunPin>), EngineError> {
         let p = self
             .inner
             .publication
@@ -454,6 +463,8 @@ impl WriteTable {
             payload: Some(batch),
             mutations,
             request_digest,
+            effect_digest,
+            result,
             ..
         } = &record.body
         {
@@ -466,11 +477,28 @@ impl WriteTable {
             }
             let (checked, digest) =
                 input::recovered_effects(&self.inner.definition, batch, &config.dynamic)?;
-            if checked != *mutations || digest != *request_digest {
+            if checked != *mutations
+                || digest != *effect_digest.as_ref().unwrap_or(request_digest)
+                || (effect_digest.is_some() && result.affected_rows != mutations.len() as u64)
+            {
                 return Err(EngineError::Corruption {
                     reason: "recovered payload/key mismatch".into(),
                 });
             }
+        }
+        if let RecordBody::Data {
+            payload: None,
+            mutations,
+            effect_digest: Some(effect),
+            result,
+            ..
+        } = &record.body
+            && (*effect != super::mutation::delete_digest(mutations)
+                || result.affected_rows != mutations.len() as u64)
+        {
+            return Err(EngineError::Corruption {
+                reason: "recovered deletion effect differs".into(),
+            });
         }
         if record.schema_version != self.inner.definition.schema_version() {
             return Err(EngineError::Unsupported {

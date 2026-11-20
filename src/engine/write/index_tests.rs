@@ -184,6 +184,7 @@ fn raw_store(def: &TableDef, inputs: Vec<Put>) -> runs::RunStore {
             revision,
             schema_version: def.schema_version(),
             body: crate::wal::RecordBody::Data {
+                effect_digest: None,
                 operation_id: format!("op-{revision}"),
                 request_digest: digest,
                 result: crate::wal::OperationResult {
@@ -346,6 +347,7 @@ fn complete_revision_budgets_live_selections_and_tombstones() {
             schema_version: 1,
             body: crate::wal::RecordBody::Data {
                 operation_id: "delete".into(),
+                effect_digest: None,
                 request_digest: [0; 32],
                 result: crate::wal::OperationResult {
                     status: crate::wal::OperationStatus::Succeeded,

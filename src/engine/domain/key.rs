@@ -100,6 +100,50 @@ impl KeyCodec {
         Ok(EncodedKey(output.bytes.into()))
     }
 
+    /// Encode the declared primary key from a partial batch with complete key roots.
+    pub(crate) fn partial_primary(
+        &self,
+        definition: &TableDef,
+        batch: &RecordBatch,
+    ) -> Result<Vec<EncodedKey>, KeyError> {
+        let paths = &definition
+            .key(definition.primary_key())
+            .ok_or(KeyError::InvalidInput("missing primary definition"))?
+            .fields;
+        let columns = unique_columns(batch.schema_ref().fields())?;
+        let needed = paths.iter().flat_map(|p| p.0.iter().copied()).collect();
+        let mut bindings = BTreeMap::new();
+        bind_columns(
+            definition.fields(),
+            batch.schema_ref().fields(),
+            batch.columns(),
+            &columns,
+            &needed,
+            &mut bindings,
+        )?;
+        let ordered = paths
+            .iter()
+            .map(|path| {
+                let (field, _) = definition.resolve(path)?;
+                bindings
+                    .get(&field.id)
+                    .ok_or(KeyError::InvalidInput("missing primary key leaf"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        (0..batch.num_rows())
+            .map(|row| {
+                let mut tuple = KeyBytes {
+                    bytes: vec![1],
+                    max: self.max_bytes,
+                };
+                for leaf in &ordered {
+                    leaf.encode(row, &mut tuple)?;
+                }
+                Ok(EncodedKey(tuple.bytes.into()))
+            })
+            .collect()
+    }
+
     /// Encode a single-field named-key tuple with the same bound and scalar
     /// encoder used by BoundKeys. NULL and unsupported values remain errors.
     pub(crate) fn field_tuple(

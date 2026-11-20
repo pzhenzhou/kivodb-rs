@@ -31,6 +31,7 @@
 //!             schema_version: 1,
 //!             body: RecordBody::Data {
 //!                 operation_id: "operation-1".into(),
+//!                 effect_digest: None,
 //!                 request_digest: [1; 32], // Supplied by the commit owner.
 //!                 result: OperationResult {
 //!                     status: OperationStatus::Succeeded,
@@ -52,6 +53,8 @@
 
 mod backend;
 mod codec;
+pub(crate) use codec::DataInput;
+
 pub(crate) use crate::domain::wal_error as error;
 mod executor;
 pub(crate) use executor::MaintenanceAdmission;

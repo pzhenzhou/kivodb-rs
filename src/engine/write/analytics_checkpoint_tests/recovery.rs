@@ -115,6 +115,7 @@ async fn analytics_recovery_roots_only_then_tail_replay_and_original_result() {
             schema_version: definition.schema_version(),
             body: RecordBody::Data {
                 operation_id: "delete".into(),
+                effect_digest: None,
                 request_digest: [8; 32],
                 result: OperationResult {
                     status: OperationStatus::Succeeded,

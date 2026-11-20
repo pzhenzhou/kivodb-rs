@@ -598,3 +598,99 @@ pub(super) fn shape(batch: &RecordBatch) -> Result<crate::common::config::WriteS
     }
     Ok(shape)
 }
+
+/// Normalize and hash the ordered request, including keys that may not match
+/// any row. Declaration order makes the digest independent of Arrow column order.
+pub(super) fn partial(
+    definition: &TableDef,
+    batch: &RecordBatch,
+    limits: &DynamicLimits,
+    kind: super::mutation::Kind,
+) -> Result<(RecordBatch, Vec<crate::index::EncodedKey>, [u8; 32]), EngineError> {
+    if batch.num_rows() == 0
+        || batch.num_rows() > limits.max_rows
+        || input_bytes(batch) > limits.max_input_bytes as u64
+    {
+        return Err(invalid("empty or oversized mutation input"));
+    }
+    let primary = &definition
+        .key(definition.primary_key())
+        .ok_or_else(|| invalid("missing primary key definition"))?
+        .fields;
+    let primary_roots = primary
+        .iter()
+        .map(|path| path.0[0])
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut fields = Vec::new();
+    let mut columns = Vec::new();
+    let mut hash = Sha256::new();
+    hash.update(match kind {
+        super::mutation::Kind::Delete => b"kivodb.delete/1".as_slice(),
+        super::mutation::Kind::Update => b"kivodb.update/1".as_slice(),
+    });
+    hash.update(definition.fingerprint());
+    bytes(&mut hash, definition.identity().table_id.as_bytes());
+    bytes(&mut hash, definition.identity().history_epoch.as_bytes());
+    hash.update(definition.schema_version().to_le_bytes());
+    hash.update((batch.num_rows() as u64).to_le_bytes());
+    for field in definition.fields() {
+        let Ok(index) = batch.schema_ref().index_of(&field.name) else {
+            continue;
+        };
+        let source = batch.schema_ref().field(index);
+        let array = batch.column(index);
+        array.to_data().validate_full().map_err(invalid)?;
+        if source
+            .metadata()
+            .get("kivodb.field_id")
+            .is_some_and(|v| v.parse::<u64>().ok() != Some(field.id))
+        {
+            return Err(invalid("mutation field identity"));
+        }
+        let (physical, array) = if field.logical_type == LogicalType::Dynamic {
+            crate::storage::convert_dynamic(source, array, limits).map_err(dynamic_error)?
+        } else {
+            if source.metadata().contains_key("ARROW:extension:name") {
+                return Err(invalid("unexpected extension on mutation column"));
+            }
+            (source.clone(), array.clone())
+        };
+        let node = bind(
+            &field.logical_type,
+            field.nullable,
+            &physical,
+            &array,
+            &field.name,
+        )?;
+        hash.update(field.id.to_le_bytes());
+        for row in 0..array.len() {
+            node.hash(row, &mut hash)?;
+        }
+        let target = relation::arrow_field(field);
+        let array = if array.data_type() != target.data_type() {
+            arrow_cast::cast(&array, target.data_type()).map_err(invalid)?
+        } else {
+            array
+        };
+        columns.push(array);
+        fields.push(target);
+    }
+    if columns.len() != batch.num_columns() {
+        return Err(invalid("unknown or duplicate mutation column"));
+    }
+    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).map_err(invalid)?;
+    let codec = KeyCodec::new(definition.limits());
+    let keys = codec
+        .partial_primary(definition, &batch)
+        .map_err(key_error)?;
+    match kind {
+        super::mutation::Kind::Delete if primary_roots.len() != batch.num_columns() => {
+            return Err(invalid("Delete expects only primary key columns"));
+        }
+        super::mutation::Kind::Update if primary_roots.len() == batch.num_columns() => {
+            return Err(invalid("Update needs a non-key column"));
+        }
+        _ => {}
+    }
+    Ok((batch, keys, hash.finalize().into()))
+}

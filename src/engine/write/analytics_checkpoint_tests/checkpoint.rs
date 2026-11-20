@@ -399,6 +399,7 @@ async fn analytics_checkpoint_schema_result_only_and_delete_have_complete_covera
             schema_version: 1,
             body: RecordBody::Data {
                 operation_id: "condition".into(),
+                effect_digest: None,
                 request_digest: [7; 32],
                 result: original.clone(),
                 mutations: vec![],
@@ -417,6 +418,7 @@ async fn analytics_checkpoint_schema_result_only_and_delete_have_complete_covera
             schema_version: 1,
             body: RecordBody::Data {
                 operation_id: "put".into(),
+                effect_digest: None,
                 request_digest,
                 result: OperationResult {
                     status: OperationStatus::Succeeded,
@@ -437,6 +439,7 @@ async fn analytics_checkpoint_schema_result_only_and_delete_have_complete_covera
             schema_version: 1,
             body: RecordBody::Data {
                 operation_id: "delete".into(),
+                effect_digest: None,
                 request_digest: [8; 32],
                 result: OperationResult {
                     status: OperationStatus::Succeeded,

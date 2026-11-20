@@ -16,7 +16,28 @@ use crate::write::{backlog, input, worker};
 
 impl Writer for WriteTable {
     fn submit_put(&self, input: Put) -> Result<PutTicket, EngineError> {
-        let shape = input::shape(&input.records)?;
+        self.submit(input.records, None)
+    }
+
+    fn submit_delete(&self, input: crate::api::Delete) -> Result<PutTicket, EngineError> {
+        self.submit(input.keys, Some(crate::write::mutation::Kind::Delete))
+    }
+
+    async fn exec(&self, _sql: String) -> Result<CommitResult, EngineError> {
+        self.available()?;
+        Err(EngineError::Unsupported {
+            operation: "SQL write",
+        })
+    }
+}
+
+impl WriteTable {
+    fn submit(
+        &self,
+        records: arrow_array::RecordBatch,
+        kind: Option<crate::write::mutation::Kind>,
+    ) -> Result<PutTicket, EngineError> {
+        let shape = input::shape(&records)?;
         let key_fields = self
             .inner
             .definition
@@ -42,12 +63,12 @@ impl Writer for WriteTable {
             .saturating_mul(key_fields + 3)
             .saturating_mul(2)
             .saturating_add(
-                (input.records.num_rows() as u64)
+                (records.num_rows() as u64)
                     .saturating_mul(key_fields + 3)
                     .saturating_mul(128),
             );
         let (q_state, q_work) = config::index_revision_cost(
-            input.records.num_rows() as u64,
+            records.num_rows() as u64,
             key_bound,
             fields.len() as u64,
             self.inner.definition.keys().len() as u64,
@@ -70,8 +91,8 @@ impl Writer for WriteTable {
         let mut resources = self.inner.service.resources.lock();
         let mut gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
         check_available(&self.inner, &gate)?;
-        if input.records.num_rows() == 0 {
-            return Err(input::invalid("empty Put batch"));
+        if records.num_rows() == 0 {
+            return Err(input::invalid("empty write batch"));
         }
         self.inner.service.admission.check()?;
         backlog::admit(self, &gate, bytes)?;
@@ -126,12 +147,12 @@ impl Writer for WriteTable {
         // Arrow does not expose the allocation backing a custom buffer. Copy
         // under the accepted byte lease and release caller-owned arrays here.
         let detached = crate::storage::owned_arrays::owned(
-            input.records.columns(),
+            records.columns(),
             bytes.try_into().unwrap_or(usize::MAX),
             "accepted bytes",
         )
         .and_then(|arrays| {
-            arrow_array::RecordBatch::try_new(input.records.schema(), arrays).map_err(input::invalid)
+            arrow_array::RecordBatch::try_new(records.schema(), arrays).map_err(input::invalid)
         });
         let records = match detached {
             Ok(records) => records,
@@ -166,18 +187,36 @@ impl Writer for WriteTable {
         gate.pending
             .insert(operation.clone(), accepted.completion.clone());
         drop(gate);
-        worker::prepare(accepted, records);
+        match kind {
+            None => worker::prepare(accepted, records),
+            Some(kind) => {
+                let sender = accepted
+                    .table
+                    .gate
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sender
+                    .clone();
+                let Some(sender) = sender else {
+                    accepted.finish(Err(EngineError::Closed));
+                    return Err(EngineError::Closed);
+                };
+                let executor = accepted.table.service.executors.write.clone();
+                executor.spawn(async move {
+                    if sender
+                        .send(worker::Work::Mutation(accepted.clone(), kind, records))
+                        .await
+                        .is_err()
+                    {
+                        accepted.finish(Err(EngineError::Closed));
+                    }
+                });
+            }
+        }
         Ok(PutTicket {
             identity: self.identity().clone(),
             operation,
             completion: receiver,
-        })
-    }
-
-    async fn exec(&self, _sql: String) -> Result<CommitResult, EngineError> {
-        self.available()?;
-        Err(EngineError::Unsupported {
-            operation: "SQL write",
         })
     }
 }

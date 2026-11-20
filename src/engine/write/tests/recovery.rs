@@ -167,6 +167,7 @@ async fn schema_and_result_only_replay_keep_original_coverage() {
                         schema_version: 1,
                         body: RecordBody::Data {
                             operation_id: "result-only".into(),
+                            effect_digest: None,
                             request_digest: [19; 32],
                             result: OperationResult {
                                 status: OperationStatus::ConditionNotMet,

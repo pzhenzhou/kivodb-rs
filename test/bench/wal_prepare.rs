@@ -104,6 +104,7 @@ fn record(workload: Workload) -> Result<DecidedRecord, BenchError> {
         schema_version: 1,
         body: RecordBody::Data {
             operation_id: "profile-1".into(),
+            effect_digest: None,
             request_digest: [1; 32],
             result: OperationResult {
                 status: OperationStatus::Succeeded,
@@ -124,6 +125,7 @@ fn split(
     let RecordBody::Data {
         operation_id,
         request_digest,
+        effect_digest,
         result,
         mutations,
         payload,
@@ -136,6 +138,7 @@ fn split(
             identity,
             schema_version: record.schema_version,
             operation_id,
+            effect_digest,
             request_digest,
             mutations,
             payload,

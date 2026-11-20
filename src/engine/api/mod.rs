@@ -28,9 +28,19 @@ pub use crate::query::{
 /// One complete atomic batch. Input order includes repeated primary keys.
 #[derive(Debug)]
 pub struct Put {
-    /// Owned Arrow references. Acceptance transfers their lifetime to the service.
+    /// The writer takes its own copy of the input buffers at admission.
     pub records: RecordBatch,
 }
+
+/// A batch of complete primary keys. Missing rows are skipped.
+#[derive(Debug)]
+pub struct Delete {
+    /// Supply the declared top-level columns containing the primary key.
+    pub keys: RecordBatch,
+}
+
+/// Completion observer shared by all native writes.
+pub type WriteTicket = PutTicket;
 
 /// The original result, observable only after durable WAL and publication at I.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +80,15 @@ pub trait Writer: Send + Sync {
         async move { self.submit_put(input)?.wait().await }
     }
 
+    /// Accept one keyed delete. Repeated and absent keys count only when deleted.
+    fn submit_delete(&self, input: Delete) -> Result<WriteTicket, EngineError>;
+    /// Wait for the original result of this keyed delete.
+    fn delete(
+        &self,
+        input: Delete,
+    ) -> impl Future<Output = Result<CommitResult, EngineError>> + Send {
+        async move { self.submit_delete(input)?.wait().await }
+    }
     /// Reserved SQL write interface. Reject as Unsupported before admission.
     /// Closed or removed table status takes precedence over Unsupported.
     fn exec(&self, sql: String) -> impl Future<Output = Result<CommitResult, EngineError>> + Send;

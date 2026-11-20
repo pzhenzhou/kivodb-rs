@@ -11,14 +11,20 @@ fn codec_rejects_unknown_formats_and_incomplete_ipc_with_valid_crc() {
     let record = fixtures().remove(0);
     let original = codec::encode(&identity(), &record, &config).unwrap();
     let mut unknown = original.clone();
-    unknown[8..10].copy_from_slice(&3u16.to_le_bytes());
+    unknown[8..10].copy_from_slice(&4u16.to_le_bytes());
     checksum(&mut unknown);
     assert!(matches!(
         codec::decode(&identity(), 1, &unknown, &config),
         Err(WalError::UnsupportedVersion {
             format: "envelope",
-            version: 3
+            version: 4
         })
+    ));
+    unknown[8..10].copy_from_slice(&3u16.to_le_bytes());
+    checksum(&mut unknown);
+    assert!(matches!(
+        codec::decode(&identity(), 1, &unknown, &config),
+        Err(WalError::Corruption { .. })
     ));
     let mut incomplete = original.clone();
     // Remove the IPC end marker, then rebuild envelope lengths and CRC. The

@@ -723,3 +723,6 @@ pub(crate) mod tests {
 
 #[cfg(test)]
 pub(crate) mod base_tests;
+
+mod mutation_lookup;
+pub(crate) use mutation_lookup::MutationRows;

@@ -99,6 +99,7 @@ async fn delete(table: &WriteTable, model: &mut BTreeMap<i64, i64>, keys: &[i64]
         revision,
         schema_version: definition.schema_version(),
         body: RecordBody::Data {
+            effect_digest: None,
             operation_id: format!("delete-{revision}"),
             request_digest: [0; 32],
             result: OperationResult {
@@ -528,6 +529,7 @@ async fn compound_primary_model(kind: MutationKind) {
                     revision,
                     schema_version: definition.schema_version(),
                     body: RecordBody::Data {
+                        effect_digest: None,
                         operation_id: format!("delete-{revision}"),
                         request_digest: [0; 32],
                         result: OperationResult {

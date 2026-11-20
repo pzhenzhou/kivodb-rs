@@ -23,6 +23,8 @@ pub enum RecordBody {
         operation_id: String,
         /// Original request digest. WAL does not recompute it from metadata.
         request_digest: [u8; 32],
+        /// Digest of the materialized effect for partial mutations (WAL v3).
+        effect_digest: Option<[u8; 32]>,
         /// Original result. Its identity comes from the containing group.
         result: OperationResult,
         /// Changes in mutation order. Repeated full primary keys are allowed.

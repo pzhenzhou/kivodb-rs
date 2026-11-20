@@ -47,6 +47,7 @@ pub(in crate::wal) fn fixtures() -> Vec<DecidedRecord> {
             schema_version: 1,
             body: RecordBody::Data {
                 operation_id: "op-1".into(),
+                effect_digest: None,
                 request_digest: [42; 32],
                 result: OperationResult {
                     status: OperationStatus::Succeeded,
@@ -89,6 +90,7 @@ pub(in crate::wal) fn result_only(revision: u64, schema_version: u64) -> Decided
         revision,
         schema_version,
         body: RecordBody::Data {
+            effect_digest: None,
             operation_id: format!("op-{revision}"),
             request_digest: [255; 32],
             result: OperationResult {

@@ -23,6 +23,7 @@ use crate::common::config::WalConfig;
 pub(super) enum EnvelopeVersion {
     DistinctKeys = 1,
     OrderedMutations = 2,
+    MaterializedEffect = 3,
 }
 
 impl TryFrom<u16> for EnvelopeVersion {
@@ -32,6 +33,7 @@ impl TryFrom<u16> for EnvelopeVersion {
         match version {
             1 => Ok(Self::DistinctKeys),
             2 => Ok(Self::OrderedMutations),
+            3 => Ok(Self::MaterializedEffect),
             _ => Err(WalError::UnsupportedVersion {
                 format: "envelope",
                 version: version.into(),
@@ -132,6 +134,7 @@ struct DataMetadata {
     schema_version: u64,
     operation_id: String,
     request_digest: String,
+    effect_digest: Option<String>,
     result: OperationResult,
     mutations: Vec<WireMutation>,
     payload_rows: u64,
@@ -172,6 +175,8 @@ struct DataMetadataRef<'a> {
     schema_version: u64,
     operation_id: &'a str,
     request_digest: Hex<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effect_digest: Option<Hex<'a>>,
     result: &'a OperationResult,
     mutations: MutationSequence<'a>,
     payload_rows: u64,
@@ -446,11 +451,12 @@ fn validate_data(
 
 /// Immutable Data input before the table commit owner assigns a revision/result.
 /// It contains every ordered mutation, including repeated keys.
-pub(super) struct DataInput {
+pub(crate) struct DataInput {
     pub identity: LogIdentity,
     pub schema_version: u64,
     pub operation_id: String,
     pub request_digest: [u8; 32],
+    pub effect_digest: Option<[u8; 32]>,
     pub mutations: Vec<Mutation>,
     pub payload: Option<RecordBatch>,
 }
@@ -507,6 +513,7 @@ impl PreparedData {
             schema_version: input.schema_version,
             operation_id: &input.operation_id,
             request_digest: Hex(&input.request_digest),
+            effect_digest: input.effect_digest.as_ref().map(|d| Hex(d)),
             result: &result,
             mutations: MutationSequence(&input.mutations),
             payload_rows: input.payload.as_ref().map_or(0, |b| b.num_rows() as u64),
@@ -521,7 +528,12 @@ impl PreparedData {
     }
 
     pub(super) fn new(input: DataInput, config: &WalConfig) -> Result<Self, WalError> {
-        Self::with_version(input, config, EnvelopeVersion::OrderedMutations)
+        let version = if input.effect_digest.is_some() {
+            EnvelopeVersion::MaterializedEffect
+        } else {
+            EnvelopeVersion::OrderedMutations
+        };
+        Self::with_version(input, config, version)
     }
 
     fn with_version(
@@ -530,6 +542,9 @@ impl PreparedData {
         version: EnvelopeVersion,
     ) -> Result<Self, WalError> {
         identity(&input.identity)?;
+        if input.effect_digest.is_some() != (version == EnvelopeVersion::MaterializedEffect) {
+            return Err(invalid("effect digest and envelope version differ"));
+        }
         if input.schema_version == 0 {
             return Err(invalid("zero schema version"));
         }
@@ -595,6 +610,7 @@ impl PreparedData {
             schema_version: input.schema_version,
             operation_id: &input.operation_id,
             request_digest: Hex(&input.request_digest),
+            effect_digest: input.effect_digest.as_ref().map(|d| Hex(d)),
             result: &result,
             mutations: MutationSequence(&input.mutations),
             payload_rows: input.payload.as_ref().map_or(0, |b| b.num_rows() as u64),
@@ -729,6 +745,7 @@ fn encode_version(
         RecordBody::Data {
             operation_id,
             request_digest,
+            effect_digest,
             result,
             mutations,
             payload,
@@ -739,11 +756,14 @@ fn encode_version(
                 schema_version: record.schema_version,
                 operation_id,
                 request_digest,
+                effect_digest,
                 mutations,
                 payload,
             };
             let prepared = match version {
-                EnvelopeVersion::OrderedMutations => PreparedData::new(input, config)?,
+                EnvelopeVersion::OrderedMutations | EnvelopeVersion::MaterializedEffect => {
+                    PreparedData::new(input, config)?
+                }
                 EnvelopeVersion::DistinctKeys => {
                     PreparedData::with_version(input, config, version)?
                 }
@@ -951,6 +971,20 @@ fn decode_inner(
             let digest: [u8; 32] = unhex(&data_metadata.request_digest)?
                 .try_into()
                 .map_err(|_| corrupt("invalid digest size"))?;
+            if data_metadata.effect_digest.is_some()
+                != (version == EnvelopeVersion::MaterializedEffect)
+            {
+                return Err(corrupt("effect digest and envelope version differ"));
+            }
+            let effect_digest = data_metadata
+                .effect_digest
+                .as_deref()
+                .map(|d| -> Result<[u8; 32], WalError> {
+                    unhex(d)?
+                        .try_into()
+                        .map_err(|_| corrupt("effect digest size"))
+                })
+                .transpose()?;
             let payload = if payload_len == 0 {
                 if data_metadata.payload_rows != 0 {
                     return Err(corrupt("missing payload rows"));
@@ -1000,6 +1034,7 @@ fn decode_inner(
                     schema_version: data_metadata.schema_version,
                     body: RecordBody::Data {
                         operation_id: data_metadata.operation_id,
+                        effect_digest,
                         request_digest: digest,
                         result: data_metadata.result,
                         mutations,
@@ -1009,6 +1044,9 @@ fn decode_inner(
             )
         }
         2 => {
+            if version == EnvelopeVersion::MaterializedEffect {
+                return Err(corrupt("unexpected schema record version"));
+            }
             if payload_len != 0 {
                 return Err(corrupt("Schema record has payload"));
             }

@@ -112,6 +112,7 @@ impl RunStore {
             result,
             mutations,
             payload,
+            ..
         } = &record.body
         {
             let id =

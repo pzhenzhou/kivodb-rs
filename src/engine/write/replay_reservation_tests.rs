@@ -7,6 +7,7 @@ use arrow_schema::{DataType, Field, Schema};
 use tokio::task;
 
 use super::{WriteService, WriteTable, input, tests};
+use crate::api::QueryableTracker;
 use crate::catalog::TableSpec;
 use crate::common::config::{KivoConfig, SchemaLimits, WriteConfig};
 use crate::common::identity::LogIdentity;
@@ -116,6 +117,7 @@ fn delete(definition: &TableDef, revision: u64, keys: Vec<EncodedKey>) -> Decide
         revision,
         schema_version: definition.schema_version(),
         body: RecordBody::Data {
+            effect_digest: None,
             operation_id: format!("delete-{revision}"),
             request_digest: [0; 32],
             result: OperationResult {
@@ -252,6 +254,7 @@ fn put_record(
         revision,
         schema_version: definition.schema_version(),
         body: RecordBody::Data {
+            effect_digest: None,
             operation_id: format!("put-{revision}"),
             request_digest,
             result: OperationResult {
@@ -381,4 +384,33 @@ async fn replay_delete_rejects_workspace_above_limit() {
     assert_eq!(rejected.service.resources.used("Q retained"), 0);
     assert_eq!(rejected.service.resources.used("raw retained"), 0);
     rejected.close().await;
+}
+
+#[tokio::test]
+async fn replay_checks_materialized_effect_digest_for_updates_and_deletes() {
+    for update in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = tests::config(&dir);
+        let definition = tests::definition("bad_effect");
+        let mut record = if update {
+            put_record(&config, &definition, 1, vec![1, 2])
+        } else {
+            delete(
+                &definition,
+                1,
+                keys(&definition, &tests::batch(vec![1, 2]).records),
+            )
+        };
+        let RecordBody::Data { effect_digest, .. } = &mut record.body else {
+            unreachable!()
+        };
+        *effect_digest = Some([0xff; 32]);
+        let recovered = recover(&config, definition, vec![record]).await;
+        assert!(matches!(
+            recovered.result,
+            Err(EngineError::Corruption { .. })
+        ));
+        assert_eq!(recovered.table.progress().unwrap().ingested().revision, 0);
+        recovered.close().await;
+    }
 }

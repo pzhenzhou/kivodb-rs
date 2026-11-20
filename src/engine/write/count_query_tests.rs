@@ -62,6 +62,7 @@ async fn delete(table: &WriteTable, model: &mut BTreeSet<i64>, keys: Vec<i64>) {
         revision,
         schema_version: table.inner.definition.schema_version(),
         body: RecordBody::Data {
+            effect_digest: None,
             operation_id: format!("delete-{revision}"),
             request_digest: [0; 32],
             result: OperationResult {

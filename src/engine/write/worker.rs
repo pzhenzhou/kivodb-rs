@@ -10,15 +10,21 @@ use crate::wal::{
     PutPayload, RecordBody,
 };
 
+pub(super) enum Work {
+    Put(Box<Prepared>),
+    Mutation(Arc<Accepted>, super::mutation::Kind, RecordBatch),
+}
+
 pub(super) struct Prepared {
-    accepted: Arc<Accepted>,
-    batch: RecordBatch,
-    mutations: Vec<crate::wal::Mutation>,
-    digest: [u8; 32],
-    size_hint: u64,
-    payload: PutPayload,
-    ready: tokio::time::Instant,
-    sample: WriteSample,
+    pub(super) accepted: Arc<Accepted>,
+    pub(super) batch: Option<RecordBatch>,
+    pub(super) effect_digest: Option<[u8; 32]>,
+    pub(super) mutations: Vec<crate::wal::Mutation>,
+    pub(super) digest: [u8; 32],
+    pub(super) size_hint: u64,
+    pub(super) payload: PutPayload,
+    pub(super) ready: tokio::time::Instant,
+    pub(super) sample: WriteSample,
 }
 pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch) {
     accepted
@@ -123,7 +129,8 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch) {
                 sample.ipc = now.elapsed();
                 Ok::<_, EngineError>(Prepared {
                     accepted: owner,
-                    batch,
+                    batch: Some(batch),
+                    effect_digest: None,
                     mutations,
                     digest,
                     size_hint,
@@ -148,7 +155,7 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch) {
                             // slot and byte reservation; the CPU permit was released
                             // by the completed preparation task. Close drains Accepted
                             // before closing this sender.
-                            if sender.send(prepared).await.is_err() {
+                            if sender.send(Work::Put(Box::new(prepared))).await.is_err() {
                                 accepted.finish(Err(EngineError::Closed));
                             }
                         }
@@ -242,10 +249,11 @@ fn decide(
             schema_version: table.definition.schema_version(),
             body: RecordBody::Data {
                 operation_id: p.accepted.operation().as_str().into(),
+                effect_digest: p.effect_digest,
                 request_digest: p.digest,
                 result: original,
                 mutations: p.mutations.clone(),
-                payload: Some(p.batch.clone()),
+                payload: p.batch.clone(),
             },
         };
         // Persistent roots are staged privately. No fallible construction remains
@@ -282,7 +290,7 @@ fn decide(
         sample.validation_digest += p.sample.validation_digest;
         sample.ipc += p.sample.ipc;
         sample.group_wait += decided_at.saturating_duration_since(p.ready);
-        sample.rows += p.batch.num_rows() as u64;
+        sample.rows += p.mutations.len() as u64;
         bytes += size;
         selected.push(p);
         encoded.push(envelope);
@@ -314,13 +322,37 @@ pub(super) fn deadline(
         ready
     }
 }
-pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Prepared>) {
+pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
     let mut pending = VecDeque::new();
+    let mut deferred = None;
     loop {
+        let mut isolated = false;
         if pending.is_empty() {
-            match receiver.recv().await {
-                Some(p) => pending.push_back(p),
-                None => break,
+            let work = match deferred.take() {
+                Some(work) => work,
+                None => match receiver.recv().await {
+                    Some(work) => work,
+                    None => break,
+                },
+            };
+            match work {
+                Work::Put(p) => pending.push_back(*p),
+                Work::Mutation(accepted, kind, input) => {
+                    if table.service.failed.load(Ordering::Acquire) {
+                        accepted.finish(Err(failed()));
+                        continue;
+                    }
+                    match super::mutation::prepare(accepted.clone(), kind, input).await {
+                        Ok(p) => {
+                            isolated = true;
+                            pending.push_back(p);
+                        }
+                        Err(e) => {
+                            accepted.finish(Err(e));
+                            continue;
+                        }
+                    }
+                }
             }
         }
         let collection_started = Instant::now();
@@ -328,9 +360,16 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Prepared
             pending.front().expect("nonempty queue").ready,
             &table.service.config.write,
         );
-        while pending.len() < table.service.config.write.max_group_records {
+        while !isolated
+            && deferred.is_none()
+            && pending.len() < table.service.config.write.max_group_records
+        {
             match receiver.try_recv() {
-                Ok(p) => pending.push_back(p),
+                Ok(Work::Put(p)) => pending.push_back(*p),
+                Ok(edit) => {
+                    deferred = Some(edit);
+                    break;
+                }
                 Err(mpsc::error::TryRecvError::Disconnected) => break,
                 Err(mpsc::error::TryRecvError::Empty) => {
                     if tokio::time::Instant::now() >= until
@@ -339,7 +378,17 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Prepared
                     {
                         break;
                     }
-                    tokio::select! {p=receiver.recv()=>match p {Some(p)=>pending.push_back(p),None=>break},_=tokio::time::sleep_until(until)=>break}
+                    tokio::select! {
+                        work = receiver.recv() => match work {
+                            Some(Work::Put(prepared)) => pending.push_back(*prepared),
+                            Some(edit) => {
+                                deferred = Some(edit);
+                                break;
+                            }
+                            None => break,
+                        },
+                        _ = tokio::time::sleep_until(until) => break,
+                    }
                 }
             }
         }

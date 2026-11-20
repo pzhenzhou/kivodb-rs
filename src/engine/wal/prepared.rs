@@ -30,17 +30,24 @@ impl PutPayload {
         batch: arrow_array::RecordBatch,
         config: &WalConfig,
     ) -> Result<Self, WalError> {
-        let data = PreparedData::new(
+        Self::materialized(
             DataInput {
-                identity: identity.clone(),
+                identity,
                 schema_version,
                 operation_id: operation,
                 request_digest: digest,
+                effect_digest: None,
                 mutations,
                 payload: Some(batch),
             },
             config,
-        )?;
+        )
+    }
+
+    pub(crate) fn materialized(input: DataInput, config: &WalConfig) -> Result<Self, WalError> {
+        let identity = input.identity.clone();
+        let schema_version = input.schema_version;
+        let data = PreparedData::new(input, config)?;
         Ok(Self {
             data,
             identity,
@@ -166,6 +173,7 @@ impl PreparedGroup {
                 RecordBody::Data {
                     operation_id,
                     request_digest,
+                    effect_digest,
                     result,
                     mutations,
                     payload,
@@ -180,6 +188,7 @@ impl PreparedGroup {
                                 schema_version: record.schema_version,
                                 operation_id,
                                 request_digest,
+                                effect_digest,
                                 mutations,
                                 payload,
                             },

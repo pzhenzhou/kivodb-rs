@@ -947,3 +947,19 @@ Both use shared logging. Kivo chooses independent backends to meet its explicit
 cross-table persistence requirement. That choice is not a general claim that
 separate logs outperform shared group commit. Throughput depends on sync latency,
 I/O capacity, workload size, CPU work, and the active-history resource cost.
+
+## Native keyed mutations and WAL version 3
+
+The table commit owner resolves a keyed Delete or Update against the committed
+revision immediately before it. It records the original request digest, the
+ordered effects, the effect digest, and the original result in one Data record.
+An Update stores complete replacement rows. A Delete stores only the matched
+keys. A request with zero matches stores its result and advances the revision.
+Recovery verifies the effect digest and the affected-row count before installing
+the revision. It reads the decided rows from WAL and performs zero old-row lookups.
+
+The writer uses envelope version 3 for these records. Regular Put and Schema
+records continue to use version 2. The current reader accepts versions 1, 2,
+and 3 and requires the separate effect digest for version 3. Older binaries
+reject version 3. A deployment that needs rollback must account for this
+boundary before accepting its first keyed mutation.
