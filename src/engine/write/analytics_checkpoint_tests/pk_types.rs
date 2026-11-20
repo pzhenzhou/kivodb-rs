@@ -502,3 +502,39 @@ async fn nested_pk_columns_use_declared_type() {
     )
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn correctness_nested_dictionary_key_is_persisted_as_declared() {
+    use arrow_array::types::Int8Type;
+    use arrow_array::{Array, DictionaryArray};
+    let leaf: DictionaryArray<Int8Type> = ["z", "a", "z"].into_iter().collect();
+    let keys = StructArray::new(
+        vec![Field::new("leaf", leaf.data_type().clone(), false)].into(),
+        vec![Arc::new(leaf)],
+        None,
+    );
+    let fixture = Fixture::nested().await;
+    let input = batch(Arc::new(keys));
+    let plain = batch(Arc::new(StructArray::new(
+        vec![Field::new("leaf", DataType::Utf8, false)].into(),
+        vec![Arc::new(StringArray::from(vec!["z", "a", "z"]))],
+        None,
+    )));
+    let definition = &fixture.table.inner.definition;
+    let config = &fixture.table.inner.service.config.dynamic;
+    let (_, _, digest) = crate::write::input::prepare(definition, plain.records, config).unwrap();
+    let (normalized, _, actual) =
+        crate::write::input::prepare(definition, input.records.clone(), config).unwrap();
+    assert_eq!(actual, digest);
+    let keys = normalized
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap();
+    assert_eq!(keys.column(0).data_type(), &DataType::Utf8);
+    let r = fixture.table.put(input).await.unwrap();
+    fixture.table.await_queryable(r.revision()).await.unwrap();
+    fixture.checkpoint().await;
+    assert_eq!(fixture.table.progress().unwrap().checkpoint(), r.revision());
+    fixture.close().await.unwrap();
+}

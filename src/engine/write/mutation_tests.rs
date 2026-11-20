@@ -56,6 +56,26 @@ async fn rows(w: &WriteTable, predicate: &str) -> Vec<(i64, i64, Option<String>)
     }
     rows
 }
+async fn events(db: &Database<Memory>) -> crate::common::identity::LogIdentity {
+    let spec: TableSpec = serde_json::from_value(serde_json::json!({
+            "name": "events",
+            "columns": {"tenant": {"type": "int64"}, "id": {"type": "int64"}, "rank": {"type": "int64"}},
+            "keys": {"pk": ["tenant", "id"], "ordering": ["rank"]},
+            "primary_key": "pk", "partition_key": "pk", "sort_key": "ordering",
+            "value": {"mode": "dynamic", "nullable": true}
+        })).unwrap();
+    db.catalog()
+        .create_table(
+            spec,
+            CreateOptions {
+                operation_id: "create".into(),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap()
+        .identity
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_mutations_survive_index_lag_checkpoint_and_restart() {
     for base in [false, true] {
@@ -67,25 +87,7 @@ async fn native_mutations_survive_index_lag_checkpoint_and_restart() {
         let db = Database::initialize(objects.clone(), config.clone(), "db".into())
             .await
             .unwrap();
-        let spec: TableSpec = serde_json::from_value(serde_json::json!({
-            "name": "events",
-            "columns": {"tenant": {"type": "int64"}, "id": {"type": "int64"}, "rank": {"type": "int64"}},
-            "keys": {"pk": ["tenant", "id"], "ordering": ["rank"]},
-            "primary_key": "pk", "partition_key": "pk", "sort_key": "ordering",
-            "value": {"mode": "dynamic", "nullable": true}
-        })).unwrap();
-        let id = db
-            .catalog()
-            .create_table(
-                spec,
-                CreateOptions {
-                    operation_id: "create".into(),
-                    if_not_exists: false,
-                },
-            )
-            .await
-            .unwrap()
-            .identity;
+        let id = events(&db).await;
         let w = db.writer(&id).unwrap();
         if !base {
             w.inner.index_hooks.hold();
@@ -232,4 +234,142 @@ async fn native_mutations_survive_index_lag_checkpoint_and_restart() {
         assert!(rows(&w, "WHERE tenant=1 AND id=3").await.is_empty());
         db.close().await.unwrap();
     }
+}
+
+fn with_ids(batch: &RecordBatch, ids: ArrayRef) -> RecordBatch {
+    RecordBatch::try_from_iter(batch.schema_ref().fields().iter().zip(batch.columns()).map(
+        |(f, a)| {
+            (
+                f.name().as_str(),
+                if f.name() == "id" {
+                    ids.clone()
+                } else {
+                    a.clone()
+                },
+            )
+        },
+    ))
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn correctness_dictionary_keys_survive_wal_and_checkpoint() {
+    use arrow_array::types::Int8Type;
+    use arrow_array::{DictionaryArray, Int8Array};
+
+    use crate::api::EngineError;
+    let dict = |indices: Vec<Option<i8>>, values: ArrayRef| -> ArrayRef {
+        Arc::new(DictionaryArray::<Int8Type>::try_new(Int8Array::from(indices), values).unwrap())
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let objects = Arc::new(Memory::default());
+    let mut config = configured(&dir);
+    config.checkpoint.interval = std::time::Duration::ZERO;
+    let db = Database::initialize(objects.clone(), config.clone(), "db".into())
+        .await
+        .unwrap();
+    let id = events(&db).await;
+    let w = db.writer(&id).unwrap();
+    let values = Arc::new(Int64Array::from(vec![2, 1]));
+    let batch = cols(
+        &[1, 2, 1],
+        Some(&[10, 20, 30]),
+        Some(&[Some("a"), Some("b"), Some("c")]),
+    );
+    let before = w.progress().unwrap().ingested();
+    for bad in [
+        dict(vec![Some(0), None, Some(1)], values.clone()),
+        dict(
+            vec![Some(0), Some(1), Some(0)],
+            Arc::new(StringArray::from(vec!["1", "2"])),
+        ),
+    ] {
+        let err = w
+            .put(Put {
+                records: with_ids(&batch, bad),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EngineError::InvalidInput { .. }), "{err:?}");
+    }
+    let oversized = dict(
+        vec![Some(0); 3],
+        Arc::new(Int64Array::from(vec![0; 1_000_000])),
+    );
+    let err = w
+        .put(Put {
+            records: with_ids(&batch, oversized),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::ReservationRejected(_)),
+        "{err:?}"
+    );
+    assert_eq!(w.progress().unwrap().ingested(), before);
+    assert!(rows(&w, "").await.is_empty());
+    let expected = vec![(1, 30, Some("c".into())), (2, 20, Some("b".into()))];
+    for records in [
+        with_ids(
+            &batch,
+            dict(vec![Some(1), Some(0), Some(1)], values.clone()),
+        ),
+        with_ids(
+            &batch,
+            dict(
+                vec![Some(0), Some(1), Some(0)],
+                Arc::new(Int64Array::from(vec![1, 2])),
+            ),
+        ),
+        batch,
+    ] {
+        let result = w.put(Put { records }).await.unwrap();
+        assert_eq!(result.original.affected_rows, 3);
+        w.await_queryable(result.revision()).await.unwrap();
+        assert_eq!(rows(&w, "").await, expected);
+        assert_eq!(rows(&w, "WHERE tenant=1 AND id=2").await, expected[1..]);
+    }
+    // Recover the dictionary write itself as the last version of key 1.
+    let r = w
+        .put(Put {
+            records: with_ids(
+                &cols(&[1], Some(&[30]), Some(&[Some("c")])),
+                dict(vec![Some(1)], values.clone()),
+            ),
+        })
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+    let db = Database::open(objects.clone(), config.clone(), "db".into())
+        .await
+        .unwrap();
+    let w = db.writer(&id).unwrap();
+    assert_eq!(w.progress().unwrap().checkpoint().revision, 0);
+    assert!(
+        matches!(w.resolve_operation(r.operation.clone()).await.unwrap().state,OperationState::Committed(found) if found.result==r)
+    );
+    assert_eq!(rows(&w, "").await, expected);
+    checkpoint(&w).await;
+    db.close().await.unwrap();
+    let db = Database::open(objects, config, "db".into()).await.unwrap();
+    let w = db.writer(&id).unwrap();
+    assert_eq!(rows(&w, "").await, expected);
+    let keys = dict(vec![Some(1)], values);
+    let r = w
+        .update(Update {
+            records: with_ids(&cols(&[1], Some(&[42]), None), keys.clone()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(r.original.affected_rows, 1);
+    assert_eq!(rows(&w, "WHERE tenant=1 AND id=1").await[0].1, 42);
+    let r = w
+        .delete(Delete {
+            keys: with_ids(&cols(&[1], None, None), keys),
+        })
+        .await
+        .unwrap();
+    assert_eq!(r.original.affected_rows, 1);
+    assert_eq!(rows(&w, "").await, expected[1..]);
+    db.close().await.unwrap();
 }

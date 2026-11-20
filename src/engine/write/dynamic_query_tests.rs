@@ -982,3 +982,104 @@ async fn nullif_requires_typed_dynamic_operands() {
     assert_eq!(cells(&batches, 1), [ScalarValue::Int64(Some(7))]);
     db.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn correctness_dynamic_consumers_and_derived_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let objects = Arc::new(Memory::default());
+    let db = Database::initialize(
+        objects.clone(),
+        crate::write::publication_tests::configured(&dir),
+        "dynamic".into(),
+    )
+    .await
+    .unwrap();
+    let table = maintenance_tests::create(&db, "events").await;
+    for (ids, value) in [
+        (vec![1], Arc::new(Int8Array::from(vec![7])) as ArrayRef),
+        (
+            vec![2, 3, 4],
+            Arc::new(Int64Array::from(vec![Some(7), Some(8), None])) as ArrayRef,
+        ),
+    ] {
+        let records = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(ids)) as ArrayRef),
+            ("value", value),
+        ])
+        .unwrap();
+        let result = table.put(Put { records }).await.unwrap();
+        table.await_queryable(result.revision()).await.unwrap();
+    }
+    checkpoint(&table).await;
+    let before = objects.ranges.lock().unwrap().requests.len();
+    let mut violations = Vec::new();
+    for sql in [
+        "SELECT id FROM events WHERE value IN (SELECT value FROM events WHERE id=2)",
+        "SELECT id FROM events WHERE value NOT IN (SELECT value FROM events WHERE id=2)",
+        "SELECT value FROM events GROUP BY GROUPING SETS ((value),())",
+        "SELECT id FROM events WHERE named_struct('metadata',CAST('a' AS BYTEA),'value',CAST('b' AS BYTEA)) IN (SELECT coalesce(value,value) FROM events)",
+        "SELECT CASE named_struct('metadata',CAST('a' AS BYTEA),'value',CAST('b' AS BYTEA)) WHEN value THEN 1 ELSE 0 END FROM events",
+        "SELECT value FROM events GROUP BY ROLLUP(value)",
+        "SELECT value FROM events GROUP BY CUBE(value)",
+        "SELECT named_struct('n',a.value)=named_struct('n',b.value) FROM events a CROSS JOIN events b",
+        "SELECT count(*) FROM events GROUP BY named_struct('n', value)",
+        "SELECT v.metadata FROM (SELECT coalesce(value,value) AS v FROM events) t",
+        "SELECT v.metadata FROM (SELECT CASE WHEN id=1 THEN value ELSE value END AS v FROM events) t",
+        "SELECT UNNEST(v) FROM (SELECT coalesce(value,value) AS v FROM events) t",
+        "SELECT s.n.metadata FROM (SELECT named_struct('n',value,'i',id) AS s FROM events) t",
+        "SELECT DISTINCT v FROM (SELECT coalesce(value,value) AS v FROM events) t",
+        "SELECT count(*) OVER (PARTITION BY v) FROM (SELECT coalesce(value,value) AS v FROM events) t",
+        "SELECT id FROM (SELECT id,coalesce(value,value) AS v FROM events) t ORDER BY v",
+    ] {
+        let result = table.query(QueryRequest::new(sql)).await;
+        if !matches!(&result, Err(EngineError::Unsupported { operation }) if operation.contains("Dynamic"))
+        {
+            violations.push(format!("{sql}: {result:?}"));
+        }
+    }
+    assert!(violations.is_empty(), "{violations:?}");
+    assert_eq!(objects.ranges.lock().unwrap().requests.len(), before);
+    let typed = "WITH t AS (SELECT id, variant_get(value,'$','BIGINT') AS n FROM events)";
+    for (query, expected) in [
+        (
+            "SELECT id FROM t WHERE n IN (SELECT n FROM t WHERE id=2) ORDER BY id",
+            vec![1, 2],
+        ),
+        (
+            "SELECT id FROM t WHERE n NOT IN (SELECT n FROM t WHERE id=2) ORDER BY id",
+            vec![3],
+        ),
+        (
+            "SELECT count(*) FROM (SELECT n FROM t WHERE id<=2 GROUP BY GROUPING SETS ((n),())) g",
+            vec![2],
+        ),
+        (
+            "SELECT count(*) FROM (SELECT named_struct('n',n) FROM t WHERE id<=2 GROUP BY named_struct('n',n)) g",
+            vec![1],
+        ),
+        (
+            "SELECT count(*) FROM t a CROSS JOIN t b WHERE a.id=1 AND b.id=2 AND named_struct('n',a.n)=named_struct('n',b.n)",
+            vec![1],
+        ),
+        (
+            "SELECT s.i FROM (SELECT named_struct('n',value,'i',id) AS s FROM events) u ORDER BY s.i",
+            vec![1, 2, 3, 4],
+        ),
+        (
+            "SELECT count(*) FROM (SELECT CASE WHEN value IS NULL THEN 0 ELSE 1 END AS i FROM events) u GROUP BY i ORDER BY i",
+            vec![1, 3],
+        ),
+        ("SELECT count(value) FROM events", vec![3]),
+    ] {
+        let batches = run(&table, &format!("{typed} {query}")).await.unwrap();
+        assert_eq!(
+            cells(&batches, 0),
+            expected
+                .into_iter()
+                .map(|v| ScalarValue::Int64(Some(v)))
+                .collect::<Vec<_>>(),
+            "{query}"
+        );
+    }
+    db.close().await.unwrap();
+}

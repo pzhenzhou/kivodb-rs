@@ -47,7 +47,7 @@ fn classify(error: DataFusionError, origin: Origin) -> EngineError {
             if matches!(origin, Origin::Sql)
                 && matches!(
                     arrow.as_ref(),
-                    ArrowError::CastError(_) | ArrowError::DivideByZero
+                    ArrowError::CastError(_) | ArrowError::DivideByZero | ArrowError::ParseError(_)
                 ) =>
         {
             EngineError::InvalidInput {
@@ -111,6 +111,7 @@ mod tests {
     fn sql_classifies_value_errors_and_preserves_engine_failures() {
         for arrow in [
             ArrowError::CastError("bad integer".into()),
+            ArrowError::ParseError("bad timestamp".into()),
             ArrowError::DivideByZero,
         ] {
             let error = DataFusionError::from(arrow).context("while evaluating expression");
@@ -119,11 +120,16 @@ mod tests {
                 if reason.contains("while evaluating expression"))
             );
         }
-        let storage = from_datafusion(ArrowError::CastError("file type".into()).into());
-        assert!(matches!(
-            from_sql(to_datafusion(storage)),
-            EngineError::ComponentFailed { .. }
-        ));
+        for error in [
+            ArrowError::CastError("file type".into()),
+            ArrowError::ParseError("file encoding".into()),
+        ] {
+            let storage = from_datafusion(error.into());
+            assert!(matches!(
+                from_sql(to_datafusion(storage)),
+                EngineError::ComponentFailed { .. }
+            ));
+        }
         let corrupt = EngineError::Corruption {
             reason: "invalid segment".into(),
         };

@@ -12,13 +12,13 @@ use std::sync::Arc;
 use arrow_array::{Array, ArrayRef, BinaryArray, StructArray};
 use arrow_cast::{self, CastOptions};
 use arrow_schema::{DataType, Field, FieldRef, TimeUnit};
+use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::{
-    ColumnarValue, Distinct, Expr, ExprSchemable, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs,
-    ScalarUDF, ScalarUDFImpl, Signature, SortExpr, TypeSignature, Volatility,
+    ColumnarValue, Distinct, Expr, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, SortExpr, TypeSignature, Volatility,
 };
 use parquet_variant::VariantPath;
 use parquet_variant_compute::{self as variant_compute, GetOptions, VariantArray};
@@ -27,45 +27,39 @@ use super::error::to_datafusion;
 use crate::domain::error::EngineError;
 use crate::storage::{VARIANT_EXTENSION, variant_field};
 
+mod lineage;
+
+use lineage::{Scope, Value};
+
 /// Reject the uses of Dynamic that 2.5 does not support, anywhere in the
 /// plan, including subqueries.
 pub(super) fn check(plan: &LogicalPlan) -> Result<(), EngineError> {
-    let mut outcome = Ok(());
-    let walked = plan.apply_with_subqueries(|node| {
-        outcome = check_node(node);
-        Ok(if outcome.is_ok() {
-            TreeNodeRecursion::Continue
-        } else {
-            TreeNodeRecursion::Stop
-        })
-    });
-    walked.map_err(super::error::from_datafusion)?;
-    outcome
+    lineage::analyze(plan, None)
+        .map(|_| ())
+        .map_err(super::error::from_datafusion)
 }
 
 fn unsupported(operation: &'static str) -> Result<(), EngineError> {
     Err(EngineError::Unsupported { operation })
 }
 
-fn check_node(node: &LogicalPlan) -> Result<(), EngineError> {
-    let inputs: Vec<&DFSchema> = node
-        .inputs()
-        .iter()
-        .map(|input| input.schema().as_ref())
-        .collect();
-    let dynamic = |expr: &Expr| inputs.iter().any(|schema| is_variant_expr(expr, schema));
+fn check_node(node: &LogicalPlan, scope: &Scope<'_>) -> Result<(), EngineError> {
+    let dynamic = |expr: &Expr| scope.value(expr).contains_dynamic();
     let sorted = |sort: &[SortExpr]| sort.iter().any(|sort| dynamic(&sort.expr));
     match node {
         LogicalPlan::Unnest(unnest)
             if unnest
                 .struct_type_columns
                 .iter()
-                .any(|&index| is_variant(&unnest.input.schema().fields()[index])) =>
+                .any(|&index| matches!(scope.input(index), Value::Dynamic)) =>
         {
             return unsupported("field access on a Dynamic value; use variant_get");
         }
         LogicalPlan::Aggregate(aggregate) => {
-            if aggregate.group_expr.iter().any(dynamic) {
+            if aggregate.group_expr.iter().any(|expr| match expr {
+                Expr::GroupingSet(group) => group.distinct_expr().into_iter().any(dynamic),
+                expr => dynamic(expr),
+            }) {
                 return unsupported("GROUP BY a Dynamic value");
             }
             for expr in &aggregate.aggr_expr {
@@ -93,7 +87,7 @@ fn check_node(node: &LogicalPlan) -> Result<(), EngineError> {
             }
         }
         LogicalPlan::Distinct(Distinct::All(input)) => {
-            if input.schema().fields().iter().any(is_variant) {
+            if (0..input.schema().fields().len()).any(|i| scope.input(i).contains_dynamic()) {
                 return unsupported("DISTINCT on a Dynamic value");
             }
         }
@@ -130,7 +124,7 @@ fn check_node(node: &LogicalPlan) -> Result<(), EngineError> {
     let mut outcome = Ok(());
     node.apply_expressions(|expr| {
         expr.apply(|inner| {
-            if let Some(operation) = rejected_expr(inner, &dynamic) {
+            if let Some(operation) = rejected_expr(inner, scope) {
                 outcome = unsupported(operation);
                 return Ok(TreeNodeRecursion::Stop);
             }
@@ -143,10 +137,15 @@ fn check_node(node: &LogicalPlan) -> Result<(), EngineError> {
 
 /// Expressions that read the physical form of a Variant: struct field access
 /// (F3) and comparisons, which compare bytes, not values (F1).
-fn rejected_expr(expr: &Expr, dynamic: &impl Fn(&Expr) -> bool) -> Option<&'static str> {
+fn rejected_expr(expr: &Expr, scope: &Scope<'_>) -> Option<&'static str> {
+    let dynamic = |expr: &Expr| scope.value(expr).contains_dynamic();
     match expr {
         Expr::ScalarFunction(function)
-            if function.name() == "get_field" && function.args.first().is_some_and(dynamic) =>
+            if function.name() == "get_field"
+                && function
+                    .args
+                    .first()
+                    .is_some_and(|arg| matches!(scope.value(arg), Value::Dynamic)) =>
         {
             Some("field access on a Dynamic value; use variant_get")
         }
@@ -156,6 +155,16 @@ fn rejected_expr(expr: &Expr, dynamic: &impl Fn(&Expr) -> bool) -> Option<&'stat
             Some("a comparison of Dynamic values")
         }
         Expr::BinaryExpr(binary) if dynamic(&binary.left) || dynamic(&binary.right) => {
+            Some("a comparison of Dynamic values")
+        }
+        Expr::InSubquery(s)
+            if dynamic(&s.expr) || scope.subquery(&s.subquery.subquery).contains_dynamic() =>
+        {
+            Some("a comparison of Dynamic values")
+        }
+        Expr::SetComparison(s)
+            if dynamic(&s.expr) || scope.subquery(&s.subquery.subquery).contains_dynamic() =>
+        {
             Some("a comparison of Dynamic values")
         }
         Expr::InList(list) if dynamic(&list.expr) || list.list.iter().any(dynamic) => {
@@ -168,7 +177,11 @@ fn rejected_expr(expr: &Expr, dynamic: &impl Fn(&Expr) -> bool) -> Option<&'stat
         {
             Some("a comparison of Dynamic values")
         }
-        Expr::Case(case) if case.expr.as_deref().is_some_and(dynamic) => {
+        Expr::Case(case)
+            if case.expr.as_deref().is_some_and(|operand| {
+                dynamic(operand) || case.when_then_expr.iter().any(|(when, _)| dynamic(when))
+            }) =>
+        {
             Some("a comparison of Dynamic values")
         }
         _ => None,
@@ -188,11 +201,6 @@ fn is_variant(field: &FieldRef) -> bool {
             .metadata()
             .get("ARROW:extension:name")
             .is_some_and(|name| name == VARIANT_EXTENSION)
-}
-
-fn is_variant_expr(expr: &Expr, schema: &DFSchema) -> bool {
-    expr.to_field(schema)
-        .is_ok_and(|(_, field)| is_variant(&field))
 }
 
 /// The three Variant functions (2.4, 2.7).

@@ -358,3 +358,59 @@ async fn sql_value_errors_preserve_cursor_and_service_contracts() {
     assert!(cursor.next().await.unwrap().is_none());
     db.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn correctness_sql_timestamp_parse_errors() {
+    use crate::api::QueryableTracker;
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(&dir).await;
+    let table = create(&db, "events").await;
+    let write = table.put(batch(vec![1])).await.unwrap();
+    table.await_queryable(write.revision()).await.unwrap();
+    let error = match table
+        .query(indexed("SELECT to_timestamp('not-a-date')"))
+        .await
+    {
+        Err(error) => error,
+        Ok(mut cursor) => cursor.next().await.unwrap_err(),
+    };
+    assert!(
+        matches!(&error, EngineError::InvalidInput { reason } if reason.contains("not-a-date")),
+        "{error:?}"
+    );
+    let mut cursor = table
+        .query(indexed(
+            "SELECT to_timestamp(concat('bad-date',CAST(id AS VARCHAR))) FROM events",
+        ))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let error = cursor.next().await.unwrap_err();
+        assert!(
+            matches!(&error, EngineError::InvalidInput { reason } if reason.contains("bad-date1")),
+            "{error:?}"
+        );
+    }
+    until(|| {
+        db.queries().unwrap().is_empty()
+            && readers(&table) == 0
+            && table.inner.service.queries.memory().reserved() == 0
+    })
+    .await;
+    let mut cursor = table
+        .query(indexed("SELECT to_timestamp('2024-01-01') FROM events"))
+        .await
+        .unwrap();
+    let batch = cursor.next().await.unwrap().unwrap();
+    assert_eq!(
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::TimestampNanosecondArray>()
+            .unwrap()
+            .value(0),
+        1_704_067_200_000_000_000
+    );
+    assert!(cursor.next().await.unwrap().is_none());
+    db.close().await.unwrap();
+}

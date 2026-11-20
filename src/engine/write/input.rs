@@ -7,7 +7,7 @@ use arrow_schema::{DataType, Field as ArrowField, Schema};
 use sha2::{Digest, Sha256};
 
 use crate::common::config::DynamicLimits;
-use crate::common::schema::{LogicalType, TableDef, ValueMode};
+use crate::common::schema::{Field, LogicalType, TableDef, ValueMode};
 use crate::domain::error::EngineError;
 use crate::index::KeyCodec;
 use crate::storage::relation;
@@ -78,6 +78,46 @@ pub(super) fn index_cost(
     ))
 }
 
+/// Only declared key leaves may shed a dictionary wrapper. Keep the original
+/// struct fields so binding still checks names, metadata and nullability.
+fn decoded_key_type(
+    def: &TableDef,
+    field: &Field,
+    physical: &DataType,
+) -> Result<Option<DataType>, EngineError> {
+    match (physical, &field.logical_type) {
+        (DataType::Dictionary(_, values), logical) if logical.is_key_type() => {
+            if !def
+                .keys()
+                .iter()
+                .flat_map(|key| &key.fields)
+                .any(|path| path.0.last() == Some(&field.id))
+            {
+                return Ok(None);
+            }
+            let declared = relation::arrow_type(logical);
+            if **values != declared {
+                return Err(invalid(format!(
+                    "dictionary value type for {} must be {declared}",
+                    field.name
+                )));
+            }
+            Ok(Some(declared))
+        }
+        (DataType::Struct(children), LogicalType::Struct { fields }) => {
+            let mut changed = None;
+            for (index, (child, declared)) in children.iter().zip(fields).enumerate() {
+                if let Some(decoded) = decoded_key_type(def, declared, child.data_type())? {
+                    let target = changed.get_or_insert_with(|| children.to_vec());
+                    target[index] = Arc::new(child.as_ref().clone().with_data_type(decoded));
+                }
+            }
+            Ok(changed.map(|fields| DataType::Struct(fields.into())))
+        }
+        _ => Ok(None),
+    }
+}
+
 pub(super) fn prepare(
     def: &TableDef,
     batch: RecordBatch,
@@ -93,7 +133,7 @@ pub(super) fn prepare(
         a.to_data().validate_full().map_err(invalid)?;
     }
     // Resolve in declaration order. Physical column order and metadata layout do
-    // not define request identity. Keep the original arrays and row ordinals.
+    // not define request identity. Preserve row order when decoding key dictionaries.
     let mut fields = Vec::with_capacity(def.fields().len());
     let mut arrays = Vec::with_capacity(def.fields().len());
     if batch.num_columns() != def.fields().len() {
@@ -126,8 +166,13 @@ pub(super) fn prepare(
                 operation: "typed extension",
             });
         }
-        fields.push(physical.clone());
-        arrays.push(batch.column(i).clone());
+        if let Some(target) = decoded_key_type(def, field, physical.data_type())? {
+            arrays.push(arrow_cast::cast(batch.column(i), &target).map_err(invalid)?);
+            fields.push(Arc::new(physical.as_ref().clone().with_data_type(target)));
+        } else {
+            fields.push(physical.clone());
+            arrays.push(batch.column(i).clone());
+        }
     }
     let batch = RecordBatch::try_new(
         Arc::new(Schema::new_with_metadata(
