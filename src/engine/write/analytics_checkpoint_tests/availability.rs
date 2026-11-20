@@ -655,6 +655,99 @@ async fn replay_uses_recovery_budget_for_already_admitted_input() {
     db.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn finished_cursor_releases_registration_before_drop() {
+    use crate::api::{QueryRequest, Reader, RecordCursor};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::initialize(Arc::new(Memory::default()), configured(&dir), "db".into())
+        .await
+        .unwrap();
+    let w = create(&db, "events").await;
+    let mut cursor = w
+        .query(QueryRequest::new("SELECT id FROM events"))
+        .await
+        .unwrap();
+    while cursor.next().await.unwrap().is_some() {}
+    tokio::time::timeout(std::time::Duration::from_secs(3), db.close())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(cursor.next().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn accepted_arrow_slices_release_external_owners() {
+    use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+    use arrow_buffer::{Buffer, OffsetBuffer};
+    struct Owner(Vec<u8>);
+    impl AsRef<[u8]> for Owner {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = configured(&dir);
+    c.write.accepted_bytes = 4 << 20;
+    let db = Database::initialize(Arc::new(Memory::default()), c, "db".into())
+        .await
+        .unwrap();
+    let writer = create(&db, "events").await;
+    for owner_bytes in [8, 16 << 20] {
+        let cpu = writer.inner.service.cpu.clone();
+        let barrier = cpu
+            .clone()
+            .acquire_many_owned(cpu.available_permits() as u32)
+            .await
+            .unwrap();
+        let mut owners = Vec::new();
+        let mut tickets = Vec::new();
+        for i in 0..4 {
+            let owner = Arc::new(Owner(vec![b'x'; owner_bytes]));
+            struct Wrapped(Arc<Owner>);
+            impl AsRef<[u8]> for Wrapped {
+                fn as_ref(&self) -> &[u8] {
+                    self.0.as_ref().as_ref()
+                }
+            }
+            let weak = Arc::downgrade(&owner);
+            let bytes = bytes::Bytes::from_owner(Wrapped(owner)).slice(..8);
+            let value = Arc::new(StringArray::new(
+                OffsetBuffer::new(vec![0_i32, 8].into()),
+                Buffer::from(bytes),
+                None,
+            )) as ArrayRef;
+            let records = RecordBatch::try_from_iter([
+                ("id", Arc::new(Int64Array::from(vec![i])) as ArrayRef),
+                ("value", value),
+            ])
+            .unwrap();
+            tickets.push(writer.submit_put(crate::api::Put { records }).unwrap());
+            owners.push(weak);
+        }
+        let live: usize = owners
+            .iter()
+            .filter_map(|o| o.upgrade())
+            .map(|o| o.0.len())
+            .sum();
+        let charge = writer.inner.service.resources.used("accepted bytes");
+        println!(
+            "SCENARIO owner accepted={} visible_bytes=32 retained_owner_bytes={live} accepted_byte_charge={charge} configured_accepted_bytes={}",
+            tickets.len(),
+            4 << 20
+        );
+        assert_eq!(live, 0);
+        drop(barrier);
+        for ticket in tickets {
+            ticket.wait().await.unwrap();
+        }
+        println!(
+            "SCENARIO owner after_commit live_owners={}",
+            owners.iter().filter(|o| o.upgrade().is_some()).count()
+        );
+    }
+    db.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "compare local Put and checkpoint cost on identical workloads"]
 async fn checkpoint_write_cost_profile() {

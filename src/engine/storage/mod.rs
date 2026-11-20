@@ -26,6 +26,8 @@ pub(crate) mod segment_checksum;
 
 pub mod runs;
 
+pub(crate) mod owned_arrays;
+
 pub(crate) fn validate_stored_variant(
     field: &arrow_schema::Field,
     array: &arrow_array::ArrayRef,

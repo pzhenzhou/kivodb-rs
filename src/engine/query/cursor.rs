@@ -19,12 +19,16 @@ pub(crate) enum Message {
     Finished,
 }
 
-/// Exclusive result stream. It holds the query registration, so Close waits
-/// until the caller releases it (R8a). Dropping an unfinished cursor signals its producers.
+/// An unfinished cursor owns a query registration. A terminal cursor retains only its result.
 pub struct QueryCursor {
     receiver: mpsc::Receiver<Message>,
-    registration: Arc<Registration>,
-    terminal: Option<Result<(), EngineError>>,
+    state: CursorState,
+    id: QueryId,
+}
+
+enum CursorState {
+    Active(Arc<Registration>),
+    Finished(Result<(), EngineError>),
 }
 
 impl fmt::Debug for QueryCursor {
@@ -32,7 +36,7 @@ impl fmt::Debug for QueryCursor {
         formatter
             .debug_struct("QueryCursor")
             .field("id", &self.id())
-            .field("terminal", &self.terminal)
+            .field("finished", &matches!(self.state, CursorState::Finished(_)))
             .finish_non_exhaustive()
     }
 }
@@ -41,38 +45,39 @@ impl QueryCursor {
     pub(crate) fn new(receiver: mpsc::Receiver<Message>, registration: Arc<Registration>) -> Self {
         Self {
             receiver,
-            registration,
-            terminal: None,
+            id: registration.id(),
+            state: CursorState::Active(registration),
         }
     }
 
     pub fn id(&self) -> QueryId {
-        self.registration.id()
+        self.id
     }
 
     /// Stop the query. The next call to `next` returns `Cancelled` unless the
     /// stream had already ended.
     pub fn cancel(&self) {
-        self.registration.cancel();
+        if let CursorState::Active(registration) = &self.state {
+            registration.cancel();
+        }
     }
 }
 
 impl Drop for QueryCursor {
     fn drop(&mut self) {
-        if self.terminal.is_none() {
-            self.registration.cancel();
-        }
+        self.cancel();
     }
 }
 
 impl RecordCursor for QueryCursor {
     async fn next(&mut self) -> Result<Option<RecordBatch>, EngineError> {
-        if let Some(terminal) = &self.terminal {
-            return terminal.clone().map(|()| None);
-        }
+        let registration = match &self.state {
+            CursorState::Active(r) => r,
+            CursorState::Finished(result) => return result.clone().map(|()| None),
+        };
         let terminal = tokio::select! {
             biased;
-            () = self.registration.cancelled() => Err(self.registration.stop_reason()),
+            () = registration.cancelled() => Err(registration.stop_reason()),
             message = self.receiver.recv() => match message {
             Some(Message::Batch(batch)) => return Ok(Some(batch)),
             Some(Message::Finished) => Ok(()),
@@ -84,7 +89,9 @@ impl RecordCursor for QueryCursor {
             }),
             }
         };
-        self.terminal = Some(terminal.clone());
+        self.receiver.close();
+        while self.receiver.try_recv().is_ok() {}
+        self.state = CursorState::Finished(terminal.clone());
         terminal.map(|()| None)
     }
 }

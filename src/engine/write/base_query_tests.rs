@@ -2,7 +2,6 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::task::Poll;
 
 use arrow_array::{
     Array, ArrayRef, Int64Array, RecordBatch, StringArray, StructArray, TimestampMicrosecondArray,
@@ -466,7 +465,7 @@ async fn b2_7_scan_failures_resources_and_metrics() {
         &fixture.files(),
         after.scan_bytes - before.scan_bytes,
     );
-    // Hold an exhausted cursor: its registration still owns the read lease.
+    // A terminal cursor can outlive the database.
     let mut cursor = fixture
         .table
         .query(indexed("SELECT * FROM base_model"))
@@ -474,12 +473,8 @@ async fn b2_7_scan_failures_resources_and_metrics() {
         .unwrap();
     while cursor.next().await.unwrap().is_some() {}
     let registry = fixture.table.inner.service.queries.clone();
-    let close = fixture.db.close();
-    tokio::pin!(close);
-    assert!(matches!(futures_util::poll!(close.as_mut()), Poll::Pending));
-    assert!(!registry.list().unwrap().is_empty());
-    drop(cursor);
-    close.await.unwrap();
+    fixture.db.close().await.unwrap();
+    assert!(cursor.next().await.unwrap().is_none());
     assert!(registry.list().unwrap().is_empty());
 }
 

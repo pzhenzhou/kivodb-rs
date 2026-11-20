@@ -1,4 +1,4 @@
-//! Detach Arrow buffers from caller-owned allocations before queueing a query.
+//! Detach Arrow buffers from caller-owned allocations before accepting service-owned work.
 use std::collections::HashMap;
 use std::ptr::NonNull;
 
@@ -8,9 +8,10 @@ use arrow_data::{ArrayData, BufferSpec, layout};
 
 use crate::domain::error::EngineError;
 
-pub(super) fn owned(
+pub(crate) fn owned(
     params: &[ArrayRef],
     mut remaining: usize,
+    resource: &'static str,
 ) -> Result<Vec<ArrayRef>, EngineError> {
     let data: Vec<_> = params.iter().map(|p| p.to_data()).collect();
     let mut groups = HashMap::new();
@@ -29,16 +30,12 @@ pub(super) fn owned(
             .map(|b| b.ptr_offset() + b.len())
             .max()
             .unwrap_or(0);
-        let size = (end_offset - start_offset).checked_add(padding).ok_or(
-            EngineError::ResourceExhausted {
-                resource: "query parameter bytes",
-            },
-        )?;
+        let size = (end_offset - start_offset)
+            .checked_add(padding)
+            .ok_or(EngineError::ResourceExhausted { resource })?;
         remaining = remaining
             .checked_sub(size)
-            .ok_or(EngineError::ResourceExhausted {
-                resource: "query parameter bytes",
-            })?;
+            .ok_or(EngineError::ResourceExhausted { resource })?;
         let mut copy = MutableBuffer::from_len_zeroed(size);
         let mut copied_end = 0;
         for buffer in views {

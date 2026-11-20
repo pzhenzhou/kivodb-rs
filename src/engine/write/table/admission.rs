@@ -123,6 +123,24 @@ impl Writer for WriteTable {
         });
         drop(gate);
         drop(resources);
+        // Arrow does not expose the allocation backing a custom buffer. Copy
+        // under the accepted byte lease and release caller-owned arrays here.
+        let detached = crate::storage::owned_arrays::owned(
+            input.records.columns(),
+            bytes.try_into().unwrap_or(usize::MAX),
+            "accepted bytes",
+        )
+        .and_then(|arrays| {
+            arrow_array::RecordBatch::try_new(input.records.schema(), arrays).map_err(input::invalid)
+        });
+        let records = match detached {
+            Ok(records) => records,
+            Err(error) => {
+                accepted.finish(Err(error.clone()));
+                return Err(error);
+            }
+        };
+
         let operation = match self.inner.service.operation_ids.generate() {
             Ok(operation) => operation,
             Err(error) => {
@@ -148,7 +166,7 @@ impl Writer for WriteTable {
         gate.pending
             .insert(operation.clone(), accepted.completion.clone());
         drop(gate);
-        worker::prepare(accepted, input.records);
+        worker::prepare(accepted, records);
         Ok(PutTicket {
             identity: self.identity().clone(),
             operation,

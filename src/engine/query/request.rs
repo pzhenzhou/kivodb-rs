@@ -1,6 +1,4 @@
 //! One query request and its effective bounds (HLD V1, V2, K8).
-mod parameters;
-
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 
@@ -8,6 +6,7 @@ use arrow_array::ArrayRef;
 
 use crate::common::config::KivoConfig;
 use crate::domain::error::EngineError;
+use crate::storage::owned_arrays;
 
 /// The visibility boundary of one query (HLD 3.3). One query has one mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -35,7 +34,7 @@ pub struct QueryRequest {
 
 impl QueryRequest {
     pub(super) fn own_parameters(&mut self, limit: usize) -> Result<(), EngineError> {
-        self.params = parameters::owned(&self.params, limit)?;
+        self.params = owned_arrays::owned(&self.params, limit, "query parameter bytes")?;
         Ok(())
     }
 

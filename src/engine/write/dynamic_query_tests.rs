@@ -904,3 +904,40 @@ async fn dynamic_block_filter_skips_payload_bytes_in_one_file() {
     eprintln!("Dynamic block probe origin bytes {bytes:?}");
     db.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn shredded_double_comparison_preserves_both_signed_zeros() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::write::publication_tests::configured(&dir);
+    config.analytics_write.shred_max_fields = 6;
+    config.analytics_write.shred_min_percent = 1;
+    let db =
+        crate::database::Database::initialize(Arc::new(Memory::default()), config, "review".into())
+            .await
+            .unwrap();
+    let table =
+        crate::write::analytics_checkpoint_tests::availability::create(&db, "devices").await;
+    let input = encoded_json(&[
+        Some(json!({"x":-0.0,"y":0.0})),
+        Some(json!({"x":0.0,"y":-0.0})),
+        Some(json!({"x":0.25,"y":1.0})),
+        Some(json!({})),
+    ]);
+    let r = put_result(&table, vec![1, 2, 3, 4], input).await;
+    table.await_queryable(r.revision()).await.unwrap();
+    for published in [false, true] {
+        if published {
+            checkpoint(&table).await;
+        }
+        for rhs in ["CAST(0 AS DOUBLE)", "variant_get(value, '$.y','DOUBLE')"] {
+            let sql = format!(
+                "SELECT id FROM devices WHERE variant_get(value, '$.x','DOUBLE') = {rhs} ORDER BY id"
+            );
+            assert_eq!(
+                cells(&run(&table, &sql).await.unwrap(), 0),
+                vec![ScalarValue::Int64(Some(1)), ScalarValue::Int64(Some(2))]
+            );
+        }
+    }
+    db.close().await.unwrap();
+}
