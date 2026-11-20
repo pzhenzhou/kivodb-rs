@@ -1,5 +1,6 @@
-//! Synchronous path-copying B+tree. See docs/index-tree-contract.md for the
-//! bbolt algorithm reference and Kivo's ownership and byte-split adaptations.
+//! Synchronous path-copying B+tree. The algorithm reference is bbolt v1.4.3
+//! (68e6b96e6b74ebc396ac1aa7186c92e616960bd1, MIT, Copyright 2013 Ben Johnson).
+//! KivoDB owns immutable pages and splits them by encoded size.
 //! This module performs no I/O and has no publication or reclamation authority.
 
 use super::page::{LeafValue, VerifiedPage};

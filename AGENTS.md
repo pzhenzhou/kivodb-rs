@@ -8,8 +8,9 @@ sources below; read the one that a task needs before you act on it.
 | Need | Source |
 | --- | --- |
 | Binding structure, correctness, Rust, and performance contracts | [.agents/engineering-contracts.md](.agents/engineering-contracts.md). It has the same authority as this file. |
-| Commands, crate layout, architecture, and documentation map | [.agents/repository-guide.md](.agents/repository-guide.md) |
-| Design and implementation status of a component | `docs/` designs and the status line at the top of each one |
+| Commands, crate layout, and documentation map | [.agents/repository-guide.md](.agents/repository-guide.md) |
+| Product scope and design decisions | [Architecture](docs/architecture.md), [write path](docs/write-path.md), and [read path](docs/read-path.md) |
+| Existing behavior | Source code and tests |
 | Rust style and concurrency rules | [`.agents/skills/kivodb-rust-style/`](.agents/skills/kivodb-rust-style/SKILL.md) |
 | Performance design and measurement | [`.agents/skills/kivodb-performance-design/`](.agents/skills/kivodb-performance-design/SKILL.md) |
 | Task progress, verification reports, and logs | `tmp/` (gitignored, not durable design) |

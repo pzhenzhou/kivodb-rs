@@ -1,5 +1,5 @@
 //! Segmented, compressed Vortex data file writer with per-segment CRC32C.
-//! Admission and resource claims: docs/index-flat-write-bound.md.
+//! File construction is subject to the encoding and temporary disk budgets.
 use std::sync::Arc;
 
 use arrow_array::{Array, RecordBatch};

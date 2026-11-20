@@ -1,0 +1,46 @@
+# Architecture
+
+## Product scope
+
+KivoDB embeds in an application that analyzes mutable records. A typical query filters events by a time range and groups them by a field such as account or region. An event can arrive late, change, or be deleted. An aggregate must count each surviving record once, even when an update moves the record into a different group.
+
+The table schema declares the primary key that identifies a record. Partition and sort keys describe how to cluster records for scans. A logical partition can span files, and a file can cover multiple partition values. This lets the engine size files for columnar reads. Time participates in the layout when the application declares it. Queries that omit a time condition still cover the whole table.
+
+## Authority and ownership
+
+| Decision | Owner | Reason |
+| --- | --- | --- |
+| Which table a name denotes | Catalog | Creating a table assigns a fresh history identity. Reusing a name after a drop cannot make an old revision valid in the new history. |
+| Which mutation wins | One commit sequence per table history | Each atomic batch receives a revision. Input order breaks ties within a revision. |
+| Which files form a checkpoint | The table's published manifest | Uploads can complete in any order. Only one conditional change to the table's current pointer makes a complete set authoritative. |
+| Which rows SQL can observe | KivoDB | The engine knows the data and deletion information for the selected revision. DataFusion can then plan and evaluate SQL over that relation. |
+
+The deployment gives one engine exclusive ownership of its local store and remote namespace. Conditional writes protect publication against a stale parent or a delayed request. The deployment must also exclude competing engines that could reclaim each other's objects.
+
+Creating a table prepares a fresh WAL and an empty checkpoint before the catalog publishes the name. Dropping a table closes admission and retires its history. These operations keep a caller that holds an old table handle from writing into a newly created table with the same name.
+
+## Durability and visibility
+
+Each history has three watermarks. Each watermark covers consecutive whole revisions.
+
+| Watermark | Guarantee |
+| --- | --- |
+| **I**, ingested | The local write-ahead log (WAL) holds the decided batch and its result. Ingestion has published the complete batch in memory. Acknowledgment can return. |
+| **Q**, indexed | A single published index view accounts for every mutation through this revision, including the older rows those mutations hide. |
+| **C**, checkpointed | The remote manifest covers this revision and the engine has installed that manifest locally. |
+
+The order is **C ≤ Q ≤ I**. It lets a write finish without waiting for index construction or object storage. A real-time query can include the in-memory interval above Q. An indexed query can avoid the cost of resolving that interval. If the process fails, the checkpoint and intact local WAL together recover acknowledged writes. Permanent loss of the local volume can lose writes beyond the published remote checkpoint.
+
+## Storage and lifetime
+
+Arrow holds typed batches for recent writes. Vortex stores immutable columnar files on S3-compatible object storage. A manifest binds files, schema, index data, deletions and operation results to the same generation. Control metadata can use JSON. Records, indexes, row selections and original results use binary formats. Object references pin an immutable version, its length and its digest.
+
+A query pins one history, schema and generation plus the recent rows it needs. A new checkpoint or a table drop can change what later callers open. Existing readers keep the earlier objects until their work finishes. Garbage collection needs proof that an object has no remaining owner, including a pinned reader or a publication with an uncertain outcome. An object listing alone cannot supply that proof.
+
+## Resource policy
+
+Reads, writes and maintenance share the host's CPU, memory, disk and object-store bandwidth. Indexing needs capacity to advance Q. Checkpoints need capacity to advance C and release old WAL and memory. The engine reserves capacity for both even during a large scan or compaction. When ingestion outpaces maintenance, it applies backpressure before accepting more work.
+
+Admission accounts for retained bytes as well as task count. A small slice can keep a large buffer alive. A cancelled request can leave I/O in flight. In both cases, the work that holds the resource keeps its reservation until release. Budgets guide admission and leave headroom for dependency allocations and the operating system.
+
+The [write path](write-path.md) defines how these watermarks advance. The [read path](read-path.md) defines the relation visible at each query boundary.

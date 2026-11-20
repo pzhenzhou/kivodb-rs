@@ -1,8 +1,6 @@
 # KivoDB repository guide
 
-Status: repository facts and commands, moved verbatim from `CLAUDE.md` on
-2026-10-31. The code, `Cargo.toml`, `Makefile` and the status lines of each
-design establish current facts; update this guide when they change.
+Use the code, tests and build configuration to check current repository facts.
 
 ## Commands
 
@@ -50,42 +48,12 @@ KIVODB_E2E_S3_ADDR=127.0.0.1:18334 cargo test --locked --test s3_catalog -- --ig
   Priority is `KIVODB_*` env (nested with `__`, e.g. `KIVODB_S3__BUCKET`) > TOML >
   built-in defaults. Types, defaults and validation live in `src/common/config/`.
 
-## Architecture (big picture)
-
-KivoDB is an embedded, schema-first record store. The local WAL gives
-durability. Uncheckpointed rows live in Arrow memory. Immutable Vortex
-checkpoint files on S3 become authoritative through a remote manifest. SQL
-reads (DataFusion) are not implemented; `Query`/`Exec` return `Unsupported`.
-
-Three watermarks per table history drive the write path, with `C <= Q <= I`:
-
-- **I (ingested)**: Put returns success after a durable WAL append and complete
-  ingestion publication at I. `engine::write` (`worker.rs`, `input.rs`,
-  `runs.rs`) owns submission, grouping, commit sequencing and the WAL hand-off.
-- **Q (queryable)**: `write/indexing.rs` and `engine::index` build complete
-  immutable index generations and publish them atomically. `ReadView`s pin
-  state at Q.
-- **C (checkpointed)**: `write/checkpointing.rs` builds local artifacts
-  (`engine::checkpoint`, `engine::storage`). `write/publication.rs` performs the
-  single CAS publication to S3 and local installation. WAL reclamation follows
-  installed coverage.
-
-`write/maintenance.rs` schedules index and checkpoint turns on a shared
-scheduler. `write/backlog.rs` provides admission hysteresis.
-`engine/admission.rs` handles rate limiting only.
-
-`docs/index-structure-decision.md` records the analytics index structure, and
-its status line states what is implemented. The code under
-`src/engine/storage/analytics/` establishes current behavior.
-
 ## Documentation map
 
-- `docs/` holds durable English designs. Start with `write-path-design.md`,
-  then `put-ingestion.md`, `index-publication.md`, `checkpoint-design.md`,
-  `catalog-authority.md` and `wal-log-design.md`. For the analytics index, read
-  `index-persistence-format.md`, `index-tree-contract.md` and
-  `index-structure-decision.md`. Status lines at the top of each doc state what
-  is implemented and what is planned.
+- [Product overview](../README.md) introduces KivoDB and its core dependencies.
+- [Architecture](../docs/architecture.md) defines product scope, authority, watermarks and resource ownership.
+- [Write path](../docs/write-path.md) covers ordered mutations, WAL, indexing, checkpoint publication and recovery.
+- [Read path](../docs/read-path.md) covers snapshot visibility, pruning, exact key lookup and caching.
 - `.agents/skills/` holds reusable agent workflows: `kivodb-rust-style` (coding
   style and concurrency rules) and `kivodb-performance-design` (performance
   design and measurement). Link a skill from `.claude/skills/` so that Claude
