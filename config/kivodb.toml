@@ -43,6 +43,7 @@ resident_bytes = 67108864
 temp_bytes = 33554432
 max_rows = 32768
 rows_per_file = 8192
+# Maximum files per statistics read during checkpoint publication.
 max_files = 4
 # Maximum file rows in a zonemap shard. Encoded and decoded byte caps also apply.
 zonemap_shard_rows = 4096

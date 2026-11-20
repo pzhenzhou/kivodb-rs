@@ -25,3 +25,12 @@ pub(crate) mod pk_columns;
 pub(crate) mod segment_checksum;
 
 pub mod runs;
+
+pub(crate) fn validate_stored_variant(
+    field: &arrow_schema::Field,
+    array: &arrow_array::ArrayRef,
+    limits: &crate::common::config::StorageLimits,
+) -> Result<(), StorageError> {
+    variant::validate_field(field, variant::EXTENSION)?;
+    variant::validate_array(field, array, limits)
+}

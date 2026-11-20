@@ -833,6 +833,19 @@ pub(super) fn failure(table: &Table) -> Option<EngineError> {
         .or_else(|| m.reclaim_retry.sample.failure.clone())
 }
 
+/// Close still reports reclaim failures and unresolved publication. A cleanly
+/// abandoned capacity-limited checkpoint leaves the authoritative WAL intact.
+pub(super) fn close_failure(table: &Table) -> Option<EngineError> {
+    let m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
+    m.reclaim_retry.sample.failure.clone().or_else(|| {
+        m.checkpoint_retry
+            .sample
+            .failure
+            .clone()
+            .filter(|e| e.retry_class() != crate::api::RetryClass::Capacity)
+    })
+}
+
 pub(super) fn consumers_empty(table: &Table) -> bool {
     table
         .maintenance

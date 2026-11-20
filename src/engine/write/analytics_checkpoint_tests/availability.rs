@@ -560,3 +560,201 @@ async fn exact_batch_reads_shared_selection_page_once() {
     assert_eq!(reads, 1);
     db.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_spans_file_segments_and_keeps_one_revision_atomic() {
+    for (batch_rows, total_rows) in [(8, 1024), (16, 16)] {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = configured(&dir);
+        let mut config = crate::common::config::KivoConfig::default();
+        config.wal.dir = fixture.wal.dir;
+        config.checkpoint.directory = fixture.checkpoint.directory;
+        config.s3.bucket = fixture.s3.bucket;
+        if batch_rows == total_rows {
+            config.checkpoint.rows_per_file = 2;
+            // One revision crosses several file segments with the default max_rows.
+        }
+        let store = Arc::new(Memory::default());
+        let db = Database::initialize(store.clone(), config.clone(), "db".into())
+            .await
+            .unwrap();
+        let w = create(&db, "events").await;
+        for start in (0..total_rows as i64).step_by(batch_rows) {
+            let mut input = batch((start..start + batch_rows as i64).collect());
+            if batch_rows == 8 {
+                input.records = arrow_array::RecordBatch::try_new(
+                    input.records.schema(),
+                    vec![
+                        input.records.column(0).clone(),
+                        Arc::new(StringArray::from(vec!["x".repeat(8192); batch_rows])),
+                    ],
+                )
+                .unwrap();
+            }
+            let r = w.put(input).await.unwrap();
+            w.await_queryable(r.revision()).await.unwrap();
+        }
+        let ready = w.request_checkpoint().unwrap().wait().await.unwrap();
+        assert!(ready.utilization.artifact_count > config.checkpoint.max_files);
+        assert_eq!(w.progress().unwrap().checkpoint().revision, 0);
+        w.publish_checkpoint().unwrap().wait().await.unwrap();
+        let id = w.identity().clone();
+        db.close().await.unwrap();
+        let reopened = Database::open(store, config, "db".into()).await.unwrap();
+        let writer = reopened.writer(&id).unwrap();
+        assert_eq!(writer.progress().unwrap().checkpoint(), ready.target);
+        assert_eq!(
+            read_ids_after_open(&writer).await,
+            (0..total_rows as i64).collect::<Vec<_>>()
+        );
+        writer.put(batch(vec![1024])).await.unwrap();
+        reopened.close().await.unwrap();
+    }
+}
+
+async fn read_ids_after_open(writer: &WriteTable) -> Vec<i64> {
+    use crate::api::{QueryRequest, Reader, RecordCursor};
+    let mut cursor = writer
+        .query(QueryRequest::new("SELECT id FROM events ORDER BY id"))
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    while let Some(batch) = cursor.next().await.unwrap() {
+        ids.extend_from_slice(
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap()
+                .values(),
+        );
+    }
+    ids
+}
+
+#[tokio::test]
+async fn replay_uses_recovery_budget_for_already_admitted_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = configured(&dir);
+    config.dynamic.max_input_bytes = 4096;
+    let store = Arc::new(Memory::default());
+    let db = Database::initialize(store.clone(), config.clone(), "db".into())
+        .await
+        .unwrap();
+    let w = create(&db, "events").await;
+    let id = w.identity().clone();
+    let expected = (0..64).collect::<Vec<_>>();
+    let r = w.put(batch(expected.clone())).await.unwrap();
+    w.await_queryable(r.revision()).await.unwrap();
+    db.close().await.unwrap();
+    let db = Database::open(store, config, "db".into()).await.unwrap();
+    assert_eq!(
+        read_ids_after_open(&db.writer(&id).unwrap()).await,
+        expected
+    );
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "compare local Put and checkpoint cost on identical workloads"]
+async fn checkpoint_write_cost_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = configured(&dir);
+    let db = Database::initialize(Arc::new(Memory::default()), config, "profile".into())
+        .await
+        .unwrap();
+    let w = create(&db, "events").await;
+    let mut latencies = Vec::new();
+    let mut build = Vec::new();
+    let mut publish = Vec::new();
+    let mut artifact_bytes = 0;
+    let mut artifact_count = 0;
+    let wall = std::time::Instant::now();
+    for round in 0..8 {
+        for request in 0..16 {
+            let start = (round * 16 + request) * 8;
+            let mut put = batch((start..start + 8).collect());
+            put.records = arrow_array::RecordBatch::try_new(
+                put.records.schema(),
+                vec![
+                    put.records.column(0).clone(),
+                    Arc::new(StringArray::from(vec!["x".repeat(8192); 8])),
+                ],
+            )
+            .unwrap();
+            let now = std::time::Instant::now();
+            let receipt = w.put(put).await.unwrap();
+            latencies.push(now.elapsed().as_micros());
+            w.await_queryable(receipt.revision()).await.unwrap();
+        }
+        let now = std::time::Instant::now();
+        let ready = w.request_checkpoint().unwrap().wait().await.unwrap();
+        build.push(now.elapsed().as_micros());
+        artifact_bytes = artifact_bytes.max(ready.utilization.artifact_bytes);
+        artifact_count = artifact_count.max(ready.utilization.artifact_count);
+        let now = std::time::Instant::now();
+        w.publish_checkpoint().unwrap().wait().await.unwrap();
+        publish.push(now.elapsed().as_micros());
+        w.discard_local_checkpoint().await.unwrap();
+    }
+    let total = wall.elapsed().as_micros();
+    latencies.sort_unstable();
+    build.sort_unstable();
+    publish.sort_unstable();
+    eprintln!(
+        "PROFILE total_us={total} put_p50_us={} put_p95_us={} build_p50_us={} publish_p50_us={} max_data_bytes={artifact_bytes} max_files={artifact_count}",
+        latencies[64], latencies[121], build[4], publish[4]
+    );
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_checkpoint_capacity_keeps_reads_writes_and_retry_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = configured(&dir);
+    config.checkpoint.temp_bytes = 256;
+    config.checkpoint.max_object_bytes = 256;
+    config.checkpoint.max_result_bytes = 256;
+    let store = Arc::new(Memory::default());
+    let db = Database::initialize(store.clone(), config.clone(), "db".into())
+        .await
+        .unwrap();
+    let writer = create(&db, "events").await;
+    let put = writer.put(batch((0..64).collect())).await.unwrap();
+    writer.await_queryable(put.revision()).await.unwrap();
+    for _ in 0..2 {
+        let err = writer
+            .request_checkpoint()
+            .unwrap()
+            .wait()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::api::EngineError::ResourceExhausted {
+                    resource: "checkpoint sort temporary capacity"
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(writer.progress().unwrap().checkpoint().revision, 0);
+        assert_eq!(read_ids_after_open(&writer).await.len(), 64);
+    }
+    writer.put(batch(vec![65])).await.unwrap();
+    let id = writer.identity().clone();
+    db.close().await.unwrap();
+    let db = Database::open(store, configured(&dir), "db".into())
+        .await
+        .unwrap();
+    let writer = db.writer(&id).unwrap();
+    let target = writer.progress().unwrap().ingested();
+    writer.await_queryable(target.clone()).await.unwrap();
+    writer.request_checkpoint().unwrap().wait().await.unwrap();
+    assert_eq!(
+        writer.publish_checkpoint().unwrap().wait().await.unwrap(),
+        target
+    );
+    assert_eq!(read_ids_after_open(&writer).await.len(), 65);
+    db.close().await.unwrap();
+}

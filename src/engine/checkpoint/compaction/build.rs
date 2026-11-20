@@ -374,13 +374,17 @@ impl Output {
         crate::checkpoint::analytics::data::encode_block(
             view,
             writer,
-            config,
             &mut self.files,
             rows,
             batch,
             physical,
         )
         .await?;
+        crate::checkpoint::bound(
+            "compaction output files",
+            self.files.len() as u64,
+            config.max_files as u64,
+        )?;
         let mut mapping = self.mapping.take().expect("build mapping");
         let mut records = vec![Vec::new(); mapping.inputs.len()];
         let mut origins = std::mem::take(&mut self.origins).into_iter();

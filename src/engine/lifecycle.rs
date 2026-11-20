@@ -367,7 +367,8 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                         crate::domain::error::EngineError::Unsupported { operation } => {
                             CatalogError::Unsupported(operation.into())
                         }
-                        crate::domain::error::EngineError::ResourceExhausted { .. } => {
+                        crate::domain::error::EngineError::ResourceExhausted { .. }
+                        | crate::domain::error::EngineError::ReservationRejected(_) => {
                             CatalogError::ResourceExhausted
                         }
                         e => CatalogError::Corruption(e.to_string()),

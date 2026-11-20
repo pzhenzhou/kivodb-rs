@@ -144,6 +144,9 @@ impl<S: DataObjects + 'static> Ready<S> {
         let mut mutation_bytes = 0;
         let mut file_changes = Vec::new();
         let mut zonemap_entries = Vec::new();
+        let mut statistics_reservations = Vec::new();
+        let statistics_schema =
+            crate::checkpoint::analytics::metadata::statistics_schema(self.view.schema());
         let mut primary_changes = BTreeMap::new();
         let sorted = state
             .data
@@ -151,7 +154,52 @@ impl<S: DataObjects + 'static> Ready<S> {
             .open_async(self.config.analytics_sort_chunk_bytes())
             .await?;
         let mut sorted = sorted;
+        let mut statistics = Vec::new().into_iter();
         for i in 0..state.data.files.len() {
+            if statistics.len() == 0 {
+                let end = i
+                    .saturating_add(self.config.max_files)
+                    .min(state.data.files.len());
+                let mut sources = Vec::with_capacity(end - i);
+                for file in &state.data.files[i..end] {
+                    let retained = self.writer.reserve_artifact_metadata(
+                        file.statistics_bytes
+                            .saturating_add(file.statistics.length()),
+                    )?;
+                    statistics_reservations.push(retained);
+                    sources.push((file.statistics.clone(), file.statistics_block.clone()));
+                }
+                let schema = statistics_schema.clone();
+                statistics = tokio::task::spawn_blocking(move || {
+                    sources
+                        .into_iter()
+                        .map(|(source, block)| {
+                            use std::io::Read;
+                            let mut file = std::fs::File::open(source.path())
+                                .map_err(crate::checkpoint::io)?;
+                            if file.metadata().map_err(crate::checkpoint::io)?.len()
+                                != source.length()
+                            {
+                                return Err(corrupt("staged statistics length"));
+                            }
+                            let mut bytes =
+                                vec![0; usize::try_from(source.length()).map_err(corrupt)?];
+                            file.read_exact(&mut bytes).map_err(crate::checkpoint::io)?;
+                            if crate::object_store::digest(&bytes) != source.digest() {
+                                return Err(corrupt("staged statistics digest"));
+                            }
+                            crate::format::page::decode_batch(
+                                bytes::Bytes::from(bytes).slice(block),
+                                schema.clone(),
+                            )
+                            .map_err(format_error)
+                        })
+                        .collect::<Result<Vec<_>, EngineError>>()
+                })
+                .await
+                .map_err(crate::checkpoint::worker_error)??
+                .into_iter();
+            }
             let file = state.data.files[i].clone();
             let data_name = format!("data-{}", file.id);
             let data = if let Some(data) = state.objects.get(&data_name) {
@@ -262,6 +310,9 @@ impl<S: DataObjects + 'static> Ready<S> {
             } else {
                 file_state
             };
+            let statistics = statistics
+                .next()
+                .ok_or_else(|| corrupt("missing staged statistics"))?;
             zonemap_entries.push(crate::storage::analytics::zonemap::Entry {
                 file: file_state.data().clone(),
                 sparse: state
@@ -291,7 +342,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                         !uncovered_fixture(self.view.schema().identity())
                     }
                 },
-                statistics: file.statistics.clone(),
+                statistics,
             });
             output_states.push(file_state.clone());
             charge(

@@ -457,11 +457,15 @@ impl WriteTable {
             ..
         } = &record.body
         {
-            let (_, checked, digest) = input::prepare(
-                &self.inner.definition,
-                batch.clone(),
-                &self.inner.service.config.dynamic,
-            )?;
+            let config = &self.inner.service.config;
+            let workspace = config.write.index_workspace_bytes;
+            if input::input_bytes(batch) > workspace {
+                return Err(EngineError::ResourceExhausted {
+                    resource: "replay validation workspace",
+                });
+            }
+            let (checked, digest) =
+                input::recovered_effects(&self.inner.definition, batch, &config.dynamic)?;
             if checked != *mutations || digest != *request_digest {
                 return Err(EngineError::Corruption {
                     reason: "recovered payload/key mismatch".into(),
@@ -602,7 +606,7 @@ pub(super) fn check_available(table: &Table, gate: &Gate) -> Result<(), EngineEr
         .checkpoint
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .capacity_failure()
+        .publication_failure()
     {
         return Err(error);
     }

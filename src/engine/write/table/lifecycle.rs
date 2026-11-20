@@ -126,12 +126,15 @@ impl ServiceLifecycle for WriteTable {
                 if let Err(error) = crate::write::exact::close(&table).await {
                     file_failures.push(error);
                 }
-                let checkpoint_failure = table
-                    .checkpoint
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .failure();
-                let maintenance_failure = maintenance::failure(&table);
+                let checkpoint_failure = {
+                    let state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+                    state.publication_failure().or_else(|| {
+                        state
+                            .failure()
+                            .filter(|error| error.retry_class() != crate::api::RetryClass::Capacity)
+                    })
+                };
+                let maintenance_failure = maintenance::close_failure(&table);
                 let index_failure = table
                     .publication
                     .lock()

@@ -246,16 +246,8 @@ impl State {
         }
     }
 
-    pub fn capacity_failure(&self) -> Option<EngineError> {
-        self.blocked.clone().or_else(|| {
-            self.outcome
-                .failure
-                .as_ref()
-                .filter(|e| {
-                    !self.compacting() && matches!(e, EngineError::CheckpointCapacity { .. })
-                })
-                .cloned()
-        })
+    pub fn publication_failure(&self) -> Option<EngineError> {
+        self.blocked.clone()
     }
 
     /// Public projection of the round.
@@ -505,7 +497,7 @@ impl WriteTable {
         };
         let view = &input.view;
         let mut state = self.inner.checkpoint.lock().map_err(|_| super::failed())?;
-        if let Some(error) = state.capacity_failure() {
+        if let Some(error) = state.publication_failure() {
             return Err(error);
         }
         if matches!(state.round, Round::Debt { .. }) {

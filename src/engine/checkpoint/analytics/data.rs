@@ -163,8 +163,9 @@ fn storage(error: crate::storage::StorageError) -> EngineError {
 pub(crate) struct LocalFile {
     pub id: String,
     pub data: Arc<crate::storage::analytics::file_write::EncodedFile>,
-    pub statistics: RecordBatch,
-    pub _statistics_lease: Arc<crate::resources::Lease>,
+    pub statistics: Arc<crate::storage::analytics::file_write::EncodedFile>,
+    pub statistics_bytes: u64,
+    pub statistics_block: std::ops::Range<usize>,
     pub sparse: Arc<crate::storage::analytics::file_write::EncodedFile>,
     pub blooms: Vec<(u64, Arc<crate::storage::analytics::file_write::EncodedFile>)>,
     pub cluster_min: Vec<u8>,
@@ -269,7 +270,7 @@ pub(crate) async fn encode<S: crate::storage::analytics::file_write::DataObjects
             UInt64Array::from_iter_values(rows.iter().map(|row| row.revision)),
             UInt64Array::from_iter_values(rows.iter().map(|row| row.mutation)),
         )?;
-        encode_block(&view, &writer, &config, &mut files, rows, batch, physical).await?;
+        encode_block(&view, &writer, &mut files, rows, batch, physical).await?;
     }
     Ok(LocalData { files, sorted })
 }
@@ -280,7 +281,6 @@ pub(crate) async fn encode_block<
 >(
     view: &Arc<crate::visibility::ReadView>,
     writer: &Arc<crate::storage::analytics::file_write::FileWriter<S>>,
-    config: &crate::common::config::CheckpointConfig,
     files: &mut Vec<LocalFile>,
     rows: Vec<super::sort::Row>,
     batch: RecordBatch,
@@ -292,11 +292,6 @@ pub(crate) async fn encode_block<
     let encoded = writer.encode(physical)?.wait().await?;
     let mut offset = 0_usize;
     for data in encoded {
-        super::super::bound(
-            "incremental data files",
-            files.len() as u64 + 1,
-            config.max_files as u64,
-        )?;
         let length = data.rows() as usize;
         let end = offset
             .checked_add(length)
@@ -318,16 +313,23 @@ pub(crate) async fn encode_block<
                     caps,
                     dynamic_layout.as_ref(),
                 )?;
-                Ok(ArtifactBytes {
-                    bytes: super::metadata::ipc(&stats, caps)?,
-                    metadata: stats,
-                })
+                let bytes = super::metadata::ipc(&stats, caps)?;
+                // The file writer already bounded the encoded input. Measure the
+                // staging decoder's own allocation bound before reserving it at freeze.
+                let metadata = crate::format::zonemap::codec::inspect(
+                    &bytes,
+                    stats.schema_ref(),
+                    crate::common::config::ArtifactCaps {
+                        encoded: u64::MAX,
+                        decoded: u64::MAX,
+                    },
+                    1,
+                )
+                .map_err(super::format_error)?;
+                Ok(ArtifactBytes { bytes, metadata })
             })?
             .wait()
-            .await?
-            .metadata;
-        let statistics_lease =
-            writer.reserve_artifact_metadata(statistics.get_array_memory_size() as u64)?;
+            .await?;
         let sparse_rows = file_rows.clone();
         let sparse = writer
             .encode_artifact(caps.encoded, caps.decoded, move || {
@@ -373,8 +375,9 @@ pub(crate) async fn encode_block<
         files.push(LocalFile {
             id: crate::common::identity::fresh_id(),
             data,
-            statistics,
-            _statistics_lease: statistics_lease,
+            statistics: statistics.file,
+            statistics_block: statistics.metadata.0,
+            statistics_bytes: statistics.metadata.1,
             sparse,
             blooms,
             cluster_min: file_rows[0].cluster.clone(),

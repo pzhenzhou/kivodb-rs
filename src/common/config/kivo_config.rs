@@ -403,6 +403,7 @@ pub struct CheckpointConfig {
     pub temp_bytes: u64,
     pub max_rows: usize,
     pub rows_per_file: usize,
+    /// Maximum files in one checkpoint statistics read.
     pub max_files: usize,
     /// Maximum rows per immutable zonemap shard; byte caps still apply.
     pub zonemap_shard_rows: usize,
@@ -514,12 +515,8 @@ impl CheckpointConfig {
             (1..=1 << 24).contains(&self.max_rows)
                 && (1..=self.max_rows).contains(&self.rows_per_file)
                 && (1..=1024).contains(&self.max_files)
-                && (2..=65536).contains(&self.zonemap_shard_rows)
-                && self
-                    .rows_per_file
-                    .checked_mul(self.max_files)
-                    .is_some_and(|rows| rows >= self.max_rows),
-            "checkpoint row/file limits must cover max_rows (max_rows <= 2^24, max_files <= 1024)",
+                && (2..=65536).contains(&self.zonemap_shard_rows),
+            "invalid checkpoint row, file segment, or zonemap shard limit",
         )
     }
 }

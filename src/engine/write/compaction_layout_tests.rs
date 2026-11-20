@@ -140,7 +140,6 @@ async fn analytics_compaction_layout_model_matches_write_path() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = super::publication_tests::configured(&directory);
         config.checkpoint.rows_per_file = 64;
-        // Keep rows_per_file * max_files >= max_rows.
         config.checkpoint.max_files = 1024;
         config.compaction.enabled = true;
         config.compaction.target_rows = 128;

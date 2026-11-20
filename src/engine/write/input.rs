@@ -19,6 +19,18 @@ pub(super) fn invalid(reason: impl ToString) -> EngineError {
     }
 }
 
+fn dynamic_error(e: crate::storage::StorageError) -> EngineError {
+    match e {
+        crate::storage::StorageError::Unsupported(_) => EngineError::Unsupported {
+            operation: "Dynamic input type",
+        },
+        crate::storage::StorageError::ResourceExhausted { .. } => EngineError::ResourceExhausted {
+            resource: "Dynamic conversion",
+        },
+        e => invalid(e),
+    }
+}
+
 pub(super) fn input_bytes(batch: &RecordBatch) -> u64 {
     batch.schema_ref().metadata().iter().fold(
         (batch.get_array_memory_size() as u64)
@@ -126,17 +138,7 @@ pub(super) fn prepare(
     )
     .map_err(invalid)?;
     let batch = if def.value_mode() == ValueMode::Dynamic {
-        crate::storage::convert_dynamic_batch(&batch, limits).map_err(|e| match e {
-            crate::storage::StorageError::Unsupported(_) => EngineError::Unsupported {
-                operation: "Dynamic input type",
-            },
-            crate::storage::StorageError::ResourceExhausted { .. } => {
-                EngineError::ResourceExhausted {
-                    resource: "Dynamic conversion",
-                }
-            }
-            e => invalid(e),
-        })?
+        crate::storage::convert_dynamic_batch(&batch, limits).map_err(dynamic_error)?
     } else {
         batch
     };
@@ -151,6 +153,40 @@ pub(super) fn prepare(
         .collect();
     let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), batch.columns().to_vec())
         .map_err(invalid)?;
+    let (mutations, digest) = effects(def, &batch)?;
+    Ok((batch, mutations, digest))
+}
+
+/// Verify a canonical WAL payload without applying foreground conversion limits.
+/// The WAL decoder has already checked its envelope, IPC and row bounds.
+pub(super) fn recovered_effects(
+    def: &TableDef,
+    batch: &RecordBatch,
+    limits: &DynamicLimits,
+) -> Result<(Vec<Mutation>, [u8; 32]), EngineError> {
+    if batch.num_columns() != def.fields().len() || batch.num_rows() == 0 {
+        return Err(invalid("recovered column count or row count"));
+    }
+    for ((declared, physical), array) in def
+        .fields()
+        .iter()
+        .zip(batch.schema_ref().fields())
+        .zip(batch.columns())
+    {
+        let expected = relation::arrow_field(declared).with_data_type(array.data_type().clone());
+        if expected != **physical {
+            return Err(invalid("recovered field identity"));
+        }
+        array.to_data().validate_full().map_err(invalid)?;
+        if declared.logical_type == LogicalType::Dynamic {
+            crate::storage::validate_stored_variant(physical, array, &limits.validation_limits())
+                .map_err(invalid)?;
+        }
+    }
+    effects(def, batch)
+}
+
+fn effects(def: &TableDef, batch: &RecordBatch) -> Result<(Vec<Mutation>, [u8; 32]), EngineError> {
     let mut hash = Sha256::new();
     hash.update(b"kivodb.logical-put/1");
     hash.update(def.fingerprint());
@@ -173,7 +209,7 @@ pub(super) fn prepare(
         }
     }
     let codec = KeyCodec::new(def.limits());
-    let bound = codec.bind(def, &batch).map_err(key_error)?;
+    let bound = codec.bind(def, batch).map_err(key_error)?;
     bound.check_secondary().map_err(key_error)?;
     let keys = bound.encode_primary().map_err(key_error)?;
     let mutations = keys
@@ -184,7 +220,7 @@ pub(super) fn prepare(
             payload_row: Some(r.input_ordinal),
         })
         .collect();
-    Ok((batch, mutations, hash.finalize().into()))
+    Ok((mutations, hash.finalize().into()))
 }
 
 fn key_error(error: crate::index::KeyError) -> EngineError {
