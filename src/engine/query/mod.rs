@@ -726,3 +726,8 @@ pub(crate) mod base_tests;
 
 mod mutation_lookup;
 pub(crate) use mutation_lookup::MutationRows;
+
+#[cfg(test)]
+pub(crate) fn sql_functions() -> [datafusion::logical_expr::ScalarUDF; 3] {
+    dynamic::functions()
+}

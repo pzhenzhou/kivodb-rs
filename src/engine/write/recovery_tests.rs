@@ -17,12 +17,12 @@ struct Stored {
     identity: ObjectIdentity,
     bytes: Vec<u8>,
 }
-struct Disk {
+pub(crate) struct Disk {
     root: std::path::PathBuf,
     gate: Mutex<()>,
 }
 impl Disk {
-    fn new(root: &std::path::Path) -> Arc<Self> {
+    pub(crate) fn new(root: &std::path::Path) -> Arc<Self> {
         Arc::new(Self {
             root: root.join("objects"),
             gate: Mutex::new(()),

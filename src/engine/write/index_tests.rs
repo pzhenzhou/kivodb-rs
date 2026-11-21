@@ -9,6 +9,48 @@ use crate::api::{
 use crate::domain::error::EngineError;
 use crate::wal::LogIdentity;
 
+impl WriteTable {
+    pub(crate) fn hold_index_builds(&self) {
+        self.inner.index_hooks.hold();
+    }
+
+    pub(crate) fn release_index_builds(&self) {
+        self.inner.index_hooks.release();
+    }
+
+    pub(crate) fn reset_golden_spill_files(&self) {
+        self.inner
+            .service
+            .queries
+            .hooks
+            .spill_files
+            .store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn golden_retained_bytes(&self) -> u64 {
+        let key = crate::resources::Key {
+            dimension: "Q retained",
+            history: Some(self.identity().clone()),
+        };
+        self.inner
+            .service
+            .resources
+            .lock()
+            .get(&key)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn golden_spill_files(&self) -> usize {
+        self.inner
+            .service
+            .queries
+            .hooks
+            .spill_files
+            .load(Ordering::Relaxed)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Hooks {
     pub fail: AtomicBool,

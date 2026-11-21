@@ -293,7 +293,7 @@ pub(super) async fn bind(table: &WriteTable, c: &KivoConfig) -> Arc<Memory> {
         .unwrap();
     memory
 }
-pub(super) fn configured(dir: &tempfile::TempDir) -> KivoConfig {
+pub(crate) fn configured(dir: &tempfile::TempDir) -> KivoConfig {
     let mut c = config(dir);
     c.s3.bucket = "checkpoint-test".into();
     c.checkpoint.directory = dir.path().join("checkpoint").to_string_lossy().into_owned();

@@ -82,7 +82,7 @@ mod query_tests;
 mod tail_query_tests;
 
 #[cfg(test)]
-mod recovery_tests;
+pub(crate) mod recovery_tests;
 #[cfg(test)]
 pub(crate) use crate::common::test_support::recovery_crashpoint;
 
