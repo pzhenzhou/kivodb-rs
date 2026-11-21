@@ -23,7 +23,6 @@ pub(super) enum Kind {
 pub(super) struct Op {
     pub kind: Kind,
     pub batch: RecordBatch,
-    pub price_literal: Option<&'static str>,
 }
 
 impl Op {
@@ -43,7 +42,6 @@ impl Op {
             .collect::<Vec<_>>();
         Self {
             kind,
-            price_literal: self.price_literal.filter(|_| columns.contains(&"value")),
             batch: self.batch.project(&indices).unwrap(),
         }
     }
@@ -78,7 +76,7 @@ impl Model {
         for (field, array) in op.batch.schema().fields().iter().zip(op.batch.columns()) {
             let array = if table == Table::DynTypes
                 && field.name() == "value"
-                && let Some(expected) = oracle::decimal_input(op.price_literal, array)
+                && let Some(expected) = oracle::decimal_input(array)
             {
                 expected
             } else if matches!(field.data_type(), DataType::Dictionary(_, _)) {
@@ -434,7 +432,6 @@ pub(super) fn fixture(table: Table, key: usize, phase: usize, sample: usize) -> 
     };
     Op {
         kind: Kind::Put,
-        price_literal: None,
         batch,
     }
 }
@@ -466,7 +463,6 @@ pub(super) fn generated(table: Table, phase: usize, index: usize, rng: &mut Rand
     let batch = arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap();
     let put = Op {
         kind: Kind::Put,
-        price_literal: None,
         batch,
     };
     let keys = table.keys();
@@ -487,7 +483,6 @@ pub(super) fn generated(table: Table, phase: usize, index: usize, rng: &mut Rand
                     stages::column("account", arrow_cast::cast(&columns[0].1, &ty).unwrap());
                 return vec![Op {
                     kind: Kind::Put,
-                    price_literal: None,
                     batch: records(columns),
                 }];
             }
@@ -548,7 +543,6 @@ pub(super) fn cold(table: Table, n: usize) -> Op {
         .collect();
     Op {
         kind: Kind::Put,
-        price_literal: None,
         batch: records(columns),
     }
 }
@@ -561,7 +555,9 @@ pub(super) const TYPE_CASES: usize = 22 + 4 * PRECISIONS.len() + 9;
 pub(super) fn typed(index: usize) -> Op {
     use arrow_array::Int16Array;
     let boundary = index % 2 == 1;
-    let mut price_literal = None;
+    if (54..=56).contains(&index) {
+        return price_fixture(index);
+    }
     let field = stages::column;
     let array: ArrayRef = match index {
         0..=1 => Arc::new(Int8Array::from(vec![if boundary { i8::MIN } else { 7 }])),
@@ -626,21 +622,8 @@ pub(super) fn typed(index: usize) -> Op {
                     .unwrap(),
             )
         }
-        54..=62 => {
-            let source = [
-                r#"{"price":1.20}"#,
-                r#"{"price":-0.005}"#,
-                r#"{"price":12345678901234.5678}"#,
-                "42",
-                r#""text""#,
-                "true",
-                "null",
-                r#"{"x":1}"#,
-                "[1,2]",
-            ][index - 54];
-            if index < 57 {
-                price_literal = Some(source);
-            }
+        57..=62 => {
+            let source = ["42", r#""text""#, "true", "null", r#"{"x":1}"#, "[1,2]"][index - 57];
             oracle::encoded_text(vec![Some(source)])
         }
         _ => unreachable!(),
@@ -652,7 +635,6 @@ pub(super) fn typed(index: usize) -> Op {
     };
     Op {
         kind: Kind::Put,
-        price_literal,
         batch: records(vec![
             field(
                 "id",
@@ -663,11 +645,46 @@ pub(super) fn typed(index: usize) -> Op {
     }
 }
 
+/// Keep the nested price rows for path queries and add root prices for typed extraction.
+fn price_fixture(index: usize) -> Op {
+    use parquet_variant::{
+        Variant, VariantBuilderExt, VariantDecimal4, VariantDecimal8, VariantDecimal16,
+    };
+    use parquet_variant_compute::VariantArrayBuilder;
+
+    let price = match index {
+        54 => Variant::Decimal4(VariantDecimal4::try_new(120, 2).expect("decimal fixture")),
+        55 => Variant::Decimal8(VariantDecimal8::try_new(-5, 3).expect("decimal fixture")),
+        56 => Variant::Decimal16(
+            VariantDecimal16::try_new(123_456_789_012_345_678, 4).expect("decimal fixture"),
+        ),
+        _ => unreachable!("price fixture id"),
+    };
+    let mut values = VariantArrayBuilder::new(2);
+    values
+        .new_object()
+        .with_field("price", price.clone())
+        .finish();
+    values.append_variant(price);
+    let nested_id = TYPE_BASE + index as i64;
+    // The single-value JSON fixtures occupy ids 57 through 62.
+    let root_id = nested_id + 9;
+    Op {
+        kind: Kind::Put,
+        batch: records(vec![
+            stages::column("id", Arc::new(Int64Array::from(vec![nested_id, root_id]))),
+            (
+                Arc::new(storage::variant_field("value", true)),
+                oracle::variant_input(&values.build()),
+            ),
+        ]),
+    }
+}
+
 impl Op {
     pub fn write_tag(&self) -> &'static str {
         match self.batch.column_by_name("value").map(|a| a.data_type()) {
             Some(DataType::Decimal128(p, _)) if !matches!(p, 9 | 18 | 38) => " known-gap=K2",
-            _ if self.price_literal.is_some() => " known-gap=K3",
             _ => "",
         }
     }
@@ -698,9 +715,7 @@ impl Op {
             }
         }
         let input = serde_json::to_string(&rows).unwrap();
-        if let Some(source) = self.price_literal {
-            format!("json={source} {input}")
-        } else if let Some(DataType::Decimal128(p, s)) =
+        if let Some(DataType::Decimal128(p, s)) =
             self.batch.column_by_name("value").map(|a| a.data_type())
         {
             format!("Decimal128({p},{s}) {input}")

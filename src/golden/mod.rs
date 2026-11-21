@@ -1,6 +1,7 @@
 //! Public write, read and recovery contracts checked against revision-indexed model states.
 mod continuous;
 mod crash;
+mod fixture_tests;
 mod model;
 mod oracle;
 mod queries;

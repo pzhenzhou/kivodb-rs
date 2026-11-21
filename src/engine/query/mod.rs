@@ -15,6 +15,7 @@ mod error;
 mod executor;
 mod memory;
 mod objects;
+mod ordering;
 mod path_filter;
 #[cfg(test)]
 pub(crate) mod path_probe;

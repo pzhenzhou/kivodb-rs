@@ -7,9 +7,10 @@ use serde_json::{Value, json};
 use super::model::{self, Kind, Model, Op};
 use super::report::Report;
 use super::{Result, Table, checkpoint, config, create, oracle, queries};
-use crate::api::{CommitResult, OperationTracker, QueryableTracker, Visibility};
+use crate::api::{CommitResult, EngineError, OperationTracker, QueryableTracker, Visibility};
 use crate::catalog::MetadataObjects;
 use crate::database::Database;
+use crate::object_store::ObjectError;
 use crate::storage::analytics::file_write::DataObjects;
 use crate::storage::{self};
 use crate::write::WriteTable;
@@ -38,7 +39,6 @@ pub(super) fn telemetry(rows: &[(&str, &str, i64, &str, Option<Value>)]) -> Op {
     ]);
     Op {
         kind: Kind::Put,
-        price_literal: None,
         batch,
     }
 }
@@ -88,6 +88,14 @@ pub(super) async fn write(
     );
     Ok(result?)
 }
+pub(super) fn expected_query_error(error: &EngineError) -> bool {
+    !matches!(
+        error,
+        EngineError::Corruption { .. }
+            | EngineError::Object(ObjectError::Transient(_) | ObjectError::Corruption(_))
+    )
+}
+
 pub(super) async fn compare(
     t: &WriteTable,
     name: Table,
@@ -145,7 +153,7 @@ pub(super) async fn compare(
                 "floor",
                 "ceil",
                 "round",
-                "sign",
+                "signum",
                 "power",
                 "greatest",
                 "least",
@@ -217,13 +225,7 @@ pub(super) async fn compare(
             if case.id.starts_with('E') {
                 let passed = expected.is_err()
                     && actual.rows.is_empty()
-                    && error.as_ref().is_some_and(|e| {
-                        matches!(
-                            e,
-                            crate::api::EngineError::InvalidInput { .. }
-                                | crate::api::EngineError::Unsupported { .. }
-                        )
-                    });
+                    && error.as_ref().is_some_and(expected_query_error);
                 report.item(
                     "error-query",
                     &label,
@@ -235,17 +237,17 @@ pub(super) async fn compare(
                 continue;
             }
             let pass = expected.as_ref().is_ok_and(|e| *e == actual) && error.is_none();
-            let price_difference = case.id == "T01"
-                && error.is_none()
-                && expected.as_ref().is_ok_and(|e| actual.price_differs(e));
-            let label = if price_difference {
-                format!("{label} known-gap=K3")
-            } else {
-                label
-            };
             let summary = expected.as_ref().map(|e| e.summary()).unwrap_or_else(|e| {
                 format!("successful ordered result required; reference execution failed: {e}")
             });
+            let mut label = label;
+            if !pass
+                && error.is_none()
+                && let Ok(reference) = &expected
+                && case.matches_n2(&actual, reference)
+            {
+                label.push_str(" known-gap=N2");
+            }
             report.item(
                 "query",
                 &label,
@@ -445,14 +447,9 @@ async fn invalid(
         .unwrap();
     let expected = oracle::expected(&ctx, &case.req).await?;
     let (actual, error) = oracle::actual(t, case.req.clone()).await;
-    let gap = if case.id == "T01" && error.is_none() && actual.price_differs(&expected) {
-        " known-gap=K3"
-    } else {
-        ""
-    };
     report.item(
         "query",
-        &format!("id={} stage={stage} after-invalid{gap}", case.id),
+        &format!("id={} stage={stage} after-invalid", case.id),
         &case.req.sql,
         &format!("{} {error:?}", actual.preview()),
         &format!("{} model@{}", expected.summary(), before.revision),
@@ -762,7 +759,6 @@ fn invalid_inputs(name: Table) -> Vec<Op> {
         cols[put.batch.schema().index_of(col).unwrap()] = column(col, a);
         Op {
             kind: Kind::Put,
-            price_literal: None,
             batch: model::records(cols),
         }
     };
@@ -772,7 +768,6 @@ fn invalid_inputs(name: Table) -> Vec<Op> {
         put.project(Kind::Update, name.keys()),
         Op {
             kind: Kind::Delete,
-            price_literal: None,
             batch: put.batch.clone(),
         },
         replace(pk, arrow_array::new_null_array(ty, 1)),

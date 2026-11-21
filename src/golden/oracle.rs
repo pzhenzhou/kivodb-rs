@@ -1,4 +1,6 @@
 //! SQL execution and ordered, NULL-preserving result comparison.
+mod struct_order;
+
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, BinaryArray, RecordBatch, StringArray, StructArray};
@@ -6,6 +8,7 @@ use arrow_schema::{DataType, SchemaRef};
 use datafusion::common::ScalarValue;
 use datafusion::datasource::MemTable;
 use datafusion::prelude::SessionContext;
+use parquet_variant_compute::{VariantArray, VariantArrayBuilder};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -24,6 +27,10 @@ pub(super) fn encoded_json(values: &[Option<Value>]) -> ArrayRef {
 pub(super) fn encoded_text(strings: Vec<Option<&str>>) -> ArrayRef {
     let input = Arc::new(StringArray::from(strings)) as ArrayRef;
     let encoded = parquet_variant_compute::json_to_variant(&input).unwrap();
+    variant_input(&encoded)
+}
+
+pub(super) fn variant_input(encoded: &VariantArray) -> ArrayRef {
     let columns = [encoded.metadata_column(), encoded.value_column()]
         .into_iter()
         .map(|c| {
@@ -48,38 +55,20 @@ pub(super) fn encoded_text(strings: Vec<Option<&str>>) -> ArrayRef {
 }
 
 /// Construct the expected decimal from the original coefficient and scale.
-pub(super) fn decimal_input(price: Option<&str>, input: &ArrayRef) -> Option<ArrayRef> {
-    use parquet_variant::{
-        Variant, VariantBuilder, VariantDecimal4, VariantDecimal8, VariantDecimal16,
-    };
-    let (coefficient, scale) = if let Some(source) = price {
-        // These fixtures are single-field JSON objects. Read the number token directly
-        // so that neither binary floating point nor JSON serialization drops its scale.
-        let number = source
-            .strip_prefix(r#"{"price":"#)
-            .unwrap()
-            .strip_suffix('}')
-            .unwrap();
-        let (_, fraction) = number.split_once('.').unwrap();
-        (
-            number.replace('.', "").parse::<i128>().unwrap(),
-            fraction.len() as u8,
-        )
-    } else if let DataType::Decimal128(p, s) = input.data_type() {
-        if matches!(p, 9 | 18 | 38) {
-            return None;
-        }
-        (
-            input
-                .as_any()
-                .downcast_ref::<arrow_array::Decimal128Array>()
-                .unwrap()
-                .value(0),
-            *s as u8,
-        )
-    } else {
+pub(super) fn decimal_input(input: &ArrayRef) -> Option<ArrayRef> {
+    use parquet_variant::{Variant, VariantDecimal4, VariantDecimal8, VariantDecimal16};
+    let DataType::Decimal128(precision, scale) = input.data_type() else {
         return None;
     };
+    if matches!(precision, 9 | 18 | 38) {
+        return None;
+    }
+    let coefficient = input
+        .as_any()
+        .downcast_ref::<arrow_array::Decimal128Array>()
+        .expect("Decimal128 fixture")
+        .value(0);
+    let scale = *scale as u8;
     let decimal = i32::try_from(coefficient)
         .ok()
         .and_then(|v| VariantDecimal4::try_new(v, scale).ok())
@@ -93,27 +82,9 @@ pub(super) fn decimal_input(price: Option<&str>, input: &ArrayRef) -> Option<Arr
         .unwrap_or_else(|| {
             Variant::Decimal16(VariantDecimal16::try_new(coefficient, scale).unwrap())
         });
-    let mut builder = VariantBuilder::new();
-    if price.is_some() {
-        let mut object = builder.new_object();
-        object.insert("price", decimal);
-        object.finish();
-    } else {
-        builder.append_value(decimal);
-    }
-    let (meta, value) = builder.try_finish().unwrap();
-    let field = storage::variant_field("value", true);
-    let DataType::Struct(fields) = field.data_type() else {
-        unreachable!()
-    };
-    Some(Arc::new(StructArray::new(
-        fields.clone(),
-        [meta, value]
-            .iter()
-            .map(|bytes| Arc::new(BinaryArray::from(vec![bytes.as_slice()])) as ArrayRef)
-            .collect(),
-        None,
-    )))
+    let mut builder = VariantArrayBuilder::new(1);
+    builder.append_variant(decimal);
+    Some(variant_input(&builder.build()))
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -170,17 +141,6 @@ impl Output {
             self.rows.len()
         };
         format!("{} {:?}", self.summary(), &self.rows[..count])
-    }
-
-    pub fn price_differs(&self, expected: &Self) -> bool {
-        self.rows.iter().zip(&expected.rows).any(|(a, b)| {
-            a != b
-                && a.first() == b.first()
-                && a.first()
-                    .and_then(Option::as_ref)
-                    .and_then(|id| id.parse::<i64>().ok())
-                    .is_some_and(|id| (model::TYPE_BASE + 54..=model::TYPE_BASE + 56).contains(&id))
-        })
     }
 
     pub fn diff(&self, expected: &Self) -> String {
@@ -273,9 +233,10 @@ pub(super) fn context(
     )?;
     Ok(ctx)
 }
-const DECIMAL_EXPRESSIONS: [(&str, &str, u8, i8); 3] = [
+const DECIMAL_EXPRESSIONS: [(&str, &str, u8, i8); 4] = [
     ("reference_voltage", "voltage", 12, 2),
     ("reference_decimal", "", 38, 2),
+    ("reference_root_price", "", 18, 4),
     ("reference_price", "price", 18, 4),
 ];
 pub(super) async fn expected(ctx: &SessionContext, req: &QueryRequest) -> Result<Output> {
@@ -299,6 +260,9 @@ pub(super) async fn expected(ctx: &SessionContext, req: &QueryRequest) -> Result
         }
     }
     let frame = ctx.sql(&sql).await?.with_param_values(params)?;
+    if let Some(output) = struct_order::expected(ctx, &sql, frame.schema()).await? {
+        return Ok(output);
+    }
     let mut output = Output::default();
     for b in frame.collect().await? {
         output.append(&b);
