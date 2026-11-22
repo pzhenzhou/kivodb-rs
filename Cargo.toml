@@ -66,3 +66,78 @@ tempfile = "3"
 [[test]]
 name = "s3_catalog"
 path = "test/e2e/s3_catalog.rs"
+
+# Vortex debug symbols exceed the memory of an a1.medium orb (vortex-fastlanes
+# alone needs over 6 GiB). Other crates keep full debug symbols.
+[profile.dev.package.vortex]
+debug = false
+[profile.dev.package.vortex-alp]
+debug = false
+[profile.dev.package.vortex-array]
+debug = false
+[profile.dev.package.vortex-array-macros]
+debug = false
+[profile.dev.package.vortex-arrow]
+debug = false
+[profile.dev.package.vortex-btrblocks]
+debug = false
+[profile.dev.package.vortex-buffer]
+debug = false
+[profile.dev.package.vortex-bytebool]
+debug = false
+[profile.dev.package.vortex-compressor]
+debug = false
+[profile.dev.package.vortex-compute]
+debug = false
+[profile.dev.package.vortex-datafusion]
+debug = false
+[profile.dev.package.vortex-datetime-parts]
+debug = false
+[profile.dev.package.vortex-decimal-byte-parts]
+debug = false
+[profile.dev.package.vortex-edition]
+debug = false
+[profile.dev.package.vortex-error]
+debug = false
+[profile.dev.package.vortex-fastlanes]
+debug = false
+[profile.dev.package.vortex-file]
+debug = false
+[profile.dev.package.vortex-fsst]
+debug = false
+[profile.dev.package.vortex-io]
+debug = false
+[profile.dev.package.vortex-ipc]
+debug = false
+[profile.dev.package.vortex-json]
+debug = false
+[profile.dev.package.vortex-layout]
+debug = false
+[profile.dev.package.vortex-mask]
+debug = false
+[profile.dev.package.vortex-metrics]
+debug = false
+[profile.dev.package.vortex-onpair]
+debug = false
+[profile.dev.package.vortex-parquet-variant]
+debug = false
+[profile.dev.package.vortex-pco]
+debug = false
+[profile.dev.package.vortex-runend]
+debug = false
+[profile.dev.package.vortex-scan]
+debug = false
+[profile.dev.package.vortex-sequence]
+debug = false
+[profile.dev.package.vortex-session]
+debug = false
+[profile.dev.package.vortex-sparse]
+debug = false
+[profile.dev.package.vortex-utils]
+debug = false
+[profile.dev.package.vortex-uuid]
+debug = false
+[profile.dev.package.vortex-zigzag]
+debug = false
+[profile.dev.package.vortex-zstd]
+debug = false

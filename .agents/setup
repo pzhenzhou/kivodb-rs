@@ -48,14 +48,14 @@ ensure_profile_path() {
   if ! grep -Fqx "$marker" "$HOME/.bash_profile" 2>/dev/null; then
     printf '\n%s\n. "$HOME/.cargo/env"\n' "$marker" >>"$HOME/.bash_profile"
   fi
-  # Vortex debug symbols exceed the a1.medium workload memory limit, even
-  # with one compiler job. Keep debug assertions, but omit debug symbols.
-  export CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-  marker="# kivodb-rs: memory-bounded builds"
-  if ! grep -Fqx "$marker" "$HOME/.bash_profile" 2>/dev/null; then
-    printf '\n%s\nexport CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0\n' \
-      "$marker" >>"$HOME/.bash_profile"
-  fi
+  # The project uses a1.large orbs (8 CPUs). Leave 2 CPUs and memory headroom
+  # for linking kivodb with debug symbols. Rewrite the line on every run so a
+  # restored snapshot picks up a changed value.
+  export CARGO_BUILD_JOBS=6
+  sed -i '/^# kivodb-rs: memory-bounded builds$/,+1d; /^# kivodb-rs: bounded build jobs$/,+1d' \
+    "$HOME/.bash_profile"
+  printf '%s\nexport CARGO_BUILD_JOBS=%s\n' "# kivodb-rs: bounded build jobs" "$CARGO_BUILD_JOBS" \
+    >>"$HOME/.bash_profile"
 }
 
 install_toolchain() {
