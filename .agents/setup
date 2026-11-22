@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Prepares a fresh Amp orb: installs the pinned Rust toolchain, fetches crates,
+# and prebuilds dependencies so the first cargo command in a thread is fast.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+step() {
+  local name=$1
+  shift
+  local start=$SECONDS
+  echo "==> $name"
+  "$@"
+  echo "<== $name ($((SECONDS - start))s)"
+}
+
+install_system_packages() {
+  # bindgen (custom-labels, pulled in by Vortex) needs libclang.
+  # make e2e needs docker compose; the orb image has the Docker apt source.
+  local packages=(libclang-dev docker-compose-plugin)
+  local missing=()
+  local package
+  for package in "${packages[@]}"; do
+    dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -q "install ok installed" ||
+      missing+=("$package")
+  done
+  if ((${#missing[@]} == 0)); then
+    echo "system packages already installed"
+    return
+  fi
+  sudo apt-get update -qq
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${missing[@]}"
+}
+
+install_rustup() {
+  if [[ -x "$HOME/.cargo/bin/rustup" ]]; then
+    echo "rustup already installed"
+    return
+  fi
+  # The toolchain itself comes from rust-toolchain.toml in the next step.
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+    sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
+}
+
+ensure_profile_path() {
+  # Amp and supervised services start login shells; put cargo on their PATH.
+  local marker="# kivodb-rs: cargo toolchain"
+  if ! grep -Fqx "$marker" "$HOME/.bash_profile" 2>/dev/null; then
+    printf '\n%s\n. "$HOME/.cargo/env"\n' "$marker" >>"$HOME/.bash_profile"
+  fi
+  # Vortex debug symbols exceed the a1.medium workload memory limit, even
+  # with one compiler job. Keep debug assertions, but omit debug symbols.
+  export CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+  marker="# kivodb-rs: memory-bounded builds"
+  if ! grep -Fqx "$marker" "$HOME/.bash_profile" 2>/dev/null; then
+    printf '\n%s\nexport CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0\n' \
+      "$marker" >>"$HOME/.bash_profile"
+  fi
+}
+
+install_toolchain() {
+  # Installs the channel and components pinned in rust-toolchain.toml.
+  rustup toolchain install
+  rustc --version
+}
+
+prepare_e2e_fixture() {
+  # make e2e needs Docker. Socket activation starts dockerd only when a
+  # command uses it, so the daemon costs no memory until e2e runs.
+  # scripts/e2e-s3.sh runs docker without sudo. Group membership would only
+  # apply to new sessions, so open the socket to all users of this
+  # single-user sandbox instead.
+  local dropin=/etc/systemd/system/docker.socket.d/orb.conf
+  local wanted=$'[Socket]\nSocketMode=0666'
+  if [[ "$(cat "$dropin" 2>/dev/null)" != "$wanted" ]]; then
+    sudo mkdir -p "$(dirname "$dropin")"
+    printf '%s\n' "$wanted" | sudo tee "$dropin" >/dev/null
+    sudo systemctl daemon-reload
+    sudo systemctl restart docker.socket
+  fi
+  sudo systemctl enable --now docker.socket
+  # Pull and build the fixture images so the first make e2e does not download them.
+  docker compose -f test/e2e/compose.yaml pull --quiet seaweedfs
+  docker compose -f test/e2e/compose.yaml build --quiet s3-check
+  # Free dockerd memory for the Rust build; the socket restarts it on demand.
+  sudo systemctl stop docker.service
+}
+
+step "Install system packages" install_system_packages
+step "Prepare e2e Docker fixture" prepare_e2e_fixture
+step "Install rustup" install_rustup
+step "Persist cargo environment" ensure_profile_path
+# The installer cannot update this running script's environment.
+# shellcheck disable=SC1091
+. "$HOME/.cargo/env"
+step "Install pinned toolchain" install_toolchain
+step "Fetch crates" cargo fetch --locked
+# Prebuild the debug profile that `cargo build`, `cargo test`, and `make e2e` use.
+step "Prebuild tests" cargo test --locked --no-run

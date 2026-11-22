@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Runs each time an orb wakes. Keeps the Docker socket ready for make e2e;
+# dockerd itself starts on first use through socket activation.
+set -euo pipefail
+
+# Clear a start-limit failure so the socket can activate dockerd again.
+sudo systemctl reset-failed docker.service
+sudo systemctl start docker.socket

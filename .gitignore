@@ -73,3 +73,6 @@ book/
 # Code agent temporary files
 docs/superpowers
 .context/
+
+# Amp orb portal files
+.amp/portals/*
