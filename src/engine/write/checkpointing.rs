@@ -478,7 +478,7 @@ impl WriteTable {
     /// Capture T=Q once. Repeated requests coalesce through LocalReady. This
     /// method neither waits for I nor publishes remote checkpoint authority.
     pub fn request_checkpoint(&self) -> Result<CheckpointTicket, EngineError> {
-        self.request_build()
+        self.request_build(false)
     }
 
     /// Build a physical rewrite at fixed C. Publication uses the same owner as
@@ -487,7 +487,7 @@ impl WriteTable {
         super::compaction::request(self)
     }
 
-    fn request_build(&self) -> Result<CheckpointTicket, EngineError> {
+    pub(super) fn request_build(&self, ordinary: bool) -> Result<CheckpointTicket, EngineError> {
         let gate = self.inner.gate.lock().map_err(|_| super::failed())?;
         super::check_available(&self.inner, &gate)?;
         let input = {
@@ -547,6 +547,15 @@ impl WriteTable {
         state.round_deadline = Some(
             tokio::time::Instant::now() + self.inner.service.config.checkpoint.retry_round_timeout,
         );
+        self.inner
+            .maintenance
+            .lock()
+            .map_err(|_| super::failed())?
+            .selection_turn = if ordinary {
+            super::maintenance::SelectionTurn::AwaitingInstall
+        } else {
+            super::maintenance::SelectionTurn::Checkpoint
+        };
         state.queued_at = Some(std::time::Instant::now());
         state.enter(&self.inner, Round::Queued { input });
         drop(state);
@@ -743,12 +752,15 @@ pub(super) async fn turn(
             state.stats.build_queue += queued.elapsed();
         }
     }
-    let backend = table
-        .checkpoint
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .analytics_backend
-        .clone();
+    let (backend, deadline) = {
+        let state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            state.analytics_backend.clone(),
+            state
+                .round_deadline
+                .expect("scheduled checkpoint has a deadline"),
+        )
+    };
     let directory = checkpoint::build::Directory::reserved(
         std::path::PathBuf::from(&config.directory).join(crate::common::identity::fresh_id()),
         permit,
@@ -761,7 +773,7 @@ pub(super) async fn turn(
             .expect("checkpoint test hook");
     }
     drop(cpu);
-    let built = backend.build(input, directory, config).await;
+    let built = backend.build(input, directory, config, deadline).await;
     let mut state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
     let round = match built {
         Ok(bundle) => {

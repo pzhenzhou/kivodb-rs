@@ -181,6 +181,14 @@ pub(super) async fn turn(table: &Arc<Table>) {
             return;
         }
     };
+    #[cfg(test)]
+    {
+        let barrier = table.index_hooks.before_workspace.lock().unwrap().take();
+        if let Some(barrier) = barrier {
+            barrier.captured.send(()).unwrap();
+            barrier.release.await.unwrap();
+        }
+    }
     let workspace = match table
         .service
         .q_workspace

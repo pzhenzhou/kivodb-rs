@@ -21,7 +21,6 @@ use super::{WriteTable, input};
 use crate::api::{Put, QueryableTracker, Reader, RecordCursor, Writer};
 use crate::catalog::{CreateOptions, TableSpec};
 use crate::common::config::{DynamicLimits, StorageLimits};
-use crate::common::schema::LogicalType;
 use crate::domain::error::EngineError;
 use crate::domain::record::RecordBody;
 use crate::object_store::{MetadataObjects, ReadTarget};
@@ -392,10 +391,7 @@ async fn w3_stored_schemas_follow_declaration_and_rows_match_model() {
 async fn w4_timestamp_domain_rejects_before_revision_and_bounds_checkpoint() {
     let dir = tempfile::tempdir().unwrap();
     let db = database(&dir).await;
-    let (min, max) = (
-        *LogicalType::TIMESTAMP_MICROS.start(),
-        *LogicalType::TIMESTAMP_MICROS.end(),
-    );
+    let (min, max) = (-9_223_372_036_854_775_i64, 9_223_372_036_854_775_i64);
     // `records` also stores value + 1, so the largest probe is i64::MAX - 1.
     let outside = [min - 1, max + 1, i64::MIN, i64::MAX - 1];
     let out_of_range = |error: EngineError, value: i64| {
@@ -423,26 +419,60 @@ async fn w4_timestamp_domain_rejects_before_revision_and_bounds_checkpoint() {
         .await
         .unwrap();
     let keyed = db.writer(&created.identity).unwrap();
-    let revision = keyed.progress().unwrap().ingested();
-    for value in outside {
-        let at: ArrayRef =
-            Arc::new(TimestampMicrosecondArray::from(vec![value]).with_timezone("UTC"));
-        let records = RecordBatch::try_new(
+    let key_batch = |values: &[i64]| {
+        let at: ArrayRef = Arc::new(
+            TimestampMicrosecondArray::from_iter_values(values.iter().copied())
+                .with_timezone("UTC"),
+        );
+        RecordBatch::try_new(
             Arc::new(Schema::new(vec![
                 Field::new("at", at.data_type().clone(), false),
                 Field::new("value", DataType::Utf8, true),
             ])),
-            vec![at, Arc::new(StringArray::from(vec![None::<&str>]))],
+            vec![
+                at,
+                Arc::new(StringArray::from(vec![None::<&str>; values.len()])),
+            ],
         )
+        .unwrap()
+    };
+    let receipt = keyed
+        .put(Put {
+            records: key_batch(&[min, max]),
+        })
+        .await
         .unwrap();
-        out_of_range(keyed.put(Put { records }).await.unwrap_err(), value);
-        assert_eq!(keyed.progress().unwrap().ingested(), revision);
+    assert_eq!(receipt.original.affected_rows, 2);
+    keyed.await_queryable(receipt.revision()).await.unwrap();
+    for value in outside {
+        let before = keyed.progress().unwrap();
+        out_of_range(
+            keyed
+                .put(Put {
+                    records: key_batch(&[0, value]),
+                })
+                .await
+                .unwrap_err(),
+            value,
+        );
+        assert_eq!(keyed.progress().unwrap().ingested(), before.ingested());
+    }
+    for persisted in [false, true] {
+        if persisted {
+            checkpoint(&keyed).await;
+        }
+        assert_timestamp_rows(
+            &keyed,
+            "SELECT at,to_char(at,'%Y') FROM timestamp_key ORDER BY at",
+            &[(min, "1677"), (max, "2262")],
+        )
+        .await;
     }
 
     let table = nested_table(&db, "timestamp_domain").await;
     let revision = table.progress().unwrap().ingested();
     for value in outside {
-        let records = records(&[(1, value)], Form::Canonical);
+        let records = records(&[(99, 0), (100, value)], Form::Canonical);
         out_of_range(table.put(Put { records }).await.unwrap_err(), value);
         assert_eq!(table.progress().unwrap().ingested(), revision);
     }
@@ -454,9 +484,43 @@ async fn w4_timestamp_domain_rejects_before_revision_and_bounds_checkpoint() {
         .await
         .unwrap();
     table.await_queryable(accepted.revision()).await.unwrap();
-    checkpoint(&table).await;
+    for persisted in [false, true] {
+        if persisted {
+            checkpoint(&table).await;
+        }
+        assert_timestamp_rows(
+            &table,
+            "SELECT value.at,to_char(value.at,'%Y') FROM timestamp_domain ORDER BY id",
+            &[(min, "1677"), (-1, "1969"), (0, "1970"), (max, "2262")],
+        )
+        .await;
+    }
     assert_eq!(stored_rows(&db, &table).await, BTreeMap::from(rows));
     db.close().await.unwrap();
+}
+
+async fn assert_timestamp_rows(table: &WriteTable, sql: &str, expected: &[(i64, &str)]) {
+    let mut cursor = table.query(indexed(sql)).await.unwrap();
+    let mut rows = Vec::new();
+    while let Some(batch) = cursor.next().await.unwrap() {
+        let at = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .unwrap();
+        assert_eq!(at.timezone(), Some("UTC"));
+        for i in 0..batch.num_rows() {
+            let year = arrow_cast::display::array_value_to_string(batch.column(1), i).unwrap();
+            rows.push((at.value(i), year));
+        }
+    }
+    assert_eq!(
+        rows,
+        expected
+            .iter()
+            .map(|(v, s)| (*v, s.to_string()))
+            .collect::<Vec<_>>()
+    );
 }
 
 async fn stored_rows(db: &Database<Memory>, table: &WriteTable) -> BTreeMap<i64, i64> {

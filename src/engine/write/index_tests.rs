@@ -51,8 +51,14 @@ impl WriteTable {
     }
 }
 
+pub(super) struct WorkspaceBarrier {
+    pub captured: tokio::sync::oneshot::Sender<()>,
+    pub release: tokio::sync::oneshot::Receiver<()>,
+}
+
 #[derive(Default)]
 pub(super) struct Hooks {
+    pub(super) before_workspace: Mutex<Option<WorkspaceBarrier>>,
     pub fail: AtomicBool,
     pub error: Mutex<Option<EngineError>>,
     state: Mutex<(bool, usize)>,

@@ -1,4 +1,5 @@
 //! Schema binding and versioned logical hashing; no old-row lookup or PK reduction.
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -50,6 +51,14 @@ pub(super) fn retained_input_bytes(batches: &[RecordBatch]) -> u64 {
             },
         )
     })
+}
+
+/// A payload-free effect indexes only encoded primary keys and tombstones.
+pub(super) fn delete_index_cost(mutations: &[Mutation], retained: u64) -> (u64, u64) {
+    let key_bytes = mutations.iter().fold(0_u64, |bytes, m| {
+        bytes.saturating_add(m.primary_key.len() as u64)
+    });
+    crate::common::config::index_revision_cost(mutations.len() as u64, key_bytes, 0, 0, 0, retained)
 }
 
 pub(super) fn index_cost(
@@ -162,10 +171,70 @@ fn decoded_key_type(
     }
 }
 
+/// Top-level input columns in declaration order. Binding reads only the schema.
+pub(super) struct Columns(Vec<(usize, usize)>);
+
+impl Columns {
+    pub(super) fn bind(
+        def: &TableDef,
+        schema: &Schema,
+        kind: Option<super::mutation::Kind>,
+    ) -> Result<Self, EngineError> {
+        use super::mutation::Kind;
+        let count = schema.fields().len();
+        if count > def.fields().len() || (kind.is_none() && count != def.fields().len()) {
+            return Err(invalid("column count"));
+        }
+        let primary = kind.map(|_| def.key(def.primary_key()).expect("validated primary key"));
+        let mut columns = Vec::with_capacity(count);
+        let mut has_patch = false;
+        for (declared, field) in def.fields().iter().enumerate() {
+            let locator = primary.is_some_and(|key| key.fields.iter().any(|p| p.0[0] == field.id));
+            let index = if schema
+                .fields()
+                .get(declared)
+                .is_some_and(|f| f.name() == &field.name)
+            {
+                Some(declared)
+            } else {
+                schema.index_of(&field.name).ok()
+            };
+            if let Some(index) = index {
+                if kind == Some(Kind::Delete) && !locator {
+                    return Err(invalid("Delete expects only primary key columns"));
+                }
+                has_patch |= !locator;
+                columns.push((declared, index));
+            } else if kind.is_none() || locator {
+                return Err(invalid("missing required column"));
+            }
+        }
+        if columns.len() != count {
+            return Err(invalid("unknown or duplicate column"));
+        }
+        if kind == Some(Kind::Update) && !has_patch {
+            return Err(invalid("Update needs a non-key column"));
+        }
+        Ok(Self(columns))
+    }
+}
+
+#[cfg(test)]
 pub(super) fn prepare(
     def: &TableDef,
     batch: RecordBatch,
     limits: &DynamicLimits,
+) -> Result<(RecordBatch, Vec<Mutation>, [u8; 32]), EngineError> {
+    let columns = Columns::bind(def, batch.schema_ref(), None)?;
+    prepare_bound(def, batch, limits, columns, &LogicalType::TIMESTAMP_MICROS)
+}
+
+pub(super) fn prepare_bound(
+    def: &TableDef,
+    batch: RecordBatch,
+    limits: &DynamicLimits,
+    columns: Columns,
+    timestamps: &RangeInclusive<i64>,
 ) -> Result<(RecordBatch, Vec<Mutation>, [u8; 32]), EngineError> {
     if batch.num_rows() == 0
         || batch.num_rows() > limits.max_rows
@@ -180,21 +249,9 @@ pub(super) fn prepare(
     // not define request identity. Preserve row order when decoding key dictionaries.
     let mut fields = Vec::with_capacity(def.fields().len());
     let mut arrays = Vec::with_capacity(def.fields().len());
-    if batch.num_columns() != def.fields().len() {
-        return Err(invalid("column count"));
-    }
-    for field in def.fields() {
-        let matches: Vec<_> = batch
-            .schema_ref()
-            .fields()
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| f.name() == &field.name)
-            .collect();
-        if matches.len() != 1 {
-            return Err(invalid("missing or duplicate column"));
-        }
-        let (i, physical) = matches[0];
+    for (declared, i) in columns.0 {
+        let field = &def.fields()[declared];
+        let physical = &batch.schema_ref().fields()[i];
         if physical
             .metadata()
             .get("kivodb.field_id")
@@ -242,7 +299,7 @@ pub(super) fn prepare(
         .collect();
     let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), batch.columns().to_vec())
         .map_err(invalid)?;
-    let (mutations, digest) = effects(def, &batch)?;
+    let (mutations, digest) = effects(def, &batch, timestamps)?;
     Ok((batch, mutations, digest))
 }
 
@@ -272,10 +329,14 @@ pub(super) fn recovered_effects(
                 .map_err(invalid)?;
         }
     }
-    effects(def, batch)
+    effects(def, batch, &LogicalType::STORED_TIMESTAMP_MICROS)
 }
 
-fn effects(def: &TableDef, batch: &RecordBatch) -> Result<(Vec<Mutation>, [u8; 32]), EngineError> {
+fn effects(
+    def: &TableDef,
+    batch: &RecordBatch,
+    timestamps: &RangeInclusive<i64>,
+) -> Result<(Vec<Mutation>, [u8; 32]), EngineError> {
     let mut hash = Sha256::new();
     hash.update(b"kivodb.logical-put/1");
     hash.update(def.fingerprint());
@@ -294,7 +355,7 @@ fn effects(def: &TableDef, batch: &RecordBatch) -> Result<(Vec<Mutation>, [u8; 3
         .collect::<Result<Vec<_>, _>>()?;
     for row in 0..batch.num_rows() {
         for node in &nodes {
-            node.hash(row, &mut hash)?;
+            node.hash(row, &mut hash, timestamps)?;
         }
     }
     let codec = KeyCodec::new(def.limits());
@@ -449,7 +510,12 @@ fn bytes(hash: &mut Sha256, value: &[u8]) {
     hash.update(value);
 }
 impl Node<'_> {
-    fn hash(&self, row: usize, hash: &mut Sha256) -> Result<(), EngineError> {
+    fn hash(
+        &self,
+        row: usize,
+        hash: &mut Sha256,
+        timestamps: &RangeInclusive<i64>,
+    ) -> Result<(), EngineError> {
         if self.array.is_null(row) {
             if !self.nullable {
                 return Err(invalid("NULL in nonnullable field"));
@@ -459,20 +525,20 @@ impl Node<'_> {
         }
         // Dictionary wrappers are not part of logical identity.
         if let Kind::Dictionary(keys, value) = &self.kind {
-            return value.hash(keys[row], hash);
+            return value.hash(keys[row], hash, timestamps);
         }
         hash.update([1]);
         match &self.kind {
             Kind::Struct(children) => {
                 for n in children {
-                    n.hash(row, hash)?;
+                    n.hash(row, hash, timestamps)?;
                 }
             }
             Kind::List(child) => {
                 let offsets = self.array.as_list::<i32>().value_offsets();
                 hash.update(((offsets[row + 1] - offsets[row]) as u64).to_le_bytes());
                 for i in offsets[row]..offsets[row + 1] {
-                    child.hash(i as usize, hash)?;
+                    child.hash(i as usize, hash, timestamps)?;
                 }
             }
             Kind::Dynamic => {
@@ -514,7 +580,7 @@ impl Node<'_> {
                             .array
                             .as_primitive::<TimestampMicrosecondType>()
                             .value(row);
-                        if !LogicalType::TIMESTAMP_MICROS.contains(&v) {
+                        if !timestamps.contains(&v) {
                             return Err(invalid("timestamp out of range"));
                         }
                         hash.update(v.to_le_bytes());
@@ -646,6 +712,7 @@ pub(super) fn partial(
     batch: &RecordBatch,
     limits: &DynamicLimits,
     kind: super::mutation::Kind,
+    bindings: Columns,
 ) -> Result<(RecordBatch, Vec<crate::index::EncodedKey>, [u8; 32]), EngineError> {
     if batch.num_rows() == 0
         || batch.num_rows() > limits.max_rows
@@ -653,14 +720,6 @@ pub(super) fn partial(
     {
         return Err(invalid("empty or oversized mutation input"));
     }
-    let primary = &definition
-        .key(definition.primary_key())
-        .ok_or_else(|| invalid("missing primary key definition"))?
-        .fields;
-    let primary_roots = primary
-        .iter()
-        .map(|path| path.0[0])
-        .collect::<std::collections::BTreeSet<_>>();
     let mut fields = Vec::new();
     let mut columns = Vec::new();
     let mut hash = Sha256::new();
@@ -673,10 +732,11 @@ pub(super) fn partial(
     bytes(&mut hash, definition.identity().history_epoch.as_bytes());
     hash.update(definition.schema_version().to_le_bytes());
     hash.update((batch.num_rows() as u64).to_le_bytes());
-    for field in definition.fields() {
-        let Ok(index) = batch.schema_ref().index_of(&field.name) else {
-            continue;
-        };
+    let primary = definition
+        .key(definition.primary_key())
+        .expect("validated primary key");
+    for (declared, index) in bindings.0 {
+        let field = &definition.fields()[declared];
         let source = batch.schema_ref().field(index);
         let array = batch.column(index);
         array.to_data().validate_full().map_err(invalid)?;
@@ -702,9 +762,15 @@ pub(super) fn partial(
             &array,
             &field.name,
         )?;
+        // A primary key identifies an existing row. A patch introduces new values.
+        let timestamps = if primary.fields.iter().any(|path| path.0[0] == field.id) {
+            &LogicalType::STORED_TIMESTAMP_MICROS
+        } else {
+            &LogicalType::TIMESTAMP_MICROS
+        };
         hash.update(field.id.to_le_bytes());
         for row in 0..array.len() {
-            node.hash(row, &mut hash)?;
+            node.hash(row, &mut hash, timestamps)?;
         }
         let target = relation::arrow_field(field);
         let array = if array.data_type() != target.data_type() {
@@ -715,22 +781,10 @@ pub(super) fn partial(
         columns.push(array);
         fields.push(target);
     }
-    if columns.len() != batch.num_columns() {
-        return Err(invalid("unknown or duplicate mutation column"));
-    }
     let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).map_err(invalid)?;
     let codec = KeyCodec::new(definition.limits());
     let keys = codec
         .partial_primary(definition, &batch)
         .map_err(key_error)?;
-    match kind {
-        super::mutation::Kind::Delete if primary_roots.len() != batch.num_columns() => {
-            return Err(invalid("Delete expects only primary key columns"));
-        }
-        super::mutation::Kind::Update if primary_roots.len() == batch.num_columns() => {
-            return Err(invalid("Update needs a non-key column"));
-        }
-        _ => {}
-    }
     Ok((batch, keys, hash.finalize().into()))
 }

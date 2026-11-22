@@ -9,6 +9,8 @@
 //! rejects both before the query runs.
 use std::sync::Arc;
 
+use arrow_array::cast::AsArray;
+use arrow_array::types::Decimal128Type;
 use arrow_array::{Array, ArrayRef, BinaryArray, StructArray};
 use arrow_cast::{self, CastOptions};
 use arrow_schema::{DataType, Field, FieldRef, TimeUnit};
@@ -286,7 +288,33 @@ pub(super) fn parse_path(path: &str) -> DataFusionResult<VariantPath<'_>> {
 
 /// The SQL target types of a typed extraction.
 pub(super) fn target_type(name: &str) -> DataFusionResult<DataType> {
-    Ok(match name.to_ascii_uppercase().as_str() {
+    let name = name.trim().to_ascii_uppercase();
+    let (base, args) = name.split_once('(').unwrap_or((&name, ""));
+    if base.trim_end() == "DECIMAL" {
+        let bad = || {
+            invalid(
+                "DECIMAL requires (precision, scale) with precision 1..38 and scale 0..precision",
+            )
+        };
+        let (precision, scale) = args
+            .strip_suffix(')')
+            .and_then(|args| args.split_once(','))
+            .ok_or_else(bad)?;
+        let number = |text: &str| {
+            let text = text.trim();
+            if !text.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(bad());
+            }
+            text.parse::<u8>().map_err(|_| bad())
+        };
+        let precision = number(precision)?;
+        let scale = number(scale)?;
+        if !(1..=38).contains(&precision) || scale > precision {
+            return Err(bad());
+        }
+        return Ok(DataType::Decimal128(precision, scale as i8));
+    }
+    Ok(match name.as_str() {
         "BOOLEAN" => DataType::Boolean,
         "INT" | "INTEGER" => DataType::Int32,
         "BIGINT" => DataType::Int64,
@@ -397,6 +425,20 @@ impl ScalarUDFImpl for VariantFunction {
                 .map_err(|error| invalid(format!("Dynamic cast: {error}")))?;
             if target.is_none() {
                 canonical(&output)?
+            } else if let DataType::Decimal128(p, s) = output.data_type() {
+                // String and float conversion in the Variant kernel checks the native
+                // integer range. Enforce the narrower SQL precision on the result.
+                let values = output.as_primitive::<Decimal128Type>();
+                match values.validate_decimal_precision(*p) {
+                    Ok(()) => output,
+                    Err(_) if self.function == Function::TryGet => Arc::new(
+                        values
+                            .null_if_overflow_precision(*p)
+                            .with_precision_and_scale(*p, *s)
+                            .map_err(component)?,
+                    ),
+                    Err(error) => return Err(invalid(format!("Dynamic cast: {error}"))),
+                }
             } else {
                 output
             }
@@ -484,6 +526,74 @@ mod tests {
 
     use super::super::error;
     use super::*;
+
+    #[test]
+    fn dynamic_decimal_target_specification() {
+        for (text, p, s) in [
+            ("DECIMAL(1,0)", 1, 0),
+            ("decimal ( 12, 2 )", 12, 2),
+            ("Decimal(38,38)", 38, 38),
+        ] {
+            assert_eq!(target_type(text).unwrap(), DataType::Decimal128(p, s));
+        }
+        for text in [
+            "DECIMAL",
+            "DECIMAL()",
+            "DECIMAL(9)",
+            "DECIMAL(0,0)",
+            "DECIMAL(39,0)",
+            "DECIMAL(2,3)",
+            "DECIMAL(3,-1)",
+            "DECIMAL(1,0,0)",
+            "DECIMAL(x,2)",
+            "DECIMAL(8,2)junk",
+            "DECIMAL(999,0)",
+        ] {
+            assert!(
+                matches!(
+                    target_type(text).map_err(error::from_datafusion),
+                    Err(EngineError::InvalidInput { .. })
+                ),
+                "{text}"
+            );
+        }
+        assert!(matches!(
+            target_type("INTERVAL").map_err(error::from_datafusion),
+            Err(EngineError::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn dynamic_decimal_scalar_argument() {
+        let json: ArrayRef = Arc::new(arrow_array::StringArray::from(vec!["7"]));
+        let value = canonical(&variant_compute::json_to_variant(&json).unwrap().into()).unwrap();
+        let output = functions()[0]
+            .invoke_with_args(ScalarFunctionArgs {
+                args: vec![
+                    ColumnarValue::Scalar(ScalarValue::try_from_array(&value, 0).unwrap()),
+                    ColumnarValue::Scalar(ScalarValue::from("$")),
+                    ColumnarValue::Scalar(ScalarValue::from("DECIMAL(4,2)")),
+                ],
+                arg_fields: vec![
+                    Arc::new(variant_field("v", true)),
+                    Arc::new(Field::new("p", DataType::Utf8, false)),
+                    Arc::new(Field::new("t", DataType::Utf8, false)),
+                ],
+                return_field: Arc::new(Field::new("v", DataType::Decimal128(4, 2), true)),
+                number_rows: 3,
+                config_options: Default::default(),
+            })
+            .unwrap()
+            .to_array(3)
+            .unwrap();
+        assert_eq!(output.len(), 3);
+        for i in 0..3 {
+            assert_eq!(
+                ScalarValue::try_from_array(&output, i).unwrap(),
+                ScalarValue::Decimal128(Some(700), 4, 2)
+            );
+        }
+    }
 
     #[test]
     fn paths_select_one_value() {

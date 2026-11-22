@@ -2,12 +2,12 @@
 use std::collections::BTreeMap;
 use std::io::{Error, Write};
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::{io, mem};
 
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use crate::checkpoint::analytics::data::LocalData;
@@ -25,6 +25,7 @@ use crate::index::base::{DeletionSource, DirectorySnapshot};
 use crate::object_store::{ObjectBytes, ObjectIdentity, ObjectKey, ObjectVersion};
 use crate::protection::Output;
 use crate::protection::provenance::Construction;
+use crate::resources::encoding::EncodingRound;
 use crate::resources::{Lease, WorkLimit};
 use crate::storage::analytics::file_write::{
     self, ArtifactBytes, DataObjects, EncodedFile, FileWriter,
@@ -129,6 +130,7 @@ pub(crate) trait Backend: Send + Sync {
         input: Input,
         directory: Directory,
         config: CheckpointConfig,
+        deadline: Instant,
     ) -> BoxFuture<'_, Result<Bundle, Failure>>;
 }
 /// Missing composition dependencies fail explicitly; there is no legacy fallback.
@@ -145,7 +147,7 @@ impl Backend for UnavailableBackend {
         config: CheckpointConfig,
         _: Option<Readers>,
     ) -> BoxFuture<'_, Result<Bundle, Failure>> {
-        self.build(input, directory, config)
+        self.build(input, directory, config, Instant::now())
     }
 
     fn build(
@@ -153,6 +155,7 @@ impl Backend for UnavailableBackend {
         _: Input,
         _: Directory,
         _: CheckpointConfig,
+        _: Instant,
     ) -> BoxFuture<'_, Result<Bundle, Failure>> {
         Box::pin(async {
             Err(Failure {
@@ -236,12 +239,38 @@ struct Ready<S: DataObjects> {
     scheduler: Arc<Scheduler>,
     table: Weak<Table>,
     deletions: Arc<dyn DeletionSource>,
-    state: Mutex<FreezeState>,
+    round: Arc<EncodingRound>,
+    state: Mutex<Option<FreezeState>>,
 }
+struct CheckedOut<'a> {
+    slot: &'a Mutex<Option<FreezeState>>,
+    state: Option<FreezeState>,
+}
+
+impl Drop for CheckedOut<'_> {
+    fn drop(&mut self) {
+        *self.slot.lock().expect("exclusive freeze state") = self.state.take();
+    }
+}
+
 impl<S: DataObjects + 'static> Ready<S> {
+    fn checkout(&self) -> Result<CheckedOut<'_>, EngineError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| corrupt("freeze state poisoned"))?
+            .take()
+            .ok_or_else(|| corrupt("proposal already in use"))?;
+        Ok(CheckedOut {
+            slot: &self.state,
+            state: Some(state),
+        })
+    }
+
     async fn upload_build(&self, writer: &Arc<FileWriter<S>>) -> Result<(), EngineError> {
         let deadline = Instant::now() + self.config.retry_round_timeout;
-        let mut state = self.state.lock().await;
+        let mut checkout = self.checkout()?;
+        let state = checkout.state.as_mut().expect("checked out freeze state");
         let mut jobs = Vec::new();
         for file in &state.data.files {
             jobs.push((
@@ -410,11 +439,14 @@ impl<S: DataObjects + 'static> Proposal for Ready<S> {
         deadline: Instant,
     ) -> BoxFuture<'_, Result<Frozen, EngineError>> {
         Box::pin(async move {
-            let mut state = self.state.lock().await;
+            let mut checkout = self.checkout()?;
+            let state = checkout.state.as_mut().expect("checked out freeze state");
             if let Some(frozen) = &state.frozen {
                 return Ok(frozen.clone());
             }
-            state.deadline = Some(state.deadline.map_or(deadline, |old| old.min(deadline)));
+            let deadline = state.deadline.map_or(deadline, |old| old.min(deadline));
+            self.round.publishing(deadline)?;
+            state.deadline = Some(deadline);
             if let Some(mapping) = &self.mapping
                 && state.page_work.is_none()
             {
@@ -433,7 +465,7 @@ impl<S: DataObjects + 'static> Proposal for Ready<S> {
                 self.writer.limit_upload_work(uploads.clone())?;
                 state.upload_work = Some(uploads);
             }
-            let frozen = self.freeze_inner(&mut state, head).await?;
+            let frozen = self.freeze_inner(state, head).await?;
             state.frozen = Some(frozen.clone());
             Ok(frozen)
         })

@@ -16,7 +16,8 @@ pub struct FileWriteConfig {
     pub footer_bytes: u64,
     pub temporary_bytes: u64,
     pub upload_bytes: u64,
-    /// Maximum concurrent encoding jobs and retained writer registries per history.
+    /// Maximum concurrent encoding jobs per instance. Also limits the number
+    /// of on-demand writer and tree registries retained by each history.
     pub jobs: usize,
     pub max_files: usize,
     pub retry_attempts: usize,

@@ -116,6 +116,20 @@ pub(super) async fn start_analytics(
         },
         e => e,
     })?;
+    {
+        let state = table
+            .checkpoint
+            .lock()
+            .map_err(|_| checkpoint::corrupt("publication state poisoned"))?;
+        if state.phase() != CheckpointPhase::Upload
+            || !state.bundle().is_some_and(|bundle| {
+                Arc::ptr_eq(&bundle.proposal, &proposal)
+                    && bundle.report.publication.as_deref() == Some(&id)
+            })
+        {
+            return Err(checkpoint::corrupt("freeze lost publication ownership"));
+        }
+    }
     if frozen.snapshot.generation != head.current.generation + 1
         || frozen.snapshot.identity != head.current.history
         || frozen.snapshot.checkpoint
@@ -158,6 +172,25 @@ pub(super) async fn start_analytics(
     frozen.snapshot.validate(&table.definition)?;
     let pin = frozen.construction.adopt(manifest.clone())?;
     frozen.snapshot.lease = Some(Retained::new((frozen.snapshot.lease.take(), pin.clone())));
+    // The index turn must be able to finish while this publication waits for idle.
+    let workspace = Arc::new(
+        tokio::time::timeout_at(
+            deadline,
+            table
+                .service
+                .handoff_workspace
+                .borrow(table.service.config.write.index_workspace_bytes),
+        )
+        .await
+        .map_err(|_| EngineError::MaintenanceDeadline {
+            phase: "analytics prepare",
+        })??,
+    );
+    if tokio::time::Instant::now() >= deadline {
+        return Err(EngineError::MaintenanceDeadline {
+            phase: "analytics prepare",
+        });
+    }
     // The fixed reservation covers every admitted survivor, including work
     // accepted while artifact upload ran. Configuration proves R <= this cap.
     let handoff = table.service.resources.reserve(
@@ -169,18 +202,6 @@ pub(super) async fn start_analytics(
         )],
         "before analytics Q pause",
     )?;
-    let workspace = Arc::new(
-        table
-            .service
-            .q_workspace
-            .borrow(table.service.config.write.index_workspace_bytes)
-            .await?,
-    );
-    if tokio::time::Instant::now() >= deadline {
-        return Err(EngineError::MaintenanceDeadline {
-            phase: "analytics prepare",
-        });
-    }
     let pause = common::identity::fresh_id();
     let (previous, old) = {
         let mut publication = table.publication.lock().unwrap_or_else(|e| e.into_inner());

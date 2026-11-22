@@ -52,7 +52,7 @@ thiserror = "2"
 tokio = { version = "=1.53.2", default-features = false, features = ["rt-multi-thread", "sync", "time", "net", "macros"] }
 url = "2"
 vortex = { version = "=0.90.0", default-features = false, features = ["files", "parquet-variant", "tokio"] }
-datafusion = { version = "=55.2.0", default-features = false, features = ["sql"] }
+datafusion = { version = "=55.2.0", default-features = false, features = ["sql", "unicode_expressions", "datetime_expressions", "nested_expressions", "crypto_expressions"] }
 vortex-datafusion = { version = "=0.90.0", default-features = false }
 
 [build-dependencies]

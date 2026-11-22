@@ -1,5 +1,7 @@
 //! One reservation ledger for service and history resource dimensions.
 //! A lease releases capacity only when its last actual owner releases it.
+pub(crate) mod encoding;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -76,21 +78,41 @@ impl Claim {
 }
 #[derive(Default, Debug)]
 pub(crate) struct Ledger {
-    state: Mutex<HashMap<Key, u64>>,
+    state: Mutex<State>,
+    encoding_wait_limit: usize,
+}
+
+#[derive(Default, Debug)]
+struct State {
+    charges: HashMap<Key, u64>,
+    encoding: encoding::Queue,
 }
 /// A counter transaction. Callers can inspect usage and reserve atomically,
 /// but cannot insert, remove, or change counters directly.
 #[must_use]
 pub(crate) struct Transaction<'a> {
     ledger: &'a Ledger,
-    state: MutexGuard<'a, HashMap<Key, u64>>,
+    state: MutexGuard<'a, State>,
 }
 impl Transaction<'_> {
+    pub fn available(&self, claim: &Claim) -> u64 {
+        claim
+            .limit
+            .saturating_sub(self.get(&claim.key).copied().unwrap_or(0))
+    }
+
     pub fn get(&self, key: &Key) -> Option<&u64> {
-        self.state.get(key)
+        self.state.charges.get(key)
     }
 }
 impl Ledger {
+    pub(crate) fn with_encoding_wait_limit(limit: usize) -> Self {
+        Self {
+            encoding_wait_limit: limit,
+            ..Self::default()
+        }
+    }
+
     /// Acquire before a history gate. The guard only checks or moves counters.
     pub fn lock(&self) -> Transaction<'_> {
         Transaction {
@@ -109,7 +131,6 @@ impl Ledger {
             std::ptr::eq(self.as_ref(), transaction.ledger),
             "reservation ledger mismatch"
         );
-        let state = &mut transaction.state;
         // Validate the whole vector before modifying any counter. Callers use
         // one claim per key so a dimension is never sold twice in one vector.
         for (index, claim) in claims.iter().enumerate() {
@@ -118,14 +139,14 @@ impl Ledger {
                     reason: "duplicate reservation dimension".into(),
                 });
             }
-            let used = state.get(&claim.key).copied().unwrap_or(0);
-            if claim.amount > claim.limit.saturating_sub(used) {
+            let available = transaction.available(claim);
+            if claim.amount > available {
                 return Err(EngineError::ReservationRejected(Arc::new(
                     ResourceRejection {
                         dimension: claim.key.dimension,
                         history: claim.key.history.clone(),
                         required: claim.amount,
-                        available: claim.limit.saturating_sub(used),
+                        available,
                         limit: claim.limit,
                         phase,
                     },
@@ -133,7 +154,11 @@ impl Ledger {
             }
         }
         for claim in &claims {
-            *state.entry(claim.key.clone()).or_default() += claim.amount;
+            *transaction
+                .state
+                .charges
+                .entry(claim.key.clone())
+                .or_default() += claim.amount;
         }
         Ok(Lease {
             ledger: self.clone(),
@@ -259,7 +284,7 @@ impl Lease {
         phase: &'static str,
     ) -> Result<(), EngineError> {
         let mut transaction = self.ledger.lock();
-        let state = &mut transaction.state;
+        let state = &mut transaction.state.charges;
         for claim in self.claims.iter().filter(|c| c.key.dimension == dimension) {
             let used = state.get(&claim.key).copied().unwrap_or(0);
             let available = claim.limit.saturating_sub(used - claim.amount);
@@ -291,7 +316,7 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut transaction = self.ledger.lock();
-        let state = &mut transaction.state;
+        let state = &mut transaction.state.charges;
         for claim in &self.claims {
             if claim.amount == 0 {
                 continue;
@@ -301,6 +326,13 @@ impl Drop for Lease {
             if *used == 0 {
                 state.remove(&claim.key);
             }
+        }
+        if self
+            .claims
+            .iter()
+            .any(|claim| claim.key.dimension == encoding::JOBS && claim.amount > 0)
+        {
+            transaction.state.encoding.wake_front();
         }
     }
 }
@@ -321,6 +353,11 @@ pub(crate) struct Loan {
     pool: Arc<ReservedPool>,
 }
 impl ReservedPool {
+    #[cfg(test)]
+    pub(crate) fn waiting_borrows(&self) -> usize {
+        self.changed.receiver_count()
+    }
+
     pub(crate) fn available_bytes(&self) -> Result<u64, EngineError> {
         self.lease
             .lock()

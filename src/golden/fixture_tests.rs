@@ -16,6 +16,100 @@ fn readings() -> Result<SessionContext> {
     oracle::context(Table::Readings, schema, &state.at(3))
 }
 
+async fn check_residual_path(id: &str, expected: &[&[Option<&str>]]) -> Result<()> {
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use super::{checkpoint, config, create, stages};
+    use crate::api::{QueryableTracker, Visibility};
+    use crate::database::Database;
+    use crate::write::publication_tests::Memory;
+
+    let input = stages::telemetry(&[
+        (
+            "t",
+            "d",
+            1,
+            "s",
+            Some(json!({"hot":1, "tags":["x"], "a":{"b":{"c":{"d":{"e":7}}}}})),
+        ),
+        (
+            "t",
+            "d",
+            2,
+            "s",
+            Some(json!({"hot":2, "tags":["x"], "a":{"b":{"c":{"d":{"e":-3}}}}})),
+        ),
+        ("t", "d", 3, "s", Some(json!({"hot":3, "tags":[]}))),
+        ("t", "d", 4, "s", None),
+    ]);
+    let mut request = queries::cases(Table::Telemetry)
+        .into_iter()
+        .find(|case| case.id == id)
+        .expect("telemetry path query")
+        .req;
+    for profile in ["base", "shredded"] {
+        let dir = tempfile::tempdir()?;
+        let db = Database::initialize(
+            Arc::new(Memory::default()),
+            config(&dir, profile),
+            "db".into(),
+        )
+        .await?;
+        let table = create(&db, Table::Telemetry).await?;
+        let receipt = input.submit(&table)?.wait().await?;
+        table.await_queryable(receipt.revision()).await?;
+        let mut model = model::Model::default();
+        model.apply(Table::Telemetry, receipt.original.revision, &input);
+        let ctx = oracle::context(
+            Table::Telemetry,
+            oracle::schema(&table, Table::Telemetry).await?,
+            &model.at(receipt.original.revision),
+        )?;
+        let reference = oracle::expected(&ctx, &request).await?;
+        let rows: Vec<Vec<_>> = reference
+            .rows
+            .iter()
+            .map(|r| r.iter().map(Option::as_deref).collect())
+            .collect();
+        assert_eq!(rows, expected, "{id} reference");
+        for published in [false, true] {
+            if published {
+                checkpoint(&table).await?;
+            }
+            for visibility in [Visibility::RealTime, Visibility::Indexed] {
+                request.visibility = visibility;
+                let (actual, error) = oracle::actual(&table, request.clone()).await;
+                assert!(
+                    error.is_none(),
+                    "{profile} {id} {visibility:?} checkpoint={published}: {error:?}"
+                );
+                assert_eq!(actual, reference);
+            }
+        }
+        db.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn residual_path_array_group_after_checkpoint() -> Result<()> {
+    check_residual_path(
+        "Q19",
+        &[
+            &[Some("t"), None, Some("2")],
+            &[Some("t"), Some("x"), Some("2")],
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn residual_path_nested_sum_after_checkpoint() -> Result<()> {
+    check_residual_path("Q20", &[&[Some("7")]]).await
+}
+
 fn reading_query(id: &str, expression: &str) -> QueryRequest {
     queries::cases(Table::Readings)
         .into_iter()

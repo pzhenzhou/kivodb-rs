@@ -115,6 +115,7 @@ pub(super) async fn prepare(
     accepted: Arc<Accepted>,
     kind: Kind,
     records: RecordBatch,
+    columns: input::Columns,
 ) -> Result<worker::Prepared, EngineError> {
     let table = &accepted.table;
     let config = &table.service.config;
@@ -126,7 +127,8 @@ pub(super) async fn prepare(
         .acquire_owned()
         .await
         .map_err(|_| failed())?;
-    let (patch, keys, digest) = input::partial(&table.definition, &records, &config.dynamic, kind)?;
+    let (patch, keys, digest) =
+        input::partial(&table.definition, &records, &config.dynamic, kind, columns)?;
     let distinct = keys.iter().cloned().collect::<BTreeSet<_>>();
     drop(permit);
     let handle = WriteTable {
@@ -232,7 +234,16 @@ pub(super) async fn prepare(
                     max_input_bytes: usize::try_from(required).unwrap_or(usize::MAX),
                     ..config.dynamic.clone()
                 };
-                let (batch, mutations, effect) = input::prepare(&table.definition, batch, &limits)?;
+                // The partial request checked new values. Untouched fields can
+                // still carry timestamps committed under the original domain.
+                let columns = input::Columns::bind(&table.definition, batch.schema_ref(), None)?;
+                let (batch, mutations, effect) = input::prepare_bound(
+                    &table.definition,
+                    batch,
+                    &limits,
+                    columns,
+                    &crate::common::schema::LogicalType::STORED_TIMESTAMP_MICROS,
+                )?;
                 if let Some(format) = &table.history_format {
                     crate::checkpoint::analytics::data::admit_rows(
                         &table.definition,
@@ -248,7 +259,6 @@ pub(super) async fn prepare(
             }
         }
     };
-    let original_rows = mutations.len() as u64;
     let key_bytes = mutations
         .iter()
         .map(|m| m.primary_key.capacity() as u64 + 128)
@@ -262,14 +272,7 @@ pub(super) async fn prepare(
         Some(batch) => {
             input::index_cost(&table.definition, batch, config.write.index_retained_bytes)?
         }
-        None => crate::common::config::index_revision_cost(
-            original_rows,
-            key_bytes,
-            0,
-            0,
-            0,
-            config.write.index_retained_bytes,
-        ),
+        None => input::delete_index_cost(&mutations, config.write.index_retained_bytes),
     };
     let workspace = scratch.saturating_add(raw);
     if workspace > config.write.index_workspace_bytes {

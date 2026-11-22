@@ -546,3 +546,6 @@ pub(super) fn spill() -> Vec<Case> {
     }
     v
 }
+
+#[cfg(test)]
+mod readings_sql_tests;

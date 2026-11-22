@@ -72,6 +72,12 @@ mod publication_range_tests;
 pub(crate) mod publication_tests;
 
 #[cfg(test)]
+pub(crate) mod encoding_contention_tests;
+#[cfg(test)]
+mod handoff_tests;
+#[cfg(test)]
+mod maintenance_competition_tests;
+#[cfg(test)]
 mod maintenance_tests;
 
 #[cfg(test)]

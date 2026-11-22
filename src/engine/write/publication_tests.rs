@@ -293,6 +293,26 @@ pub(super) async fn bind(table: &WriteTable, c: &KivoConfig) -> Arc<Memory> {
         .unwrap();
     memory
 }
+pub(super) async fn create_table(db: &crate::database::Database<Memory>, name: &str) -> WriteTable {
+    let spec = serde_json::from_value(serde_json::json!({
+        "name": name, "columns": {"id":{"type":"int64"}}, "keys":{"pk":["id"]},
+        "primary_key":"pk", "value":{"nullable":true}
+    }))
+    .unwrap();
+    let receipt = db
+        .catalog()
+        .create_table(
+            spec,
+            crate::catalog::CreateOptions {
+                operation_id: format!("create-{name}"),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap();
+    db.writer(&receipt.identity).unwrap()
+}
+
 pub(crate) fn configured(dir: &tempfile::TempDir) -> KivoConfig {
     let mut c = config(dir);
     c.s3.bucket = "checkpoint-test".into();

@@ -32,7 +32,7 @@ pub enum LogicalType {
     Float64,
     Utf8,
     Binary,
-    /// Signed microseconds since the Unix epoch in UTC, within
+    /// Signed microseconds since the Unix epoch in UTC. New values must fit
     /// [`LogicalType::TIMESTAMP_MICROS`].
     Timestamp,
     Decimal {
@@ -52,13 +52,11 @@ pub enum LogicalType {
 }
 
 impl LogicalType {
-    /// The domain of a `Timestamp` value in microseconds:
-    /// -9999-01-02T01:59:59Z through 9999-12-30T22:00:00.999999Z. Put rejects
-    /// values outside it. The bounds are the jiff `Timestamp` range, which the
-    /// Vortex timestamp extension enforces when it writes file statistics; a
-    /// wider domain would accept values that no checkpoint can store.
-    pub const TIMESTAMP_MICROS: RangeInclusive<i64> =
+    /// Existing histories can contain the full jiff timestamp domain supported by Vortex.
+    pub(crate) const STORED_TIMESTAMP_MICROS: RangeInclusive<i64> =
         -377_705_023_201_000_000..=253_402_207_200_999_999;
+    /// New UTC timestamps must also fit in signed nanoseconds for SQL date functions.
+    pub const TIMESTAMP_MICROS: RangeInclusive<i64> = i64::MIN / 1000..=i64::MAX / 1000;
 
     /// Whether the type has the project's ordered scalar key semantics.
     pub fn is_key_type(&self) -> bool {

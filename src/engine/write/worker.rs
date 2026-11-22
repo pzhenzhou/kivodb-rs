@@ -12,7 +12,12 @@ use crate::wal::{
 
 pub(super) enum Work {
     Put(Box<Prepared>),
-    Mutation(Arc<Accepted>, super::mutation::Kind, RecordBatch),
+    Mutation(
+        Arc<Accepted>,
+        super::mutation::Kind,
+        RecordBatch,
+        input::Columns,
+    ),
 }
 
 pub(super) struct Prepared {
@@ -26,7 +31,7 @@ pub(super) struct Prepared {
     pub(super) ready: tokio::time::Instant,
     pub(super) sample: WriteSample,
 }
-pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch) {
+pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: input::Columns) {
     accepted
         .table
         .service
@@ -60,10 +65,12 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch) {
                     ..WriteSample::default()
                 };
                 let now = Instant::now();
-                let (batch, mutations, digest) = input::prepare(
+                let (batch, mutations, digest) = input::prepare_bound(
                     &owner.table.definition,
                     batch,
                     &owner.table.service.config.dynamic,
+                    columns,
+                    &crate::common::schema::LogicalType::TIMESTAMP_MICROS,
                 )?;
                 if let Some(format) = &owner.table.history_format {
                     crate::checkpoint::analytics::data::admit_rows(
@@ -337,12 +344,12 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
             };
             match work {
                 Work::Put(p) => pending.push_back(*p),
-                Work::Mutation(accepted, kind, input) => {
+                Work::Mutation(accepted, kind, input, columns) => {
                     if table.service.failed.load(Ordering::Acquire) {
                         accepted.finish(Err(failed()));
                         continue;
                     }
-                    match super::mutation::prepare(accepted.clone(), kind, input).await {
+                    match super::mutation::prepare(accepted.clone(), kind, input, columns).await {
                         Ok(p) => {
                             isolated = true;
                             pending.push_back(p);

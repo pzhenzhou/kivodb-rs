@@ -454,13 +454,12 @@ async fn timestamp_pk_columns_use_declared_type() {
     check_types(
         serde_json::json!({"type":"timestamp_us_utc"}),
         Arc::new(
-            // 0001-01-01T00:00:00Z through 9999-12-30T22:00:00.999999Z.
             TimestampMicrosecondArray::from(vec![
-                253_402_207_200_999_999,
+                *LogicalType::TIMESTAMP_MICROS.end(),
                 1,
                 0,
                 -1,
-                -62_135_596_800_000_000,
+                *LogicalType::TIMESTAMP_MICROS.start(),
             ])
             .with_timezone("UTC"),
         ),

@@ -1086,3 +1086,6 @@ async fn correctness_dynamic_consumers_and_derived_fields() {
 
 #[path = "dynamic_binding_tests.rs"]
 mod binding;
+
+#[path = "decimal_tests.rs"]
+mod decimal_tests;

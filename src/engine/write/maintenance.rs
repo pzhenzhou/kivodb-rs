@@ -48,7 +48,15 @@ pub struct MaintenanceSample {
     pub checkpoint_retry: super::RetrySample,
     pub reclaim_retry: super::RetrySample,
 }
+#[derive(Default, PartialEq)]
+pub(super) enum SelectionTurn {
+    #[default]
+    Checkpoint,
+    AwaitingInstall,
+    Available,
+}
 pub(super) struct State {
+    pub(super) selection_turn: SelectionTurn,
     #[cfg(test)]
     pub(super) fail_reclaims: usize,
     requested: u64,
@@ -70,6 +78,7 @@ impl Default for State {
         Self {
             #[cfg(test)]
             fail_reclaims: 0,
+            selection_turn: SelectionTurn::Checkpoint,
             requested: 0,
             driving: false,
             checkpoint_retry: Retry::default(),
@@ -323,9 +332,12 @@ pub(super) fn remember(table: &Table, removed: &[Arc<RawRecord>]) {
         });
     }
 }
-pub(super) fn installed(table: &Table, _old: &super::ReadView, c: u64) {
+pub(super) fn installed(table: &Table, old: &super::ReadView, c: u64) {
     let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
 
+    if c > old.checkpoint() && m.selection_turn == SelectionTurn::AwaitingInstall {
+        m.selection_turn = SelectionTurn::Available;
+    }
     m.last_checkpoint = Instant::now();
     m.checkpoint_retry.success();
     if m.requested <= c {
@@ -608,7 +620,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
         return;
     }
     let backlog_driving = super::backlog::needs_checkpoint(table);
-    let driving = {
+    let (driving, ordinary, allow_selection) = {
         let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
         if c < q
             && (backlog_driving
@@ -617,7 +629,12 @@ pub(super) async fn turn(table: &Arc<Table>) {
         {
             m.driving = true;
         }
-        m.driving
+        let ordinary = m.requested <= c && !backlog_driving;
+        (
+            m.driving,
+            ordinary,
+            !m.driving || (ordinary && m.selection_turn == SelectionTurn::Available),
+        )
     };
     {
         let m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
@@ -640,13 +657,23 @@ pub(super) async fn turn(table: &Arc<Table>) {
         }
         return;
     }
+    let (busy, ready, has_readers) = match super::compaction::work(table).and_then(|work| {
+        let state = work.lock().map_err(|_| super::failed())?;
+        Ok((state.busy(), state.ready(), state.readers.is_some()))
+    }) {
+        Ok(status) => status,
+        Err(_) => {
+            table.service.mark_failed();
+            return;
+        }
+    };
     let compacting = {
         round.compacting
-            || (!driving
+            || ready
+            || (allow_selection
                 && c > 0
                 && super::compaction::sample(table).is_ok_and(|s| s.enabled)
-                && super::compaction::work(table)
-                    .is_ok_and(|work| work.lock().is_ok_and(|state| state.readers.is_some()))
+                && has_readers
                 && (super::compaction::needs_check(table)
                     || table
                         .maintenance
@@ -749,16 +776,16 @@ pub(super) async fn turn(table: &Arc<Table>) {
         }
         return;
     }
-    let compaction_ready = super::compaction::work(table)
-        .is_ok_and(|work| work.lock().is_ok_and(|state| state.ready()));
-    let result = if round.publishable || (round.phase == CheckpointPhase::Idle && compaction_ready)
-    {
+    let result = if round.publishable || (round.phase == CheckpointPhase::Idle && ready) {
         writer.publish_checkpoint().map(|_| ())
     } else if round.phase == CheckpointPhase::Idle {
+        if busy {
+            return;
+        }
         if compacting {
             writer.request_compaction().map(|_| ())
         } else {
-            writer.request_checkpoint().map(|_| ())
+            writer.request_build(ordinary && driving).map(|_| ())
         }
     } else {
         Ok(())

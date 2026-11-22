@@ -1,4 +1,5 @@
 //! Public write, read and recovery contracts checked against revision-indexed model states.
+mod admission_tests;
 mod continuous;
 mod crash;
 mod fixture_tests;
@@ -176,3 +177,6 @@ async fn s3() -> Result<()> {
     );
     Ok(())
 }
+
+mod static_column_tests;
+mod write_budget_tests;

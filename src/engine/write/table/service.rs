@@ -71,7 +71,9 @@ impl WriteService {
                 "handoff pool must cover retained generations, roots and one install",
             ));
         }
-        let resources = Arc::new(Ledger::default());
+        let resources = Arc::new(Ledger::with_encoding_wait_limit(
+            config.checkpoint.workers + config.compaction.workers,
+        ));
         let q_workspace = config
             .write
             .index_workspace_bytes
@@ -119,6 +121,10 @@ impl WriteService {
                 "compaction workspace",
             ),
             q_workspace: ReservedPool::new(completion.take("Q workspace"), "Q workspace"),
+            handoff_workspace: ReservedPool::new(
+                completion.take("handoff workspace"),
+                "handoff workspace",
+            ),
             checkpoint_workspace: ReservedPool::new(
                 completion.take("checkpoint workspace"),
                 "checkpoint workspace",

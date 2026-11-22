@@ -182,11 +182,14 @@ pub(in crate::write) fn request(writer: &WriteTable) -> Result<CheckpointTicket,
     let ticket = CheckpointTicket {
         completion: state.completion.subscribe(),
     };
-    table
-        .maintenance
-        .lock()
-        .map_err(|_| super::super::failed())?
-        .last_compaction = time::Instant::now();
+    {
+        let mut maintenance = table
+            .maintenance
+            .lock()
+            .map_err(|_| super::super::failed())?;
+        maintenance.last_compaction = time::Instant::now();
+        maintenance.selection_turn = crate::write::maintenance::SelectionTurn::Checkpoint;
+    }
     let table = table.clone();
     table
         .service

@@ -1,6 +1,6 @@
 //! Compile user declarations into stable, immutable business definitions.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -214,7 +214,6 @@ impl TableSpec {
             .iter()
             .map(|field| (field.name.as_str(), field.id))
             .collect();
-        let mut used = HashSet::new();
         let mut keys = Vec::with_capacity(self.keys.len());
         for (index, (key_name, columns)) in self.keys.iter().enumerate() {
             let mut paths = Vec::with_capacity(columns.len());
@@ -225,7 +224,6 @@ impl TableSpec {
                 let id = *lookup
                     .get(column.as_str())
                     .ok_or_else(|| invalid("unknown key column"))?;
-                used.insert(column.as_str());
                 paths.push(FieldPath(vec![id]));
             }
             keys.push(KeyDef {
@@ -233,13 +231,6 @@ impl TableSpec {
                 name: key_name.clone(),
                 fields: paths,
             });
-        }
-        if self
-            .columns
-            .keys()
-            .any(|column| !used.contains(column.as_str()))
-        {
-            return Err(invalid("declared column is not referenced by a key"));
         }
         let key_id = |name: &str| {
             keys.iter()
@@ -463,6 +454,12 @@ mod tests {
         ));
         let mut input = spec();
         input.columns.get_mut("id").unwrap().nullable = true;
+        assert!(matches!(
+            input.compile(identity(), &limits),
+            Err(SchemaError::InvalidInput(_))
+        ));
+        let mut input = spec();
+        input.columns.get_mut("id").unwrap().type_name = "float64".into();
         assert!(matches!(
             input.compile(identity(), &limits),
             Err(SchemaError::InvalidInput(_))

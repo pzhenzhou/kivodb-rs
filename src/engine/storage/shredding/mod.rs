@@ -1,6 +1,8 @@
 //! File-local Variant layout. User names occur only inside typed object structs.
 mod select;
 pub(crate) mod statistics;
+#[cfg(test)]
+mod tests;
 
 use std::sync::Arc;
 
@@ -33,10 +35,12 @@ fn field(name: &str, column: ArrayRef, nullable: bool) -> (Arc<Field>, ArrayRef)
 fn node(
     columns: Vec<(Arc<Field>, ArrayRef)>,
     validity: Option<NullBuffer>,
+    len: usize,
 ) -> Result<ArrayRef, Error> {
     let (fields, arrays): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
+    // A path projection can remove every typed child while retaining the object rows.
     Ok(Arc::new(
-        StructArray::try_new(fields.into(), arrays, validity).map_err(invalid)?,
+        StructArray::try_new_with_length(fields.into(), arrays, validity, len).map_err(invalid)?,
     ))
 }
 
@@ -88,7 +92,11 @@ fn pack(
         let present = BooleanArray::from_iter((0..object.len()).map(|i| Some(object.is_valid(i))));
         columns.push(field("value", binary(part(array, "value")?)?, true));
         columns.push(field("object_present", Arc::new(present), false));
-        columns.push(field("typed_value", node(children, None)?, false));
+        columns.push(field(
+            "typed_value",
+            node(children, None, object.len())?,
+            false,
+        ));
     } else {
         // Arrow also accepts SQL casts while shredding. Preserve each source
         // value whose Variant type differs, including an explicit null.
@@ -120,7 +128,7 @@ fn pack(
         ));
         columns.push(field("typed_value", typed, true));
     }
-    node(columns, None)
+    node(columns, None, array.len())
 }
 
 pub(crate) fn encode(
@@ -200,7 +208,11 @@ fn unpack(array: &StructArray, root: bool) -> Result<ArrayRef, Error> {
         for (f, child) in object.fields().iter().zip(object.columns()) {
             children.push(field(f.name(), unpack(structure(child)?, false)?, false));
         }
-        node(children, Some(NullBuffer::new(present.values().clone())))?
+        node(
+            children,
+            Some(NullBuffer::new(present.values().clone())),
+            object.len(),
+        )?
     } else {
         match typed.data_type() {
             DataType::Decimal128(9, s) => {
@@ -213,7 +225,7 @@ fn unpack(array: &StructArray, root: bool) -> Result<ArrayRef, Error> {
         }
     };
     columns.push(field("typed_value", typed, true));
-    node(columns, validity)
+    node(columns, validity, array.len())
 }
 
 pub(crate) fn decode(column: ArrayRef, target: &Field) -> Result<ArrayRef, Error> {

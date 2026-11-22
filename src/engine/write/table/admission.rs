@@ -59,6 +59,15 @@ impl WriteTable {
         if records.num_rows() == 0 || records.num_rows() > config.dynamic.max_rows {
             return Err(input::invalid("empty or oversized write batch"));
         }
+        let columns = match input::Columns::bind(&self.inner.definition, records.schema_ref(), kind)
+        {
+            Ok(columns) => columns,
+            Err(error) => {
+                // A malformed batch within the input limits still costs one rate token.
+                self.inner.service.admission.check()?;
+                return Err(error);
+            }
+        };
         let shape = input::shape(&records, retained)?;
         let key_fields = self
             .inner
@@ -72,14 +81,19 @@ impl WriteTable {
             key_fields,
             self.inner.service.config.wal.max_record_bytes,
         );
-        let fields = self
-            .inner
-            .definition
-            .keys()
-            .iter()
-            .flat_map(|k| k.fields.iter())
-            .collect::<BTreeSet<_>>();
-        let path_depth = fields.iter().map(|p| p.0.len() as u64).max().unwrap_or(1);
+        let (fields, paths, path_depth) = if kind == Some(crate::write::mutation::Kind::Delete) {
+            // A Delete has only primary-key tombstones, even when all keys match.
+            (0, 0, 0)
+        } else {
+            let definition = &self.inner.definition;
+            let fields = definition
+                .keys()
+                .iter()
+                .flat_map(|k| &k.fields)
+                .collect::<BTreeSet<_>>();
+            let depth = fields.iter().map(|p| p.0.len() as u64).max().unwrap_or(1);
+            (fields.len() as u64, definition.keys().len() as u64, depth)
+        };
         let key_bound = shape
             .expanded
             .saturating_mul(key_fields + 3)
@@ -92,27 +106,44 @@ impl WriteTable {
         let (q_state, q_work) = config::index_revision_cost(
             records.num_rows() as u64,
             key_bound,
-            fields.len() as u64,
-            self.inner.definition.keys().len() as u64,
+            fields,
+            paths,
             path_depth,
             self.inner.service.config.write.index_retained_bytes,
         );
         let q_work = q_work.saturating_add((records.num_rows() as u64).saturating_mul(64));
-        // Tighten a coarse estimate only when it would exclude the batch.
-        // The key codec binds declared key leaves without converting payloads.
-        let (q_state, q_work) = if kind.is_none()
-            && (q_work.saturating_add(bytes)
-                > self.inner.service.config.write.index_workspace_bytes
-                || q_state > self.inner.service.config.write.index_retained_bytes)
+        let mut global = Claim::global(
+            "Q retained",
+            q_state,
+            config.write.index_retained_global_bytes,
+        );
+        let mut history = Claim::history(
+            "Q retained",
+            self.identity(),
+            q_state,
+            config.write.index_retained_bytes,
+        );
+        let mut resources = self.inner.service.resources.lock();
+        // Measure Put keys only when the coarse bound would exclude the request.
+        // The final reservation checks both balances again under the ledger lock.
+        let q_work = if kind.is_none()
+            && (q_work.saturating_add(bytes) > config.write.index_workspace_bytes
+                || q_state > resources.available(&global)
+                || q_state > resources.available(&history))
         {
-            input::index_cost(
+            drop(resources);
+            let (state, work) = input::index_cost(
                 &self.inner.definition,
                 &records,
-                self.inner.service.config.write.index_retained_bytes,
+                config.write.index_retained_bytes,
             )
-            .unwrap_or((q_state, q_work))
+            .unwrap_or((q_state, q_work));
+            global.amount = state;
+            history.amount = state;
+            resources = self.inner.service.resources.lock();
+            work
         } else {
-            (q_state, q_work)
+            q_work
         };
         let q_work = q_work.saturating_add(bytes);
         if q_work > self.inner.service.config.write.index_workspace_bytes {
@@ -127,7 +158,6 @@ impl WriteTable {
                 },
             )));
         }
-        let mut resources = self.inner.service.resources.lock();
         let mut gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
         check_available(&self.inner, &gate)?;
         self.inner.service.admission.check()?;
@@ -151,17 +181,8 @@ impl WriteTable {
                     bytes,
                     self.inner.service.config.write.retained_bytes,
                 ),
-                Claim::global(
-                    "Q retained",
-                    q_state,
-                    self.inner.service.config.write.index_retained_global_bytes,
-                ),
-                Claim::history(
-                    "Q retained",
-                    self.identity(),
-                    q_state,
-                    self.inner.service.config.write.index_retained_bytes,
-                ),
+                global,
+                history,
             ],
             "submit",
         )?;
@@ -224,7 +245,7 @@ impl WriteTable {
             .insert(operation.clone(), accepted.completion.clone());
         drop(gate);
         match kind {
-            None => worker::prepare(accepted, records),
+            None => worker::prepare(accepted, records, columns),
             Some(kind) => {
                 let sender = accepted
                     .table
@@ -240,7 +261,12 @@ impl WriteTable {
                 let executor = accepted.table.service.executors.write.clone();
                 executor.spawn(async move {
                     if sender
-                        .send(worker::Work::Mutation(accepted.clone(), kind, records))
+                        .send(worker::Work::Mutation(
+                            accepted.clone(),
+                            kind,
+                            records,
+                            columns,
+                        ))
                         .await
                         .is_err()
                     {

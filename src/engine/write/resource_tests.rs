@@ -216,6 +216,12 @@ async fn q_capacity_rejects_before_accepted_and_checkpoint_releases_generation()
     }
     let last = last.unwrap();
     assert!(last.original.revision < 99);
+    let keys = batch(vec![101]).records.project(&[0]).unwrap();
+    assert!(matches!(
+        t.update(crate::api::Update { records: keys }).await,
+        Err(EngineError::InvalidInput { .. })
+    ));
+    assert_eq!(t.progress().unwrap().ingested(), last.revision());
     let old = t.read_view().unwrap();
     t.request_checkpoint().unwrap().wait().await.unwrap();
     t.publish_checkpoint().unwrap().wait().await.unwrap();

@@ -1,10 +1,9 @@
 //! Build entry points for local checkpoint and compaction proposals.
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use futures_util::future::BoxFuture;
-use tokio::sync::Mutex;
 use tokio::task;
 
 use super::{Backend, Builder, Bundle, FreezeState, Ready};
@@ -15,6 +14,7 @@ use crate::checkpoint::{LocalReady, Utilization};
 use crate::common::config::CheckpointConfig;
 use crate::common::identity::RevisionToken;
 use crate::domain::error::EngineError;
+use crate::resources::encoding::EncodingRound;
 use crate::storage::analytics::file_write::DataObjects;
 use crate::write::WriteTable;
 
@@ -27,7 +27,10 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
         readers: Option<Readers>,
     ) -> BoxFuture<'_, Result<Bundle, Failure>> {
         Box::pin(async move {
-            self.compaction_writer.reset_upload_stats();
+            let deadline = tokio::time::Instant::now() + config.retry_round_timeout;
+            let round = EncodingRound::new(deadline);
+            let writer = self.compaction_writer.for_round(round.clone());
+            writer.reset_upload_stats();
             let started = Instant::now();
             let view = input.view;
             let result = async {
@@ -38,7 +41,6 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                     inner: self.table.upgrade().ok_or(EngineError::Closed)?,
                 };
                 let settings = table.compaction_config();
-                let deadline = tokio::time::Instant::now() + config.retry_round_timeout;
                 let snapshot = view
                     .directories()
                     .ok_or_else(|| crate::checkpoint::corrupt("missing compaction base"))?
@@ -62,7 +64,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                     view.clone(),
                     &mut directory,
                     &config,
-                    self.compaction_writer.clone(),
+                    writer.clone(),
                     readers,
                 )
                 .await
@@ -106,11 +108,12 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                         evidence: Some(evidence),
                         output,
                         config,
-                        writer: self.compaction_publication_writer.clone(),
+                        writer: self.compaction_publication_writer.for_round(round.clone()),
+                        round,
                         scheduler: self.scheduler.clone(),
                         table: self.table.clone(),
                         deletions: self.deletions.clone(),
-                        state: Mutex::new(FreezeState {
+                        state: Mutex::new(Some(FreezeState {
                             exact: None,
                             data,
                             artifacts: BTreeMap::new(),
@@ -121,9 +124,9 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                             page_work: None,
                             upload_work: None,
                             deadline: None,
-                        }),
+                        })),
                     });
-                    if let Err(error) = proposal.upload_build(&self.compaction_writer).await {
+                    if let Err(error) = proposal.upload_build(&writer).await {
                         drop(proposal);
                         let cleanup_failure = directory
                             .blocking(|directory| directory.cleanup())
@@ -160,9 +163,12 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
         input: Input,
         directory: Directory,
         config: CheckpointConfig,
+        deadline: tokio::time::Instant,
     ) -> BoxFuture<'_, Result<Bundle, Failure>> {
         Box::pin(async move {
-            self.writer.reset_upload_stats();
+            let round = EncodingRound::new(deadline);
+            let writer = self.writer.for_round(round.clone());
+            writer.reset_upload_stats();
             let started = Instant::now();
             let view = input.view;
             let work_view = view.clone();
@@ -189,7 +195,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                     crate::checkpoint::analytics::data::encode(
                         view.clone(),
                         sorted,
-                        self.writer.clone(),
+                        writer.clone(),
                         config.clone(),
                     )
                     .await
@@ -234,11 +240,12 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                             evidence: None,
                             output,
                             config,
-                            writer: self.writer.clone(),
+                            writer,
+                            round,
                             scheduler: self.scheduler.clone(),
                             table: self.table.clone(),
                             deletions: self.deletions.clone(),
-                            state: Mutex::new(FreezeState {
+                            state: Mutex::new(Some(FreezeState {
                                 exact: None,
                                 data,
                                 artifacts: BTreeMap::new(),
@@ -249,7 +256,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                                 page_work: None,
                                 upload_work: None,
                                 deadline: None,
-                            }),
+                            })),
                         }),
                     })
                 }
