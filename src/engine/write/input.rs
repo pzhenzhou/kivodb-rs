@@ -61,6 +61,29 @@ pub(super) fn delete_index_cost(mutations: &[Mutation], retained: u64) -> (u64, 
     crate::common::config::index_revision_cost(mutations.len() as u64, key_bytes, 0, 0, 0, retained)
 }
 
+/// Bound even a Delete that matches every input PK. Only one encoded key
+/// needs to be live while sizing the request.
+pub(super) fn delete_input_cost(
+    definition: &TableDef,
+    batch: &RecordBatch,
+    retained: u64,
+) -> Result<(u64, u64), EngineError> {
+    let mut bytes = 0_u64;
+    KeyCodec::new(definition.limits())
+        .visit_partial_primary(definition, batch, |key| {
+            bytes = bytes.saturating_add(key.as_bytes().len() as u64);
+        })
+        .map_err(key_error)?;
+    Ok(crate::common::config::index_revision_cost(
+        batch.num_rows() as u64,
+        bytes,
+        0,
+        0,
+        0,
+        retained,
+    ))
+}
+
 pub(super) fn index_cost(
     def: &TableDef,
     batch: &RecordBatch,
@@ -68,13 +91,35 @@ pub(super) fn index_cost(
 ) -> Result<(u64, u64), EngineError> {
     let codec = KeyCodec::new(def.limits());
     let bound = codec.bind(def, batch).map_err(invalid)?;
+    bound_index_cost(def, batch.num_rows(), &bound, retained)
+}
+
+pub(super) fn update_input_cost(
+    def: &TableDef,
+    batch: &RecordBatch,
+    retained: u64,
+) -> Result<(u64, u64), EngineError> {
+    let bound = KeyCodec::new(def.limits())
+        .bind_update_sizes(def, batch)
+        .map_err(key_error)?;
+    bound_index_cost(def, batch.num_rows(), &bound, retained)
+}
+
+// A matching subsequence can only remove encoded bytes and primary-key runs.
+// If all distinct keys fit in the bounded set, every subset fits as well.
+fn bound_index_cost(
+    def: &TableDef,
+    rows: usize,
+    bound: &crate::index::BoundKeys<'_>,
+    retained: u64,
+) -> Result<(u64, u64), EngineError> {
     let mut bytes = 0_u64;
     // Each adjacent run contributes at most one final PK. This bound uses
     // one live key even when the entire batch is unique.
     let mut runs = 0;
     let mut ordered = true;
     let mut previous = None;
-    for ordinal in 0..batch.num_rows() {
+    for ordinal in 0..rows {
         let keys = bound.encode_row(ordinal as u64).map_err(invalid)?;
         bytes = bytes
             .saturating_add(keys.primary.as_bytes().len() as u64)
@@ -97,7 +142,7 @@ pub(super) fn index_cost(
         let mut seen = std::collections::HashSet::new();
         let mut remaining = 64 * 1024usize;
         let mut complete = true;
-        for row in 0..batch.num_rows() {
+        for row in 0..rows {
             let key = bound.primary_at(row).map_err(key_error)?;
             if !seen.contains(&key) {
                 let Some(next) = remaining.checked_sub(key.as_bytes().len() + 64) else {
@@ -127,7 +172,7 @@ pub(super) fn index_cost(
     );
     Ok((
         state,
-        scratch.saturating_add((batch.num_rows() as u64).saturating_mul(64)),
+        scratch.saturating_add((rows as u64).saturating_mul(64)),
     ))
 }
 
@@ -783,8 +828,9 @@ pub(super) fn partial(
     }
     let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).map_err(invalid)?;
     let codec = KeyCodec::new(definition.limits());
-    let keys = codec
-        .partial_primary(definition, &batch)
+    let mut keys = Vec::with_capacity(batch.num_rows());
+    codec
+        .visit_partial_primary(definition, &batch, |key| keys.push(key))
         .map_err(key_error)?;
     Ok((batch, keys, hash.finalize().into()))
 }

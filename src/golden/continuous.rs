@@ -70,6 +70,9 @@ async fn main_phase(
     let schema = oracle::schema(t, name).await?;
     let active = Arc::new(AtomicUsize::new(2));
     let read = async {
+        // Both writers use the public write API. Only automatic maintenance
+        // can install a physical rewrite during this observation window.
+        t.start_install_window();
         let mut seen = Vec::new();
         let (mut last_checkpoint, mut last_files, mut advances, mut decreases) = (0, 0, 0, 0);
         loop {
@@ -122,6 +125,8 @@ async fn main_phase(
             advances,
             advances >= 2,
         );
+        let (window, end) = t.finish_install_window();
+        report.line(&format!("automatic rewrite history={:?} start={:?} end={end:?} installs={} merges={} sampled_decreases={decreases} witnesses={:?}",t.identity(),window.start,window.rewrites,window.merges,window.witnesses));
         report.coverage("L2", "base file count decreases", decreases, decreases > 0);
         let checks = t.maintenance_sample().compaction.checks;
         report.coverage(

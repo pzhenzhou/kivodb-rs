@@ -62,6 +62,8 @@ pub(super) struct Deferred {
 /// logs read them; no protocol decision does.
 #[derive(Default)]
 pub(super) struct Stats {
+    #[cfg(test)]
+    pub(super) install_window: Option<super::install_window::InstallWindow>,
     pub(super) builds: u64,
     pub(super) local_read_bytes: u64,
     pub(super) cleaned_bytes: u64,

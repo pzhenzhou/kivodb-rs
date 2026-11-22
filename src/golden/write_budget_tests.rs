@@ -189,3 +189,211 @@ async fn partial_update_charges_the_materialized_keys() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn delete_with_capacity_for_every_encoded_tombstone() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let limits = AnalyticsFormatLimits::correctness_profile();
+    let unit = index_node_charge(limits.directory_page.decoded)?;
+    let mut cfg = config(&dir, "base");
+    let available = 2_208_864;
+    let nodes = (cfg.write.index_retained_bytes - available) / unit;
+    cfg.write.index_retained_bytes = nodes * unit + available;
+    let db = Database::initialize(Arc::new(Memory::default()), cfg, "db".into()).await?;
+    let table = create(&db, Table::Ledger).await?;
+    let batches: Vec<_> = (1..=12)
+        .map(|id| model::fixture(Table::Ledger, id, 0, 1).batch)
+        .collect();
+    let batch = arrow_select::concat::concat_batches(&batches[0].schema(), &batches)?;
+    let put = model::Op {
+        kind: model::Kind::Put,
+        batch,
+    };
+    let delete = put.project(model::Kind::Delete, Table::Ledger.keys());
+    let receipt = put.submit(&table)?.wait().await?;
+    table.await_queryable(receipt.revision()).await?;
+    super::checkpoint(&table).await?;
+    let held = table.reserve_index_nodes(&limits, nodes)?;
+    let receipt = delete.submit(&table)?.wait().await?;
+    assert_eq!(receipt.original.affected_rows, 12);
+    table.await_queryable(receipt.revision()).await?;
+    drop(held);
+    db.close().await?;
+    Ok(())
+}
+
+// Advance the generator in writer order, including every preceding draw.
+fn generated_update(table: Table, seed: u64, index: usize) -> model::Op {
+    let mut rng = model::Random(seed);
+    for previous in 0..index {
+        model::generated(table, previous / 25, previous, &mut rng);
+    }
+    let mut operations = model::generated(table, index / 25, index, &mut rng);
+    assert_eq!(operations.len(), 1);
+    let op = operations.pop().unwrap();
+    assert_eq!(op.kind, model::Kind::Update);
+    op
+}
+
+#[tokio::test]
+async fn synchronous_update_at_original_history_balance() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = config(&dir, "shredded");
+    let limit = cfg.write.index_retained_bytes;
+    let store = Arc::new(Memory::default());
+    let db = Database::initialize(store.clone(), cfg.clone(), "db".into()).await?;
+    let t = create(&db, Table::Ledger).await?;
+    let put = model::fixture(Table::Ledger, 1, 0, 1);
+    let receipt = put.submit(&t)?.wait().await?;
+    t.await_queryable(receipt.revision()).await?;
+    super::checkpoint(&t).await?;
+    let patch = generated_update(Table::Ledger, 17, 90);
+    let schema = oracle::schema(&t, Table::Ledger).await?;
+    let mut reference = model::Model::default();
+    reference.apply(Table::Ledger, 1, &put);
+    let held = t.hold_retained_for_test(limit - 7_124_320);
+    let start = std::time::Instant::now();
+    let ticket = patch.submit(&t)?;
+    println!(
+        "pressure submit rows={} elapsed={:?}",
+        patch.batch.num_rows(),
+        start.elapsed()
+    );
+    let receipt = ticket.wait().await?;
+    assert_eq!(receipt.original.affected_rows, 12);
+    t.await_queryable(receipt.revision()).await?;
+    assert_eq!(reference.apply(Table::Ledger, 2, &patch), 12);
+    let req = QueryRequest::new("SELECT * FROM ledger");
+    let (actual, error) = oracle::actual(&t, req.clone()).await;
+    assert!(error.is_none());
+    let ctx = oracle::context(Table::Ledger, schema, &reference.at(2))?;
+    assert_eq!(actual, oracle::expected(&ctx, &req).await?);
+    drop(held);
+    let view = t.read_view()?;
+    let charge = t.golden_retained_bytes();
+    super::checkpoint(&t).await?;
+    assert_eq!(t.golden_retained_bytes(), charge);
+    drop(view);
+    assert_eq!(t.golden_retained_bytes(), 0);
+    let start = std::time::Instant::now();
+    let ticket = patch.submit(&t)?;
+    println!(
+        "ordinary submit rows={} elapsed={:?}",
+        patch.batch.num_rows(),
+        start.elapsed()
+    );
+    let receipt = ticket.wait().await?;
+    t.await_queryable(receipt.revision()).await?;
+    super::checkpoint(&t).await?;
+    let accepted = t.hold_accepted_for_test(1_034_118);
+    let history = t.hold_retained_for_test(limit - 7_124_320);
+    let ticket = patch.submit(&t)?;
+    let id = ticket.operation_id().clone();
+    let error = ticket.wait().await.unwrap_err();
+    assert!(
+        matches!(error, EngineError::ReservationRejected(ref e) if e.phase=="update materialization")
+    );
+    assert_eq!(t.progress()?.ingested(), receipt.revision());
+    // Close drains the owner after it delivers the ticket result.
+    assert!(db.close().await?.unresolved_operation.is_none());
+    assert_eq!(t.golden_retained_bytes(), limit - 7_124_320);
+    drop(accepted);
+    drop(history);
+    assert_eq!(t.golden_retained_bytes(), 0);
+    let reopened = Database::open(store, cfg, "db".into()).await?;
+    let recovered = reopened.writer(t.identity())?;
+    use crate::api::{OperationState, OperationTracker};
+    assert!(matches!(
+        recovered.resolve_operation(id).await?.state,
+        OperationState::NotCommitted
+    ));
+    assert_eq!(recovered.progress()?.ingested(), receipt.revision());
+    reopened.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn synchronous_update_checks_both_retained_balances() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = config(&dir, "base");
+    let history = cfg.write.index_retained_bytes;
+    let global = cfg.write.index_retained_global_bytes;
+    let db = Database::initialize(Arc::new(Memory::default()), cfg, "db".into()).await?;
+    let table = create(&db, Table::Telemetry).await?;
+    let other = create(&db, Table::Ledger).await?;
+    let patch = generated_update(Table::Telemetry, 101, 137);
+    let bound = 3_880_960;
+    for (balance, local) in [
+        (3_268_032, false),
+        (bound - 1, false),
+        (bound - 1, true),
+        (bound, true),
+        (bound, false),
+    ] {
+        let own_bytes = history - balance;
+        let own = table.hold_retained_for_test(own_bytes);
+        let foreign = (!local).then(|| other.hold_retained_for_test(global - balance - own_bytes));
+        let before = table.progress()?;
+        if balance < bound {
+            let Err(EngineError::ReservationRejected(e)) = patch.submit(&table) else {
+                panic!("expected synchronous rejection")
+            };
+            assert_eq!(
+                (e.required, e.available, e.history.is_some()),
+                (bound, balance, local)
+            );
+            assert_eq!(table.progress()?.ingested(), before.ingested());
+            assert_eq!(table.progress()?.queryable(), before.queryable());
+            assert_eq!(table.golden_retained_bytes(), own_bytes);
+        } else {
+            let receipt = patch.submit(&table)?.wait().await?;
+            assert_eq!(receipt.original.affected_rows, 0);
+            table.await_queryable(receipt.revision()).await?;
+        }
+        drop(foreign);
+        drop(own);
+        let pin = table.read_view()?;
+        let charge = table.golden_retained_bytes();
+        if charge > 0 {
+            super::checkpoint(&table).await?;
+            assert_eq!(table.golden_retained_bytes(), charge);
+        }
+        drop(pin);
+        assert_eq!(table.golden_retained_bytes(), 0);
+        assert_eq!(other.golden_retained_bytes(), 0);
+    }
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_bounds_nonconsecutive_repeated_keys_and_missing_variable_keys() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = config(&dir, "base");
+    let limit = cfg.write.index_retained_bytes;
+    let db = Database::initialize(Arc::new(Memory::default()), cfg, "db".into()).await?;
+    let ledger = create(&db, Table::Ledger).await?;
+    let rows: Vec<_> = [1, 1, 2, 3, 1, 3, 2]
+        .iter()
+        .enumerate()
+        .map(|(sample, id)| model::fixture(Table::Ledger, *id, 2, sample).batch)
+        .collect();
+    let full = model::Op {
+        kind: model::Kind::Put,
+        batch: arrow_select::concat::concat_batches(&rows[0].schema(), &rows)?,
+    };
+    let patch = full.project(model::Kind::Update, &["account", "at", "seq", "value"]);
+    ledger.check_update_subsets(&full.batch, &patch.batch);
+    let telemetry = create(&db, Table::Telemetry).await?;
+    let op = model::fixture(Table::Telemetry, 1, 2, 3);
+    let unknown = op.project(model::Kind::Update, &["tenant", "device", "ts", "value"]);
+    let held = telemetry.hold_retained_for_test(limit);
+    let Err(EngineError::ReservationRejected(error)) = unknown.submit(&telemetry) else {
+        panic!("missing site must take coarse path")
+    };
+    assert_eq!(error.available, 0);
+    assert_eq!(error.required, 1_390_208, "original coarse request");
+    drop(held);
+    db.close().await?;
+    Ok(())
+}

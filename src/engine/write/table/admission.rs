@@ -124,15 +124,19 @@ impl WriteTable {
             config.write.index_retained_bytes,
         );
         let mut resources = self.inner.service.resources.lock();
-        // Measure Put keys only when the coarse bound would exclude the request.
+        // Measure known keys only when the coarse bound would exclude the request.
         // The final reservation checks both balances again under the ledger lock.
-        let q_work = if kind.is_none()
-            && (q_work.saturating_add(bytes) > config.write.index_workspace_bytes
-                || q_state > resources.available(&global)
-                || q_state > resources.available(&history))
+        let q_work = if q_work.saturating_add(bytes) > config.write.index_workspace_bytes
+            || q_state > resources.available(&global)
+            || q_state > resources.available(&history)
         {
             drop(resources);
-            let (state, work) = input::index_cost(
+            let measured = match kind {
+                Some(crate::write::mutation::Kind::Delete) => input::delete_input_cost,
+                Some(crate::write::mutation::Kind::Update) => input::update_input_cost,
+                None => input::index_cost,
+            };
+            let (state, work) = measured(
                 &self.inner.definition,
                 &records,
                 config.write.index_retained_bytes,

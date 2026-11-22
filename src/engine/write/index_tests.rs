@@ -602,3 +602,69 @@ fn profile_revision_reduction() {
         );
     }
 }
+
+impl WriteTable {
+    pub(crate) fn hold_accepted_for_test(&self, available: u64) -> crate::resources::Lease {
+        use crate::resources::Claim;
+        let service = &self.inner.service;
+        let limit = service.config.write.accepted_bytes;
+        service
+            .resources
+            .reserve(
+                &mut service.resources.lock(),
+                vec![Claim::global("accepted bytes", limit - available, limit)],
+                "test holder",
+            )
+            .unwrap()
+    }
+
+    pub(crate) fn hold_retained_for_test(&self, bytes: u64) -> crate::resources::Lease {
+        use crate::resources::Claim;
+        let service = &self.inner.service;
+        service
+            .resources
+            .reserve(
+                &mut service.resources.lock(),
+                vec![
+                    Claim::global(
+                        "Q retained",
+                        bytes,
+                        service.config.write.index_retained_global_bytes,
+                    ),
+                    Claim::history(
+                        "Q retained",
+                        self.identity(),
+                        bytes,
+                        service.config.write.index_retained_bytes,
+                    ),
+                ],
+                "test holder",
+            )
+            .unwrap()
+    }
+}
+
+impl WriteTable {
+    pub(crate) fn check_update_subsets(
+        &self,
+        full: &arrow_array::RecordBatch,
+        patch: &arrow_array::RecordBatch,
+    ) {
+        let def = &self.inner.definition;
+        let limit = self.inner.service.config.write.index_retained_bytes;
+        let bound = input::update_input_cost(def, patch, limit).unwrap();
+        for mask in 0..(1usize << full.num_rows()) {
+            let ordinals = arrow_array::UInt64Array::from_iter_values(
+                (0..full.num_rows())
+                    .filter(|n| mask & (1 << n) != 0)
+                    .map(|n| n as u64),
+            );
+            let selected = arrow_select::take::take_record_batch(full, &ordinals).unwrap();
+            let actual = input::index_cost(def, &selected, limit).unwrap();
+            assert!(
+                actual.0 <= bound.0 && actual.1 <= bound.1,
+                "mask={mask} actual={actual:?} bound={bound:?}"
+            );
+        }
+    }
+}

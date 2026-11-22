@@ -76,6 +76,8 @@ pub(crate) mod encoding_contention_tests;
 #[cfg(test)]
 mod handoff_tests;
 #[cfg(test)]
+mod install_window;
+#[cfg(test)]
 mod maintenance_competition_tests;
 #[cfg(test)]
 mod maintenance_tests;

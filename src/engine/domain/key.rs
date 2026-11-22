@@ -69,6 +69,12 @@ pub struct KeyCodec {
     max_bytes: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BindingPurpose {
+    Encode,
+    MeasureUpdate,
+}
+
 impl KeyCodec {
     /// Encode one logical PK tuple from one-row arrays in key-definition order.
     pub(crate) fn primary_tuple(
@@ -101,11 +107,12 @@ impl KeyCodec {
     }
 
     /// Encode the declared primary key from a partial batch with complete key roots.
-    pub(crate) fn partial_primary(
+    pub(crate) fn visit_partial_primary(
         &self,
         definition: &TableDef,
         batch: &RecordBatch,
-    ) -> Result<Vec<EncodedKey>, KeyError> {
+        mut visit: impl FnMut(EncodedKey),
+    ) -> Result<(), KeyError> {
         let paths = &definition
             .key(definition.primary_key())
             .ok_or(KeyError::InvalidInput("missing primary definition"))?
@@ -130,18 +137,17 @@ impl KeyCodec {
                     .ok_or(KeyError::InvalidInput("missing primary key leaf"))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        (0..batch.num_rows())
-            .map(|row| {
-                let mut tuple = KeyBytes {
-                    bytes: vec![1],
-                    max: self.max_bytes,
-                };
-                for leaf in &ordered {
-                    leaf.encode(row, &mut tuple)?;
-                }
-                Ok(EncodedKey(tuple.bytes.into()))
-            })
-            .collect()
+        for row in 0..batch.num_rows() {
+            let mut tuple = KeyBytes {
+                bytes: vec![1],
+                max: self.max_bytes,
+            };
+            for leaf in &ordered {
+                leaf.encode(row, &mut tuple)?;
+            }
+            visit(EncodedKey(tuple.bytes.into()));
+        }
+        Ok(())
     }
 
     /// Encode a single-field named-key tuple with the same bound and scalar
@@ -263,17 +269,7 @@ impl KeyCodec {
         for path in fields {
             let start = cursor;
             let ty = &definition.resolve(path)?.0.logical_type;
-            let (tag, width) = match ty {
-                LogicalType::Bool => (1, 1),
-                LogicalType::Int32 => (2, 4),
-                LogicalType::Int64 => (3, 8),
-                LogicalType::Uint64 => (4, 8),
-                LogicalType::Utf8 => (5, 0),
-                LogicalType::Binary => (6, 0),
-                LogicalType::Timestamp => (7, 8),
-                LogicalType::Decimal { .. } => (8, 16),
-                _ => return Err(KeyError::InvalidInput("non-scalar PK")),
-            };
+            let (tag, width) = scalar_layout(ty)?;
             if bytes.get(cursor) != Some(&tag) {
                 return Err(KeyError::InvalidInput("PK type tag"));
             }
@@ -451,13 +447,79 @@ impl KeyCodec {
         {
             return Err(KeyError::InvalidInput("missing declared column"));
         }
-        let needed: HashSet<_> = definition
+        self.bind_keys(definition, batch, columns, BindingPurpose::Encode)
+    }
+
+    /// Bind a patch for size measurement. Missing top-level fixed-width key
+    /// fields use their encoded widths. Primary keys must always be present.
+    pub(crate) fn bind_update_sizes<'a>(
+        &self,
+        definition: &'a TableDef,
+        batch: &'a RecordBatch,
+    ) -> Result<BoundKeys<'a>, KeyError> {
+        // Materialization takes whole locator roots from storage. A sibling of
+        // a nested primary leaf could therefore differ from the patch.
+        if definition
+            .keys()
+            .iter()
+            .flat_map(|key| &key.fields)
+            .any(|path| path.0.len() != 1)
+        {
+            return Err(KeyError::InvalidInput("unknown stored nested key"));
+        }
+        self.bind_keys(
+            definition,
+            batch,
+            unique_columns(batch.schema_ref().fields())?,
+            BindingPurpose::MeasureUpdate,
+        )
+    }
+
+    fn bind_keys<'a>(
+        &self,
+        definition: &'a TableDef,
+        batch: &'a RecordBatch,
+        columns: BTreeMap<&str, usize>,
+        purpose: BindingPurpose,
+    ) -> Result<BoundKeys<'a>, KeyError> {
+        let mut needed: HashSet<_> = definition
             .keys()
             .iter()
             .flat_map(|key| &key.fields)
             .flat_map(|path| path.0.iter().copied())
             .collect();
         let mut values = BTreeMap::new();
+        if purpose == BindingPurpose::MeasureUpdate {
+            let primary = definition
+                .key(definition.primary_key())
+                .ok_or(KeyError::InvalidInput("missing primary definition"))?;
+            for field in definition.fields() {
+                if columns.contains_key(field.name.as_str()) || !needed.contains(&field.id) {
+                    continue;
+                }
+                if primary
+                    .fields
+                    .iter()
+                    .any(|p| p.0.first() == Some(&field.id))
+                {
+                    return Err(KeyError::InvalidInput("missing primary key"));
+                }
+                // Scalar::encode writes a type tag followed by the fixed value.
+                // Missing structs and variable-width leaves have no size witness.
+                let (_, width) = scalar_layout(&field.logical_type)?;
+                if width == 0 {
+                    return Err(KeyError::InvalidInput("unknown stored key width"));
+                }
+                needed.remove(&field.id);
+                values.insert(
+                    field.id,
+                    BoundValue {
+                        dictionary_keys: None,
+                        scalar: Scalar::SizeOnly(1 + width),
+                    },
+                );
+            }
+        }
         bind_columns(
             definition.fields(),
             batch.schema_ref().fields(),
@@ -744,7 +806,22 @@ fn dictionary_index(keys: &dyn Array, row: usize) -> Result<usize, KeyError> {
     }
 }
 
+fn scalar_layout(ty: &LogicalType) -> Result<(u8, usize), KeyError> {
+    Ok(match ty {
+        LogicalType::Bool => (1, 1),
+        LogicalType::Int32 => (2, 4),
+        LogicalType::Int64 => (3, 8),
+        LogicalType::Uint64 => (4, 8),
+        LogicalType::Utf8 => (5, 0),
+        LogicalType::Binary => (6, 0),
+        LogicalType::Timestamp => (7, 8),
+        LogicalType::Decimal { .. } => (8, 16),
+        _ => return Err(KeyError::InvalidInput("non-scalar PK")),
+    })
+}
+
 enum Scalar<'a> {
+    SizeOnly(usize),
     Bool(&'a BooleanArray),
     Int32(&'a Int32Array),
     Int64(&'a Int64Array),
@@ -806,6 +883,7 @@ impl<'a> Scalar<'a> {
             }};
         }
         match self {
+            Self::SizeOnly(width) => out.write(&[0; 17][..*width]),
             Self::Bool(a) => out.write(&[1, u8::from(value!(a))]),
             Self::Int32(a) => {
                 out.write(&[2])?;

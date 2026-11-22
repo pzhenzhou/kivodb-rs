@@ -70,6 +70,17 @@ pub(super) async fn install(
             table.service.protection.legacy_authority(&head)?;
         }
         let old = mem::replace(&mut publication.index.view, pending.prepared.clone());
+        #[cfg(test)]
+        if uploaded.is_some()
+            && let Some(window) = &mut checkpoint_state.stats.install_window
+        {
+            window.record(
+                &pending.original.current,
+                &old,
+                &pending.current,
+                &pending.prepared,
+            );
+        }
         publication.index.pause = None;
         checkpoint_state.head = Some(head);
         checkpoint_state.paused_at = None;

@@ -132,6 +132,10 @@ fn dictionary_keys_use_logical_values_and_key_errors_remain_explicit() {
         codec.bind(&definition, &null),
         Err(KeyError::InvalidInput(_))
     ));
+    assert!(matches!(
+        codec.bind_update_sizes(&definition, &null),
+        Err(KeyError::InvalidInput(_))
+    ));
     let bounded = KeyCodec::new(&SchemaLimits {
         max_key_bytes: 3,
         ..SchemaLimits::default()
@@ -139,6 +143,43 @@ fn dictionary_keys_use_logical_values_and_key_errors_remain_explicit() {
     assert!(matches!(
         bounded.bind(&definition, &plain).unwrap().encode_primary(),
         Err(KeyError::ResourceExhausted { .. })
+    ));
+}
+
+#[test]
+fn nested_locator_can_encode_but_cannot_measure_an_update() {
+    use arrow_array::StructArray;
+
+    use crate::common::schema::{Field as DeclaredField, LogicalType};
+    let mut nested = definition(json!({"type":"int64"})).definition();
+    let parent = &mut nested.fields[0];
+    let child = DeclaredField {
+        id: 99,
+        name: "leaf".into(),
+        logical_type: LogicalType::Int64,
+        nullable: false,
+    };
+    parent.logical_type = LogicalType::Struct {
+        fields: vec![child],
+    };
+    nested.keys[0].fields[0].0.push(99);
+    nested.history_format = None;
+    let definition = TableDef::new(nested, &SchemaLimits::default()).unwrap();
+    let child: ArrayRef = Arc::new(Int64Array::from(vec![7]));
+    let keys = StructArray::from(vec![(
+        Arc::new(Field::new("leaf", child.data_type().clone(), false)),
+        child,
+    )]);
+    let rows = batch(Arc::new(keys));
+    let codec = KeyCodec::new(definition.limits());
+    codec
+        .bind(&definition, &rows)
+        .unwrap()
+        .encode_primary()
+        .unwrap();
+    assert!(matches!(
+        codec.bind_update_sizes(&definition, &rows),
+        Err(KeyError::InvalidInput("unknown stored nested key"))
     ));
 }
 
