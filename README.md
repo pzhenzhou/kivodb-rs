@@ -4,27 +4,33 @@ KivoDB is an embedded analytical database for time-series and event data. It run
 
 **KivoDB is under active development.**
 
-## The problem
+## Why KivoDB
 
-Event data is not append-only. An event can arrive late, be corrected or be deleted. An application that analyzes this data needs three properties at the same time:
+KivoDB targets one workload. An application writes records continuously and analyzes them with SQL at the same time. The writes are not append-only: records arrive as inserts, upserts, partial updates and deletes by primary key. Queries filter by time range and key, and group by fields such as account, region or a business attribute. The host gives KivoDB a fixed budget of threads, memory and local disk.
 
-- **Correct results.** An aggregate counts each surviving record once. If a correction moves an event from region A to region B, a count for region A excludes the old version.
-- **Fresh results.** A query can see a write as soon as the write is acknowledged.
-- **Predictable latency.** Query latency stays stable while writes continue at a steady rate. It does not depend on how far background work has progressed.
+In this workload, query cost usually drifts. Updates and deletes leave old versions that a query must resolve. This backlog grows with the write rate and shrinks only when background work catches up. The background work also competes with queries for the same CPU and memory. Query latency then depends on how far background work has progressed, not on the query.
 
-Each pair of these properties has a simple solution. KivoDB is designed to provide all three together, on one device, within a fixed budget of threads, memory and disk.
+KivoDB has the opposite goal: **while writes continue, query cost stays stable and predictable within a fixed resource budget.** The cost of a query depends on the query, the data it must read and the configuration. It does not depend on the write rate, the indexing backlog or the length of the history. This goal is the base of the KivoDB design.
 
-## Product features
+### How KivoDB keeps query cost bounded
 
-- **Updates and deletes by primary key.** Writes are atomic, ordered batches of upserts, partial updates or deletes. A batch becomes visible completely or not at all.
-- **Freshness chosen per query.** A real-time query (the default) sees every acknowledged write. An indexed query uses precomputed visibility and sees a write after indexing covers it.
-- **Business flexibility with Dynamic columns.** Business attributes change faster than schemas. The schema types the stable fields and the keys. A Dynamic column holds the attributes that vary by record, product version or customer. The application can add a new attribute at any time, with no schema change, no migration and no rewrite of older records, and then filter and group by it in SQL.
-- **Embedded and self-contained.** KivoDB runs in the application process and owns its threads, memory and caches. The application sets a thread count and memory budgets in one configuration.
-- **Durable and recoverable.** A write is acknowledged after the local write-ahead log (WAL) is durable. Checkpoints go to object storage in the background. After a crash, KivoDB restores the latest checkpoint and replays the WAL.
+- **One budget, set in advance.** One configuration sets the thread count and the memory and disk budgets. KivoDB puts reads, writes, indexing, checkpoints and maintenance on separate worker groups. Reads receive 75% of the workers by default. A query reserves its memory before it starts. Work that does not fit its budget returns a resource error and does not grow without limit.
+- **Background work has its own capacity.** Indexing and checkpoints have reserved workers and memory. They publish visibility and move recent rows into columnar files without taking capacity from queries. If writes outpace this work, KivoDB rejects new writes with a resource error, or delays them when write backpressure is enabled. Queries do not absorb the backlog.
+- **A query resolves only what is not yet indexed.** The index records the live version of each key. A real-time query (the default) sees every acknowledged write and resolves only the recent interval that the index does not cover yet. An indexed query skips that interval and uses the precomputed visibility. The caller chooses freshness or lower cost for each query.
+- **Skip data before reading it.** A scan prunes files by key range, zone maps and optional Bloom filters, then reads only the required columns. A predicate on the complete primary key uses an exact key directory on local disk instead of a scan. A byte-bounded cache keeps recently read data.
+
+### Data model
+
+- **Mutations by primary key.** A write is an atomic, ordered batch of upserts, partial updates or deletes. A batch becomes visible completely or not at all.
+- **Typed keys, flexible attributes.** The schema types the keys and the stable columns. A Dynamic column holds attributes that change by record, product version or customer. The application adds an attribute at any time, with no schema change and no rewrite of older records, and SQL filters and groups by it. Checkpoint files store frequent attribute paths as typed columns, so a query on one attribute reads that column alone.
+
+Durability and crash recovery are basic requirements of a database, not features. The [correctness principles](#correctness-principles) state what each acknowledgment guarantees.
 
 ## Correctness principles
 
-**Decide visibility before SQL.** KivoDB, not the SQL engine, decides which version of each record a query sees. It applies updates and deletes first. SQL then filters and aggregates only the visible rows. If SQL filtered first, a stale version could survive.
+Correct results are a requirement, not a feature. An aggregate counts each surviving record once. These principles keep that true while writes continue.
+
+**Decide visibility before SQL.** KivoDB, not the SQL engine, decides which version of each record a query sees. It applies updates and deletes first. SQL then filters and aggregates only the visible rows. If a correction moves an event from region A to region B, a count for region A excludes the old version. If SQL filtered first, that stale row could survive.
 
 **Claim only what is confirmed.** Each table tracks three watermarks, with **C ≤ Q ≤ I**:
 
@@ -42,9 +48,9 @@ A write does not wait for indexing or object storage. Each guarantee names the w
 
 ## Engineering principles
 
-**Bound every resource.** Queues, memory, local disk, threads and retries each have a configured limit. When work reaches a limit, KivoDB slows it or rejects it with a resource error. Accepted work keeps its resources until it actually completes.
+**Bound every resource.** Queues, memory, local disk, threads and retries each have a configured limit. Accepted work keeps its resources until it actually completes, also after the caller cancels it.
 
-**Make query cost predictable.** The goal is that the work of a query depends on the query and the configuration, not on the write rate, indexing progress or history size. KivoDB removes work before it adds parallelism: it skips data that cannot match before it reads it. Indexing and checkpoints run on reserved threads, so background work keeps up without taking threads from queries. Measure predictability as 99th-percentile query latency under sustained writes.
+**Remove work before adding parallelism.** Make the remaining work smaller before making it faster. Support each predictability claim with a measurement: 99th-percentile query latency under sustained writes.
 
 **Give each decision one owner.** The catalog decides which table a name denotes. One commit sequence per table decides which write wins. The published manifest decides which files form a checkpoint. KivoDB decides which rows SQL can observe. Shared ownership produces races and duplicate retries.
 
