@@ -18,6 +18,22 @@ impl WriteTable {
         self.inner.index_hooks.release();
     }
 
+    pub(crate) fn hold_write_ingest(&self) {
+        self.inner
+            .hooks
+            .ingest_entered
+            .store(false, Ordering::Release);
+        self.inner.hooks.pause_ingest.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn write_ingest_entered(&self) -> bool {
+        self.inner.hooks.ingest_entered.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn release_write_ingest(&self) {
+        self.inner.hooks.release();
+    }
+
     pub(crate) fn reset_golden_spill_files(&self) {
         self.inner
             .service

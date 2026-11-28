@@ -93,7 +93,7 @@ pub(super) struct Output {
     pub rows: Vec<Vec<Option<String>>>,
 }
 impl Output {
-    fn append(&mut self, b: &RecordBatch) {
+    pub(super) fn append(&mut self, b: &RecordBatch) {
         self.names = b
             .schema()
             .fields()

@@ -179,4 +179,5 @@ async fn s3() -> Result<()> {
 }
 
 mod static_column_tests;
+mod workload;
 mod write_budget_tests;
