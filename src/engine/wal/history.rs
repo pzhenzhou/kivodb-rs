@@ -2,6 +2,11 @@
 //! No state guard spans encoding, filesystem I/O, or backend destruction.
 use std::collections::HashMap;
 use std::fs::File;
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
+#[cfg(test)]
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::{io, mem, thread};
 
@@ -644,18 +649,75 @@ impl WalStorage for HistoryLog {
             ..
         } = resources;
         drop(reader);
+        debug_assert_eq!(
+            Arc::strong_count(&backend),
+            1,
+            "WAL close must hold the sole strong reference to the backend"
+        );
         drop(backend);
         drop(history);
-        // Backend destruction has no fallible API. Its close errors are
-        // logged upstream. The directory lock has an explicit fallible release.
-        let error = directory_lock.unlock().err().map(Arc::new);
-        drop(directory_lock);
+        let error = release_directory_locks(
+            Path::new(&self.shared.config.dir),
+            directory_lock,
+            BackendLock::Opened,
+        )
+        .err()
+        .map(Arc::new);
         let mut gate = self.shared.gate.lock().unwrap_or_else(|p| p.into_inner());
         gate.close_error = error;
         gate.state = State::Closed;
         completion.armed = false;
         self.shared.changed.notify_all();
         close_result(&gate.close_error)
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct BackendLockPause {
+    pub entered: mpsc::Receiver<()>,
+    pub release: mpsc::SyncSender<()>,
+}
+
+#[cfg(test)]
+struct BackendFenceHook {
+    directory: PathBuf,
+    entered: mpsc::SyncSender<()>,
+    release: mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+static BACKEND_FENCE_HOOK: Mutex<Option<BackendFenceHook>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn pause_next_backend_lock_fence(directory: PathBuf) -> BackendLockPause {
+    let (entered_tx, entered) = mpsc::sync_channel(1);
+    let (release, release_rx) = mpsc::sync_channel(1);
+    let mut guard = BACKEND_FENCE_HOOK.lock().expect("backend fence hook mutex");
+    assert!(guard.is_none(), "backend fence hook already armed");
+    *guard = Some(BackendFenceHook {
+        directory,
+        entered: entered_tx,
+        release: release_rx,
+    });
+    BackendLockPause { entered, release }
+}
+
+#[cfg(test)]
+fn pause_before_backend_lock(directory: &Path) {
+    let matched = {
+        let mut guard = BACKEND_FENCE_HOOK.lock().expect("backend fence hook mutex");
+        if guard
+            .as_ref()
+            .is_some_and(|hook| hook.directory == directory)
+        {
+            guard.take()
+        } else {
+            None
+        }
+    };
+    if let Some(hook) = matched {
+        let _ = hook.entered.send(());
+        let _ = hook.release.recv();
     }
 }
 
@@ -675,6 +737,6 @@ mod tests;
 mod append;
 mod metadata;
 mod recovery;
-use metadata::{check_indexes, put};
+use metadata::{BackendLock, check_indexes, put, release_directory_locks};
 #[cfg(test)]
 mod prepared_equivalence;

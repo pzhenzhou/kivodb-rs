@@ -270,3 +270,88 @@ fn expected_errors_exclude_corruption_and_unavailable_storage() {
         assert!(!stages::expected_query_error(&error));
     }
 }
+
+// Multi-thread runtime is needed to interact with blocking WAL close/open and
+// concurrent child process spawns across threads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn database_reopen_succeeds_during_concurrent_process_spawns() -> Result<()> {
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    use super::{checkpoint, config, create};
+    use crate::api::{OperationState, OperationTracker, QueryableTracker};
+    use crate::database::Database;
+    use crate::write::recovery_tests::Disk;
+
+    struct StopSpawners(Arc<AtomicBool>);
+
+    impl Drop for StopSpawners {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut cfg = config(&dir, "base");
+    // Keep disk-tier cache enabled with one 64 MiB region so simultaneous old/new
+    // Database instances stay within macOS's default 256-descriptor soft limit.
+    cfg.query.cache.disk_bytes = 64 << 20;
+    let mut db = Database::initialize(Disk::new(root), cfg.clone(), "db".into()).await?;
+    let mut table = create(&db, Table::DynTypes).await?;
+    let id = table.identity().clone();
+    let op = model::fixture(Table::DynTypes, 0, 0, 1);
+    let receipt = op.submit(&table)?.wait().await?;
+    let mut expected_rows = op.batch.num_rows();
+    table.await_queryable(receipt.revision()).await?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut workers = Vec::new();
+    let _guard = StopSpawners(stop.clone());
+    for _ in 0..2 {
+        let stop = stop.clone();
+        workers.push(thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                assert!(Command::new("/usr/bin/true").status().unwrap().success());
+            }
+        }));
+    }
+
+    for round in 0..10 {
+        let next = model::fixture(Table::DynTypes, round + 1, round, 1);
+        let next_receipt = next.submit(&table)?.wait().await?;
+        expected_rows += next.batch.num_rows();
+        table.await_queryable(next_receipt.revision()).await?;
+        if round == 0 || round == 4 || round == 8 {
+            checkpoint(&table).await?;
+        }
+        // Keep both `db` and `table` bindings alive across close -> open,
+        // matching `golden::stages`.
+        db.close().await?;
+        db = Database::open(Disk::new(root), cfg.clone(), "db".into()).await?;
+        table = db.writer(&id)?;
+        table.await_queryable(table.progress()?.ingested()).await?;
+        let state = table
+            .resolve_operation(receipt.operation.clone())
+            .await?
+            .state;
+        assert!(matches!(state, OperationState::Committed(found) if found.result == receipt));
+        let (actual, error) =
+            oracle::actual(&table, QueryRequest::new("SELECT count(*) FROM dyn_types")).await;
+        assert!(error.is_none(), "round={round}: {error:?}");
+        assert_eq!(
+            actual.rows,
+            vec![vec![Some(expected_rows.to_string())]],
+            "round={round}"
+        );
+    }
+
+    drop(_guard);
+    for worker in workers {
+        worker.join().expect("spawner thread panicked");
+    }
+    db.close().await?;
+    Ok(())
+}

@@ -293,16 +293,20 @@ impl<O: MetadataObjects> Database<O> {
             .map_err(|e| CatalogError::Lifecycle(e.to_string()))?
             .map_err(|e| CatalogError::LocalStorage(Arc::new(e)))?,
         );
-        let lifecycle = Arc::new(
-            EngineLifecycle::new(
-                objects.clone(),
-                wal,
-                &config,
-                limits.clone(),
-                runtimes.executors.clone(),
-            )?
-            .with_recovery(recovery),
-        );
+        let lifecycle = match EngineLifecycle::new(
+            objects.clone(),
+            wal.clone(),
+            &config,
+            limits.clone(),
+            runtimes.executors.clone(),
+        ) {
+            Ok(lifecycle) => Arc::new(lifecycle.with_recovery(recovery)),
+            Err(error) => {
+                let _ = tokio::task::spawn_blocking(move || wal.close()).await;
+                objects.write.close().await;
+                return Err(error);
+            }
+        };
         let mut gc = None;
         let result = async {
             lifecycle
