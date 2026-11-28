@@ -39,7 +39,7 @@ impl Owner {
             done: watch::channel(None).0,
         });
         let work = owner.clone();
-        owner.writers.executors.maintenance.spawn(async move {
+        owner.writers.spawn_maintenance(async move {
             let child = work.clone();
             let failures = match tokio::spawn(async move { child.run().await }).await {
                 Ok(failures) => failures,
@@ -105,7 +105,7 @@ impl Owner {
 
     async fn run(&self) -> Vec<String> {
         let mut failures = Vec::new();
-        let mut capacity = self.writers.wal.maintenance_changes();
+        let mut capacity = self.writers.wal_maintenance_changes();
         loop {
             if self.stopped.load(Ordering::Acquire) {
                 return failures;
@@ -155,8 +155,8 @@ impl Owner {
                         .as_ref()
                         .is_none_or(|r| r.writer.retirement_ready())
                 {
-                    let result = match self.writers.wal.try_retire(entry.identity.clone()) {
-                        Ok(ticket) => ticket.wait().await.map(|_| ()),
+                    let result = match self.writers.try_retire_wal(entry.identity.clone()).await {
+                        Ok(()) => Ok(()),
                         Err(crate::wal::MaintenanceAdmission::Busy) => {
                             self.queue
                                 .lock()
@@ -171,7 +171,7 @@ impl Owner {
                     }
                     match result {
                         Ok(()) => {
-                            self.writers.protection.retired(&entry.identity);
+                            self.writers.mark_protection_retired(&entry.identity);
                             let removed = self
                                 .tables
                                 .lock()

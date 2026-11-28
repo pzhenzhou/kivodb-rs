@@ -1,5 +1,9 @@
-use std::fs;
+use std::fs::{self, OpenOptions, TryLockError};
 use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
 
 use super::*;
 
@@ -343,5 +347,161 @@ fn retirement_is_durable_and_prevents_identity_reuse() {
     assert!(store.histories().unwrap()[0].retired);
     assert!(store.create_history(identity(), definition(1)).is_err());
     assert!(store.recover(baseline(1)).is_err());
+    store.close().unwrap();
+}
+
+struct StopFlag(Arc<AtomicBool>);
+
+impl Drop for StopFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[test]
+fn close_waits_for_backend_lock_before_releasing_directory_locks() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    let store = WalStore::initialize(cfg.clone(), "db".into()).unwrap();
+    store.create_history(identity(), definition(1)).unwrap();
+    append(&store, vec![result_only(1, 1)]).unwrap();
+    let history_dir = store.history_directory(&identity());
+
+    let (closed_tx, closed_rx) = mpsc::sync_channel(1);
+    thread::scope(|scope| {
+        let pause = store.pause_next_backend_lock_fence(&identity());
+        scope.spawn(|| {
+            let _ = closed_tx.send(store.close());
+        });
+        pause.entered.recv().unwrap();
+
+        let kivo_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(history_dir.join("KIVO.LOCK"))
+            .unwrap();
+        assert!(matches!(
+            kivo_lock.try_lock(),
+            Err(TryLockError::WouldBlock)
+        ));
+        drop(kivo_lock);
+
+        let inherited_backend_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(history_dir.join("LOCK"))
+            .unwrap();
+        inherited_backend_lock.lock().unwrap();
+        pause.release.send(()).unwrap();
+
+        for _ in 0..64 {
+            thread::yield_now();
+        }
+        assert!(matches!(
+            WalStore::open(cfg.clone(), "db".into()),
+            Err(WalError::Locked { .. })
+        ));
+        assert!(matches!(
+            closed_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+
+        inherited_backend_lock.unlock().unwrap();
+        drop(inherited_backend_lock);
+        closed_rx.recv().unwrap().unwrap();
+    });
+
+    let reopened = WalStore::open(cfg, "db".into()).unwrap();
+    let mut reader = reopened.recover(baseline(0)).unwrap();
+    assert_eq!(reader.next().unwrap().unwrap(), result_only(1, 1));
+    assert!(reader.next().unwrap().is_none());
+    reopened.finish_recovery(reader).unwrap();
+    reopened.close().unwrap();
+}
+
+#[test]
+fn close_and_failed_open_release_locks_during_child_spawns() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    let mut store = WalStore::initialize(cfg.clone(), "db".into()).unwrap();
+    store.create_history(identity(), definition(1)).unwrap();
+    append(&store, vec![result_only(1, 1)]).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    thread::scope(|scope| {
+        let _guard = StopFlag(stop.clone());
+        for _ in 0..4 {
+            let stop = stop.clone();
+            scope.spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    assert!(Command::new("/usr/bin/true").status().unwrap().success());
+                }
+            });
+        }
+        for round in 0..64 {
+            if round == 16 || round == 48 {
+                let extra = LogIdentity {
+                    table_id: format!("extra-{round}"),
+                    history_epoch: "epoch".into(),
+                };
+                store.create_history(extra.clone(), definition(1)).unwrap();
+                store
+                    .append_group(AppendGroup {
+                        identity: extra,
+                        records: vec![result_only(1, 1)],
+                    })
+                    .unwrap();
+            }
+            store.close().unwrap();
+            assert!(matches!(
+                WalStore::open(cfg.clone(), "wrong-db".into()),
+                Err(WalError::DatabaseIdentityMismatch { .. })
+            ));
+            store = WalStore::open(cfg.clone(), "db".into()).unwrap();
+            let mut reader = store.recover(baseline(1)).unwrap();
+            while reader.next().unwrap().is_some() {}
+            store.finish_recovery(reader).unwrap();
+            if round >= 16 {
+                let mut reader = store
+                    .recover(RecoveryBaseline {
+                        checkpoint: RevisionToken {
+                            identity: LogIdentity {
+                                table_id: "extra-16".into(),
+                                history_epoch: "epoch".into(),
+                            },
+                            revision: 1,
+                        },
+                        manifest_generation: 0,
+                        schemas: vec![SchemaSnapshot {
+                            version: 1,
+                            definition: definition(1),
+                        }],
+                    })
+                    .unwrap();
+                assert!(reader.next().unwrap().is_none());
+                store.finish_recovery(reader).unwrap();
+            }
+            if round >= 48 {
+                let mut reader = store
+                    .recover(RecoveryBaseline {
+                        checkpoint: RevisionToken {
+                            identity: LogIdentity {
+                                table_id: "extra-48".into(),
+                                history_epoch: "epoch".into(),
+                            },
+                            revision: 1,
+                        },
+                        manifest_generation: 0,
+                        schemas: vec![SchemaSnapshot {
+                            version: 1,
+                            definition: definition(1),
+                        }],
+                    })
+                    .unwrap();
+                assert!(reader.next().unwrap().is_none());
+                store.finish_recovery(reader).unwrap();
+            }
+        }
+    });
     store.close().unwrap();
 }

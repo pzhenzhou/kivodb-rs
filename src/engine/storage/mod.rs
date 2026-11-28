@@ -1,6 +1,8 @@
 //! Dynamic input conversion and checkpoint data encoding. Manifest authority and remote publication belong
 //! to the checkpoint owner; this module only constructs and restores artifacts.
 
+use thiserror::Error;
+
 pub mod analytics;
 mod dynamic;
 pub(crate) mod relation;
@@ -9,8 +11,10 @@ mod variant;
 mod vortex_file;
 
 pub use dynamic::{convert_dynamic, convert_dynamic_batch};
-pub(crate) use variant::{EXTENSION as VARIANT_EXTENSION, storage_schema, variant_field};
-pub use vortex_file::{StorageError, VortexCodec};
+pub(crate) use variant::{
+    EXTENSION as VARIANT_EXTENSION, storage_schema, validate_stored_variant, variant_field,
+};
+pub use vortex_file::VortexCodec;
 
 #[cfg(test)]
 mod tests;
@@ -28,11 +32,35 @@ pub mod runs;
 
 pub(crate) mod owned_arrays;
 
-pub(crate) fn validate_stored_variant(
-    field: &arrow_schema::Field,
-    array: &arrow_array::ArrayRef,
-    limits: &crate::common::config::StorageLimits,
-) -> Result<(), StorageError> {
-    variant::validate_field(field, variant::EXTENSION)?;
-    variant::validate_array(field, array, limits)
+/// Failures do not publish an artifact or advance any checkpoint boundary.
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("invalid storage input: {0}")]
+    InvalidInput(String),
+    #[error("unsupported storage type: {0}")]
+    Unsupported(String),
+    #[error("checkpoint {resource} exceeds limit {limit}")]
+    ResourceExhausted {
+        resource: &'static str,
+        limit: usize,
+    },
+    #[error("checkpoint encoding failed: {0}")]
+    Encoding(String),
+    #[error("corrupt checkpoint artifact: {0}")]
+    Corruption(String),
+}
+
+pub(super) fn bound(resource: &'static str, size: usize, limit: usize) -> Result<(), StorageError> {
+    if size > limit {
+        return Err(StorageError::ResourceExhausted { resource, limit });
+    }
+    Ok(())
+}
+
+pub(super) fn invalid(error: impl std::fmt::Display) -> StorageError {
+    StorageError::InvalidInput(error.to_string())
+}
+
+pub(super) fn corrupt(error: impl std::fmt::Display) -> StorageError {
+    StorageError::Corruption(error.to_string())
 }

@@ -218,6 +218,7 @@ fn segment_reader(
             hold,
         }),
         FileReader::new(object.clone(), reads.clone()),
+        reads,
         vec![SegmentSpec {
             offset: 0,
             length: model.len() as u32,
@@ -226,7 +227,6 @@ fn segment_reader(
         .into(),
         vec![crc32c::crc32c(model)].into(),
         Arc::new(MemoryConsumer::new("cache test").register(&pool)),
-        reads.registration,
     )
 }
 
@@ -286,7 +286,7 @@ async fn c4_cancelled_leader_hands_off_to_live_waiter() {
         result = &mut second => panic!("waiter did not join flight: {result:?}"),
         _ = cache.flights.waiter_entered.notified() => {},
     }
-    leader.registration.cancel();
+    leader.reads.registration.cancel();
     assert!(matches!(
         error::from_vortex(first.await.unwrap_err()),
         EngineError::Cancelled
@@ -296,7 +296,7 @@ async fn c4_cancelled_leader_hands_off_to_live_waiter() {
         model
     );
     assert_eq!(memory.ranges.lock().unwrap().requests.len(), 2);
-    assert!(!waiter.registration.is_cancelled());
+    assert!(!waiter.reads.registration.is_cancelled());
     cache.close().await;
 }
 
@@ -469,7 +469,7 @@ async fn waiter_cancellation_does_not_cancel_origin_owner() {
         result = &mut second => panic!("waiter did not join flight: {result:?}"),
         _ = cache.flights.waiter_entered.notified() => {},
     }
-    waiter.registration.cancel();
+    waiter.reads.registration.cancel();
     assert!(matches!(
         error::from_vortex(second.await.unwrap_err()),
         EngineError::Cancelled

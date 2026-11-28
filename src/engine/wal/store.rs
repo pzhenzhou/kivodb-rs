@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 
 use super::codec::{self, corrupt, invalid};
 use super::history::HistoryLog;
+#[cfg(test)]
+use super::history::{self, BackendLockPause};
 use super::prepared::PreparedAppend;
 use super::*;
 use crate::common::config::WalConfig;
@@ -382,19 +384,26 @@ impl WalStore {
             self.history_config(&destination),
             self.shared.database_id.clone(),
         )?);
-        // A newly published history contains only its initial schema, no data.
-        let mut reader = log.recover(RecoveryBaseline {
-            checkpoint: RevisionToken {
-                identity: id.clone(),
-                revision: 0,
-            },
-            manifest_generation: 0,
-            schemas: vec![],
-        })?;
-        if reader.next()?.is_some() {
-            return Err(corrupt("new history contains records"));
+        let recovered = (|| -> Result<(), WalError> {
+            // A newly published history contains only its initial schema, no data.
+            let mut reader = log.recover(RecoveryBaseline {
+                checkpoint: RevisionToken {
+                    identity: id.clone(),
+                    revision: 0,
+                },
+                manifest_generation: 0,
+                schemas: vec![],
+            })?;
+            if reader.next()?.is_some() {
+                return Err(corrupt("new history contains records"));
+            }
+            log.finish_recovery(reader)?;
+            Ok(())
+        })();
+        if let Err(error) = recovered {
+            let _ = log.close();
+            return Err(error);
         }
-        log.finish_recovery(reader)?;
         Ok(log)
     }
 
@@ -487,6 +496,11 @@ impl WalStore {
             .join(history_name(id))
     }
 
+    #[cfg(test)]
+    pub(super) fn pause_next_backend_lock_fence(&self, id: &LogIdentity) -> BackendLockPause {
+        history::pause_next_backend_lock_fence(self.history_directory(id))
+    }
+
     fn start(config: WalConfig, database_id: String, initialize: bool) -> Result<Self, WalError> {
         config.validate().map_err(|e| invalid(e.to_string()))?;
         if database_id.is_empty() {
@@ -519,128 +533,159 @@ impl WalStore {
             fs::TryLockError::WouldBlock => WalError::Locked { path: path.into() },
             fs::TryLockError::Error(e) => io_error("lock WAL root", e),
         })?;
-        let entries = fs::read_dir(path)
-            .map_err(|e| io_error("scan WAL root", e))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| io_error("scan WAL root", e))?;
-        if initialize {
-            if existed || entries.iter().any(|e| e.file_name() != LOCK) {
-                return Err(WalError::AlreadyInitialized { path: path.into() });
-            }
-            fs::create_dir(path.join(HISTORIES))
-                .map_err(|e| io_error("create histories directory", e))?;
-            let metadata = StoreIdentity {
-                format_version: 2,
-                database_id: database_id.clone(),
-            };
-            let bytes = codec::json(&metadata, config.max_record_bytes)?;
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path.join(STORE))
-                .map_err(|e| io_error("create WAL identity", e))?;
-            file.write_all(&bytes)
-                .and_then(|_| file.sync_all())
-                .map_err(|e| io_error("sync WAL identity", e))?;
-            // Persist root and any newly created ancestors before returning.
-            for parent in path.ancestors() {
-                sync_directory(if parent.as_os_str().is_empty() {
-                    Path::new(".")
-                } else {
-                    parent
-                })?;
-            }
-        } else {
-            if entries
-                .iter()
-                .any(|e| e.path().extension().is_some_and(|v| v == "raftlog"))
-            {
-                return Err(WalError::UnsupportedVersion {
-                    format: "database layout",
-                    version: 1,
-                });
-            }
-            let file = File::open(path.join(STORE)).map_err(|e| {
-                if e.kind() == io::ErrorKind::NotFound {
-                    WalError::NotInitialized { path: path.into() }
-                } else {
-                    io_error("open WAL identity", e)
-                }
-            })?;
-            let mut bytes = Vec::new();
-            file.take(config.max_record_bytes + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|e| io_error("read WAL identity", e))?;
-            codec::limit(
-                "store identity",
-                bytes.len() as u64,
-                config.max_record_bytes,
-            )?;
-            let metadata: StoreIdentity = codec::parse_json(&bytes, &config)?;
-            if metadata.format_version != 2 {
-                return Err(WalError::UnsupportedVersion {
-                    format: "database layout",
-                    version: metadata.format_version as u64,
-                });
-            }
-            if metadata.database_id != database_id {
-                return Err(WalError::DatabaseIdentityMismatch {
-                    expected: database_id,
-                    actual: metadata.database_id,
-                });
-            }
-        }
         let mut histories = HashMap::new();
-        for entry in
-            fs::read_dir(path.join(HISTORIES)).map_err(|e| io_error("scan histories", e))?
-        {
-            let entry = entry.map_err(|e| io_error("scan history", e))?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with(".creating-") {
-                continue;
-            }
-            if name.len() != 64
-                || !name.bytes().all(|b| b.is_ascii_hexdigit())
-                || !entry
-                    .file_type()
-                    .map_err(|e| io_error("inspect history", e))?
-                    .is_dir()
-            {
-                return Err(corrupt("invalid history directory"));
-            }
-            let child_config = WalConfig {
-                dir: entry.path().to_string_lossy().into_owned(),
-                ..config.clone()
-            };
-            let log = Arc::new(HistoryLog::open(child_config, database_id.clone())?);
-            let mut records = log.histories()?;
-            if records.len() != 1 {
-                return Err(corrupt("history directory must contain one identity"));
-            }
-            let metadata = records.pop().expect("one checked history");
-            if history_name(&metadata.identity) != name {
-                return Err(corrupt("history directory identity mismatch"));
-            }
-            let id = metadata.identity.clone();
-            let value = if metadata.retired {
-                // Finish physical cleanup if a crash followed the durable marker.
-                log.purge(&id)?;
-                log.close()?;
-                Entry::Retired(metadata)
+        let startup = (|| -> Result<(), WalError> {
+            let entries = fs::read_dir(path)
+                .map_err(|e| io_error("scan WAL root", e))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| io_error("scan WAL root", e))?;
+            if initialize {
+                if existed || entries.iter().any(|e| e.file_name() != LOCK) {
+                    return Err(WalError::AlreadyInitialized { path: path.into() });
+                }
+                fs::create_dir(path.join(HISTORIES))
+                    .map_err(|e| io_error("create histories directory", e))?;
+                let metadata = StoreIdentity {
+                    format_version: 2,
+                    database_id: database_id.clone(),
+                };
+                let bytes = codec::json(&metadata, config.max_record_bytes)?;
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path.join(STORE))
+                    .map_err(|e| io_error("create WAL identity", e))?;
+                file.write_all(&bytes)
+                    .and_then(|_| file.sync_all())
+                    .map_err(|e| io_error("sync WAL identity", e))?;
+                // Persist root and any newly created ancestors before returning.
+                for parent in path.ancestors() {
+                    sync_directory(if parent.as_os_str().is_empty() {
+                        Path::new(".")
+                    } else {
+                        parent
+                    })?;
+                }
             } else {
-                Entry::Open(log)
-            };
-            if histories.insert(id, value).is_some() {
-                return Err(corrupt("duplicate history identity"));
+                if entries
+                    .iter()
+                    .any(|e| e.path().extension().is_some_and(|v| v == "raftlog"))
+                {
+                    return Err(WalError::UnsupportedVersion {
+                        format: "database layout",
+                        version: 1,
+                    });
+                }
+                let file = File::open(path.join(STORE)).map_err(|e| {
+                    if e.kind() == io::ErrorKind::NotFound {
+                        WalError::NotInitialized { path: path.into() }
+                    } else {
+                        io_error("open WAL identity", e)
+                    }
+                })?;
+                let mut bytes = Vec::new();
+                file.take(config.max_record_bytes + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| io_error("read WAL identity", e))?;
+                codec::limit(
+                    "store identity",
+                    bytes.len() as u64,
+                    config.max_record_bytes,
+                )?;
+                let metadata: StoreIdentity = codec::parse_json(&bytes, &config)?;
+                if metadata.format_version != 2 {
+                    return Err(WalError::UnsupportedVersion {
+                        format: "database layout",
+                        version: metadata.format_version as u64,
+                    });
+                }
+                if metadata.database_id != database_id {
+                    return Err(WalError::DatabaseIdentityMismatch {
+                        expected: database_id.clone(),
+                        actual: metadata.database_id,
+                    });
+                }
             }
-            codec::limit(
-                "active histories",
-                histories
-                    .values()
-                    .filter(|e| matches!(e, Entry::Open(_)))
-                    .count() as u64,
-                config.max_open_logs as u64,
-            )?;
+            for entry in
+                fs::read_dir(path.join(HISTORIES)).map_err(|e| io_error("scan histories", e))?
+            {
+                let entry = entry.map_err(|e| io_error("scan history", e))?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(".creating-") {
+                    continue;
+                }
+                if name.len() != 64
+                    || !name.bytes().all(|b| b.is_ascii_hexdigit())
+                    || !entry
+                        .file_type()
+                        .map_err(|e| io_error("inspect history", e))?
+                        .is_dir()
+                {
+                    return Err(corrupt("invalid history directory"));
+                }
+                let child_config = WalConfig {
+                    dir: entry.path().to_string_lossy().into_owned(),
+                    ..config.clone()
+                };
+                let log = Arc::new(HistoryLog::open(child_config, database_id.clone())?);
+                struct InspectedHistory {
+                    id: LogIdentity,
+                    entry: Entry,
+                }
+                let inspected = (|| -> Result<InspectedHistory, WalError> {
+                    let mut records = log.histories()?;
+                    if records.len() != 1 {
+                        return Err(corrupt("history directory must contain one identity"));
+                    }
+                    let metadata = records.pop().expect("one checked history");
+                    if history_name(&metadata.identity) != name {
+                        return Err(corrupt("history directory identity mismatch"));
+                    }
+                    let id = metadata.identity.clone();
+                    let entry = if metadata.retired {
+                        // Finish physical cleanup if a crash followed the durable marker.
+                        log.purge(&id)?;
+                        log.close()?;
+                        Entry::Retired(metadata)
+                    } else {
+                        Entry::Open(log.clone())
+                    };
+                    Ok(InspectedHistory { id, entry })
+                })();
+                let InspectedHistory { id, entry } = match inspected {
+                    Ok(inspected) => inspected,
+                    Err(error) => {
+                        let _ = log.close();
+                        return Err(error);
+                    }
+                };
+                if histories.contains_key(&id) {
+                    if matches!(entry, Entry::Open(_)) {
+                        let _ = log.close();
+                    }
+                    return Err(corrupt("duplicate history identity"));
+                }
+                histories.insert(id, entry);
+                codec::limit(
+                    "active histories",
+                    histories
+                        .values()
+                        .filter(|e| matches!(e, Entry::Open(_)))
+                        .count() as u64,
+                    config.max_open_logs as u64,
+                )?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = startup {
+            for entry in histories.into_values() {
+                if let Entry::Open(log) = entry {
+                    let _ = log.close();
+                }
+            }
+            let _ = lock.unlock();
+            drop(lock);
+            return Err(error);
         }
         Ok(Self {
             shared: Arc::new(Shared {

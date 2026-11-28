@@ -19,16 +19,20 @@ async fn initialize(fixture: &Fixture) -> Recovered {
         .unwrap()
 }
 fn transaction(fixture: &Fixture, current: Recovered) -> Transaction<Store> {
+    let config = GcConfig {
+        list_page: 1,
+        scan_bytes: 8 << 20,
+        ..GcConfig::default()
+    };
+    let lease = crate::protection::Registry::with_ledger(fixture.ledger.clone(), config.clone())
+        .reserve_workspace(config.scan_bytes)
+        .unwrap();
     Transaction::new(
         current,
         fixture.writer.clone(),
         fixture.store.clone(),
-        fixture.ledger.clone(),
-        GcConfig {
-            list_page: 1,
-            scan_bytes: 8 << 20,
-            ..GcConfig::default()
-        },
+        lease,
+        config,
     )
     .unwrap()
 }
@@ -420,16 +424,21 @@ async fn graph_chunks_recover_across_pack_snapshot_and_current_faults() {
         .await;
         let head = root(&fixture, "a", &leaf, None, &[], 2).await;
         let reopen = |current| {
+            let config = GcConfig {
+                scan_bytes: 1 << 20,
+                list_page: 1,
+                ..GcConfig::default()
+            };
+            let lease =
+                crate::protection::Registry::with_ledger(fixture.ledger.clone(), config.clone())
+                    .reserve_workspace(config.scan_bytes)
+                    .unwrap();
             Transaction::new(
                 current,
                 fixture.writer.clone(),
                 fixture.store.clone(),
-                fixture.ledger.clone(),
-                GcConfig {
-                    scan_bytes: 1 << 20,
-                    list_page: 1,
-                    ..GcConfig::default()
-                },
+                lease,
+                config,
             )
             .unwrap()
         };

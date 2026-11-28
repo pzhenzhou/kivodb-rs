@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::{ANALYTICS_DATA_MAX_BYTES, ConfigError, kivo_config};
+use super::{ANALYTICS_DATA_MAX_BYTES, ConfigError, sections};
 
 /// Compaction policy and per-job limits. Defaults are calibrated by CP-D-03
 /// (`compaction-design.md` section 10); they are not production guarantees.
@@ -87,7 +87,7 @@ impl CompactionConfig {
             (self.io_budget_window, "compaction.io_budget_window"),
             (self.commit_window_target, "compaction.commit_window_target"),
         ] {
-            kivo_config::validate_duration(value, false, field)?;
+            sections::validate_duration(value, false, field)?;
         }
         if !(1..=16).contains(&self.workers)
             || !(2..=8).contains(&self.max_inputs)
@@ -167,9 +167,9 @@ impl Default for GcConfig {
 impl GcConfig {
     pub fn validate(&self) -> Result<(), config::ConfigError> {
         self.persistence.validate()?;
-        super::kivo_config::validate_duration(self.interval, false, "gc.interval")?;
-        super::kivo_config::validate_duration(self.timeout, false, "gc.timeout")?;
-        super::kivo_config::validate_duration(self.sweep_interval, false, "gc.sweep_interval")?;
+        sections::validate_duration(self.interval, false, "gc.interval")?;
+        sections::validate_duration(self.timeout, false, "gc.timeout")?;
+        sections::validate_duration(self.sweep_interval, false, "gc.sweep_interval")?;
         if self.list_page == 0
             || self.list_page > 1000
             || self.max_objects < self.list_page

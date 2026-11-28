@@ -10,7 +10,7 @@ use vortex::buffer::Buffer;
 use vortex::scan::selection::Selection;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 
-use super::objects::FileDeletions;
+use super::cache::FileDeletions;
 use crate::common::config::WriteConfig;
 use crate::common::schema::TableDef;
 use crate::directory::DirectorySnapshot;

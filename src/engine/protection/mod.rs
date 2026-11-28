@@ -1,19 +1,25 @@
-//! Pin ownership and retirement exclusion, independent of collector execution.
+//! Pin ownership, root capabilities, and retirement exclusion, independent of collector execution.
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
+use crate::authority::BootstrapRoot;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 pub(crate) use crate::format::references as edges;
-use crate::object_store::{ListedObject, ObjectIdentity};
-pub(crate) mod output;
+use crate::object_store::{self, ListedObject, ObjectIdentity};
+use crate::resources::{Claim, Lease};
 pub(crate) mod provenance;
-pub(crate) mod retirement;
-mod root;
-pub(crate) use output::Output;
-pub(crate) use root::Root;
+pub(crate) use provenance::Output;
+
+pub(crate) fn poisoned<T>(_: PoisonError<T>) -> EngineError {
+    EngineError::ComponentFailed {
+        component: "GC protection",
+        reason: "poisoned registry or output owner".into(),
+    }
+}
+
 #[derive(Clone)]
-enum Protection {
+pub(super) enum Protection {
     Root(Arc<ObjectIdentity>),
     Prefix(String),
     Key(String),
@@ -30,9 +36,9 @@ struct State {
 #[derive(Default)]
 pub(crate) struct Registry {
     state: Mutex<State>,
-    pub(crate) ledger: Arc<crate::resources::Ledger>,
+    ledger: Arc<crate::resources::Ledger>,
     limits: crate::common::config::GcConfig,
-    pub(crate) changed: tokio::sync::Notify,
+    changed: tokio::sync::Notify,
 }
 #[must_use]
 pub(crate) struct Pin {
@@ -55,6 +61,73 @@ impl Drop for Pin {
         }
     }
 }
+
+/// A clone retains the original pin. A saved identity cannot create this value.
+#[must_use]
+pub(crate) struct Root {
+    object: ObjectIdentity,
+    children: OnceLock<Vec<ObjectIdentity>>,
+    _pin: Arc<Pin>,
+}
+impl Root {
+    pub(super) fn belongs_to(&self, registry: &Arc<Registry>) -> bool {
+        self._pin
+            .registry
+            .upgrade()
+            .is_some_and(|owner| Arc::ptr_eq(&owner, registry))
+    }
+
+    pub(crate) fn matches_manifest(&self, manifest: &ObjectIdentity) -> bool {
+        &self.object == manifest
+    }
+
+    /// The bootstrap authority pins identity before remote bytes are read.
+    /// Authenticate those bytes before using their outgoing references as proof.
+    pub(crate) fn authenticate(&self, bytes: &[u8]) -> Result<(), EngineError> {
+        if bytes.len() as u64 != self.object.length
+            || object_store::digest(bytes) != self.object.sha256
+        {
+            return Err(failure::corrupt("root capability manifest identity"));
+        }
+        let children = edges::manifest(bytes)?;
+        if let Some(old) = self.children.get() {
+            if old != &children {
+                return Err(failure::corrupt("root edges changed"));
+            }
+        } else {
+            let _ = self.children.set(children);
+        }
+        Ok(())
+    }
+
+    pub(super) fn children(&self) -> Result<&[ObjectIdentity], EngineError> {
+        self.children
+            .get()
+            .map(Vec::as_slice)
+            .ok_or_else(|| failure::corrupt("unauthenticated root edges"))
+    }
+}
+
+/// An accepted attempt keeps its key closed and its completion capacity until
+/// its durable result is confirmed. It never creates a permanent tombstone.
+#[must_use]
+pub(crate) struct Reservation {
+    registry: Arc<Registry>,
+    object: ListedObject,
+    pub lease: Arc<Lease>,
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let removed = self
+            .registry
+            .state
+            .lock()
+            .ok()
+            .and_then(|mut state| state.retiring.remove(self.object.key.as_str()));
+        drop(removed);
+    }
+}
+
 impl Registry {
     /// Reject before accepting a maintenance owner when startup has not yet
     /// established complete protection. Rejection creates no retry debt.
@@ -86,8 +159,60 @@ impl Registry {
         }
     }
 
-    fn protect(self: &Arc<Self>, protection: Protection) -> Result<Arc<Pin>, EngineError> {
-        let mut state = self.state.lock().map_err(output::poisoned)?;
+    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.changed.notified()
+    }
+
+    pub(crate) fn reserve_workspace(&self, bytes: u64) -> Result<Arc<Lease>, EngineError> {
+        self.ledger
+            .reserve(
+                &mut self.ledger.lock(),
+                vec![Claim::global("GC graph workspace", bytes, bytes)],
+                "GC graph owner",
+            )
+            .map(Arc::new)
+    }
+
+    pub(crate) fn reserve_completion(
+        &self,
+        bytes: u64,
+        limit: u64,
+    ) -> Result<Arc<Lease>, EngineError> {
+        self.ledger
+            .reserve(
+                &mut self.ledger.lock(),
+                vec![Claim::global("GC completion", bytes, limit)],
+                "GC completion reserve",
+            )
+            .map(Arc::new)
+    }
+
+    pub(super) fn check_healthy(&self) -> Result<(), EngineError> {
+        drop(self.state.lock().map_err(poisoned)?);
+        Ok(())
+    }
+
+    pub(super) fn reserve_proof(
+        &self,
+        bytes: u64,
+        phase: &'static str,
+    ) -> Result<Lease, EngineError> {
+        self.ledger.reserve(
+            &mut self.ledger.lock(),
+            vec![Claim::global(
+                "GC construction proof",
+                bytes,
+                self.limits.scan_bytes,
+            )],
+            phase,
+        )
+    }
+
+    pub(super) fn protect(
+        self: &Arc<Self>,
+        protection: Protection,
+    ) -> Result<Arc<Pin>, EngineError> {
+        let mut state = self.state.lock().map_err(poisoned)?;
         let key = match &protection {
             Protection::Root(o) => o.key.as_str(),
             Protection::Prefix(p) | Protection::Key(p) => p,
@@ -123,6 +248,89 @@ impl Registry {
         self.protect(Protection::Root(Arc::new(object)))
     }
 
+    /// The authority module alone issues BootstrapRoot after confirmed creation
+    /// or fencing. No bare identity API exists on the production path.
+    pub(crate) fn bootstrap(
+        self: &Arc<Self>,
+        authority: &BootstrapRoot,
+    ) -> Result<Arc<Root>, EngineError> {
+        let object = authority.object().clone();
+        if !object.key.as_str().starts_with("rust-v1/")
+            && self.state.lock().map_err(poisoned)?.ready
+        {
+            return Err(failure::corrupt(
+                "bootstrap requires deletion-disabled recovery",
+            ));
+        }
+        let pin = self.protect(Protection::Root(Arc::new(object.clone())))?;
+        let children = OnceLock::new();
+        if object.key.as_str().starts_with("rust-v1/") {
+            // Initial C=0 manifests have no external owning references. The
+            // authority module validates the empty initial manifest on reopen.
+            let _ = children.set(Vec::new());
+        }
+        Ok(Arc::new(Root {
+            object,
+            children,
+            _pin: pin,
+        }))
+    }
+
+    pub(super) fn constructed(
+        self: &Arc<Self>,
+        object: ObjectIdentity,
+        children: Vec<ObjectIdentity>,
+    ) -> Result<Arc<Root>, EngineError> {
+        let pin = self.protect(Protection::Root(Arc::new(object.clone())))?;
+        Ok(Arc::new(Root {
+            object,
+            children: OnceLock::from(children),
+            _pin: pin,
+        }))
+    }
+
+    pub(crate) fn reserve_retirement(
+        self: &Arc<Self>,
+        object: &ListedObject,
+        epoch: u64,
+    ) -> Result<Option<Reservation>, EngineError> {
+        // One bounded single-object request/response plus its exact identity.
+        let bytes = object.key.as_str().len() as u64 + object.version.0.len() as u64 + 512 + 16384;
+        let lease = Arc::new(self.ledger.reserve(
+            &mut self.ledger.lock(),
+            vec![Claim::global(
+                "GC retirement metadata",
+                bytes,
+                self.limits.request_bytes,
+            )],
+            "GC retirement",
+        )?);
+        let owned = object.clone();
+        let mut state = self.state.lock().map_err(poisoned)?;
+        // Linearizes against all root and output admission. A stale graph
+        // capture cannot authorize even a previously discovered candidate.
+        if epoch == u64::MAX || state.epoch != epoch {
+            return Ok(None);
+        }
+        if state.pins.values().any(|pin| match pin {
+            Protection::Root(root) => root.key == object.key,
+            Protection::Key(key) => key == object.key.as_str(),
+            Protection::Prefix(prefix) => object.key.as_str().starts_with(prefix),
+        }) {
+            return Ok(None);
+        }
+        if state.retiring.contains_key(object.key.as_str()) {
+            return Err(failure::corrupt("duplicate retirement owner"));
+        }
+        state.retiring.insert(object.key.as_str().into(), owned);
+        drop(state);
+        Ok(Some(Reservation {
+            registry: self.clone(),
+            object: object.clone(),
+            lease,
+        }))
+    }
+
     pub(crate) fn authority(
         self: &Arc<Self>,
         history: &crate::common::identity::LogIdentity,
@@ -132,8 +340,8 @@ impl Registry {
             return Err(crate::domain::failure::corrupt("foreign root authority"));
         }
         let key = format!("{}/{}", history.table_id, history.history_epoch);
-        let object = Arc::new(root.object().clone());
-        let mut state = self.state.lock().map_err(output::poisoned)?;
+        let object = Arc::new(root.object.clone());
+        let mut state = self.state.lock().map_err(poisoned)?;
         let previous = state.authorities.insert(key, object);
         state.epoch = state.epoch.saturating_add(1);
         drop(state);
@@ -158,7 +366,7 @@ impl Registry {
             head.current.history.table_id, head.current.history.history_epoch
         );
         let object = Arc::new(head.current.manifest.clone());
-        let mut state = self.state.lock().map_err(output::poisoned)?;
+        let mut state = self.state.lock().map_err(poisoned)?;
         let previous = state.authorities.insert(key, object);
         state.epoch = state.epoch.saturating_add(1);
         drop(state);
@@ -200,7 +408,7 @@ impl Registry {
     pub(crate) fn capture(&self) -> Result<Capture, EngineError> {
         for _ in 0..3 {
             let count = {
-                let state = self.state.lock().map_err(output::poisoned)?;
+                let state = self.state.lock().map_err(poisoned)?;
                 state.authorities.len().saturating_add(state.pins.len())
             };
             failure::bound(
@@ -211,7 +419,7 @@ impl Registry {
             let mut captured = Vec::with_capacity(count);
             let epoch;
             {
-                let state = self.state.lock().map_err(output::poisoned)?;
+                let state = self.state.lock().map_err(poisoned)?;
                 epoch = state.epoch;
                 if state.authorities.len().saturating_add(state.pins.len()) > captured.capacity() {
                     continue;

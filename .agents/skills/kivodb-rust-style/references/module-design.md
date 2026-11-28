@@ -404,22 +404,28 @@ representation is a violation of §2, not one of these cases.
 
 For a change that adds or changes a module boundary:
 
-1. List the design decisions the change touches. For each, name the one module
+1. Run `deslop-please --allow .agents/deslop-allow` (see
+   [tooling.md](tooling.md)) to detect new cycles, tangles, field leaks,
+   shallow modules, wide directories, or long files. Evaluate every diagnostic
+   against `engineering-contracts.md` and the semantic rules below before
+   fixing from first principles or proposing a reviewed allowlist entry.
+2. List the design decisions the change touches. For each, name the one module
    that owns it (1.1). Two names mean a leak.
-2. List the new interface items. For each, name the caller that needs it
+3. List the new interface items. For each, name the caller that needs it
    (1.3). No caller means remove it.
-3. Read each new method. Mark the ones that only forward (1.4) or that repeat
+4. Read each new method. Mark the ones that only forward (1.4) or that repeat
    the layer below (1.5).
-4. List the new configuration keys. For each, give the reason that an operator
+5. List the new configuration keys. For each, give the reason that an operator
    must choose it (1.6).
-5. List the new or changed state fields. For each, name its concept and that
+6. List the new or changed state fields. For each, name its concept and that
    concept's authority (§2). Mark a field that a second component also stores
    (2.1), that other fields can compute (2.2), that forms invalid combinations
    with other fields (2.3.1), or that means the same as another field, variant
    or value (2.3.2).
-6. For each new or changed function result, list its outcomes and the one
+7. For each new or changed function result, list its outcomes and the one
    channel of each (2.3.3).
-7. Search for a second definition of each new constant and name (2.5, 2.6).
-8. Report each finding with the file and line, the rule, the knowledge that
+8. Search for a second definition of each new constant and name (2.5, 2.6).
+9. Report each finding with the file and line, the rule, the knowledge that
    leaks or the cost the caller pays, and the corrected form, as `SKILL.md`
-   "When you review code" requires.
+   "When you review code" requires. For structural fixes flagged by
+   `deslop-please`, include a before/after diagram.

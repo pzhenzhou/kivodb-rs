@@ -12,13 +12,13 @@ mod scan;
 mod tests;
 mod value;
 pub use budget::ExactResources;
-pub use directory::BbtreeDirectory;
+pub use directory::{BbtreeDirectory, LocalRewrite};
 
 mod rewrite;
 #[cfg(test)]
 mod rewrite_tests;
 
-pub use rewrite::{LocalRewrite, RewriteCounts};
+pub use rewrite::RewriteCounts;
 
 pub(crate) mod persist;
 

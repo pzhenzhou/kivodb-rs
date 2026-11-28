@@ -5,8 +5,8 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, BinaryArray, BooleanArray, RecordBatch, StringArray, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
-use super::directory::BbtreeDirectory;
 use super::shard::Shard;
+use super::value::Files;
 use crate::common::config::ArtifactCaps;
 use crate::common::identity::LogIdentity;
 use crate::directory::{ExactMutation, Generation};
@@ -115,99 +115,52 @@ pub(crate) fn delta(
 }
 
 pub(crate) use crate::format::exact::snapshot_schema;
-impl BbtreeDirectory {
-    pub(crate) fn snapshot_bytes(
-        &self,
-        checkpoint: u64,
-        caps: ArtifactCaps,
-    ) -> Result<Vec<u8>, EngineError> {
-        let schema = snapshot_schema(metadata(
-            &self.identity,
-            "analytics-pk-index/1",
-            self.generation,
-            checkpoint,
-        ));
-        let shards = &self.remote.shards;
-        let files = &self.files.keys;
-        let objects = shards
-            .iter()
-            .map(|shard| values::object(&shard.object))
-            .chain(files.iter().map(|_| arrays::Cell::Null))
-            .collect::<Vec<_>>();
-        let columns: Vec<ArrayRef> = vec![
-            arrays::array(schema.field(0), &objects).map_err(failure::corrupt)?,
-            Arc::new(BinaryArray::from_iter(
-                shards
-                    .iter()
-                    .map(|shard| Some(shard.local.lower.as_slice()))
-                    .chain(files.iter().map(|_| None)),
-            )),
-            Arc::new(UInt64Array::from_iter(
-                shards
-                    .iter()
-                    .map(|shard| {
-                        Some(match shard.local.layout {
-                            super::shard::KeyLayout::Fixed16 => 1,
-                            super::shard::KeyLayout::Variable => 2,
-                        })
+
+pub(super) fn snapshot_bytes(
+    identity: &LogIdentity,
+    generation: Generation,
+    checkpoint: u64,
+    shards: &[StoredShard],
+    files: &Files,
+    caps: ArtifactCaps,
+) -> Result<Vec<u8>, EngineError> {
+    let schema = snapshot_schema(metadata(
+        identity,
+        "analytics-pk-index/1",
+        generation,
+        checkpoint,
+    ));
+    let (file_count, numbers, cluster_mins, file_ids) = files.snapshot_columns(shards.len());
+    let objects = shards
+        .iter()
+        .map(|shard| values::object(&shard.object))
+        .chain((0..file_count).map(|_| arrays::Cell::Null))
+        .collect::<Vec<_>>();
+    let columns: Vec<ArrayRef> = vec![
+        arrays::array(schema.field(0), &objects).map_err(failure::corrupt)?,
+        Arc::new(BinaryArray::from_iter(
+            shards
+                .iter()
+                .map(|shard| Some(shard.local.lower.as_slice()))
+                .chain((0..file_count).map(|_| None)),
+        )),
+        Arc::new(UInt64Array::from_iter(
+            shards
+                .iter()
+                .map(|shard| {
+                    Some(match shard.local.layout {
+                        super::shard::KeyLayout::Fixed16 => 1,
+                        super::shard::KeyLayout::Variable => 2,
                     })
-                    .chain(files.iter().map(|_| None)),
-            )),
-            Arc::new(UInt64Array::from_iter(
-                shards.iter().map(|_| None).chain(
-                    files
-                        .iter()
-                        .enumerate()
-                        .map(|(number, _)| Some(number as u64)),
-                ),
-            )),
-            Arc::new(BinaryArray::from_iter(
-                shards
-                    .iter()
-                    .map(|_| None)
-                    .chain(files.iter().map(|file| Some(file.cluster_min()))),
-            )),
-            Arc::new(StringArray::from_iter(
-                shards
-                    .iter()
-                    .map(|_| None)
-                    .chain(files.iter().map(|file| Some(file.file_id()))),
-            )),
-        ];
-        let batch = RecordBatch::try_new(schema, columns).map_err(failure::corrupt)?;
-        codec::encode(&batch, caps).map_err(failure::corrupt)
-    }
-
-    pub(crate) fn shard_payload(&self, index: usize) -> &[u8] {
-        self.shards[index].bytes()
-    }
-
-    pub(crate) fn shard_objects(&self) -> impl Iterator<Item = (usize, Option<Arc<ObjectRef>>)> {
-        let known: HashMap<_, _> = self
-            .remote
-            .shards
-            .iter()
-            .map(|old| (Arc::as_ptr(&old.local) as usize, old.object.clone()))
-            .collect();
-        self.shards
-            .iter()
-            .enumerate()
-            .map(move |(index, shard)| (index, known.get(&(Arc::as_ptr(shard) as usize)).cloned()))
-    }
-
-    pub(crate) fn bind_shards(&mut self, objects: Vec<Arc<ObjectRef>>) -> Result<(), EngineError> {
-        if objects.len() != self.shards.len() {
-            return Err(failure::corrupt("PK uploaded shard count"));
-        }
-        self.remote.shards = self
-            .shards
-            .iter()
-            .cloned()
-            .zip(objects)
-            .map(|(local, object)| StoredShard { local, object })
-            .collect();
-        Ok(())
-    }
+                })
+                .chain((0..file_count).map(|_| None)),
+        )),
+        numbers,
+        cluster_mins,
+        file_ids,
+    ];
+    let batch = RecordBatch::try_new(schema, columns).map_err(failure::corrupt)?;
+    codec::encode(&batch, caps).map_err(failure::corrupt)
 }
 
 pub(super) fn delta_schema(metadata: HashMap<String, String>) -> SchemaRef {

@@ -73,12 +73,7 @@ pub(super) struct ZonemapStatistics<'a> {
 impl ZonemapStatistics<'_> {
     fn values(&self, column: &LogicalColumn, kind: Statistic) -> Option<ArrayRef> {
         if let Some(path) = self.columns.dynamic.get(&column.name) {
-            let dtype = if matches!(kind, Statistic::Nulls) {
-                &DataType::UInt64
-            } else {
-                &path.target
-            };
-            let unknown = ScalarValue::try_new_null(dtype).ok()?;
+            let unknown = path.null_scalar(kind)?;
             return ScalarValue::iter_to_array(self.files.iter().map(|f| {
                 path.value(self.snapshot, f.id, kind)
                     .unwrap_or_else(|| unknown.clone())
@@ -437,7 +432,7 @@ pub(super) fn rewrite(
                     while fields.iter().any(|f| f.name() == &name) {
                         name.push('_');
                     }
-                    fields.push(Arc::new(Field::new(&name, path.target.clone(), true)));
+                    fields.push(Arc::new(path.virtual_field(&name)));
                     dynamic.insert(name.clone(), path);
                     name
                 });

@@ -393,7 +393,7 @@ fn gc_graph_decode_rejects_missing_digest_invalid_union_and_unknown_coverage() {
         }),
     };
     let mut fields = vec![Field::new("key", DataType::Binary, false)];
-    fields.extend(gc_graph::fields());
+    fields.extend(crate::format::schema::gc_graph_fields());
     let field = Field::new("row", DataType::Struct(fields.into()), false);
     for case in 0..4 {
         let mut cells = vec![Cell::Bytes(record.key().unwrap())];
@@ -537,7 +537,7 @@ fn gc_graph_job_rejects_invalid_identity_cursor_and_phase() {
     }
 
     let mut fields = vec![Field::new("key", DataType::Binary, false)];
-    fields.extend(gc_graph_job::fields());
+    fields.extend(crate::format::schema::gc_graph_job_fields());
     let row_field = Field::new("row", DataType::Struct(fields.into()), false);
     for case in 0..5 {
         let mut cells = vec![Cell::Bytes(initial.key())];

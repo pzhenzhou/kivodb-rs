@@ -153,8 +153,13 @@ impl Shard {
         }))
     }
 
-    pub(super) fn owned_file(&self) -> &OwnedFile {
-        &self._file
+    pub(super) fn install_all(
+        directory: &Path,
+        shards: &[Arc<Self>],
+        local_files: &LocalFiles,
+    ) -> Result<(), EngineError> {
+        let files: Vec<_> = shards.iter().map(|shard| &shard._file).collect();
+        local_files.install(directory, &files)
     }
 
     pub(super) fn restore(

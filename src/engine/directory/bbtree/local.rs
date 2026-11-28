@@ -85,8 +85,7 @@ impl BbtreeDirectory {
         File::open(&self.directory)
             .and_then(|file| file.sync_all())
             .map_err(io)?;
-        let files: Vec<_> = self.shards.iter().map(|shard| shard.owned_file()).collect();
-        self.resources.local_files.install(&self.directory, &files)
+        self.resources.install_shards(&self.directory, &self.shards)
     }
 }
 
@@ -156,7 +155,7 @@ pub(super) fn io(error: std::io::Error) -> EngineError {
 
 impl super::ExactResources {
     pub(crate) fn retire_directory(&self, directory: &Path) -> Result<(), EngineError> {
-        self.local_files.install(directory, &[])?;
+        self.install_empty(directory)?;
         match fs::remove_dir_all(directory) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),

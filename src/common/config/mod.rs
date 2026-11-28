@@ -23,16 +23,18 @@ mod kivo_config;
 mod maintenance;
 mod posting;
 mod schema;
+mod sections;
 mod storage;
 
+pub use config::ConfigError;
 pub use dynamic::DynamicLimits;
-pub use kivo_config::{
-    CatalogConfig, CheckpointConfig, ConfigError, FORMAT_VERSION, KivoConfig, S3Config, WalConfig,
-    WriteConfig,
-};
+pub use kivo_config::KivoConfig;
 pub use maintenance::MaintenanceLimits;
 pub use posting::PostingLimits;
 pub use schema::SchemaLimits;
+pub use sections::{
+    CatalogConfig, CheckpointConfig, FORMAT_VERSION, S3Config, WalConfig, WriteConfig,
+};
 pub use storage::StorageLimits;
 
 mod backlog;

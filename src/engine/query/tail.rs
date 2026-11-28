@@ -11,8 +11,8 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures_util::{TryStreamExt, stream};
 
 use super::access::FileProjection;
-use super::scan::ScanContext;
-use super::snapshot::TailPage;
+use super::registry::Registration;
+use super::snapshot::{QuerySnapshot, TailPage};
 use super::{conform, error};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
@@ -41,14 +41,16 @@ pub(super) fn groups(pages: Vec<TailPage>) -> Vec<Arc<[TailPage]>> {
 }
 
 pub(super) fn scan(
-    context: Arc<ScanContext>,
+    snapshot: Arc<QuerySnapshot>,
+    registration: Arc<Registration>,
     pages: Arc<[TailPage]>,
     projection: FileProjection,
     output: SchemaRef,
     batch_size: usize,
 ) -> SendableRecordBatchStream {
     let state = Scan {
-        context,
+        snapshot,
+        registration,
         pages,
         projection,
         output: output.clone(),
@@ -73,7 +75,7 @@ pub(super) fn scan(
                     .map_err(failure::corrupt)?;
                 continue;
             }
-            if state.context.base.reads.registration.is_cancelled() {
+            if state.registration.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
             let Some(page) = state.pages.get(state.next_page) else {
@@ -87,13 +89,13 @@ pub(super) fn scan(
                     .map(|batch| (batch, state)));
             };
             state.pending = Some(read_page(
-                &state.context,
+                &state.snapshot,
                 page,
                 &state.projection,
                 &state.output,
             )?);
             state.next_page += 1;
-            if state.context.base.reads.registration.is_cancelled() {
+            if state.registration.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
         }
@@ -103,7 +105,8 @@ pub(super) fn scan(
 }
 
 struct Scan {
-    context: Arc<ScanContext>,
+    snapshot: Arc<QuerySnapshot>,
+    registration: Arc<Registration>,
     pages: Arc<[TailPage]>,
     projection: FileProjection,
     output: SchemaRef,
@@ -114,13 +117,12 @@ struct Scan {
 }
 
 fn read_page(
-    context: &ScanContext,
+    snapshot: &QuerySnapshot,
     page: &TailPage,
     projection: &FileProjection,
     output: &SchemaRef,
 ) -> Result<RecordBatch, EngineError> {
-    let raw = context
-        .snapshot
+    let raw = snapshot
         .view()
         .tail()
         .record(page.id.revision)

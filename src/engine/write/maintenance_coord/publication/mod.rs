@@ -1,0 +1,335 @@
+//! One service-owned checkpoint publication. Retry windows retain the exact CAS
+//! and prepared installation; neither observers nor transport own this protocol.
+use std::fmt::Display;
+use std::sync::Arc;
+
+use tokio::sync::OwnedSemaphorePermit;
+
+pub(in crate::write) use super::checkpoint_state::remote_error;
+use super::checkpoint_state::{
+    FenceAttempt, FinishPublication, Pending, PreparedPublish, PublicationTicket, Remote,
+    RemoteBounds, ResolutionStart, Step,
+};
+use super::table_core::{Table, compaction_update, failed, mark_service_failed};
+use super::{checkpointing, compaction};
+use crate::authority::Head;
+use crate::common::identity::RevisionToken;
+use crate::common::metrics;
+use crate::domain::error::{EngineError, RemotePhase};
+use crate::object_store::control::ControlError;
+use crate::object_store::{MetadataObjects, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey};
+use crate::resources::WorkLimit;
+
+pub(super) fn bind_remote<O: MetadataObjects>(
+    table: &Table,
+    objects: Arc<O>,
+    bounds: RemoteBounds,
+    head: Head,
+) {
+    let generation = table
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .bind_remote(objects, bounds, head);
+    let mut publication = table.publication.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(directories) = &publication.index.view.directories {
+        let mut view = (*publication.index.view).clone();
+        let mut directories = (**directories).clone();
+        directories.generation = generation;
+        view.directories = Some(Arc::new(directories));
+        view.epoch += 1;
+        publication.index.view = Arc::new(view);
+    }
+}
+
+/// Publish the already frozen LocalReady proposal. No new target is captured.
+/// This is explicit maintenance; it does not enable automatic checkpoints.
+pub(super) fn publish(table: &Arc<Table>) -> Result<PublicationTicket, EngineError> {
+    let gate = table.gate.lock().unwrap_or_else(|e| e.into_inner());
+    if gate.dropped {
+        return Err(EngineError::Dropped);
+    }
+    if let Some(operation) = &gate.drop_pending {
+        return Err(EngineError::DropPending {
+            operation: operation.clone(),
+        });
+    }
+    if gate.closed {
+        return Err(EngineError::Closed);
+    }
+    let mut checkpoint_state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+    compaction::handoff(table, &mut checkpoint_state)?;
+    let PreparedPublish {
+        remote,
+        head,
+        id,
+        proposal: analytics,
+        ticket,
+    } = checkpoint_state.prepare_publish(
+        table.service.config.checkpoint.publish,
+        &table.checkpoint_idle,
+    )?;
+    drop(checkpoint_state);
+    let owner = table.clone();
+    spawn_publication(table.clone(), async move {
+        start_analytics(&owner, &remote, head, id, analytics.ok_or_else(failed)?).await
+    });
+    Ok(ticket)
+}
+
+pub(super) fn resume(
+    table: &Arc<Table>,
+    id: &str,
+    fence: bool,
+) -> Result<PublicationTicket, EngineError> {
+    if table.service.health.is_failed() {
+        return Err(failed());
+    }
+    let gate = table.gate.lock().unwrap_or_else(|e| e.into_inner());
+    if gate.dropped {
+        return Err(EngineError::Dropped);
+    }
+    if let Some(operation) = &gate.drop_pending {
+        return Err(EngineError::DropPending {
+            operation: operation.clone(),
+        });
+    }
+    if gate.closed {
+        return Err(EngineError::Closed);
+    }
+    let started = table
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .prepare_resolution(id, &table.checkpoint_idle)?;
+    let (remote, pending, ticket) = match started {
+        ResolutionStart::AlreadyActive(ticket) => return Ok(ticket),
+        ResolutionStart::Started {
+            remote,
+            pending,
+            ticket,
+        } => (remote, pending, ticket),
+    };
+    let owner = table.clone();
+    spawn_publication(table.clone(), async move {
+        if fence {
+            fenced(&owner, &remote, pending).await
+        } else {
+            resolve(
+                &owner,
+                &remote,
+                pending,
+                true,
+                tokio::time::Instant::now() + owner.service.config.checkpoint.retry_round_timeout,
+                owner.service.config.checkpoint.retry_attempts,
+            )
+            .await
+        }
+    });
+    Ok(ticket)
+}
+
+/// Record the step of the running publication task.
+fn phase(table: &Table, step: Step) {
+    table
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_step(step);
+}
+
+fn error(e: impl Display) -> EngineError {
+    EngineError::ComponentFailed {
+        component: "checkpoint publication",
+        reason: e.to_string(),
+    }
+}
+
+fn unknown(table: &Table, id: &str) -> EngineError {
+    EngineError::PublicationUnknown {
+        identity: table.definition.identity().clone(),
+        publication_id: id.into(),
+    }
+}
+
+fn block(table: &Table, e: EngineError) {
+    // Same gate as submission: no operation ID can be allocated after this block.
+    let _gate = table.gate.lock().unwrap_or_else(|e| e.into_inner());
+    table
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .block_publication(e, &table.index_changed);
+}
+
+fn finish(table: &Arc<Table>, result: Result<RevisionToken, EngineError>) {
+    let FinishPublication {
+        compaction_failure,
+        cleanup,
+        published,
+        diagnostic,
+        ..
+    } = {
+        let mut checkpoint_state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = checkpoint_state.finish_publication(
+            table.definition.identity(),
+            &table.checkpoint_idle,
+            &result,
+        );
+        if let Some(error) = &outcome.failure {
+            table
+                .maintenance
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_publication_finished(
+                    outcome.pending,
+                    error.clone(),
+                    outcome.attempts,
+                    &table.service.config.checkpoint,
+                );
+        }
+        outcome
+    };
+    if let Some(error) = &compaction_failure
+        && compaction_update(table, |state| {
+            state.finish_active(Some(error), &table.service.config.compaction)
+        })
+        .is_err()
+    {
+        mark_service_failed(&table.service);
+    }
+    published.send_replace(Some(result));
+    if let Some(cleanup) = cleanup {
+        let table = table.clone();
+        table
+            .service
+            .executors
+            .checkpoint
+            .clone()
+            .spawn(async move {
+                let _ = checkpointing::finish_cleanup(&table, cleanup).await;
+            });
+    }
+    if let Some((orphan, evicted)) = diagnostic {
+        use std::io::Write;
+        let logged = writeln!(
+            std::io::stderr(),
+            "checkpoint_orphan history={:?} publication={} prefix={} last_key={} objects={} possible_bytes={} unknown={}",
+            orphan.identity,
+            orphan.publication_id,
+            orphan.prefix,
+            orphan.last_key,
+            orphan.attempted_objects,
+            orphan.possible_bytes,
+            orphan.outcome_unknown
+        )
+        .is_ok();
+        metrics::orphan_round(orphan.possible_bytes, evicted, logged);
+    }
+    table.index_changed.send_modify(|n| *n = n.wrapping_add(1));
+}
+
+async fn cpu(table: &Table) -> Result<OwnedSemaphorePermit, EngineError> {
+    let queued = std::time::Instant::now();
+    let permit = table
+        .service
+        .checkpoint_cpu
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(error)?;
+    table
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_cpu_wait(queued.elapsed());
+    Ok(permit)
+}
+
+/// One owner shares a deadline and retry allowance across the immutable objects.
+#[allow(clippy::too_many_arguments)]
+async fn upload(
+    table: &Table,
+    remote: &Remote,
+    key: ObjectKey,
+    bytes: ObjectBytes,
+    deadline: tokio::time::Instant,
+    remaining: &mut usize,
+    phase: RemotePhase,
+    publication: &str,
+    work: Option<&WorkLimit>,
+) -> Result<ObjectIdentity, EngineError> {
+    if *remaining == 0 || tokio::time::Instant::now() >= deadline {
+        return Err(EngineError::MaintenanceDeadline {
+            phase: "immutable upload",
+        });
+    }
+    table
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_upload_object(key.as_str(), bytes.len() as u64);
+    let mut last = ControlError::OutcomeUnknown {
+        key: key.as_str().into(),
+    };
+    while *remaining > 0 && tokio::time::Instant::now() < deadline {
+        if let Some(work) = work {
+            work.charge(bytes.len() as u64)?;
+        }
+        table
+            .checkpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_upload_attempt_bytes(bytes.len() as u64);
+        match remote
+            .put_immutable(key.clone(), bytes.clone(), deadline)
+            .await
+        {
+            Ok(id) => return Ok(id),
+            Err(e) => {
+                table
+                    .checkpoint
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_failed_upload_attempt();
+                *remaining -= 1;
+                let retryable = matches!(
+                    e,
+                    ControlError::OutcomeUnknown { .. }
+                        | ControlError::Object(ObjectError::Transient(_))
+                );
+                last = e;
+                if !retryable {
+                    break;
+                }
+            }
+        }
+    }
+    let source = match remote_error(last) {
+        EngineError::Object(source) => source,
+        error => return Err(error),
+    };
+    Err(EngineError::RemotePublication {
+        identity: Arc::new(table.definition.identity().clone()),
+        publication_id: publication.into(),
+        phase,
+        key: key.as_str().into(),
+        cas_may_have_started: table
+            .checkpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cas_may_have_started(),
+        source,
+    })
+}
+
+/// Freeze the analytics graph, then enter the same CURRENT/fence owner as the
+/// legacy writer. A new base is never authoritative before `install` succeeds.
+mod analytics;
+
+use analytics::start_analytics;
+use current::{fenced, resolve};
+use install::{install, spawn_publication};
+
+mod current;
+mod install;

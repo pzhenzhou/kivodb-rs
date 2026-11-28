@@ -1,7 +1,7 @@
 //! Capability forgery, handoff, and resource release checks.
 use std::sync::Arc;
 
-use super::{Registry, edges};
+use super::{Output, Registry, edges};
 use crate::object_store::{self, ObjectBytes, ObjectIdentity, ObjectKey, ObjectVersion};
 
 fn object(output: &super::Output, name: &str) -> ObjectIdentity {
@@ -31,7 +31,7 @@ fn receipt(output: &super::Output, bytes: &ObjectBytes) -> ObjectIdentity {
 #[test]
 fn root_rejects_unprotected_edges_foreign_capabilities_and_changed_receipts() {
     let registry = Arc::new(Registry::default());
-    let output = registry.output().unwrap();
+    let output = Output::open(&registry).unwrap();
     let schema = object(&output, "schema");
     let bytes = manifest(&schema);
     assert!(
@@ -39,7 +39,7 @@ fn root_rejects_unprotected_edges_foreign_capabilities_and_changed_receipts() {
         "identity alone is not output proof"
     );
     drop(output);
-    let output = registry.output().unwrap();
+    let output = Output::open(&registry).unwrap();
     let schema = object(&output, "schema");
     output.confirmed(schema.clone(), vec![]).unwrap();
     let bytes = manifest(&schema);
@@ -48,9 +48,9 @@ fn root_rejects_unprotected_edges_foreign_capabilities_and_changed_receipts() {
     wrong.sha256 = [0; 32];
     assert!(proof.adopt(wrong).is_err());
     let root = proof.adopt(receipt(&output, &bytes)).unwrap();
-    let foreign = Arc::new(Registry::default()).output().unwrap();
+    let foreign = Output::open(&Arc::new(Registry::default())).unwrap();
     assert!(foreign.seal(&bytes, vec![root.clone()]).is_err());
-    let next = registry.output().unwrap();
+    let next = Output::open(&registry).unwrap();
     let inherited = next.seal(&bytes, vec![root.clone()]).unwrap();
     let next_root = inherited.adopt(receipt(&next, &bytes)).unwrap();
     assert_eq!(edges::manifest(bytes.as_slice()).unwrap(), vec![schema]);
@@ -67,7 +67,7 @@ fn root_rejects_unprotected_edges_foreign_capabilities_and_changed_receipts() {
 #[test]
 fn all_output_edges_are_checked_even_when_manifest_does_not_use_output() {
     let registry = Arc::new(Registry::default());
-    let output = registry.output().unwrap();
+    let output = Output::open(&registry).unwrap();
     let schema = object(&output, "schema");
     output.confirmed(schema.clone(), vec![]).unwrap();
     let unknown = ObjectIdentity {

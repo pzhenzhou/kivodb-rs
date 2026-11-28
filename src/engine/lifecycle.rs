@@ -122,7 +122,7 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
     }
 
     pub(crate) fn recovery_complete(&self) {
-        self.writers.protection.recovered();
+        self.writers.mark_protection_recovered();
     }
 
     pub(crate) fn gc_client(&self) -> Arc<crate::gc::Client> {
@@ -130,15 +130,43 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
     }
 
     pub(crate) fn protection(&self) -> Arc<crate::protection::Registry> {
-        self.writers.protection.clone()
+        self.writers.protection_registry()
     }
 
     pub(crate) fn resources(&self) -> Arc<crate::resources::Ledger> {
         self.writers.resources.clone()
     }
 
-    pub(crate) fn queries(&self) -> &Arc<crate::query::QueryService> {
-        &self.writers.queries
+    pub(crate) async fn open_query_storage(&self) -> Result<(), CatalogError> {
+        self.writers
+            .open_query_storage()
+            .await
+            .map_err(|error| CatalogError::LocalStorage(Arc::new(error)))
+    }
+
+    pub(crate) fn query_cache_sample(&self) -> crate::query::CacheSample {
+        self.writers.query_cache_sample()
+    }
+
+    pub(crate) fn list_queries(
+        &self,
+    ) -> Result<Vec<crate::query::QueryInfo>, crate::domain::error::EngineError> {
+        self.writers.list_queries()
+    }
+
+    pub(crate) fn cancel_query(
+        &self,
+        id: crate::query::QueryId,
+    ) -> Result<(), crate::domain::error::EngineError> {
+        self.writers.cancel_query(id)
+    }
+
+    pub(crate) fn seal_queries(&self) {
+        self.writers.seal_queries();
+    }
+
+    pub(crate) async fn queries_drained(&self) {
+        self.writers.queries_drained().await;
     }
 
     pub(crate) fn seal_writes(&self) {
@@ -258,8 +286,7 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
         let id = definition.identity().clone();
         let result = async {
             self.writers
-                .wal
-                .create_history(id, initial)
+                .create_wal_history(id, initial)
                 .await
                 .map_err(wal_error)?;
             let base = super::authority::initialize(
@@ -477,8 +504,11 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
         &self,
         retired: crate::catalog::RetiredHistory,
     ) -> Result<(), CatalogError> {
-        let def = TableDef::new(retired.definition.clone(), &self.limits.schema)
-            .map_err(|e| CatalogError::Corruption(e.to_string()))?;
+        let def = crate::format::HistoryFormat::restore_table(
+            retired.definition.clone(),
+            &self.limits.schema,
+        )
+        .map_err(|e| CatalogError::Corruption(e.to_string()))?;
         let runtime = self
             .tables
             .lock()
@@ -506,8 +536,9 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
             .map_err(|e| CatalogError::Lifecycle(e.to_string()))?
             .map_err(wal_error)?;
         for record in retired {
-            let definition = TableDef::new(record.definition, &self.limits.schema)
-                .map_err(|e| CatalogError::Corruption(e.to_string()))?;
+            let definition =
+                crate::format::HistoryFormat::restore_table(record.definition, &self.limits.schema)
+                    .map_err(|e| CatalogError::Corruption(e.to_string()))?;
             let history = histories
                 .iter()
                 .find(|h| &h.identity == definition.identity())
@@ -523,14 +554,8 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
             let authority = head.bootstrap.as_ref().ok_or_else(|| {
                 CatalogError::Corruption("missing retired bootstrap authority".into())
             })?;
-            let root = self
-                .writers
-                .protection
-                .bootstrap(authority)
-                .map_err(recovery_error)?;
             self.writers
-                .protection
-                .authority(definition.identity(), &root)
+                .install_retired_authority(definition.identity(), authority)
                 .map_err(recovery_error)?;
             self.retirement
                 .enqueue(definition.identity().clone(), record.retire_after_ms, None);
@@ -564,7 +589,7 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                     }
                     let bytes = serde_json::to_vec(&history.initial_schema.definition)
                         .map_err(|e| CatalogError::Corruption(e.to_string()))?;
-                    let def = TableDef::decode(&bytes, &schema_limits)
+                    let def = crate::format::HistoryFormat::decode_table(&bytes, &schema_limits)
                         .map_err(|e| CatalogError::Corruption(e.to_string()))?;
                     if def.identity() != &history.identity {
                         return Err(CatalogError::Corruption(
@@ -599,8 +624,7 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
         drop(tables);
         failures.extend(self.retirement.join().await);
         self.writers
-            .wal
-            .close()
+            .close_wal()
             .await
             .map_err(|e| CatalogError::LocalStorage(e))?;
         if !failures.is_empty() {

@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use super::collector::Collector;
 use super::snapshot::Recovered;
 use super::transaction::{Changes, Transaction};
-use super::{GcReport, Registry, discovery, graph, output, source};
+use super::{GcReport, Registry, discovery, graph, poisoned, source};
 use crate::common::config::GcConfig;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
@@ -347,7 +347,7 @@ pub(crate) struct Owner {
 impl Owner {
     pub fn close(&self) -> BoxFuture<'_, Result<(), EngineError>> {
         Box::pin(async move {
-            let stop = self.stop.lock().map_err(output::poisoned)?.take();
+            let stop = self.stop.lock().map_err(poisoned)?.take();
             if let Some(stop) = stop {
                 let _ = stop.send(());
             }
@@ -377,7 +377,8 @@ pub(crate) async fn start<S: DataObjects>(
         .enabled
         .then(|| objects.clone().maintenance())
         .flatten();
-    let transaction = Transaction::new(current, writer, objects, registry.ledger.clone(), config)?;
+    let workspace = registry.reserve_workspace(config.scan_bytes)?;
+    let transaction = Transaction::new(current, writer, objects, workspace, config)?;
     let mut driver = Driver {
         transaction,
         registry,
@@ -393,13 +394,13 @@ pub(crate) async fn start<S: DataObjects>(
     };
     // Bootstrap consumes the protection changes that predate its capture.
     // Changes during bootstrap retain their notification for the next turn.
-    let _ = driver.registry.changed.notified().now_or_never();
+    let _ = driver.registry.notified().now_or_never();
     if let Err(error) = driver.bootstrap().await {
         driver.transaction.close().await?;
         return Err(error);
     }
     let (requests, mut requested) = mpsc::channel::<Request>(1);
-    *client.sender.lock().map_err(output::poisoned)? = Some(requests);
+    *client.sender.lock().map_err(poisoned)? = Some(requests);
     driver.registry.recovered();
     let current = Arc::new(Mutex::new(Some(driver.transaction.current.clone())));
     let published = current.clone();
@@ -435,7 +436,7 @@ pub(crate) async fn start<S: DataObjects>(
                 },
                 request = requested.recv() => request,
                 _ = timer.tick() => None,
-                _ = driver.registry.changed.notified() => None,
+                _ = driver.registry.notified() => None,
             };
             if let Some(request) = &request {
                 driver.objects = Some(request.objects.clone());

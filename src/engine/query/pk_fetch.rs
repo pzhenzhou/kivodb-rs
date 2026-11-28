@@ -12,14 +12,20 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use super::access::FileProjection;
 use super::conform;
 use super::error::{from_datafusion, to_datafusion};
-use super::pk::KeyHit;
 use super::scan::ScanContext;
 use super::source::{FileScan, Pushdown, ScanOptions};
 use crate::directory::ExactLocation;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::domain::record::RecordBody;
-use crate::index::MemRef;
+use crate::index::{MemRef, TailVersion};
+
+/// The newest version of one key at the snapshot.
+pub(super) enum KeyHit {
+    Tail(Arc<TailVersion>),
+    Base(ExactLocation),
+    Absent,
+}
 
 pub(super) struct RowFetch<'a> {
     pub context: &'a ScanContext,

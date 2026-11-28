@@ -1,6 +1,5 @@
 //! Durable lexical discovery positions. A cursor never authorizes deletion.
 use arrow_array::{Array, StringArray, StructArray, UInt8Array, UInt64Array};
-use arrow_schema::{DataType, Field};
 
 use super::arrays::Cell;
 use super::values;
@@ -124,18 +123,6 @@ impl SweepRecord {
             Cell::U(self.error_code),
         ]
     }
-}
-
-pub(crate) fn fields() -> Vec<Field> {
-    vec![
-        Field::new("sweep_id", DataType::UInt64, false),
-        Field::new("prefix", DataType::UInt8, false),
-        Field::new("after_key", DataType::Utf8, true),
-        Field::new("state", DataType::UInt8, false),
-        Field::new("attempts", DataType::UInt64, false),
-        Field::new("retry_at_ms", DataType::UInt64, false),
-        Field::new("error_code", DataType::UInt64, false),
-    ]
 }
 
 pub(super) struct Columns<'a> {

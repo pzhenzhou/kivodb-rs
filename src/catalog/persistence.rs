@@ -122,7 +122,7 @@ pub(crate) fn definitions(
     let mut histories = HashSet::new();
     let mut defs = Vec::new();
     for wire in &snapshot.tables {
-        let def = TableDef::new(wire.clone(), &limits.schema)
+        let def = crate::format::HistoryFormat::restore_table(wire.clone(), &limits.schema)
             .map_err(|e| CatalogError::Corruption(e.to_string()))?;
         if !names.insert(def.name().to_owned())
             || !ids.insert(def.identity().table_id.clone())
@@ -137,8 +137,9 @@ pub(crate) fn definitions(
     }
     let mut retired_ids = HashSet::new();
     for retired in &snapshot.retired {
-        let def = TableDef::new(retired.definition.clone(), &limits.schema)
-            .map_err(|e| CatalogError::Corruption(e.to_string()))?;
+        let def =
+            crate::format::HistoryFormat::restore_table(retired.definition.clone(), &limits.schema)
+                .map_err(|e| CatalogError::Corruption(e.to_string()))?;
         if !retired_ids.insert(def.identity().clone())
             || !ids.insert(def.identity().table_id.clone())
             || !histories.insert(def.identity().history_epoch.clone())

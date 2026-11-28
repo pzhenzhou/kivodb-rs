@@ -118,7 +118,7 @@ impl DescriptorStream for Files {
 }
 
 struct Positioned<S> {
-    reader: Arc<Reader<S>>,
+    reader: Arc<ObjectReader<S>>,
     object: Arc<ObjectRef>,
     budget: u64,
     deadline: Instant,
@@ -165,7 +165,7 @@ impl<S: MetadataObjects> VortexReadAt for Positioned<S> {
     }
 }
 struct Rows<S> {
-    reader: Arc<Reader<S>>,
+    reader: Arc<ObjectReader<S>>,
     request: CompactionRequest,
     session: VortexSession,
     stream: SendableArrayStream,
@@ -180,11 +180,7 @@ impl<S: MetadataObjects> CompactionSource for Reader<S> {
         r: CompactionRequest,
     ) -> BoxFuture<'_, Result<Box<dyn CompactionInput>, EngineError>> {
         Box::pin(async move {
-            let reader = Arc::new(Reader {
-                objects: self.objects.clone(),
-                schema: self.schema.clone(),
-                format: self.format.clone(),
-            });
+            let reader = self.object_reader();
             let object = r.file.data().data().clone();
             let session = segment_checksum::vortex_session(TokioRuntime::current());
             let file = session

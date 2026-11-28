@@ -15,6 +15,7 @@ mod error;
 mod executor;
 mod memory;
 mod objects;
+mod ordering;
 mod path_filter;
 #[cfg(test)]
 pub(crate) mod path_probe;
@@ -60,13 +61,13 @@ use self::objects::{QueryReads, ReadRetry};
 pub use self::registry::{QueryId, QueryInfo, QueryState};
 use self::registry::{Registering, Registration, Registry};
 use self::request::QueryLimits;
-pub use self::request::{QueryRequest, Visibility};
 pub(crate) use self::sample::QueryMetrics;
 pub use self::sample::{CacheSample, QueryErrorCounts, ReadSample};
 use self::scan::ScanContext;
 pub(crate) use self::snapshot::{Increment, QuerySnapshot};
 use self::source::BaseScan;
 use self::spill::Spill;
+pub use crate::api::{QueryRequest, Visibility};
 use crate::common::config::KivoConfig;
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
@@ -173,7 +174,7 @@ impl QueryService {
                 resource: "query admission queue",
             }
         })?;
-        request.own_parameters(self.config.query.max_parameter_bytes)?;
+        request::own_parameters(&mut request, self.config.query.max_parameter_bytes)?;
         let id = self.registry.next_id();
         let registration = self.registry.register(
             id,
@@ -457,7 +458,7 @@ impl QueryService {
         };
         registration.start_running()?;
         drop(bound.pending);
-        registration.metrics().admitted(waiting.elapsed());
+        registration.record_admitted(waiting.elapsed());
         #[cfg(test)]
         self.hooks.admitted().await;
         cancelled()?;
@@ -726,3 +727,8 @@ pub(crate) mod base_tests;
 
 mod mutation_lookup;
 pub(crate) use mutation_lookup::MutationRows;
+
+#[cfg(test)]
+pub(crate) fn sql_functions() -> [datafusion::logical_expr::ScalarUDF; 3] {
+    dynamic::functions()
+}

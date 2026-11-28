@@ -1,17 +1,10 @@
 //! Original results retain their decided outcome; constructors never reevaluate it.
 use std::sync::Arc;
 
+pub use super::schema::ResultKind;
 use super::{Coverage, FormatError, IpcBounds, ObjectKind, ObjectRef, PageShape, result_schema};
 use crate::common::config::ArtifactCaps;
 use crate::domain::record::{OperationResult, OperationStatus};
-
-/// Fixed wire tags, independent of the in-memory enum representation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum ResultKind {
-    Schema = 1,
-    Data = 2,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OriginalResult {

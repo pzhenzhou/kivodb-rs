@@ -7,6 +7,9 @@ pub mod common;
 pub(crate) mod directory;
 pub(crate) mod domain;
 pub(crate) mod format;
+#[cfg(test)]
+#[path = "../golden/mod.rs"]
+mod golden;
 pub mod index;
 #[path = "../object_store/mod.rs"]
 pub mod object_store;

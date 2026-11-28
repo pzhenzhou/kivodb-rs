@@ -2,52 +2,14 @@
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 
-use arrow_array::ArrayRef;
-
+pub(super) use crate::api::{QueryRequest, Visibility};
 use crate::common::config::KivoConfig;
 use crate::domain::error::EngineError;
 use crate::storage::owned_arrays;
 
-/// The visibility boundary of one query (HLD 3.3). One query has one mode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Visibility {
-    /// Data through Q. Callers await queryability of a returned revision first.
-    Indexed,
-    /// Data through I at capture time, including the unindexed (Q, I] delta.
-    #[default]
-    RealTime,
-}
-
-/// A SQL query against one table. `threads` and `memory_bytes` can only lower
-/// the configured defaults (K8).
-#[derive(Clone, Debug)]
-pub struct QueryRequest {
-    pub sql: String,
-    /// One-row parameter arrays, in `$1`, `$2`, ... order.
-    pub params: Vec<ArrayRef>,
-    pub visibility: Visibility,
-    /// Upper bound on this query's read workers. `None` uses all read workers.
-    pub threads: Option<NonZeroUsize>,
-    /// Upper bound on this query's memory. `None` uses `query.max_query_memory_bytes`.
-    pub memory_bytes: Option<u64>,
-}
-
-impl QueryRequest {
-    pub(super) fn own_parameters(&mut self, limit: usize) -> Result<(), EngineError> {
-        self.params = owned_arrays::owned(&self.params, limit, "query parameter bytes")?;
-        Ok(())
-    }
-
-    /// A real-time query with the configured bounds.
-    pub fn new(sql: impl Into<String>) -> Self {
-        Self {
-            sql: sql.into(),
-            params: Vec::new(),
-            visibility: Visibility::default(),
-            threads: None,
-            memory_bytes: None,
-        }
-    }
+pub(super) fn own_parameters(request: &mut QueryRequest, limit: usize) -> Result<(), EngineError> {
+    request.params = owned_arrays::owned(&request.params, limit, "query parameter bytes")?;
+    Ok(())
 }
 
 /// Bounds that apply to one admitted query.
@@ -194,7 +156,7 @@ fn validate_input(
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::{Array, Int64Array, StructArray};
+    use arrow_array::{Array, ArrayRef, Int64Array, StructArray};
 
     use super::*;
 
@@ -222,7 +184,7 @@ mod tests {
         };
         validate_input(&r, &config).unwrap();
         let mut copied = r.clone();
-        copied.own_parameters(bytes).unwrap();
+        own_parameters(&mut copied, bytes).unwrap();
         let nested = copied.params[1]
             .as_any()
             .downcast_ref::<StructArray>()

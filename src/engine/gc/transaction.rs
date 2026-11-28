@@ -11,7 +11,7 @@ use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::format::page::{Entries, LeafEntry, LeafValue};
 use crate::object_store::{ListedObject, ObjectIdentity};
-use crate::resources::{Claim, Lease, Ledger, Retained};
+use crate::resources::{Lease, Retained};
 use crate::storage::analytics::FormatError;
 use crate::storage::analytics::file_write::{DataObjects, FileWriter};
 use crate::storage::analytics::read::ReadCancellation;
@@ -114,19 +114,10 @@ impl<S: DataObjects> Transaction<S> {
         current: Recovered,
         writer: Arc<FileWriter<S>>,
         objects: Arc<S>,
-        ledger: Arc<Ledger>,
+        lease: Arc<Lease>,
         config: GcConfig,
     ) -> Result<Self, EngineError> {
         let reader = current.reader(writer.clone(), config.persistence.clone())?;
-        let lease = Arc::new(ledger.reserve(
-            &mut ledger.lock(),
-            vec![Claim::global(
-                "GC graph workspace",
-                config.scan_bytes,
-                config.scan_bytes,
-            )],
-            "GC graph owner",
-        )?);
         Ok(Self {
             current,
             #[cfg(test)]

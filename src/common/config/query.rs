@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::ConfigError;
-use super::kivo_config::validate_duration;
+use super::sections::validate_duration;
 
 /// Query memory settings. The per-query bounds apply inside `memory_bytes`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

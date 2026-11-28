@@ -4,13 +4,25 @@
 pub(crate) mod schema;
 
 pub use schema::{
-    DirectoryKind, PageSchema, page_schema, result_schema, schema_identity, schema_nodes,
-    selection_schema,
+    DirectoryKind, PageSchema, ResultKind, page_schema, result_schema, schema_identity,
+    schema_nodes, selection_schema,
 };
 
 pub(crate) use crate::domain::layout::checked_sum;
 pub use crate::domain::layout::refs::*;
 pub use crate::domain::layout::{Coverage, FormatError};
+
+pub(crate) fn format_error(error: FormatError) -> crate::domain::error::EngineError {
+    use crate::domain::error::EngineError;
+    match error {
+        FormatError::ResourceExhausted(resource) => EngineError::ResourceExhausted { resource },
+        FormatError::Unsupported(operation) => EngineError::Unsupported { operation },
+        FormatError::Conflict(reason) => EngineError::Conflict {
+            reason: reason.into(),
+        },
+        FormatError::Corruption(reason) => crate::domain::failure::corrupt(reason),
+    }
+}
 
 mod bounds;
 pub use bounds::{IpcBounds, PageShape, derive_schema_limits};
@@ -27,7 +39,7 @@ pub(crate) mod preflight;
 pub use preflight::{PageExpectation, preflight_page};
 
 pub(crate) mod records;
-pub use records::{OriginalResult, ResultKind, RevisionRecord, status_from_tag, status_tag};
+pub use records::{OriginalResult, RevisionRecord, status_from_tag, status_tag};
 
 mod history;
 pub use history::HistoryFormat;

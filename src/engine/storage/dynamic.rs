@@ -12,7 +12,7 @@ use parquet_variant::{
 };
 
 use super::variant::{EXTENSION, inspect_value, validate_field};
-use super::vortex_file::{StorageError, bound, invalid};
+use super::{StorageError, bound, invalid};
 use crate::common::config::DynamicLimits;
 
 /// Convert one complete Dynamic column, preserving input row order.
@@ -219,7 +219,7 @@ fn bind<'a>(
         | DataType::Float64
         | DataType::Utf8
         | DataType::Binary => Kind::Scalar,
-        DataType::Decimal128(p, s) if matches!(p, 9 | 18 | 38) && *s >= 0 && *s as u8 <= *p => {
+        DataType::Decimal128(p, s) if (1..=38).contains(p) && *s >= 0 && *s as u8 <= *p => {
             Kind::Scalar
         }
         DataType::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, zone)
@@ -433,24 +433,30 @@ fn scalar<B: VariantBuilderExt>(
         }
         DataType::Decimal128(p, s) => {
             let value = cast::<Decimal128Array>(array)?.value(row);
-            if value.unsigned_abs() >= 10_u128.pow(u32::from(*p)) {
+            let digits = value.unsigned_abs().max(1).ilog10() as u8 + 1;
+            if digits > *p {
                 return Err(invalid(
                     "Dynamic decimal coefficient exceeds declared precision",
                 ));
             }
-            match p {
-                9 => out.append_value(Variant::Decimal4(
+            // Preserve the physical tags of the three original input precisions.
+            // Other precisions use the narrowest class that fits both value and scale.
+            let precision = match p {
+                9 | 18 | 38 => *p,
+                _ => digits.max(*s as u8),
+            };
+            match precision {
+                1..=9 => out.append_value(Variant::Decimal4(
                     VariantDecimal4::try_new(i32::try_from(value).map_err(invalid)?, *s as u8)
                         .map_err(invalid)?,
                 )),
-                18 => out.append_value(Variant::Decimal8(
+                10..=18 => out.append_value(Variant::Decimal8(
                     VariantDecimal8::try_new(i64::try_from(value).map_err(invalid)?, *s as u8)
                         .map_err(invalid)?,
                 )),
-                38 => out.append_value(Variant::Decimal16(
+                _ => out.append_value(Variant::Decimal16(
                     VariantDecimal16::try_new(value, *s as u8).map_err(invalid)?,
                 )),
-                _ => return Err(invalid("unbound decimal")),
             }
         }
         DataType::Timestamp(unit, zone) => {

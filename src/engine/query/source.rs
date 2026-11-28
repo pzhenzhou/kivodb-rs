@@ -37,10 +37,10 @@ mod pushdown;
 pub(super) use pushdown::Pushdown;
 
 use super::access::FileProjection;
-use super::cache::{FileSegments, ReadCache};
+use super::cache::{FileDeletions, FileSegments, ReadCache};
 use super::conform;
 use super::error::{from_datafusion, from_vortex, to_datafusion};
-use super::objects::{FileDeletions, FileReader, QueryReads};
+use super::objects::{FileReader, QueryReads};
 use super::snapshot::{FileVisibility, Visible};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
@@ -151,7 +151,22 @@ impl BaseScan {
                 let pool: Arc<dyn MemoryPool> = self.reads.registration.memory().clone();
                 let charge = MemoryConsumer::new("file visibility").register(&pool);
                 let covered = match &file.visibility.hidden {
-                    Some(hidden) => self.covered(file, hidden, &charge).await?,
+                    Some(hidden) => {
+                        if self.reads.registration.is_cancelled() {
+                            return Err(EngineError::Cancelled);
+                        }
+                        let segments = Arc::new(MemoryConsumer::new("PK segments").register(&pool));
+                        let opened = self.open(file, segments).await?;
+                        super::covered::ordinals(
+                            &opened,
+                            &self.session,
+                            &file.visibility,
+                            hidden,
+                            &self.reads.registration,
+                            &charge,
+                        )
+                        .await?
+                    }
                     None => Vec::new(),
                 };
                 let deletions = FileDeletions::new(self.cache.clone(), self.reads.clone());
@@ -404,7 +419,7 @@ impl BaseScan {
                 let checksums = segment_checksum::checksums(&opened).map_err(|error| {
                     failure::corrupt(format!("data object {}: {error}", object.key()))
                 })?;
-                self.reads.registration.metrics().scan_file();
+                self.reads.registration.record_scan_file();
                 Ok::<_, EngineError>(Arc::new(FileFooter {
                     footer: opened.footer().clone(),
                     checksums,
@@ -424,10 +439,10 @@ impl BaseScan {
             self.cache.file(object.clone()),
             opened.segment_source(),
             direct,
+            self.reads.clone(),
             footer.footer.segment_map().clone(),
             footer.checksums.clone(),
             charge.clone(),
-            self.reads.registration.clone(),
         );
         Ok(opened.with_segment_source(Arc::new(segments)))
     }

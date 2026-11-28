@@ -19,10 +19,26 @@ mod results;
 mod roots;
 mod selections;
 
+pub(super) struct ObjectReader<S> {
+    pub(super) objects: Arc<S>,
+    pub(super) schema: Arc<TableDef>,
+    pub(super) format: Arc<HistoryFormat>,
+}
+
 pub(crate) struct Reader<S> {
     pub objects: Arc<S>,
     pub schema: Arc<TableDef>,
     pub format: Arc<HistoryFormat>,
+}
+
+impl<S> Reader<S> {
+    pub(super) fn object_reader(&self) -> Arc<ObjectReader<S>> {
+        Arc::new(ObjectReader {
+            objects: self.objects.clone(),
+            schema: self.schema.clone(),
+            format: self.format.clone(),
+        })
+    }
 }
 
 fn missing(error: ObjectError) -> EngineError {
@@ -48,8 +64,8 @@ impl AsRef<[u8]> for LeasedBytes {
     }
 }
 
-impl<S: MetadataObjects> Reader<S> {
-    async fn object(
+impl<S: MetadataObjects> ObjectReader<S> {
+    pub(super) async fn object(
         &self,
         reference: &ObjectRef,
         cap: u64,
@@ -74,7 +90,7 @@ impl<S: MetadataObjects> Reader<S> {
         Ok(Bytes::copy_from_slice(object.bytes.as_slice()))
     }
 
-    async fn range(
+    pub(super) async fn range(
         &self,
         reference: &ObjectRef,
         range: ByteRange,
@@ -96,6 +112,29 @@ impl<S: MetadataObjects> Reader<S> {
             return Err(corrupt("short analytics range"));
         }
         Ok(bytes)
+    }
+}
+
+impl<S: MetadataObjects> Reader<S> {
+    async fn object(
+        &self,
+        reference: &ObjectRef,
+        cap: u64,
+        deadline: Instant,
+    ) -> Result<Bytes, EngineError> {
+        self.object_reader().object(reference, cap, deadline).await
+    }
+
+    async fn range(
+        &self,
+        reference: &ObjectRef,
+        range: ByteRange,
+        cap: u64,
+        deadline: Instant,
+    ) -> Result<Bytes, EngineError> {
+        self.object_reader()
+            .range(reference, range, cap, deadline)
+            .await
     }
 }
 pub(crate) use roots::Recovery;
@@ -149,12 +188,13 @@ impl WriteTable {
             write.clone(),
         )?;
         let maintenance = reader(objects.maintenance.clone());
-        let work = super::compaction::work(&self.inner)?;
-        work.lock().map_err(|_| super::failed())?.readers =
-            Some(crate::checkpoint::compaction::Readers {
+        let work = super::table_core::compaction_work(&self.inner)?;
+        work.lock().map_err(|_| super::failed())?.bind_readers(
+            crate::checkpoint::compaction::Readers {
                 files: maintenance.clone(),
                 rows: maintenance,
-            });
+            },
+        )?;
         let primary = self
             .inner
             .pk_source

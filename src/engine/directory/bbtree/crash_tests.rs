@@ -14,7 +14,6 @@ use super::budget::ExactResources;
 use super::directory::BbtreeDirectory;
 use super::persist::{self, Remote};
 use super::recover::{Request, Source};
-use super::shard::Shard;
 use super::tests;
 use crate::common::config::{ArtifactCaps, ExactConfig};
 use crate::directory::{ExactDirectory, ExactLocation, ExactMutation, Generation};
@@ -148,8 +147,11 @@ fn fixture(root: &Path, width: usize) {
                 )
             })
             .collect();
-        base.shards
-            .push(Shard::build(&base.directory, &entries, &base.resources.local_files).unwrap());
+        base.shards.push(
+            base.resources
+                .build_shard(&base.directory, &entries)
+                .unwrap(),
+        );
     }
     let shards = (0..3)
         .map(|index| {

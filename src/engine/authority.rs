@@ -186,8 +186,9 @@ pub(crate) async fn restore<O: MetadataObjects>(
         if manifest.format != 1 {
             return Err(CatalogError::Unsupported("manifest format".into()));
         }
-        let stored = TableDef::new(manifest.definition, &limits.schema)
-            .map_err(|e| CatalogError::Corruption(e.to_string()))?;
+        let stored =
+            crate::format::HistoryFormat::restore_table(manifest.definition, &limits.schema)
+                .map_err(|e| CatalogError::Corruption(e.to_string()))?;
         if manifest.history != current.history
             || manifest.generation != current.generation
             || manifest.generation != 1

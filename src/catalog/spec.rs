@@ -1,6 +1,6 @@
 //! Compile user declarations into stable, immutable business definitions.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -131,7 +131,7 @@ impl TableSpec {
         {
             effective.max_key_bytes = effective
                 .max_key_bytes
-                .min(TableDef::analytics_schema_limits(&analytics.limits)?.max_key_bytes);
+                .min(crate::format::HistoryFormat::schema_limits(&analytics.limits)?.max_key_bytes);
         }
         let limits = &effective;
         limits.json_depth().map_err(|e| invalid(e.to_string()))?;
@@ -214,7 +214,6 @@ impl TableSpec {
             .iter()
             .map(|field| (field.name.as_str(), field.id))
             .collect();
-        let mut used = HashSet::new();
         let mut keys = Vec::with_capacity(self.keys.len());
         for (index, (key_name, columns)) in self.keys.iter().enumerate() {
             let mut paths = Vec::with_capacity(columns.len());
@@ -225,7 +224,6 @@ impl TableSpec {
                 let id = *lookup
                     .get(column.as_str())
                     .ok_or_else(|| invalid("unknown key column"))?;
-                used.insert(column.as_str());
                 paths.push(FieldPath(vec![id]));
             }
             keys.push(KeyDef {
@@ -233,13 +231,6 @@ impl TableSpec {
                 name: key_name.clone(),
                 fields: paths,
             });
-        }
-        if self
-            .columns
-            .keys()
-            .any(|column| !used.contains(column.as_str()))
-        {
-            return Err(invalid("declared column is not referenced by a key"));
         }
         let key_id = |name: &str| {
             keys.iter()
@@ -269,7 +260,7 @@ impl TableSpec {
             limits,
         )?;
         let layout = analytics.layout.compile(&table)?;
-        table.bind_analytics_format(layout, analytics.limits)
+        crate::format::HistoryFormat::bind_table(table, layout, analytics.limits)
     }
 }
 
@@ -419,7 +410,10 @@ mod tests {
             input.compile(identity(), &limits).unwrap().fingerprint()
         );
         let bytes = serde_json::to_vec(&definition).unwrap();
-        assert_eq!(TableDef::decode(&bytes, &limits).unwrap(), definition);
+        assert_eq!(
+            crate::format::HistoryFormat::decode_table(&bytes, &limits).unwrap(),
+            definition
+        );
 
         // A declared type level occupies several JSON levels. Every accepted
         // definition must decode again under the same limits.
@@ -438,7 +432,10 @@ mod tests {
         input.value.fields = BTreeMap::from([("root".into(), nested)]);
         let definition = input.clone().compile(identity(), &limits).unwrap();
         let bytes = definition.encode(&limits).unwrap();
-        assert_eq!(TableDef::decode(&bytes, &limits).unwrap(), definition);
+        assert_eq!(
+            crate::format::HistoryFormat::decode_table(&bytes, &limits).unwrap(),
+            definition
+        );
         let mut too_deep = input;
         let child = too_deep.value.fields.remove("root").unwrap();
         too_deep.value.fields.insert(
@@ -463,6 +460,12 @@ mod tests {
         ));
         let mut input = spec();
         input.columns.get_mut("id").unwrap().nullable = true;
+        assert!(matches!(
+            input.compile(identity(), &limits),
+            Err(SchemaError::InvalidInput(_))
+        ));
+        let mut input = spec();
+        input.columns.get_mut("id").unwrap().type_name = "float64".into();
         assert!(matches!(
             input.compile(identity(), &limits),
             Err(SchemaError::InvalidInput(_))

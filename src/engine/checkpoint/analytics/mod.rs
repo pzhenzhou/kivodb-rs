@@ -4,20 +4,7 @@ pub(crate) mod metadata;
 
 pub(crate) mod sort;
 
-pub(crate) fn format_error(
-    error: crate::storage::analytics::FormatError,
-) -> crate::domain::error::EngineError {
-    use crate::domain::error::EngineError;
-    use crate::storage::analytics::FormatError;
-    match error {
-        FormatError::ResourceExhausted(resource) => EngineError::ResourceExhausted { resource },
-        FormatError::Unsupported(operation) => EngineError::Unsupported { operation },
-        FormatError::Conflict(reason) => EngineError::Conflict {
-            reason: reason.into(),
-        },
-        FormatError::Corruption(reason) => super::corrupt(reason),
-    }
-}
+pub(crate) use crate::format::format_error;
 pub(crate) fn schedule_error(
     error: crate::storage::analytics::tree::scheduler::ScheduleError,
 ) -> crate::domain::error::EngineError {

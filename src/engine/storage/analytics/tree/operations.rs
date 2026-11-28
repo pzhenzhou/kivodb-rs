@@ -1,15 +1,15 @@
 //! Tree snapshots, lookups, scans, and atomic candidate construction.
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use super::builder::{Builder, merge_leaf};
-use super::node::{Contents, Link, LocalRef, Node};
+pub use super::node::{BuildError, Expectation, Mismatch, Mutation, PageSet};
+use super::node::{Contents, Link, LocalRef, Node, link_summary};
 use super::resources::NodeReservation;
 use super::view;
 use super::view::{ScanLimit, View, scan};
 use crate::common::config::AnalyticsFormatLimits;
-use crate::domain::error::EngineError;
-use crate::format::page::{LeafEntry, LeafValue, VerifiedPage};
+use crate::format::page::{LeafEntry, LeafValue};
 use crate::protection::Output;
 use crate::resources::WorkLimit;
 use crate::storage::analytics::{
@@ -30,95 +30,6 @@ pub struct Tree {
     pub(super) key_cap: usize,
     /// Planned reference lengths for local children; see `ReferenceBound`.
     pub(super) reference: ReferenceBound,
-}
-/// Caller-owned immutable pages keyed by reference. Insertion accepts only
-/// pages decoded against their own reference; it performs no remote reads.
-#[derive(Default, Debug)]
-pub struct PageSet {
-    pages: HashMap<Arc<PageRef>, VerifiedPage>,
-}
-impl PageSet {
-    /// A repeated reference keeps the first page; both were verified against
-    /// the same digest.
-    pub fn insert(&mut self, page: VerifiedPage) {
-        self.pages.entry(page.reference().clone()).or_insert(page);
-    }
-
-    /// The verified page for `reference`, if the set holds it.
-    pub fn get(&self, reference: &PageRef) -> Option<&VerifiedPage> {
-        self.pages.get(reference)
-    }
-
-    /// Whether the set holds the page for `reference`.
-    pub fn contains(&self, reference: &PageRef) -> bool {
-        self.pages.contains_key(reference)
-    }
-
-    /// Number of pages in the set.
-    pub fn len(&self) -> usize {
-        self.pages.len()
-    }
-
-    /// Whether the set holds no pages.
-    pub fn is_empty(&self) -> bool {
-        self.pages.is_empty()
-    }
-
-    /// Keep only the pages whose reference satisfies `keep`.
-    pub fn retain(&mut self, mut keep: impl FnMut(&Arc<PageRef>) -> bool) {
-        self.pages.retain(|r, _| keep(r));
-    }
-
-    /// Sum of the decoded bounds recorded in the references.
-    pub fn decoded_bytes(&self) -> Result<u64, FormatError> {
-        self.pages.keys().try_fold(0u64, |sum, r| {
-            sum.checked_add(r.decoded_bytes())
-                .ok_or(FormatError::ResourceExhausted("page decode sum"))
-        })
-    }
-}
-/// Failure of a tree read or update.
-#[derive(Debug, thiserror::Error)]
-pub enum BuildError {
-    /// A resource reservation or another engine operation failed.
-    #[error(transparent)]
-    Resource(#[from] EngineError),
-    /// The page set lacks these referenced pages. The caller loads them and
-    /// retries the same operation; nothing was published.
-    #[error("missing verified pages")]
-    NeedPages(Vec<Arc<PageRef>>),
-    /// A page or input violates the format or its limits.
-    #[error(transparent)]
-    Format(#[from] FormatError),
-}
-/// An unchecked write, an absent key, or an exact old value.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum Expectation {
-    /// Apply the mutation without a check.
-    #[default]
-    Unchecked,
-    /// Apply the mutation only when the key has no value.
-    Absent,
-    /// Apply the mutation only when the key has exactly this value.
-    Value(LeafValue),
-}
-/// A conditional mutation whose expectation did not hold. The mutation was
-/// skipped; later mutations of the same key see the unchanged value.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Mismatch {
-    /// Key of the skipped mutation.
-    pub key: Vec<u8>,
-}
-/// One key update. Callers pass mutations sorted by key; mutations of equal
-/// keys apply in input order.
-#[derive(Clone, Debug)]
-pub struct Mutation {
-    /// Condition on the current value of `key`.
-    pub expected: Expectation,
-    /// Key to update.
-    pub key: Vec<u8>,
-    /// New value; `None` deletes the key.
-    pub value: Option<LeafValue>,
 }
 /// Nothing escapes on failure. Reachable new pages are emitted child first;
 /// superseded private intermediates do not occur in this list.
@@ -392,7 +303,11 @@ impl Tree {
         }
         let mut build = Builder {
             reservation,
-            tree: self.clone(),
+            binding: self.binding.clone(),
+            next_id: self.next_id,
+            limits: self.limits.clone(),
+            reference: self.reference,
+            work_limit: self.work_limit.clone(),
             pages,
             remaining: workspace,
             used: 0,
@@ -410,8 +325,8 @@ impl Tree {
                 "conditional mutation results",
             ))?;
         build.reserve(mismatch_bytes)?;
-        let mut level = build.tree.binding.level;
-        let mut links = match build.tree.root.clone() {
+        let mut level = build.binding.level;
+        let mut links = match self.root.clone() {
             Some(root) => build.update(&root, level, None, None, mutations, true)?,
             None => {
                 level = 0;
@@ -430,22 +345,24 @@ impl Tree {
             let branches = build.branches(links, None)?;
             links = build.split(level, Contents::Internal(branches), false)?;
         }
-        build.tree.root = links.pop();
-        build.tree.binding.level = if build.tree.root.is_some() { level } else { 0 };
+        let mut next_tree = self.clone();
+        next_tree.next_id = build.next_id;
+        next_tree.root = links.pop();
+        next_tree.binding.level = if next_tree.root.is_some() { level } else { 0 };
         // Unary private roots collapse. A root interval always starts at -infinity.
-        while let Some(Link::Local(root)) = build.tree.root.clone() {
+        while let Some(Link::Local(root)) = next_tree.root.clone() {
             if let Contents::Internal(v) = &root.contents
                 && v.len() == 1
             {
                 let child = v[0].link.clone();
-                build.tree.binding.level -= 1;
-                build.tree.root = Some(child);
+                next_tree.binding.level -= 1;
+                next_tree.root = Some(child);
                 continue;
             }
             break;
         }
         let mut output = Vec::new();
-        if let Some(root) = &build.tree.root {
+        if let Some(root) = &next_tree.root {
             reachable(
                 root,
                 &mut output,
@@ -456,17 +373,11 @@ impl Tree {
         }
         Ok(Candidate {
             mismatches: build.mismatches,
-            tree: build.tree,
+            tree: next_tree,
             pages: output,
             replaced: build.replaced,
             workspace_charged: build.used,
         })
-    }
-}
-pub(super) fn link_summary(link: &Link) -> &SubtreeSummary {
-    match link {
-        Link::Remote(p) => p.summary(),
-        Link::Local(n) => &n.summary,
     }
 }
 pub(super) fn reachable(

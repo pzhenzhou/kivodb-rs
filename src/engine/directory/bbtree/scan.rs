@@ -1,16 +1,18 @@
 //! Streaming prefix merge. Tombstones suppress older shard entries.
 use std::iter::Peekable;
+use std::sync::Arc;
 use std::vec::IntoIter;
 
-use super::directory::BbtreeDirectory;
-use super::shard::Value;
+use super::layer::Layer;
+use super::shard::{Shard, Value};
+use super::value::Files;
 use crate::directory::{ExactEntries, ExactEntry};
 use crate::domain::error::EngineError;
 use crate::domain::key::EncodedKey;
 
 type Entry = (Vec<u8>, Value);
 struct Base<'a> {
-    view: &'a BbtreeDirectory,
+    shards: &'a [Arc<Shard>],
     prefix: &'a [u8],
     entry_bytes: u64,
     shard: usize,
@@ -29,7 +31,7 @@ impl Iterator for Base<'_> {
             if let Some(entry) = self.buffer.next() {
                 return Some(Ok(entry));
             }
-            let shard = self.view.shards.get(self.shard)?;
+            let shard = self.shards.get(self.shard)?;
             match shard.scan_chunk(self.after.as_deref(), self.prefix, self.entry_bytes) {
                 Ok(entries) if entries.is_empty() => {
                     self.shard += 1;
@@ -49,7 +51,7 @@ impl Iterator for Base<'_> {
 }
 type Source<'a> = Peekable<Box<dyn Iterator<Item = Result<Entry, EngineError>> + Send + 'a>>;
 struct Scan<'a> {
-    view: &'a BbtreeDirectory,
+    files: &'a Files,
     sources: Vec<Source<'a>>,
     entry_bytes: u64,
     failed: bool,
@@ -97,7 +99,7 @@ impl Iterator for Scan<'_> {
                     return Some(Err(error));
                 }
             };
-            let value = match self.view.files.decode(
+            let value = match self.files.decode(
                 &value,
                 self.entry_bytes
                     .saturating_sub((key.len() + size_of::<ExactEntry>()) as u64),
@@ -124,16 +126,17 @@ impl Iterator for Scan<'_> {
     }
 }
 pub(super) fn open<'a>(
-    view: &'a BbtreeDirectory,
+    shards: &'a [Arc<Shard>],
+    layers: impl IntoIterator<Item = &'a Layer>,
+    files: &'a Files,
     prefix: &'a [u8],
     entry_bytes: u64,
 ) -> ExactEntries<'a> {
     let base = Base {
-        view,
+        shards,
         prefix,
         entry_bytes,
-        shard: view
-            .shards
+        shard: shards
             .partition_point(|shard| shard.lower.as_slice() <= prefix)
             .saturating_sub(1),
         after: None,
@@ -143,8 +146,8 @@ pub(super) fn open<'a>(
     let mut sources: Vec<Source<'a>> = vec![
         (Box::new(base) as Box<dyn Iterator<Item = Result<Entry, EngineError>> + Send>).peekable(),
     ];
-    for layer in view.tier.iter().chain(view.deltas.iter()) {
-        let entries = layer.map.prefix(prefix).map(move |(key, value)| {
+    for layer in layers {
+        let entries = layer.prefix(prefix).map(move |(key, value)| {
             if (key.len() + size_of::<Value>()) as u64 > entry_bytes {
                 Err(EngineError::ResourceExhausted {
                     resource: "exact export entry",
@@ -159,7 +162,7 @@ pub(super) fn open<'a>(
         );
     }
     Box::new(Scan {
-        view,
+        files,
         sources,
         entry_bytes,
         failed: false,

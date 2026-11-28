@@ -18,7 +18,8 @@ below.
 
 Apply rules in this order when they conflict:
 
-1. AGENTS.md: the project structure contract and the correctness contracts.
+1. AGENTS.md and `.agents/engineering-contracts.md`: the project structure
+   contract and the correctness contracts.
 2. The Google Rust Style Guide, with the deviations in
    [references/deviations.md](references/deviations.md).
 3. The [Rust Style Guide](https://doc.rust-lang.org/style-guide/) and the
@@ -29,6 +30,13 @@ where a boundary goes) is a level that the Google guide does not cover.
 [references/module-design.md](references/module-design.md) sets those rules.
 It adapts *A Philosophy of Software Design*; AGENTS.md takes precedence over
 the book, and the file records each adaptation.
+
+For automated structural diagnostics from `deslop-please`, apply this
+precedence: `AGENTS.md` / `.agents/engineering-contracts.md` > semantic review
+under [references/module-design.md](references/module-design.md) >
+`deslop-please` heuristics. Do not break a required architectural boundary or
+config contract to silence a heuristic warning; record reviewed exceptions in
+`.agents/deslop-allow` (see [references/tooling.md](references/tooling.md)).
 
 A deviation from Google needs one of three reasons: AGENTS.md requires it, the
 Google rule is specific to Chromium, Android or Fuchsia, or an exception in the
@@ -121,8 +129,9 @@ miss. Each line points to the full rule.
 2. Write the code to the rules. When a rule and the surrounding code disagree,
    follow the rule in new code. Do not reformat unrelated existing code in the
    same change.
-3. Run `cargo fmt --check`, `cargo build --locked`, and
-   `cargo clippy --locked --all-targets -- -D warnings`.
+3. Run `cargo fmt --check`, `cargo build --locked`,
+   `cargo clippy --locked --all-targets -- -D warnings`, and
+   `deslop-please --allow .agents/deslop-allow`.
 4. Before you finish, check the changed lines against the core checklist.
 
 ## When you review code
@@ -156,11 +165,14 @@ Migration changes structure, not behavior. Follow these steps:
    handling is the main case: it changes "continue with recovered state" into
    "component failed". Add a test that injects a panic in the critical section
    and checks the failed state. Confirm the test fails before the change.
-6. Run the same focused tests, `cargo fmt --check`, `cargo build --locked`, and
-   clippy. Compare with the baseline.
+6. Run the same focused tests, `cargo fmt --check`, `cargo build --locked`,
+   clippy, and `deslop-please --allow .agents/deslop-allow`. Compare with the
+   baseline.
 7. If the rule has a lint in [references/tooling.md](references/tooling.md),
    enable that lint after the last violation is removed, so the rule cannot
-   regress.
+   regress. When a refactoring removes debt listed in `.agents/deslop-allow`,
+   run `deslop-please --update-allow .agents/deslop-allow` and verify that the
+   allowlist shrinks cleanly.
 8. Record the outcome, including failed attempts, in the progress file.
 
 For performance-sensitive code, also apply the `kivodb-performance-design`

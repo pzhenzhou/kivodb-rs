@@ -123,7 +123,11 @@ pub(super) async fn bind(
     provider
         .collect_paths(frame.logical_plan())
         .map_err(from_datafusion)?;
-    Ok(frame)
+    let (state, plan) = frame.into_parts();
+    Ok(DataFrame::new(
+        state,
+        super::ordering::plan(plan).map_err(from_sql)?,
+    ))
 }
 
 /// Count independent stateful operator instances before a scan can open any

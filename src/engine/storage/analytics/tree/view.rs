@@ -1,6 +1,5 @@
 //! Borrowed page views and bounded scan traversal.
-use super::node::{Branch, Contents, Link};
-use super::operations::{BuildError, PageSet};
+use super::node::{Branch, BuildError, Contents, Link, PageSet};
 use crate::format::page::{Entries, LeafEntry, VerifiedPage};
 use crate::storage::analytics::{FormatError, PageSchema};
 

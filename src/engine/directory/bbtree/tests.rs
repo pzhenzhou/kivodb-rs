@@ -236,7 +236,9 @@ fn prefix_merge_crosses_shards_and_preserves_duplicate_request_order() {
                 })
                 .collect();
             view.shards.push(
-                Shard::build(directory.path(), &entries, &view.resources.local_files).unwrap(),
+                view.resources
+                    .build_shard(directory.path(), &entries)
+                    .unwrap(),
             );
         }
         let target = key(256, width);

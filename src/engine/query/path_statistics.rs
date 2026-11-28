@@ -1,6 +1,6 @@
 //! Bind a typed SQL extraction to its file-local path statistics.
 use arrow_array::{Array, BinaryArray};
-use arrow_schema::DataType;
+use arrow_schema::{DataType, Field};
 use datafusion::common::ScalarValue;
 use datafusion::physical_expr::ScalarFunctionExpr;
 use datafusion::physical_expr::expressions::{Column, Literal};
@@ -14,7 +14,7 @@ use crate::storage::shredding::statistics::{self, Bounds};
 pub(super) struct Path {
     key: Vec<u8>,
     kind: u8,
-    pub(super) target: DataType,
+    target: DataType,
 }
 
 impl Path {
@@ -52,6 +52,24 @@ impl Path {
 
     pub(super) fn complete(&self, snapshot: &Snapshot, file: &str) -> bool {
         bounds(snapshot, file, &self.key, self.kind).is_some()
+    }
+
+    pub(super) fn null_scalar(&self, statistic: Statistic) -> Option<ScalarValue> {
+        let dtype = if matches!(statistic, Statistic::Nulls) {
+            &DataType::UInt64
+        } else {
+            &self.target
+        };
+        ScalarValue::try_new_null(dtype).ok()
+    }
+
+    pub(super) fn virtual_field(&self, name: &str) -> Field {
+        Field::new(name, self.target.clone(), true)
+    }
+
+    /// Vortex's native DOUBLE comparison distinguishes signed zeros.
+    pub(super) fn supports_vortex_pushdown(&self) -> bool {
+        self.target != DataType::Float64
     }
 
     pub(super) fn value(

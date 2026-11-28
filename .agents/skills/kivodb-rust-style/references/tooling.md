@@ -54,3 +54,44 @@ No lint checks these rules. Reviews must check them:
 - No I/O or large work inside a critical section.
 - Lock order and the documentation of what a lock protects.
 - Concurrency tests that use `sleep` or wall time.
+
+## deslop-please
+
+`deslop-please` enforces architectural structure rules automatically. Run it
+against the tracked baseline allowlist so ordinary changes introduce zero new
+structural debt:
+
+```sh
+deslop-please --allow .agents/deslop-allow
+```
+
+| Lint | Matching KivoDB rule |
+|---|---|
+| `module-cycle`, `tangle` | Acyclic dependencies (`engineering-contracts.md`) and distinct layer abstractions (`module-design.md` §1.1, §1.5) |
+| `field-leak` | Private mutable state, narrow interfaces, and one owner per decision (`engineering-contracts.md`, `module-design.md` §1.1, §2.2) |
+| `shallow-module` | Deep modules, no pass-through methods, distinct adjacent layers (`module-design.md` §1.4, §1.5) |
+| `wide-directory` | Split modules by responsibility (`module-design.md` §1.8) |
+| `long-file` | Keep each Rust file within about 1,000 lines (`style-rules.md` §1, `SKILL.md` checklist #16) |
+
+Run it for every code change. Allowlist and remediation rules:
+
+- Fix new diagnostics from first principles and draw a before/after structure
+  diagram for the user. Never hide diagnostics with mechanical file or item
+  moves.
+- For `module-cycle` and `tangle`, ask: what is the intended layer of
+  abstraction, and which module belongs at which layer? Change the
+  dependencies to match the layers.
+- For `field-leak` and `shallow-module`, ask: why do these fields or functions
+  exist, and what are their patterns of use? Can a narrow interface hide them?
+  Fix the leaks of one module together, not one leak at a time.
+- Precedence is `AGENTS.md` / `.agents/engineering-contracts.md` >
+  `module-design.md` semantic review > `deslop-please` heuristics.
+- Some diagnostics on existing code reflect valid contracts or conventions
+  (for example, public configuration fields in `common::config`, consumer
+  adapter boundaries under `module-design.md` §1.4, or sibling `*_tests.rs`
+  files under `repository-guide.md`). Add a new entry to `.agents/deslop-allow`
+  only after explicit review stating why the boundary is intentional.
+- Track existing architectural debt in `.agents/deslop-allow` and remove it in
+  dedicated refactoring tasks using the migration procedure in `SKILL.md`.
+  After removing debt, regenerate the file with
+  `deslop-please --update-allow .agents/deslop-allow` and review the diff.

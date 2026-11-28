@@ -21,6 +21,7 @@ use crate::common::config::{ANALYTICS_DATA_MAX_BYTES, ArtifactCaps, FileWriteCon
 use crate::common::identity;
 use crate::domain::error::EngineError;
 use crate::object_store;
+use crate::resources::encoding::JOBS;
 use crate::resources::{Claim, Lease};
 use crate::storage::analytics::FormatError;
 use crate::storage::data_write::DataInput;
@@ -81,9 +82,11 @@ impl<S: DataObjects> FileWriter<S> {
             });
         }
         let active = self.registry.enter()?;
-        let mut lease = self.reserve(
+        let admission = crate::resources::encoding::admit(
+            &self.ledger,
+            self.round.as_ref(),
             vec![
-                Claim::global("file encoding jobs", 1, self.config.jobs as u64),
+                Claim::global(JOBS, 1, self.config.jobs as u64),
                 Claim::global(
                     "file scratch",
                     scratch + bound,
@@ -97,12 +100,13 @@ impl<S: DataObjects> FileWriter<S> {
             ],
             "binary artifact encoding",
         )?;
-        let temporary = Arc::new(lease.take("file temporary"));
         let owner = self.clone();
         let (reply, result) = oneshot::channel();
         tokio::spawn(async move {
             let held = active.clone();
             let joined = async move {
+                let mut lease = admission.acquire().await?;
+                let temporary = Arc::new(lease.take("file temporary"));
                 let ArtifactBytes { bytes, metadata } = encode()?;
                 if bytes.is_empty() || bytes.len() as u64 > bound {
                     return Err(EngineError::Corruption {
@@ -189,9 +193,11 @@ impl<S: DataObjects> FileWriter<S> {
             });
         }
         let active = self.registry.enter()?;
-        let mut lease = self.reserve(
+        let admission = crate::resources::encoding::admit(
+            &self.ledger,
+            self.round.as_ref(),
             vec![
-                Claim::global("file encoding jobs", 1, config.jobs as u64),
+                Claim::global(JOBS, 1, config.jobs as u64),
                 Claim::global(
                     "file input",
                     shape.retained_input,
@@ -220,11 +226,18 @@ impl<S: DataObjects> FileWriter<S> {
             ],
             "file encode",
         )?;
-        let temporary = Arc::new(lease.take_many(&["file temporary", "file metadata"]));
         let owner = self.clone();
         let runtime = Handle::current();
         let (reply, result) = oneshot::channel();
         tokio::spawn(async move {
+            let mut lease = match admission.acquire().await {
+                Ok(lease) => lease,
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                    return;
+                }
+            };
+            let temporary = Arc::new(lease.take_many(&["file temporary", "file metadata"]));
             let work_active = active.clone();
             let joined = task::spawn_blocking(move || {
                 let _active = work_active;
@@ -401,6 +414,11 @@ impl<S: DataObjects> FileWriter<S> {
                     continue;
                 }
                 sink.file.sync_all().map_err(local)?;
+                #[cfg(test)]
+                crate::write::encoding_contention_tests::after_sync(
+                    &self.directory,
+                    &self.identity,
+                );
                 let length = sink.bytes;
                 sink.file.seek(SeekFrom::Start(0)).map_err(local)?;
                 let digest = digest_file(&mut sink.file, length)?;
@@ -475,9 +493,11 @@ impl<S: DataObjects> FileWriter<S> {
             });
         }
         let active = self.registry.enter()?;
-        let mut work = self.reserve(
+        let admission = crate::resources::encoding::admit(
+            &self.ledger,
+            self.round.as_ref(),
             vec![
-                Claim::global("file encoding jobs", 1, self.config.jobs as u64),
+                Claim::global(JOBS, 1, self.config.jobs as u64),
                 Claim::global(
                     "file scratch",
                     256 << 10,
@@ -496,10 +516,17 @@ impl<S: DataObjects> FileWriter<S> {
             ],
             "take encoded file",
         )?;
-        let lease = Arc::new(work.take_many(&["file temporary", "file metadata"]));
         let owner = self.clone();
         let (reply, result) = oneshot::channel();
         tokio::spawn(async move {
+            let mut work = match admission.acquire().await {
+                Ok(lease) => lease,
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                    return;
+                }
+            };
+            let lease = Arc::new(work.take_many(&["file temporary", "file metadata"]));
             let work_active = active.clone();
             let joined = task::spawn_blocking(move || {
                 let _active = work_active;

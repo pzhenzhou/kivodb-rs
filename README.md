@@ -1,34 +1,35 @@
 # KivoDB
 
-KivoDB is an embedded analytical database for Rust applications. A SQL query can aggregate recent writes and historical records in one snapshot. Cloud-native deployment is optional. The checkpoint store can use a self-hosted or cloud-hosted S3-compatible service. **KivoDB is under active development.**
+KivoDB is an embedded analytical database for time-series and event data. It runs inside an application, for example on a smart device, and answers SQL queries over data that keeps arriving and changing.
 
-Applications declare types for stable fields such as event IDs and timestamps. A Dynamic column holds business attributes that vary from record to record. For example, a team can add a campaign tag to new events, extract it as text in SQL and group by it without changing the table schema or rewriting older events.
+**KivoDB is under active development.**
 
-KivoDB ingests records as atomic, ordered batches of upserts. An upsert inserts a row if its primary key is new and replaces the entire row if the key exists. If a key occurs twice in a batch, the later row wins.
+## Why KivoDB
 
-## Design principles
+KivoDB is well suited to applications that continuously update records and analyze them with SQL at the same time. The writes are not append-only: records arrive as inserts, upserts, partial updates and deletes by primary key. Queries filter by time range and key, and group by fields such as account, region or a business attribute. The host gives KivoDB a fixed budget of threads, memory and local disk.
 
-**Acknowledge writes after local durability and ingestion.** Each table history tracks three watermarks over complete batches, with **C ≤ Q ≤ I**.
+In this workload, query cost usually drifts. Updates and deletes leave old versions that a query must resolve. This backlog grows with the write rate and shrinks only when background work catches up. The background work also competes with queries for the same CPU and memory. Query latency then depends on how far background work has progressed, not on the query.
 
-| Watermark | What it guarantees |
-| --- | --- |
-| Ingested (I) | The local write-ahead log (WAL) holds the batch and its result. The complete batch is available in memory. |
-| Queryable (Q) | The index accounts for every change through this revision, including which older rows an update or delete hides. |
-| Checkpointed (C) | The engine has confirmed the checkpoint in object storage and installed it locally. |
+KivoDB has the opposite goal: **while writes continue, query cost stays stable and predictable within a fixed resource budget.** The cost of a query depends on the query, the data it must read and the configuration. It does not depend on the write rate, the indexing backlog or the length of the history. This goal is the base of the KivoDB design.
 
-The writer acknowledges at I. Indexing and uploads proceed in the background. Recovery depends on the local disk until a remote checkpoint covers the write.
+### Data model
 
-**Let the reader choose freshness.** A real-time query (the default) reads through I and resolves changes since Q in memory. An indexed query avoids that work by reading at Q. It can see a specific write once Q reaches that revision.
+- **Mutations by primary key.** A write is an atomic, ordered batch of upserts, partial updates or deletes. A batch becomes visible completely or not at all.
+- **Typed keys, flexible attributes.** The schema types the keys and the stable columns. A Dynamic column holds attributes that change by record, product version or customer. The application adds an attribute at any time, with no schema change and no rewrite of older records, and SQL filters and groups by it. Checkpoint files store frequent attribute paths as typed columns, so a query on one attribute reads that column alone.
 
-**Resolve updates before filtering.** If a correction moves an event from region A to B, a count for A must exclude the old row. A real-time scan may read extra primary-key columns to hide that row before SQL evaluates the filter.
+## Engineering principles
 
-## Performance under load
+- **Three watermarks.** Each table tracks three revisions, with **C ≤ Q ≤ I**.
 
-- **Prune before adding workers.** For a one-day query, the goal is to read the same remote bytes as older files accumulate outside its key range. Local statistics eliminate files before the scan fetches Bloom filters or projected columns. New cache entries start in a small queue so a one-pass scan displaces fewer hot segments.
-- **Bound each query's share.** Queries share a memory pool and each has limits on memory and workers. A query waits for its initial memory grant. A large sort can trade latency for memory by spilling to disk. A full admission queue or exhausted spill budget returns a resource error.
-- **Reserve capacity for indexing and checkpoints.** Advancing Q reduces the work each real-time query repeats. Advancing C lets the engine reclaim WAL space and memory. When uncheckpointed bytes reach a high threshold, new writes face backpressure until the backlog falls to a lower threshold. This limits burst throughput so maintenance can catch up.
+  | Watermark | Guarantee through this revision |
+  | --- | --- |
+  | Ingested (I) | Each batch is durable locally, visible in full to real-time queries and ready for acknowledgment. |
+  | Indexed (Q) | The published index covers every change. |
+  | Checkpointed (C) | KivoDB has confirmed the remote checkpoint and installed it locally. |
 
-Evaluate predictability under sustained ingestion. Measure 99th-percentile query latency alongside write throughput and checkpoint progress. Compare remote bytes read and bytes decoded for the same query as history grows. Report cold and warm caches separately.
+- **Bounded resources.** KivoDB reserves CPU and memory for indexing and checkpoints. When ingestion outpaces them, KivoDB limits new writes to keep the backlog within the host's memory and disk budgets.
+- **Snapshot consistency.** Each query pins one revision per table. Real-time queries read through I. Indexed queries read through Q. Both see whole batches and at most one live row per primary key.
+- **Query cost.** Queries reuse the index through Q. Real-time queries also resolve changes in (Q, I] for fresher results. Full primary-key lookups use a local directory. Scans skip irrelevant files and read only the required columns. A byte-bounded cache reduces repeated reads.
 
 ## Build
 
@@ -38,15 +39,64 @@ Install Rust through rustup. Native dependencies also need a C compiler, a C++17
 cargo build --locked
 ```
 
-## Core components
+## Testing
 
-| Component | Role |
+### Golden workload tests
+
+Golden workload tests live in [src/golden/](src/golden/mod.rs) and verify writes, SQL queries, visibility watermarks, crash recovery, slow readers with GC, and cancellation with write backpressure against a reference model.
+
+Run the full local golden workload suite:
+
+```sh
+cargo test --locked --lib golden:: -- --test-threads=4
+```
+
+Run only the slow-reader GC and cancellation/backpressure workload suite:
+
+```sh
+cargo test --locked --lib golden::workload:: -- --test-threads=1
+```
+
+To run a single seed instead of the default seed set (`17`, `101`, `65537`), set `KIVODB_GOLDEN_SEED`:
+
+```sh
+KIVODB_GOLDEN_SEED=17 cargo test --locked --lib golden:: -- --test-threads=4
+```
+
+On macOS, raise the open file descriptor limit first (`ulimit -n 8192`) if concurrent reopen tests hit the default descriptor limit. Golden workload runs write detailed reports to `tmp/golden-results/` (override with `KIVODB_GOLDEN_RESULT_DIR`).
+
+### End-to-end (S3) tests
+
+End-to-end tests require Docker with Compose v2 and run against a local SeaweedFS S3 fixture. See [test/e2e/README.md](test/e2e/README.md) for fixture details and proxy settings.
+
+Run the isolated S3 and Catalog e2e suite (`analytics_checkpoint_s3` and `s3_catalog`). This target starts an ephemeral SeaweedFS container, runs the tests, and removes the container and volume on exit:
+
+```sh
+make e2e
+```
+
+To run individual S3 suites—including the ignored `golden::s3` workload test—against a persistent local fixture, start the fixture, run the selected commands, and clean up afterward:
+
+```sh
+make e2e-up
+KIVODB_E2E_S3_ADDR=127.0.0.1:18334 cargo test --locked --lib analytics_checkpoint_s3 -- --ignored --test-threads=1
+KIVODB_E2E_S3_ADDR=127.0.0.1:18334 cargo test --locked --test s3_catalog -- --ignored --test-threads=1
+KIVODB_E2E_S3_ADDR=127.0.0.1:18334 cargo test --locked --lib golden::s3 -- --ignored --exact --test-threads=1
+make e2e-clean
+```
+
+## Components
+
+| Component | Role in KivoDB |
 | --- | --- |
-| raft-engine | Local write-ahead log on persistent disk |
-| Apache Arrow and Vortex | Typed batches in memory and compressed columnar files in object storage |
-| Apache DataFusion | SQL planning and execution over visible rows |
-| bbtree and foyer | Exact primary-key lookup on local disk and caching of remote reads, respectively |
-| Tokio | Asynchronous execution for queries, writes and maintenance |
+| [Apache DataFusion](https://datafusion.apache.org/) | SQL planning and execution over the visible rows |
+| [Vortex](https://github.com/vortex-data/vortex) | Compressed columnar files in object storage; column projection and range skipping during scans |
+| [bbtree](https://github.com/XiangpengHao/bbtree) | Exact primary-key directory on local disk |
+| [Apache Arrow](https://arrow.apache.org/) | Typed batches in memory; Variant encoding of Dynamic values |
+| [raft-engine](https://github.com/tikv/raft-engine) | Local write-ahead log |
+| [foyer](https://github.com/foyer-rs/foyer) | Memory and local-disk cache for remote reads |
+| [object_store](https://github.com/apache/arrow-rs-object-store) | S3-compatible object storage client |
+| [Tokio](https://tokio.rs/) | Asynchronous runtime for KivoDB's own executors |
 
 ## Design
 

@@ -8,8 +8,9 @@ mod ticket;
 mod tracking;
 
 use std::future::Future;
+use std::num::NonZeroUsize;
 
-use arrow_array::RecordBatch;
+use arrow_array::{ArrayRef, RecordBatch};
 
 pub use self::error::{EngineError, RemotePhase, ResourceRejection, RetryClass, UnknownCause};
 pub use self::ticket::PutTicket;
@@ -20,10 +21,44 @@ pub use self::tracking::{
 };
 pub use crate::common::identity::{LogIdentity, OperationId, RevisionToken};
 pub use crate::domain::record::OperationResult;
-pub use crate::query::{
-    QueryCursor, QueryErrorCounts, QueryId, QueryInfo, QueryRequest, QueryState, ReadSample,
-    Visibility,
-};
+pub use crate::query::{QueryCursor, QueryErrorCounts, QueryId, QueryInfo, QueryState, ReadSample};
+
+/// The visibility boundary of one query (HLD 3.3). One query has one mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Visibility {
+    /// Data through Q. Callers await queryability of a returned revision first.
+    Indexed,
+    /// Data through I at capture time, including the unindexed (Q, I] delta.
+    #[default]
+    RealTime,
+}
+
+/// A SQL query against one table. `threads` and `memory_bytes` can only lower
+/// the configured defaults (K8).
+#[derive(Clone, Debug)]
+pub struct QueryRequest {
+    pub sql: String,
+    /// One-row parameter arrays, in `$1`, `$2`, ... order.
+    pub params: Vec<ArrayRef>,
+    pub visibility: Visibility,
+    /// Upper bound on this query's read workers. `None` uses all read workers.
+    pub threads: Option<NonZeroUsize>,
+    /// Upper bound on this query's memory. `None` uses `query.max_query_memory_bytes`.
+    pub memory_bytes: Option<u64>,
+}
+
+impl QueryRequest {
+    /// A real-time query with the configured bounds.
+    pub fn new(sql: impl Into<String>) -> Self {
+        Self {
+            sql: sql.into(),
+            params: Vec::new(),
+            visibility: Visibility::default(),
+            threads: None,
+            memory_bytes: None,
+        }
+    }
+}
 
 /// One complete atomic batch. Input order includes repeated primary keys.
 #[derive(Debug)]

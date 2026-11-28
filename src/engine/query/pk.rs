@@ -25,21 +25,14 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 
 use super::access::{FileProjection, PkKeys};
 use super::error::to_datafusion;
+pub(super) use super::pk_fetch::KeyHit;
 use super::pk_fetch::RowFetch;
 use super::registry::Registration;
 use super::scan::{ScanContext, leaf};
 use super::snapshot::QuerySnapshot;
-use crate::directory::ExactLocation;
 use crate::domain::error::EngineError;
 use crate::domain::record::MutationKind;
-use crate::index::{EncodedKey, KeyCodec, TailVersion};
-
-/// The newest version of one key at the snapshot.
-pub(super) enum KeyHit {
-    Tail(Arc<TailVersion>),
-    Base(ExactLocation),
-    Absent,
-}
+use crate::index::{EncodedKey, KeyCodec};
 
 pub(super) struct KeyLookup<'a> {
     snapshot: &'a QuerySnapshot,

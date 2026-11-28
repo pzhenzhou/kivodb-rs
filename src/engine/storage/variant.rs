@@ -7,10 +7,19 @@ use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_K
 use arrow_schema::{DataType, Field, Fields, Schema};
 use parquet_variant::{Variant, VariantMetadata};
 
-use super::vortex_file::{StorageError, bound, invalid};
+use super::{StorageError, bound, invalid};
 use crate::common::config::StorageLimits;
 
 pub(crate) const EXTENSION: &str = "arrow.parquet.variant";
+
+pub(crate) fn validate_stored_variant(
+    field: &Field,
+    array: &ArrayRef,
+    limits: &StorageLimits,
+) -> Result<(), StorageError> {
+    validate_field(field, EXTENSION)?;
+    validate_array(field, array, limits)
+}
 
 /// The unshredded Variant field that `validate_field` accepts.
 pub(crate) fn variant_field(name: &str, nullable: bool) -> Field {

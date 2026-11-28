@@ -1,17 +1,29 @@
 //! Immutable shard/T/L0 views. Only the publication owner installs a candidate.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::iter;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::budget::{ExactResources, LayerKind, Reservation};
 use super::layer::Layer;
+use super::persist::{self, Remote, StoredShard};
+use super::rewrite::{Merge, RewriteCounts, rewrite_shards};
 use super::shard::{KeyLayout, Shard, Value};
 use super::value::Files;
-use crate::common::config::{EXACT_L0_LAYERS, EXACT_SHARD_ENTRIES};
+use crate::common::config::{ArtifactCaps, EXACT_L0_LAYERS, EXACT_SHARD_ENTRIES};
 use crate::common::identity::LogIdentity;
 use crate::directory::{ExactDirectory, ExactEntries, ExactLocation, ExactMutation, Generation};
 use crate::domain::error::EngineError;
+use crate::domain::failure;
 use crate::domain::key::EncodedKey;
+use crate::format::ObjectRef;
+
+/// An unpublished candidate that pins new and reused files until its last owner drops.
+#[must_use]
+pub struct LocalRewrite {
+    pub directory: BbtreeDirectory,
+    pub counts: RewriteCounts,
+}
 
 pub(super) struct ChargedLayer {
     pub map: Layer,
@@ -20,7 +32,7 @@ pub(super) struct ChargedLayer {
 /// A fixed complete view. Arc ownership pins every layer and local shard.
 #[derive(Clone)]
 pub struct BbtreeDirectory {
-    pub(in crate::directory) remote: super::persist::Remote,
+    pub(super) remote: Remote,
     pub(super) identity: LogIdentity,
     pub(super) generation: Generation,
     pub(super) shards: Vec<Arc<Shard>>,
@@ -86,11 +98,8 @@ impl BbtreeDirectory {
             {
                 return Err(corrupt("exact shard boundary order"));
             }
-            view.shards.push(Shard::build(
-                &view.directory,
-                &encoded,
-                &view.resources.local_files,
-            )?);
+            view.shards
+                .push(view.resources.build_shard(&view.directory, &encoded)?);
         }
         Ok(view)
     }
@@ -222,7 +231,16 @@ impl ExactDirectory for BbtreeDirectory {
     }
 
     fn scan_prefix<'a>(&'a self, prefix: &'a [u8], entry_bytes: u64) -> ExactEntries<'a> {
-        super::scan::open(self, prefix, entry_bytes)
+        super::scan::open(
+            &self.shards,
+            self.tier
+                .iter()
+                .chain(self.deltas.iter())
+                .map(|layer| &layer.map),
+            &self.files,
+            prefix,
+            entry_bytes,
+        )
     }
 
     fn batch_upsert(
@@ -278,6 +296,206 @@ impl BbtreeDirectory {
             resources: self.resources.clone(),
             directory: self.directory.clone(),
         })
+    }
+
+    pub(super) fn restored(
+        identity: LogIdentity,
+        generation: Generation,
+        directory: PathBuf,
+        resources: Arc<ExactResources>,
+        files: Files,
+        restored_shards: Vec<(Arc<Shard>, Arc<ObjectRef>)>,
+        mut remote: Remote,
+    ) -> Self {
+        let mut shards = Vec::with_capacity(restored_shards.len());
+        let mut stored = Vec::with_capacity(restored_shards.len());
+        for (local, object) in restored_shards {
+            shards.push(local.clone());
+            stored.push(StoredShard { local, object });
+        }
+        remote.shards = stored;
+        Self {
+            remote,
+            identity,
+            generation,
+            shards,
+            tier: None,
+            deltas: Vec::new(),
+            files,
+            resources,
+            directory,
+        }
+    }
+
+    /// Fold this pinned view's T/L0 into affected local shards. This method does
+    /// not install a view, advance generation, or perform remote publication.
+    pub fn rewrite(&self) -> Result<LocalRewrite, EngineError> {
+        self.rewrite_with(|_| Ok(()))
+    }
+
+    // The hook injects a failure between completed output files in tests.
+    pub(super) fn rewrite_with(
+        &self,
+        before_write: impl FnMut(usize) -> Result<(), EngineError>,
+    ) -> Result<LocalRewrite, EngineError> {
+        let (shards, counts) = rewrite_shards(
+            &self.shards,
+            &self.directory,
+            &self.resources,
+            || self.merged_layers(),
+            before_write,
+        )?;
+        Ok(LocalRewrite {
+            directory: Self {
+                remote: self.remote.clone(),
+                identity: self.identity.clone(),
+                generation: self.generation,
+                shards,
+                tier: None,
+                deltas: Vec::new(),
+                files: self.files.clone(),
+                resources: self.resources.clone(),
+                directory: self.directory.clone(),
+            },
+            counts,
+        })
+    }
+
+    /// The checkpoint already owns and budgets the ordered mutations. Merge
+    /// them directly when another in-memory layer cannot be admitted.
+    pub(crate) fn rewrite_updated(
+        &self,
+        generation: Generation,
+        mutations: &[ExactMutation],
+    ) -> Result<LocalRewrite, EngineError> {
+        if self.generation.0.checked_add(1) != Some(generation.0)
+            || mutations.windows(2).any(|pair| pair[0].key >= pair[1].key)
+        {
+            return Err(EngineError::Conflict {
+                reason: "exact rewrite successor or ordering".into(),
+            });
+        }
+        let mut files = self.files.clone();
+        let entries = mutations
+            .iter()
+            .map(|mutation| {
+                Ok((
+                    mutation.key.as_bytes(),
+                    files.encode(mutation.value.as_ref())?,
+                ))
+            })
+            .collect::<Result<Vec<_>, EngineError>>()?;
+        let (shards, counts) = rewrite_shards(
+            &self.shards,
+            &self.directory,
+            &self.resources,
+            || {
+                let mut merged = Merge::new(self.merged_layers(), entries.iter().copied());
+                iter::from_fn(move || merged.next_entry())
+            },
+            |_| Ok(()),
+        )?;
+        Ok(LocalRewrite {
+            directory: Self {
+                remote: self.remote.clone(),
+                identity: self.identity.clone(),
+                generation,
+                shards,
+                tier: None,
+                deltas: Vec::new(),
+                files,
+                resources: self.resources.clone(),
+                directory: self.directory.clone(),
+            },
+            counts,
+        })
+    }
+
+    pub(crate) fn snapshot_bytes(
+        &self,
+        checkpoint: u64,
+        caps: ArtifactCaps,
+    ) -> Result<Vec<u8>, EngineError> {
+        persist::snapshot_bytes(
+            &self.identity,
+            self.generation,
+            checkpoint,
+            &self.remote.shards,
+            &self.files,
+            caps,
+        )
+    }
+
+    pub(crate) fn shard_payload(&self, index: usize) -> &[u8] {
+        self.shards[index].bytes()
+    }
+
+    pub(crate) fn shard_objects(&self) -> impl Iterator<Item = (usize, Option<Arc<ObjectRef>>)> {
+        let known: HashMap<_, _> = self
+            .remote
+            .shards
+            .iter()
+            .map(|old| (Arc::as_ptr(&old.local) as usize, old.object.clone()))
+            .collect();
+        self.shards
+            .iter()
+            .enumerate()
+            .map(move |(index, shard)| (index, known.get(&(Arc::as_ptr(shard) as usize)).cloned()))
+    }
+
+    pub(crate) fn bind_shards(&mut self, objects: Vec<Arc<ObjectRef>>) -> Result<(), EngineError> {
+        if objects.len() != self.shards.len() {
+            return Err(failure::corrupt("PK uploaded shard count"));
+        }
+        self.remote.shards = self
+            .shards
+            .iter()
+            .cloned()
+            .zip(objects)
+            .map(|(local, object)| StoredShard { local, object })
+            .collect();
+        Ok(())
+    }
+
+    pub(in crate::directory) fn recovery_bytes(&self) -> u64 {
+        self.remote.recovery_bytes()
+    }
+
+    pub(in crate::directory) fn snapshot_children(&self) -> impl Iterator<Item = &Arc<ObjectRef>> {
+        self.remote.shards.iter().map(|shard| &shard.object)
+    }
+
+    pub(in crate::directory) fn snapshot_uploaded(
+        &mut self,
+        index: Arc<ObjectRef>,
+        delta: Arc<ObjectRef>,
+    ) {
+        self.remote.snapshot = Some(index);
+        self.remote.snapshot_generation = self.generation.0;
+        self.remote.deltas.clear();
+        self.remote.covered_delta = Some(delta);
+    }
+
+    pub(in crate::directory) fn delta_uploaded(&mut self, delta: Arc<ObjectRef>) {
+        self.remote.covered_delta = None;
+        self.remote.deltas.push(delta);
+    }
+
+    pub(in crate::directory) fn remote_references(&self) -> impl Iterator<Item = &Arc<ObjectRef>> {
+        self.remote.references()
+    }
+
+    pub(in crate::directory) fn remote_snapshot(&self) -> Option<Arc<ObjectRef>> {
+        self.remote.snapshot.clone()
+    }
+
+    pub(in crate::directory) fn remote_metadata(&self) -> &Remote {
+        &self.remote
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remote_for_test(&self) -> &Remote {
+        &self.remote
     }
 
     pub(super) fn merged_layers(&self) -> Merged<'_> {

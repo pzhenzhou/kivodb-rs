@@ -1,0 +1,749 @@
+//! Shared core table/service state and request ownership.
+use std::mem;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use arrow_array::RecordBatch;
+use futures_util::future::BoxFuture;
+use governor::clock;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
+
+use super::checkpoint_state::CheckpointState;
+use super::compaction_state::{
+    CommitLimits, Queue as CompactionQueue, State as CompactionState, Work as CompactionWork,
+};
+use super::input_shape::MutationKind;
+use super::lanes::{
+    CheckpointHost, CheckpointLane, ExactCoordinator, GarbageState, Gate as GenericGate, IndexHost,
+    IndexLane, IndexState, MaintenanceHost, MaintenanceLane, ServiceHealth,
+};
+use super::maintenance_state::{MaintenanceSample, MaintenanceState};
+use super::runs::{self, RunPin, RunStore};
+use super::{backlog, input, operation_id};
+#[cfg(test)]
+use super::{checkpoint_tests, index_tests, publication_tests, tests};
+use crate::admission::PutAdmission;
+use crate::api::{CloseReport, CommitResult};
+use crate::checkpoint::compaction::catalog::{Accounting, Catalog, FileChange, Generation};
+use crate::common::config::KivoConfig;
+use crate::common::identity::{LogIdentity, OperationId, RevisionToken};
+use crate::common::schema::TableDef;
+use crate::domain::error::{EngineError, ResourceRejection, UnknownCause};
+use crate::gc;
+use crate::index::base::{OperationSource, PkSnapshot};
+use crate::query::{QueryMetrics, QueryService, QuerySnapshot, Visibility};
+use crate::resources::{Lease, Ledger, ReservedPool, Retained};
+use crate::storage::analytics::{HistoryFormat, file_write};
+use crate::visibility::ReadView;
+use crate::wal::{AppendTimings, PutPayload, WalError, WalExecutor, WalStore};
+
+/// Phase totals for the last successful group. Backend contains write and sync.
+#[derive(Clone, Debug, Default)]
+pub struct WriteSample {
+    /// Sum over the group's requests of the wait from acceptance to preparation.
+    pub preparation_queue: Duration,
+    /// Sum over the group's requests of input validation and digest time.
+    pub validation_digest: Duration,
+    /// Sum over the group's requests of IPC payload encoding and Q sizing.
+    pub ipc: Duration,
+    /// Wait for a finalizer slot before the group decision.
+    pub finalize_queue: Duration,
+    /// Time to select the group's requests and build its decision.
+    pub finalization: Duration,
+    /// Sum over the group's requests of the wait from ready to the decision.
+    pub group_wait: Duration,
+    /// Batch collection time when `wait_for_batch_on_idle` is set; zero otherwise.
+    pub batch_wait: Duration,
+    /// Time to publish the group at I after the durable WAL receipt.
+    pub ingestion: Duration,
+    /// WAL append phase timings from the receipt.
+    pub wal: AppendTimings,
+    /// Number of requests in the group.
+    pub requests: usize,
+    /// Number of rows in the group.
+    pub rows: u64,
+    /// Encoded WAL bytes of the group.
+    pub encoded_bytes: u64,
+}
+
+#[cfg(not(test))]
+pub(in crate::write) type WriteClock = clock::MonotonicClock;
+#[cfg(test)]
+pub(in crate::write) type WriteClock = clock::FakeRelativeClock;
+
+pub(in crate::write) type Gate = GenericGate<Work>;
+
+/// Shared service runtime context with no upward orchestration dependencies.
+pub(crate) struct ServiceCore {
+    pub(in crate::write) executors: crate::runtime::Executors,
+    /// Query registration, memory and the read-runtime entry of all tables.
+    pub(in crate::write) queries: Arc<QueryService>,
+    pub(in crate::write) exact_maintenance: ExactCoordinator<Table>,
+    pub(crate) exact_resources: Arc<crate::directory::bbtree::ExactResources>,
+    pub(crate) exact_work: Arc<Semaphore>,
+    pub(in crate::write) operation_ids: Arc<dyn operation_id::OperationIds>,
+    pub(in crate::write) config: KivoConfig,
+    pub(in crate::write) admission: PutAdmission<WriteClock>,
+    #[cfg(test)]
+    pub(in crate::write) clock: WriteClock,
+    pub(in crate::write) checkpoint_space: Arc<Semaphore>,
+    pub(in crate::write) checkpoint_cpu: Arc<Semaphore>,
+    pub(in crate::write) compaction_space: Arc<Semaphore>,
+    pub(in crate::write) compaction_queue: Mutex<CompactionQueue<Table>>,
+    pub(in crate::write) compaction_workspace: Arc<ReservedPool>,
+    pub(in crate::write) protection: Arc<gc::Registry>,
+    pub(crate) gc_client: Arc<crate::gc::Client>,
+    pub(in crate::write) maintenance_cpu: Arc<Semaphore>,
+    pub(in crate::write) observation_slots: Arc<Semaphore>,
+    pub(crate) resources: Arc<Ledger>,
+    pub(in crate::write) _completion: Lease,
+    pub(in crate::write) q_workspace: Arc<ReservedPool>,
+    /// Shared by analytics publications while they pause and rebase an index.
+    pub(in crate::write) handoff_workspace: Arc<ReservedPool>,
+    pub(in crate::write) checkpoint_workspace: Arc<ReservedPool>,
+    pub(in crate::write) cpu: Arc<Semaphore>,
+    pub(in crate::write) finalizers: Arc<Semaphore>,
+    pub(in crate::write) health: ServiceHealth,
+    pub(in crate::write) index_lane: IndexLane<Table>,
+    pub(in crate::write) checkpoint_lane: CheckpointLane<Table>,
+    pub(in crate::write) maintenance_lane: MaintenanceLane<Table>,
+    pub(in crate::write) store: Arc<WalStore>,
+    pub(in crate::write) wal: WalExecutor,
+}
+
+pub(in crate::write) fn mark_service_failed(service: &ServiceCore) {
+    service.health.mark_failed();
+}
+
+pub(in crate::write) async fn execute_query(
+    service: &ServiceCore,
+    definition: Arc<TableDef>,
+    metrics: Arc<QueryMetrics>,
+    request: crate::query::QueryRequest,
+    drop_started: watch::Receiver<String>,
+    capture: impl Fn(Visibility) -> Result<QuerySnapshot, EngineError> + Send + Sync + 'static,
+) -> Result<crate::query::QueryCursor, EngineError> {
+    service
+        .queries
+        .query(definition, metrics, request, drop_started, capture)
+        .await
+}
+
+pub(in crate::write) fn stop_table_queries(
+    service: &ServiceCore,
+    identity: &LogIdentity,
+    error: &EngineError,
+) {
+    service.queries.stop_table(identity, error);
+}
+
+pub(in crate::write) async fn lookup_mutation_rows(
+    service: &ServiceCore,
+    snapshot: QuerySnapshot,
+    keys: Vec<crate::index::EncodedKey>,
+    fetch_rows: bool,
+) -> Result<crate::query::MutationRows, EngineError> {
+    service
+        .queries
+        .mutation_rows(snapshot, keys, fetch_rows)
+        .await
+}
+
+pub(in crate::write) enum Work {
+    Put(Box<Prepared>),
+    Mutation(Arc<Accepted>, MutationKind, RecordBatch, input::Columns),
+}
+
+pub(in crate::write) struct Prepared {
+    pub(in crate::write) accepted: Arc<Accepted>,
+    pub(in crate::write) batch: Option<RecordBatch>,
+    pub(in crate::write) effect_digest: Option<[u8; 32]>,
+    pub(in crate::write) mutations: Vec<crate::wal::Mutation>,
+    pub(in crate::write) digest: [u8; 32],
+    pub(in crate::write) size_hint: u64,
+    pub(in crate::write) payload: PutPayload,
+    pub(in crate::write) ready: tokio::time::Instant,
+    pub(in crate::write) sample: WriteSample,
+}
+
+pub(in crate::write) struct PublicationState {
+    pub(in crate::write) runs: RunStore,
+    pub(in crate::write) last_write: WriteSample,
+    pub(in crate::write) index: IndexState,
+}
+
+pub(crate) struct Table {
+    pub(in crate::write) gc_owner: Arc<file_write::Registry>,
+    pub(in crate::write) garbage: Mutex<GarbageState>,
+    pub(in crate::write) file_writers: Mutex<Vec<Arc<file_write::Registry>>>,
+    // These owners admit work only through the checkpoint scheduler. Close seals
+    // them after accepted checkpoint work has finished issuing artifact jobs.
+    pub(in crate::write) checkpoint_writers: Mutex<Vec<Arc<file_write::Registry>>>,
+    pub(in crate::write) definition: Arc<TableDef>,
+    pub(in crate::write) history_format: Option<Arc<HistoryFormat>>,
+    pub(in crate::write) backlog: Mutex<backlog::State>,
+    pub(in crate::write) readers: Arc<AtomicUsize>,
+    pub(in crate::write) drop_started: watch::Sender<String>,
+    pub(in crate::write) query_metrics: Arc<QueryMetrics>,
+    pub(in crate::write) service: Arc<ServiceCore>,
+    pub(in crate::write) gate: Mutex<Gate>,
+    pub(in crate::write) publication: Mutex<PublicationState>,
+    #[cfg(test)]
+    pub(in crate::write) analytics_full_rebases: AtomicU64,
+    #[cfg(test)]
+    pub(in crate::write) analytics_overlay_rows: AtomicU64,
+    pub(in crate::write) checkpoint: Mutex<CheckpointState>,
+    pub(in crate::write) compaction: Mutex<Arc<CompactionState>>,
+    pub(in crate::write) checkpoint_idle: watch::Sender<bool>,
+    pub(in crate::write) maintenance: Mutex<MaintenanceState>,
+    pub(in crate::write) maintenance_scheduled: AtomicBool,
+    pub(in crate::write) maintenance_idle: watch::Sender<bool>,
+    pub(in crate::write) timer_done: watch::Sender<bool>,
+    pub(in crate::write) index_scheduled: AtomicBool,
+    pub(in crate::write) index_stopped: AtomicBool,
+    pub(in crate::write) pk_source: Mutex<Arc<dyn PkSnapshot>>,
+    pub(in crate::write) operation_source: Mutex<Option<Arc<dyn OperationSource>>>,
+    pub(in crate::write) index_idle: watch::Sender<bool>,
+    pub(in crate::write) index_changed: watch::Sender<u64>,
+    pub(in crate::write) index_notifications: AtomicU64,
+    #[cfg(test)]
+    pub(in crate::write) checkpoint_hooks: checkpoint_tests::Hooks,
+    #[cfg(test)]
+    pub(in crate::write) cleanup_hooks: checkpoint_tests::Hooks,
+    #[cfg(test)]
+    pub(in crate::write) publication_hooks: publication_tests::Hooks,
+    #[cfg(test)]
+    pub(in crate::write) index_hooks: index_tests::Hooks,
+    pub(in crate::write) drained: Notify,
+    pub(in crate::write) worker_done: watch::Sender<bool>,
+    pub(in crate::write) close_done: watch::Sender<Option<CloseReport>>,
+    pub(in crate::write) closing: AtomicBool,
+    #[cfg(test)]
+    pub(in crate::write) hooks: tests::Hooks,
+}
+
+impl IndexHost for Table {
+    fn note_index_notification(&self) {
+        self.index_notifications.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn try_claim_index(&self) -> bool {
+        if self.index_stopped.load(Ordering::Acquire)
+            || self.index_scheduled.swap(true, Ordering::AcqRel)
+        {
+            return false;
+        }
+        self.index_idle.send_replace(false);
+        true
+    }
+
+    fn index_workers_limit(&self) -> usize {
+        self.service.config.write.index_workers
+    }
+
+    fn spawn_index_worker(&self, fut: BoxFuture<'static, ()>) {
+        self.service.executors.index.spawn(fut);
+    }
+
+    fn should_continue_indexing(&self) -> bool {
+        let p = self.publication.lock().unwrap_or_else(|e| e.into_inner());
+        !self.index_stopped.load(Ordering::Acquire)
+            && p.index.failure.is_none()
+            && p.index.pause.is_none()
+            && p.index.view.queryable < p.runs.ingested_revision()
+    }
+
+    fn release_index(&self) {
+        self.index_scheduled.store(false, Ordering::Release);
+        self.index_idle.send_replace(true);
+    }
+}
+
+impl CheckpointHost for Table {
+    fn is_stopped(&self) -> bool {
+        self.index_stopped.load(Ordering::Acquire)
+    }
+
+    fn cancel_queued_checkpoint(&self) {
+        self.checkpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel_queued(&self.checkpoint_idle);
+    }
+
+    fn checkpoint_workers_limit(&self) -> usize {
+        self.service.config.checkpoint.workers
+    }
+
+    fn try_acquire_checkpoint_space(&self) -> Option<OwnedSemaphorePermit> {
+        self.service
+            .checkpoint_space
+            .clone()
+            .try_acquire_owned()
+            .ok()
+    }
+
+    fn take_queued_checkpoint(&self) -> crate::checkpoint::build::Input {
+        self.checkpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_queued_build(&self.checkpoint_idle)
+    }
+
+    fn spawn_checkpoint_worker(&self, fut: BoxFuture<'static, ()>) {
+        self.service.executors.checkpoint.clone().spawn(fut);
+    }
+}
+
+impl MaintenanceHost for Table {
+    fn is_stopped(&self) -> bool {
+        self.index_stopped.load(Ordering::Acquire)
+    }
+
+    fn try_claim_maintenance(&self) -> bool {
+        if self.index_stopped.load(Ordering::Acquire)
+            || self.maintenance_scheduled.swap(true, Ordering::AcqRel)
+        {
+            return false;
+        }
+        self.maintenance_idle.send_replace(false);
+        self.maintenance
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enqueue_turn(Instant::now());
+        true
+    }
+
+    fn maintenance_workers_limit(&self) -> usize {
+        self.service.config.checkpoint.workers
+    }
+
+    fn spawn_maintenance_worker(&self, fut: BoxFuture<'static, ()>) {
+        self.service.executors.checkpoint.spawn(fut);
+    }
+
+    fn begin_maintenance_turn(&self) {
+        self.maintenance
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .begin_turn();
+    }
+
+    fn on_maintenance_turn_done(&self, panicked: bool) {
+        if panicked {
+            self.service.health.mark_failed();
+        }
+        // Barriers observe terminal maintenance failures through health.
+        if self
+            .maintenance
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_failure()
+            .is_some()
+        {
+            self.service.health.notify_change();
+        }
+    }
+
+    fn release_maintenance(&self) {
+        self.maintenance_scheduled.store(false, Ordering::Release);
+        self.maintenance_idle.send_replace(true);
+    }
+}
+
+#[must_use]
+pub(in crate::write) struct Accepted {
+    pub(in crate::write) table: Arc<Table>,
+    pub(in crate::write) operation: OnceLock<OperationId>,
+    pub(in crate::write) completion: watch::Sender<Option<Result<CommitResult, EngineError>>>,
+    pub(in crate::write) lease: Mutex<Lease>,
+    pub(in crate::write) bytes: AtomicU64,
+    pub(in crate::write) q_workspace: AtomicU64,
+    pub(in crate::write) accepted: Instant,
+    pub(in crate::write) wal_started: Arc<AtomicBool>,
+}
+
+impl Accepted {
+    pub(in crate::write) fn operation(&self) -> &OperationId {
+        // Only the admission owner can dispatch work, after installing the ID.
+        self.operation
+            .get()
+            .expect("Accepted ID initialized before dispatch")
+    }
+
+    pub(in crate::write) fn tighten(&self, bytes: u64) -> Result<(), EngineError> {
+        let old = self.bytes.load(Ordering::Acquire);
+        if bytes > old {
+            return Err(EngineError::ReservationRejected(Arc::new(
+                ResourceRejection {
+                    dimension: "prepare model bound",
+                    history: Some(self.table.definition.identity().clone()),
+                    required: bytes,
+                    available: old,
+                    limit: old,
+                    phase: "prepare",
+                },
+            )));
+        }
+        self.lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resize("accepted bytes", bytes, "prepare")?;
+        self.bytes.store(bytes, Ordering::Release);
+        self.table
+            .gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_bytes -= old - bytes;
+        Ok(())
+    }
+
+    pub(in crate::write) fn finish(&self, result: Result<CommitResult, EngineError>) {
+        self.completion.send_replace(Some(result));
+    }
+}
+
+impl Drop for Accepted {
+    fn drop(&mut self) {
+        if self.completion.borrow().is_none() {
+            self.table.service.health.mark_failed();
+            let error = if self.wal_started.load(Ordering::Acquire) {
+                EngineError::OutcomeUnknown {
+                    identity: self.table.definition.identity().clone(),
+                    operation: self.operation().clone(),
+                    cause: UnknownCause::CompletionLost,
+                }
+            } else {
+                failed()
+            };
+            self.completion.send_replace(Some(Err(error)));
+        }
+        // Drain is a release barrier, including the final accepted-work lease.
+        if let Ok(lease) = self.lease.get_mut() {
+            let empty = lease.take_many(&[]);
+            drop(mem::replace(lease, empty));
+        } else {
+            self.table.service.health.mark_failed();
+        }
+        let mut gate = self.table.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(operation) = self.operation.get() {
+            gate.pending.remove(operation);
+        }
+        gate.accepted -= 1;
+        gate.pending_bytes -= self.bytes.load(Ordering::Acquire);
+        drop(gate);
+        #[cfg(test)]
+        self.table.hooks.accepted_at_drain.store(
+            self.table.service.resources.used("accepted requests"),
+            Ordering::Release,
+        );
+        self.table.drained.notify_one();
+    }
+}
+
+pub(in crate::write) fn check_available(table: &Table, gate: &Gate) -> Result<(), EngineError> {
+    if gate.dropped {
+        return Err(EngineError::Dropped);
+    }
+    if let Some(operation) = &gate.drop_pending {
+        return Err(EngineError::DropPending {
+            operation: operation.clone(),
+        });
+    }
+    if gate.closed {
+        return Err(EngineError::Closed);
+    }
+    if !gate.active {
+        return Err(EngineError::NotFound);
+    }
+    if table.service.health.is_failed() {
+        return Err(failed());
+    }
+    if let Some(error) = &table
+        .publication
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .index
+        .failure
+    {
+        return Err(error.clone());
+    }
+    if let Some(error) = table
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .publication_failure()
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(in crate::write) fn available(table: &Table) -> Result<(), EngineError> {
+    let gate = table.gate.lock().unwrap_or_else(|e| e.into_inner());
+    check_available(table, &gate)
+}
+
+pub(in crate::write) fn failed() -> EngineError {
+    EngineError::ComponentFailed {
+        component: "write",
+        reason: "service requires recovery".into(),
+    }
+}
+
+pub(in crate::write) fn wal_rejected(e: WalError) -> EngineError {
+    match e {
+        WalError::ResourceExhausted { .. } => EngineError::ResourceExhausted {
+            resource: "WAL preparation/dispatch",
+        },
+        WalError::Closed => EngineError::Closed,
+        WalError::InvalidInput { reason } => input::invalid(reason),
+        e => EngineError::ComponentFailed {
+            component: "WAL",
+            reason: e.to_string(),
+        },
+    }
+}
+
+/// Accepted writes own their completion through Close. Capture under the
+/// publication lock even when the foreground admission gate has sealed.
+pub(in crate::write) fn pin_active_write(
+    table: &Table,
+    visibility: Visibility,
+) -> Result<(Arc<ReadView>, Option<RunPin>), EngineError> {
+    let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
+    let mut view = (*p.index.view).clone();
+    let ingested = p.runs.ingested_revision();
+    let delta = match visibility {
+        Visibility::Indexed => None,
+        Visibility::RealTime if view.queryable == ingested => None,
+        Visibility::RealTime => Some(p.runs.pin(
+            table.definition.identity().clone(),
+            view.queryable,
+            ingested,
+        )?),
+    };
+    let lease = Arc::new(runs::ReaderLease::new(table.readers.clone()));
+    view.tail.reader = Some(lease.clone());
+    view.reader = Some(lease.clone());
+    let delta = delta.map(|mut delta| {
+        delta.reader = Some(lease);
+        delta
+    });
+    Ok((Arc::new(view), delta))
+}
+
+/// Fixed-size admission snapshot under the publication lock; no diagnostic enumeration.
+pub(in crate::write) fn admission_sample(table: &Table) -> MaintenanceSample {
+    let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
+    let m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
+    MaintenanceSample {
+        uncheckpointed_bytes: p.runs.total_raw_bytes - p.index.checkpoint_raw_bytes,
+        index_backlog_bytes: p.runs.total_raw_bytes - p.index.queryable_raw_bytes,
+        result_bytes: p.runs.result_bytes,
+        retained_view_bytes: m.retained_debt(),
+        ..MaintenanceSample::default()
+    }
+}
+
+/// Coalesce a full maintenance request through the captured I.
+pub(in crate::write) fn request_maintenance(
+    table: &Arc<Table>,
+) -> Result<RevisionToken, EngineError> {
+    available(table)?;
+    let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
+    let token = RevisionToken {
+        identity: table.definition.identity().clone(),
+        revision: p.runs.ingested_revision(),
+    };
+    let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
+    m.request_drive(token.revision, Instant::now());
+    drop(m);
+    drop(p);
+    table.service.maintenance_lane.request(table);
+    Ok(token)
+}
+
+pub(in crate::write) fn exact_rewrite_requested(table: &Table) -> Result<bool, EngineError> {
+    table
+        .service
+        .exact_maintenance
+        .requested(table.definition.identity())
+}
+
+pub(in crate::write) fn index_metadata_requested(
+    table: &Table,
+    view: &ReadView,
+) -> Result<bool, EngineError> {
+    if exact_rewrite_requested(table)? {
+        return Ok(true);
+    }
+    view.directories()
+        .and_then(|snapshot| snapshot.files.as_ref())
+        .map_or(Ok(false), |files| {
+            files
+                .has_uncovered_files()
+                .map_err(crate::checkpoint::corrupt)
+        })
+}
+
+pub(in crate::write) fn request_exact_rewrite(
+    table: &Table,
+    identity: &LogIdentity,
+) -> Result<(), EngineError> {
+    let target = table.service.exact_maintenance.mark_requested(identity)?;
+    request_maintenance(&target)?;
+    Ok(())
+}
+
+/// The checkpoint scheduler has accepted this work. Close drains that owner;
+/// it must not revoke its ability to protect newly constructed artifacts.
+pub(in crate::write) fn new_output(
+    table: &Table,
+) -> Result<Arc<crate::protection::Output>, EngineError> {
+    crate::protection::Output::open(&table.service.protection)
+}
+
+/// Private protocol nodes borrow pre-reserved maintenance capacity, so a full
+/// Q retained budget cannot prevent checkpoint completion.
+pub(in crate::write) fn reserve_checkpoint_nodes(
+    table: &Table,
+    limits: &crate::common::config::AnalyticsFormatLimits,
+) -> Result<crate::storage::analytics::tree::NodeReservation, EngineError> {
+    let node_bytes = crate::common::config::index_node_charge(limits.directory_page.decoded)
+        .map_err(input::invalid)?;
+    Ok(
+        crate::storage::analytics::tree::NodeReservation::checkpoint(
+            table.definition.identity().clone(),
+            node_bytes,
+            table.service.checkpoint_workspace.clone(),
+        ),
+    )
+}
+
+/// Capture immutable compaction policy state. Data-sized work runs after releasing the lock.
+pub(crate) fn compaction_lock(table: &Table) -> Result<Arc<CompactionState>, EngineError> {
+    table
+        .compaction
+        .lock()
+        .map(|state| state.clone())
+        .map_err(|_| {
+            table.service.health.mark_failed();
+            EngineError::ComponentFailed {
+                component: "compaction",
+                reason: "poisoned state".into(),
+            }
+        })
+}
+
+pub(in crate::write) fn compaction_update<T>(
+    table: &Table,
+    change: impl Fn(&mut CompactionState) -> Result<T, EngineError>,
+) -> Result<T, EngineError> {
+    loop {
+        let previous = compaction_lock(table)?;
+        let mut next = previous.as_ref().clone();
+        // Changes may reserve quota, compare layouts, or retire retained descriptors.
+        // All of these operations occur outside the publication critical section.
+        let result = change(&mut next);
+        let next = Arc::new(next);
+        let old = {
+            let mut current = table.compaction.lock().map_err(|_| {
+                table.service.health.mark_failed();
+                EngineError::ComponentFailed {
+                    component: "compaction",
+                    reason: "poisoned state".into(),
+                }
+            })?;
+            if !Arc::ptr_eq(&current, &previous) {
+                continue;
+            }
+            mem::replace(&mut *current, next)
+        };
+        drop(old);
+        return result;
+    }
+}
+
+pub(in crate::write) fn compaction_work(
+    table: &Table,
+) -> Result<Arc<Mutex<CompactionWork>>, EngineError> {
+    Ok(compaction_lock(table)?.work_handle())
+}
+
+pub(in crate::write) fn compaction_accounting(
+    table: &Table,
+) -> Result<Arc<Accounting>, EngineError> {
+    let limits = table
+        .service
+        .config
+        .maintenance_limits()
+        .map_err(input::invalid)?;
+    Ok(Arc::new(Accounting {
+        ledger: table.service.resources.clone(),
+        limit: table
+            .service
+            .config
+            .write
+            .maintenance_bytes
+            .saturating_sub(limits.total_workspace_bytes),
+    }))
+}
+
+pub(in crate::write) fn reserve_compaction_workspace(
+    table: &Table,
+) -> Result<Retained, EngineError> {
+    let config = &table.service.config.compaction;
+    if !config.enabled {
+        // Runtime activation has no startup pool. Charge the workspace to
+        // the same remaining maintenance budget as catalog and retry state.
+        return compaction_accounting(table)?
+            .reserve(config.memory_bytes)
+            .map(Retained::from_arc);
+    }
+    table
+        .service
+        .compaction_workspace
+        .try_borrow(config.memory_bytes)
+        .map(Retained::new)
+}
+
+pub(in crate::write) fn check_compaction_enabled(table: &Table) -> Result<(), EngineError> {
+    if compaction_lock(table)?.enabled(&table.service.config.compaction) {
+        Ok(())
+    } else {
+        Err(EngineError::Closed)
+    }
+}
+
+pub(in crate::write) fn compaction_commit_limits(
+    table: &Table,
+) -> Result<CommitLimits, EngineError> {
+    let config = &table.service.config.compaction;
+    Ok(compaction_lock(table)?.commit_limits(config))
+}
+
+pub(in crate::write) fn prepare_compaction_catalog(
+    table: &Table,
+    parent: u64,
+    generation: u64,
+    changes: &[FileChange],
+) -> Option<Result<Arc<Catalog>, EngineError>> {
+    let previous = match compaction_lock(table) {
+        Ok(state) => state.active_catalog(),
+        Err(error) => return Some(Err(error)),
+    }?;
+    if previous.generation != Generation(parent) {
+        return Some(Err(crate::checkpoint::corrupt("catalog parent mismatch")));
+    }
+    Some(
+        previous
+            .apply(
+                Generation(generation),
+                changes,
+                table.service.config.compaction.catalog_bytes,
+            )
+            .map(Arc::new),
+    )
+}

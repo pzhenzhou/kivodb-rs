@@ -1,16 +1,17 @@
-//! Construction proofs from authenticated input pages and confirmed outputs.
+//! Fresh producer identities, upload protection, and construction proofs.
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use super::output::{Output, poisoned};
-use super::{Root, edges};
+use super::{Pin, Protection, Registry, Root, edges, poisoned};
+use crate::common::identity;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
+use crate::format::PACK_KEY_PREFIX;
 use crate::format::page::VerifiedPage;
-use crate::object_store::{self, ObjectBytes, ObjectIdentity};
-use crate::resources::{Claim, Lease};
+use crate::object_store::{self, ObjectBytes, ObjectIdentity, ObjectKey};
+use crate::resources::Lease;
 
-pub(super) struct EdgeProof {
+struct EdgeProof {
     object: ObjectIdentity,
     children: Vec<ObjectIdentity>,
     _lease: Lease,
@@ -21,9 +22,41 @@ struct BorrowedPage {
     offset: u64,
 }
 #[derive(Default)]
-pub(super) struct Evidence {
+struct Evidence {
     borrowed: BTreeMap<BorrowedPage, Arc<EdgeProof>>,
     outputs: BTreeMap<String, Arc<EdgeProof>>,
+}
+
+/// One producer's namespace. Only this owner can allocate its pack keys.
+/// Clones share protection; callers cannot recreate it from a saved string.
+#[must_use]
+pub(crate) struct Output {
+    publication: String,
+    registry: Arc<Registry>,
+    evidence: Mutex<Option<Evidence>>,
+    _prefix_pin: Arc<Pin>,
+    // No registry lock is held with this lock. Pins are acquired first, then
+    // inserted. The temporary pin protects the key during that handoff.
+    packs: Mutex<BTreeMap<String, Arc<Pin>>>,
+}
+
+struct ProtectedBytes {
+    bytes: ObjectBytes,
+    _output: Arc<Output>,
+}
+impl AsRef<[u8]> for ProtectedBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+}
+
+impl std::fmt::Debug for Output {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Output")
+            .field("publication", &self.publication)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A verified complete manifest construction. It retains both input and output
@@ -47,7 +80,79 @@ impl Construction {
             .constructed(manifest, self.children.clone())
     }
 }
+
 impl Output {
+    pub(crate) fn open(registry: &Arc<Registry>) -> Result<Arc<Self>, EngineError> {
+        let publication = identity::fresh_id();
+        let prefix = format!("rust-analytics-1/checkpoint/{publication}/");
+        let pin = registry.protect(Protection::Prefix(prefix))?;
+        Ok(Arc::new(Self {
+            publication,
+            registry: registry.clone(),
+            evidence: Mutex::new(Some(Evidence::default())),
+            _prefix_pin: pin,
+            packs: Mutex::new(BTreeMap::new()),
+        }))
+    }
+
+    /// Transport clones retain protection even after the publication observer
+    /// ends. The wrapper shares the original bytes without copying or hashing.
+    pub(crate) fn hold_bytes(
+        self: &Arc<Self>,
+        bytes: ObjectBytes,
+    ) -> Result<ObjectBytes, EngineError> {
+        let length = bytes.len();
+        Ok(ObjectBytes::from_bytes(
+            bytes::Bytes::from_owner(ProtectedBytes {
+                bytes,
+                _output: self.clone(),
+            }),
+            length,
+        )?)
+    }
+
+    pub(crate) fn publication(&self) -> &str {
+        &self.publication
+    }
+
+    /// Allocate and protect before admitting encoding or upload. Retry owners
+    /// retain the returned key; they do not allocate another key on retry.
+    pub(crate) fn new_pack(&self) -> Result<ObjectKey, EngineError> {
+        let key = ObjectKey::new(format!("{PACK_KEY_PREFIX}{}", identity::fresh_id()))?;
+        let pin = self
+            .registry
+            .protect(Protection::Key(key.as_str().into()))?;
+        self.packs
+            .lock()
+            .map_err(poisoned)?
+            .insert(key.as_str().into(), pin);
+        Ok(key)
+    }
+
+    /// A saved key alone is insufficient upload authority. This check requires
+    /// the original live producer and rejects keys owned by another producer.
+    pub(crate) fn check_key(&self, key: &ObjectKey) -> Result<(), EngineError> {
+        self.registry.check_healthy()?;
+        let own_prefix = key
+            .as_str()
+            .strip_prefix("rust-analytics-1/checkpoint/")
+            .and_then(|suffix| suffix.strip_prefix(&self.publication))
+            .is_some_and(|suffix| suffix.starts_with('/'));
+        if own_prefix
+            || self
+                .packs
+                .lock()
+                .map_err(poisoned)?
+                .contains_key(key.as_str())
+        {
+            Ok(())
+        } else {
+            Err(EngineError::Conflict {
+                reason: "upload key is outside its output capability".into(),
+            })
+        }
+    }
+
     fn proof(
         &self,
         object: ObjectIdentity,
@@ -58,15 +163,9 @@ impl Output {
             .map(|object| object.key.as_str().len() as u64 + object.version.0.len() as u64 + 128)
             .sum::<u64>()
             .saturating_add(256);
-        let lease = self.registry.ledger.reserve(
-            &mut self.registry.ledger.lock(),
-            vec![Claim::global(
-                "GC construction proof",
-                bytes,
-                self.registry.limits.scan_bytes,
-            )],
-            "construction reference proof",
-        )?;
+        let lease = self
+            .registry
+            .reserve_proof(bytes, "construction reference proof")?;
         Ok(Arc::new(EdgeProof {
             object,
             children,
@@ -178,15 +277,9 @@ impl Output {
             .sum::<u64>()
             .saturating_mul(2)
             .saturating_add(64 << 10);
-        let _scratch = self.registry.ledger.reserve(
-            &mut self.registry.ledger.lock(),
-            vec![Claim::global(
-                "GC construction proof",
-                scratch,
-                self.registry.limits.scan_bytes,
-            )],
-            "construction traversal",
-        )?;
+        let _scratch = self
+            .registry
+            .reserve_proof(scratch, "construction traversal")?;
         let mut known = BTreeMap::new();
         for input in &inputs {
             for object in input.children()? {
@@ -289,6 +382,7 @@ impl Output {
         }))
     }
 }
+
 fn insert(
     known: &mut BTreeMap<String, ObjectIdentity>,
     object: ObjectIdentity,

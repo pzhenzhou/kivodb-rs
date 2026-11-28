@@ -132,6 +132,17 @@ impl Registry {
         gate.active += 1;
         Ok(Arc::new(Active(self.clone())))
     }
+
+    fn record_debt(&self, path: PathBuf, lease: Arc<Lease>, growth: Option<Lease>) {
+        self.debt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(CleanupDebt {
+                path,
+                _lease: lease,
+                _growth: growth,
+            });
+    }
 }
 
 /// Length and SHA-256 of a whole local file. Data files carry CRC32C per
@@ -177,14 +188,7 @@ impl Drop for EncodedFile {
             && error.kind() != ErrorKind::NotFound
         {
             self.registry
-                .debt
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(CleanupDebt {
-                    path: self.path.clone(),
-                    _lease: self.lease.clone(),
-                    _growth: None,
-                });
+                .record_debt(self.path.clone(), self.lease.clone(), None);
         }
     }
 }
@@ -206,14 +210,7 @@ impl Drop for TempPath {
             && error.kind() != ErrorKind::NotFound
         {
             self.registry
-                .debt
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(CleanupDebt {
-                    path: self.path.clone(),
-                    _lease: self.lease.clone(),
-                    _growth: self.growth.take(),
-                });
+                .record_debt(self.path.clone(), self.lease.clone(), self.growth.take());
         }
     }
 }
@@ -293,6 +290,7 @@ pub(crate) struct UploadStats {
 /// The writer owns the temporary files, upload quota, retries and Close of
 /// every file it accepts.
 pub struct FileWriter<S: DataObjects> {
+    round: Option<Arc<crate::resources::encoding::EncodingRound>>,
     objects: Arc<S>,
     ledger: Arc<Ledger>,
     config: FileWriteConfig,
@@ -312,6 +310,7 @@ impl<S: DataObjects> FileWriter<S> {
     ) -> Result<Arc<Self>, EngineError> {
         config.validate().map_err(invalid)?;
         Ok(Arc::new(Self {
+            round: None,
             objects,
             ledger,
             config,
@@ -326,7 +325,23 @@ impl<S: DataObjects> FileWriter<S> {
     /// Switch the transport at a runtime handoff without duplicating resource,
     /// upload accounting, or Close ownership.
     pub(crate) fn with_objects(&self, objects: Arc<S>) -> Arc<Self> {
+        self.scoped(objects, self.round.clone())
+    }
+
+    pub(crate) fn for_round(
+        &self,
+        round: Arc<crate::resources::encoding::EncodingRound>,
+    ) -> Arc<Self> {
+        self.scoped(self.objects.clone(), Some(round))
+    }
+
+    fn scoped(
+        &self,
+        objects: Arc<S>,
+        round: Option<Arc<crate::resources::encoding::EncodingRound>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            round,
             objects,
             ledger: self.ledger.clone(),
             config: self.config.clone(),

@@ -1,0 +1,204 @@
+//! Shared candidate queue and bounded dispatch.
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use super::super::checkpoint_state::CheckpointTicket;
+use super::super::compaction_state::{BeginCheck, Queued};
+use super::super::table_core::{
+    ServiceCore, Table, check_available, check_compaction_enabled, compaction_work, failed,
+    mark_service_failed,
+};
+use super::prepare_selection;
+use super::work::{complete_check, turn};
+use crate::checkpoint;
+use crate::common::identity::RevisionToken;
+use crate::domain::error::EngineError;
+use crate::index::IndexSnapshot;
+
+pub(in crate::write) fn request(table: &Arc<Table>) -> Result<CheckpointTicket, EngineError> {
+    if check_compaction_enabled(table).is_err() {
+        return Err(EngineError::Unsupported {
+            operation: "compaction disabled",
+        });
+    }
+    let gate = table.gate.lock().map_err(|_| failed())?;
+    check_available(table, &gate)?;
+    let input = {
+        let publication = table.publication.lock().map_err(|_| failed())?;
+        let mut view = (*publication.index.view).clone();
+        if view.history_format().is_none() || view.checkpoint() == 0 {
+            return Err(EngineError::Unsupported {
+                operation: "compaction requires analytics base",
+            });
+        }
+        view.queryable = view.checkpoint();
+        view.tail = publication.runs.pin(
+            view.identity().clone(),
+            view.checkpoint(),
+            view.checkpoint(),
+        )?;
+        view.roots = Arc::new(IndexSnapshot::empty(&table.definition));
+        checkpoint::build::Input {
+            view: Arc::new(view),
+        }
+    };
+    let work = compaction_work(table)?;
+    let ticket = match work
+        .lock()
+        .map_err(|_| failed())?
+        .begin_check(RevisionToken {
+            identity: input.view.identity().clone(),
+            revision: input.view.checkpoint(),
+        })? {
+        BeginCheck::Existing(ticket) => return Ok(ticket),
+        BeginCheck::Started(ticket) => ticket,
+    };
+    table
+        .maintenance
+        .lock()
+        .map_err(|_| failed())?
+        .record_compaction_queued();
+    let owner = table.clone();
+    owner
+        .service
+        .executors
+        .maintenance
+        .clone()
+        .spawn(async move {
+            let child = owner.clone();
+            if let Err(error) = tokio::spawn(check_and_queue(child, input)).await {
+                mark_service_failed(&owner.service);
+                complete_check(&owner, Err(checkpoint::worker_error(error)));
+            }
+        });
+    Ok(ticket)
+}
+
+async fn check_and_queue(table: Arc<Table>, input: checkpoint::build::Input) {
+    let readers = match compaction_work(&table)
+        .and_then(|work| Ok(work.lock().map_err(|_| failed())?.readers_for_check()))
+    {
+        Ok(readers) => readers,
+        Err(error) => {
+            complete_check(&table, Err(error));
+            return;
+        }
+    };
+    let selected = match (input.view.directories(), readers) {
+        (Some(snapshot), Some(readers)) => {
+            prepare_selection(&table, snapshot.clone(), &readers).await
+        }
+        _ => Err(EngineError::Unsupported {
+            operation: "analytics compaction readers",
+        }),
+    };
+    match selected {
+        Ok(Some(candidate)) => {
+            let score = candidate.score;
+            let service = table.service.clone();
+            let start = {
+                let Ok(mut queue) = service.compaction_queue.lock() else {
+                    complete_check(
+                        &table,
+                        Err(checkpoint::corrupt("compaction queue poisoned")),
+                    );
+                    return;
+                };
+                if table.index_stopped.load(Ordering::Acquire) {
+                    drop(queue);
+                    complete_check(&table, Err(EngineError::Closed));
+                    return;
+                }
+                queue.ready.push(Queued {
+                    table,
+                    input,
+                    score,
+                });
+                let start = !queue.running;
+                queue.running = true;
+                start
+            };
+            if start {
+                service
+                    .executors
+                    .maintenance
+                    .clone()
+                    .spawn(dispatch(service));
+            }
+        }
+        Ok(None) => complete_check(&table, Ok(())),
+        Err(error) => complete_check(&table, Err(error)),
+    }
+}
+
+async fn dispatch(service: Arc<ServiceCore>) {
+    loop {
+        {
+            let Ok(mut queue) = service.compaction_queue.lock() else {
+                mark_service_failed(&service);
+                return;
+            };
+            if queue.ready.is_empty() {
+                queue.running = false;
+                return;
+            }
+        }
+        let Ok(permit) = service.compaction_space.clone().acquire_owned().await else {
+            mark_service_failed(&service);
+            return;
+        };
+        let job = {
+            let Ok(mut queue) = service.compaction_queue.lock() else {
+                mark_service_failed(&service);
+                return;
+            };
+            queue.take_highest()
+        };
+        let Some(job) = job else {
+            continue;
+        };
+        if job.table.index_stopped.load(Ordering::Acquire)
+            || check_compaction_enabled(&job.table).is_err()
+        {
+            complete_check(&job.table, Err(EngineError::Closed));
+            continue;
+        }
+        {
+            let Ok(work) = compaction_work(&job.table) else {
+                continue;
+            };
+            let Ok(mut state) = work.lock() else {
+                mark_service_failed(&job.table.service);
+                continue;
+            };
+            state.queued();
+        }
+        tokio::spawn(async move {
+            let worker = job.table.clone();
+            if let Err(error) =
+                tokio::spawn(async move { turn(&worker, job.input, permit).await }).await
+            {
+                mark_service_failed(&job.table.service);
+                complete_check(&job.table, Err(checkpoint::worker_error(error)));
+            }
+        });
+    }
+}
+
+/// Remove only queued work. Active work keeps its owner and close joins it.
+pub(in crate::write) fn stop_queued(table: &Arc<Table>) {
+    let removed = {
+        let Ok(mut queue) = table.service.compaction_queue.lock() else {
+            mark_service_failed(&table.service);
+            return;
+        };
+        queue
+            .ready
+            .iter()
+            .position(|job| Arc::ptr_eq(&job.table, table))
+            .map(|index| queue.ready.remove(index))
+    };
+    if removed.is_some() {
+        complete_check(table, Err(EngineError::Closed));
+    }
+}

@@ -276,6 +276,19 @@ fn dynamic_conversion_rejects_unsupported_input_and_complete_batch_limits() {
         ),
         Err(StorageError::Unsupported(_))
     ));
+    let negative_scale: ArrayRef = Arc::new(
+        Decimal128Array::from(vec![None])
+            .with_precision_and_scale(12, -1)
+            .unwrap(),
+    );
+    assert!(matches!(
+        super::super::convert_dynamic(
+            &Field::new("v", negative_scale.data_type().clone(), true),
+            &negative_scale,
+            &DynamicLimits::default(),
+        ),
+        Err(StorageError::Unsupported(_))
+    ));
     let values = Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef;
     assert!(matches!(
         super::super::convert_dynamic(
@@ -323,4 +336,49 @@ fn dynamic_conversion_rejects_unsupported_input_and_complete_batch_limits() {
         ),
         Err(StorageError::InvalidInput(_))
     ));
+}
+
+#[test]
+fn dynamic_decimal_width_depends_on_coefficient_and_scale() {
+    for p in 1..=38u8 {
+        let edge = 10_i128.pow(u32::from(p)) - 1;
+        for scale in [p.min(2), p, 0] {
+            let input: ArrayRef = Arc::new(
+                Decimal128Array::from(vec![None, Some(0), Some(-edge), Some(edge)])
+                    .with_precision_and_scale(p, scale as i8)
+                    .unwrap(),
+            );
+            let (_, value) = converted(
+                &Field::new("value", input.data_type().clone(), true),
+                &input,
+            );
+            let value = value.as_any().downcast_ref::<StructArray>().unwrap();
+            assert!(value.is_null(0));
+            for (row, coefficient) in [(1, 0), (2, -edge), (3, edge)] {
+                let digits = if matches!(p, 9 | 18 | 38) || coefficient != 0 {
+                    p
+                } else {
+                    scale
+                };
+                let expected_width = if digits <= 9 {
+                    4
+                } else if digits <= 18 {
+                    8
+                } else {
+                    16
+                };
+                let (width, actual, s) = match variant_at(value, row) {
+                    Variant::Decimal4(v) => (4, i128::from(v.integer()), v.scale()),
+                    Variant::Decimal8(v) => (8, i128::from(v.integer()), v.scale()),
+                    Variant::Decimal16(v) => (16, v.integer(), v.scale()),
+                    other => panic!("unexpected {other:?}"),
+                };
+                assert_eq!(
+                    (width, actual, s),
+                    (expected_width, coefficient, scale),
+                    "precision {p}"
+                );
+            }
+        }
+    }
 }
