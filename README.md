@@ -39,6 +39,52 @@ Install Rust through rustup. Native dependencies also need a C compiler, a C++17
 cargo build --locked
 ```
 
+## Testing
+
+### Golden workload tests
+
+Golden workload tests live in [src/golden/](src/golden/mod.rs) and verify writes, SQL queries, visibility watermarks, crash recovery, slow readers with GC, and cancellation with write backpressure against a reference model.
+
+Run the full local golden workload suite:
+
+```sh
+cargo test --locked --lib golden:: -- --test-threads=4
+```
+
+Run only the slow-reader GC and cancellation/backpressure workload suite:
+
+```sh
+cargo test --locked --lib golden::workload:: -- --test-threads=1
+```
+
+To run a single seed instead of the default seed set (`17`, `101`, `65537`), set `KIVODB_GOLDEN_SEED`:
+
+```sh
+KIVODB_GOLDEN_SEED=17 cargo test --locked --lib golden:: -- --test-threads=4
+```
+
+On macOS, raise the open file descriptor limit first (`ulimit -n 8192`) if concurrent reopen tests hit the default descriptor limit. Golden workload runs write detailed reports to `tmp/golden-results/` (override with `KIVODB_GOLDEN_RESULT_DIR`).
+
+### End-to-end (S3) tests
+
+End-to-end tests require Docker with Compose v2 and run against a local SeaweedFS S3 fixture. See [test/e2e/README.md](test/e2e/README.md) for fixture details and proxy settings.
+
+Run the isolated S3 and Catalog e2e suite (`analytics_checkpoint_s3` and `s3_catalog`). This target starts an ephemeral SeaweedFS container, runs the tests, and removes the container and volume on exit:
+
+```sh
+make e2e
+```
+
+To run individual S3 suites—including the ignored `golden::s3` workload test—against a persistent local fixture, start the fixture, run the selected commands, and clean up afterward:
+
+```sh
+make e2e-up
+KIVODB_E2E_S3_ADDR=127.0.0.1:18334 cargo test --locked --lib analytics_checkpoint_s3 -- --ignored --test-threads=1
+KIVODB_E2E_S3_ADDR=127.0.0.1:18334 cargo test --locked --test s3_catalog -- --ignored --test-threads=1
+KIVODB_E2E_S3_ADDR=127.0.0.1:18334 cargo test --locked --lib golden::s3 -- --ignored --exact --test-threads=1
+make e2e-clean
+```
+
 ## Components
 
 | Component | Role in KivoDB |
