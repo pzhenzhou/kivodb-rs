@@ -123,15 +123,20 @@ impl Fixture {
                 fingerprint: [1; 32],
                 history_format: None,
             },
-            &TableDef::analytics_schema_limits(&AnalyticsFormatLimits::correctness_profile())
-                .unwrap(),
+            &crate::format::HistoryFormat::schema_limits(
+                &AnalyticsFormatLimits::correctness_profile(),
+            )
+            .unwrap(),
         )
         .unwrap();
         let layout = PhysicalLayoutSpec::default().compile(&definition).unwrap();
         let definition = Arc::new(
-            definition
-                .bind_analytics_format(layout, AnalyticsFormatLimits::correctness_profile())
-                .unwrap(),
+            crate::format::HistoryFormat::bind_table(
+                definition,
+                layout,
+                AnalyticsFormatLimits::correctness_profile(),
+            )
+            .unwrap(),
         );
         let (_, service, _) = tests::fixture(&config, &[]).await;
         service

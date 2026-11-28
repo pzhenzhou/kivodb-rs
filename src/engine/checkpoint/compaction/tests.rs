@@ -60,7 +60,7 @@ pub(crate) fn entry(
     let deleted = Arc::new(
         SelectionRoot::new("t".into(), "h".into(), id.into(), rows, deleted, mode).unwrap(),
     );
-    Entry::new(FileState::new("t", "h", data, deleted).unwrap(), None).unwrap()
+    super::catalog::entry(FileState::new("t", "h", data, deleted).unwrap(), None).unwrap()
 }
 pub(crate) fn catalog(files: &[Arc<Entry>]) -> Catalog {
     let mut catalog = Catalog::empty(
@@ -326,12 +326,12 @@ fn layout_fingerprint_tracks_neighbors_but_ignores_unrelated_generations() {
     .unwrap();
     let mut appended = files.clone();
     appended.push(entry("farther", 200, 201, 2, 0, 200));
-    assert!(candidate.identity.matches_layout(&appended));
+    assert!(plan::matches_layout(&candidate.identity, &appended));
     appended.push(entry("near", 7, 8, 2, 0, 200));
-    assert!(!candidate.identity.matches_layout(&appended));
+    assert!(!plan::matches_layout(&candidate.identity, &appended));
     let mut inside = files.clone();
     inside.push(entry("gap", 3, 4, 2, 0, 200));
-    assert!(!candidate.identity.matches_layout(&inside));
+    assert!(!plan::matches_layout(&candidate.identity, &inside));
 }
 
 #[test]

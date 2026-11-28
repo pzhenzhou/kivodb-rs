@@ -180,7 +180,7 @@ pub(super) fn policy_step(
     let files: Vec<_> = catalog.entries.values().cloned().collect();
     state
         .rejected
-        .retain(|identity| identity.matches_layout(&files));
+        .retain(|identity| crate::checkpoint::compaction::plan::matches_layout(identity, &files));
     let threshold = match phase {
         Phase::Writing => config.fan_in,
         Phase::Draining => config.quiet_fan_in,

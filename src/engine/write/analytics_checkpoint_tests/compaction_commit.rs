@@ -11,7 +11,7 @@ use crate::resources::Retained;
 
 #[tokio::test]
 async fn analytics_compaction_bounds_dense_deletions_before_materializing_positions() {
-    use crate::checkpoint::compaction::catalog::{Catalog, Entry, Generation};
+    use crate::checkpoint::compaction::catalog::{Catalog, Generation};
     use crate::checkpoint::compaction::{commit, mapping, select};
     use crate::resources::WorkLimit;
     use crate::storage::analytics::{FileState, SelectionMode, SelectionRoot};
@@ -39,7 +39,7 @@ async fn analytics_compaction_bounds_dense_deletions_before_materializing_positi
         Arc::new(root),
     )
     .unwrap();
-    let inputs = vec![Entry::new(file.clone(), None).unwrap()];
+    let inputs = vec![crate::checkpoint::compaction::catalog::entry(file.clone(), None).unwrap()];
     let candidate = select::evaluate(
         inputs.clone(),
         &inputs,

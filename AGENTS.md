@@ -73,6 +73,11 @@ decision: propose it with evidence before you implement it.
 
 - For every code change, verify `cargo build --locked` and `cargo fmt --check`. Do not add trivial placeholder tests.
 - For code changes, run focused tests for affected behavior and the relevant build checks. Use `cargo test --locked` and `cargo clippy --locked --all-targets -- -D warnings` when the scope warrants them. Select feature combinations appropriate to the change rather than assuming all features should be enabled.
+- Run [`deslop-please`](https://github.com/deterministic-machines/deslop-please) with the baseline allowlist (`deslop-please --allow .agents/deslop-allow`) to check for sloppy code structure.
+- Errors flagged by `deslop-please` must be fixed from first principles; do not do mechanical moves to hide them. Existing debt stays tracked in `.agents/deslop-allow` for dedicated refactoring tasks, and precedence/exception rules live in `kivodb-rust-style` (`SKILL.md` and `references/tooling.md`).
+  - `module-cycle` & `tangle`: what is the intended layer of abstraction? Which module should be at which layer?
+  - `field-leak` & `shallow-module`: Why do we have these fields/functions at all? What are the patterns of use? Can they be hidden behind a narrow interface? Don't fix each leak one at a time, fix them holistically.
+  - Draw a diagram to help the user understand the before and proposed after structure.
 - Add meaningful tests for changed behavior, ownership boundaries, failure paths, and contracts. Use deterministic clocks and fault injection for timing and persistence protocols where appropriate.
 - Verify cancellation, accepted-work completion, snapshot retention, crash recovery, and unknown publication outcomes when those paths change. Rust ownership is not proof of protocol correctness; use Miri or model checking only where the affected unsafe or concurrent code warrants it.
 - Do not reference tooling that this repository does not provide as an available check.

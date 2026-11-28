@@ -79,27 +79,14 @@ pub(crate) struct ReferenceRange {
     pub open: bool,
 }
 pub use crate::domain::plan::PlanIdentity;
-impl PlanIdentity {
-    pub(crate) fn bytes(&self) -> u64 {
-        // Layout entries retain their existing catalog leases. Charge only
-        // the plan-owned keys, pointers and record/map storage here.
-        (256 + self
-            .inputs
-            .iter()
-            .map(|key| key.encoded().len() + 64)
-            .sum::<usize>()
-            + self.cuts.iter().map(|key| key.len() + 24).sum::<usize>()
-            + self.layout.len() * std::mem::size_of::<Arc<Entry>>()) as u64
-    }
 
-    pub(crate) fn matches_layout(&self, files: &[Arc<Entry>]) -> bool {
-        let inputs: Vec<_> = files
-            .iter()
-            .filter(|f| self.inputs.contains(&f.key))
-            .cloned()
-            .collect();
-        inputs.len() == self.inputs.len() && neighborhood(&inputs, files) == self.layout
-    }
+pub(crate) fn matches_layout(identity: &PlanIdentity, files: &[Arc<Entry>]) -> bool {
+    let inputs: Vec<_> = files
+        .iter()
+        .filter(|f| identity.inputs.contains(&f.key))
+        .cloned()
+        .collect();
+    inputs.len() == identity.inputs.len() && neighborhood(&inputs, files) == identity.layout
 }
 pub(crate) enum Evaluation {
     Candidate(Candidate),

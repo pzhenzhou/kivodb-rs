@@ -131,7 +131,7 @@ impl TableSpec {
         {
             effective.max_key_bytes = effective
                 .max_key_bytes
-                .min(TableDef::analytics_schema_limits(&analytics.limits)?.max_key_bytes);
+                .min(crate::format::HistoryFormat::schema_limits(&analytics.limits)?.max_key_bytes);
         }
         let limits = &effective;
         limits.json_depth().map_err(|e| invalid(e.to_string()))?;
@@ -260,7 +260,7 @@ impl TableSpec {
             limits,
         )?;
         let layout = analytics.layout.compile(&table)?;
-        table.bind_analytics_format(layout, analytics.limits)
+        crate::format::HistoryFormat::bind_table(table, layout, analytics.limits)
     }
 }
 
@@ -410,7 +410,10 @@ mod tests {
             input.compile(identity(), &limits).unwrap().fingerprint()
         );
         let bytes = serde_json::to_vec(&definition).unwrap();
-        assert_eq!(TableDef::decode(&bytes, &limits).unwrap(), definition);
+        assert_eq!(
+            crate::format::HistoryFormat::decode_table(&bytes, &limits).unwrap(),
+            definition
+        );
 
         // A declared type level occupies several JSON levels. Every accepted
         // definition must decode again under the same limits.
@@ -429,7 +432,10 @@ mod tests {
         input.value.fields = BTreeMap::from([("root".into(), nested)]);
         let definition = input.clone().compile(identity(), &limits).unwrap();
         let bytes = definition.encode(&limits).unwrap();
-        assert_eq!(TableDef::decode(&bytes, &limits).unwrap(), definition);
+        assert_eq!(
+            crate::format::HistoryFormat::decode_table(&bytes, &limits).unwrap(),
+            definition
+        );
         let mut too_deep = input;
         let child = too_deep.value.fields.remove("root").unwrap();
         too_deep.value.fields.insert(

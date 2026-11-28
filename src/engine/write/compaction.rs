@@ -11,7 +11,7 @@ use crate::checkpoint;
 use crate::checkpoint::compaction::catalog::{Accounting, Catalog, FileChange, Generation};
 use crate::checkpoint::compaction::plan::{Candidate, PlanIdentity, Reason, Rejections};
 use crate::checkpoint::compaction::{Readers, select};
-use crate::common::config::{CompactionConfig, MaintenanceLimits};
+use crate::common::config::CompactionConfig;
 use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
 use crate::resources::{Lease, Retained};
@@ -321,7 +321,7 @@ impl State {
         let mut retired = Vec::new();
         let mut kept = Vec::new();
         for record in self.records.drain(..) {
-            if record.identity.matches_layout(&files) {
+            if crate::checkpoint::compaction::plan::matches_layout(&record.identity, &files) {
                 kept.push(record);
             } else {
                 self.bytes -= record.bytes;
@@ -329,7 +329,7 @@ impl State {
             }
         }
         self.records = kept;
-        if matches!(&self.failure, Some(EngineError::CompactionNoBenefit { plan }) if !plan.matches_layout(&files))
+        if matches!(&self.failure, Some(EngineError::CompactionNoBenefit { plan }) if !crate::checkpoint::compaction::plan::matches_layout(plan, &files))
         {
             self.failure = None;
         }
@@ -375,8 +375,11 @@ impl State {
 }
 
 pub(super) fn accounting(table: &Table) -> Result<Arc<Accounting>, EngineError> {
-    let limits =
-        MaintenanceLimits::for_config(&table.service.config).map_err(super::input::invalid)?;
+    let limits = table
+        .service
+        .config
+        .maintenance_limits()
+        .map_err(super::input::invalid)?;
     Ok(Arc::new(Accounting {
         ledger: table.service.resources.clone(),
         limit: table
@@ -793,7 +796,7 @@ impl WriteTable {
             // Runtime enable uses the same capacity validation as startup enable.
             let mut config = self.inner.service.config.clone();
             config.compaction.enabled = true;
-            MaintenanceLimits::for_config(&config).map_err(super::input::invalid)?;
+            config.maintenance_limits().map_err(super::input::invalid)?;
         }
         update(&self.inner, |state| {
             if enabled && !state.enabled(&self.inner.service.config.compaction) {

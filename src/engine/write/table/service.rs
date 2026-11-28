@@ -6,7 +6,7 @@ use tokio::sync::Semaphore;
 
 use super::{WriteClock, WriteService, wal_rejected};
 use crate::admission::PutAdmission;
-use crate::common::config::{KivoConfig, MaintenanceLimits};
+use crate::common::config::KivoConfig;
 use crate::directory::bbtree::ExactResources;
 use crate::domain::error::EngineError;
 use crate::protection::Registry;
@@ -53,7 +53,7 @@ impl WriteService {
         executors: Executors,
         queries: QueryObjects,
     ) -> Result<Arc<Self>, EngineError> {
-        let maintenance = MaintenanceLimits::for_config(config).map_err(input::invalid)?;
+        let maintenance = config.maintenance_limits().map_err(input::invalid)?;
         if config.write.max_group_records > config.wal.max_group_records
             || config.write.max_group_encoded_bytes > config.wal.max_group_bytes
         {

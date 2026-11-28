@@ -7,12 +7,11 @@ use bytes::Bytes;
 use futures_util::future::try_join_all;
 
 use super::{Index, Layout, Shard, Snapshot};
-use crate::checkpoint::analytics::format_error;
 use crate::common::config::ArtifactCaps;
 use crate::domain::error::EngineError;
 use crate::domain::failure::{bound, corrupt};
-use crate::format::page;
 use crate::format::zonemap::codec;
+use crate::format::{format_error, page};
 use crate::object_store::{MetadataObjects, ReadTarget, digest};
 use crate::resources::Retained;
 use crate::storage::analytics::{ObjectRef, references};

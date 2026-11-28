@@ -283,35 +283,62 @@ impl HistoryFormat {
 
 // TableDef owns the immutable control value; the analytics format owns its codec
 // and byte-bound validation. Neither operation constructs a runtime or backend.
-impl TableDef {
-    pub(crate) fn validate_analytics_format(
-        &self,
-    ) -> Result<(), crate::common::schema::SchemaError> {
-        HistoryFormat::from_definition(self)
-            .map(|_| ())
-            .map_err(|e| crate::common::schema::invalid(e.to_string()))
-    }
-
-    pub(crate) fn analytics_schema_limits(
+impl HistoryFormat {
+    pub(crate) fn schema_limits(
         limits: &AnalyticsFormatLimits,
     ) -> Result<SchemaLimits, crate::common::schema::SchemaError> {
         derive_schema_limits(limits).map_err(|e| crate::common::schema::invalid(e.to_string()))
     }
 
-    pub(crate) fn bind_analytics_format(
-        self,
+    pub(crate) fn bind_table(
+        table: TableDef,
         layout: PhysicalLayout,
         limits: AnalyticsFormatLimits,
-    ) -> Result<Self, crate::common::schema::SchemaError> {
-        let format = HistoryFormat::new(&self, layout, limits)
+    ) -> Result<TableDef, crate::common::schema::SchemaError> {
+        let format = Self::new(&table, layout, limits)
             .map_err(|e| crate::common::schema::invalid(e.to_string()))?;
         let bytes = format
-            .encode(&self)
+            .encode(&table)
             .map_err(|e| crate::common::schema::invalid(e.to_string()))?;
-        self.with_history_control(serde_json::from_slice(&bytes)?)
+        table.with_history_control(serde_json::from_slice(&bytes)?)
     }
-}
-impl HistoryFormat {
+
+    pub(crate) fn validate_table(
+        mut table: TableDef,
+        limits: &SchemaLimits,
+    ) -> Result<TableDef, crate::common::schema::SchemaError> {
+        if let Some(control) = table.history_format_control() {
+            let format_limits: AnalyticsFormatLimits = serde_json::from_value(
+                control
+                    .get("payload")
+                    .and_then(|p| p.get("limits"))
+                    .cloned()
+                    .ok_or_else(|| crate::common::schema::invalid("missing history limits"))?,
+            )?;
+            let derived = Self::schema_limits(&format_limits)?;
+            let mut effective = limits.clone();
+            effective.max_key_bytes = effective.max_key_bytes.min(derived.max_key_bytes);
+            table = table.with_effective_limits(effective);
+            Self::from_definition(&table)
+                .map_err(|e| crate::common::schema::invalid(e.to_string()))?;
+        }
+        Ok(table)
+    }
+
+    pub(crate) fn restore_table(
+        definition: crate::common::schema::Definition,
+        limits: &SchemaLimits,
+    ) -> Result<TableDef, crate::common::schema::SchemaError> {
+        Self::validate_table(TableDef::new(definition, limits)?, limits)
+    }
+
+    pub(crate) fn decode_table(
+        bytes: &[u8],
+        limits: &SchemaLimits,
+    ) -> Result<TableDef, crate::common::schema::SchemaError> {
+        Self::validate_table(TableDef::decode(bytes, limits)?, limits)
+    }
+
     pub fn from_definition(table: &TableDef) -> Result<Option<Self>, FormatError> {
         let Some(control) = table.history_format_control() else {
             return Ok(None);

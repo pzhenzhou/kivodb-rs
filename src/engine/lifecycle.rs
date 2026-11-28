@@ -477,8 +477,11 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
         &self,
         retired: crate::catalog::RetiredHistory,
     ) -> Result<(), CatalogError> {
-        let def = TableDef::new(retired.definition.clone(), &self.limits.schema)
-            .map_err(|e| CatalogError::Corruption(e.to_string()))?;
+        let def = crate::format::HistoryFormat::restore_table(
+            retired.definition.clone(),
+            &self.limits.schema,
+        )
+        .map_err(|e| CatalogError::Corruption(e.to_string()))?;
         let runtime = self
             .tables
             .lock()
@@ -506,8 +509,9 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
             .map_err(|e| CatalogError::Lifecycle(e.to_string()))?
             .map_err(wal_error)?;
         for record in retired {
-            let definition = TableDef::new(record.definition, &self.limits.schema)
-                .map_err(|e| CatalogError::Corruption(e.to_string()))?;
+            let definition =
+                crate::format::HistoryFormat::restore_table(record.definition, &self.limits.schema)
+                    .map_err(|e| CatalogError::Corruption(e.to_string()))?;
             let history = histories
                 .iter()
                 .find(|h| &h.identity == definition.identity())
@@ -564,7 +568,7 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                     }
                     let bytes = serde_json::to_vec(&history.initial_schema.definition)
                         .map_err(|e| CatalogError::Corruption(e.to_string()))?;
-                    let def = TableDef::decode(&bytes, &schema_limits)
+                    let def = crate::format::HistoryFormat::decode_table(&bytes, &schema_limits)
                         .map_err(|e| CatalogError::Corruption(e.to_string()))?;
                     if def.identity() != &history.identity {
                         return Err(CatalogError::Corruption(

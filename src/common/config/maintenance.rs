@@ -1,8 +1,8 @@
 //! Derived capacities for future maintenance composition and artifact codecs.
 
 use super::{
-    CheckpointConfig, CompactionConfig, ConfigError, DynamicLimits, FileWriteConfig, StorageLimits,
-    WriteConfig,
+    CheckpointConfig, CompactionConfig, ConfigError, DynamicLimits, FileWriteConfig, GcConfig,
+    StorageLimits, WriteConfig,
 };
 
 /// Reservations required before maintenance scheduling. Derivation enforces no
@@ -25,28 +25,28 @@ pub struct MaintenanceLimits {
     pub compaction_writer: FileWriteConfig,
 }
 impl MaintenanceLimits {
-    pub fn for_config(config: &super::KivoConfig) -> Result<Self, ConfigError> {
-        config.compaction.validate()?;
-        config.gc.validate()?;
-        let mut limits = Self::derive_output(
-            &config.write,
-            &config.checkpoint,
-            &config.dynamic,
-            &config.compaction,
-            &config.analytics_write,
-        )?;
+    pub fn derive_for(
+        write: &WriteConfig,
+        checkpoint: &CheckpointConfig,
+        dynamic: &DynamicLimits,
+        compaction: &CompactionConfig,
+        gc: &GcConfig,
+        analytics_write: &FileWriteConfig,
+    ) -> Result<Self, ConfigError> {
+        compaction.validate()?;
+        gc.validate()?;
+        let mut limits =
+            Self::derive_output(write, checkpoint, dynamic, compaction, analytics_write)?;
         let fail = || {
             ConfigError::Message("independent maintenance capacity exceeds shared budget".into())
         };
-        if config.compaction.enabled {
-            let workers = config.compaction.workers as u64;
-            limits.compaction_workspace_bytes = config
-                .compaction
+        if compaction.enabled {
+            let workers = compaction.workers as u64;
+            limits.compaction_workspace_bytes = compaction
                 .memory_bytes
                 .checked_mul(workers)
                 .ok_or_else(fail)?;
-            limits.compaction_temp_bytes = config
-                .compaction
+            limits.compaction_temp_bytes = compaction
                 .temp_bytes
                 .checked_mul(workers)
                 .ok_or_else(fail)?;
@@ -59,17 +59,17 @@ impl MaintenanceLimits {
                 .checked_add(limits.compaction_temp_bytes)
                 .ok_or_else(fail)?;
         }
-        if config.gc.enabled {
+        if gc.enabled {
             // The graph workspace, completion scratch and transport records
             // have separate reservations. They cannot consume write completion.
             limits.total_workspace_bytes = limits
                 .total_workspace_bytes
-                .checked_add(config.gc.scan_bytes)
-                .and_then(|bytes| bytes.checked_add(config.gc.completion_bytes))
-                .and_then(|bytes| bytes.checked_add(config.gc.request_bytes))
+                .checked_add(gc.scan_bytes)
+                .and_then(|bytes| bytes.checked_add(gc.completion_bytes))
+                .and_then(|bytes| bytes.checked_add(gc.request_bytes))
                 .ok_or_else(fail)?;
         }
-        if limits.total_workspace_bytes > config.write.maintenance_bytes {
+        if limits.total_workspace_bytes > write.maintenance_bytes {
             return Err(fail());
         }
         Ok(limits)
@@ -206,16 +206,16 @@ mod tests {
     #[test]
     fn independent_maintenance_cannot_consume_checkpoint_completion_reserve() {
         let mut config = super::super::KivoConfig::default();
-        let base = MaintenanceLimits::for_config(&config).unwrap();
+        let base = config.maintenance_limits().unwrap();
         config.compaction.enabled = true;
         config.gc.enabled = true;
         config.write.maintenance_bytes = base.total_workspace_bytes;
-        assert!(MaintenanceLimits::for_config(&config).is_err());
+        assert!(config.maintenance_limits().is_err());
         config.write.maintenance_bytes += config.compaction.memory_bytes
             + config.gc.scan_bytes
             + config.gc.completion_bytes
             + config.gc.request_bytes;
-        let reserved = MaintenanceLimits::for_config(&config).unwrap();
+        let reserved = config.maintenance_limits().unwrap();
         assert_eq!(
             reserved.total_workspace_bytes,
             config.write.maintenance_bytes
@@ -225,7 +225,7 @@ mod tests {
             base.total_temp_bytes + config.compaction.temp_bytes
         );
         config.compaction.workers = 2;
-        assert!(MaintenanceLimits::for_config(&config).is_err());
+        assert!(config.maintenance_limits().is_err());
         config.compaction.input_bytes = (1 << 30) + 1;
         assert!(config.compaction.validate().is_err());
         config.gc.timeout = std::time::Duration::MAX;

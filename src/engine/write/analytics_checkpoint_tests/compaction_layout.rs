@@ -80,7 +80,6 @@ async fn analytics_compaction_f7_purge_does_not_combine_across_protected_gap() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_compaction_fixed_example_builds_two_outputs_and_reduces_potential() {
-    use crate::checkpoint::compaction::catalog::Entry;
     use crate::checkpoint::compaction::select;
     let directory = tempfile::tempdir().unwrap();
     let mut config = publication_tests::configured(&directory);
@@ -123,7 +122,7 @@ async fn analytics_compaction_fixed_example_builds_two_outputs_and_reduces_poten
     let files = fixture_files(&reader, snapshot.clone()).await;
     let entries: Vec<_> = files
         .iter()
-        .map(|file| Entry::new(file.clone(), None).unwrap())
+        .map(|file| crate::checkpoint::compaction::catalog::entry(file.clone(), None).unwrap())
         .collect();
     let selected: Vec<_> = entries
         .iter()
@@ -267,8 +266,7 @@ async fn analytics_compaction_actual_no_benefit_cleans_output_and_is_not_rebuilt
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_compaction_purge_reports_capacity_then_reduces_dead_rows() {
-    use crate::checkpoint::compaction::catalog::Entry;
-    use crate::checkpoint::compaction::select;
+    use crate::checkpoint::compaction::{catalog, select};
     for target in [10, 50] {
         let directory = tempfile::tempdir().unwrap();
         let mut config = publication_tests::configured(&directory);
@@ -282,7 +280,7 @@ async fn analytics_compaction_purge_reports_capacity_then_reduces_dead_rows() {
         let files = fixture_files(&reader, snapshot.clone()).await;
         let entries: Vec<_> = files
             .iter()
-            .map(|file| Entry::new(file.clone(), None).unwrap())
+            .map(|file| catalog::entry(file.clone(), None).unwrap())
             .collect();
         let input = entries
             .iter()
@@ -348,7 +346,6 @@ async fn analytics_compaction_purge_reports_capacity_then_reduces_dead_rows() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_compaction_outputs_never_cross_protected_gap() {
-    use crate::checkpoint::compaction::catalog::Entry;
     use crate::checkpoint::compaction::select;
     let directory = tempfile::tempdir().unwrap();
     let mut config = publication_tests::configured(&directory);
@@ -369,7 +366,7 @@ async fn analytics_compaction_outputs_never_cross_protected_gap() {
     let files = fixture_files(&reader, snapshot.clone()).await;
     let entries: Vec<_> = files
         .iter()
-        .map(|file| Entry::new(file.clone(), None).unwrap())
+        .map(|file| crate::checkpoint::compaction::catalog::entry(file.clone(), None).unwrap())
         .collect();
     let middle = entries[2].clone();
     let inputs = entries

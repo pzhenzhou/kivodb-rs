@@ -61,13 +61,13 @@ use self::objects::{QueryReads, ReadRetry};
 pub use self::registry::{QueryId, QueryInfo, QueryState};
 use self::registry::{Registering, Registration, Registry};
 use self::request::QueryLimits;
-pub use self::request::{QueryRequest, Visibility};
 pub(crate) use self::sample::QueryMetrics;
 pub use self::sample::{CacheSample, QueryErrorCounts, ReadSample};
 use self::scan::ScanContext;
 pub(crate) use self::snapshot::{Increment, QuerySnapshot};
 use self::source::BaseScan;
 use self::spill::Spill;
+pub use crate::api::{QueryRequest, Visibility};
 use crate::common::config::KivoConfig;
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
@@ -174,7 +174,7 @@ impl QueryService {
                 resource: "query admission queue",
             }
         })?;
-        request.own_parameters(self.config.query.max_parameter_bytes)?;
+        request::own_parameters(&mut request, self.config.query.max_parameter_bytes)?;
         let id = self.registry.next_id();
         let registration = self.registry.register(
             id,

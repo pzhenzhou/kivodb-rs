@@ -40,62 +40,38 @@ impl Accounting {
 }
 
 pub(crate) use crate::domain::plan::Entry;
-impl Entry {
-    pub fn new(
-        state: FileState,
-        accounting: Option<&Accounting>,
-    ) -> Result<Arc<Self>, EngineError> {
-        let data = state.data();
-        let key = FileKey::from_file(data);
-        let (min, max) = data.cluster_bounds();
-        // Owned strings and bounds plus map nodes, Arc headers and fixed fields.
-        let mut charge = (mem::size_of::<Self>()
-            + 512
-            + key.encoded().len()
-            + min.len()
-            + max.len()
-            + data.file_id().len()) as u64;
-        for object in [data.data(), data.metadata()] {
-            charge += (object.key().len() + object.version().len() + 128) as u64;
-        }
-        let (table, history, file, _) = state.deleted().domain();
-        charge += (table.len() + history.len() + file.len()) as u64;
-        if let SelectionMode::Flat(object) = state.deleted().mode() {
-            charge += object.object_bytes() as u64 + 128;
-        }
+use crate::domain::plan::LeaseGuard;
 
-        let lease = accounting.map(|a| a.reserve(charge)).transpose()?;
-        Ok(Arc::new(Self {
-            key,
-            state,
-            charge,
-            _lease: lease.map(Retained::from_arc),
-        }))
+pub(crate) fn entry(
+    state: FileState,
+    accounting: Option<&Accounting>,
+) -> Result<Arc<Entry>, EngineError> {
+    let data = state.data();
+    let key = FileKey::from_file(data);
+    let (min, max) = data.cluster_bounds();
+    // Owned strings and bounds plus map nodes, Arc headers and fixed fields.
+    let mut charge = (mem::size_of::<Entry>()
+        + 512
+        + key.encoded().len()
+        + min.len()
+        + max.len()
+        + data.file_id().len()) as u64;
+    for object in [data.data(), data.metadata()] {
+        charge += (object.key().len() + object.version().len() + 128) as u64;
+    }
+    let (table, history, file, _) = state.deleted().domain();
+    charge += (table.len() + history.len() + file.len()) as u64;
+    if let SelectionMode::Flat(object) = state.deleted().mode() {
+        charge += object.object_bytes() as u64 + 128;
     }
 
-    pub fn rows(&self) -> u64 {
-        self.state.data().row_count()
-    }
-
-    pub fn deleted(&self) -> u64 {
-        self.state.deleted().cardinality()
-    }
-
-    pub fn live(&self) -> u64 {
-        self.rows() - self.deleted()
-    }
-
-    pub fn bytes(&self) -> u64 {
-        self.state.data().data().length()
-    }
-
-    pub fn live_bytes(&self) -> f64 {
-        self.bytes() as f64 * self.live() as f64 / self.rows() as f64
-    }
-
-    pub fn bounds(&self) -> (&[u8], &[u8]) {
-        self.state.data().cluster_bounds()
-    }
+    let lease = accounting.map(|a| a.reserve(charge)).transpose()?;
+    Ok(Arc::new(Entry {
+        key,
+        state,
+        charge,
+        _lease: lease.map(|lease| LeaseGuard::new(Retained::from_arc(lease))),
+    }))
 }
 
 #[derive(Clone)]
@@ -126,7 +102,7 @@ impl Catalog {
         if table != self.identity.table_id || history != self.identity.history_epoch {
             return Err(checkpoint::corrupt("compaction catalog history"));
         }
-        let entry = Entry::new(state, self.accounting.as_deref())?;
+        let entry = entry(state, self.accounting.as_deref())?;
         let old = self
             .entries
             .get(&entry.key.encoded())
@@ -249,7 +225,7 @@ mod tests {
             limit: u64::MAX,
         };
         let file = entry("a", 1, 100, 100, 0, 1000);
-        let retained = Entry::new(file.state.clone(), Some(&accounting)).unwrap();
+        let retained = super::entry(file.state.clone(), Some(&accounting)).unwrap();
         assert_eq!(retained.as_ref(), file.as_ref());
         let charge = retained.charge;
         let error = EngineError::CompactionNoBenefit {

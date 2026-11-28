@@ -2,7 +2,6 @@
 use std::path::PathBuf;
 
 use super::*;
-use crate::common::config::MaintenanceLimits;
 use crate::domain::error::EngineError;
 use crate::index::exact_source::ExactPkSource;
 use crate::index::pk_files::{Binding, PkFiles};
@@ -184,8 +183,12 @@ impl WriteTable {
         let reference =
             crate::storage::analytics::ReferenceBound::new(objects.checkpoint.version_bytes())
                 .map_err(input::invalid)?;
-        let limits =
-            MaintenanceLimits::for_config(&self.inner.service.config).map_err(input::invalid)?;
+        let limits = self
+            .inner
+            .service
+            .config
+            .maintenance_limits()
+            .map_err(input::invalid)?;
         let compaction_writer = FileWriter::new(
             objects.maintenance.clone(),
             self.inner.service.resources.clone(),

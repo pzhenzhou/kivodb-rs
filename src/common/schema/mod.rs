@@ -168,22 +168,8 @@ impl TableDef {
 
     pub(crate) fn new(definition: Definition, limits: &SchemaLimits) -> Result<Self, SchemaError> {
         limits.json_depth().map_err(|e| invalid(e.to_string()))?;
-        let mut effective = limits.clone();
-        if let Some(control) = &definition.history_format {
-            let format_limits: crate::common::config::AnalyticsFormatLimits =
-                serde_json::from_value(
-                    control
-                        .get("payload")
-                        .and_then(|p| p.get("limits"))
-                        .cloned()
-                        .ok_or_else(|| invalid("missing history limits"))?,
-                )?;
-            let derived = Self::analytics_schema_limits(&format_limits)?;
-            effective.max_key_bytes = effective.max_key_bytes.min(derived.max_key_bytes);
-        }
-        let table = Self(definition, effective);
+        let table = Self(definition, limits.clone());
         table.validate(limits)?;
-        table.validate_analytics_format()?;
         table.encode(limits)?;
         Ok(table)
     }
@@ -214,6 +200,11 @@ impl TableDef {
         self.0.history_format = Some(control);
         self.encode(&self.1)?;
         Ok(self)
+    }
+
+    pub(crate) fn with_effective_limits(mut self, limits: SchemaLimits) -> Self {
+        self.1 = limits;
+        self
     }
 
     pub fn limits(&self) -> &SchemaLimits {

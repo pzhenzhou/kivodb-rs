@@ -1,21 +1,22 @@
 use super::*;
-use crate::common::config::{KivoConfig, MaintenanceLimits};
+use crate::common::config::KivoConfig;
 
 #[test]
 fn output_capacity_is_independent_and_reports_both_dimensions() {
     let mut config = KivoConfig::default();
     config.compaction.target_rows = config.checkpoint.rows_per_file;
     config.compaction.target_bytes = config.checkpoint.max_object_bytes as u64;
-    let equal = MaintenanceLimits::for_config(&config).unwrap();
+    let equal = config.maintenance_limits().unwrap();
     assert!(!equal.compaction_has_growth_capacity);
     config.compaction.target_rows *= 2;
     assert!(
-        !MaintenanceLimits::for_config(&config)
+        !config
+            .maintenance_limits()
             .unwrap()
             .compaction_has_growth_capacity
     );
     config.compaction.target_bytes *= 2;
-    let larger = MaintenanceLimits::for_config(&config).unwrap();
+    let larger = config.maintenance_limits().unwrap();
     assert!(larger.compaction_has_growth_capacity);
     assert_eq!(larger.artifact.max_rows, equal.artifact.max_rows);
     assert_eq!(
@@ -40,7 +41,8 @@ fn output_capacity_is_independent_and_reports_both_dimensions() {
     );
     config.compaction.target_rows /= 2;
     assert!(
-        !MaintenanceLimits::for_config(&config)
+        !config
+            .maintenance_limits()
             .unwrap()
             .compaction_has_growth_capacity
     );
@@ -50,24 +52,24 @@ fn output_capacity_is_independent_and_reports_both_dimensions() {
 fn output_targets_reject_encoder_overflow_without_truncation() {
     let mut config = KivoConfig::default();
     config.compaction.target_bytes = config.analytics_write.file_bytes * 9 / 10;
-    MaintenanceLimits::for_config(&config).unwrap();
+    config.maintenance_limits().unwrap();
     config.compaction.target_bytes += 1;
-    assert!(MaintenanceLimits::for_config(&config).is_err());
+    assert!(config.maintenance_limits().is_err());
     config.compaction.target_bytes = 16 << 20;
     config.analytics_write.file_bytes = 16 << 20;
     config.analytics_write.target_bytes = 16 << 20;
     // Flush's per-writer cap is not the independent compaction encoder cap.
-    MaintenanceLimits::for_config(&config).unwrap();
+    config.maintenance_limits().unwrap();
     config.analytics_write = Default::default();
     config.compaction.target_rows = config.dynamic.max_rows;
-    MaintenanceLimits::for_config(&config).unwrap();
+    config.maintenance_limits().unwrap();
     config.compaction.target_rows += 1;
-    assert!(MaintenanceLimits::for_config(&config).is_err());
+    assert!(config.maintenance_limits().is_err());
     config.compaction.target_rows = 1;
     config.dynamic.max_rows = 1;
-    MaintenanceLimits::for_config(&config).unwrap();
+    config.maintenance_limits().unwrap();
     config.compaction.target_bytes = u64::MAX;
-    assert!(MaintenanceLimits::for_config(&config).is_err());
+    assert!(config.maintenance_limits().is_err());
 }
 
 #[test]

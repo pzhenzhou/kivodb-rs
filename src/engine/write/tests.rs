@@ -411,7 +411,8 @@ async fn compiled_key_limit_rejects_before_durable_revision() {
         )
         .is_err()
     );
-    let restored = TableDef::decode(&def.encode(&limits).unwrap(), &limits).unwrap();
+    let restored =
+        crate::format::HistoryFormat::decode_table(&def.encode(&limits).unwrap(), &limits).unwrap();
     assert_eq!(restored.limits(), &limits);
     service
         .wal
@@ -451,10 +452,10 @@ async fn compiled_key_limit_rejects_before_durable_revision() {
     assert_eq!(accepted.original.revision, 1);
     table.await_queryable(accepted.revision()).await.unwrap();
     let encoded = serde_json::to_vec(table.read_view().unwrap().schema().as_ref()).unwrap();
-    let restored = TableDef::decode(&encoded, &limits).unwrap();
+    let restored = crate::format::HistoryFormat::decode_table(&encoded, &limits).unwrap();
     assert_eq!(restored.limits(), &limits);
     assert!(
-        TableDef::decode(
+        crate::format::HistoryFormat::decode_table(
             &encoded,
             &SchemaLimits {
                 max_key_bytes: 3,

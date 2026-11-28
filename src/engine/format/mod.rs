@@ -12,6 +12,18 @@ pub(crate) use crate::domain::layout::checked_sum;
 pub use crate::domain::layout::refs::*;
 pub use crate::domain::layout::{Coverage, FormatError};
 
+pub(crate) fn format_error(error: FormatError) -> crate::domain::error::EngineError {
+    use crate::domain::error::EngineError;
+    match error {
+        FormatError::ResourceExhausted(resource) => EngineError::ResourceExhausted { resource },
+        FormatError::Unsupported(operation) => EngineError::Unsupported { operation },
+        FormatError::Conflict(reason) => EngineError::Conflict {
+            reason: reason.into(),
+        },
+        FormatError::Corruption(reason) => crate::domain::failure::corrupt(reason),
+    }
+}
+
 mod bounds;
 pub use bounds::{IpcBounds, PageShape, derive_schema_limits};
 
