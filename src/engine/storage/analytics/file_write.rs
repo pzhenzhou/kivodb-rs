@@ -132,6 +132,17 @@ impl Registry {
         gate.active += 1;
         Ok(Arc::new(Active(self.clone())))
     }
+
+    fn record_debt(&self, path: PathBuf, lease: Arc<Lease>, growth: Option<Lease>) {
+        self.debt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(CleanupDebt {
+                path,
+                _lease: lease,
+                _growth: growth,
+            });
+    }
 }
 
 /// Length and SHA-256 of a whole local file. Data files carry CRC32C per
@@ -177,14 +188,7 @@ impl Drop for EncodedFile {
             && error.kind() != ErrorKind::NotFound
         {
             self.registry
-                .debt
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(CleanupDebt {
-                    path: self.path.clone(),
-                    _lease: self.lease.clone(),
-                    _growth: None,
-                });
+                .record_debt(self.path.clone(), self.lease.clone(), None);
         }
     }
 }
@@ -206,14 +210,7 @@ impl Drop for TempPath {
             && error.kind() != ErrorKind::NotFound
         {
             self.registry
-                .debt
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(CleanupDebt {
-                    path: self.path.clone(),
-                    _lease: self.lease.clone(),
-                    _growth: self.growth.take(),
-                });
+                .record_debt(self.path.clone(), self.lease.clone(), self.growth.take());
         }
     }
 }

@@ -82,7 +82,8 @@ impl<S: DataObjects> FileWriter<S> {
             });
         }
         let active = self.registry.enter()?;
-        let admission = self.ledger.admit_encoding(
+        let admission = crate::resources::encoding::admit(
+            &self.ledger,
             self.round.as_ref(),
             vec![
                 Claim::global(JOBS, 1, self.config.jobs as u64),
@@ -192,7 +193,8 @@ impl<S: DataObjects> FileWriter<S> {
             });
         }
         let active = self.registry.enter()?;
-        let admission = self.ledger.admit_encoding(
+        let admission = crate::resources::encoding::admit(
+            &self.ledger,
             self.round.as_ref(),
             vec![
                 Claim::global(JOBS, 1, config.jobs as u64),
@@ -491,7 +493,8 @@ impl<S: DataObjects> FileWriter<S> {
             });
         }
         let active = self.registry.enter()?;
-        let admission = self.ledger.admit_encoding(
+        let admission = crate::resources::encoding::admit(
+            &self.ledger,
             self.round.as_ref(),
             vec![
                 Claim::global(JOBS, 1, self.config.jobs as u64),

@@ -1,7 +1,6 @@
 //! Typed unfinished GC tasks in the existing bounded Arrow IPC COW tree.
 //! A record describes responsibility; it never supplies deletion authority.
 use arrow_array::{Array, FixedSizeBinaryArray, StringArray, StructArray, UInt8Array, UInt64Array};
-use arrow_schema::{DataType, Field};
 
 use super::arrays::Cell;
 use super::values;
@@ -67,29 +66,6 @@ pub struct WorkRecord {
     pub error_code: u64,
 }
 
-pub(crate) fn fields() -> Vec<Field> {
-    vec![
-        Field::new("object", identity_type(), false),
-        Field::new("source_kind", DataType::UInt8, false),
-        Field::new("source", identity_type(), true),
-        Field::new("source_position", DataType::UInt64, false),
-        Field::new("state", DataType::UInt8, false),
-        Field::new("attempts", DataType::UInt64, false),
-        Field::new("retry_at_ms", DataType::UInt64, false),
-        Field::new("error_code", DataType::UInt64, false),
-    ]
-}
-pub(super) fn identity_type() -> DataType {
-    DataType::Struct(
-        vec![
-            Field::new("key", DataType::Utf8, false),
-            Field::new("version", DataType::Utf8, false),
-            Field::new("length", DataType::UInt64, false),
-            Field::new("sha256", DataType::FixedSizeBinary(32), true),
-        ]
-        .into(),
-    )
-}
 pub(super) fn identity_cells(object: &ListedObject, digest: Option<[u8; 32]>) -> Cell {
     Cell::Fields(vec![
         Cell::Text(object.key.as_str().into()),

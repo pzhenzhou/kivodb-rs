@@ -6,7 +6,7 @@ use crate::format::zonemap::selection;
 use crate::format::{SelectionMode, SelectionPayload, selection_span};
 use crate::index::base::{DeletionRequest, DeletionSource};
 
-impl<S: MetadataObjects> DeletionSource for Reader<S> {
+impl<S: MetadataObjects> DeletionSource for ObjectReader<S> {
     fn page(&self, r: DeletionRequest) -> BoxFuture<'_, Result<RowSelection, EngineError>> {
         Box::pin(async move {
             r.snapshot.validate(&self.schema)?;
@@ -70,5 +70,12 @@ impl<S: MetadataObjects> DeletionSource for Reader<S> {
             };
             RowSelection::new(domain, membership).map_err(format_error)
         })
+    }
+}
+
+impl<S: MetadataObjects> DeletionSource for Reader<S> {
+    fn page(&self, r: DeletionRequest) -> BoxFuture<'_, Result<RowSelection, EngineError>> {
+        let reader = self.object_reader();
+        Box::pin(async move { DeletionSource::page(reader.as_ref(), r).await })
     }
 }

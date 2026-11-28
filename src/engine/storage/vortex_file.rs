@@ -4,7 +4,6 @@ use std::sync::Arc;
 use arrow_array::{Array, RecordBatch, RecordBatchOptions, StructArray};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
-use thiserror::Error;
 use vortex::array::VortexSessionExecute;
 use vortex::array::stream::ArrayStreamExt;
 use vortex::arrow::ArrowSessionExt;
@@ -15,42 +14,10 @@ use vortex::io::{IoBuf, VortexWrite};
 use vortex::session::VortexSession;
 
 use super::segment_checksum::{self, ChecksumStrategy};
+use super::{StorageError, bound, corrupt, invalid};
 use crate::common::config::StorageLimits;
 
 const SCHEMA_KEY: &str = "kivodb.arrow-schema/1";
-
-/// Failures do not publish an artifact or advance any checkpoint boundary.
-#[derive(Debug, Error)]
-pub enum StorageError {
-    #[error("invalid storage input: {0}")]
-    InvalidInput(String),
-    #[error("unsupported storage type: {0}")]
-    Unsupported(String),
-    #[error("checkpoint {resource} exceeds limit {limit}")]
-    ResourceExhausted {
-        resource: &'static str,
-        limit: usize,
-    },
-    #[error("checkpoint encoding failed: {0}")]
-    Encoding(String),
-    #[error("corrupt checkpoint artifact: {0}")]
-    Corruption(String),
-}
-
-pub(super) fn bound(resource: &'static str, size: usize, limit: usize) -> Result<(), StorageError> {
-    if size > limit {
-        return Err(StorageError::ResourceExhausted { resource, limit });
-    }
-    Ok(())
-}
-
-pub(super) fn invalid(error: impl std::fmt::Display) -> StorageError {
-    StorageError::InvalidInput(error.to_string())
-}
-
-fn corrupt(error: impl std::fmt::Display) -> StorageError {
-    StorageError::Corruption(error.to_string())
-}
 
 /// A reusable codec with an injected execution owner. It creates no runtime.
 ///

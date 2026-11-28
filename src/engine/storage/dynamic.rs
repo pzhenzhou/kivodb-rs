@@ -12,7 +12,7 @@ use parquet_variant::{
 };
 
 use super::variant::{EXTENSION, inspect_value, validate_field};
-use super::vortex_file::{StorageError, bound, invalid};
+use super::{StorageError, bound, invalid};
 use crate::common::config::DynamicLimits;
 
 /// Convert one complete Dynamic column, preserving input row order.

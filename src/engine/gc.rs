@@ -86,14 +86,14 @@ impl Client {
             });
         }
         registry.check_ready()?;
-        let sender = self
-            .sender
-            .lock()
-            .map_err(output::poisoned)?
-            .clone()
-            .ok_or(EngineError::Unsupported {
-                operation: "durable GC owner",
-            })?;
+        let sender =
+            self.sender
+                .lock()
+                .map_err(poisoned)?
+                .clone()
+                .ok_or(EngineError::Unsupported {
+                    operation: "durable GC owner",
+                })?;
         let (send, receive) = tokio::sync::oneshot::channel();
         sender
             .try_send(owner::Request {
@@ -109,7 +109,7 @@ impl Client {
     }
 }
 
-pub(crate) use crate::protection::{Registry, output, retirement};
+pub(crate) use crate::protection::{Registry, Reservation, poisoned};
 
 /// Map a GC control-object codec outcome. `resource` names the bounded bytes.
 pub(crate) fn metadata_error(resource: &'static str, error: ControlError) -> EngineError {

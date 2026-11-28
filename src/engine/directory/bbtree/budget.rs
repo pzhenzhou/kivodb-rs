@@ -1,11 +1,14 @@
 //! Shared layer admission and largest-tier rewrite selection.
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use super::local_files::LocalFiles;
+use super::shard::{KeyLayout, Shard, Value};
 use crate::common::config::ExactConfig;
 use crate::common::identity::LogIdentity;
 use crate::domain::error::{EngineError, ResourceRejection};
+use crate::format::ObjectRef;
 use crate::resources::Ledger;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,11 +79,61 @@ pub struct ExactResources {
     pub(super) config: ExactConfig,
     #[cfg(test)]
     pub(super) disk: Arc<Ledger>,
-    pub(super) local_files: Arc<LocalFiles>,
+    local_files: Arc<LocalFiles>,
     // This lock only changes counters. It never protects builders, I/O or maps.
     state: Mutex<State>,
 }
 impl ExactResources {
+    pub(super) fn build_shard(
+        &self,
+        directory: &Path,
+        entries: &[(Vec<u8>, Value)],
+    ) -> Result<Arc<Shard>, EngineError> {
+        Shard::build(directory, entries, &self.local_files)
+    }
+
+    pub(super) fn build_shard_stream<'a>(
+        &self,
+        directory: &Path,
+        layout: KeyLayout,
+        entries: impl Iterator<Item = (&'a [u8], Value)>,
+    ) -> Result<Arc<Shard>, EngineError> {
+        Shard::build_stream(directory, layout, entries, &self.local_files)
+    }
+
+    pub(super) fn restore_shard(
+        &self,
+        path: &Path,
+        lower: Vec<u8>,
+        layout: KeyLayout,
+        object: &ObjectRef,
+    ) -> Result<Option<Arc<Shard>>, EngineError> {
+        Shard::restore(path, lower, layout, object, &self.local_files)
+    }
+
+    pub(super) fn download_shard(
+        &self,
+        directory: &Path,
+        lower: Vec<u8>,
+        layout: KeyLayout,
+        object: &ObjectRef,
+        bytes: &[u8],
+    ) -> Result<Arc<Shard>, EngineError> {
+        Shard::download(directory, lower, layout, object, bytes, &self.local_files)
+    }
+
+    pub(super) fn install_shards(
+        &self,
+        directory: &Path,
+        shards: &[Arc<Shard>],
+    ) -> Result<(), EngineError> {
+        Shard::install_all(directory, shards, &self.local_files)
+    }
+
+    pub(super) fn install_empty(&self, directory: &Path) -> Result<(), EngineError> {
+        self.local_files.install(directory, &[])
+    }
+
     pub fn new(config: ExactConfig) -> Result<Arc<Self>, EngineError> {
         config
             .validate()

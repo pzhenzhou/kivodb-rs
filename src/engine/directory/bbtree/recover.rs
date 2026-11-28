@@ -10,7 +10,6 @@ use tokio::task;
 
 use super::local::Installed;
 use super::persist::{self, Remote};
-use super::shard::Shard;
 use super::{BbtreeDirectory, ExactResources, decode};
 use crate::common::config::ArtifactCaps;
 use crate::common::identity::LogIdentity;
@@ -75,13 +74,7 @@ impl Request {
         let installed = self
             .blocking(move || Installed::load(&directory, &identity, generation))
             .await?;
-        let mut view = BbtreeDirectory::empty(
-            self.identity.clone(),
-            Generation(self.remote.snapshot_generation),
-            self.directory.clone(),
-            self.resources.clone(),
-        );
-        if let Some(object) = &self.remote.snapshot {
+        let (files, restored_shards) = if let Some(object) = &self.remote.snapshot {
             let bytes = source.read(object.clone()).await?;
             let identity = self.identity.clone();
             let generation = self.remote.snapshot_generation;
@@ -106,8 +99,9 @@ impl Request {
                             .ok_or_else(|| failure::corrupt("PK recovery bytes overflow"))
                     })?;
             failure::bound("PK recovery download", total, persist::RECOVERY_BYTES)?;
-            view.files = snapshot.files;
+            let files = snapshot.files;
             let mut objects = Vec::new();
+            let mut shards = Vec::new();
             for spec in snapshot.shards {
                 if !keys.insert(spec.object.key().to_owned()) {
                     return Err(failure::corrupt("duplicate PK shard"));
@@ -119,9 +113,9 @@ impl Request {
                 let shard = if let Some(path) = path {
                     let object = spec.object.clone();
                     let lower = spec.lower.clone();
-                    let files = self.resources.local_files.clone();
+                    let resources = self.resources.clone();
                     self.blocking(move || {
-                        Shard::restore(&path, lower, spec.layout, &object, &files)
+                        resources.restore_shard(&path, lower, spec.layout, &object)
                     })
                     .await?
                 } else {
@@ -133,19 +127,23 @@ impl Request {
                         let bytes = source.read(spec.object.clone()).await?;
                         let object = spec.object.clone();
                         let lower = spec.lower;
-                        let files = self.resources.local_files.clone();
+                        let resources = self.resources.clone();
                         let directory = self.directory.clone();
                         self.blocking(move || {
-                            Shard::download(&directory, lower, spec.layout, &object, &bytes, &files)
+                            resources.download_shard(
+                                &directory,
+                                lower,
+                                spec.layout,
+                                &object,
+                                &bytes,
+                            )
                         })
                         .await?
                     }
                 };
                 objects.push(spec.object);
-                view.shards.push(shard);
+                shards.push(shard);
             }
-            let files = view.files.clone();
-            let shards = view.shards.clone();
             {
                 let _permit = self
                     .work
@@ -166,11 +164,19 @@ impl Request {
                     }
                 }
             }
-            view.bind_shards(objects)?;
-        }
-        let shards = std::mem::take(&mut view.remote.shards);
-        view.remote = self.remote.clone();
-        view.remote.shards = shards;
+            (files, shards.into_iter().zip(objects).collect())
+        } else {
+            (super::value::Files::default(), Vec::new())
+        };
+        let mut view = BbtreeDirectory::restored(
+            self.identity.clone(),
+            Generation(self.remote.snapshot_generation),
+            self.directory.clone(),
+            self.resources.clone(),
+            files,
+            restored_shards,
+            self.remote.clone(),
+        );
         for (offset, object) in self.remote.deltas.iter().enumerate() {
             let bytes = source.read(object.clone()).await?;
             let identity = self.identity.clone();

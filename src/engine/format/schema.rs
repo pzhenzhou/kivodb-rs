@@ -8,6 +8,14 @@ use arrow_schema::{DataType as D, Field, Fields, Schema, SchemaRef};
 use super::FormatError;
 pub use crate::domain::layout::DirectoryKind;
 
+/// Fixed wire tags, independent of the in-memory enum representation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ResultKind {
+    Schema = 1,
+    Data = 2,
+}
+
 /// Every pack shares these exact identity/role/level bindings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PageSchema {
@@ -101,6 +109,107 @@ pub(super) fn selection_root() -> D {
         f("flat", object(), true),
     ])
 }
+fn gc_identity_type() -> D {
+    structure(vec![
+        f("key", D::Utf8, false),
+        f("version", D::Utf8, false),
+        u("length"),
+        f("sha256", D::FixedSizeBinary(32), true),
+    ])
+}
+
+fn gc_work_fields() -> Vec<Field> {
+    vec![
+        f("object", gc_identity_type(), false),
+        f("source_kind", D::UInt8, false),
+        f("source", gc_identity_type(), true),
+        u("source_position"),
+        f("state", D::UInt8, false),
+        u("attempts"),
+        u("retry_at_ms"),
+        u("error_code"),
+    ]
+}
+
+fn gc_source_fields() -> Vec<Field> {
+    vec![
+        f("table", D::Utf8, false),
+        f("history", D::Utf8, false),
+        f("completed_through", gc_identity_type(), true),
+        f(
+            "traversal",
+            structure(vec![
+                f("target_head", gc_identity_type(), false),
+                f("current", gc_identity_type(), false),
+                f("next_parent", gc_identity_type(), true),
+                u("next_candidate"),
+            ]),
+            true,
+        ),
+    ]
+}
+
+#[cfg(test)]
+pub(crate) fn gc_graph_fields() -> Vec<Field> {
+    gc_graph_fields_inner()
+}
+
+fn gc_graph_fields_inner() -> Vec<Field> {
+    vec![
+        f("object", gc_identity_type(), false),
+        f(
+            "node",
+            structure(vec![
+                u("incoming"),
+                u("roots"),
+                f("coverage", D::UInt8, false),
+                u("edges"),
+            ]),
+            true,
+        ),
+        f(
+            "edge",
+            structure(vec![u("ordinal"), f("child", gc_identity_type(), false)]),
+            true,
+        ),
+    ]
+}
+
+#[cfg(test)]
+pub(crate) fn gc_graph_job_fields() -> Vec<Field> {
+    gc_graph_job_fields_inner()
+}
+
+fn gc_graph_job_fields_inner() -> Vec<Field> {
+    vec![
+        f("transition", D::Utf8, false),
+        u("job"),
+        f("phase", D::UInt8, false),
+        f("root", gc_identity_type(), false),
+        f("retained_root", gc_identity_type(), true),
+        f("object", gc_identity_type(), false),
+        u("next_edge"),
+        u("applied_chunk"),
+    ]
+}
+
+#[cfg(test)]
+pub(crate) fn gc_sweep_fields() -> Vec<Field> {
+    gc_sweep_fields_inner()
+}
+
+fn gc_sweep_fields_inner() -> Vec<Field> {
+    vec![
+        u("sweep_id"),
+        f("prefix", D::UInt8, false),
+        f("after_key", D::Utf8, true),
+        f("state", D::UInt8, false),
+        u("attempts"),
+        u("retry_at_ms"),
+        u("error_code"),
+    ]
+}
+
 pub fn page_schema(binding: &PageSchema) -> Result<SchemaRef, FormatError> {
     if binding.table.is_empty()
         || binding.history.is_empty()
@@ -115,11 +224,11 @@ pub fn page_schema(binding: &PageSchema) -> Result<SchemaRef, FormatError> {
     } else {
         let mut fields = vec![f("key", D::Binary, false)];
         fields.extend(match binding.directory {
-            DirectoryKind::GcWork => super::page::gc_work::fields(),
-            DirectoryKind::GcSource => super::page::gc_source::fields(),
-            DirectoryKind::GcGraph => super::page::gc_graph::fields(),
-            DirectoryKind::GcGraphJob => super::page::gc_graph_job::fields(),
-            DirectoryKind::GcSweep => super::page::gc_sweep::fields(),
+            DirectoryKind::GcWork => gc_work_fields(),
+            DirectoryKind::GcSource => gc_source_fields(),
+            DirectoryKind::GcGraph => gc_graph_fields_inner(),
+            DirectoryKind::GcGraphJob => gc_graph_job_fields_inner(),
+            DirectoryKind::GcSweep => gc_sweep_fields_inner(),
             DirectoryKind::Operation => vec![
                 f("segment", object(), false),
                 u("record_index"),

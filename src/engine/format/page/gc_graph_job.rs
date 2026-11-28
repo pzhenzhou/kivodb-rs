@@ -1,11 +1,10 @@
 //! Durable object jobs within a root transition. Markers and graph effects
 //! must commit together; these records alone do not authorize graph changes.
 use arrow_array::{Array, StringArray, StructArray, UInt8Array, UInt64Array};
-use arrow_schema::{DataType, Field};
 
 use super::arrays::Cell;
 use super::gc_graph::{self, EdgeOrdinal};
-use super::gc_work::{self, IdentityColumns};
+use super::gc_work::IdentityColumns;
 use super::values;
 use crate::format::{FormatError, IDENTITY_CAP};
 use crate::object_store::ObjectIdentity;
@@ -135,19 +134,6 @@ impl GraphJobRecord {
             Cell::U(self.applied_chunk.0),
         ]
     }
-}
-
-pub(crate) fn fields() -> Vec<Field> {
-    vec![
-        Field::new("transition", DataType::Utf8, false),
-        Field::new("job", DataType::UInt64, false),
-        Field::new("phase", DataType::UInt8, false),
-        Field::new("root", gc_work::identity_type(), false),
-        Field::new("retained_root", gc_work::identity_type(), true),
-        Field::new("object", gc_work::identity_type(), false),
-        Field::new("next_edge", DataType::UInt64, false),
-        Field::new("applied_chunk", DataType::UInt64, false),
-    ]
 }
 
 pub(super) struct Columns<'a> {

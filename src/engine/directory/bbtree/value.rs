@@ -7,10 +7,41 @@ use crate::format::page::FileKey;
 
 #[derive(Clone, Default)]
 pub(super) struct Files {
-    pub(super) keys: imbl::Vector<FileKey>,
+    keys: imbl::Vector<FileKey>,
     numbers: imbl::OrdMap<FileKey, u32>,
 }
 impl Files {
+    pub(super) fn snapshot_columns(
+        &self,
+        shard_count: usize,
+    ) -> (
+        usize,
+        arrow_array::ArrayRef,
+        arrow_array::ArrayRef,
+        arrow_array::ArrayRef,
+    ) {
+        use std::sync::Arc;
+
+        use arrow_array::{BinaryArray, StringArray, UInt64Array};
+
+        let numbers = Arc::new(UInt64Array::from_iter(
+            (0..shard_count)
+                .map(|_| None)
+                .chain(self.keys.iter().enumerate().map(|(n, _)| Some(n as u64))),
+        ));
+        let cluster_mins = Arc::new(BinaryArray::from_iter(
+            (0..shard_count)
+                .map(|_| None)
+                .chain(self.keys.iter().map(|file| Some(file.cluster_min()))),
+        ));
+        let file_ids = Arc::new(StringArray::from_iter(
+            (0..shard_count)
+                .map(|_| None)
+                .chain(self.keys.iter().map(|file| Some(file.file_id()))),
+        ));
+        (self.keys.len(), numbers, cluster_mins, file_ids)
+    }
+
     pub(super) fn restore(keys: Vec<FileKey>) -> Result<Self, EngineError> {
         let mut files = Self::default();
         for key in keys {

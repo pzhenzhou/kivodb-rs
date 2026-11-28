@@ -104,6 +104,35 @@ impl Transaction<'_> {
     pub fn get(&self, key: &Key) -> Option<&u64> {
         self.state.charges.get(key)
     }
+
+    fn expire_encoding(&mut self, now: tokio::time::Instant) {
+        self.state.encoding.expire(now);
+    }
+
+    fn encoding_empty(&self) -> bool {
+        self.state.encoding.is_empty()
+    }
+
+    fn enqueue_encoding(
+        &mut self,
+        waiter: Arc<encoding::Waiter>,
+        limit: usize,
+    ) -> Result<(), EngineError> {
+        self.state.encoding.enqueue(waiter, limit)
+    }
+
+    fn is_encoding_front(&self, waiter: &Arc<encoding::Waiter>) -> bool {
+        self.state.encoding.is_front(waiter)
+    }
+
+    fn remove_encoding(&mut self, waiter: &Arc<encoding::Waiter>) {
+        self.state.encoding.remove(waiter);
+    }
+
+    #[cfg(test)]
+    fn encoding_len(&self) -> usize {
+        self.state.encoding.len()
+    }
 }
 impl Ledger {
     pub(crate) fn with_encoding_wait_limit(limit: usize) -> Self {

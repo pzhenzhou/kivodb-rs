@@ -2,10 +2,11 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType, Field};
 
-use super::{Columns, SweepId, SweepPrefix, SweepRecord, SweepState, fields};
+use super::{Columns, SweepId, SweepPrefix, SweepRecord, SweepState};
 use crate::common::config::{AnalyticsFormatLimits, ArtifactCaps};
 use crate::format::page::arrays::{self, Cell};
 use crate::format::page::{Entries, LeafEntry, LeafValue, Page, PageExpectation, values};
+use crate::format::schema::gc_sweep_fields as fields;
 use crate::format::{DirectoryKind, FormatError, PageSchema, page_schema, preflight};
 use crate::object_store::ObjectKey;
 

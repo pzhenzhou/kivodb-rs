@@ -65,7 +65,7 @@ impl<O: MetadataObjects> Database<O> {
     /// Return cumulative memory and disk cache byte counters for this database.
     /// These counters include all tables and do not reset when a query ends.
     pub fn cache_sample(&self) -> CacheSample {
-        self.inner.lifecycle.queries().cache_sample()
+        self.inner.lifecycle.query_cache_sample()
     }
 
     /// Clients for injected analytics readers and writers. Reuse these across tables.
@@ -309,16 +309,7 @@ impl<O: MetadataObjects> Database<O> {
         };
         let mut gc = None;
         let result = async {
-            lifecycle
-                .queries()
-                .open_spill()
-                .await
-                .map_err(|error| CatalogError::LocalStorage(Arc::new(error)))?;
-            lifecycle
-                .queries()
-                .open_cache()
-                .await
-                .map_err(|error| CatalogError::LocalStorage(Arc::new(error)))?;
+            lifecycle.open_query_storage().await?;
             if startup == Startup::Initialize {
                 crate::startup_format::initialize(
                     objects.write.as_ref(),
@@ -388,7 +379,7 @@ impl<O: MetadataObjects> Database<O> {
             }
             Err(error) => {
                 // Join cache recovery before the runtimes can close.
-                lifecycle.queries().drained().await;
+                lifecycle.queries_drained().await;
                 let close = lifecycle.close().await;
                 objects.write.close().await;
                 close?;
@@ -424,13 +415,13 @@ impl<O: MetadataObjects> Database<O> {
 
     /// Registered queries of all tables, including queued and finishing ones (O1).
     pub fn queries(&self) -> Result<Vec<QueryInfo>, crate::domain::error::EngineError> {
-        self.inner.lifecycle.queries().list()
+        self.inner.lifecycle.list_queries()
     }
 
     /// Cancel one query with the same mark as its cursor (O2). Returns
     /// `NotFound` when the query has already ended.
     pub fn cancel_query(&self, id: QueryId) -> Result<(), crate::domain::error::EngineError> {
-        self.inner.lifecycle.queries().cancel(id)
+        self.inner.lifecycle.cancel_query(id)
     }
 
     /// Run once in a service-owned task. Drain DDL, join lifecycle/WAL calls,
@@ -452,7 +443,7 @@ impl<O: MetadataObjects> Database<O> {
                 .lock()
                 .map_err(|_| CatalogError::Closed)?;
             if owner.is_some() {
-                self.inner.lifecycle.queries().seal();
+                self.inner.lifecycle.seal_queries();
             }
             owner.take()
         };
@@ -470,7 +461,7 @@ impl<O: MetadataObjects> Database<O> {
                         None => Ok(()),
                     };
                     // Readers keep table state; they end before the tables close (R8a).
-                    inner.lifecycle.queries().drained().await;
+                    inner.lifecycle.queries_drained().await;
                     let lifecycle = inner.lifecycle.close().await;
                     inner.objects.write.close().await;
                     match (catalog, gc, lifecycle) {

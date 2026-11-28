@@ -44,7 +44,7 @@ fn expired() -> EngineError {
 }
 
 #[derive(Debug)]
-struct Waiter {
+pub(super) struct Waiter {
     round: Arc<EncodingRound>,
     deadline: Instant,
     ready: Notify,
@@ -60,8 +60,39 @@ impl Queue {
         }
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn is_front(&self, waiter: &Arc<Waiter>) -> bool {
+        self.0
+            .front()
+            .is_some_and(|first| Arc::ptr_eq(first, waiter))
+    }
+
+    pub(super) fn enqueue(&mut self, waiter: Arc<Waiter>, limit: usize) -> Result<(), EngineError> {
+        if self.0.len() >= limit
+            || self
+                .0
+                .iter()
+                .any(|entry| Arc::ptr_eq(&entry.round, &waiter.round))
+        {
+            return Err(EngineError::ResourceExhausted {
+                resource: "encoding waiters",
+            });
+        }
+        self.0.push_back(waiter);
+        self.wake_front();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+
     // A delayed executor must not let an expired head block a live successor.
-    fn expire(&mut self, now: Instant) {
+    pub(super) fn expire(&mut self, now: Instant) {
         let head_expired = self.0.front().is_some_and(|head| head.deadline <= now);
         self.0.retain(|entry| entry.deadline > now);
         if head_expired {
@@ -69,7 +100,7 @@ impl Queue {
         }
     }
 
-    fn remove(&mut self, waiter: &Arc<Waiter>) {
+    pub(super) fn remove(&mut self, waiter: &Arc<Waiter>) {
         if let Some(index) = self.0.iter().position(|entry| Arc::ptr_eq(entry, waiter)) {
             self.0.remove(index);
             if index == 0 {
@@ -79,65 +110,53 @@ impl Queue {
     }
 }
 
-impl Ledger {
-    pub(crate) fn admit_encoding(
-        self: &Arc<Self>,
-        round: Option<&Arc<EncodingRound>>,
-        claims: Vec<Claim>,
-        phase: &'static str,
-    ) -> Result<Admission, EngineError> {
-        let mut transaction = self.lock();
-        let slot = &claims[0];
-        debug_assert_eq!(slot.key.dimension, JOBS);
-        for claim in &claims {
-            if claim.amount > claim.limit {
-                return Err(refused(claim, transaction.available(claim), phase));
-            }
+pub(crate) fn admit(
+    ledger: &Arc<Ledger>,
+    round: Option<&Arc<EncodingRound>>,
+    claims: Vec<Claim>,
+    phase: &'static str,
+) -> Result<Admission, EngineError> {
+    let mut transaction = ledger.lock();
+    let slot = &claims[0];
+    debug_assert_eq!(slot.key.dimension, JOBS);
+    for claim in &claims {
+        if claim.amount > claim.limit {
+            return Err(refused(claim, transaction.available(claim), phase));
         }
-        let deadline = round
-            .map(|owner| owner.deadline.lock().map(|d| *d).map_err(|_| failed()))
-            .transpose()?;
-        let now = Instant::now();
-        if deadline.is_some_and(|end| end <= now) {
-            return Err(expired());
-        }
-        let queue = &mut transaction.state.encoding;
-        queue.expire(now);
-        if queue.0.is_empty() && transaction.available(slot) >= slot.amount {
-            return self
-                .reserve(&mut transaction, claims, phase)
-                .map(Admission::Granted);
-        }
-        let (Some(round), Some(deadline)) = (round, deadline) else {
-            return Err(refused(slot, 0, phase));
-        };
-        let queue = &mut transaction.state.encoding;
-        if queue.0.len() >= self.encoding_wait_limit
-            || queue.0.iter().any(|entry| Arc::ptr_eq(&entry.round, round))
-        {
-            return Err(EngineError::ResourceExhausted {
-                resource: "encoding waiters",
-            });
-        }
-        let waiter = Arc::new(Waiter {
-            round: round.clone(),
-            deadline,
-            ready: Notify::new(),
-        });
-        queue.0.push_back(waiter.clone());
-        queue.wake_front();
-        Ok(Admission::Queued(Waiting {
-            ledger: self.clone(),
-            waiter,
-            claims,
-            phase,
-        }))
     }
+    let deadline = round
+        .map(|owner| owner.deadline.lock().map(|d| *d).map_err(|_| failed()))
+        .transpose()?;
+    let now = Instant::now();
+    if deadline.is_some_and(|end| end <= now) {
+        return Err(expired());
+    }
+    transaction.expire_encoding(now);
+    if transaction.encoding_empty() && transaction.available(slot) >= slot.amount {
+        return ledger
+            .reserve(&mut transaction, claims, phase)
+            .map(Admission::Granted);
+    }
+    let (Some(round), Some(deadline)) = (round, deadline) else {
+        return Err(refused(slot, 0, phase));
+    };
+    let waiter = Arc::new(Waiter {
+        round: round.clone(),
+        deadline,
+        ready: Notify::new(),
+    });
+    transaction.enqueue_encoding(waiter.clone(), ledger.encoding_wait_limit)?;
+    Ok(Admission::Queued(Waiting {
+        ledger: ledger.clone(),
+        waiter,
+        claims,
+        phase,
+    }))
+}
 
-    #[cfg(test)]
-    pub(crate) fn encoding_waiters(&self) -> usize {
-        self.lock().state.encoding.0.len()
-    }
+#[cfg(test)]
+pub(crate) fn waiters(ledger: &Ledger) -> usize {
+    ledger.lock().encoding_len()
 }
 
 fn refused(claim: &Claim, available: u64, phase: &'static str) -> EngineError {
@@ -179,20 +198,15 @@ impl Waiting {
             {
                 let mut transaction = self.ledger.lock();
                 let now = Instant::now();
-                transaction.state.encoding.expire(now);
+                transaction.expire_encoding(now);
                 if now >= self.waiter.deadline {
                     return Err(expired());
                 }
-                if transaction
-                    .state
-                    .encoding
-                    .0
-                    .front()
-                    .is_some_and(|first| Arc::ptr_eq(first, &self.waiter))
+                if transaction.is_encoding_front(&self.waiter)
                     && transaction.available(&self.claims[0]) >= self.claims[0].amount
                 {
                     let claims = std::mem::take(&mut self.claims);
-                    transaction.state.encoding.remove(&self.waiter);
+                    transaction.remove_encoding(&self.waiter);
                     return self.ledger.reserve(&mut transaction, claims, self.phase);
                 }
             }
@@ -205,7 +219,7 @@ impl Waiting {
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        self.ledger.lock().state.encoding.remove(&self.waiter);
+        self.ledger.lock().remove_encoding(&self.waiter);
     }
 }
 
@@ -225,32 +239,32 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn fifo_and_byte_limits_apply_to_the_same_grant() {
         let ledger = Arc::new(Ledger::with_encoding_wait_limit(2));
-        let admit = |round: Option<&Arc<EncodingRound>>, bytes| {
-            ledger.admit_encoding(round, claims(bytes), "test")
+        let admit_fn = |round: Option<&Arc<EncodingRound>>, bytes| {
+            admit(&ledger, round, claims(bytes), "test")
         };
         let deadline = Instant::now() + Duration::from_secs(5);
-        let holder = admit(None, 32).unwrap().acquire().await.unwrap();
+        let holder = admit_fn(None, 32).unwrap().acquire().await.unwrap();
         let first = EncodingRound::new(deadline);
         let second = EncodingRound::new(deadline);
-        let rejected = admit(Some(&first), 65);
+        let rejected = admit_fn(Some(&first), 65);
         assert!(
             matches!(rejected, Err(EngineError::ReservationRejected(e)) if e.dimension == "file scratch")
         );
-        let one = admit(Some(&first), 16).unwrap();
+        let one = admit_fn(Some(&first), 16).unwrap();
         assert!(matches!(
-            admit(Some(&first), 1),
+            admit_fn(Some(&first), 1),
             Err(EngineError::ResourceExhausted { .. })
         ));
-        let two = admit(Some(&second), 16).unwrap();
+        let two = admit_fn(Some(&second), 16).unwrap();
         assert!(matches!(
-            admit(Some(&EncodingRound::new(deadline)), 1),
+            admit_fn(Some(&EncodingRound::new(deadline)), 1),
             Err(EngineError::ResourceExhausted { .. })
         ));
         let two = two.acquire();
         tokio::pin!(two);
         drop(holder);
         assert!(
-            matches!(admit(None, 1), Err(EngineError::ReservationRejected(e)) if e.dimension == JOBS)
+            matches!(admit_fn(None, 1), Err(EngineError::ReservationRejected(e)) if e.dimension == JOBS)
         );
         assert!(futures_util::poll!(&mut two).is_pending());
         let mut held = one.acquire().await.unwrap();
@@ -260,7 +274,7 @@ mod tests {
         let last = two.await.unwrap();
         drop(last);
         assert!(
-            matches!(admit(Some(&second), 64), Err(EngineError::ReservationRejected(e)) if e.dimension == "file scratch" && e.available == 48)
+            matches!(admit_fn(Some(&second), 64), Err(EngineError::ReservationRejected(e)) if e.dimension == "file scratch" && e.available == 48)
         );
         drop(retained);
         assert_eq!(ledger.used(JOBS), 0);
@@ -270,20 +284,20 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn expiry_and_cancellation_unlink_without_a_late_grant() {
         let ledger = Arc::new(Ledger::with_encoding_wait_limit(2));
-        let admit =
-            |round: Option<&Arc<EncodingRound>>| ledger.admit_encoding(round, claims(8), "test");
-        let holder = admit(None).unwrap().acquire().await.unwrap();
+        let admit_fn =
+            |round: Option<&Arc<EncodingRound>>| admit(&ledger, round, claims(8), "test");
+        let holder = admit_fn(None).unwrap().acquire().await.unwrap();
         let short = EncodingRound::new(Instant::now() + Duration::from_secs(1));
         let long = EncodingRound::new(Instant::now() + Duration::from_secs(5));
-        let first = admit(Some(&short)).unwrap();
-        let cancelled = admit(Some(&long)).unwrap();
+        let first = admit_fn(Some(&short)).unwrap();
+        let cancelled = admit_fn(Some(&long)).unwrap();
         drop(cancelled);
-        assert_eq!(ledger.encoding_waiters(), 1);
-        let next = admit(Some(&long)).unwrap();
+        assert_eq!(waiters(&ledger), 1);
+        let next = admit_fn(Some(&long)).unwrap();
         time::advance(Duration::from_secs(1)).await;
         drop(holder);
         assert!(matches!(
-            admit(None),
+            admit_fn(None),
             Err(EngineError::ReservationRejected(_))
         ));
         let granted = next.acquire().await.unwrap();
@@ -291,7 +305,7 @@ mod tests {
             first.acquire().await,
             Err(EngineError::MaintenanceDeadline { .. })
         ));
-        assert_eq!(ledger.encoding_waiters(), 0);
+        assert_eq!(waiters(&ledger), 0);
         time::advance(Duration::from_secs(5)).await;
         assert_eq!(ledger.used(JOBS), 1);
         drop(granted);

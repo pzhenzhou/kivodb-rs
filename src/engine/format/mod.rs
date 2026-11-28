@@ -4,8 +4,8 @@
 pub(crate) mod schema;
 
 pub use schema::{
-    DirectoryKind, PageSchema, page_schema, result_schema, schema_identity, schema_nodes,
-    selection_schema,
+    DirectoryKind, PageSchema, ResultKind, page_schema, result_schema, schema_identity,
+    schema_nodes, selection_schema,
 };
 
 pub(crate) use crate::domain::layout::checked_sum;
@@ -39,7 +39,7 @@ pub(crate) mod preflight;
 pub use preflight::{PageExpectation, preflight_page};
 
 pub(crate) mod records;
-pub use records::{OriginalResult, ResultKind, RevisionRecord, status_from_tag, status_tag};
+pub use records::{OriginalResult, RevisionRecord, status_from_tag, status_tag};
 
 mod history;
 pub use history::HistoryFormat;

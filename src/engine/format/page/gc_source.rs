@@ -1,6 +1,5 @@
 //! Durable retirement-import positions. A cursor is not deletion authority.
 use arrow_array::{Array, StringArray, StructArray, UInt64Array};
-use arrow_schema::{DataType, Field};
 
 use super::arrays::Cell;
 use super::gc_work::{self, CandidateOrdinal, IdentityColumns};
@@ -130,27 +129,6 @@ fn identity_cell(identity: &ObjectIdentity) -> Cell {
 fn optional_identity(identity: Option<&ObjectIdentity>) -> Cell {
     identity.map_or(Cell::Null, identity_cell)
 }
-pub(crate) fn fields() -> Vec<Field> {
-    vec![
-        Field::new("table", DataType::Utf8, false),
-        Field::new("history", DataType::Utf8, false),
-        Field::new("completed_through", gc_work::identity_type(), true),
-        Field::new(
-            "traversal",
-            DataType::Struct(
-                vec![
-                    Field::new("target_head", gc_work::identity_type(), false),
-                    Field::new("current", gc_work::identity_type(), false),
-                    Field::new("next_parent", gc_work::identity_type(), true),
-                    Field::new("next_candidate", DataType::UInt64, false),
-                ]
-                .into(),
-            ),
-            true,
-        ),
-    ]
-}
-
 struct ManifestColumn<'a> {
     validity: &'a StructArray,
     identity: IdentityColumns<'a>,

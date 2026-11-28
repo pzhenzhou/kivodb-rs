@@ -14,8 +14,7 @@ use parquet_variant_compute::{
     VariantArray, VariantValueArrayBuilder, shred_variant, unshred_variant,
 };
 
-use super::StorageError as Error;
-use super::vortex_file::invalid;
+use super::{StorageError as Error, invalid};
 use crate::common::config::FileWriteConfig;
 
 fn structure(array: &ArrayRef) -> Result<&StructArray, Error> {

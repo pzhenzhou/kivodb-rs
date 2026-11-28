@@ -6,15 +6,14 @@ use std::sync::Arc;
 use futures_util::{StreamExt, stream};
 use tokio::time::Instant;
 
-use super::retirement::Reservation;
 use super::transaction::{Changes, Transaction};
-use super::{GcReport, Registry};
+use super::{GcReport, Registry, Reservation};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::format::page::gc_work::{WorkRecord, WorkState};
 use crate::format::page::{LeafEntry, LeafValue};
 use crate::object_store::{ListedObject, MaintenanceObjects, ObjectError, Presence};
-use crate::resources::{Claim, Lease};
+use crate::resources::Lease;
 use crate::storage::analytics::file_write::DataObjects;
 use crate::storage::analytics::tree::{Expectation, Mutation};
 
@@ -83,30 +82,20 @@ impl Collector {
         // This reserve is held through intent publication, actual remote work,
         // and completion publication, including an unknown metadata CAS.
         if self.completion.is_none() {
-            self.completion = Some(Arc::new(registry.ledger.reserve(
-                &mut registry.ledger.lock(),
-                vec![Claim::global(
-                    "GC completion",
-                    transaction.config.scan_bytes / 4,
-                    transaction.config.completion_bytes,
-                )],
-                "GC completion reserve",
-            )?));
+            self.completion = Some(registry.reserve_completion(
+                transaction.config.scan_bytes / 4,
+                transaction.config.completion_bytes,
+            )?);
         }
         let mut first_error = None;
         let chunks: Vec<_> = rows.chunks(concurrency).collect();
         let mut prefetched = None;
         for (index, chunk) in chunks.iter().enumerate() {
             if self.completion.is_none() {
-                self.completion = Some(Arc::new(registry.ledger.reserve(
-                    &mut registry.ledger.lock(),
-                    vec![Claim::global(
-                        "GC completion",
-                        transaction.config.scan_bytes / 4,
-                        transaction.config.completion_bytes,
-                    )],
-                    "GC completion reserve",
-                )?));
+                self.completion = Some(registry.reserve_completion(
+                    transaction.config.scan_bytes / 4,
+                    transaction.config.completion_bytes,
+                )?);
             }
             let proofs = match prefetched.take() {
                 Some(proofs) => proofs,

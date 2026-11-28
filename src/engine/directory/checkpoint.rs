@@ -83,11 +83,8 @@ impl Build {
         let directory = if let Some(cached) = cached {
             cached
         } else {
-            let over_download = base
-                .remote
-                .recovery_bytes()
-                .saturating_add(delta.len() as u64)
-                > persist::RECOVERY_BYTES;
+            let over_download =
+                base.recovery_bytes().saturating_add(delta.len() as u64) > persist::RECOVERY_BYTES;
             let candidate = if over_download || requested {
                 base.rewrite_updated(generation, &mutations)?.directory
             } else {
@@ -105,32 +102,49 @@ impl Build {
                     Err(error) => return Err(error),
                 }
             };
-            Arc::new(candidate)
+            Arc::new(PendingVersion(candidate))
         };
         Ok((directory, delta))
     }
 }
 
-pub(crate) use super::bbtree::BbtreeDirectory as PendingVersion;
+#[derive(Clone)]
+pub(crate) struct PendingVersion(BbtreeDirectory);
 impl PendingVersion {
     pub(crate) fn requires_snapshot(&self) -> bool {
-        self.layer_counts() == (0, 0)
+        self.0.layer_counts() == (0, 0)
+    }
+
+    pub(crate) fn shard_payload(&self, index: usize) -> &[u8] {
+        self.0.shard_payload(index)
+    }
+
+    pub(crate) fn shard_objects(&self) -> impl Iterator<Item = (usize, Option<Arc<ObjectRef>>)> {
+        self.0.shard_objects()
+    }
+
+    pub(crate) fn bind_shards(&mut self, objects: Vec<Arc<ObjectRef>>) -> Result<(), EngineError> {
+        self.0.bind_shards(objects)
+    }
+
+    pub(crate) fn snapshot_bytes(
+        &self,
+        checkpoint: u64,
+        caps: ArtifactCaps,
+    ) -> Result<Vec<u8>, EngineError> {
+        self.0.snapshot_bytes(checkpoint, caps)
     }
 
     pub(crate) fn snapshot_children(&self) -> impl Iterator<Item = &Arc<ObjectRef>> {
-        self.remote.shards.iter().map(|shard| &shard.object)
+        self.0.snapshot_children()
     }
 
     pub(crate) fn snapshot_uploaded(&mut self, index: Arc<ObjectRef>, delta: Arc<ObjectRef>) {
-        self.remote.snapshot = Some(index);
-        self.remote.snapshot_generation = self.generation().0;
-        self.remote.deltas.clear();
-        self.remote.covered_delta = Some(delta);
+        self.0.snapshot_uploaded(index, delta);
     }
 
     pub(crate) fn delta_uploaded(&mut self, delta: Arc<ObjectRef>) {
-        self.remote.covered_delta = None;
-        self.remote.deltas.push(delta);
+        self.0.delta_uploaded(delta);
     }
 
     pub(crate) fn finish(
@@ -140,7 +154,7 @@ impl PendingVersion {
     ) -> Result<Completed, EngineError> {
         failure::bound(
             "PK recovery download",
-            self.remote.recovery_bytes(),
+            self.0.recovery_bytes(),
             persist::RECOVERY_BYTES,
         )?;
         if let Some(previous) = &previous.exact {
@@ -148,17 +162,17 @@ impl PendingVersion {
                 .downcast_ref::<BbtreeDirectory>()
                 .ok_or_else(|| failure::corrupt("PK checkpoint backend changed"))?;
             let retained = self
-                .remote
-                .references()
+                .0
+                .remote_references()
                 .map(|object| object.key())
                 .collect::<std::collections::HashSet<_>>();
-            for object in previous.remote.references() {
+            for object in previous.remote_references() {
                 if !retained.contains(object.key()) {
                     retire(object)?;
                 }
             }
         }
-        Ok(Completed { directory: self })
+        Ok(Completed { directory: self.0 })
     }
 }
 /// Confirmed artifact references awaiting the caller's manifest publication.
@@ -167,7 +181,7 @@ pub(crate) struct Completed {
 }
 impl Completed {
     pub(crate) fn metadata(&self) -> &persist::Remote {
-        &self.directory.remote
+        self.directory.remote_metadata()
     }
 
     pub(crate) fn into_version(self) -> Arc<dyn ExactDirectory> {
@@ -199,16 +213,9 @@ pub(crate) fn base_snapshot(
         .map(|base| {
             (base.as_ref() as &dyn Any)
                 .downcast_ref::<BbtreeDirectory>()
-                .map(|directory| directory.remote.snapshot.clone())
+                .map(BbtreeDirectory::remote_snapshot)
                 .ok_or_else(|| failure::corrupt("PK checkpoint backend changed"))
         })
         .transpose()
         .map(Option::flatten)
-}
-
-#[cfg(test)]
-impl PendingVersion {
-    pub(crate) fn remote_for_test(&self) -> &persist::Remote {
-        &self.remote
-    }
 }

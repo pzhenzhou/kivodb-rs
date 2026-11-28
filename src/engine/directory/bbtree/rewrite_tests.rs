@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use super::budget::ExactResources;
 use super::directory::BbtreeDirectory;
-use super::shard::Shard;
 use super::tests::{history, key, location};
 use crate::common::config::{EXACT_SHARD_ENTRIES, ExactConfig};
 use crate::directory::{ExactDirectory, ExactLocation, ExactMutation, Generation};
@@ -28,7 +27,7 @@ fn fixture(path: &Path, width: usize, sizes: &[usize]) -> BbtreeDirectory {
             })
             .collect();
         view.shards
-            .push(Shard::build(path, &entries, &view.resources.local_files).unwrap());
+            .push(view.resources.build_shard(path, &entries).unwrap());
     }
     view
 }

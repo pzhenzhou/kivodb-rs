@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::Semaphore;
 
-use super::{Protection, Registry};
+use super::{Output, Protection, Registry};
 use crate::common::config::FileWriteConfig;
 use crate::common::identity::LogIdentity;
 use crate::domain::error::EngineError;
@@ -30,7 +30,7 @@ fn poisoned_registry_rejects_output_admission() {
         .is_err()
     );
     assert!(matches!(
-        registry.output(),
+        Output::open(&registry),
         Err(EngineError::ComponentFailed { .. })
     ));
 }
@@ -38,9 +38,9 @@ fn poisoned_registry_rejects_output_admission() {
 #[test]
 fn fresh_outputs_cannot_adopt_saved_keys_and_clones_retain_pins() {
     let registry = Arc::new(Registry::default());
-    let first = registry.output().unwrap();
+    let first = Output::open(&registry).unwrap();
     let pack = first.new_pack().unwrap();
-    let second = registry.output().unwrap();
+    let second = Output::open(&registry).unwrap();
     assert_ne!(first.publication(), second.publication());
     let other_pack = second.new_pack().unwrap();
     assert_ne!(pack, other_pack);
@@ -70,7 +70,7 @@ fn fresh_outputs_cannot_adopt_saved_keys_and_clones_retain_pins() {
     assert_eq!(registry.state.lock().unwrap().pins.len(), 4);
     drop(retained);
     assert_eq!(registry.state.lock().unwrap().pins.len(), 2);
-    let third = registry.output().unwrap();
+    let third = Output::open(&registry).unwrap();
     assert!(third.check_key(&key).is_err());
     assert!(third.check_key(&pack).is_err());
     drop((second, third));
@@ -80,7 +80,7 @@ fn fresh_outputs_cannot_adopt_saved_keys_and_clones_retain_pins() {
 #[test]
 fn manifest_transport_bytes_retain_output_without_copying() {
     let registry = Arc::new(Registry::default());
-    let output = registry.output().unwrap();
+    let output = Output::open(&registry).unwrap();
     let original = ObjectBytes::new(vec![1, 2, 3], 3).unwrap();
     let bytes = output.hold_bytes(original.clone()).unwrap();
     assert_eq!(original.as_slice().as_ptr(), bytes.as_slice().as_ptr());
@@ -158,7 +158,7 @@ async fn upload_lifetime(observer: Observer) {
     let directory = tempfile::tempdir().unwrap();
     let ledger = Arc::new(Ledger::default());
     let registry = Arc::new(Registry::with_ledger(ledger.clone(), Default::default()));
-    let output = registry.output().unwrap();
+    let output = Output::open(&registry).unwrap();
     let key = output.new_pack().unwrap();
     let store = Arc::new(PausedUpload {
         entered: Semaphore::new(0),

@@ -1,19 +1,27 @@
 //! Batched node construction, splits, merges, and resource charges.
 use std::sync::Arc;
 
-use super::node::{Branch, Contents, Link, LocalRef, Node};
-use super::operations::{BuildError, Expectation, Mismatch, Mutation, PageSet, Tree, link_summary};
+use super::node::{
+    Branch, BuildError, Contents, Expectation, Link, LocalRef, Mismatch, Mutation, Node, PageSet,
+    link_summary,
+};
 use super::resources::NodeReservation;
 use super::view::load;
+use crate::common::config::AnalyticsFormatLimits;
 use crate::format::page::LeafEntry;
+use crate::resources::WorkLimit;
 use crate::storage::analytics::{
-    FormatError, IpcBounds, PageRef, PageShape, ReferenceBound, page, page_schema,
+    FormatError, IpcBounds, PageRef, PageSchema, PageShape, ReferenceBound, page, page_schema,
 };
 
 pub(super) struct Builder<'a> {
     pub(super) mismatches: Vec<Mismatch>,
     pub(super) reservation: Option<&'a mut NodeReservation>,
-    pub(super) tree: Tree,
+    pub(super) binding: PageSchema,
+    pub(super) next_id: u64,
+    pub(super) limits: AnalyticsFormatLimits,
+    pub(super) reference: ReferenceBound,
+    pub(super) work_limit: Option<Arc<WorkLimit>>,
     pub(super) pages: &'a PageSet,
     pub(super) remaining: u64,
     pub(super) used: u64,
@@ -116,7 +124,7 @@ impl Builder<'_> {
         if let Some(schema) = &self.schemas[level_index] {
             return Ok(schema.clone());
         }
-        let mut binding = self.tree.binding.clone();
+        let mut binding = self.binding.clone();
         binding.level = level;
         let schema = page_schema(&binding)?;
         self.schemas[level_index] = Some(schema.clone());
@@ -144,7 +152,7 @@ impl Builder<'_> {
                 v.len(),
                 v.iter().map(branch_key_bytes).max().unwrap_or(0),
                 v.iter()
-                    .map(|e| branch_object_bytes(e, self.tree.reference))
+                    .map(|e| branch_object_bytes(e, self.reference))
                     .max()
                     .unwrap_or(0),
             ),
@@ -153,7 +161,7 @@ impl Builder<'_> {
     }
 
     pub(super) fn make(&mut self, level: u8, contents: Contents) -> Result<Link, BuildError> {
-        if let Some(limit) = &self.tree.work_limit {
+        if let Some(limit) = &self.work_limit {
             limit
                 .charge(1)
                 .map_err(|_| FormatError::ResourceExhausted("compaction directory page work"))?;
@@ -161,17 +169,16 @@ impl Builder<'_> {
         let bounds = self.bounds(level, &contents)?;
         self.reserve(bounds.decoded)?;
         let summary = match &contents {
-            Contents::Leaf(v) => page::leaf_summary(&self.tree.binding, v)?,
+            Contents::Leaf(v) => page::leaf_summary(&self.binding, v)?,
             Contents::Internal(v) => page::combine(
-                self.tree.binding.directory,
+                self.binding.directory,
                 &v.iter()
                     .map(|e| link_summary(&e.link).clone())
                     .collect::<Vec<_>>(),
             )?,
         };
-        let id = LocalRef(self.tree.next_id);
-        self.tree.next_id = self
-            .tree
+        let id = LocalRef(self.next_id);
+        self.next_id = self
             .next_id
             .checked_add(1)
             .ok_or(FormatError::ResourceExhausted("local page identity"))?;
@@ -266,7 +273,7 @@ impl Builder<'_> {
         if count == 0 {
             return Ok(vec![]);
         }
-        let caps = self.tree.limits.directory_page;
+        let caps = self.limits.directory_page;
         let fits = |b: IpcBounds| b.fits(caps.encoded, caps.decoded);
         if fits(self.bounds(level, &contents)?) && (level == 0 || count <= 128) {
             return Ok(vec![self.make(level, contents)?]);
@@ -276,7 +283,6 @@ impl Builder<'_> {
             return Err(FormatError::ResourceExhausted("unsplittable page").into());
         }
         let target = self
-            .tree
             .limits
             .fill_target_bytes(right_edge)
             .map_err(|_| FormatError::ResourceExhausted("fill target"))?;
@@ -304,7 +310,7 @@ impl Builder<'_> {
                 }
             }
             Contents::Internal(v) => {
-                let reference = self.tree.reference;
+                let reference = self.reference;
                 let (mut keys, mut objects) = (0, 0);
                 for (i, e) in v[..count - min].iter().enumerate() {
                     keys = keys.max(branch_key_bytes(e));
@@ -341,7 +347,6 @@ impl Builder<'_> {
             return Ok(false);
         };
         let half = self
-            .tree
             .limits
             .fill_target_bytes(false)
             .map_err(|_| FormatError::ResourceExhausted("fill target"))?
@@ -378,7 +383,7 @@ impl Builder<'_> {
             parts.push(load(
                 &v[j].link,
                 level - 1,
-                &self.tree.binding,
+                &self.binding,
                 self.pages,
                 v[j].lower.as_deref(),
                 hi.as_deref(),
@@ -420,7 +425,7 @@ impl Builder<'_> {
         let contents = load(
             link,
             level,
-            &self.tree.binding,
+            &self.binding,
             self.pages,
             lower.as_deref(),
             upper.as_deref(),

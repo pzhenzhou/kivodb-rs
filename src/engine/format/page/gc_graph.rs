@@ -2,7 +2,6 @@
 //! These records do not prove reachability. The graph owner validates coverage,
 //! cycles, immutable identities, and count transitions across records.
 use arrow_array::{Array, StructArray, UInt8Array, UInt64Array};
-use arrow_schema::{DataType, Field};
 
 use super::arrays::Cell;
 use super::gc_work::{self, IdentityColumns};
@@ -157,36 +156,6 @@ pub(super) fn identity_cell(identity: &ObjectIdentity) -> Cell {
         },
         Some(identity.sha256),
     )
-}
-
-pub(crate) fn fields() -> Vec<Field> {
-    vec![
-        Field::new("object", gc_work::identity_type(), false),
-        Field::new(
-            "node",
-            DataType::Struct(
-                vec![
-                    Field::new("incoming", DataType::UInt64, false),
-                    Field::new("roots", DataType::UInt64, false),
-                    Field::new("coverage", DataType::UInt8, false),
-                    Field::new("edges", DataType::UInt64, false),
-                ]
-                .into(),
-            ),
-            true,
-        ),
-        Field::new(
-            "edge",
-            DataType::Struct(
-                vec![
-                    Field::new("ordinal", DataType::UInt64, false),
-                    Field::new("child", gc_work::identity_type(), false),
-                ]
-                .into(),
-            ),
-            true,
-        ),
-    ]
 }
 
 pub(super) struct Columns<'a> {

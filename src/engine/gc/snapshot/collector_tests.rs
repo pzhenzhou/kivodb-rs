@@ -211,11 +211,14 @@ pub(super) fn transaction(
     current: Recovered,
     config: GcConfig,
 ) -> Transaction<Store> {
+    let lease = crate::protection::Registry::with_ledger(fixture.ledger.clone(), config.clone())
+        .reserve_workspace(config.scan_bytes)
+        .unwrap();
     Transaction::new(
         current,
         fixture.writer.clone(),
         fixture.store.clone(),
-        fixture.ledger.clone(),
+        lease,
         config,
     )
     .unwrap()
@@ -404,7 +407,7 @@ async fn stale_epoch_output_and_graph_protection_prevent_retirement() {
     let fixture = Fixture::new();
     let registry = Arc::new(Registry::with_ledger(fixture.ledger.clone(), config()));
     let mut transaction = transaction(&fixture, initialize(&fixture).await, config());
-    let output = registry.output().unwrap();
+    let output = crate::protection::Output::open(&registry).unwrap();
     let protected = object(&fixture, &format!("{}/schema", output.publication())).await;
     admit(&mut transaction, slice::from_ref(&protected)).await;
     let epoch = registry.epoch();
