@@ -12,12 +12,12 @@
 //!
 //! ```text
 //! Rank  0: ResourcesLedger    WriteService::resources (crate::resources::Ledger)
-//! Rank  1: SchedulerQueue     indexing::Scheduler::{queue, maintenance, checkpoints}
+//! Rank  1: SchedulerQueue     WriteService::{index_lane, checkpoint_lane, maintenance_lane}
 //! Rank  2: TableGate          Table::gate (foreground admission & close gate)
 //! Rank  3: TablePublication   Table::publication (RunStore, last_write, ReadView/index)
 //! Rank  4: TableCheckpoint    Table::checkpoint (checkpoint lane Round & pending CAS)
-//! Rank  5: CompactionPolicy   Table::compaction (COW Arc<compaction::State> pointer swap)
-//! Rank  6: CompactionWork     compaction::Work (per-history compaction build stage)
+//! Rank  5: CompactionPolicy   Table::compaction (COW Arc<compaction_state::State> pointer swap)
+//! Rank  6: CompactionWork     compaction_state::Work (per-history compaction build stage)
 //! Rank  7: CompactionQueue    WriteService::compaction_queue (service-wide ready queue)
 //! Rank  8: TableMaintenance   Table::maintenance (reclaim, retries, consumers, retired debt)
 //! Rank  9: TableBacklog       Table::backlog (admission backpressure & WAL byte sample)
@@ -26,7 +26,7 @@
 //! Rank 12: TableLeaf          Leaf mutexes that NEVER acquire another write mutex:
 //!                             Table::{pk_source, operation_source, file_writers,
 //!                             checkpoint_writers}, Accepted::lease,
-//!                             publication::Pending::fence, checkpoint_build::Ready::state,
+//!                             checkpoint_state::Pending::fence, checkpoint_build::Ready::state,
 //!                             operation_id::State
 //! ```
 //!
@@ -45,7 +45,7 @@
 //! - **Producer Notification Discipline**:
 //!   - Producers (`worker`, `backlog`, `publication::install`, `maintenance`) always
 //!     drop `Table::publication`, `Table::checkpoint`, `Table::maintenance`, and
-//!     `Table::backlog` before calling `Scheduler::request*` (`Rank 1`).
+//!     `Table::backlog` before calling `{index,checkpoint,maintenance}_lane.request` (`Rank 1`).
 
 /// Strict total lock-acquisition rank across foreground write and background
 /// maintenance subsystems. Lower rank MUST be acquired before higher rank.
@@ -81,17 +81,17 @@ const DOCUMENTED_NESTINGS: &[(LockRank, LockRank, &str)] = &[
     (
         LockRank::SchedulerQueue,
         LockRank::TablePublication,
-        "indexing::Scheduler::finish re-check",
+        "IndexLane::run re-check",
     ),
     (
         LockRank::SchedulerQueue,
         LockRank::TableCheckpoint,
-        "checkpointing scheduler dispatch",
+        "CheckpointLane::kick dispatch",
     ),
     (
         LockRank::SchedulerQueue,
         LockRank::TableMaintenance,
-        "maintenance scheduler dispatch",
+        "MaintenanceLane::request dispatch",
     ),
     (
         LockRank::TableGate,

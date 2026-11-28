@@ -1,100 +1,24 @@
-//! Automatic turns share the index/checkpoint scheduler. Timers hold no work slot.
-use std::collections::{HashMap, VecDeque};
+//! Automatic maintenance turns, WAL reclamation, and timer scheduling.
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use super::checkpointing::{self, RoundSnapshot};
-use super::indexing::Scheduler;
-use super::retry::Retry;
-use super::{RawRecord, Table, WriteTable};
+use super::checkpoint_state::MaintenanceCapture;
+use super::maintenance_state::MaintenanceSample;
+use super::runs::RunStore;
+#[cfg(test)]
+pub(super) use super::table_core::admission_sample;
+use super::table_core::{
+    Table, available, compaction_lock, compaction_work, failed, index_metadata_requested,
+    mark_service_failed,
+};
+use super::{checkpointing, compaction, garbage, indexing, input, publication};
 use crate::api::CheckpointPhase;
 use crate::common::identity::RevisionToken;
 use crate::domain::error::{EngineError, RetryClass};
+use crate::visibility::ReadView;
 use crate::wal::ReclaimBoundary;
 
-#[derive(Clone, Debug, Default)]
-pub struct MaintenanceSample {
-    pub gc_active: bool,
-    pub gc_report: Option<crate::gc::GcReport>,
-    pub gc_retry: super::RetrySample,
-    pub base_files: u64,
-    pub compaction_active: bool,
-    pub compaction: super::compaction::Sample,
-    pub queryable_lag: u64,
-    pub checkpoint_lag: u64,
-    pub uncheckpointed_bytes: u64,
-    pub oldest_uncheckpointed_age: Duration,
-    pub index_backlog_bytes: u64,
-    pub oldest_unindexed_age: Duration,
-    pub result_records: usize,
-    pub result_bytes: u64,
-    /// Deprecated. Zero indicates that there is no cumulative result count limit.
-    pub result_capacity: usize,
-    pub retained_view_bytes: u64,
-    pub oldest_retained_view_age: Duration,
-    pub reclaimed_through: u64,
-    pub reclaim_pending: Option<u64>,
-    pub wal_bytes_before_purge: u64,
-    pub wal_bytes_after_purge: u64,
-    pub reclaim_attempts: u64,
-    pub queue_time: Duration,
-    pub turns: u64,
-    pub retry_exhausted: bool,
-    pub failure: Option<EngineError>,
-    pub last_orphan: Option<super::publication::OrphanDiagnostic>,
-    pub orphan_rounds: u64,
-    pub possible_orphan_bytes: u64,
-    pub checkpoint_retry: super::RetrySample,
-    pub reclaim_retry: super::RetrySample,
-}
-#[derive(Default, PartialEq)]
-pub(super) enum SelectionTurn {
-    #[default]
-    Checkpoint,
-    AwaitingInstall,
-    Available,
-}
-pub(super) struct State {
-    pub(super) selection_turn: SelectionTurn,
-    #[cfg(test)]
-    pub(super) fail_reclaims: usize,
-    requested: u64,
-    driving: bool,
-    pub(super) checkpoint_retry: Retry,
-    reclaim_retry: Retry,
-    last_checkpoint: Instant,
-    pub(super) last_compaction: Instant,
-    authorized: u64,
-    consumers: HashMap<u64, u64>,
-    next_consumer: u64,
-    retired_raw_bytes: Arc<std::sync::atomic::AtomicU64>,
-    retired: imbl::HashMap<u64, (Weak<crate::storage::Retention>, u64, Instant)>,
-    sample: MaintenanceSample,
-    queued_at: Option<Instant>,
-}
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            #[cfg(test)]
-            fail_reclaims: 0,
-            selection_turn: SelectionTurn::Checkpoint,
-            requested: 0,
-            driving: false,
-            checkpoint_retry: Retry::default(),
-            reclaim_retry: Retry::default(),
-            last_checkpoint: Instant::now(),
-            last_compaction: Instant::now(),
-            authorized: 0,
-            consumers: HashMap::new(),
-            next_consumer: 0,
-            retired_raw_bytes: Arc::default(),
-            retired: imbl::HashMap::new(),
-            sample: MaintenanceSample::default(),
-            queued_at: None,
-        }
-    }
-}
 /// An additional WAL consumer, distinct from a memory ReadView. The inclusive
 /// safe boundary can only advance. Drop releases this runtime consumer. Durable
 /// external consumers must retain their own recovery protocol before using this API.
@@ -102,28 +26,26 @@ pub struct WalRetention {
     table: Weak<Table>,
     id: u64,
 }
+
 impl WalRetention {
     pub fn advance(&self, safe: RevisionToken) -> Result<(), EngineError> {
         let table = self.table.upgrade().ok_or(EngineError::Closed)?;
         if &safe.identity != table.definition.identity() {
-            return Err(super::input::invalid("consumer history mismatch"));
+            return Err(input::invalid("consumer history mismatch"));
         }
         let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
         if safe.revision > p.runs.ingested_revision() {
-            return Err(super::input::invalid("consumer exceeds ingestion"));
+            return Err(input::invalid("consumer exceeds ingestion"));
         }
         let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-        let old = m.consumers.get_mut(&self.id).ok_or(EngineError::Closed)?;
-        if safe.revision < *old {
-            return Err(super::input::invalid("consumer boundary regressed"));
-        }
-        *old = safe.revision;
+        m.advance_consumer(self.id, safe.revision)?;
         drop(m);
         drop(p);
-        table.service.scheduler.request_maintenance(&table);
+        table.service.maintenance_lane.request(&table);
         Ok(())
     }
 }
+
 impl Drop for WalRetention {
     fn drop(&mut self) {
         if let Some(table) = self.table.upgrade() {
@@ -131,287 +53,106 @@ impl Drop for WalRetention {
                 .maintenance
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .consumers
-                .remove(&self.id);
-            table.service.scheduler.request_maintenance(&table);
+                .remove_consumer(self.id);
+            table.service.maintenance_lane.request(&table);
         }
     }
 }
-impl WriteTable {
-    /// Coalesce a full maintenance request through the captured I. A later I is
-    /// a follow-up target, never a mutation of an in-progress checkpoint input.
-    /// Observe completion with await_checkpoint. Dropping the observer cancels nothing.
-    pub fn request_maintenance(&self) -> Result<RevisionToken, EngineError> {
-        self.available()?;
-        let p = self
-            .inner
-            .publication
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let token = RevisionToken {
-            identity: self.identity().clone(),
-            revision: p.runs.ingested_revision(),
-        };
-        let mut m = self
-            .inner
-            .maintenance
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        m.requested = m.requested.max(token.revision);
-        m.driving = true;
-        // Expedite only a completed recoverable round; never reset active work.
-        let now = Instant::now();
-        m.checkpoint_retry.expedite(now);
-        m.reclaim_retry.expedite(now);
-        drop(m);
-        drop(p);
-        self.inner
-            .service
-            .scheduler
-            .request_maintenance(&self.inner);
-        Ok(token)
+
+pub(super) fn retain_wal(
+    table: &Arc<Table>,
+    safe: RevisionToken,
+) -> Result<WalRetention, EngineError> {
+    available(table)?;
+    if &safe.identity != table.definition.identity() {
+        return Err(input::invalid("consumer history mismatch"));
     }
-
-    pub fn retain_wal(&self, safe: RevisionToken) -> Result<WalRetention, EngineError> {
-        self.available()?;
-        if &safe.identity != self.identity() {
-            return Err(super::input::invalid("consumer history mismatch"));
-        }
-        let p = self
-            .inner
-            .publication
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut m = self
-            .inner
-            .maintenance
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if safe.revision < m.authorized || safe.revision > p.runs.ingested_revision() {
-            return Err(super::input::invalid(
-                "consumer starts outside retained WAL",
-            ));
-        }
-        if m.consumers.len() >= self.inner.service.config.write.pending_capacity {
-            return Err(EngineError::ResourceExhausted {
-                resource: "WAL consumers",
-            });
-        }
-        m.next_consumer = m
-            .next_consumer
-            .checked_add(1)
-            .ok_or_else(|| super::input::invalid("consumer ID exhausted"))?;
-        let id = m.next_consumer;
-        m.consumers.insert(id, safe.revision);
-        Ok(WalRetention {
-            table: Arc::downgrade(&self.inner),
-            id,
-        })
-    }
-
-    pub fn maintenance_sample(&self) -> MaintenanceSample {
-        let p = self
-            .inner
-            .publication
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let m = self
-            .inner
-            .maintenance
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let snapshot = (p.runs.clone(), p.index.view.clone());
-        drop(p);
-        let p = snapshot;
-        let retired = m.retired.clone();
-        let mut sample = m.sample.clone();
-        drop(m);
-
-        sample.base_files = file_count(&p.1);
-        {
-            let gc = self.inner.garbage.lock().unwrap_or_else(|e| e.into_inner());
-            sample.gc_active = gc.active;
-            sample.gc_report = gc.report.clone();
-            sample.gc_retry = gc.retry.snapshot();
-        }
-        let c = p.1.checkpoint();
-        let q = p.1.queryable();
-        let lag = p.0.lag_metrics(c, q);
-        sample.queryable_lag = lag.queryable_lag;
-        sample.checkpoint_lag = lag.checkpoint_lag;
-        sample.uncheckpointed_bytes += lag.uncheckpointed_bytes;
-        sample.oldest_uncheckpointed_age = sample
-            .oldest_uncheckpointed_age
-            .max(lag.oldest_uncheckpointed_age);
-        sample.index_backlog_bytes += lag.index_backlog_bytes;
-        sample.oldest_unindexed_age = sample.oldest_unindexed_age.max(lag.oldest_unindexed_age);
-        sample.result_records = result_records(&p.0, &p.1);
-        sample.result_bytes = p.0.result_memory_bytes();
-        for (w, bytes, since) in retired.values() {
-            if w.strong_count() > 0 {
-                sample.retained_view_bytes += bytes;
-                sample.oldest_retained_view_age =
-                    sample.oldest_retained_view_age.max(since.elapsed());
-            }
-        }
-
-        // Remove only dead entries from the captured generation. Concurrent additions survive.
-        let dead: Vec<_> = retired
-            .iter()
-            .filter(|(_, (w, _, _))| w.strong_count() == 0)
-            .map(|(r, _)| *r)
-            .collect();
-        for revision in dead {
-            let removed = self
-                .inner
-                .maintenance
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retired
-                .remove(&revision);
-            drop(removed);
-        }
-
-        let m = self
-            .inner
-            .maintenance
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        sample.checkpoint_retry = m.checkpoint_retry.snapshot();
-        sample.reclaim_retry = m.reclaim_retry.snapshot();
-        sample.failure = sample
-            .checkpoint_retry
-            .failure
-            .clone()
-            .or_else(|| sample.reclaim_retry.failure.clone());
-        sample.retry_exhausted = Retry::is_any_exhausted(&m.checkpoint_retry, &m.reclaim_retry);
-        drop(m);
-        let s = self
-            .inner
-            .checkpoint
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        match super::compaction::sample(&self.inner) {
-            Ok(compaction) => sample.compaction = compaction,
-            Err(error) => sample.failure = Some(error),
-        }
-        sample.compaction_active = s.compacting()
-            || super::compaction::work(&self.inner)
-                .is_ok_and(|work| work.lock().is_ok_and(|state| state.busy()));
-        sample.last_orphan = s.stats.last_orphan.clone();
-        sample.orphan_rounds = s.stats.orphan_rounds;
-        sample.possible_orphan_bytes = s.stats.possible_orphan_bytes;
-        sample
-    }
-}
-pub(super) fn remember(table: &Table, removed: &[Arc<RawRecord>]) {
+    let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
     let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-    for raw in removed {
-        raw.retention
-            .retire(&m.retired_raw_bytes, raw.logical_bytes());
-        m.retired.entry(raw.record.revision).or_insert_with(|| {
-            (
-                Arc::downgrade(&raw.retention),
-                raw.logical_bytes(),
-                Instant::now(),
-            )
-        });
-    }
-}
-pub(super) fn installed(table: &Table, old: &super::ReadView, c: u64) {
-    let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-
-    if c > old.checkpoint() && m.selection_turn == SelectionTurn::AwaitingInstall {
-        m.selection_turn = SelectionTurn::Available;
-    }
-    m.last_checkpoint = Instant::now();
-    m.checkpoint_retry.success();
-    if m.requested <= c {
-        m.driving = false;
-    }
-}
-pub(super) fn recovered(table: &Table, reclaimed: u64) {
-    let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-    m.authorized = reclaimed;
-    m.sample.reclaimed_through = reclaimed;
+    let id = m.retain_consumer(
+        safe.revision,
+        p.runs.ingested_revision(),
+        table.service.config.write.pending_capacity,
+    )?;
+    Ok(WalRetention {
+        table: Arc::downgrade(table),
+        id,
+    })
 }
 
-#[derive(Default)]
-pub(super) struct Queue {
-    ready: VecDeque<Arc<Table>>,
-    workers: usize,
-}
-impl Scheduler {
-    pub(super) fn request_maintenance(self: &Arc<Self>, table: &Arc<Table>) {
-        let mut q = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-        if table.index_stopped.load(Ordering::Acquire)
-            || table.maintenance_scheduled.swap(true, Ordering::AcqRel)
-        {
-            return;
+pub(super) fn sample(table: &Table) -> MaintenanceSample {
+    let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
+    let m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
+    let snapshot = (p.runs.clone(), p.index.view.clone());
+    drop(p);
+    let p = snapshot;
+    let (retired, mut sample) = m.snapshot_base();
+    drop(m);
+
+    sample.base_files = file_count(&p.1);
+    {
+        let gc = table.garbage.lock().unwrap_or_else(|e| e.into_inner());
+        sample.gc_active = gc.active;
+        sample.gc_report = gc.report.clone();
+        sample.gc_retry = gc.retry.snapshot();
+    }
+    let c = p.1.checkpoint();
+    let q = p.1.queryable();
+    let lag = p.0.lag_metrics(c, q);
+    sample.queryable_lag = lag.queryable_lag;
+    sample.checkpoint_lag = lag.checkpoint_lag;
+    sample.uncheckpointed_bytes += lag.uncheckpointed_bytes;
+    sample.oldest_uncheckpointed_age = sample
+        .oldest_uncheckpointed_age
+        .max(lag.oldest_uncheckpointed_age);
+    sample.index_backlog_bytes += lag.index_backlog_bytes;
+    sample.oldest_unindexed_age = sample.oldest_unindexed_age.max(lag.oldest_unindexed_age);
+    sample.result_records = result_records(&p.0, &p.1);
+    sample.result_bytes = p.0.result_memory_bytes();
+    for (w, bytes, since) in retired.values() {
+        if w.strong_count() > 0 {
+            sample.retained_view_bytes += bytes;
+            sample.oldest_retained_view_age = sample.oldest_retained_view_age.max(since.elapsed());
         }
-        table.maintenance_idle.send_replace(false);
+    }
+
+    // Remove only dead entries from the captured generation. Concurrent additions survive.
+    let dead: Vec<_> = retired
+        .iter()
+        .filter(|(_, (w, _, _))| w.strong_count() == 0)
+        .map(|(r, _)| *r)
+        .collect();
+    for revision in dead {
         table
             .maintenance
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .queued_at = Some(Instant::now());
-        q.ready.push_back(table.clone());
-        if q.workers < table.service.config.checkpoint.workers {
-            q.workers += 1;
-            let scheduler = self.clone();
-            table.service.executors.checkpoint.spawn(async move {
-                scheduler.maintenance_turns().await;
-            });
-        }
+            .remove_retired(revision);
     }
 
-    async fn maintenance_turns(self: Arc<Self>) {
-        loop {
-            let table = {
-                let mut q = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-                match q.ready.pop_front() {
-                    Some(t) => t,
-                    None => {
-                        q.workers -= 1;
-                        return;
-                    }
-                }
-            };
-            {
-                let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(t) = m.queued_at.take() {
-                    m.sample.queue_time += t.elapsed();
-                }
-                m.sample.turns += 1;
-            }
-            let scheduler = self.clone();
-            tokio::spawn(async move {
-                if !table.index_stopped.load(Ordering::Acquire) {
-                    let child = table.clone();
-                    if tokio::spawn(async move { turn(&child).await })
-                        .await
-                        .is_err()
-                    {
-                        table.service.mark_failed();
-                    }
-                }
-                // Barriers observe terminal maintenance failures through health.
-                if failure(&table).is_some() {
-                    table
-                        .service
-                        .health_changed
-                        .send_modify(|n| *n = n.wrapping_add(1));
-                }
-                let _q = scheduler
-                    .maintenance
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                table.maintenance_scheduled.store(false, Ordering::Release);
-                table.maintenance_idle.send_replace(true);
-            });
-        }
+    table
+        .maintenance
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .populate_retry_sample(&mut sample);
+    let summary = table
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .orphan_summary();
+    match compaction_lock(table).map(|state| state.sample(&table.service.config.compaction)) {
+        Ok(compaction) => sample.compaction = compaction,
+        Err(error) => sample.failure = Some(error),
     }
+    let compaction_busy =
+        compaction_work(table).is_ok_and(|work| work.lock().is_ok_and(|state| state.busy()));
+    sample.compaction_active = summary.compacting || compaction_busy;
+    sample.last_orphan = summary.last_orphan;
+    sample.orphan_rounds = summary.orphan_rounds;
+    sample.possible_orphan_bytes = summary.possible_orphan_bytes;
+    sample
 }
+
 pub(super) fn start_timer(table: &Arc<Table>) {
     table.timer_done.send_replace(false);
     let weak = Arc::downgrade(table);
@@ -431,16 +172,17 @@ pub(super) fn start_timer(table: &Arc<Table>) {
             } else {
                 c.retry_interval.min(c.interval)
             };
-            if super::indexing::retry_due(&t) {
-                t.service.scheduler.request(&t);
+            if indexing::retry_due(&t) {
+                t.service.index_lane.request(&t);
             }
             observe(&t).await;
-            t.service.scheduler.request_maintenance(&t);
+            t.service.maintenance_lane.request(&t);
             drop(t);
             tokio::select! { _ = tokio::time::sleep(delay) => {}, _ = changed.changed() => {} }
         }
     });
 }
+
 async fn observe(table: &Arc<Table>) {
     if table.service.config.backlog.enabled && table.service.config.backlog.wal_high_bytes > 0 {
         let Ok(slot) = table
@@ -476,35 +218,34 @@ async fn observe(table: &Arc<Table>) {
             .observe_wal(bytes, Instant::now());
     }
 }
+
 fn wal_error(e: crate::wal::WalError) -> EngineError {
     EngineError::WalMaintenance(Arc::new(e))
 }
+
 pub(super) async fn turn(table: &Arc<Table>) {
-    if table.service.failed.load(Ordering::Acquire) {
+    if table.service.health.is_failed() {
         return;
     }
-    super::garbage::schedule(table);
+    garbage::schedule(table);
     let Ok(slot) = table.service.maintenance_cpu.clone().acquire_owned().await else {
         return;
     };
-    let writer = WriteTable {
-        inner: table.clone(),
-    };
     // Pending authority resolution has priority over admission and reclaim debt.
-    let pending = {
-        let s = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        s.pending.as_ref().map(|p| (p.id.clone(), s.active()))
-    };
+    let pending = table
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pending_id_and_active();
     if let Some((id, active)) = pending {
         if !active
             && table
                 .maintenance
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .checkpoint_retry
-                .ready(Instant::now())
+                .checkpoint_retry_ready(Instant::now())
         {
-            let _ = writer.recover_publication(&id);
+            let _ = publication::resume(table, &id, true);
         }
         return;
     }
@@ -513,7 +254,11 @@ pub(super) async fn turn(table: &Arc<Table>) {
         let mut p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
         let c = p.index.view.checkpoint();
         let removed = p.runs.trim(c);
-        remember(table, &removed);
+        table
+            .maintenance
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remember(&removed);
         let results = if p.index.view.directories.is_some() {
             p.runs.trim_results(c)
         } else {
@@ -522,34 +267,27 @@ pub(super) async fn turn(table: &Arc<Table>) {
         (removed, results)
     };
     drop(removed);
-    let sample = writer.maintenance_sample();
+    let current_sample = sample(table);
     let (c, q) = {
         let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
         (p.index.view.checkpoint(), p.index.view.queryable())
     };
-    let boundary = {
-        let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-        let safe = m.consumers.values().copied().fold(c, u64::min);
-        if m.sample.reclaim_pending.is_none() && safe > m.sample.reclaimed_through {
-            m.authorized = m.authorized.max(safe);
-            m.sample.reclaim_pending = Some(safe);
-        }
-        m.sample
-            .reclaim_pending
-            .filter(|_| m.reclaim_retry.ready(Instant::now()))
-    };
+    let boundary = table
+        .maintenance
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .next_reclaim_boundary(c);
     if let Some(boundary) = boundary {
         let token = RevisionToken {
             identity: table.definition.identity().clone(),
             revision: boundary,
         };
         #[cfg(test)]
-        let fail = {
-            let mut m = table.maintenance.lock().unwrap();
-            let fail = m.fail_reclaims > 0;
-            m.fail_reclaims = m.fail_reclaims.saturating_sub(1);
-            fail
-        };
+        let fail = table
+            .maintenance
+            .lock()
+            .unwrap()
+            .take_injected_reclaim_failure();
         let result = async {
             #[cfg(test)]
             if fail {
@@ -570,43 +308,34 @@ pub(super) async fn turn(table: &Arc<Table>) {
             };
             let result = ticket.wait().await;
             if matches!(result, Err(crate::wal::WalError::Failed)) {
-                table.service.mark_failed();
+                mark_service_failed(&table.service);
             }
             result.map(Some).map_err(wal_error)
         }
         .await;
         if table.service.store.is_failed() {
-            table.service.mark_failed();
+            mark_service_failed(&table.service);
         }
-        let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-        m.sample.reclaim_attempts += 1;
-        match result {
-            Ok(Some(report)) => {
-                m.sample.reclaimed_through = boundary;
-                m.sample.reclaim_pending = None;
-                m.sample.wal_bytes_before_purge = report.observed_bytes_before;
-                m.sample.wal_bytes_after_purge = report.observed_bytes_after;
-                m.reclaim_retry.success();
-            }
-            Ok(None) => {
-                m.sample.reclaim_attempts -= 1;
-            }
-            Err(error) => {
-                m.reclaim_retry
-                    .fail(error, 1, &table.service.config.checkpoint, Instant::now());
-            }
-        }
+        table
+            .maintenance
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_reclaim_outcome(boundary, result, &table.service.config.checkpoint);
     }
 
     let cfg = &table.service.config.checkpoint;
-    let Capture {
+    let MaintenanceCapture {
         round,
         pending,
         blocked,
         bound,
         attempts,
         failure,
-    } = Capture::new(&table.checkpoint.lock().unwrap_or_else(|e| e.into_inner()));
+    } = table
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .maintenance_capture();
     if round.working || pending || blocked || !cfg.publish || !bound {
         return;
     }
@@ -615,79 +344,80 @@ pub(super) async fn turn(table: &Arc<Table>) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .needs_checkpoint(&table.service.config);
-    let (driving, ordinary, allow_selection) = {
-        let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-        if c < q
-            && (backlog_driving
-                || (cfg.trigger_bytes > 0 && sample.uncheckpointed_bytes >= cfg.trigger_bytes)
-                || (!cfg.interval.is_zero() && m.last_checkpoint.elapsed() >= cfg.interval))
-        {
-            m.driving = true;
-        }
-        let ordinary = m.requested <= c && !backlog_driving;
-        (
-            m.driving,
-            ordinary,
-            !m.driving || (ordinary && m.selection_turn == SelectionTurn::Available),
-        )
-    };
+    let (driving, ordinary, allow_selection) = table
+        .maintenance
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .evaluate_driving(
+            c,
+            q,
+            backlog_driving,
+            current_sample.uncheckpointed_bytes,
+            cfg,
+        );
+    if !table
+        .maintenance
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .checkpoint_retry_ready(Instant::now())
     {
-        let m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-        if !m.checkpoint_retry.ready(Instant::now()) {
-            return;
-        }
+        return;
     }
     // An installed round and a cleanup debt both own a directory whose cleanup is due.
     if matches!(
         round.phase,
         CheckpointPhase::Install | CheckpointPhase::CleanupDebt
     ) {
-        if let Err(e) = writer.discard_local_checkpoint().await {
+        if let Err(e) = checkpointing::discard_local(table).await {
             table
                 .maintenance
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .checkpoint_retry
-                .fail(e, 1, cfg, Instant::now());
+                .fail_checkpoint_retry(e, 1, cfg, Instant::now());
         }
         return;
     }
-    let (busy, ready, has_readers) = match super::compaction::work(table).and_then(|work| {
-        let state = work.lock().map_err(|_| super::failed())?;
-        Ok((state.busy(), state.ready(), state.readers.is_some()))
-    }) {
+    let (busy, ready, has_readers) = match compaction_work(table)
+        .and_then(|work| Ok(work.lock().map_err(|_| failed())?.status()))
+    {
         Ok(status) => status,
         Err(_) => {
-            table.service.mark_failed();
+            mark_service_failed(&table.service);
             return;
         }
     };
+    let compaction_enabled_and_dirty = compaction_lock(table).map(|state| {
+        (
+            state.enabled(&table.service.config.compaction),
+            state.is_dirty(),
+        )
+    });
     let compacting = {
         round.compacting
             || ready
             || (allow_selection
                 && c > 0
-                && super::compaction::sample(table).is_ok_and(|s| s.enabled)
+                && compaction_enabled_and_dirty
+                    .as_ref()
+                    .is_ok_and(|(enabled, _)| *enabled)
                 && has_readers
-                && (super::compaction::needs_check(table)
+                && (compaction_enabled_and_dirty.is_ok_and(|(_, dirty)| dirty)
                     || table
                         .maintenance
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .last_compaction
-                        .elapsed()
-                        >= table.service.config.compaction.interval))
+                        .compaction_interval_due(table.service.config.compaction.interval)))
     };
     let exact_rewrite = match table
         .publication
         .lock()
-        .map_err(|_| super::failed())
+        .map_err(|_| failed())
         .map(|publication| publication.index.view.clone())
-        .and_then(|view| writer.index_metadata_requested(&view))
+        .and_then(|view| index_metadata_requested(table, &view))
     {
         Ok(requested) => requested,
         Err(_) => {
-            table.service.mark_failed();
+            mark_service_failed(&table.service);
             return;
         }
     };
@@ -709,7 +439,6 @@ pub(super) async fn turn(table: &Arc<Table>) {
                             .is_ok_and(|requested| !requested)
                     })
                 }
-
                 EngineError::ReservationRejected(e) if e.dimension == "index handoff" => {
                     let pool = crate::resources::Pool::new(
                         table.service.resources.clone(),
@@ -722,9 +451,11 @@ pub(super) async fn turn(table: &Arc<Table>) {
                 _ => false,
             };
             if !available {
-                let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-                m.checkpoint_retry
-                    .defer_capacity(error, cfg.retry_interval, Instant::now());
+                table
+                    .maintenance
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .defer_checkpoint_capacity(error, cfg, Instant::now());
                 return;
             }
         } else if !matches!(error, EngineError::PublicationExcluded { .. })
@@ -734,48 +465,44 @@ pub(super) async fn turn(table: &Arc<Table>) {
                 .maintenance
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .checkpoint_retry
-                .fail(error, 1, cfg, Instant::now());
+                .fail_checkpoint_retry(error, 1, cfg, Instant::now());
             return;
         }
         // The owner is idle. Cleanup completes before a replacement build is eligible.
-        let result = writer.discard_local_checkpoint().await;
+        let result = checkpointing::discard_local(table).await;
         match result {
             Ok(()) => {
                 table
                     .checkpoint
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .outcome
-                    .failure = None;
+                    .clear_round_failure();
                 if !quota && !matches!(error, EngineError::PublicationExcluded { .. }) {
                     table
                         .maintenance
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .checkpoint_retry
-                        .fail(error, attempts.max(1), cfg, Instant::now());
+                        .fail_checkpoint_retry(error, attempts.max(1), cfg, Instant::now());
                 }
             }
             Err(e) => table
                 .maintenance
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .checkpoint_retry
-                .fail(e, 1, cfg, Instant::now()),
+                .fail_checkpoint_retry(e, 1, cfg, Instant::now()),
         }
         return;
     }
     let result = if round.publishable || (round.phase == CheckpointPhase::Idle && ready) {
-        writer.publish_checkpoint().map(|_| ())
+        publication::publish(table).map(|_| ())
     } else if round.phase == CheckpointPhase::Idle {
         if busy {
             return;
         }
         if compacting {
-            writer.request_compaction().map(|_| ())
+            compaction::request(table).map(|_| ())
         } else {
-            writer.request_build(ordinary && driving).map(|_| ())
+            checkpointing::request_build(table, ordinary && driving).map(|_| ())
         }
     } else {
         Ok(())
@@ -785,120 +512,18 @@ pub(super) async fn turn(table: &Arc<Table>) {
             .maintenance
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .checkpoint_retry
-            .fail(e, 1, cfg, Instant::now());
+            .fail_checkpoint_retry(e, 1, cfg, Instant::now());
     }
     drop(slot);
 }
 
-/// One capture of the checkpoint owner for the automatic checkpoint decision.
-struct Capture {
-    round: RoundSnapshot,
-    pending: bool,
-    blocked: bool,
-    /// Checkpoint objects are bound.
-    bound: bool,
-    attempts: usize,
-    /// The cleanup failure first, then the last round failure.
-    failure: Option<EngineError>,
-}
-impl Capture {
-    fn new(state: &checkpointing::State) -> Self {
-        Self {
-            round: state.snapshot(),
-            pending: state.pending.is_some(),
-            blocked: state.blocked.is_some(),
-            bound: state.remote.is_some(),
-            attempts: state.attempts as usize,
-            failure: state
-                .outcome
-                .cleanup_failure
-                .clone()
-                .or_else(|| state.outcome.failure.clone()),
-        }
-    }
-}
-
-pub(super) fn retained_debt(table: &Table, _covered: u64) -> u64 {
-    table
-        .maintenance
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retired_raw_bytes
-        .load(Ordering::Acquire)
-}
-
-/// Fixed-size admission snapshot under the publication lock; no diagnostic enumeration.
-pub(super) fn admission_sample(table: &Table) -> MaintenanceSample {
-    let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-    let m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-    MaintenanceSample {
-        uncheckpointed_bytes: p.runs.total_raw_bytes - p.index.checkpoint_raw_bytes,
-        index_backlog_bytes: p.runs.total_raw_bytes - p.index.queryable_raw_bytes,
-        result_bytes: p.runs.result_bytes,
-        retained_view_bytes: m.retired_raw_bytes.load(Ordering::Acquire),
-        ..MaintenanceSample::default()
-    }
-}
-
-pub(super) fn failure(table: &Table) -> Option<EngineError> {
-    let m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-    m.checkpoint_retry
-        .active_failure()
-        .or_else(|| m.reclaim_retry.active_failure())
-}
-
-/// Close still reports reclaim failures and unresolved publication. A cleanly
-/// abandoned capacity-limited checkpoint leaves the authoritative WAL intact.
-pub(super) fn close_failure(table: &Table) -> Option<EngineError> {
-    let m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-    m.reclaim_retry
-        .active_failure()
-        .or_else(|| m.checkpoint_retry.non_capacity_failure())
-}
-
-pub(super) fn consumers_empty(table: &Table) -> bool {
-    table
-        .maintenance
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .consumers
-        .is_empty()
-}
-
-pub(super) fn publication_finished(
-    table: &Table,
-    pending: bool,
-    error: Option<EngineError>,
-    attempts: usize,
-) {
-    let Some(error) = error else {
-        return;
-    };
-    let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-    if matches!(error, EngineError::PublicationExcluded { .. }) {
-        m.driving = true;
-        m.checkpoint_retry.retry_after(
-            table.service.config.checkpoint.retry_interval,
-            Instant::now(),
-        );
-    } else if pending {
-        m.checkpoint_retry.fail(
-            error,
-            attempts,
-            &table.service.config.checkpoint,
-            Instant::now(),
-        );
-    }
-}
-
-pub(super) fn file_count(view: &super::ReadView) -> u64 {
+pub(super) fn file_count(view: &ReadView) -> u64 {
     view.directories()
         .and_then(|directory| directory.files.as_ref())
         .map_or(0, |files| files.directory.len() as u64)
 }
 
-fn result_records(runs: &super::RunStore, view: &super::ReadView) -> usize {
+fn result_records(runs: &RunStore, view: &ReadView) -> usize {
     let persisted = view
         .directories()
         .and_then(|snapshot| snapshot.operations.as_ref())

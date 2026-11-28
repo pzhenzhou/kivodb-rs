@@ -778,7 +778,7 @@ async fn retirement_queue_capacity_waits_without_failing_other_tables() {
         .await
         .unwrap();
     until(|| a.inner.service.wal.maintenance_busy_count() > 0).await;
-    assert!(!a.inner.service.failed.load(Ordering::Acquire));
+    assert!(!a.inner.service.health.is_failed());
     healthy.put(batch(vec![7])).await.unwrap();
     fault.release();
     until(|| {
@@ -875,7 +875,7 @@ async fn uncertain_retirement_execution_still_seals_service() {
     let f = fault.clone();
     tokio::task::spawn_blocking(move || f.wait()).await.unwrap();
     fault.release();
-    until(|| b.inner.service.failed.load(Ordering::Acquire)).await;
+    until(|| b.inner.service.health.is_failed()).await;
     assert!(b.put(batch(vec![1])).await.is_err());
     assert!(a.inner.service.store.is_failed());
     assert_eq!(

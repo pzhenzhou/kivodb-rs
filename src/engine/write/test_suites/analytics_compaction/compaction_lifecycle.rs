@@ -1,5 +1,4 @@
 use std::sync::atomic;
-use std::time::Instant;
 use std::{fs, mem};
 
 use tokio::sync::Semaphore;
@@ -160,8 +159,12 @@ async fn analytics_compaction_timer_checks_without_building_full_files() {
         .unwrap();
     let before = table.checkpoint_sample().builds;
     for round in 1..=3 {
-        table.inner.maintenance.lock().unwrap().last_compaction =
-            Instant::now() - config.compaction.interval;
+        table
+            .inner
+            .maintenance
+            .lock()
+            .unwrap()
+            .rewind_compaction_timer_for_test(config.compaction.interval);
         maintenance::turn(&table.inner).await;
         time::timeout(Duration::from_secs(10), async {
             loop {

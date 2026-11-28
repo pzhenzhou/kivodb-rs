@@ -3,7 +3,8 @@ use std::sync::atomic::Ordering;
 
 use tokio::time::Instant;
 
-use super::{WriteTable, failed};
+use super::table::WriteTable;
+use super::table_core::failed;
 use crate::api::{
     CheckpointTracker, CommitResult, HealthSnapshot, OperationResolution, OperationState,
     OperationTracker, Progress, QueryableTracker, RetainedResult,
@@ -13,7 +14,7 @@ use crate::domain::error::EngineError;
 use crate::index::base::OperationRequest;
 use crate::resources::{Claim, Retained};
 use crate::storage::analytics::OriginalResult;
-use crate::write::{input, maintenance};
+use crate::write::input;
 
 impl OperationTracker for WriteTable {
     async fn resolve_operation(&self, id: OperationId) -> Result<OperationResolution, EngineError> {
@@ -32,7 +33,7 @@ impl OperationTracker for WriteTable {
             let runs = &publication.runs;
             let state = if let Some(result) = runs.lookup_result(&id) {
                 Some(OperationState::Committed(result.clone()))
-            } else if self.inner.service.failed.load(Ordering::Acquire) {
+            } else if self.inner.service.health.is_failed() {
                 return Err(failed());
             } else if gate.pending.contains_key(&id) {
                 Some(OperationState::Pending)
@@ -167,16 +168,15 @@ impl QueryableTracker for WriteTable {
             publication.index.view.queryable,
             publication.index.view.checkpoint(),
             HealthSnapshot {
-                write: self
-                    .inner
-                    .service
-                    .failed
-                    .load(Ordering::Acquire)
-                    .then(failed),
+                write: self.inner.service.health.is_failed().then(failed),
                 index: publication.index.failure.clone(),
-                checkpoint: checkpoint
-                    .failure()
-                    .or_else(|| maintenance::failure(&self.inner)),
+                checkpoint: checkpoint.failure().or_else(|| {
+                    self.inner
+                        .maintenance
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .active_failure()
+                }),
             },
             checkpoint.phase(),
         )
@@ -196,7 +196,7 @@ impl QueryableTracker for WriteTable {
             return Err(input::invalid("cross-history barrier"));
         }
         let mut changed = self.inner.index_changed.subscribe();
-        let mut health = self.inner.service.health_changed.subscribe();
+        let mut health = self.inner.service.health.subscribe();
         loop {
             {
                 let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
@@ -211,14 +211,14 @@ impl QueryableTracker for WriteTable {
                 if publication.index.view.queryable >= target.revision {
                     return Ok(target);
                 }
-                if let Some(error) = &self
+                if let Some(error) = self
                     .inner
                     .checkpoint
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .blocked
+                    .publication_failure()
                 {
-                    return Err(error.clone());
+                    return Err(error);
                 }
                 if let Some(error) = &publication.index.failure {
                     return Err(error.clone());
@@ -226,7 +226,7 @@ impl QueryableTracker for WriteTable {
                 if self.inner.index_stopped.load(Ordering::Acquire) {
                     return Err(EngineError::Closed);
                 }
-                if self.inner.service.failed.load(Ordering::Acquire) {
+                if self.inner.service.health.is_failed() {
                     return Err(failed());
                 }
             }
@@ -252,7 +252,7 @@ impl CheckpointTracker for WriteTable {
             return Err(input::invalid("cross-history barrier"));
         }
         let mut changed = self.inner.index_changed.subscribe();
-        let mut health = self.inner.service.health_changed.subscribe();
+        let mut health = self.inner.service.health.subscribe();
         loop {
             {
                 let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
@@ -273,14 +273,19 @@ impl CheckpointTracker for WriteTable {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 if let Some(blocked) = checkpoint_state
-                    .blocked
-                    .clone()
+                    .publication_failure()
                     .or_else(|| checkpoint_state.failure())
-                    .or_else(|| maintenance::failure(&self.inner))
+                    .or_else(|| {
+                        self.inner
+                            .maintenance
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .active_failure()
+                    })
                 {
                     return Err(blocked);
                 }
-                if self.inner.service.failed.load(Ordering::Acquire) {
+                if self.inner.service.health.is_failed() {
                     return Err(failed());
                 }
                 if target.revision > publication.index.view.queryable

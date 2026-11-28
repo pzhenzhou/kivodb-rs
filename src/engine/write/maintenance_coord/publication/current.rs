@@ -1,20 +1,18 @@
 //! CURRENT writes, conflict fencing, and unknown-outcome resolution.
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use tokio::time::Instant;
 
-use super::super::checkpointing::Step;
-use super::super::compaction;
-use super::install::{remote_error, unpause};
+use super::super::checkpoint_state::{Step, remote_error};
+use super::super::table_core::{Table, compaction_update, failed};
+use super::install::unpause;
 use super::{FenceAttempt, Pending, Remote, block, error, install, phase, unknown};
 use crate::api::CheckpointPhase;
 use crate::authority::{Current, Head};
 use crate::common::config::CURRENT_POINTER_BYTES;
 use crate::common::identity::RevisionToken;
-use crate::domain::error::{EngineError, RemotePhase, RetryClass};
-use crate::object_store::{ObjectError, ObjectKey, ReadTarget, WriteCondition, control};
-use crate::write::Table;
+use crate::domain::error::{EngineError, RetryClass};
+use crate::object_store::{ObjectError, ObjectKey, WriteCondition, control};
 use crate::{checkpoint, common};
 
 pub(super) async fn resolve(
@@ -25,7 +23,6 @@ pub(super) async fn resolve(
     deadline: Instant,
     attempts: usize,
 ) -> Result<RevisionToken, EngineError> {
-    let bounds = remote.bounds.single_attempt();
     let key = crate::authority::current_key(&pending.current.history).map_err(error)?;
     for _ in 0..attempts {
         if Instant::now() >= deadline {
@@ -34,43 +31,26 @@ pub(super) async fn resolve(
         // The gate orders first dispatch against DROP. Once admitted here, a
         // later DROP must drain the original CAS and its resolution responsibility.
         let admission = {
-            let gate = table.gate.lock().map_err(|_| super::super::failed())?;
-            let mut state = table
+            let gate = table.gate.lock().map_err(|_| failed())?;
+            table
                 .checkpoint
                 .lock()
-                .map_err(|_| super::super::failed())?;
-            if !state.cas_may_have_started && gate.dropped {
-                Err(EngineError::Dropped)
-            } else if !state.cas_may_have_started && gate.drop_pending.is_some() {
-                Err(EngineError::DropPending {
-                    operation: gate.drop_pending.clone().expect("pending DROP"),
-                })
-            } else {
-                state.attempts += 1;
-                state.cas_may_have_started = true;
-                Ok(())
-            }
+                .map_err(|_| failed())?
+                .admit_cas_attempt(gate.dropped, gate.drop_pending.as_deref())
         };
-        if let Err(error) = admission {
-            let discarded = table
-                .checkpoint
-                .lock()
-                .map_err(|_| super::super::failed())?
-                .pending
-                .take();
+        if let Err((error, discarded)) = admission {
             unpause(table, &pending.pause);
             drop(discarded);
             return Err(error);
         }
-        let outcome = control::put(
-            remote,
-            key.clone(),
-            pending.bytes.clone(),
-            WriteCondition::IfVersion(pending.original.version.clone()),
-            &bounds,
-            deadline,
-        )
-        .await;
+        let outcome = remote
+            .put_conditional(
+                key.clone(),
+                pending.bytes.clone(),
+                WriteCondition::IfVersion(pending.original.version.clone()),
+                deadline,
+            )
+            .await;
         if let Err(source) = &outcome {
             remember_current_error(table, &pending, &key, source.clone());
         }
@@ -88,13 +68,15 @@ pub(super) async fn resolve(
                 .await;
             }
             Err(ObjectError::OutcomeUnknown(_)) => {
-                if table
-                    .checkpoint
-                    .lock()
-                    .map_err(|_| super::super::failed())?
-                    .compacting()
-                {
-                    compaction::record_commit(table, true)?;
+                if table.checkpoint.lock().map_err(|_| failed())?.compacting() {
+                    compaction_update(table, |state| {
+                        state.commit_observe(
+                            Instant::now(),
+                            true,
+                            &table.service.config.compaction,
+                        );
+                        Ok(())
+                    })?;
                 }
                 uncertain = true;
                 phase(table, Step::Resolve);
@@ -108,29 +90,26 @@ pub(super) async fn resolve(
             Err(e) if !uncertain => {
                 let divergent = matches!(e, ObjectError::PreconditionFailed);
                 let failure = EngineError::Object(e);
-                if divergent {
-                    block(table, failure.clone());
-                }
-                let discarded = table
-                    .checkpoint
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .pending
-                    .take();
+                let discarded = {
+                    let _gate = table.gate.lock().unwrap_or_else(|e| e.into_inner());
+                    table
+                        .checkpoint
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .abort_pre_uncertain_cas(
+                            divergent.then(|| failure.clone()),
+                            &table.index_changed,
+                        )
+                };
                 unpause(table, &pending.pause);
                 drop(discarded);
                 return Err(failure);
             }
             Err(_) => {}
         }
-        if let Ok(object) = control::read(
-            remote,
-            ReadTarget::Latest(key.clone()),
-            CURRENT_POINTER_BYTES,
-            &bounds,
-            deadline,
-        )
-        .await
+        if let Ok(object) = remote
+            .read_latest(key.clone(), CURRENT_POINTER_BYTES, deadline)
+            .await
             && object.bytes.as_slice() == pending.bytes.as_slice()
         {
             return install(
@@ -149,18 +128,12 @@ pub(super) async fn resolve(
     }
     // Expiry before the first dispatch creates no uncertain remote effect.
     // The retained flag also protects resumed rounds whose prior CAS is unknown.
-    let never_dispatched = !table
+    let discarded = table
         .checkpoint
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .cas_may_have_started;
-    if !uncertain && never_dispatched {
-        let discarded = table
-            .checkpoint
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending
-            .take();
+        .discard_if_never_dispatched(uncertain);
+    if let Some(discarded) = discarded {
         unpause(table, &pending.pause);
         drop(discarded);
         return Err(EngineError::MaintenanceDeadline {
@@ -172,6 +145,7 @@ pub(super) async fn resolve(
     phase(table, Step::Resolve);
     Err(e)
 }
+
 pub(super) async fn fenced(
     table: &Arc<Table>,
     remote: &Remote,
@@ -179,7 +153,6 @@ pub(super) async fn fenced(
 ) -> Result<RevisionToken, EngineError> {
     super::install::hook(table, CheckpointPhase::Resolve).await;
     let deadline = Instant::now() + table.service.config.checkpoint.retry_round_timeout;
-    let bounds = remote.bounds.single_attempt();
     let key = crate::authority::current_key(&pending.current.history).map_err(error)?;
     for _ in 0..table.service.config.checkpoint.retry_attempts {
         if Instant::now() >= deadline {
@@ -190,16 +163,11 @@ pub(super) async fn fenced(
             .checkpoint
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .attempts += 1;
+            .record_fence_attempt();
         // Non-fenced resolution is first, and uses the same round as the fence.
-        let observed = match control::read(
-            remote,
-            ReadTarget::Latest(key.clone()),
-            CURRENT_POINTER_BYTES,
-            &bounds,
-            deadline,
-        )
-        .await
+        let observed = match remote
+            .read_latest(key.clone(), CURRENT_POINTER_BYTES, deadline)
+            .await
         {
             Ok(o) => o,
             Err(e) => {
@@ -278,15 +246,14 @@ pub(super) async fn fenced(
                 attempt
             }
         };
-        match control::put(
-            remote,
-            key.clone(),
-            attempt.bytes.clone(),
-            WriteCondition::IfVersion(attempt.version.clone()),
-            &bounds,
-            deadline,
-        )
-        .await
+        match remote
+            .put_conditional(
+                key.clone(),
+                attempt.bytes.clone(),
+                WriteCondition::IfVersion(attempt.version.clone()),
+                deadline,
+            )
+            .await
         {
             Ok(id) => {
                 return excluded(
@@ -313,6 +280,7 @@ pub(super) async fn fenced(
     block(table, e.clone());
     Err(e)
 }
+
 pub(super) fn remember_current_error(
     table: &Table,
     pending: &Pending,
@@ -323,19 +291,12 @@ pub(super) fn remember_current_error(
         .checkpoint
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .outcome
-        .last_remote_error = Some(EngineError::RemotePublication {
-        identity: Arc::new(pending.current.history.clone()),
-        publication_id: pending.id.clone(),
-        phase: RemotePhase::CurrentCas,
-        key: key.as_str().into(),
-        cas_may_have_started: true,
-        source,
-    });
+        .record_current_error(pending, key, source);
 }
+
 pub(super) fn fence_owner(table: &Table, pending: &Pending) -> Result<(), EngineError> {
-    if table.service.failed.load(Ordering::Acquire) {
-        return Err(super::super::failed());
+    if table.service.health.is_failed() {
+        return Err(failed());
     }
     let gate = table.gate.lock().unwrap_or_else(|e| e.into_inner());
     if gate.closed {
@@ -361,23 +322,24 @@ pub(super) fn fence_owner(table: &Table, pending: &Pending) -> Result<(), Engine
     }
     Ok(())
 }
+
 pub(super) fn excluded(
     table: &Arc<Table>,
     pending: &Pending,
     head: Head,
 ) -> Result<RevisionToken, EngineError> {
     fence_owner(table, pending)?;
-    {
-        let mut s = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        s.head = Some(head);
-        s.pending = None;
-        s.blocked = None;
-    }
+    table
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_excluded(head);
     unpause(table, &pending.pause);
     Err(EngineError::PublicationExcluded {
         publication_id: pending.id.clone(),
     })
 }
+
 pub(super) fn same_pointer(a: &Current, b: &Current) -> bool {
     a.format == b.format
         && a.index_format == b.index_format

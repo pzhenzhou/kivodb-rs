@@ -95,7 +95,7 @@ async fn delete(table: &WriteTable, model: &mut BTreeSet<i64>, keys: Vec<i64>) {
         .unwrap();
     table.replay(record).unwrap();
     table.inner.publication.lock().unwrap().index.pause = None;
-    table.inner.service.scheduler.request(&table.inner);
+    table.inner.service.index_lane.request(&table.inner);
     table
         .await_queryable(RevisionToken {
             identity: table.identity().clone(),
@@ -446,7 +446,7 @@ async fn t18_increment_filters_limit_and_nullable_count_use_rows() {
     );
     drop(plan);
     table.inner.publication.lock().unwrap().index.pause = None;
-    table.inner.service.scheduler.request(&table.inner);
+    table.inner.service.index_lane.request(&table.inner);
     table
         .await_queryable(table.progress().unwrap().ingested())
         .await

@@ -11,28 +11,26 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use crate::checkpoint::analytics::data::LocalData;
-use crate::checkpoint::build::{Directory, Failure, Input};
-use crate::checkpoint::compaction::Readers;
-use crate::checkpoint::compaction::catalog::Catalog;
 use crate::checkpoint::compaction::mapping::Mapping;
 use crate::checkpoint::compaction::plan::Evidence;
-use crate::checkpoint::{LocalReady, bound, corrupt};
+use crate::checkpoint::{bound, corrupt};
 use crate::common::config::{ArtifactCaps, COMPACTION_UPLOADS, CheckpointConfig};
 use crate::directory::bbtree::ExactResources;
 use crate::domain::error::EngineError;
 use crate::format::page::FileKey;
-use crate::index::base::{DeletionSource, DirectorySnapshot};
-use crate::object_store::{ObjectBytes, ObjectIdentity, ObjectKey, ObjectVersion};
+use crate::index::base::DeletionSource;
+use crate::object_store::{ObjectIdentity, ObjectKey, ObjectVersion};
 use crate::protection::Output;
-use crate::protection::provenance::Construction;
 use crate::resources::encoding::EncodingRound;
 use crate::resources::{Lease, WorkLimit};
 use crate::storage::analytics::file_write::{
     self, ArtifactBytes, DataObjects, EncodedFile, FileWriter,
 };
 use crate::storage::analytics::tree::scheduler::Scheduler;
-use crate::storage::analytics::{FileState, ObjectKind, ObjectRef, PageRef, pack};
-use crate::write::{ReadView, Table, WriteTable};
+use crate::storage::analytics::{ObjectKind, ObjectRef, PageRef, pack};
+use crate::visibility::ReadView;
+pub(crate) use crate::write::proposal::{Backend, Bundle, Frozen, Proposal, Relocation};
+use crate::write::table_core::{Table, check_compaction_enabled, compaction_commit_limits};
 
 /// Per-generation hints only. Published reachability remains the GC authority.
 struct RetirementCandidates {
@@ -120,93 +118,6 @@ struct AttachmentReference {
     kind: String,
 }
 
-pub(crate) trait Backend: Send + Sync {
-    fn available(&self) -> bool {
-        true
-    }
-    fn compact(
-        &self,
-        input: Input,
-        directory: Directory,
-        config: CheckpointConfig,
-        readers: Option<Readers>,
-    ) -> BoxFuture<'_, Result<Bundle, Failure>>;
-    fn build(
-        &self,
-        input: Input,
-        directory: Directory,
-        config: CheckpointConfig,
-        deadline: Instant,
-    ) -> BoxFuture<'_, Result<Bundle, Failure>>;
-}
-/// Missing composition dependencies fail explicitly; there is no legacy fallback.
-pub(crate) struct UnavailableBackend;
-impl Backend for UnavailableBackend {
-    fn available(&self) -> bool {
-        false
-    }
-
-    fn compact(
-        &self,
-        input: Input,
-        directory: Directory,
-        config: CheckpointConfig,
-        _: Option<Readers>,
-    ) -> BoxFuture<'_, Result<Bundle, Failure>> {
-        self.build(input, directory, config, Instant::now())
-    }
-
-    fn build(
-        &self,
-        _: Input,
-        _: Directory,
-        _: CheckpointConfig,
-        _: Instant,
-    ) -> BoxFuture<'_, Result<Bundle, Failure>> {
-        Box::pin(async {
-            Err(Failure {
-                error: EngineError::Unsupported {
-                    operation: "analytics checkpoint dependencies",
-                },
-                debt: None,
-                cleanup_failure: None,
-                utilization: Default::default(),
-            })
-        })
-    }
-}
-
-pub(crate) trait Proposal: Send + Sync {
-    fn physical_rewrite(&self) -> bool;
-    fn view(&self) -> &Arc<ReadView>;
-    fn stats(&self) -> file_write::UploadStats;
-    fn freeze(
-        &self,
-        head: Arc<ReadView>,
-        deadline: Instant,
-    ) -> BoxFuture<'_, Result<Frozen, EngineError>>;
-}
-#[derive(Clone)]
-pub(crate) struct Frozen {
-    pub construction: Arc<Construction>,
-    pub upload_work: Option<Arc<WorkLimit>>,
-    pub relocation: Option<Relocation>,
-    pub snapshot: DirectorySnapshot,
-    pub catalog: Option<Result<Arc<Catalog>, EngineError>>,
-    pub bytes: ObjectBytes,
-}
-#[derive(Clone)]
-pub(crate) struct Relocation {
-    pub page_work: Arc<WorkLimit>,
-    pub mapping: Arc<Mapping>,
-    pub outputs: Vec<FileState>,
-    pub deleted: Vec<Vec<u64>>,
-}
-pub(crate) struct Bundle {
-    pub proposal: Arc<dyn Proposal>,
-    pub directory: Directory,
-    pub report: LocalReady,
-}
 pub(crate) struct Builder<S: DataObjects> {
     pub exact_resources: Arc<ExactResources>,
     pub exact_work: Arc<Semaphore>,
@@ -299,7 +210,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         }
         let mut jobs = jobs.into_iter();
         loop {
-            self.table()?.check_compaction_enabled()?;
+            check_compaction_enabled(self.table()?.as_ref())?;
             let mut uploads = FuturesUnordered::new();
             for (name, kind, file) in jobs.by_ref().take(COMPACTION_UPLOADS) {
                 // Each future waits for the service-owned upload ticket. Errors
@@ -353,10 +264,8 @@ impl<S: DataObjects + 'static> Ready<S> {
         Ok(())
     }
 
-    fn table(&self) -> Result<WriteTable, EngineError> {
-        Ok(WriteTable {
-            inner: self.table.upgrade().ok_or(EngineError::Closed)?,
-        })
+    fn table(&self) -> Result<Arc<Table>, EngineError> {
+        self.table.upgrade().ok_or(EngineError::Closed)
     }
 
     fn key(&self, name: &str) -> Result<ObjectKey, EngineError> {
@@ -457,7 +366,7 @@ impl<S: DataObjects + 'static> Proposal for Ready<S> {
                 && state.page_work.is_none()
             {
                 let table = self.table.upgrade().ok_or(EngineError::Closed)?;
-                let limits = crate::write::compaction::commit_limits(&table)?;
+                let limits = compaction_commit_limits(&table)?;
                 let rows = mapping.counts.iter().sum();
                 bound("compaction commit rows", rows, limits.rows)?;
                 state.page_work = Some(Arc::new(WorkLimit::new(
@@ -484,6 +393,9 @@ fn charge(used: &mut u64, bytes: u64, cap: u64) -> Result<(), EngineError> {
     *used = next;
     Ok(())
 }
+
+#[cfg(test)]
+pub(in crate::write) use freeze::{UncoveredFixture, register_uncovered_fixture};
 
 mod attachments;
 mod build;

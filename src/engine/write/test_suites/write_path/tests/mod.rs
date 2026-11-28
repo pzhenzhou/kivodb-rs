@@ -500,7 +500,7 @@ async fn operation_id_failure_completes_accepted_without_leaking_admission() {
     ));
     assert_eq!(service.resources.used("accepted bytes"), 0);
     assert_eq!(service.resources.used("accepted requests"), 0);
-    assert!(!service.failed.load(Ordering::Acquire));
+    assert!(!service.health.is_failed());
     {
         let gate = table.inner.gate.lock().unwrap();
         assert_eq!(gate.accepted, 0);

@@ -8,8 +8,11 @@ use std::time::Instant;
 use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
 use sha2::{Digest, Sha256};
 
+use super::input;
 pub(super) use super::input_shape::MutationKind as Kind;
-use super::{Accepted, WriteSample, WriteTable, failed, input, wal_rejected, worker};
+use super::table_core::{
+    Accepted, Prepared, WriteSample, failed, lookup_mutation_rows, pin_active_write, wal_rejected,
+};
 use crate::common::config::WriteShape;
 use crate::domain::error::EngineError;
 use crate::index::{EncodedKey, KeyCodec};
@@ -111,7 +114,7 @@ pub(super) async fn prepare(
     kind: Kind,
     records: RecordBatch,
     columns: input::Columns,
-) -> Result<worker::Prepared, EngineError> {
+) -> Result<Prepared, EngineError> {
     let table = &accepted.table;
     let config = &table.service.config;
     let started = Instant::now();
@@ -126,19 +129,15 @@ pub(super) async fn prepare(
         input::partial(&table.definition, &records, &config.dynamic, kind, columns)?;
     let distinct = keys.iter().cloned().collect::<BTreeSet<_>>();
     drop(permit);
-    let handle = WriteTable {
-        inner: table.clone(),
-    };
-    let (view, delta) = handle.pin_active_write(Visibility::RealTime)?;
+    let (view, delta) = pin_active_write(table, Visibility::RealTime)?;
     let snapshot = QuerySnapshot::new(view, delta.map(Increment::new));
-    let mut found = table
-        .service
-        .lookup_mutation_rows(
-            snapshot,
-            distinct.into_iter().collect(),
-            kind == Kind::Update,
-        )
-        .await?;
+    let mut found = lookup_mutation_rows(
+        &table.service,
+        snapshot,
+        distinct.into_iter().collect(),
+        kind == Kind::Update,
+    )
+    .await?;
     let _permit = table
         .service
         .cpu
@@ -298,7 +297,7 @@ pub(super) async fn prepare(
         validation_digest: started.elapsed(),
         ..Default::default()
     };
-    Ok(worker::Prepared {
+    Ok(Prepared {
         accepted,
         batch,
         effect_digest: Some(effect_digest),

@@ -16,7 +16,9 @@ use crate::common::identity::RevisionToken;
 use crate::domain::error::EngineError;
 use crate::resources::encoding::EncodingRound;
 use crate::storage::analytics::file_write::DataObjects;
-use crate::write::WriteTable;
+use crate::write::table_core::{
+    check_compaction_enabled, compaction_lock, new_output, reserve_compaction_workspace,
+};
 
 impl<S: DataObjects + 'static> Backend for Builder<S> {
     fn compact(
@@ -37,18 +39,15 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                 let readers = readers.ok_or(EngineError::Unsupported {
                     operation: "analytics compaction readers",
                 })?;
-                let table = WriteTable {
-                    inner: self.table.upgrade().ok_or(EngineError::Closed)?,
-                };
-                let settings = table.compaction_config();
+                let table = self.table.upgrade().ok_or(EngineError::Closed)?;
+                let settings = table.service.config.compaction.clone();
                 let snapshot = view
                     .directories()
                     .ok_or_else(|| crate::checkpoint::corrupt("missing compaction base"))?
                     .clone();
-                let lease = table.reserve_compaction_workspace()?;
-                let candidate =
-                    crate::write::compaction::lock(&table.inner)?.require_candidate()?;
-                let check_enabled = || table.check_compaction_enabled();
+                let lease = reserve_compaction_workspace(&table)?;
+                let candidate = compaction_lock(&table)?.require_candidate()?;
+                let check_enabled = || check_compaction_enabled(&table);
                 let input = crate::checkpoint::compaction::BuildInput {
                     settings,
                     deadline,
@@ -70,7 +69,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
             .await
             .and_then(|built| {
                 let table = self.table.upgrade().ok_or(EngineError::Closed)?;
-                Ok((built, WriteTable { inner: table }.new_output()?))
+                Ok((built, new_output(&table)?))
             });
             match result {
                 Ok((built, output)) => {
@@ -202,7 +201,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
             };
             let encoded = encoded.and_then(|data| {
                 let table = self.table.upgrade().ok_or(EngineError::Closed)?;
-                Ok((data, WriteTable { inner: table }.new_output()?))
+                Ok((data, new_output(&table)?))
             });
             match encoded {
                 Ok((data, output)) => {

@@ -161,7 +161,7 @@ async fn pk_sql_reads_tail_base_and_parameters() {
         assert_eq!(query_values(&table, request).await, expected);
     }
     table.inner.publication.lock().unwrap().index.pause = None;
-    table.inner.service.scheduler.request(&table.inner);
+    table.inner.service.index_lane.request(&table.inner);
     until(|| readers(&table) == 0 && db.queries().unwrap().is_empty()).await;
     db.close().await.unwrap();
 }
@@ -343,7 +343,7 @@ async fn delete(table: &WriteTable, payload: RecordBatch) {
     if paused.is_some() {
         return;
     }
-    table.inner.service.scheduler.request(&table.inner);
+    table.inner.service.index_lane.request(&table.inner);
     table
         .await_queryable(RevisionToken {
             identity: table.identity().clone(),
@@ -780,7 +780,7 @@ async fn mixed_pk_model_survives_compaction_tail_and_delta() {
     compare_model(&table, Visibility::RealTime, &model).await;
     explain(&table, "SELECT version FROM mixed WHERE a=2 AND b=20").await;
     table.inner.publication.lock().unwrap().index.pause = None;
-    table.inner.service.scheduler.request(&table.inner);
+    table.inner.service.index_lane.request(&table.inner);
     until(|| readers(&table) == 0 && db.queries().unwrap().is_empty()).await;
     db.close().await.unwrap();
 }

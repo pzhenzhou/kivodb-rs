@@ -1,59 +1,113 @@
-//! Service composition and completion-capacity setup.
-use std::sync::atomic::AtomicBool;
+//! Service composition, completion-capacity setup, and 3-lane scheduler wiring.
+use std::ops::Deref;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
+use tokio::task;
 
-use super::{WriteClock, WriteService, wal_rejected};
+use super::compaction_state::Queue as CompactionQueue;
+use super::lanes::{CheckpointLane, IndexLane, MaintenanceLane, ServiceHealth};
+use super::table_core::{ServiceCore, WriteClock, mark_service_failed, wal_rejected};
+use super::{checkpointing, indexing, input, maintenance, operation_id};
 use crate::admission::PutAdmission;
+use crate::checkpoint;
 use crate::common::config::KivoConfig;
-use crate::directory::bbtree::ExactResources;
+use crate::common::identity::LogIdentity;
+use crate::directory::bbtree::{ExactResources, local};
 use crate::domain::error::EngineError;
 use crate::protection::Registry;
 use crate::query::{QueryObjects, QueryService};
 use crate::resources::{Claim, Ledger, ReservedPool};
 use crate::runtime::Executors;
 use crate::wal::{WalExecutor, WalStore};
-use crate::write::{compaction, indexing, input, operation_id};
+
+/// Service facade wired at composition time. Wraps `ServiceCore` so lower layers
+/// never depend on orchestration handlers.
+pub(crate) struct WriteService {
+    core: Arc<ServiceCore>,
+}
+
+impl Deref for WriteService {
+    type Target = ServiceCore;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
 
 impl WriteService {
+    pub(in crate::write) fn core(&self) -> Arc<ServiceCore> {
+        self.core.clone()
+    }
+
+    pub(crate) fn mark_failed(&self) {
+        mark_service_failed(&self.core);
+    }
+
+    pub(crate) async fn open_query_storage(&self) -> Result<(), EngineError> {
+        self.core.queries.open_spill().await?;
+        self.core.queries.open_cache().await?;
+        Ok(())
+    }
+
+    pub(crate) fn query_cache_sample(&self) -> crate::query::CacheSample {
+        self.core.queries.cache_sample()
+    }
+
+    pub(crate) fn list_queries(&self) -> Result<Vec<crate::query::QueryInfo>, EngineError> {
+        self.core.queries.list()
+    }
+
+    pub(crate) fn cancel_query(&self, id: crate::query::QueryId) -> Result<(), EngineError> {
+        self.core.queries.cancel(id)
+    }
+
+    pub(crate) fn seal_queries(&self) {
+        self.core.queries.seal();
+    }
+
+    pub(crate) async fn queries_drained(&self) {
+        self.core.queries.drained().await;
+    }
+
     pub(crate) fn spawn_maintenance<F>(&self, task: F)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        self.executors.maintenance.spawn(task);
+        self.core.executors.maintenance.spawn(task);
     }
 
     pub(crate) fn protection_registry(&self) -> Arc<Registry> {
-        self.protection.clone()
+        self.core.protection.clone()
     }
 
     pub(crate) fn mark_protection_recovered(&self) {
-        self.protection.recovered();
+        self.core.protection.recovered();
     }
 
-    pub(crate) fn mark_protection_retired(&self, identity: &crate::common::identity::LogIdentity) {
-        self.protection.retired(identity);
+    pub(crate) fn mark_protection_retired(&self, identity: &LogIdentity) {
+        self.core.protection.retired(identity);
     }
 
     pub(crate) fn install_retired_authority(
         &self,
-        identity: &crate::common::identity::LogIdentity,
+        identity: &LogIdentity,
         authority: &crate::authority::BootstrapRoot,
     ) -> Result<(), EngineError> {
-        let root = self.protection.bootstrap(authority)?;
-        self.protection.authority(identity, &root)
+        let root = self.core.protection.bootstrap(authority)?;
+        self.core.protection.authority(identity, &root)
     }
 
-    pub(crate) fn wal_maintenance_changes(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.wal.maintenance_changes()
+    pub(crate) fn wal_maintenance_changes(&self) -> watch::Receiver<u64> {
+        self.core.wal.maintenance_changes()
     }
 
     pub(crate) async fn try_retire_wal(
         &self,
-        identity: crate::common::identity::LogIdentity,
+        identity: LogIdentity,
     ) -> Result<(), crate::wal::MaintenanceAdmission> {
-        let ticket = self.wal.try_retire(identity)?;
+        let ticket = self.core.wal.try_retire(identity)?;
         ticket
             .wait()
             .await
@@ -63,14 +117,33 @@ impl WriteService {
 
     pub(crate) async fn create_wal_history(
         &self,
-        identity: crate::common::identity::LogIdentity,
+        identity: LogIdentity,
         initial: crate::wal::SchemaDefinition,
     ) -> Result<(), crate::wal::WalError> {
-        self.wal.create_history(identity, initial).await
+        self.core.wal.create_history(identity, initial).await
     }
 
     pub(crate) async fn close_wal(&self) -> Result<(), Arc<crate::wal::WalError>> {
-        self.wal.close().await
+        self.core.wal.close().await
+    }
+
+    pub(crate) async fn retire_exact(&self, identity: &LogIdentity) -> Result<(), EngineError> {
+        let directory =
+            local::directory(Path::new(&self.core.config.checkpoint.directory), identity);
+        let resources = self.core.exact_resources.clone();
+        let permit = self
+            .core
+            .exact_work
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| EngineError::Closed)?;
+        task::spawn_blocking(move || {
+            let _permit = permit;
+            resources.retire_directory(&directory)
+        })
+        .await
+        .map_err(checkpoint::worker_error)?
     }
 
     #[cfg(test)]
@@ -104,7 +177,7 @@ impl WriteService {
         executors: Executors,
         queries: QueryObjects,
     ) -> Result<Arc<Self>, EngineError> {
-        let maintenance = config.maintenance_limits().map_err(input::invalid)?;
+        let maintenance_limits = config.maintenance_limits().map_err(input::invalid)?;
         if config.write.max_group_records > config.wal.max_group_records
             || config.write.max_group_encoded_bytes > config.wal.max_group_bytes
         {
@@ -141,29 +214,40 @@ impl WriteService {
                 Claim::global("Q workspace", q_workspace, q_workspace),
                 Claim::global(
                     "checkpoint workspace",
-                    maintenance.checkpoint_workspace_bytes * config.checkpoint.workers as u64,
-                    maintenance.checkpoint_workspace_bytes * config.checkpoint.workers as u64,
+                    maintenance_limits.checkpoint_workspace_bytes
+                        * config.checkpoint.workers as u64,
+                    maintenance_limits.checkpoint_workspace_bytes
+                        * config.checkpoint.workers as u64,
                 ),
                 Claim::global(
                     "compaction workspace",
-                    maintenance.compaction_workspace_bytes,
-                    maintenance.compaction_workspace_bytes,
+                    maintenance_limits.compaction_workspace_bytes,
+                    maintenance_limits.compaction_workspace_bytes,
                 ),
                 Claim::global(
                     "checkpoint temporary files",
-                    maintenance.total_temp_bytes - maintenance.compaction_temp_bytes,
-                    maintenance.total_temp_bytes - maintenance.compaction_temp_bytes,
+                    maintenance_limits.total_temp_bytes - maintenance_limits.compaction_temp_bytes,
+                    maintenance_limits.total_temp_bytes - maintenance_limits.compaction_temp_bytes,
                 ),
                 Claim::global(
                     "compaction temporary files",
-                    maintenance.compaction_temp_bytes,
-                    maintenance.compaction_temp_bytes,
+                    maintenance_limits.compaction_temp_bytes,
+                    maintenance_limits.compaction_temp_bytes,
                 ),
                 Claim::global("handoff workspace", handoff_workspace, handoff_workspace),
             ],
             "service completion capacity",
         )?;
-        Ok(Arc::new(Self {
+        let index_lane = IndexLane::new(Arc::new(|table| {
+            Box::pin(async move { indexing::turn(&table).await })
+        }));
+        let checkpoint_lane = CheckpointLane::new(Arc::new(|table, input, permit| {
+            Box::pin(async move { checkpointing::turn(&table, input, permit).await })
+        }));
+        let maintenance_lane = MaintenanceLane::new(Arc::new(|table| {
+            Box::pin(async move { maintenance::turn(&table).await })
+        }));
+        let core = Arc::new(ServiceCore {
             exact_maintenance: Default::default(),
             exact_resources: ExactResources::new(config.exact.clone())?,
             exact_work: Arc::new(Semaphore::new(1)),
@@ -190,7 +274,7 @@ impl WriteService {
             checkpoint_space: Arc::new(Semaphore::new(config.checkpoint.workers)),
             checkpoint_cpu: Arc::new(Semaphore::new(config.checkpoint.workers)),
             compaction_space: Arc::new(Semaphore::new(config.compaction.workers)),
-            compaction_queue: Mutex::new(compaction::Queue::default()),
+            compaction_queue: Mutex::new(CompactionQueue::default()),
             gc_client: Arc::new(crate::gc::Client::default()),
             protection: Arc::new(Registry::with_ledger(resources.clone(), config.gc.clone())),
             maintenance_cpu: Arc::new(Semaphore::new(config.checkpoint.workers)),
@@ -198,9 +282,10 @@ impl WriteService {
             resources: resources.clone(),
             cpu: Arc::new(Semaphore::new(config.write.prepare_workers)),
             finalizers: Arc::new(Semaphore::new(config.write.commit_workers)),
-            failed: AtomicBool::new(false),
-            scheduler: Arc::new(indexing::Scheduler::default()),
-            health_changed: indexing::channel(),
+            health: ServiceHealth::default(),
+            index_lane,
+            checkpoint_lane,
+            maintenance_lane,
             store: store.clone(),
             wal: WalExecutor::with_resources(
                 store,
@@ -211,6 +296,7 @@ impl WriteService {
             .map_err(wal_rejected)?,
             queries: Arc::new(QueryService::new(config, &executors, queries)?),
             executors,
-        }))
+        });
+        Ok(Arc::new(Self { core }))
     }
 }

@@ -110,9 +110,9 @@ async fn fixed_capture_coalescing_fairness_stale_and_retained_view() {
     let second = a.put(batch(vec![7])).await.unwrap();
     let other = b.put(batch(vec![1])).await.unwrap();
     for _ in 0..10_000 {
-        service.scheduler.request(&a.inner);
+        service.index_lane.request(&a.inner);
     }
-    assert_eq!(service.scheduler.ready_len(), 1); // B only; A owns its running slot.
+    assert_eq!(service.index_lane.ready_len(), 1); // B only; A owns its running slot.
     a.inner.index_hooks.step();
     a.await_queryable(first.revision()).await.unwrap();
     b.await_queryable(other.revision()).await.unwrap();

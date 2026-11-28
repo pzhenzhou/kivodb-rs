@@ -1,0 +1,111 @@
+//! Pure local checkpoint and compaction proposal contracts shared across layers.
+use std::sync::Arc;
+
+use futures_util::future::BoxFuture;
+use tokio::time::Instant;
+
+use crate::checkpoint::LocalReady;
+use crate::checkpoint::build::{Directory, Failure, Input};
+use crate::checkpoint::compaction::Readers;
+use crate::checkpoint::compaction::catalog::Catalog;
+use crate::checkpoint::compaction::mapping::Mapping;
+use crate::common::config::CheckpointConfig;
+use crate::domain::error::EngineError;
+use crate::index::base::DirectorySnapshot;
+use crate::object_store::ObjectBytes;
+use crate::protection::provenance::Construction;
+use crate::resources::WorkLimit;
+use crate::storage::analytics::{FileState, file_write};
+use crate::visibility::ReadView;
+
+pub(crate) trait Backend: Send + Sync {
+    fn available(&self) -> bool {
+        true
+    }
+    fn compact(
+        &self,
+        input: Input,
+        directory: Directory,
+        config: CheckpointConfig,
+        readers: Option<Readers>,
+    ) -> BoxFuture<'_, Result<Bundle, Failure>>;
+    fn build(
+        &self,
+        input: Input,
+        directory: Directory,
+        config: CheckpointConfig,
+        deadline: Instant,
+    ) -> BoxFuture<'_, Result<Bundle, Failure>>;
+}
+
+/// Missing composition dependencies fail explicitly; there is no legacy fallback.
+pub(crate) struct UnavailableBackend;
+impl Backend for UnavailableBackend {
+    fn available(&self) -> bool {
+        false
+    }
+
+    fn compact(
+        &self,
+        input: Input,
+        directory: Directory,
+        config: CheckpointConfig,
+        _: Option<Readers>,
+    ) -> BoxFuture<'_, Result<Bundle, Failure>> {
+        self.build(input, directory, config, Instant::now())
+    }
+
+    fn build(
+        &self,
+        _: Input,
+        _: Directory,
+        _: CheckpointConfig,
+        _: Instant,
+    ) -> BoxFuture<'_, Result<Bundle, Failure>> {
+        Box::pin(async {
+            Err(Failure {
+                error: EngineError::Unsupported {
+                    operation: "analytics checkpoint dependencies",
+                },
+                debt: None,
+                cleanup_failure: None,
+                utilization: Default::default(),
+            })
+        })
+    }
+}
+
+pub(crate) trait Proposal: Send + Sync {
+    fn physical_rewrite(&self) -> bool;
+    fn view(&self) -> &Arc<ReadView>;
+    fn stats(&self) -> file_write::UploadStats;
+    fn freeze(
+        &self,
+        head: Arc<ReadView>,
+        deadline: Instant,
+    ) -> BoxFuture<'_, Result<Frozen, EngineError>>;
+}
+
+#[derive(Clone)]
+pub(crate) struct Frozen {
+    pub construction: Arc<Construction>,
+    pub upload_work: Option<Arc<WorkLimit>>,
+    pub relocation: Option<Relocation>,
+    pub snapshot: DirectorySnapshot,
+    pub catalog: Option<Result<Arc<Catalog>, EngineError>>,
+    pub bytes: ObjectBytes,
+}
+
+#[derive(Clone)]
+pub(crate) struct Relocation {
+    pub page_work: Arc<WorkLimit>,
+    pub mapping: Arc<Mapping>,
+    pub outputs: Vec<FileState>,
+    pub deleted: Vec<Vec<u64>>,
+}
+
+pub(crate) struct Bundle {
+    pub proposal: Arc<dyn Proposal>,
+    pub directory: Directory,
+    pub report: LocalReady,
+}

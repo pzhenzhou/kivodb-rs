@@ -70,11 +70,10 @@ impl WriteTable {
             .checkpoint
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let current = &state.head.as_ref().unwrap().current;
-        let start = Generation::capture(current, &publication.index.view);
+        let head = state.test_head().unwrap();
+        let start = Generation::capture(&head.current, &publication.index.view);
         let start_checks = compaction::sample(&self.inner).map_or(0, |s| s.checks);
-        assert!(state.stats.install_window.is_none());
-        state.stats.install_window = Some(InstallWindow {
+        state.install_test_window(InstallWindow {
             start: start.clone(),
             start_checks,
             end_checks: start_checks,
@@ -96,11 +95,9 @@ impl WriteTable {
             .checkpoint
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let end = Generation::capture(
-            &state.head.as_ref().unwrap().current,
-            &publication.index.view,
-        );
-        let mut window = state.stats.install_window.take().unwrap();
+        let head = state.test_head().unwrap();
+        let end = Generation::capture(&head.current, &publication.index.view);
+        let mut window = state.take_test_window().unwrap();
         window.end_checks =
             compaction::sample(&self.inner).map_or(window.start_checks, |s| s.checks);
         (window, end)

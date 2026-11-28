@@ -78,7 +78,8 @@ impl<S: DataObjects + 'static> Ready<S> {
                 return Err(corrupt("duplicate directory mutation"));
             }
             let table = self.table()?;
-            let reserved = table.reserve_checkpoint_nodes(tree.limits())?;
+            let reserved =
+                crate::write::table_core::reserve_checkpoint_nodes(&table, tree.limits())?;
             tree.work_limit = state.page_work.clone();
             tree.protection = Some(self.output.clone());
             let candidate = self

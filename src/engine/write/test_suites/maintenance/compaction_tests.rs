@@ -245,7 +245,7 @@ async fn quiet_threshold_and_flush_activity_do_not_bypass_other_gates() {
     let (_wal, _service, tables) = super::super::tests::fixture(&settings, &["quiet"]).await;
     let table = &tables[0];
     assert_eq!(
-        super::lock(&table.inner)
+        super::super::compaction::lock(&table.inner)
             .unwrap()
             .threshold(&config, Instant::now()),
         4
@@ -263,7 +263,7 @@ async fn quiet_threshold_and_flush_activity_do_not_bypass_other_gates() {
     );
     tokio::time::advance(Duration::from_secs(10)).await;
     assert_eq!(
-        super::lock(&table.inner)
+        super::super::compaction::lock(&table.inner)
             .unwrap()
             .threshold(&config, Instant::now()),
         2
@@ -291,14 +291,14 @@ async fn quiet_threshold_and_flush_activity_do_not_bypass_other_gates() {
         .candidate()
         .is_none()
     );
-    super::installed(&table.inner, None, true, None).unwrap();
+    super::super::compaction::installed(&table.inner, None, true, None).unwrap();
     assert_eq!(
-        super::lock(&table.inner)
+        super::super::compaction::lock(&table.inner)
             .unwrap()
             .threshold(&config, Instant::now()),
         4
     );
-    assert!(super::needs_check(&table.inner));
+    assert!(super::super::compaction::needs_check(&table.inner));
     table.close().await.unwrap();
 }
 

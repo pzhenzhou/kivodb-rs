@@ -2,8 +2,10 @@
 //! and background maintenance orchestration.
 //!
 //! Subsystem layout:
+//! - [`state/`]: Core table/service state, proposal contracts, checkpoint/compaction/
+//!   maintenance state machines, and three independent lane schedulers.
 //! - [`foreground/`]: Put/Update/Delete admission, backpressure, WAL commit worker,
-//!   immutable tail/Q indexing, progress tracking, and table lifecycle.
+//!   immutable tail/Q indexing, progress tracking, service composition, and table facade.
 //! - [`maintenance_coord/`]: Checkpoint build/upload/install, compaction policy &
 //!   scheduling, WAL reclaim, exact PK rewrite, GC turns, and analytics recovery.
 //! - [`readers/`]: Authenticated object/page/result/compaction readers.
@@ -12,7 +14,21 @@
 // --- Centralized cross-subsystem lock-ordering contract ---
 mod lock_order;
 
-// --- Foreground write path (admission / commit / tail & Q publication / lifecycle) ---
+// --- Shared state core & three independent lane schedulers (Layer 1) ---
+#[path = "state/checkpoint.rs"]
+mod checkpoint_state;
+#[path = "state/compaction.rs"]
+mod compaction_state;
+#[path = "state/lanes.rs"]
+mod lanes;
+#[path = "state/maintenance.rs"]
+mod maintenance_state;
+#[path = "state/proposal.rs"]
+mod proposal;
+#[path = "state/table_core.rs"]
+mod table_core;
+
+// --- Foreground write path (admission / commit / tail & Q publication / facade) ---
 #[path = "foreground/admission.rs"]
 mod admission;
 #[path = "foreground/backlog.rs"]
@@ -71,25 +87,28 @@ pub(crate) mod readers;
 #[cfg(test)]
 use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(test)]
 use std::sync::atomic::Ordering;
+#[cfg(test)]
 use std::time::{Duration, Instant};
 
 pub use backlog::BacklogSample;
-pub use checkpointing::{CheckpointSample, CheckpointTicket};
-pub use compaction::{PauseReason as CompactionPauseReason, Sample as CompactionSample};
-pub use indexing::{IndexSample, ReadView};
-pub use maintenance::{MaintenanceSample, WalRetention};
-pub use publication::PublicationTicket;
-pub(crate) use publication::RemoteBounds;
+pub(crate) use checkpoint_state::RemoteBounds;
+pub use checkpoint_state::{CheckpointSample, CheckpointTicket, PublicationTicket};
+pub use compaction_state::{PauseReason as CompactionPauseReason, Sample as CompactionSample};
+pub use indexing::ReadView;
+pub use lanes::IndexSample;
+pub use maintenance::WalRetention;
+pub use maintenance_state::MaintenanceSample;
 pub use retry::RetrySample;
 use runs::RunStore;
 pub use runs::{RawRecord, RunPin};
-use table::{Accepted, PublicationState, WriteClock, check_available, failed, wal_rejected};
-pub(crate) use table::{Table, WriteService};
-pub use table::{WriteSample, WriteTable};
+pub(crate) use service::WriteService;
+pub use table::WriteTable;
+pub use table_core::WriteSample;
+use table_core::{check_available, failed};
 #[cfg(test)]
 use tokio::sync::Notify;
-use tokio::sync::mpsc;
 
 use crate::common::schema::TableDef;
 

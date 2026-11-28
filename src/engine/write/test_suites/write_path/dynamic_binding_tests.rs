@@ -42,7 +42,7 @@ async fn direct_and_typed_dynamic_fields_across_visibility_boundaries() {
             "increment" => assert!(table.progress().unwrap().queryable().revision < token.revision),
             "tail" => {
                 table.inner.publication.lock().unwrap().index.pause = None;
-                table.inner.service.scheduler.request(&table.inner);
+                table.inner.service.index_lane.request(&table.inner);
                 table.await_queryable(token.clone()).await.unwrap();
             }
             _ => checkpoint(&table).await,

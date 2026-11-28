@@ -135,7 +135,7 @@ impl WriteTable {
         let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
         if gate.active {
             check_available(&self.inner, &gate)?;
-        } else if gate.closed || gate.dropped || self.inner.service.failed.load(Ordering::Acquire) {
+        } else if gate.closed || gate.dropped || self.inner.service.health.is_failed() {
             return Err(EngineError::Closed);
         }
         if self.inner.history_format.is_none() {
@@ -157,11 +157,7 @@ impl WriteTable {
             .checkpoint
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if state.analytics_backend.available() || !state.idle() {
-            return Err(EngineError::Conflict {
-                reason: "checkpoint dependencies already bound or active".into(),
-            });
-        }
+        state.check_backend_bindable()?;
         let reference =
             crate::storage::analytics::ReferenceBound::new(objects.checkpoint.version_bytes())
                 .map_err(input::invalid)?;
@@ -228,8 +224,11 @@ impl WriteTable {
             .operation_source
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(operations);
-        self.inner.service.exact_maintenance.register(&self.inner)?;
-        state.analytics_backend = Arc::new(crate::write::checkpoint_build::Builder {
+        self.inner
+            .service
+            .exact_maintenance
+            .register(self.identity().clone(), &self.inner)?;
+        state.install_backend(Arc::new(crate::write::checkpoint_build::Builder {
             table: Arc::downgrade(&self.inner),
             writer,
             compaction_publication_writer: compaction_writer
@@ -243,7 +242,7 @@ impl WriteTable {
                 std::path::Path::new(&self.inner.service.config.checkpoint.directory),
                 self.identity(),
             ),
-        });
+        }))?;
         Ok(())
     }
 }
@@ -257,21 +256,11 @@ impl WriteTable {
         {
             let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
             check_available(&self.inner, &gate)?;
-            let state = self
-                .inner
+            self.inner
                 .checkpoint
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if self.inner.history_format.is_none() || !state.analytics_backend.available() {
-                return Err(EngineError::Unsupported {
-                    operation: "analytics compaction writer",
-                });
-            }
-            if !state.idle() || state.pending.is_some() {
-                return Err(EngineError::Conflict {
-                    reason: "compaction dependencies active".into(),
-                });
-            }
+                .unwrap_or_else(|e| e.into_inner())
+                .check_compaction_bindable(self.inner.history_format.is_some())?;
         }
         let snapshot = self
             .read_view()?
@@ -281,14 +270,10 @@ impl WriteTable {
         super::compaction::ensure_catalog(&self.inner, snapshot.clone(), &readers).await?;
         let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
         check_available(&self.inner, &gate)?;
-        let work = super::compaction::work(&self.inner)?;
-        let mut state = work.lock().map_err(|_| super::failed())?;
-        if state.busy() {
-            return Err(EngineError::Conflict {
-                reason: "compaction dependencies active".into(),
-            });
-        }
-        state.readers = Some(readers);
+        let work = super::table_core::compaction_work(&self.inner)?;
+        work.lock()
+            .map_err(|_| super::failed())?
+            .bind_readers(readers)?;
         Ok(())
     }
 }

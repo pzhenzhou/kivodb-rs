@@ -23,9 +23,11 @@ use crate::storage::analytics::{
     Coverage, DataFileRef, DirectoryKind, FileState, ObjectKind, ObjectRef, PageRef, SelectionMode,
     SelectionRoot, SubtreeSummary, read, row_selection, selection_span,
 };
+use crate::visibility::ReadView;
 use crate::wal::{RecordBody, SchemaDefinition};
-use crate::write;
-use crate::write::{ReadView, WriteTable};
+use crate::write::table_core::{
+    check_compaction_enabled, compaction_lock, prepare_compaction_catalog,
+};
 
 impl<S: DataObjects + 'static> Ready<S> {
     pub(super) async fn freeze_inner(
@@ -49,7 +51,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         let commit_lease = self.commit_lease.clone();
         let commit = if let Some(mapping) = &self.mapping {
             let table = self.table.upgrade().ok_or(EngineError::Closed)?;
-            let policy = write::compaction::lock(&table)?;
+            let policy = compaction_lock(&table)?;
             let (candidate, catalog) = policy.commit_inputs()?;
             let outputs = state
                 .data
@@ -77,7 +79,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                     &catalog,
                     outputs,
                     self.deletions.as_ref(),
-                    &self.table()?.compaction_config(),
+                    &self.table()?.service.config.compaction,
                     deadline,
                     Retained::from_arc(commit_lease.clone().expect("commit lease")),
                     state.page_work.clone().expect("compaction page allowance"),
@@ -119,10 +121,8 @@ impl<S: DataObjects + 'static> Ready<S> {
             )
             .await?;
         if !self.removed.is_empty() {
-            let table = WriteTable {
-                inner: self.table.upgrade().ok_or(EngineError::Closed)?,
-            };
-            table.check_compaction_enabled()?;
+            let table = self.table.upgrade().ok_or(EngineError::Closed)?;
+            check_compaction_enabled(&table)?;
             let evidence = self
                 .evidence
                 .as_ref()
@@ -689,19 +689,13 @@ impl<S: DataObjects + 'static> Ready<S> {
                 && state.data.files.len() == mapping.inputs.len()
                 && !survives
             {
-                let policy = write::compaction::lock(
-                    self.table.upgrade().ok_or(EngineError::Closed)?.as_ref(),
-                )?;
+                let policy =
+                    compaction_lock(self.table.upgrade().ok_or(EngineError::Closed)?.as_ref())?;
                 return Err(policy.no_benefit_error()?);
             }
         }
         let catalog = self.table.upgrade().and_then(|table| {
-            write::compaction::prepare_catalog(
-                &table,
-                previous.generation,
-                generation,
-                &file_changes,
-            )
+            prepare_compaction_catalog(&table, previous.generation, generation, &file_changes)
         });
         let files = Some(
             self.file_metadata(state, &previous, zonemap_entries, &file_changes)
@@ -841,14 +835,12 @@ impl Drop for UncoveredFixture {
 }
 
 #[cfg(test)]
-impl WriteTable {
-    /// Keep this test history's newly written files uncovered until the guard drops.
-    pub(in crate::write) fn uncovered_fixture(&self) -> UncoveredFixture {
-        let identity = self.identity();
-        let key = (identity.table_id.clone(), identity.history_epoch.clone());
-        assert!(UNCOVERED_FIXTURES.lock().unwrap().insert(key.clone()));
-        UncoveredFixture(key)
-    }
+pub(in crate::write) fn register_uncovered_fixture(
+    identity: &crate::common::identity::LogIdentity,
+) -> UncoveredFixture {
+    let key = (identity.table_id.clone(), identity.history_epoch.clone());
+    assert!(UNCOVERED_FIXTURES.lock().unwrap().insert(key.clone()));
+    UncoveredFixture(key)
 }
 
 #[cfg(test)]

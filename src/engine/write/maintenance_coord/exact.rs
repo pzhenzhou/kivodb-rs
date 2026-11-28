@@ -1,8 +1,7 @@
-//! Coalesced cross-history requests reuse the checkpoint maintenance owner.
-use std::collections::{HashMap, HashSet};
+//! Local exact-PK directory installation, recovery, and close cleanup.
 use std::mem;
 use std::path::Path;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
@@ -10,98 +9,16 @@ use tokio::sync::Semaphore;
 use tokio::task;
 use tokio::time::Instant;
 
-use super::publication::RemoteBounds;
-use super::{ReadView, Table, WriteService, WriteTable};
+use super::checkpoint_state::RemoteBounds;
+use super::table_core::{Table, failed};
 use crate::checkpoint;
 use crate::common::config::ArtifactCaps;
-use crate::common::identity::LogIdentity;
 use crate::directory::bbtree::{BbtreeDirectory, local, persist, recover};
 use crate::domain::error::EngineError;
 use crate::object_store::{self, ObjectBytes, ReadTarget, control};
 use crate::resources::{Claim, Lease};
 use crate::storage::analytics::{ObjectRef, references};
-
-#[derive(Default)]
-struct State {
-    tables: HashMap<LogIdentity, Weak<Table>>,
-    requested: HashSet<LogIdentity>,
-}
-#[derive(Default)]
-pub(super) struct Coordinator(Mutex<State>);
-impl Coordinator {
-    pub fn register(&self, table: &Arc<Table>) -> Result<(), EngineError> {
-        let mut state = self.0.lock().map_err(|_| super::failed())?;
-        state.tables.retain(|_, table| table.strong_count() != 0);
-        state
-            .tables
-            .insert(table.definition.identity().clone(), Arc::downgrade(table));
-        Ok(())
-    }
-
-    pub fn requested(&self, identity: &LogIdentity) -> Result<bool, EngineError> {
-        Ok(self
-            .0
-            .lock()
-            .map_err(|_| super::failed())?
-            .requested
-            .contains(identity))
-    }
-
-    pub fn request(&self, identity: &LogIdentity) -> Result<(), EngineError> {
-        let table = {
-            let mut state = self.0.lock().map_err(|_| super::failed())?;
-            let table = state
-                .tables
-                .get(identity)
-                .and_then(Weak::upgrade)
-                .ok_or(EngineError::Closed)?;
-            state.requested.insert(identity.clone());
-            table
-        };
-        WriteTable { inner: table }.request_maintenance()?;
-        Ok(())
-    }
-
-    pub fn installed(&self, view: &ReadView) -> Result<(), EngineError> {
-        let rewritten = view
-            .directories()
-            .and_then(|snapshot| snapshot.exact.as_ref())
-            .is_some_and(|directory| {
-                crate::directory::checkpoint::fully_rewritten(directory.as_ref())
-            });
-        if rewritten {
-            self.0
-                .lock()
-                .map_err(|_| super::failed())?
-                .requested
-                .remove(view.identity());
-        }
-        Ok(())
-    }
-}
-impl WriteTable {
-    pub(crate) fn index_metadata_requested(&self, view: &ReadView) -> Result<bool, EngineError> {
-        if self.exact_rewrite_requested()? {
-            return Ok(true);
-        }
-        view.directories()
-            .and_then(|snapshot| snapshot.files.as_ref())
-            .map_or(Ok(false), |files| {
-                files.has_uncovered_files().map_err(checkpoint::corrupt)
-            })
-    }
-
-    pub(crate) fn exact_rewrite_requested(&self) -> Result<bool, EngineError> {
-        self.inner
-            .service
-            .exact_maintenance
-            .requested(self.identity())
-    }
-
-    pub(crate) fn request_exact_rewrite(&self, identity: &LogIdentity) -> Result<(), EngineError> {
-        self.inner.service.exact_maintenance.request(identity)
-    }
-}
+use crate::visibility::ReadView;
 
 /// Durable local bookkeeping runs outside the publication lock.
 pub(super) async fn install_local(table: &Arc<Table>, view: &ReadView) -> Result<(), EngineError> {
@@ -251,7 +168,7 @@ pub(super) async fn close(table: &Arc<Table>) -> Result<(), EngineError> {
     let view = table
         .publication
         .lock()
-        .map_err(|_| super::failed())?
+        .map_err(|_| failed())?
         .index
         .view
         .clone();
@@ -262,7 +179,7 @@ pub(super) async fn close(table: &Arc<Table>) -> Result<(), EngineError> {
         replacement.directories = Some(Arc::new(snapshot));
     }
     let old = {
-        let mut publication = table.publication.lock().map_err(|_| super::failed())?;
+        let mut publication = table.publication.lock().map_err(|_| failed())?;
         mem::replace(&mut publication.index.view, Arc::new(replacement))
     };
     task::spawn_blocking(move || {
@@ -271,25 +188,6 @@ pub(super) async fn close(table: &Arc<Table>) -> Result<(), EngineError> {
     })
     .await
     .map_err(checkpoint::worker_error)
-}
-
-impl WriteService {
-    pub(crate) async fn retire_exact(&self, identity: &LogIdentity) -> Result<(), EngineError> {
-        let directory = local::directory(Path::new(&self.config.checkpoint.directory), identity);
-        let resources = self.exact_resources.clone();
-        let permit = self
-            .exact_work
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| EngineError::Closed)?;
-        task::spawn_blocking(move || {
-            let _permit = permit;
-            resources.retire_directory(&directory)
-        })
-        .await
-        .map_err(checkpoint::worker_error)?
-    }
 }
 
 #[cfg(test)]

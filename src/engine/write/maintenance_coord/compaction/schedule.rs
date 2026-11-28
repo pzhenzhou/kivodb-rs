@@ -1,53 +1,30 @@
 //! Shared candidate queue and bounded dispatch.
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time;
 
-use super::super::WriteService;
-use super::super::checkpointing::CheckpointTicket;
-use super::work::{BeginCheck, complete_check, turn};
-use super::{prepare, work};
+use super::super::checkpoint_state::CheckpointTicket;
+use super::super::compaction_state::{BeginCheck, Queued};
+use super::super::table_core::{
+    ServiceCore, Table, check_available, check_compaction_enabled, compaction_work, failed,
+    mark_service_failed,
+};
+use super::prepare_selection;
+use super::work::{complete_check, turn};
 use crate::checkpoint;
 use crate::common::identity::RevisionToken;
 use crate::domain::error::EngineError;
 use crate::index::IndexSnapshot;
-use crate::write::{Table, WriteTable};
 
-#[derive(Default)]
-pub(in crate::write) struct Queue {
-    pub(super) ready: Vec<Queued>,
-    pub(super) running: bool,
-}
-impl Queue {
-    pub(super) fn take_highest(&mut self) -> Option<Queued> {
-        let index = self
-            .ready
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.score.total_cmp(&b.score))
-            .map(|(index, _)| index)?;
-        Some(self.ready.remove(index))
-    }
-}
-pub(super) struct Queued {
-    pub(super) table: Arc<Table>,
-    pub(super) input: checkpoint::build::Input,
-    pub(super) score: f64,
-}
-pub(in crate::write) fn request(writer: &WriteTable) -> Result<CheckpointTicket, EngineError> {
-    if writer.check_compaction_enabled().is_err() {
+pub(in crate::write) fn request(table: &Arc<Table>) -> Result<CheckpointTicket, EngineError> {
+    if check_compaction_enabled(table).is_err() {
         return Err(EngineError::Unsupported {
             operation: "compaction disabled",
         });
     }
-    let table = &writer.inner;
-    let gate = table.gate.lock().map_err(|_| super::super::failed())?;
-    super::super::check_available(table, &gate)?;
+    let gate = table.gate.lock().map_err(|_| failed())?;
+    check_available(table, &gate)?;
     let input = {
-        let publication = table
-            .publication
-            .lock()
-            .map_err(|_| super::super::failed())?;
+        let publication = table.publication.lock().map_err(|_| failed())?;
         let mut view = (*publication.index.view).clone();
         if view.history_format().is_none() || view.checkpoint() == 0 {
             return Err(EngineError::Unsupported {
@@ -65,10 +42,10 @@ pub(in crate::write) fn request(writer: &WriteTable) -> Result<CheckpointTicket,
             view: Arc::new(view),
         }
     };
-    let work = work(table)?;
+    let work = compaction_work(table)?;
     let ticket = match work
         .lock()
-        .map_err(|_| super::super::failed())?
+        .map_err(|_| failed())?
         .begin_check(RevisionToken {
             identity: input.view.identity().clone(),
             revision: input.view.checkpoint(),
@@ -76,38 +53,31 @@ pub(in crate::write) fn request(writer: &WriteTable) -> Result<CheckpointTicket,
         BeginCheck::Existing(ticket) => return Ok(ticket),
         BeginCheck::Started(ticket) => ticket,
     };
-    {
-        let mut maintenance = table
-            .maintenance
-            .lock()
-            .map_err(|_| super::super::failed())?;
-        maintenance.last_compaction = time::Instant::now();
-        maintenance.selection_turn = crate::write::maintenance::SelectionTurn::Checkpoint;
-    }
-    let table = table.clone();
     table
+        .maintenance
+        .lock()
+        .map_err(|_| failed())?
+        .record_compaction_queued();
+    let owner = table.clone();
+    owner
         .service
         .executors
         .maintenance
         .clone()
         .spawn(async move {
-            let owner = table.clone();
-            if let Err(error) = tokio::spawn(check_and_queue(owner, input)).await {
-                table.service.mark_failed();
-                complete_check(&table, Err(checkpoint::worker_error(error)));
+            let child = owner.clone();
+            if let Err(error) = tokio::spawn(check_and_queue(child, input)).await {
+                mark_service_failed(&owner.service);
+                complete_check(&owner, Err(checkpoint::worker_error(error)));
             }
         });
     Ok(ticket)
 }
 
-pub(in crate::write) async fn check_and_queue(table: Arc<Table>, input: checkpoint::build::Input) {
-    let readers = match work(&table).and_then(|work| {
-        Ok(work
-            .lock()
-            .map_err(|_| super::super::failed())?
-            .readers
-            .clone())
-    }) {
+async fn check_and_queue(table: Arc<Table>, input: checkpoint::build::Input) {
+    let readers = match compaction_work(&table)
+        .and_then(|work| Ok(work.lock().map_err(|_| failed())?.readers_for_check()))
+    {
         Ok(readers) => readers,
         Err(error) => {
             complete_check(&table, Err(error));
@@ -115,7 +85,9 @@ pub(in crate::write) async fn check_and_queue(table: Arc<Table>, input: checkpoi
         }
     };
     let selected = match (input.view.directories(), readers) {
-        (Some(snapshot), Some(readers)) => prepare(&table, snapshot.clone(), &readers).await,
+        (Some(snapshot), Some(readers)) => {
+            prepare_selection(&table, snapshot.clone(), &readers).await
+        }
         _ => Err(EngineError::Unsupported {
             operation: "analytics compaction readers",
         }),
@@ -159,11 +131,11 @@ pub(in crate::write) async fn check_and_queue(table: Arc<Table>, input: checkpoi
     }
 }
 
-async fn dispatch(service: Arc<WriteService>) {
+async fn dispatch(service: Arc<ServiceCore>) {
     loop {
         {
             let Ok(mut queue) = service.compaction_queue.lock() else {
-                service.mark_failed();
+                mark_service_failed(&service);
                 return;
             };
             if queue.ready.is_empty() {
@@ -172,12 +144,12 @@ async fn dispatch(service: Arc<WriteService>) {
             }
         }
         let Ok(permit) = service.compaction_space.clone().acquire_owned().await else {
-            service.mark_failed();
+            mark_service_failed(&service);
             return;
         };
         let job = {
             let Ok(mut queue) = service.compaction_queue.lock() else {
-                service.mark_failed();
+                mark_service_failed(&service);
                 return;
             };
             queue.take_highest()
@@ -186,22 +158,17 @@ async fn dispatch(service: Arc<WriteService>) {
             continue;
         };
         if job.table.index_stopped.load(Ordering::Acquire)
-            || (WriteTable {
-                inner: job.table.clone(),
-            })
-            .check_compaction_enabled()
-            .is_err()
+            || check_compaction_enabled(&job.table).is_err()
         {
             complete_check(&job.table, Err(EngineError::Closed));
             continue;
         }
         {
-            let Ok(work) = work(&job.table) else {
+            let Ok(work) = compaction_work(&job.table) else {
                 continue;
             };
             let Ok(mut state) = work.lock() else {
-                job.table.service.mark_failed();
-
+                mark_service_failed(&job.table.service);
                 continue;
             };
             state.queued();
@@ -211,17 +178,10 @@ async fn dispatch(service: Arc<WriteService>) {
             if let Err(error) =
                 tokio::spawn(async move { turn(&worker, job.input, permit).await }).await
             {
-                job.table.service.mark_failed();
+                mark_service_failed(&job.table.service);
                 complete_check(&job.table, Err(checkpoint::worker_error(error)));
             }
         });
-    }
-}
-
-#[cfg(test)]
-impl Queue {
-    pub(in crate::write) fn ready_count(&self) -> usize {
-        self.ready.len()
     }
 }
 
@@ -229,7 +189,7 @@ impl Queue {
 pub(in crate::write) fn stop_queued(table: &Arc<Table>) {
     let removed = {
         let Ok(mut queue) = table.service.compaction_queue.lock() else {
-            table.service.mark_failed();
+            mark_service_failed(&table.service);
             return;
         };
         queue

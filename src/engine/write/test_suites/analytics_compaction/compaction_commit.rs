@@ -294,7 +294,14 @@ async fn analytics_compaction_commit_limits_stop_before_cas() {
             table.read_view().unwrap().directories().unwrap().generation,
             snapshot.generation
         );
-        assert!(!table.inner.checkpoint.lock().unwrap().cas_may_have_started);
+        assert!(
+            !table
+                .inner
+                .checkpoint
+                .lock()
+                .unwrap()
+                .cas_may_have_started()
+        );
         let put = table.put(batch(vec![100])).await.unwrap();
         table.await_queryable(put.revision()).await.unwrap();
         let flush = table.request_checkpoint().unwrap();

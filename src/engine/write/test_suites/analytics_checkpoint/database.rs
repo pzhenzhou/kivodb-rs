@@ -105,8 +105,8 @@ impl<S: MetadataObjects + DataObjects + 'static> Database<S> {
             .checkpoint
             .lock()
             .unwrap()
-            .analytics_backend
-            .available();
+            .compaction_backend()
+            .is_ok();
         if !available {
             let clients = self.database.object_clients();
             let reader = |objects: Arc<S>| {

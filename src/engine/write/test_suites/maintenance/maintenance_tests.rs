@@ -123,7 +123,11 @@ async fn consumer_floor_reclaim_retry_and_retained_views_have_separate_ownership
     checkpoint(t).await;
     assert_eq!(t.maintenance_sample().reclaimed_through, 0);
     let publications = memory.attempts.lock().unwrap().len();
-    t.inner.maintenance.lock().unwrap().fail_reclaims = 1;
+    t.inner
+        .maintenance
+        .lock()
+        .unwrap()
+        .inject_reclaim_failures(1);
     consumer.advance(put.revision()).unwrap();
     until(|| t.maintenance_sample().failure.is_some()).await;
     assert_eq!(t.maintenance_sample().reclaim_pending, Some(1));

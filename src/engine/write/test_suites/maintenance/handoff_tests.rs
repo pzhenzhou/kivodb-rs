@@ -36,8 +36,7 @@ pub(super) async fn check_rows(mut cursor: QueryCursor, ids: &[i64]) {
 }
 
 fn check_installed(table: &crate::write::WriteTable, expected: Option<&String>) {
-    let state = table.inner.checkpoint.lock().unwrap();
-    let head = state.head.as_ref().unwrap();
+    let head = table.inner.checkpoint.lock().unwrap().test_head().unwrap();
     assert_eq!(&head.current.publication, expected.unwrap());
 }
 

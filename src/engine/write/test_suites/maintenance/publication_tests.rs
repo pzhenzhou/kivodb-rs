@@ -339,7 +339,7 @@ async fn unknown_keeps_original_and_accepted_results_then_installs_survivors() {
     memory.mode.store(1, Ordering::Release);
     let publication = t.publish_checkpoint().unwrap();
     let result = publication.wait().await;
-    assert!(t.inner.checkpoint.lock().unwrap().pending.is_some());
+    assert!(t.inner.checkpoint.lock().unwrap().test_has_pending());
     assert!(
         matches!(result, Err(EngineError::PublicationUnknown { .. })),
         "{result:?}"
@@ -818,7 +818,7 @@ async fn unclassified_cas_failure_retains_authority_obligation_without_auto_retr
             ..
         }))
     ));
-    assert!(t.inner.checkpoint.lock().unwrap().pending.is_some());
+    assert!(t.inner.checkpoint.lock().unwrap().test_has_pending());
     assert_eq!(
         t.maintenance_sample().checkpoint_retry.class,
         Some(crate::api::RetryClass::Terminal)
@@ -845,7 +845,13 @@ async fn deadline_before_first_cas_does_not_create_unknown_publication() {
     t.inner.publication_hooks.arm(CheckpointPhase::Publish);
     let ticket = t.publish_checkpoint().unwrap();
     until(|| t.inner.publication_hooks.entered.load(Ordering::Acquire)).await;
-    let deadline = t.inner.checkpoint.lock().unwrap().round_deadline.unwrap();
+    let deadline = t
+        .inner
+        .checkpoint
+        .lock()
+        .unwrap()
+        .require_round_deadline()
+        .unwrap();
     tokio::time::sleep_until(deadline).await;
     t.inner.publication_hooks.release.notify_one();
     assert!(matches!(
@@ -853,7 +859,7 @@ async fn deadline_before_first_cas_does_not_create_unknown_publication() {
         Err(EngineError::MaintenanceDeadline { .. })
     ));
     assert!(memory.attempts.lock().unwrap().is_empty());
-    assert!(t.inner.checkpoint.lock().unwrap().pending.is_none());
+    assert!(!t.inner.checkpoint.lock().unwrap().test_has_pending());
     assert!(t.inner.publication.lock().unwrap().index.pause.is_none());
     assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
     close(&service, &tables).await;

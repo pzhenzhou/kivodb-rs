@@ -4,13 +4,15 @@ use std::{iter, mem};
 
 use tokio::task;
 
-use super::{PublicationState, WriteSample, WriteTable, failed};
+use super::lanes::IndexState;
+use super::table::WriteTable;
+use super::table_core::{PublicationState, WriteSample, execute_query, failed, stop_table_queries};
 use crate::api::{CloseReport, Reader, ServiceLifecycle, TableHandle};
 use crate::common::identity::LogIdentity;
 use crate::domain::error::EngineError;
 use crate::query::{QueryCursor, QueryRequest};
 use crate::write::runs::RunStore;
-use crate::write::{checkpointing, compaction, indexing, input, maintenance};
+use crate::write::{checkpointing, compaction, input};
 
 impl Reader for WriteTable {
     type Output = QueryCursor;
@@ -19,16 +21,15 @@ impl Reader for WriteTable {
         let drop_started = self.inner.drop_started.subscribe();
         self.available()?;
         let table = self.clone();
-        self.inner
-            .service
-            .execute_query(
-                self.inner.definition.clone(),
-                self.inner.query_metrics.clone(),
-                request,
-                drop_started,
-                move |visibility| table.capture(visibility),
-            )
-            .await
+        execute_query(
+            &self.inner.service,
+            self.inner.definition.clone(),
+            self.inner.query_metrics.clone(),
+            request,
+            drop_started,
+            move |visibility| table.capture(visibility),
+        )
+        .await
     }
 }
 impl TableHandle for WriteTable {
@@ -39,7 +40,7 @@ impl TableHandle for WriteTable {
 impl ServiceLifecycle for WriteTable {
     async fn close(&self) -> Result<CloseReport, EngineError> {
         self.seal();
-        self.inner.service.scheduler.stop_checkpoint(&self.inner);
+        self.inner.service.checkpoint_lane.stop(&self.inner);
         compaction::stop_queued(&self.inner);
         if !self.inner.closing.swap(true, Ordering::AcqRel) {
             let table = self.inner.clone();
@@ -123,15 +124,16 @@ impl ServiceLifecycle for WriteTable {
                 if let Err(error) = crate::write::exact::close(&table).await {
                     file_failures.push(error);
                 }
-                let checkpoint_failure = {
-                    let state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-                    state.publication_failure().or_else(|| {
-                        state
-                            .failure()
-                            .filter(|error| error.retry_class() != crate::api::RetryClass::Capacity)
-                    })
-                };
-                let maintenance_failure = maintenance::close_failure(&table);
+                let checkpoint_failure = table
+                    .checkpoint
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .close_failure();
+                let maintenance_failure = table
+                    .maintenance
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .close_failure();
                 let index_failure = table
                     .publication
                     .lock()
@@ -140,7 +142,7 @@ impl ServiceLifecycle for WriteTable {
                     .failure
                     .clone();
                 let report = CloseReport {
-                    failures: if table.service.failed.load(Ordering::Acquire) {
+                    failures: if table.service.health.is_failed() {
                         iter::once(failed())
                             .chain(index_failure)
                             .chain(checkpoint_failure)
@@ -187,7 +189,8 @@ impl WriteTable {
         {
             return Err(input::invalid("another DROP owns barrier"));
         }
-        self.inner.service.stop_table_queries(
+        stop_table_queries(
+            &self.inner.service,
             self.identity(),
             &EngineError::DropPending {
                 operation: operation.clone(),
@@ -215,7 +218,13 @@ impl WriteTable {
     }
 
     pub(crate) fn retirement_ready(&self) -> bool {
-        self.inner.readers.load(Ordering::Acquire) == 0 && maintenance::consumers_empty(&self.inner)
+        self.inner.readers.load(Ordering::Acquire) == 0
+            && self
+                .inner
+                .maintenance
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .consumers_empty()
     }
 
     pub(crate) async fn detach_retired(&self) {
@@ -235,7 +244,7 @@ impl WriteTable {
                 PublicationState {
                     runs,
                     last_write: WriteSample::default(),
-                    index: indexing::State::new(self.inner.definition.clone(), pin, history_format),
+                    index: IndexState::new(self.inner.definition.clone(), pin, history_format),
                 },
             )
         };

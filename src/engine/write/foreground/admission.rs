@@ -6,7 +6,8 @@ use std::time::Instant;
 
 use tokio::sync::watch;
 
-use super::{Accepted, WriteTable, check_available, failed};
+use super::table::WriteTable;
+use super::table_core::{Accepted, Work, check_available, failed};
 use crate::api::{CommitResult, Put, PutTicket, Writer};
 use crate::common::config;
 use crate::common::schema::ValueMode;
@@ -265,12 +266,7 @@ impl WriteTable {
                 let executor = accepted.table.service.executors.write.clone();
                 executor.spawn(async move {
                     if sender
-                        .send(worker::Work::Mutation(
-                            accepted.clone(),
-                            kind,
-                            records,
-                            columns,
-                        ))
+                        .send(Work::Mutation(accepted.clone(), kind, records, columns))
                         .await
                         .is_err()
                     {

@@ -6,11 +6,13 @@ use std::sync::{Arc, Mutex};
 
 use tokio::task;
 
-use super::super::checkpointing::Step;
+use super::super::checkpoint_state::remote_error;
 use super::super::indexing;
+use super::super::proposal::{Proposal, Relocation};
+use super::super::table_core::{Table, failed};
 use super::current::resolve;
-use super::install::{hook, remote_error, unpause};
-use super::{OrphanDiagnostic, Pending, Remote, cpu, error, phase, upload};
+use super::install::{hook, unpause};
+use super::{Pending, Remote, cpu, error, upload};
 use crate::api::CheckpointPhase;
 use crate::authority::{Current, Head};
 use crate::common::config::CURRENT_POINTER_BYTES;
@@ -22,7 +24,7 @@ use crate::index::IndexSnapshot;
 use crate::object_store::{ObjectIdentity, ObjectKey, control};
 use crate::resources::{Claim, Lease, Loan, Retained};
 use crate::storage::analytics::{ObjectKind, ObjectRef};
-use crate::write::{ReadView, Table};
+use crate::visibility::ReadView;
 use crate::{checkpoint, common};
 
 pub(super) async fn start_analytics(
@@ -30,7 +32,7 @@ pub(super) async fn start_analytics(
     remote: &Remote,
     head: Head,
     id: String,
-    proposal: Arc<dyn crate::write::checkpoint_build::Proposal>,
+    proposal: Arc<dyn Proposal>,
 ) -> Result<RevisionToken, EngineError> {
     let capture = proposal.view();
     if (!proposal.physical_rewrite()
@@ -67,14 +69,13 @@ pub(super) async fn start_analytics(
         .checkpoint
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .round_deadline
-        .ok_or_else(super::super::failed)?;
+        .require_round_deadline()?;
     hook(table, CheckpointPhase::Upload).await;
     let permit = cpu(table).await?;
     let head_view = table
         .publication
         .lock()
-        .map_err(|_| super::super::failed())?
+        .map_err(|_| failed())?
         .index
         .view
         .clone();
@@ -91,20 +92,11 @@ pub(super) async fn start_analytics(
     .await
     .map_err(error)?;
     let stats = proposal.stats();
-    {
-        let mut state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        state.stats.local_read_bytes += stats.read_bytes;
-        state.stats.upload_attempt_bytes += stats.attempt_bytes;
-        state.upload_diagnostic = Some(OrphanDiagnostic {
-            identity: head.current.history.clone(),
-            publication_id: id.clone(),
-            prefix: format!("rust-analytics-1/checkpoint/{id}"),
-            attempted_objects: stats.objects,
-            possible_bytes: stats.bytes,
-            last_key: stats.last_key.clone(),
-            outcome_unknown: false,
-        });
-    }
+    table
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_freeze_stats(&stats, &head.current.history, &id);
     let mut frozen = result.map_err(|failure| match failure {
         EngineError::Object(source) => EngineError::RemotePublication {
             identity: Arc::new(head.current.history.clone()),
@@ -116,20 +108,11 @@ pub(super) async fn start_analytics(
         },
         e => e,
     })?;
-    {
-        let state = table
-            .checkpoint
-            .lock()
-            .map_err(|_| checkpoint::corrupt("publication state poisoned"))?;
-        if state.phase() != CheckpointPhase::Upload
-            || !state.bundle().is_some_and(|bundle| {
-                Arc::ptr_eq(&bundle.proposal, &proposal)
-                    && bundle.report.publication.as_deref() == Some(&id)
-            })
-        {
-            return Err(checkpoint::corrupt("freeze lost publication ownership"));
-        }
-    }
+    table
+        .checkpoint
+        .lock()
+        .map_err(|_| checkpoint::corrupt("publication state poisoned"))?
+        .verify_freeze_owner(&proposal, &id)?;
     if frozen.snapshot.generation != head.current.generation + 1
         || frozen.snapshot.identity != head.current.history
         || frozen.snapshot.checkpoint
@@ -142,7 +125,6 @@ pub(super) async fn start_analytics(
         return Err(checkpoint::corrupt("analytics frozen capture"));
     }
     frozen.snapshot.validate_pk_coverage()?;
-    let bounds = remote.bounds.single_attempt();
     let mut remaining = config.retry_attempts;
     let key =
         ObjectKey::new(format!("rust-analytics-1/checkpoint/{id}/manifest.json")).map_err(error)?;
@@ -151,7 +133,6 @@ pub(super) async fn start_analytics(
         remote,
         key,
         frozen.bytes,
-        &bounds,
         deadline,
         &mut remaining,
         RemotePhase::RemoteManifest,
@@ -222,8 +203,7 @@ pub(super) async fn start_analytics(
         .checkpoint
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .paused_at = Some(std::time::Instant::now());
-    phase(table, Step::PrepareInstall);
+        .mark_paused();
     hook(table, CheckpointPhase::PrepareInstall).await;
     let prepared = match prepare_analytics(
         table,
@@ -279,8 +259,7 @@ pub(super) async fn start_analytics(
         .checkpoint
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .pending = Some(pending.clone());
-    phase(table, Step::Publish);
+        .set_pending_and_publish(pending.clone());
     hook(table, CheckpointPhase::Publish).await;
     #[cfg(test)]
     super::super::recovery_crashpoint("before_cas");
@@ -296,7 +275,7 @@ pub(super) async fn prepare_analytics(
     handoff: Lease,
     workspace: Arc<Loan>,
     deadline: tokio::time::Instant,
-    relocation: Option<crate::write::checkpoint_build::Relocation>,
+    relocation: Option<Relocation>,
 ) -> Result<Arc<ReadView>, EngineError> {
     let mut idle = table.index_idle.subscribe();
     while !*idle.borrow_and_update() {

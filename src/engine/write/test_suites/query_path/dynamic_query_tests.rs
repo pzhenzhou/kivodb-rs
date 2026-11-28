@@ -239,7 +239,7 @@ async fn t19_states_match_on_base_tail_and_increment() {
         );
         if source == "increment" {
             table.inner.publication.lock().unwrap().index.pause = None;
-            table.inner.service.scheduler.request(&table.inner);
+            table.inner.service.index_lane.request(&table.inner);
             table.await_queryable(token).await.unwrap();
         }
         db.close().await.unwrap();

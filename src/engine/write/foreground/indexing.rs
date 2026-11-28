@@ -1,157 +1,12 @@
-//! Coalesced maintenance turns and atomic queryable-prefix publication.
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+//! Atomic queryable-prefix publication and base PK resolution.
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use tokio::sync::watch;
-
-use super::{RunPin, Table};
-use crate::common::schema::TableDef;
+use super::table_core::Table;
 use crate::domain::error::EngineError;
-use crate::index::IndexSnapshot;
 use crate::resources::Retained;
 pub use crate::visibility::ReadView;
-#[derive(Clone, Debug, Default)]
-pub struct IndexSample {
-    pub failure_epoch: u64,
-    pub failed_interval: Option<(u64, u64)>,
-    pub failure_phase: Option<&'static str>,
-    pub retry: super::RetrySample,
-    pub notifications: u64,
-    pub publications: u64,
-    pub stale_builds: u64,
-    pub revisions: u64,
-    pub mutations: u64,
-    pub input_bytes: u64,
-    pub cpu: Duration,
-    pub dispatch: Duration,
-    pub publication: Duration,
-    pub max_microbatch: usize,
-    pub last_microbatch: usize,
-    pub soft_overruns: u64,
-    pub backlog_bytes: u64,
-    pub oldest_unindexed_age: Duration,
-}
-pub(super) struct State {
-    pub queryable_raw_bytes: u64,
-    pub checkpoint_raw_bytes: u64,
-    pub view: Arc<ReadView>,
-    pub pause: Option<String>,
-    pub failure: Option<EngineError>,
-    pub retry: super::retry::Retry,
-    pub sample: IndexSample,
-}
-impl State {
-    pub fn new(
-        schema: Arc<TableDef>,
-        tail: RunPin,
-        history_format: Option<Arc<crate::storage::analytics::HistoryFormat>>,
-    ) -> Self {
-        let roots = Arc::new(IndexSnapshot::empty(&schema));
-        Self {
-            queryable_raw_bytes: 0,
-            checkpoint_raw_bytes: 0,
-            view: Arc::new(ReadView {
-                protection: None,
-                reader: None,
-                directories: history_format.as_ref().map(|format| {
-                    Arc::new(crate::directory::DirectorySnapshot {
-                        identity: schema.identity().clone(),
-                        manifest: None,
-                        generation: 0,
-                        checkpoint: 0,
-                        exact: None,
-                        files: None,
-                        operations: None,
-                        revisions: None,
-                        format: format.clone(),
-                        lease: None,
-                    })
-                }),
-                history_format,
-                schema,
-                base: None,
-                epoch: 0,
-                queryable: 0,
-                roots,
-                tail,
-            }),
-            pause: None,
-            failure: None,
-            retry: super::retry::Retry::default(),
-            sample: IndexSample::default(),
-        }
-    }
-}
-#[derive(Default)]
-struct Queue {
-    ready: VecDeque<Arc<Table>>,
-    workers: usize,
-}
-#[derive(Default)]
-pub(super) struct Scheduler {
-    pub(super) maintenance: Mutex<super::maintenance::Queue>,
-    pub(super) checkpoints: Mutex<super::checkpointing::Queue>,
-    queue: Mutex<Queue>,
-}
-impl Scheduler {
-    #[cfg(test)]
-    pub fn ready_len(&self) -> usize {
-        self.queue.lock().unwrap().ready.len()
-    }
-
-    /// At most one slot per live history, including a running turn. The lifecycle
-    /// holds a max_open_logs permit for each such history until its Close joins.
-    pub fn request(self: &Arc<Self>, table: &Arc<Table>) {
-        table.index_notifications.fetch_add(1, Ordering::Relaxed);
-        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if table.index_stopped.load(Ordering::Acquire)
-            || table.index_scheduled.swap(true, Ordering::AcqRel)
-        {
-            return;
-        }
-        table.index_idle.send_replace(false);
-        queue.ready.push_back(table.clone());
-        if queue.workers < table.service.config.write.index_workers {
-            queue.workers += 1;
-            let owner = self.clone();
-            table.service.executors.index.spawn(async move {
-                owner.run().await;
-            });
-        }
-    }
-
-    async fn run(self: Arc<Self>) {
-        loop {
-            let table = {
-                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-                match q.ready.pop_front() {
-                    Some(t) => t,
-                    None => {
-                        q.workers -= 1;
-                        return;
-                    }
-                }
-            };
-            turn(&table).await;
-            // Queue -> publication is the only scheduler lock order. I producers
-            // notify after dropping publication. This closes the empty-queue race.
-            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-            if !table.index_stopped.load(Ordering::Acquire)
-                && p.index.failure.is_none()
-                && p.index.pause.is_none()
-                && p.index.view.queryable < p.runs.ingested_revision()
-            {
-                queue.ready.push_back(table.clone());
-            } else {
-                table.index_scheduled.store(false, Ordering::Release);
-                table.index_idle.send_replace(true);
-            }
-        }
-    }
-}
 
 pub(super) async fn turn(table: &Arc<Table>) {
     if table.index_stopped.load(Ordering::Acquire) {
@@ -290,7 +145,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
     match publish(table, &previous, captured_i, built, dispatch) {
         Ok(replaced) => {
             table.index_changed.send_modify(|n| *n = n.wrapping_add(1));
-            table.service.scheduler.request_maintenance(table);
+            table.service.maintenance_lane.request(table);
             let _ = tokio::task::spawn_blocking(move || drop((replaced, previous))).await;
         }
         Err(rejected) => {
@@ -508,75 +363,58 @@ fn fail_at(table: &Table, error: EngineError, expected: Option<&ReadView>, phase
     table.index_changed.send_modify(|n| *n = n.wrapping_add(1));
 }
 
-pub(super) fn channel() -> watch::Sender<u64> {
-    watch::channel(0).0
-}
-pub(super) fn counter() -> AtomicU64 {
-    AtomicU64::new(0)
-}
-
 /// Timer entry: a failure keeps admission closed until a complete Q publication.
 pub(super) fn retry_due(table: &Table) -> bool {
     let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
     p.index.pause.is_none() && p.index.failure.is_some() && p.index.retry.ready(Instant::now())
 }
-impl super::WriteTable {
-    /// Retry a stopped resource/capability failure after the caller repairs its
-    /// cause. Corruption requires fenced recovery. A running owner is coalesced.
-    pub fn resume_indexing(&self) -> Result<(), EngineError> {
-        let epoch = self.index_sample().failure_epoch;
-        self.resume_indexing_at(epoch)
-    }
 
-    /// Resume only the failure observed by the caller. This does not clear the
-    /// failed interval or change the outcome of an already completed waiter.
-    pub fn resume_indexing_at(&self, expected_failure_epoch: u64) -> Result<(), EngineError> {
-        {
-            let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
-            if gate.closed {
-                return Err(EngineError::Closed);
-            }
-            if gate.dropped {
-                return Err(EngineError::Dropped);
-            }
-            let mut p = self
-                .inner
-                .publication
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if p.index.sample.failure_epoch != expected_failure_epoch {
-                return Err(EngineError::Conflict {
-                    reason: "stale indexing failure epoch".into(),
-                });
-            }
-            if let Some(operation) = &gate.drop_pending {
-                return Err(EngineError::DropPending {
-                    operation: operation.clone(),
-                });
-            }
-            if let Some(error) = &p.index.failure {
-                if matches!(error, EngineError::Unsupported { .. })
-                    && p.index.view.checkpoint() > 0
-                    && !self
-                        .inner
-                        .pk_source
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .available()
-                {
-                    return Err(error.clone());
-                }
-                if !matches!(
-                    error.retry_class(),
-                    crate::api::RetryClass::Transient | crate::api::RetryClass::Capacity
-                ) && !matches!(error, EngineError::Unsupported { .. })
-                {
-                    return Err(error.clone());
-                }
-                p.index.retry.resume_now(Instant::now());
-            }
+/// Resume only the failure observed by the caller. This does not clear the
+/// failed interval or change the outcome of an already completed waiter.
+pub(super) fn resume_indexing_at(
+    table: &Arc<Table>,
+    expected_failure_epoch: u64,
+) -> Result<(), EngineError> {
+    {
+        let gate = table.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.closed {
+            return Err(EngineError::Closed);
         }
-        self.inner.service.scheduler.request(&self.inner);
-        Ok(())
+        if gate.dropped {
+            return Err(EngineError::Dropped);
+        }
+        let mut p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
+        if p.index.sample.failure_epoch != expected_failure_epoch {
+            return Err(EngineError::Conflict {
+                reason: "stale indexing failure epoch".into(),
+            });
+        }
+        if let Some(operation) = &gate.drop_pending {
+            return Err(EngineError::DropPending {
+                operation: operation.clone(),
+            });
+        }
+        if let Some(error) = &p.index.failure {
+            if matches!(error, EngineError::Unsupported { .. })
+                && p.index.view.checkpoint() > 0
+                && !table
+                    .pk_source
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .available()
+            {
+                return Err(error.clone());
+            }
+            if !matches!(
+                error.retry_class(),
+                crate::api::RetryClass::Transient | crate::api::RetryClass::Capacity
+            ) && !matches!(error, EngineError::Unsupported { .. })
+            {
+                return Err(error.clone());
+            }
+            p.index.retry.resume_now(Instant::now());
+        }
     }
+    table.service.index_lane.request(table);
+    Ok(())
 }

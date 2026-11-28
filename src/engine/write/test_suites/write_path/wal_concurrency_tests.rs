@@ -182,7 +182,7 @@ async fn three_histories_wait_for_wal_capacity_and_close_drains_waiter() {
     let closing = tokio::spawn(async move { table.close().await });
     until(|| tables[2].inner.closing.load(Ordering::Acquire)).await;
     assert!(!closing.is_finished());
-    assert!(!service.failed.load(Ordering::Acquire));
+    assert!(!service.health.is_failed());
     drop(third);
     drop(pressure);
     faults[0].release();
@@ -192,7 +192,7 @@ async fn three_histories_wait_for_wal_capacity_and_close_drains_waiter() {
         .unwrap()
         .unwrap();
     assert_eq!(tables[2].progress().unwrap().ingested().revision, 1);
-    assert!(!service.failed.load(Ordering::Acquire));
+    assert!(!service.health.is_failed());
     faults[1].release();
     for ticket in tickets {
         ticket.wait().await.unwrap();

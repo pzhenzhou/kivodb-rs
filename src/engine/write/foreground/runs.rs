@@ -44,10 +44,6 @@ impl RunStore {
         self.ingested
     }
 
-    pub(super) fn covered_revision(&self) -> u64 {
-        self.covered
-    }
-
     pub(super) fn next_revision(&self) -> Option<u64> {
         self.ingested.checked_add(1)
     }

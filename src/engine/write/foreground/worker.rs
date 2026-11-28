@@ -1,8 +1,16 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
+use tokio::sync::mpsc;
 
-use super::*;
+use super::input;
+use super::runs::RunStore;
+use super::table_core::{
+    Accepted, Prepared, Table, Work, WriteSample, failed, mark_service_failed, wal_rejected,
+};
 use crate::api::CommitResult;
 use crate::domain::error::{EngineError, UnknownCause};
 use crate::wal::{
@@ -10,27 +18,6 @@ use crate::wal::{
     PutPayload, RecordBody,
 };
 
-pub(super) enum Work {
-    Put(Box<Prepared>),
-    Mutation(
-        Arc<Accepted>,
-        super::mutation::Kind,
-        RecordBatch,
-        input::Columns,
-    ),
-}
-
-pub(super) struct Prepared {
-    pub(super) accepted: Arc<Accepted>,
-    pub(super) batch: Option<RecordBatch>,
-    pub(super) effect_digest: Option<[u8; 32]>,
-    pub(super) mutations: Vec<crate::wal::Mutation>,
-    pub(super) digest: [u8; 32],
-    pub(super) size_hint: u64,
-    pub(super) payload: PutPayload,
-    pub(super) ready: tokio::time::Instant,
-    pub(super) sample: WriteSample,
-}
 pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: input::Columns) {
     accepted
         .table
@@ -177,7 +164,7 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
                 }
                 Ok(Err(e)) => accepted.finish(Err(e)),
                 Err(_) => {
-                    service.mark_failed();
+                    mark_service_failed(&service);
                     accepted.finish(Err(failed()));
                 }
             }
@@ -345,7 +332,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
             match work {
                 Work::Put(p) => pending.push_back(*p),
                 Work::Mutation(accepted, kind, input, columns) => {
-                    if table.service.failed.load(Ordering::Acquire) {
+                    if table.service.health.is_failed() {
                         accepted.finish(Err(failed()));
                         continue;
                     }
@@ -404,7 +391,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
         } else {
             Duration::ZERO
         };
-        if table.service.failed.load(Ordering::Acquire) {
+        if table.service.health.is_failed() {
             for p in pending.drain(..) {
                 p.accepted.finish(Err(failed()));
             }
@@ -415,14 +402,18 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
             (
                 p.runs.clone(),
                 p.index.view.checkpoint(),
-                super::maintenance::retained_debt(&table, p.runs.covered_revision()),
+                table
+                    .maintenance
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retained_debt(),
             )
         };
         let started = Instant::now();
         let permit = match table.service.finalizers.clone().acquire_owned().await {
             Ok(p) => p,
             Err(_) => {
-                table.service.mark_failed();
+                mark_service_failed(&table.service);
                 continue;
             }
         };
@@ -439,7 +430,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
         let mut decision = match finalized {
             Ok(d) => d,
             Err(_) => {
-                table.service.mark_failed();
+                mark_service_failed(&table.service);
                 continue;
             }
         };
@@ -483,14 +474,18 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
                         table.publication.lock().unwrap_or_else(|e| e.into_inner());
                     let covered = publication.index.view.checkpoint();
                     let removed = decision.publication.trim(covered);
-                    super::maintenance::remember(&table, &removed);
+                    table
+                        .maintenance
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remember(&removed);
                     let old = std::mem::replace(&mut publication.runs, decision.publication);
                     publication.last_write = decision.sample;
                     publication.last_write.ingestion = now.elapsed();
                     (old, removed)
                 };
                 drop(old);
-                table.service.scheduler.request(&table);
+                table.service.index_lane.request(&table);
                 for (p, result) in decision.selected.iter().zip(decision.results) {
                     p.accepted.finish(Ok(result));
                 }
@@ -501,7 +496,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
                         wal_rejected(*source)
                     }
                     Err(ExecutionError::Append(AppendError::OutcomeUnknown { source, .. })) => {
-                        table.service.mark_failed();
+                        mark_service_failed(&table.service);
                         EngineError::OutcomeUnknown {
                             identity: table.definition.identity().clone(),
                             operation: decision.selected[0].accepted.operation().clone(),
@@ -509,7 +504,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
                         }
                     }
                     _ => {
-                        table.service.mark_failed();
+                        mark_service_failed(&table.service);
                         EngineError::OutcomeUnknown {
                             identity: table.definition.identity().clone(),
                             operation: decision.selected[0].accepted.operation().clone(),
@@ -518,7 +513,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
                     }
                 };
                 if matches!(error, EngineError::ComponentFailed { .. }) {
-                    table.service.mark_failed();
+                    mark_service_failed(&table.service);
                 }
                 for p in &decision.selected {
                     let error = match &error {

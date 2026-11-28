@@ -55,17 +55,12 @@ impl WriteTable {
         source: &dyn RecoverySource,
         objects: &impl MetadataObjects,
     ) -> Result<(u64, u64), EngineError> {
-        let (head, remote) = {
-            let state = self
-                .inner
-                .checkpoint
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            (
-                state.head.clone().ok_or_else(super::failed)?,
-                state.remote.clone().ok_or_else(super::failed)?,
-            )
-        };
+        let (head, bounds) = self
+            .inner
+            .checkpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .recovery_head_and_bounds()?;
         let format = self
             .inner
             .history_format
@@ -109,12 +104,12 @@ impl WriteTable {
             limits.index_handoff_bytes,
             limits.index_handoff_pool_bytes,
         )?);
-        let deadline = remote.bounds.deadline();
+        let deadline = bounds.deadline();
         let object = control::read(
             objects,
             crate::object_store::ReadTarget::Pinned(head.current.manifest.clone()),
             max,
-            &remote.bounds.control,
+            &bounds.control,
             deadline,
         )
         .await?;
@@ -226,7 +221,7 @@ impl WriteTable {
             super::exact::recover(
                 &self.inner,
                 objects,
-                remote.bounds,
+                bounds,
                 &value["pk"],
                 head.current.generation,
                 head.current.checkpoint,
@@ -234,8 +229,7 @@ impl WriteTable {
             )
             .await?,
         ));
-        super::recovery_coverage::verify(&self.inner, &snapshot, objects, remote.bounds, deadline)
-            .await?;
+        super::recovery_coverage::verify(&self.inner, &snapshot, objects, bounds, deadline).await?;
         super::exact::install_snapshot(&self.inner, &snapshot).await?;
         // The manifest bounds the decoded root references and the pin's child list.
         // Custom sources retain their own lease if they keep decoded pages.

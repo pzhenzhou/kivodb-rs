@@ -2,177 +2,159 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::retry::Retry;
-use super::{WriteTable, check_available};
+use super::lanes::GarbageReaders;
+use super::table_core::{Table, available, check_available, mark_service_failed};
 use crate::domain::error::EngineError;
 use crate::gc::{GcReport, GraphSource};
 use crate::object_store::MaintenanceObjects;
 use crate::resources::Retained;
 
-#[derive(Clone)]
-struct Readers {
+/// Composition binds the collector on one active history for this database.
+/// The source must authenticate the complete graph, including shared packs.
+pub(super) fn bind(
+    table: &Table,
     objects: Arc<dyn MaintenanceObjects>,
     graph: Arc<dyn GraphSource>,
+) -> Result<(), EngineError> {
+    available(table)?;
+    table.service.protection.check_ready()?;
+    let mut state = table.garbage.lock().unwrap_or_else(|e| e.into_inner());
+    if state.active {
+        return Err(EngineError::Conflict {
+            reason: "GC turn active".into(),
+        });
+    }
+    state.readers = Some(GarbageReaders { objects, graph });
+    Ok(())
 }
-#[derive(Default)]
-pub(super) struct State {
-    readers: Option<Readers>,
-    pub active: bool,
-    pub report: Option<GcReport>,
-    pub retry: Retry,
-    last: Option<Instant>,
+
+/// Capacity/capability repair requires explicit resume. Corruption requires
+/// a fenced reopen and cannot be cleared by this method.
+pub(super) fn resume(table: &Arc<Table>) -> Result<(), EngineError> {
+    available(table)?;
+    let mut state = table.garbage.lock().unwrap_or_else(|e| e.into_inner());
+    if state.active {
+        return Err(EngineError::Conflict {
+            reason: "GC turn active".into(),
+        });
+    }
+    state.retry.can_resume_gc()?;
+    state.retry.success();
+    state.last = None;
+    drop(state);
+    table.service.maintenance_lane.request(table);
+    Ok(())
 }
-impl WriteTable {
-    /// Composition binds the collector on one active history for this database.
-    /// The source must authenticate the complete graph, including shared packs.
-    pub fn bind_garbage_collector(
-        &self,
-        objects: Arc<dyn MaintenanceObjects>,
-        graph: Arc<dyn GraphSource>,
-    ) -> Result<(), EngineError> {
-        self.available()?;
-        self.inner.service.protection.check_ready()?;
-        let mut state = self.inner.garbage.lock().unwrap_or_else(|e| e.into_inner());
-        if state.active {
-            return Err(EngineError::Conflict {
-                reason: "GC turn active".into(),
-            });
-        }
-        state.readers = Some(Readers { objects, graph });
-        Ok(())
-    }
 
-    /// Capacity/capability repair requires explicit resume. Corruption requires
-    /// a fenced reopen and cannot be cleared by this method.
-    pub fn resume_garbage_collection(&self) -> Result<(), EngineError> {
-        self.available()?;
-        let mut state = self.inner.garbage.lock().unwrap_or_else(|e| e.into_inner());
-        if state.active {
-            return Err(EngineError::Conflict {
-                reason: "GC turn active".into(),
-            });
-        }
-        state.retry.can_resume_gc()?;
-        state.retry.success();
-        state.last = None;
-        drop(state);
-        self.inner
-            .service
-            .scheduler
-            .request_maintenance(&self.inner);
-        Ok(())
+/// The engine owns an accepted turn. Dropping this observer cancels no I/O.
+pub(super) async fn collect(
+    table: &Arc<Table>,
+    objects: Arc<dyn MaintenanceObjects>,
+    graph: Arc<dyn GraphSource>,
+) -> Result<GcReport, EngineError> {
+    if !table.service.config.gc.enabled {
+        return Err(EngineError::Unsupported {
+            operation: "GC disabled",
+        });
     }
-
-    /// The engine owns an accepted turn. Dropping this observer cancels no I/O.
-    pub async fn collect_garbage(
-        &self,
-        objects: Arc<dyn MaintenanceObjects>,
-        graph: Arc<dyn GraphSource>,
-    ) -> Result<GcReport, EngineError> {
-        if !self.inner.service.config.gc.enabled {
-            return Err(EngineError::Unsupported {
-                operation: "GC disabled",
-            });
-        }
-        self.available()?;
-        self.inner.service.protection.check_ready()?;
-        if !graph.available() {
-            return Err(EngineError::Unsupported {
-                operation: "GC graph reader",
-            });
-        }
-        // Read-only capability rejection creates no accepted maintenance debt.
-        objects.check_delete_capability().await?;
-        self.start_gc(Readers { objects, graph })?
-            .await
-            .map_err(crate::checkpoint::worker_error)?
+    available(table)?;
+    table.service.protection.check_ready()?;
+    if !graph.available() {
+        return Err(EngineError::Unsupported {
+            operation: "GC graph reader",
+        });
     }
+    // Read-only capability rejection creates no accepted maintenance debt.
+    objects.check_delete_capability().await?;
+    start_gc(table, GarbageReaders { objects, graph })?
+        .await
+        .map_err(crate::checkpoint::worker_error)?
+}
 
-    fn start_gc(
-        &self,
-        readers: Readers,
-    ) -> Result<tokio::sync::oneshot::Receiver<Result<GcReport, EngineError>>, EngineError> {
-        let config = self.inner.service.config.gc.clone();
-        if !config.enabled {
-            return Err(EngineError::Unsupported {
-                operation: "GC disabled",
-            });
-        }
-        self.available()?;
-        self.inner.service.protection.check_ready()?;
-        let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
-        check_available(&self.inner, &gate)?;
-        let active = self.inner.gc_owner.enter()?;
-        let mut state = self.inner.garbage.lock().unwrap_or_else(|e| e.into_inner());
-        if state.active {
-            return Err(EngineError::Conflict {
-                reason: "GC turn active".into(),
-            });
-        }
-        state.active = true;
-        state.last = Some(Instant::now());
-        let table = self.inner.clone();
-        let registry = table.service.protection.clone();
-        let client = table.service.gc_client.clone();
-        let (send, receive) = tokio::sync::oneshot::channel();
-        table
-            .service
-            .executors
-            .maintenance
-            .clone()
-            .spawn(async move {
-                let _active = active;
-                let work = tokio::spawn(async move {
-                    client
-                        .collect(
-                            &registry,
-                            readers.objects,
-                            readers.graph,
-                            config,
-                            Retained::new(()),
-                        )
-                        .await
-                })
-                .await;
-                let result = match work {
-                    Ok(result) => result,
-                    Err(error) => {
-                        table.service.mark_failed();
-                        Err(crate::checkpoint::worker_error(error))
-                    }
-                };
-                let mut state = table.garbage.lock().unwrap_or_else(|e| e.into_inner());
-                state.active = false;
-                match &result {
-                    Ok(report) => {
-                        state.report = Some(report.clone());
-                        state.retry.success();
-                    }
-                    Err(error) => {
-                        state.retry.fail(
-                            error.clone(),
-                            1,
-                            &table.service.config.checkpoint,
-                            Instant::now(),
-                        );
-                    }
+fn start_gc(
+    table: &Arc<Table>,
+    readers: GarbageReaders,
+) -> Result<tokio::sync::oneshot::Receiver<Result<GcReport, EngineError>>, EngineError> {
+    let config = table.service.config.gc.clone();
+    if !config.enabled {
+        return Err(EngineError::Unsupported {
+            operation: "GC disabled",
+        });
+    }
+    available(table)?;
+    table.service.protection.check_ready()?;
+    let gate = table.gate.lock().unwrap_or_else(|e| e.into_inner());
+    check_available(table, &gate)?;
+    let active = table.gc_owner.enter()?;
+    let mut state = table.garbage.lock().unwrap_or_else(|e| e.into_inner());
+    if state.active {
+        return Err(EngineError::Conflict {
+            reason: "GC turn active".into(),
+        });
+    }
+    state.active = true;
+    state.last = Some(Instant::now());
+    let owner = table.clone();
+    let registry = owner.service.protection.clone();
+    let client = owner.service.gc_client.clone();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    owner
+        .service
+        .executors
+        .maintenance
+        .clone()
+        .spawn(async move {
+            let _active = active;
+            let work = tokio::spawn(async move {
+                client
+                    .collect(
+                        &registry,
+                        readers.objects,
+                        readers.graph,
+                        config,
+                        Retained::new(()),
+                    )
+                    .await
+            })
+            .await;
+            let result = match work {
+                Ok(result) => result,
+                Err(error) => {
+                    mark_service_failed(&owner.service);
+                    Err(crate::checkpoint::worker_error(error))
                 }
-                drop(state);
-                match &result {
-                    Ok(report) => log::debug!(target: "kivodb::gc",
+            };
+            let mut state = owner.garbage.lock().unwrap_or_else(|e| e.into_inner());
+            state.active = false;
+            match &result {
+                Ok(report) => {
+                    state.report = Some(report.clone());
+                    state.retry.success();
+                }
+                Err(error) => {
+                    state.retry.fail(
+                        error.clone(),
+                        1,
+                        &owner.service.config.checkpoint,
+                        Instant::now(),
+                    );
+                }
+            }
+            drop(state);
+            match &result {
+                Ok(report) => log::debug!(target: "kivodb::gc",
                     deleted = report.deleted, scanned = report.scanned,
                     epoch_changed = report.epoch_changed; "GC turn completed"),
-                    Err(error) => {
-                        log::warn!(target: "kivodb::gc", error:display = error; "GC turn failed")
-                    }
+                Err(error) => {
+                    log::warn!(target: "kivodb::gc", error:display = error; "GC turn failed")
                 }
-                let _ = send.send(result);
-            });
-        Ok(receive)
-    }
+            }
+            let _ = send.send(result);
+        });
+    Ok(receive)
 }
 
-pub(super) fn schedule(table: &Arc<super::Table>) {
+pub(super) fn schedule(table: &Arc<Table>) {
     if !table.service.config.gc.enabled {
         return;
     }
@@ -190,10 +172,7 @@ pub(super) fn schedule(table: &Arc<super::Table>) {
         state.readers.clone()
     };
     if let Some(readers) = readers
-        && let Err(error) = (WriteTable {
-            inner: table.clone(),
-        })
-        .start_gc(readers)
+        && let Err(error) = start_gc(table, readers)
     {
         table
             .garbage

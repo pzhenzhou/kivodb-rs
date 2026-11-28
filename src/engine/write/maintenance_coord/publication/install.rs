@@ -3,17 +3,15 @@ use std::future::Future;
 use std::mem;
 use std::sync::Arc;
 
-use super::super::checkpointing::Step;
-use super::super::indexing::Scheduler;
-use super::super::maintenance;
+use tokio::time::Instant;
+
+use super::super::checkpoint_state::Step;
+use super::super::table_core::{Table, compaction_update, failed, mark_service_failed};
 use super::{Pending, block, error, finish, phase};
 use crate::api::CheckpointPhase;
 use crate::authority::Head;
 use crate::common::identity::RevisionToken;
 use crate::domain::error::EngineError;
-use crate::object_store::ObjectError;
-use crate::object_store::control::ControlError;
-use crate::write::Table;
 
 pub(super) async fn install(
     table: &Arc<Table>,
@@ -29,10 +27,8 @@ pub(super) async fn install(
     let uploaded = table
         .checkpoint
         .lock()
-        .map_err(|_| super::super::failed())?
-        .bundle()
-        .filter(|bundle| bundle.proposal.physical_rewrite())
-        .map(|bundle| bundle.proposal.stats().attempt_bytes);
+        .map_err(|_| failed())?
+        .compaction_uploaded_bytes();
     if let Some(directory) = pending.prepared.directories() {
         directory.validate_pk_coverage()?;
     }
@@ -70,24 +66,22 @@ pub(super) async fn install(
             table.service.protection.legacy_authority(&head)?;
         }
         let old = mem::replace(&mut publication.index.view, pending.prepared.clone());
-        #[cfg(test)]
-        if uploaded.is_some()
-            && let Some(window) = &mut checkpoint_state.stats.install_window
-        {
-            window.record(
-                &pending.original.current,
-                &old,
-                &pending.current,
-                &pending.prepared,
-            );
-        }
         publication.index.pause = None;
-        checkpoint_state.head = Some(head);
-        checkpoint_state.paused_at = None;
-        checkpoint_state.pending = None;
-        checkpoint_state.blocked = None;
+        checkpoint_state.complete_install(
+            head,
+            #[cfg(test)]
+            uploaded,
+            #[cfg(test)]
+            pending,
+            #[cfg(test)]
+            &old,
+        );
         // Charge retired owners atomically with the new visible base.
-        maintenance::installed(table, &old, pending.current.checkpoint);
+        table
+            .maintenance
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_installed(&old, pending.current.checkpoint);
         // I, the complete result root, and accepted membership are untouched.
         old
     };
@@ -96,22 +90,27 @@ pub(super) async fn install(
         .exact_maintenance
         .installed(&pending.prepared)?;
     // Catalog is advisory: a capacity failure pauses compaction, never flush.
-    super::super::compaction::installed(
-        table,
-        pending.catalog.clone(),
-        pending.current.checkpoint > old.checkpoint(),
-        uploaded,
-    )?;
+    let flushed = pending.current.checkpoint > old.checkpoint();
+    let catalog = pending.catalog.clone();
+    compaction_update(table, |state| {
+        state.record_installed(
+            &catalog,
+            flushed,
+            uploaded,
+            &table.service.config.compaction,
+        )
+    })?;
     #[cfg(test)]
     super::super::recovery_crashpoint("after_install");
     drop(old);
-    table.service.scheduler.request(table);
+    table.service.index_lane.request(table);
     table.index_changed.send_modify(|n| *n = n.wrapping_add(1));
     Ok(RevisionToken {
         identity: pending.current.history.clone(),
         revision: pending.current.checkpoint,
     })
 }
+
 pub(super) fn unpause(table: &Arc<Table>, pause: &str) {
     {
         let mut p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
@@ -124,8 +123,8 @@ pub(super) fn unpause(table: &Arc<Table>, pause: &str) {
         .checkpoint
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .paused_at = None;
-    table.service.scheduler.request(table);
+        .clear_paused();
+    table.service.index_lane.request(table);
 }
 
 pub(super) async fn hook(_table: &Table, _phase: CheckpointPhase) {
@@ -133,63 +132,50 @@ pub(super) async fn hook(_table: &Table, _phase: CheckpointPhase) {
     _table.publication_hooks.at(_phase).await;
 }
 
-/// Map a control-object outcome of checkpoint publication to `EngineError`.
-pub(in crate::write) fn remote_error(e: ControlError) -> EngineError {
-    match e {
-        ControlError::Object(e) => EngineError::Object(e),
-        ControlError::ResourceExhausted => EngineError::ResourceExhausted {
-            resource: "checkpoint remote metadata",
-        },
-        ControlError::InvalidInput(reason) => EngineError::InvalidInput { reason },
-        ControlError::Corruption(reason) => EngineError::Corruption { reason },
-        ControlError::Conflict(reason) => EngineError::Conflict { reason },
-        ControlError::OutcomeUnknown { key } => {
-            EngineError::Object(ObjectError::OutcomeUnknown(key))
-        }
-    }
-}
-
-impl Scheduler {
-    /// LocalReady already owns one of the finite checkpoint reservations. A
-    /// publication occupies no CPU slot while it waits for the object store.
-    pub(super) fn publication(
-        &self,
-        table: Arc<Table>,
-        work: impl Future<Output = Result<RevisionToken, EngineError>> + Send + 'static,
-    ) {
-        table
-            .service
-            .executors
-            .checkpoint
-            .clone()
-            .spawn(async move {
-                let (compacting, resolving) = {
-                    let state = table.checkpoint.lock().expect("publication state");
-                    (state.compacting(), state.pending.is_some())
-                };
-                if compacting && !resolving {
-                    let _ = super::super::compaction::begin_commit(&table);
+/// LocalReady already owns one of the finite checkpoint reservations. A
+/// publication occupies no CPU slot while it waits for the object store.
+pub(super) fn spawn_publication(
+    table: Arc<Table>,
+    work: impl Future<Output = Result<RevisionToken, EngineError>> + Send + 'static,
+) {
+    table
+        .service
+        .executors
+        .checkpoint
+        .clone()
+        .spawn(async move {
+            let (compacting, resolving) = table
+                .checkpoint
+                .lock()
+                .expect("publication state")
+                .publication_task_flags();
+            if compacting && !resolving {
+                let _ = compaction_update(&table, |state| {
+                    state.commit_start(Instant::now());
+                    Ok(())
+                });
+            }
+            let result = match tokio::spawn(work).await {
+                Ok(result) => result,
+                Err(e) => {
+                    mark_service_failed(&table.service);
+                    let failure =
+                        error(format!("publication owner failed; recovery required: {e}"));
+                    block(&table, failure.clone());
+                    Err(failure)
                 }
-                let result = match tokio::spawn(work).await {
-                    Ok(result) => result,
-                    Err(e) => {
-                        table.service.mark_failed();
-                        let failure =
-                            error(format!("publication owner failed; recovery required: {e}"));
-                        block(&table, failure.clone());
-                        Err(failure)
-                    }
-                };
-                if compacting {
-                    let unresolved = table
-                        .checkpoint
-                        .lock()
-                        .expect("publication state")
-                        .pending
-                        .is_some();
-                    let _ = super::super::compaction::end_commit(&table, unresolved);
-                }
-                finish(&table, result);
-            });
-    }
+            };
+            if compacting {
+                let (_, unresolved) = table
+                    .checkpoint
+                    .lock()
+                    .expect("publication state")
+                    .publication_task_flags();
+                let _ = compaction_update(&table, |state| {
+                    state.end_commit(Instant::now(), unresolved, &table.service.config.compaction);
+                    Ok(())
+                });
+            }
+            finish(&table, result);
+        });
 }

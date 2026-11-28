@@ -79,7 +79,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             .await
             .map_err(|_| EngineError::Closed)?;
         let cached = state.exact.clone();
-        let requested = self.table()?.exact_rewrite_requested()?;
+        let requested = crate::write::table_core::exact_rewrite_requested(self.table()?.as_ref())?;
         let prepared = task::spawn_blocking(move || {
             let _permit = permit;
             build.prepare(cached, requested, checkpoint, caps)
@@ -91,7 +91,10 @@ impl<S: DataObjects + 'static> Ready<S> {
                 if rejection.dimension == "exact memory layers" =>
             {
                 if let Some(history) = &rejection.history {
-                    self.table()?.request_exact_rewrite(history)?;
+                    crate::write::table_core::request_exact_rewrite(
+                        self.table()?.as_ref(),
+                        history,
+                    )?;
                 }
                 return Err(EngineError::ReservationRejected(rejection));
             }

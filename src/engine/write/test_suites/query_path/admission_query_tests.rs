@@ -346,7 +346,7 @@ async fn t12_recaptures_after_write_and_does_not_lose_release() {
     let expected = vec![7, 8, 9];
     let token = table.put(tests::batch(vec![8, 9])).await.unwrap();
     table.inner.publication.lock().unwrap().index.pause = None;
-    table.inner.service.scheduler.request(&table.inner);
+    table.inner.service.index_lane.request(&table.inner);
     table.await_queryable(token.revision()).await.unwrap();
     drop(reservation);
     release.send(()).unwrap();

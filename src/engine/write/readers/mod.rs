@@ -188,12 +188,13 @@ impl WriteTable {
             write.clone(),
         )?;
         let maintenance = reader(objects.maintenance.clone());
-        let work = super::compaction::work(&self.inner)?;
-        work.lock().map_err(|_| super::failed())?.readers =
-            Some(crate::checkpoint::compaction::Readers {
+        let work = super::table_core::compaction_work(&self.inner)?;
+        work.lock().map_err(|_| super::failed())?.bind_readers(
+            crate::checkpoint::compaction::Readers {
                 files: maintenance.clone(),
                 rows: maintenance,
-            });
+            },
+        )?;
         let primary = self
             .inner
             .pk_source

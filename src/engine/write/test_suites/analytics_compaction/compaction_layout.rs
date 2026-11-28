@@ -220,8 +220,8 @@ async fn analytics_compaction_actual_no_benefit_cleans_output_and_is_not_rebuilt
         .checkpoint
         .lock()
         .unwrap()
-        .analytics_backend
-        .clone();
+        .compaction_backend()
+        .unwrap();
     let path = directory.path().join("no-benefit-output");
     let permit = service
         .compaction_space

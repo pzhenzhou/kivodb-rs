@@ -5,6 +5,8 @@ use arrow_buffer::{BooleanBuffer, Buffer};
 use bytes::Bytes;
 use tokio::time::Instant;
 
+use super::checkpoint_state::RemoteBounds;
+use super::table_core::Table;
 use crate::checkpoint::analytics::format_error;
 use crate::checkpoint::corrupt;
 use crate::directory::DirectorySnapshot;
@@ -14,7 +16,6 @@ use crate::format::zonemap::selection;
 use crate::format::{SelectionMode, SelectionPayload, references, selection_span};
 use crate::object_store::{MetadataObjects, ReadTarget, control};
 use crate::resources::{Claim, Lease};
-use crate::write::{RemoteBounds, Table};
 
 struct File {
     lower: Vec<u8>,
