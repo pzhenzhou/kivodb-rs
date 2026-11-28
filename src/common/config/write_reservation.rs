@@ -3,6 +3,8 @@
 // A full live page has 65,536 bits. The index builder also charges 256 bytes
 // for its dirty-page entry. Keep the page-copy bound in this cost model.
 const LIVE_PAGE_WORK_BYTES: u64 = 8192 + 256;
+// Each 16-entry imbl OrdMap node uses a 2 KiB conservative bound for keys, child pointers, and metadata.
+const NODE_BYTES: u64 = 2048;
 
 /// Retained bytes count shared backing allocations. Logical costs include
 /// every selected value each time the output materializes it.
@@ -47,13 +49,15 @@ impl WriteShape {
     }
 }
 
-/// Current imbl 7.0.0 OrdMap uses 16-entry nodes and >=8 branch children.
-/// A 2 KiB node covers keys, child pointers and short FieldPath clones; longer
-/// paths add their owned u64 cells. Three copied paths cover replace/split/merge.
+/// `IndexSnapshot` maintains `primary`, `live`, and `overlay` (`FileOverlay.pages`) `OrdMap`s
+/// with 16-entry nodes and >=8 branch children.
+/// Each revision copies at most 4 `OrdMap` edit paths for payload mutations (`primary`, new
+/// `live`, and either old `live` or `overlay` plus `overlay.pages`), plus at most 2 page bitmaps
+/// and `RowKeys` (`named` and `fields` vectors including `FieldPath` depth).
 /// Generation leases conservatively retain each revision's path allocation.
-/// Payload-free Delete records pass their mutation count and PK bytes with
-/// zero fields, paths and path depth. They can still copy one old live page
-/// per mutation; callers add the raw record cost to the returned workspace.
+/// Payload-free Delete records pass their mutation count and PK bytes with zero fields, paths,
+/// and path depth, bounding 2 `OrdMap` edits and 1 scratch page copy per mutation.
+/// Callers add the raw record cost to the returned workspace.
 pub(crate) fn index_revision_cost(
     rows: u64,
     key_bytes: u64,
@@ -71,27 +75,32 @@ pub(crate) fn index_revision_cost(
             break;
         }
     }
-    let node = 2048_u64.saturating_add(path_depth.saturating_mul(16 * 8));
-    let maps = paths
-        .saturating_add(fields.saturating_mul(3))
-        .saturating_add(2);
+    let has_payload = fields > 0 || paths > 0;
+    let maps = if has_payload { 4_u64 } else { 2_u64 };
+    let pages = if has_payload { 2_u64 } else { 0_u64 };
+    let scratch_pages = if has_payload { 2_u64 } else { 1_u64 };
+    let row_keys = paths.saturating_mul(256).saturating_add(
+        fields.saturating_mul(256_u64.saturating_add(path_depth.saturating_mul(8))),
+    );
     let state = rows
         .saturating_mul(maps)
         .saturating_mul(levels + 2)
-        .saturating_mul(node)
+        .saturating_mul(NODE_BYTES)
         .saturating_mul(3)
+        .saturating_add(rows.saturating_mul(row_keys))
         .saturating_add(key_bytes.saturating_mul(32))
         .saturating_add(
-            rows.saturating_mul(fields)
-                .saturating_mul(2 * LIVE_PAGE_WORK_BYTES),
+            rows.saturating_mul(pages)
+                .saturating_mul(LIVE_PAGE_WORK_BYTES),
         )
         .saturating_add(4096);
     let scratch = key_bytes
         .saturating_mul(16)
         .saturating_add(
-            rows.saturating_mul(fields.saturating_mul(2).max(1))
+            rows.saturating_mul(scratch_pages)
                 .saturating_mul(LIVE_PAGE_WORK_BYTES),
         )
+        .saturating_add(rows.saturating_mul(row_keys))
         .saturating_add(rows.saturating_mul(512))
         .saturating_add(4096);
     (state, scratch)

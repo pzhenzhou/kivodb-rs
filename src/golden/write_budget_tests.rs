@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use super::{Result, Table, config, create, model, oracle};
-use crate::api::{EngineError, QueryRequest, QueryableTracker};
+use super::{Result, Table, config, create, model, oracle, queries};
+use crate::api::{EngineError, QueryRequest, QueryableTracker, Visibility};
 use crate::common::config::{AnalyticsFormatLimits, index_node_charge};
 use crate::database::Database;
 use crate::write::publication_tests::Memory;
@@ -322,7 +322,7 @@ async fn synchronous_update_checks_both_retained_balances() -> Result<()> {
     let table = create(&db, Table::Telemetry).await?;
     let other = create(&db, Table::Ledger).await?;
     let patch = generated_update(Table::Telemetry, 101, 137);
-    let bound = 3_880_960;
+    let bound = 883_168;
     for (balance, local) in [
         (3_268_032, false),
         (bound - 1, false),
@@ -392,8 +392,162 @@ async fn update_bounds_nonconsecutive_repeated_keys_and_missing_variable_keys() 
         panic!("missing site must take coarse path")
     };
     assert_eq!(error.available, 0);
-    assert_eq!(error.required, 1_390_208, "original coarse request");
+    assert_eq!(error.required, 390_944, "original coarse request");
     drop(held);
     db.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readings_stage_c_writes_commit_within_retained_budget() -> Result<()> {
+    use arrow_select::concat;
+
+    let dir = tempfile::tempdir()?;
+    let table_config = config(&dir, "base");
+    let limit = table_config.write.index_retained_bytes;
+    let db = Database::initialize(Arc::new(Memory::default()), table_config, "db".into()).await?;
+    let table = create(&db, Table::Readings).await?;
+    let mut reference = model::Model::default();
+
+    let init_batches: Vec<_> = (1..=10)
+        .map(|id| model::fixture(Table::Readings, id, 0, 1).batch)
+        .collect();
+    let init_put = model::Op {
+        kind: model::Kind::Put,
+        batch: concat::concat_batches(&init_batches[0].schema(), &init_batches)?,
+    };
+    let receipt = init_put.submit(&table)?.wait().await?;
+    assert_eq!(receipt.original.affected_rows, 10);
+    reference.apply(Table::Readings, receipt.revision().revision, &init_put);
+    super::checkpoint(&table).await?;
+    assert_eq!(table.golden_retained_bytes(), 0);
+    let schema = oracle::schema(&table, Table::Readings).await?;
+
+    let held = table.hold_retained_for_test(limit - 3_517_728);
+    let put_batches: Vec<_> = (41..=44)
+        .map(|id| model::fixture(Table::Readings, id, 0, 7).batch)
+        .collect();
+    let put_four = model::Op {
+        kind: model::Kind::Put,
+        batch: concat::concat_batches(&put_batches[0].schema(), &put_batches)?,
+    };
+    let receipt = put_four.submit(&table)?.wait().await?;
+    assert_eq!(receipt.original.affected_rows, 4);
+    reference.apply(Table::Readings, receipt.revision().revision, &put_four);
+    table.await_queryable(receipt.revision()).await?;
+    drop(held);
+    super::checkpoint(&table).await?;
+    assert_eq!(table.golden_retained_bytes(), 0);
+
+    let held = table.hold_retained_for_test(limit - (16 << 20));
+    let update_batches: Vec<_> = (1..=10)
+        .chain(41..=43)
+        .map(|id| model::fixture(Table::Readings, id, 1, 7).batch)
+        .collect();
+    let update_thirteen = model::Op {
+        kind: model::Kind::Put,
+        batch: concat::concat_batches(&update_batches[0].schema(), &update_batches)?,
+    }
+    .project(model::Kind::Update, &["id", "name", "value"]);
+    let receipt = update_thirteen.submit(&table)?.wait().await?;
+    assert_eq!(receipt.original.affected_rows, 13);
+    let final_revision = receipt.revision().revision;
+    reference.apply(Table::Readings, final_revision, &update_thirteen);
+    table.await_queryable(receipt.revision()).await?;
+    drop(held);
+
+    let request = QueryRequest::new("SELECT * FROM readings ORDER BY id");
+    let (actual, error) = oracle::actual(&table, request.clone()).await;
+    assert!(error.is_none(), "{error:?}");
+    let context = oracle::context(Table::Readings, schema, &reference.at(final_revision))?;
+    assert_eq!(actual, oracle::expected(&context, &request).await?);
+
+    let view = table.read_view()?;
+    super::checkpoint(&table).await?;
+    assert!(table.golden_retained_bytes() > 0);
+    drop(view);
+    assert_eq!(table.golden_retained_bytes(), 0);
+    assert!(db.close().await?.unresolved_operation.is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ledger_realtime_aggregate_admits_unindexed_increment() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let table_config = config(&dir, "base");
+    let db = Database::initialize(Arc::new(Memory::default()), table_config, "db".into()).await?;
+    let table = create(&db, Table::Ledger).await?;
+    let mut reference = model::Model::default();
+    let mut rng = model::Random(65537);
+
+    for phase in 0..=1 {
+        let mut operations = Vec::new();
+        if phase == 0 {
+            operations.extend((0..10).map(|n| model::fixture(Table::Ledger, 100_100 + n, 0, n)));
+            operations.extend((0..18).map(|n| model::cold(Table::Ledger, n)));
+        } else {
+            table.hold_index_builds();
+        }
+        for i in 0..34 {
+            operations.extend(model::generated(Table::Ledger, phase, i, &mut rng));
+        }
+        for operation in operations {
+            if operation.kind == model::Kind::Update
+                && operation.batch.num_columns() == Table::Ledger.keys().len()
+            {
+                continue;
+            }
+            let receipt = operation.submit(&table)?.wait().await?;
+            reference.apply(Table::Ledger, receipt.revision().revision, &operation);
+        }
+        if phase == 0 {
+            table.await_queryable(table.progress()?.ingested()).await?;
+        }
+    }
+
+    let progress = table.progress()?;
+    assert_eq!(
+        (
+            progress.ingested().revision,
+            progress.queryable().revision,
+            progress.checkpoint().revision,
+        ),
+        (95, 61, 0)
+    );
+
+    let schema = oracle::schema(&table, Table::Ledger).await?;
+
+    let mut request = queries::cases(Table::Ledger)
+        .into_iter()
+        .find(|case| case.id == "R05")
+        .unwrap()
+        .req;
+    request.visibility = Visibility::RealTime;
+    let (actual_realtime, error_realtime) = oracle::actual(&table, request.clone()).await;
+    assert!(
+        error_realtime.is_none(),
+        "RealTime R05 failed: {error_realtime:?}"
+    );
+    let context_95 = oracle::context(Table::Ledger, schema.clone(), &reference.at(95))?;
+    assert_eq!(
+        actual_realtime,
+        oracle::expected(&context_95, &request).await?
+    );
+
+    request.visibility = Visibility::Indexed;
+    let (actual_indexed, error_indexed) = oracle::actual(&table, request.clone()).await;
+    assert!(
+        error_indexed.is_none(),
+        "Indexed R05 failed: {error_indexed:?}"
+    );
+    let context_61 = oracle::context(Table::Ledger, schema, &reference.at(61))?;
+    assert_eq!(
+        actual_indexed,
+        oracle::expected(&context_61, &request).await?
+    );
+
+    table.release_index_builds();
+    table.await_queryable(progress.ingested()).await?;
+    assert!(db.close().await?.unresolved_operation.is_none());
     Ok(())
 }
