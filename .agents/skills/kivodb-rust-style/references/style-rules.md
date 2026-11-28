@@ -177,8 +177,16 @@ dialect, and large changes get harder.
 ## 12 Tests
 
 Google's test framework rules apply to Chromium and Fuchsia only. KivoDB uses
-`#[test]` and `#[tokio::test]`. CLAUDE.md and AGENTS.md define the test rules:
+`#[test]` and `#[tokio::test]`. This section and
+[concurrency.md](concurrency.md) §4 define the test rules:
 
+- Add meaningful tests for changed behavior, ownership boundaries, failure
+  paths and contracts. Do not add trivial placeholder tests.
+- When a change touches cancellation, accepted-work completion, snapshot
+  retention, crash recovery or an unknown publication outcome, test that path.
+  Rust ownership does not prove protocol correctness.
+- Use Miri or a model checker only where the affected `unsafe` or concurrent
+  code warrants it ([concurrency.md](concurrency.md) §4 T8).
 - Unit tests live in sibling `*_tests.rs` files that the parent module declares
   with `#[cfg(test)] mod`.
 - Before adding a test, remove or merge tests that the change makes obsolete.

@@ -458,7 +458,7 @@ impl QueryService {
         };
         registration.start_running()?;
         drop(bound.pending);
-        registration.metrics().admitted(waiting.elapsed());
+        registration.record_admitted(waiting.elapsed());
         #[cfg(test)]
         self.hooks.admitted().await;
         cancelled()?;

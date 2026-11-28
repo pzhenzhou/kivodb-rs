@@ -1,10 +1,8 @@
 //! Cache-miss object reads (HLD component 8, E1–E7).
 //!
 //! `ReadRetry` is the only retrier of query reads (E1). `FileReader` gives
-//! Vortex positioned reads of one pinned data object. `FileDeletions`
-//! reads persistent deletion pages through the cache. Both read through the
-//! `RangeSource` that composition installs.
-use std::collections::BTreeMap;
+//! Vortex positioned reads of one pinned data object through the `RangeSource`
+//! that composition installs.
 use std::future::Future;
 use std::sync::Arc;
 
@@ -15,18 +13,14 @@ use vortex::buffer::{Alignment, ByteBuffer};
 use vortex::error::VortexResult;
 use vortex::io::VortexReadAt;
 
-use super::cache::ReadCache;
 use super::error::to_vortex;
 use super::registry::Registration;
-use crate::common::config::{AnalyticsFormatLimits, ReadRetryConfig};
+use crate::common::config::ReadRetryConfig;
 use crate::domain::error::{EngineError, RetryClass};
 use crate::domain::failure;
-use crate::format::FormatError;
-use crate::format::row_selection::{Domain, DomainKind, SelectionPage};
-use crate::format::zonemap::selection;
 use crate::object_store::{ObjectError, RetryQuota};
 use crate::storage::analytics::read::{RangeSource, ReadError, ReadRequest};
-use crate::storage::analytics::{ByteRange, FileState, ObjectRef, SelectionMode};
+use crate::storage::analytics::{ByteRange, ObjectRef};
 
 /// Retry policy of one database's query reads.
 pub(super) struct ReadRetry {
@@ -212,7 +206,7 @@ fn read_error(error: ReadError) -> EngineError {
     }
 }
 
-fn range_error(error: impl std::fmt::Display) -> EngineError {
+pub(super) fn range_error(error: impl std::fmt::Display) -> EngineError {
     EngineError::InvalidInput {
         reason: format!("read range: {error}"),
     }
@@ -223,7 +217,7 @@ fn range_error(error: impl std::fmt::Display) -> EngineError {
 #[derive(Clone)]
 pub(super) struct FileReader {
     object: Arc<ObjectRef>,
-    pub(super) reads: QueryReads,
+    reads: QueryReads,
     single_attempt: bool,
 }
 
@@ -297,81 +291,6 @@ impl FileReader {
             };
             Ok(BufferHandle::new_host(buffer))
         })
-    }
-}
-
-/// Persistent deletion pages of a file, decoded together through the cache.
-pub(super) struct FileDeletions {
-    cache: Arc<ReadCache>,
-    reads: QueryReads,
-}
-
-impl FileDeletions {
-    pub(super) fn new(cache: Arc<ReadCache>, reads: QueryReads) -> Self {
-        Self { cache, reads }
-    }
-
-    pub(super) async fn pages(
-        &self,
-        file: &FileState,
-        format: &AnalyticsFormatLimits,
-    ) -> Result<BTreeMap<u64, SelectionPage>, EngineError> {
-        let SelectionMode::Flat(object) = file.deleted().mode() else {
-            return Ok(BTreeMap::new());
-        };
-        let range = ByteRange::new(0, object.length(), object.length()).map_err(range_error)?;
-        let (table, history, id, rows) = file.deleted().domain();
-        let domain = Domain::new(
-            table.into(),
-            history.into(),
-            DomainKind::File(id.into()),
-            rows,
-        )
-        .map_err(failure::corrupt)?;
-        let pages = self
-            .cache
-            .object(
-                object,
-                &self.reads,
-                |deadline| async move {
-                    self.reads
-                        .once(object, range, deadline)
-                        .await
-                        .map(ByteBuffer::from)
-                },
-                |bytes| {
-                    selection::decode(
-                        bytes::Bytes::copy_from_slice(bytes.as_slice()),
-                        object,
-                        &domain,
-                        format.selection_page,
-                        format.zonemap,
-                    )
-                    .map_err(|error| match error {
-                        FormatError::ResourceExhausted(resource) => {
-                            EngineError::ResourceExhausted { resource }
-                        }
-                        FormatError::Unsupported(operation) => {
-                            EngineError::Unsupported { operation }
-                        }
-                        FormatError::Conflict(reason) => EngineError::Conflict {
-                            reason: reason.into(),
-                        },
-                        FormatError::Corruption(reason) => failure::corrupt(reason),
-                    })
-                },
-            )
-            .await?;
-        if pages.values().map(SelectionPage::cardinality).sum::<u64>()
-            != file.deleted().cardinality()
-        {
-            return Err(failure::corrupt("selection cardinality"));
-        }
-        self.reads
-            .registration
-            .metrics()
-            .scan_bytes(object.length());
-        Ok(pages)
     }
 }
 

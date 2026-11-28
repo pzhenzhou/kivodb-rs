@@ -13,6 +13,7 @@ mod store;
 #[cfg(test)]
 pub(crate) mod tests;
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,13 +30,16 @@ use vortex::layout::segments::{SegmentFuture, SegmentId, SegmentSource};
 use self::flight::Flights;
 use self::store::{CacheValue, Store, StoreKey};
 use super::error::{from_vortex, to_vortex};
-use super::objects::{FileReader, QueryReads};
+use super::objects::{FileReader, QueryReads, range_error};
 use super::registry::Registration;
 use super::sample::{CacheMetrics, CacheSample};
-use crate::common::config::KivoConfig;
+use crate::common::config::{AnalyticsFormatLimits, KivoConfig};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
-use crate::storage::analytics::ObjectRef;
+use crate::format::FormatError;
+use crate::format::row_selection::{Domain, DomainKind, SelectionPage};
+use crate::format::zonemap::selection;
+use crate::storage::analytics::{ByteRange, FileState, ObjectRef, SelectionMode};
 
 /// One key space for every cached object (6.3).
 enum CacheKey<'a> {
@@ -262,10 +266,10 @@ pub(super) struct FileSegments {
     cache: FileSegmentCache,
     inner: Arc<dyn SegmentSource>,
     direct: FileReader,
+    reads: QueryReads,
     segments: Arc<[SegmentSpec]>,
     checksums: Arc<[u32]>,
     charge: Arc<MemoryReservation>,
-    registration: Arc<Registration>,
 }
 
 impl FileSegments {
@@ -273,19 +277,19 @@ impl FileSegments {
         cache: FileSegmentCache,
         inner: Arc<dyn SegmentSource>,
         direct: FileReader,
+        reads: QueryReads,
         segments: Arc<[SegmentSpec]>,
         checksums: Arc<[u32]>,
         charge: Arc<MemoryReservation>,
-        registration: Arc<Registration>,
     ) -> Self {
         Self {
             cache,
             inner,
             direct,
+            reads,
             segments,
             checksums,
             charge,
-            registration,
         }
     }
 }
@@ -294,11 +298,12 @@ impl SegmentSource for FileSegments {
     fn request(&self, id: SegmentId) -> SegmentFuture {
         let inner = self.inner.clone();
         let direct = self.direct.clone();
+        let reads = self.reads.clone();
         let cache = self.cache.clone();
         let spec = self.segments.get(*id as usize).copied();
         let expected = self.checksums.get(*id as usize).copied();
         let charge = self.charge.clone();
-        let registration = self.registration.clone();
+        let registration = self.reads.registration.clone();
         async move {
             let corrupt = |message: &str| {
                 to_vortex(failure::corrupt(format!(
@@ -325,7 +330,7 @@ impl SegmentSource for FileSegments {
                     identity: &identity,
                     alignment: spec.alignment,
                 },
-                &direct.reads,
+                &reads,
                 |deadline| {
                     let attempts = &attempts;
                     let direct = &direct;
@@ -370,9 +375,81 @@ impl SegmentSource for FileSegments {
                     resource: "query memory",
                 })
             })?;
-            registration.metrics().scan_bytes(bytes.len() as u64);
+            registration.record_scan_bytes(bytes.len() as u64);
             Ok(BufferHandle::new_host(bytes))
         }
         .boxed()
+    }
+}
+
+/// Persistent deletion pages of a file, decoded together through the cache.
+pub(super) struct FileDeletions {
+    cache: Arc<ReadCache>,
+    reads: QueryReads,
+}
+
+impl FileDeletions {
+    pub(super) fn new(cache: Arc<ReadCache>, reads: QueryReads) -> Self {
+        Self { cache, reads }
+    }
+
+    pub(super) async fn pages(
+        &self,
+        file: &FileState,
+        format: &AnalyticsFormatLimits,
+    ) -> Result<BTreeMap<u64, SelectionPage>, EngineError> {
+        let SelectionMode::Flat(object) = file.deleted().mode() else {
+            return Ok(BTreeMap::new());
+        };
+        let range = ByteRange::new(0, object.length(), object.length()).map_err(range_error)?;
+        let (table, history, id, rows) = file.deleted().domain();
+        let domain = Domain::new(
+            table.into(),
+            history.into(),
+            DomainKind::File(id.into()),
+            rows,
+        )
+        .map_err(failure::corrupt)?;
+        let pages = self
+            .cache
+            .object(
+                object,
+                &self.reads,
+                |deadline| async move {
+                    self.reads
+                        .once(object, range, deadline)
+                        .await
+                        .map(ByteBuffer::from)
+                },
+                |bytes| {
+                    selection::decode(
+                        bytes::Bytes::copy_from_slice(bytes.as_slice()),
+                        object,
+                        &domain,
+                        format.selection_page,
+                        format.zonemap,
+                    )
+                    .map_err(|error| match error {
+                        FormatError::ResourceExhausted(resource) => {
+                            EngineError::ResourceExhausted { resource }
+                        }
+                        FormatError::Unsupported(operation) => {
+                            EngineError::Unsupported { operation }
+                        }
+                        FormatError::Conflict(reason) => EngineError::Conflict {
+                            reason: reason.into(),
+                        },
+                        FormatError::Corruption(reason) => failure::corrupt(reason),
+                    })
+                },
+            )
+            .await?;
+        if pages.values().map(SelectionPage::cardinality).sum::<u64>()
+            != file.deleted().cardinality()
+        {
+            return Err(failure::corrupt("selection cardinality"));
+        }
+        self.reads.registration.record_scan_bytes(object.length());
+        Ok(pages)
     }
 }

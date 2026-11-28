@@ -14,8 +14,9 @@ use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::execution::spill_file::SpillFile;
 use tokio::sync::watch;
 
-use super::memory::QueryMemoryView;
 use super::request::Visibility;
+#[cfg(test)]
+use super::sample::ReadSample;
 use super::sample::{ErrorClass, QueryMetrics};
 use crate::common::identity::LogIdentity;
 use crate::domain::error::EngineError;
@@ -62,7 +63,7 @@ struct Entry {
     table: LogIdentity,
     visibility: Visibility,
     started: Instant,
-    memory: Arc<QueryMemoryView>,
+    memory: Arc<dyn MemoryPool>,
     spill: Mutex<BTreeMap<PathBuf, Weak<dyn SpillFile>>>,
     cancel: Cancel,
     progress: Mutex<Progress>,
@@ -169,7 +170,7 @@ impl Default for Registry {
 pub(crate) struct Registering {
     pub table: LogIdentity,
     pub visibility: Visibility,
-    pub memory: Arc<QueryMemoryView>,
+    pub memory: Arc<dyn MemoryPool>,
     pub metrics: Arc<QueryMetrics>,
 }
 
@@ -319,12 +320,25 @@ impl Registration {
         self.entry.id
     }
 
-    pub(crate) fn memory(&self) -> &Arc<QueryMemoryView> {
+    pub(crate) fn memory(&self) -> &Arc<dyn MemoryPool> {
         &self.entry.memory
     }
 
-    pub(crate) fn metrics(&self) -> &QueryMetrics {
-        &self.metrics
+    pub(crate) fn record_admitted(&self, waited: Duration) {
+        self.metrics.admitted(waited);
+    }
+
+    pub(crate) fn record_scan_file(&self) {
+        self.metrics.scan_file();
+    }
+
+    pub(crate) fn record_scan_bytes(&self, bytes: u64) {
+        self.metrics.scan_bytes(bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn metrics_sample(&self) -> ReadSample {
+        self.metrics.sample()
     }
 
     pub(crate) fn cancel(&self) {

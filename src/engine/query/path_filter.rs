@@ -56,7 +56,7 @@ pub(super) fn for_file(
     let path = Path::bind(function, &visibility.schema)?;
     // Vortex's native DOUBLE comparison distinguishes signed zeros. Leave
     // predicates using this operand to the residual SQL filter.
-    if path.target == arrow_schema::DataType::Float64 {
+    if !path.supports_vortex_pushdown() {
         return None;
     }
     let directory = visibility.directories.as_ref()?.files.as_ref()?;

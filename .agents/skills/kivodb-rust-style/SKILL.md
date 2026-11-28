@@ -18,7 +18,8 @@ below.
 
 Apply rules in this order when they conflict:
 
-1. AGENTS.md: the project structure contract and the correctness contracts.
+1. AGENTS.md and `.agents/engineering-contracts.md`: the project structure
+   contract and the correctness contracts.
 2. The Google Rust Style Guide, with the deviations in
    [references/deviations.md](references/deviations.md).
 3. The [Rust Style Guide](https://doc.rust-lang.org/style-guide/) and the

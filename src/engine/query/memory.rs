@@ -43,7 +43,7 @@ impl QueryMemory {
     }
 
     /// A counting view with this query's upper bound.
-    pub(crate) fn view(&self, name: String, limit_bytes: u64) -> Arc<QueryMemoryView> {
+    pub(crate) fn view(&self, name: String, limit_bytes: u64) -> Arc<dyn MemoryPool> {
         Arc::new(QueryMemoryView {
             name,
             pool: self.pool.clone(),
@@ -59,13 +59,13 @@ impl QueryMemory {
     /// The schema-bound plan supplies the number of operator instances.
     pub(crate) async fn admit(
         &self,
-        view: &Arc<QueryMemoryView>,
+        view: &Arc<dyn MemoryPool>,
         registration: &Registration,
         instances: u64,
         mut capture: impl FnMut() -> Result<QuerySnapshot, EngineError>,
     ) -> Result<(QuerySnapshot, MemoryGrant), EngineError> {
         let minimum = self.operator_min_bytes.saturating_mul(instances);
-        if minimum > view.limit as u64
+        if matches!(view.memory_limit(), MemoryLimit::Finite(limit) if minimum > limit as u64)
             || matches!(self.pool.memory_limit(), MemoryLimit::Finite(size) if minimum > size as u64)
         {
             return Err(EngineError::ResourceExhausted {
@@ -101,16 +101,15 @@ impl QueryMemory {
                     .saturating_add(minimum);
                 let grant = usize::try_from(grant).unwrap_or(usize::MAX);
                 // Never satisfiable within this query's bound: reject without waiting.
-                if grant > view.limit
+                if matches!(view.memory_limit(), MemoryLimit::Finite(limit) if grant > limit)
                     || matches!(self.pool.memory_limit(), MemoryLimit::Finite(size) if grant > size)
                 {
                     return Err(EngineError::ResourceExhausted {
                         resource: "query memory grant",
                     });
                 }
-                let pool: Arc<dyn MemoryPool> = view.clone();
                 let reservation =
-                    MemoryConsumer::new(format!("{} grant", view.name)).register(&pool);
+                    MemoryConsumer::new(format!("{} grant", view.name())).register(view);
                 if reservation.try_grow(grant).is_ok() {
                     return Ok((
                         snapshot,

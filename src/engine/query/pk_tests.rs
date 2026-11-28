@@ -10,11 +10,11 @@ use arrow_array::{
     StringArray, StructArray, TimestampMicrosecondArray, UInt64Array,
 };
 use datafusion::common::ScalarValue;
+use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::functions::core::expr_fn::get_field;
 use datafusion::prelude::{col, lit};
 
 use super::access::PkKeys;
-use super::memory::QueryMemoryView;
 use super::registry::Registration;
 use super::request::QueryLimits;
 use super::scan::ScanContext;
@@ -349,9 +349,8 @@ pub(crate) async fn footer_ranges(objects: &Memory, file: &FileState) -> Vec<Ran
 async fn released(
     service: &QueryService,
     registration: Weak<Registration>,
-    memory: &Arc<QueryMemoryView>,
+    memory: &Arc<dyn MemoryPool>,
 ) {
-    use datafusion::execution::memory_pool::MemoryPool;
     tokio::time::timeout(Duration::from_secs(10), async {
         // A Weak reference stops upgrading before Registration::drop removes the
         // registry entry. Wait for that removal through the registry protocol.

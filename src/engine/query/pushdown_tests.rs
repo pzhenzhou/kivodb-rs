@@ -740,7 +740,7 @@ impl Fixture {
     }
 
     fn reads(&self, context: &ScanContext) -> (u64, u64, usize, u64) {
-        let sample = context.base.reads.registration.metrics().sample();
+        let sample = context.base.reads.registration.metrics_sample();
         let reads = self.objects.ranges.lock().unwrap();
         (
             sample.scan_files,

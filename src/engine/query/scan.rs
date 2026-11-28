@@ -101,6 +101,18 @@ impl TaskQueue {
             .get(self.next.fetch_add(1, Ordering::Relaxed))
             .cloned()
     }
+
+    fn len(&self) -> usize {
+        self.tasks.len()
+    }
+
+    fn reset(&self) -> Self {
+        Self::new(self.tasks.clone())
+    }
+
+    fn record_emitted(&self, rows: u64) {
+        self.emitted.fetch_add(rows, Ordering::AcqRel);
+    }
 }
 
 pub(super) struct ScanExec {
@@ -176,7 +188,8 @@ async fn run(
                 .await
         }
         ScanTask::Tail(pages) => Ok(tail::scan(
-            context,
+            context.snapshot.clone(),
+            context.base.reads.registration.clone(),
             pages,
             projection,
             output,
@@ -189,7 +202,7 @@ impl fmt::Debug for ScanExec {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ScanExec")
-            .field("tasks", &self.queue.tasks.len())
+            .field("tasks", &self.queue.len())
             .finish_non_exhaustive()
     }
 }
@@ -199,7 +212,7 @@ impl DisplayAs for ScanExec {
         write!(
             formatter,
             "ScanExec: tasks={}, partitions={}",
-            self.queue.tasks.len(),
+            self.queue.len(),
             self.context.partitions
         )
     }
@@ -238,7 +251,7 @@ impl ExecutionPlan for ScanExec {
     fn reset_state(self: Arc<Self>) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         Ok(Arc::new(Self {
             context: self.context.clone(),
-            queue: Arc::new(TaskQueue::new(self.queue.tasks.clone())),
+            queue: Arc::new(self.queue.reset()),
             projection: self.projection.clone(),
             schema: self.schema.clone(),
             properties: self.properties.clone(),
@@ -311,9 +324,7 @@ impl ExecutionPlan for ScanExec {
             if limit.is_some() {
                 // Publish completed output before another partition admits
                 // more work. Already accepted tasks retain their owners.
-                completed
-                    .emitted
-                    .fetch_add(batch.num_rows() as u64, Ordering::AcqRel);
+                completed.record_emitted(batch.num_rows() as u64);
             }
             batch
         });

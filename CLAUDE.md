@@ -8,7 +8,7 @@ AGENTS.md holds the shared contributor rules and is authoritative. It is importe
 
 @AGENTS.md
 
-Its first section, "Primary principle: ASD-STE100", governs every answer, analysis, review and document, in English and in Chinese. This file adds only Claude Code working practice. Where this file and AGENTS.md seem to conflict, follow AGENTS.md and report the conflict.
+Its section "Primary principle: ASD-STE100" governs every answer, analysis, review and document, in English and in Chinese. This file adds only Claude Code working practice. Where this file and AGENTS.md seem to conflict, follow AGENTS.md and report the conflict.
 
 Claude Code also loads CLAUDE.md files from parent directories of the checkout. Such a file can describe an unrelated project. Apply only this repository's architecture, crate names and commands here.
 
@@ -26,7 +26,8 @@ Never weaken an acceptance check, skip a test, or widen a tolerance to obtain a 
 
 ## Side effects and recovery
 
-- Ask before actions that publish, send, spend, or change shared state: commits, pushes, artifacts, external messages, dependency or toolchain changes, and deletion of files that you did not create.
+AGENTS.md "Repository guardrails" lists the actions that need approval.
+
 - Commit only when asked. Stage only the files the request names (for example, "only files that affect compilation" means `src/` and build inputs, not docs or `tmp/`). Verify the staged tree alone before committing: `git stash push --keep-index --include-untracked`, build and test, then `git stash pop`.
 - Before retrying an external write (S3, a remote API), check whether the first attempt already took effect. This mirrors the repository's unknown-outcome contract.
 - Keep a recoverable version before a risky or large edit (a commit the user approved, or a scratch copy outside the repository).

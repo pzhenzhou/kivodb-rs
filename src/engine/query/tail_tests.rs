@@ -26,7 +26,8 @@ pub(crate) async fn cancellation_between_pages(service: &QueryService, snapshot:
     let pages = context.snapshot.visible_rows().tail();
     assert_eq!(pages.len(), 2);
     let mut stream = tail::scan(
-        context.clone(),
+        context.snapshot.clone(),
+        context.base.reads.registration.clone(),
         pages.into(),
         FileProjection::new(None),
         context.schema.clone(),

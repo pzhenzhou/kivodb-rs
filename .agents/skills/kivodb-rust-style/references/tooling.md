@@ -73,11 +73,17 @@ deslop-please --allow .agents/deslop-allow
 | `wide-directory` | Split modules by responsibility (`module-design.md` §1.8) |
 | `long-file` | Keep each Rust file within about 1,000 lines (`style-rules.md` §1, `SKILL.md` checklist #16) |
 
-Allowlist and remediation rules:
+Run it for every code change. Allowlist and remediation rules:
 
 - Fix new diagnostics from first principles and draw a before/after structure
   diagram for the user. Never hide diagnostics with mechanical file or item
   moves.
+- For `module-cycle` and `tangle`, ask: what is the intended layer of
+  abstraction, and which module belongs at which layer? Change the
+  dependencies to match the layers.
+- For `field-leak` and `shallow-module`, ask: why do these fields or functions
+  exist, and what are their patterns of use? Can a narrow interface hide them?
+  Fix the leaks of one module together, not one leak at a time.
 - Precedence is `AGENTS.md` / `.agents/engineering-contracts.md` >
   `module-design.md` semantic review > `deslop-please` heuristics.
 - Some diagnostics on existing code reflect valid contracts or conventions

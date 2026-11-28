@@ -15,7 +15,11 @@ cargo test --locked --lib write::                    # one module's tests (path 
 cargo test --locked --lib <test_name> -- --exact     # one test
 cargo bench --locked --bench wal_prepare             # WAL preparation profile (see test/bench/README.md)
 F3_ROWS=10000000 cargo test --release --locked --lib f3_directory_cost -- --ignored --nocapture  # F3 directory profile
+deslop-please --allow .agents/deslop-allow          # structure check; rules in the kivodb-rust-style tooling reference
 ```
+
+Select the Cargo feature combinations that the change affects. Do not assume
+that every feature must be enabled.
 
 S3/Catalog acceptance tests (`test/e2e/s3_catalog.rs`) need Docker. They run
 against a SeaweedFS fixture. Run `make e2e` when a change touches
