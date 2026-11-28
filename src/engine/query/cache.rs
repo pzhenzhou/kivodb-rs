@@ -1,13 +1,13 @@
-//! Read cache of one database (HLD part 6, E7).
+//! Read cache of one database.
 //!
 //! The cache holds Vortex segments, Vortex footers and whole small objects
 //! (deletion selections, bloom objects) under one byte-weighted capacity. It
-//! is not authoritative: a lookup that misses reads the object (6.5). Entries
+//! is not authoritative: a lookup that misses reads the object. Entries
 //! need no invalidation, because an `ObjectRef` pins immutable content.
 //!
 //! Origin bytes enter the cache only after verification. Foyer owns cache
 //! integrity; format decoders still validate every read. `FileSegments`
-//! bypasses Vortex's shared source for the one origin reread allowed by E7.
+//! bypasses Vortex's shared source to retry a checksum failure against the pinned object.
 mod flight;
 mod store;
 #[cfg(test)]
@@ -41,7 +41,7 @@ use crate::format::row_selection::{Domain, DomainKind, SelectionPage};
 use crate::format::zonemap::selection;
 use crate::storage::analytics::{ByteRange, FileState, ObjectRef, SelectionMode};
 
-/// One key space for every cached object (6.3).
+/// One key space for every cached object.
 enum CacheKey<'a> {
     Segment {
         object: &'a ObjectRef,
@@ -96,7 +96,7 @@ impl ReadCache {
         }
     }
 
-    /// Create the cache structure and start disk-tier recovery (6.5).
+    /// Create the cache structure and start disk-tier recovery.
     pub(super) async fn open(&self) -> Result<(), EngineError> {
         self.store.open().await
     }
@@ -258,10 +258,10 @@ pub(super) struct FileSegmentCache {
     object: Arc<ObjectRef>,
 }
 
-/// The segment source of a query file (6.2). It sits between the root
+/// The segment source of a query file. It sits between the root
 /// layout's `VerifyingSource` and Vortex's own source, which coalesces reads
 /// through `FileReader`. KivoDB owns this position, so the cache and the
-/// re-read of E7 do not depend on Vortex internals.
+/// retry after a checksum failure do not depend on Vortex internals.
 pub(super) struct FileSegments {
     cache: FileSegmentCache,
     inner: Arc<dyn SegmentSource>,
@@ -339,7 +339,7 @@ impl SegmentSource for FileSegments {
                         let buffer = if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
                             inner.request(id).await
                         } else {
-                            // Vortex shares only an in-progress future. Bypass it for E7
+                            // Vortex shares only an in-progress future. Bypass it on retry
                             // so an overlapping request cannot supply the first bad bytes.
                             direct
                                 .positioned(

@@ -58,7 +58,6 @@ impl Layer {
     /// Fixed-key dense construction reserves 54 B per entry plus 2 MiB.
     /// The measured peaks were 63,300,933 B / 1.2M entries and
     /// 194,154,886 B / 3.72M entries (at most 52.751 B per entry).
-    /// Source: tmp/index-review/ix-s5-02-local-components-r10.log.
     /// The fixed margin covers chunk and partial-node overhead. Small maps
     /// retain the sparse insertion allowance; this is an empirical reservation,
     /// not a proof of upstream allocator behavior. Completion checks the peak.

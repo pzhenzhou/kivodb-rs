@@ -1,5 +1,5 @@
 //! Query entry: registration, admission, snapshot, planning and the
-//! read-runtime task (HLD 1.2 component 1, 3.4, K5, K6, K9).
+//! read-runtime task.
 //!
 //! The caller's task only registers the query and waits for the planning
 //! outcome. All query work runs on kivodb's read runtime.
@@ -83,7 +83,7 @@ type Planned = Result<mpsc::Receiver<Message>, EngineError>;
 pub(crate) struct QueryObjects {
     /// Positioned reads of pinned objects.
     pub source: Arc<dyn RangeSource>,
-    /// The retry quota of the store (E4).
+    /// The retry quota of the store.
     pub retry_quota: Arc<RetryQuota>,
 }
 
@@ -165,26 +165,20 @@ impl QueryService {
         mut drop_started: watch::Receiver<String>,
         capture: impl FnMut(Visibility) -> Result<QuerySnapshot, EngineError> + Send + 'static,
     ) -> Result<QueryCursor, EngineError> {
-        if self.registry.is_sealed() {
-            return Err(EngineError::Closed);
-        }
-        let limits = QueryLimits::for_request(&request, &self.config)?;
-        let pending = self.pending.clone().try_acquire_owned().map_err(|_| {
-            EngineError::ResourceExhausted {
-                resource: "query admission queue",
-            }
-        })?;
-        request::own_parameters(&mut request, self.config.query.max_parameter_bytes)?;
-        let id = self.registry.next_id();
-        let registration = self.registry.register(
-            id,
-            Registering {
-                table: table.identity().clone(),
-                visibility: request.visibility,
-                memory: self.memory.view(format!("query {id}"), limits.memory_bytes),
-                metrics,
-            },
-        )?;
+        let (limits, pending, registration) = self
+            .register(&table, metrics, &mut request)
+            .inspect_err(|error| {
+                crate::common::log::failure(
+                    "kivodb::query",
+                    "query -> register",
+                    table.identity(),
+                    "admission",
+                    error,
+                )
+            })?;
+        log::debug!(target: "kivodb::query", table:debug = table.identity(),
+            query_id:display = registration.id(), visibility:debug = request.visibility;
+            "registered query");
         let mut observer = Observer(Some(registration.clone()));
         let (planned, outcome) = oneshot::channel();
         let service = self.clone();
@@ -195,7 +189,7 @@ impl QueryService {
                 .await;
             match binding {
                 Err(error) => {
-                    owner.fail(&error);
+                    owner.fail("query -> plan_request", &error);
                     let _ = planned.send(Err(owner.stop_reason()));
                 }
                 Ok(bound) => {
@@ -217,10 +211,39 @@ impl QueryService {
                     component: "query task",
                     reason: "ended without a planning outcome".into(),
                 };
-                registration.fail(&error);
+                registration.fail("query -> planning outcome", &error);
                 Err(error)
             }
         }
+    }
+
+    fn register(
+        &self,
+        table: &TableDef,
+        metrics: Arc<QueryMetrics>,
+        request: &mut QueryRequest,
+    ) -> Result<(QueryLimits, OwnedSemaphorePermit, Arc<Registration>), EngineError> {
+        if self.registry.is_sealed() {
+            return Err(EngineError::Closed);
+        }
+        let limits = QueryLimits::for_request(request, &self.config)?;
+        let pending = self.pending.clone().try_acquire_owned().map_err(|_| {
+            EngineError::ResourceExhausted {
+                resource: "query admission queue",
+            }
+        })?;
+        request::own_parameters(request, self.config.query.max_parameter_bytes)?;
+        let id = self.registry.next_id();
+        let registration = self.registry.register(
+            id,
+            Registering {
+                table: table.identity().clone(),
+                visibility: request.visibility,
+                memory: self.memory.view(format!("query {id}"), limits.memory_bytes),
+                metrics,
+            },
+        )?;
+        Ok((limits, pending, registration))
     }
 
     async fn plan_request(
@@ -316,12 +339,12 @@ impl QueryService {
         self.registry.cancel(id)
     }
 
-    /// Reject new queries (R8b). Running queries continue; queued queries return Closed.
+    /// Reject new queries. Running queries continue; queued queries return Closed.
     pub(crate) fn seal(&self) {
         self.registry.seal();
     }
 
-    /// Create the read cache when the database opens (HLD 6.5). A directory
+    /// Create the read cache when the database opens. A directory
     /// that cannot hold the disk tier fails the open.
     pub(crate) async fn open_cache(&self) -> Result<(), EngineError> {
         self.cache.open().await
@@ -370,7 +393,7 @@ impl QueryService {
             .for_query(registration)
     }
 
-    /// Wait until every registered query and result stream has ended (R8a).
+    /// Wait until every registered query and result stream has ended.
     pub(crate) async fn drained(&self) {
         self.registry.drained().await;
         self.cache.close().await;
@@ -394,7 +417,7 @@ impl QueryService {
             .await
         {
             Err(error) => {
-                registration.fail(&error);
+                registration.fail("query -> run -> prepare", &error);
                 let _ = planned.send(Err(registration.stop_reason()));
             }
             Ok(Prepared {
@@ -404,7 +427,7 @@ impl QueryService {
             }) => {
                 let (sender, receiver) = mpsc::channel(RESULT_QUEUE);
                 if planned.send(Ok(receiver)).is_err() {
-                    registration.fail(&EngineError::Cancelled);
+                    registration.fail("query -> run -> cursor handoff", &EngineError::Cancelled);
                     return;
                 }
                 // The stream holds the plan, which holds the snapshot. The
@@ -430,7 +453,7 @@ impl QueryService {
         }
     }
 
-    /// Steps 2–6 of HLD 3.4, then planning.
+    /// Pin the snapshot under the memory grant before binding it to the physical plan.
     async fn prepare(
         &self,
         registration: &Arc<Registration>,
@@ -473,6 +496,11 @@ impl QueryService {
                 cancellation.is_cancelled()
             })
             .await?;
+        // Report the pinned revision here. A later read of the table's live
+        // watermarks could describe a different snapshot.
+        log::debug!(target: "kivodb::query", query_id:display = registration.id(),
+            revision = snapshot.view().queryable(), checkpoint = snapshot.view().checkpoint(),
+            visibility:debug = bound.visibility; "resolved query snapshot");
         let snapshot = Arc::new(snapshot);
         cancelled()?;
         bound

@@ -413,12 +413,12 @@ impl<O: MetadataObjects> Database<O> {
         self.inner.lifecycle.is_active(identity)
     }
 
-    /// Registered queries of all tables, including queued and finishing ones (O1).
+    /// Registered queries of all tables, including queued and finishing ones.
     pub fn queries(&self) -> Result<Vec<QueryInfo>, crate::domain::error::EngineError> {
         self.inner.lifecycle.list_queries()
     }
 
-    /// Cancel one query with the same mark as its cursor (O2). Returns
+    /// Cancel one query with the same mark as its cursor. Returns
     /// `NotFound` when the query has already ended.
     pub fn cancel_query(&self, id: QueryId) -> Result<(), crate::domain::error::EngineError> {
         self.inner.lifecycle.cancel_query(id)
@@ -460,7 +460,7 @@ impl<O: MetadataObjects> Database<O> {
                         Some(owner) => owner.close().await.map_err(gc_startup::error),
                         None => Ok(()),
                     };
-                    // Readers keep table state; they end before the tables close (R8a).
+                    // Readers keep table state; they end before the tables close.
                     inner.lifecycle.queries_drained().await;
                     let lifecycle = inner.lifecycle.close().await;
                     inner.objects.write.close().await;

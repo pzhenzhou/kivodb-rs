@@ -18,25 +18,34 @@ use crate::write::{input, worker};
 impl Writer for WriteTable {
     fn submit_put(&self, input: Put) -> Result<PutTicket, EngineError> {
         self.submit(input.records, None)
+            .inspect_err(|error| self.log_rejection("submit_put -> submit", error))
     }
 
     fn submit_delete(&self, input: crate::api::Delete) -> Result<PutTicket, EngineError> {
         self.submit(input.keys, Some(crate::write::mutation::Kind::Delete))
+            .inspect_err(|error| self.log_rejection("submit_delete -> submit", error))
     }
 
     fn submit_update(&self, input: crate::api::Update) -> Result<PutTicket, EngineError> {
         self.submit(input.records, Some(crate::write::mutation::Kind::Update))
+            .inspect_err(|error| self.log_rejection("submit_update -> submit", error))
     }
 
     async fn exec(&self, _sql: String) -> Result<CommitResult, EngineError> {
-        self.available()?;
-        Err(EngineError::Unsupported {
-            operation: "SQL write",
-        })
+        self.available()
+            .and(Err(EngineError::Unsupported {
+                operation: "SQL write",
+            }))
+            .inspect_err(|error| self.log_rejection("exec", error))
     }
 }
 
 impl WriteTable {
+    #[track_caller]
+    fn log_rejection(&self, path: &'static str, error: &EngineError) {
+        crate::common::log::failure("kivodb::write", path, self.identity(), "admission", error);
+    }
+
     fn submit(
         &self,
         records: arrow_array::RecordBatch,
@@ -270,7 +279,7 @@ impl WriteTable {
                         .await
                         .is_err()
                     {
-                        accepted.finish(Err(EngineError::Closed));
+                        accepted.fail("submit -> mutation dispatch", EngineError::Closed);
                     }
                 });
             }

@@ -23,7 +23,7 @@ pub struct ArtifactCaps {
 }
 
 /// Immutable per-history format limits, once approved and persisted by an owner.
-/// There is deliberately no production Default: F3 must choose those values.
+/// Each history retains the limits used to encode its files.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AnalyticsFormatLimits {

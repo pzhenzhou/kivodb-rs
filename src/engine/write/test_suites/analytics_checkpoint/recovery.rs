@@ -155,7 +155,7 @@ async fn analytics_recovery_roots_only_then_tail_replay_and_original_result() {
     assert!(
         matches!(recovered.resolve_operation(first.operation.clone()).await.unwrap().state, OperationState::Committed(r) if r.result == first)
     );
-    // HLD L2: the Tail Delete is the newest version, so the PK lookup stops
+    // The tail delete is the newest version, so the PK lookup stops
     // in the Tail and finds no row. It does not use the stale base location.
     let key = EncodedKey::from_record(&deleted).unwrap();
     let query_snapshot = recovered.capture(Visibility::Indexed).unwrap();

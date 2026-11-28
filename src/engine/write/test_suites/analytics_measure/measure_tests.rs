@@ -1,4 +1,4 @@
-//! Real-path compaction measurement (CP-D-02).
+//! Measure compaction through the database write and publication paths.
 //!
 //! Every case drives the real write path: Put, flush publication and
 //! compaction jobs, on the same schedule as the layout simulator (one flush,

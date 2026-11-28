@@ -1,4 +1,4 @@
-//! The result stream of one query (HLD 1.1, 3.5, K6).
+//! The result stream of one query.
 use std::fmt;
 use std::sync::Arc;
 
@@ -97,10 +97,12 @@ fn closed_error(registration: &Registration) -> EngineError {
     if registration.is_cancelled() {
         registration.stop_reason()
     } else {
-        EngineError::ComponentFailed {
+        let error = EngineError::ComponentFailed {
             component: "query task",
             reason: "ended without a result".into(),
-        }
+        };
+        registration.fail("cursor::next -> closed_error", &error);
+        error
     }
 }
 
@@ -121,7 +123,7 @@ pub(crate) async fn forward(
             Ok(Some(batch)) => Message::Batch(batch),
             Ok(None) => Message::Finished,
             Err(error) => {
-                registration.fail(&error);
+                registration.fail("query -> forward", &error);
                 return;
             }
         };
@@ -129,17 +131,18 @@ pub(crate) async fn forward(
         tokio::select! {
             biased;
             () = registration.cancelled() => {
-                registration.fail(&registration.stop_reason());
+                registration.fail("query -> forward", &registration.stop_reason());
                 return;
             }
             sent = sender.send(message) => {
                 if sent.is_err() {
-                    registration.fail(&EngineError::Cancelled);
+                    registration.fail("query -> forward", &EngineError::Cancelled);
                     return;
                 }
             }
         }
         if finished {
+            log::debug!(target: "kivodb::query", query_id:display = registration.id(); "query stream finished");
             registration.set_state(QueryState::Finishing);
             return;
         }
@@ -162,7 +165,7 @@ mod tests {
         let failure = EngineError::InvalidInput {
             reason: "strict conversion".into(),
         };
-        registration.fail(&failure);
+        registration.fail("test", &failure);
         drop(sender);
         assert!(receiver.recv().await.is_none());
         assert!(
@@ -199,9 +202,12 @@ mod tests {
                     assert!(matches!(cursor.next().await, Err(EngineError::Cancelled)));
                 }
                 _ => {
-                    registration.fail(&EngineError::Corruption {
-                        reason: "partition".into(),
-                    });
+                    registration.fail(
+                        "test",
+                        &EngineError::Corruption {
+                            reason: "partition".into(),
+                        },
+                    );
                     cursor.cancel();
                     assert!(matches!(
                         cursor.next().await,

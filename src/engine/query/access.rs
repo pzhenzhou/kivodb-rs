@@ -1,4 +1,4 @@
-//! Access-path choice and base-file candidates (HLD L1, P1–P4, 4.1.4).
+//! Access-path choice and base-file candidates.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -20,7 +20,7 @@ use crate::storage::analytics::FileState;
 #[path = "prune.rs"]
 mod prune;
 
-/// The complete primary keys that a query's filters fix (L1).
+/// The complete primary keys that a query's filters fix.
 pub(super) struct PkKeys {
     pub keys: Vec<EncodedKey>,
 }
@@ -205,7 +205,7 @@ fn typed_literal<'a>(
         .then_some((FieldPath(path), value))
 }
 
-/// Base files that can contain rows of a query (P2).
+/// Base files that can contain rows of a query.
 pub(super) struct Candidates;
 
 /// The count includes files rejected by statistics before scan tasks are built.
@@ -299,7 +299,7 @@ impl Candidates {
     }
 }
 
-/// The columns that a base task reads from one file (4.1.4).
+/// The columns that a base task reads from one file.
 #[derive(Clone)]
 pub(super) struct FileProjection {
     columns: Option<Vec<usize>>,

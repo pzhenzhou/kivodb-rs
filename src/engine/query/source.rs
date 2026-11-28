@@ -1,5 +1,4 @@
-//! One base task: the visible rows of one data file through Vortex (HLD 1.5,
-//! M4, E7, 6.2).
+//! One base task: the visible rows of one data file through Vortex.
 //!
 //! The task computes the visible-row selection before the projected scan.
 //! A nonempty increment requires a PK pre-read through the same `FileReader`
@@ -47,7 +46,7 @@ use crate::domain::failure;
 use crate::storage::segment_checksum;
 
 /// Vortex splits that one base task advances at a time. Vortex cuts splits
-/// at multiples of 8192 rows, and a default file has at most 16384 rows (K3).
+/// at multiples of 8192 rows, and a default file has at most 16384 rows.
 const TASK_SPLITS: usize = 2;
 
 /// What every base task of one query shares.
@@ -68,7 +67,7 @@ pub(super) struct ScanOptions<'a> {
     pub fetch: Option<usize>,
 }
 
-/// Two Vortex splits per task (K2, K3).
+/// Two Vortex splits per task.
 pub(super) const BASE_TASK_ROWS: u64 = 16_384;
 
 /// Shared immutable inputs of all row-range tasks of one file.
@@ -473,7 +472,7 @@ impl DataSource for VisibleFileSource {
     }
 
     // `row_count` and `byte_size` keep the default `Absent`: the physical
-    // file size does not describe the visible rows (T3).
+    // file size does not describe the visible rows.
 
     // Expanded form of the `#[async_trait]` signature declared by Vortex.
     fn scan<'life0, 'async_trait>(
@@ -503,7 +502,7 @@ impl DataSource for VisibleFileSource {
         })
     }
 
-    // The scan operator reports no statistics (T3), so the adapter needs
+    // The scan operator reports no statistics, so the adapter needs
     // none, and reading them would cost I/O.
     fn field_statistics<'life0, 'life1, 'async_trait>(
         &'life0 self,

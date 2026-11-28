@@ -35,7 +35,7 @@ pub(super) struct RowFetch<'a> {
 
 impl RowFetch<'_> {
     /// Group hits by raw revision or data file. Each base stream reads one
-    /// selection and only projected columns. At most T_q files advance at once.
+    /// selection and only projected columns. The query's partition limit bounds concurrent files.
     pub(super) async fn fetch(
         &self,
         hits: Vec<KeyHit>,

@@ -23,7 +23,7 @@ pub use crate::common::identity::{LogIdentity, OperationId, RevisionToken};
 pub use crate::domain::record::OperationResult;
 pub use crate::query::{QueryCursor, QueryErrorCounts, QueryId, QueryInfo, QueryState, ReadSample};
 
-/// The visibility boundary of one query (HLD 3.3). One query has one mode.
+/// The visibility boundary of one query. One query has one mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Visibility {
     /// Data through Q. Callers await queryability of a returned revision first.
@@ -34,7 +34,7 @@ pub enum Visibility {
 }
 
 /// A SQL query against one table. `threads` and `memory_bytes` can only lower
-/// the configured defaults (K8).
+/// the configured defaults.
 #[derive(Clone, Debug)]
 pub struct QueryRequest {
     pub sql: String,

@@ -30,7 +30,7 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
             let permit = match service.cpu.clone().acquire_owned().await {
                 Ok(p) => p,
                 Err(_) => {
-                    accepted.finish(Err(failed()));
+                    accepted.fail("worker::prepare", failed());
                     return;
                 }
             };
@@ -150,10 +150,10 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
                             // by the completed preparation task. Close drains Accepted
                             // before closing this sender.
                             if sender.send(Work::Put(Box::new(prepared))).await.is_err() {
-                                accepted.finish(Err(EngineError::Closed));
+                                accepted.fail("worker::prepare", EngineError::Closed);
                             }
                         }
-                        None => accepted.finish(Err(EngineError::Closed)),
+                        None => accepted.fail("worker::prepare", EngineError::Closed),
                     }
                     #[cfg(test)]
                     accepted
@@ -162,10 +162,10 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
                         .prepared
                         .fetch_add(1, Ordering::Release);
                 }
-                Ok(Err(e)) => accepted.finish(Err(e)),
+                Ok(Err(e)) => accepted.fail("worker::prepare", e),
                 Err(_) => {
                     mark_service_failed(&service);
-                    accepted.finish(Err(failed()));
+                    accepted.fail("worker::prepare", failed());
                 }
             }
         });
@@ -200,7 +200,10 @@ fn decide(
     let decided_at = tokio::time::Instant::now();
     while let Some(p) = candidates.pop_front() {
         let Some(revision) = publication.next_revision() else {
-            p.accepted.finish(Err(input::invalid("revision exhausted")));
+            p.accepted.fail(
+                "worker::run -> decide",
+                input::invalid("revision exhausted"),
+            );
             continue;
         };
         let original = OperationResult {
@@ -212,16 +215,19 @@ fn decide(
         let envelope = match p.payload.finalize(original.clone()) {
             Ok(e) => e,
             Err(e) => {
-                p.accepted.finish(Err(wal_rejected(e)));
+                p.accepted.fail("worker::run -> decide", wal_rejected(e));
                 continue;
             }
         };
         let size = envelope.len();
         let limit = table.service.config.write.max_group_encoded_bytes;
         if size > limit || size.saturating_add(16) > i32::MAX as u64 {
-            p.accepted.finish(Err(EngineError::ResourceExhausted {
-                resource: "single encoded record",
-            }));
+            p.accepted.fail(
+                "worker::run -> decide",
+                EngineError::ResourceExhausted {
+                    resource: "single encoded record",
+                },
+            );
             continue;
         }
         if bytes.saturating_add(size) > limit
@@ -267,16 +273,19 @@ fn decide(
             retained_budget,
             reservation,
         ) {
-            p.accepted.finish(Err(e));
+            p.accepted.fail("worker::run -> decide", e);
             continue;
         }
         if table.service.config.backlog.enabled
             && next.bytes.saturating_sub(publication.bytes)
                 > p.accepted.bytes.load(Ordering::Acquire)
         {
-            p.accepted.finish(Err(EngineError::Backlog {
-                reason: "prepared record exceeds reserved completion headroom",
-            }));
+            p.accepted.fail(
+                "worker::run -> decide",
+                EngineError::Backlog {
+                    reason: "prepared record exceeds reserved completion headroom",
+                },
+            );
             continue;
         }
         publication = next;
@@ -333,7 +342,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
                 Work::Put(p) => pending.push_back(*p),
                 Work::Mutation(accepted, kind, input, columns) => {
                     if table.service.health.is_failed() {
-                        accepted.finish(Err(failed()));
+                        accepted.fail("worker::run", failed());
                         continue;
                     }
                     match super::mutation::prepare(accepted.clone(), kind, input, columns).await {
@@ -342,7 +351,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
                             pending.push_back(p);
                         }
                         Err(e) => {
-                            accepted.finish(Err(e));
+                            accepted.fail("worker::run -> mutation::prepare", e);
                             continue;
                         }
                     }
@@ -393,7 +402,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
         };
         if table.service.health.is_failed() {
             for p in pending.drain(..) {
-                p.accepted.finish(Err(failed()));
+                p.accepted.fail("worker::run", failed());
             }
             continue;
         }
@@ -484,7 +493,12 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
                     publication.last_write.ingestion = now.elapsed();
                     (old, removed)
                 };
+                // The receipt covers the complete group. Publish I before waking
+                // observers so an acknowledged write is visible to a real-time read.
                 drop(old);
+                log::debug!(target: "kivodb::write", table:debug = table.definition.identity(),
+                    first_revision = first, last_revision = last, operations = decision.selected.len();
+                    "published durable write group");
                 table.service.index_lane.request(&table);
                 for (p, result) in decision.selected.iter().zip(decision.results) {
                     p.accepted.finish(Ok(result));
@@ -526,7 +540,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
                         },
                         e => e.clone(),
                     };
-                    p.accepted.finish(Err(error));
+                    p.accepted.fail("worker::run", error);
                 }
             }
         }

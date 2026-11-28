@@ -224,8 +224,8 @@ impl WriteTable {
         self.pin(Visibility::Indexed).map(|(view, _)| view)
     }
 
-    /// Pin one query's relation (V3). A real-time capture also pins (Q, I]
-    /// in the same publication lock. No I/O or decoding happens here (R2a).
+    /// Pin one query's relation. A real-time capture also pins (Q, I]
+    /// in the same publication lock. No I/O or decoding happens here.
     pub(crate) fn capture(&self, visibility: Visibility) -> Result<QuerySnapshot, EngineError> {
         let (view, delta) = self.pin(visibility)?;
         Ok(QuerySnapshot::new(view, delta.map(Increment::new)))

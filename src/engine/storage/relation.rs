@@ -7,7 +7,7 @@ use super::variant_field;
 use crate::common::schema::{Field as DeclaredField, LogicalType, TableDef};
 
 /// The canonical Arrow schema of a table. It holds only declared
-/// fields, never internal columns (D4).
+/// fields, never internal columns.
 pub(crate) fn table_schema(table: &TableDef) -> SchemaRef {
     Arc::new(Schema::new(
         table.fields().iter().map(arrow_field).collect::<Fields>(),
@@ -22,7 +22,7 @@ pub(crate) fn arrow_field(field: &DeclaredField) -> Field {
 }
 
 /// The canonical Arrow type of a declared type. Put accepts these physical
-/// types (`write::input::bind`); Json values are UTF-8 text.
+/// types (`write::input::Columns::bind`); Json values are UTF-8 text.
 pub(crate) fn arrow_type(logical: &LogicalType) -> DataType {
     match logical {
         LogicalType::Bool => DataType::Boolean,

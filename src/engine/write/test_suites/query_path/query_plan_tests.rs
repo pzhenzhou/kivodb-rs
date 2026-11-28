@@ -28,7 +28,7 @@ async fn drain(cursor: &mut QueryCursor) -> Result<Vec<arrow_array::RecordBatch>
 }
 
 /// Run `sql` to its end and release the cursor. Close waits for an
-/// unreleased cursor (R8a).
+/// unreleased cursor.
 async fn rows(table: &WriteTable, sql: &str) -> Result<Vec<arrow_array::RecordBatch>, EngineError> {
     let mut cursor = table.query(indexed(sql)).await?;
     drain(&mut cursor).await
@@ -53,7 +53,7 @@ async fn scans_run_on_the_read_runtime_and_reset_returns_the_same_rows() {
         .collect();
     let expected: Vec<_> = model.keys().copied().collect();
     indexed_rows(&table, input).await;
-    // Q == I, so real-time visibility plans like indexed (V7).
+    // Q == I, so real-time visibility plans like indexed.
     for request in [
         indexed("SELECT * FROM scan"),
         QueryRequest::new("SELECT id FROM scan"),
@@ -143,7 +143,7 @@ async fn sql_is_select_or_explain_over_the_one_table() {
         .unwrap();
     assert_eq!((batches.len(), counts.value(0)), (1, 0));
 
-    // Exact visible counts let DataFusion answer without a scan (T3).
+    // Exact visible counts let DataFusion answer without a scan.
     let plans: Vec<String> = rows(&table, "EXPLAIN SELECT count(*) FROM scope")
         .await
         .unwrap()

@@ -1,4 +1,4 @@
-//! Stage S3 publication accounting uses real Put and checkpoint construction.
+//! Zone map publication accounting uses real Put and checkpoint construction.
 use super::super::publication_tests;
 use super::*;
 use crate::api::{QueryableTracker, ServiceLifecycle, Writer};

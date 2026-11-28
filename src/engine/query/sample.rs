@@ -1,4 +1,4 @@
-//! Per-table read metrics in pull mode (HLD O4–O7, 9.5).
+//! Per-table read metrics in pull mode.
 //!
 //! Only metrics whose data exists in the current call chain are recorded:
 //! finished queries, errors by class, duration and admission wait.

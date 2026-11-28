@@ -1,4 +1,4 @@
-//! Vortex executor of one query (HLD K5, K6).
+//! Vortex executor of one query.
 //!
 //! Vortex spawns its I/O and decode tasks through this executor. Each task
 //! runs on the read runtime and holds the query registration, so Close and

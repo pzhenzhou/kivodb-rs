@@ -1,4 +1,4 @@
-//! Running-query registry: identity, state, cancellation and drain (HLD K5, O1, O2, R8a).
+//! Running-query registry: identity, state, cancellation and drain.
 //!
 //! A `Registration` is shared by the query task and the result cursor. The
 //! registry entry is removed when the last holder drops it, so Close waits for
@@ -32,7 +32,7 @@ impl fmt::Display for QueryId {
     }
 }
 
-/// Lifecycle state shown by the running-query list (O1).
+/// Lifecycle state shown by the running-query list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueryState {
     /// Waiting for memory admission. The query holds no snapshot.
@@ -44,7 +44,7 @@ pub enum QueryState {
     Finishing,
 }
 
-/// One row of the running-query list (O1).
+/// One row of the running-query list.
 #[derive(Clone, Debug)]
 pub struct QueryInfo {
     pub id: QueryId,
@@ -71,7 +71,7 @@ struct Entry {
 
 /// The cancellation mark in two forms that `set` changes together: a watch
 /// for tasks that await it, and the flag that object reads check before they
-/// schedule new work (`RangeSource` contract, K5).
+/// schedule new work through `RangeSource`.
 #[derive(Default)]
 struct Cancel {
     watch: watch::Sender<Option<EngineError>>,
@@ -183,7 +183,7 @@ impl Registry {
         QueryId(self.next.fetch_add(1, Ordering::Relaxed))
     }
 
-    /// Fails with `Closed` after `seal` (R8b).
+    /// Fails with `Closed` after `seal`.
     pub(crate) fn register(
         self: &Arc<Self>,
         id: QueryId,
@@ -232,7 +232,7 @@ impl Registry {
     }
 
     /// Signal the query's cancellation mark. It uses the same mark as the
-    /// result cursor (O2, R8c).
+    /// result cursor.
     pub(crate) fn cancel(&self, id: QueryId) -> Result<(), EngineError> {
         let entry = self
             .entries
@@ -386,13 +386,18 @@ impl Registration {
     }
 
     /// Record the first failure of this query and move it to `Finishing`.
-    pub(crate) fn fail(&self, error: &EngineError) {
+    #[track_caller]
+    pub(crate) fn fail(&self, path: &'static str, error: &EngineError) {
         self.entry.cancel.set(error);
         let error = self.stop_reason();
         if let Ok(mut progress) = self.entry.progress.lock() {
             progress.state = QueryState::Finishing;
-            progress.error.get_or_insert(ErrorClass::of(&error));
+            if progress.error.is_some() {
+                return;
+            }
+            progress.error = Some(ErrorClass::of(&error));
         }
+        crate::common::log::failure("kivodb::query", path, &self.entry.table, self.id(), &error);
     }
 }
 

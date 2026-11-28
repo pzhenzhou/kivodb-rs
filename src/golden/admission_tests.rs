@@ -17,7 +17,7 @@ async fn structural_write_errors_under_q_retained_pressure() -> Result<()> {
         config.write.index_retained_bytes / index_node_charge(limits.directory_page.decoded)?;
     let db = Database::initialize(Arc::new(Memory::default()), config, "db".into()).await?;
     let table = create(&db, Table::Telemetry).await?;
-    // The key-only Update from L2 telemetry/base/17.
+    // This update supplies only the primary key columns.
     let keys = [
         ("t0", "d3", 119),
         ("t1", "d0", 1),
