@@ -42,6 +42,40 @@ struct Observation {
     output: oracle::Output,
     error: Option<EngineError>,
 }
+
+struct WindowProgress {
+    last_checkpoint: u64,
+    last_files: u64,
+    start_checks: u64,
+    advances: usize,
+    decreases: usize,
+}
+
+impl WindowProgress {
+    fn new(start_checkpoint: u64, start_files: u64, start_checks: u64) -> Self {
+        Self {
+            last_checkpoint: start_checkpoint,
+            last_files: start_files,
+            start_checks,
+            advances: 0,
+            decreases: 0,
+        }
+    }
+
+    fn observe(&mut self, checkpoint: u64, base_files: u64) {
+        self.advances += usize::from(checkpoint > self.last_checkpoint);
+        self.last_checkpoint = checkpoint;
+        self.decreases += usize::from(base_files < self.last_files);
+        self.last_files = base_files;
+    }
+
+    fn satisfied(&self, cumulative_checks: u64) -> bool {
+        self.advances >= 2
+            && self.decreases > 0
+            && cumulative_checks.saturating_sub(self.start_checks) >= 1
+    }
+}
+
 async fn run_table(
     t: &WriteTable,
     name: Table,
@@ -72,9 +106,11 @@ async fn main_phase(
     let read = async {
         // Both writers use the public write API. Only automatic maintenance
         // can install a physical rewrite during this observation window.
-        t.start_install_window();
+        let (start, start_checks) = t.start_install_window();
         let mut seen = Vec::new();
-        let (mut last_checkpoint, mut last_files, mut advances, mut decreases) = (0, 0, 0, 0);
+        let mut progress = WindowProgress::new(start.checkpoint, start.files, start_checks);
+        let mut latest_checks = start_checks;
+        let mut drain_deadline = None;
         loop {
             for v in [Visibility::RealTime, Visibility::Indexed] {
                 for mut case in queries::cases(name) {
@@ -102,10 +138,8 @@ async fn main_phase(
                             false,
                         );
                     }
-                    advances += usize::from(c > last_checkpoint);
-                    last_checkpoint = c;
-                    decreases += usize::from(sample.base_files < last_files);
-                    last_files = sample.base_files;
+                    latest_checks = sample.compaction.checks;
+                    progress.observe(c, sample.base_files);
                     seen.push(Observation {
                         case,
                         lo,
@@ -113,22 +147,51 @@ async fn main_phase(
                         output,
                         error,
                     });
+                    if active.load(Ordering::Acquire) == 0 && progress.satisfied(latest_checks) {
+                        break;
+                    }
+                }
+                if active.load(Ordering::Acquire) == 0 && progress.satisfied(latest_checks) {
+                    break;
                 }
             }
             if active.load(Ordering::Acquire) == 0 {
-                break;
+                if progress.satisfied(latest_checks) {
+                    break;
+                }
+                let deadline = *drain_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(5));
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
         }
         report.coverage(
             "L2",
             "automatic checkpoint advances >= 2",
-            advances,
-            advances >= 2,
+            progress.advances,
+            progress.advances >= 2,
         );
         let (window, end) = t.finish_install_window();
-        report.line(&format!("automatic rewrite history={:?} start={:?} end={end:?} installs={} merges={} sampled_decreases={decreases} witnesses={:?}",t.identity(),window.start,window.rewrites,window.merges,window.witnesses));
-        report.coverage("L2", "base file count decreases", decreases, decreases > 0);
-        let checks = t.maintenance_sample().compaction.checks;
+        report.line(&format!(
+            "automatic rewrite history={:?} start={:?} end={end:?} start_checks={} end_checks={} installs={} merges={} sampled_decreases={} witnesses={:?}",
+            t.identity(),
+            window.start,
+            window.start_checks,
+            window.end_checks,
+            window.rewrites,
+            window.merges,
+            progress.decreases,
+            window.witnesses
+        ));
+        report.coverage(
+            "L2",
+            "base file count decreases",
+            progress.decreases,
+            progress.decreases > 0,
+        );
+        let checks = window.checks();
         report.coverage(
             "L2",
             "automatic compaction checks >= 1",
@@ -361,9 +424,31 @@ fn automatic(dir: &tempfile::TempDir, profile: &str) -> crate::common::config::K
     let mut c = config(dir, profile);
     c.checkpoint.interval = Duration::from_millis(50);
     c.checkpoint.trigger_bytes = 8192;
+    c.checkpoint.rows_per_file = 64;
     c.compaction.enabled = true;
     c.compaction.interval = Duration::from_millis(50);
     c
+}
+
+#[test]
+fn window_progress_counts_only_in_window_advances_and_checks() {
+    let mut progress = WindowProgress::new(3, 2, 4);
+    progress.observe(3, 2);
+    assert_eq!((progress.advances, progress.decreases), (0, 0));
+    assert!(!progress.satisfied(4));
+
+    progress.observe(4, 3);
+    assert_eq!((progress.advances, progress.decreases), (1, 0));
+    assert!(!progress.satisfied(5));
+
+    progress.observe(5, 4);
+    assert_eq!((progress.advances, progress.decreases), (2, 0));
+    assert!(!progress.satisfied(5));
+
+    progress.observe(5, 1);
+    assert_eq!((progress.advances, progress.decreases), (2, 1));
+    assert!(!progress.satisfied(4));
+    assert!(progress.satisfied(5));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

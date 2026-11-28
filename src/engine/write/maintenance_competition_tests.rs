@@ -159,3 +159,79 @@ async fn single_file_rewrite_counts_only_inside_install_window() {
     eprintln!("single {window:?} end={installed:?}");
     db.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn install_window_excludes_outside_checkpoints_and_checks() {
+    use crate::api::CheckpointTracker;
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = configured(&directory);
+    config.checkpoint.interval = Duration::ZERO;
+    config.checkpoint.trigger_bytes = u64::MAX;
+    config.compaction.enabled = true;
+    config.compaction.interval = Duration::from_secs(60);
+    config.write.maintenance_bytes += config.compaction.memory_bytes;
+    let db = Database::initialize(Arc::new(Memory::default()), config, "db".into())
+        .await
+        .unwrap();
+    let table = create_table(&db, "events").await;
+
+    let first = table.put(batch(vec![1])).await.unwrap().revision();
+    table.await_queryable(first.clone()).await.unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    table.discard_local_checkpoint().await.unwrap();
+    let pre = table.request_compaction().unwrap().wait().await.unwrap();
+    assert!(pre.publication.is_none());
+    assert!(table.maintenance_sample().compaction.checks >= 1);
+    assert!(table.progress().unwrap().checkpoint().revision >= first.revision);
+    assert!(table.maintenance_sample().base_files >= 1);
+
+    let (idle_start, idle_start_checks) = table.start_install_window();
+    let (idle, idle_end) = table.finish_install_window();
+    assert!(idle_start.checkpoint >= 1);
+    assert!(idle_start.files >= 1);
+    assert!(idle_start_checks >= 1);
+    assert_eq!(idle_end.checkpoint, idle_start.checkpoint);
+    assert_eq!((idle.checks(), idle.rewrites, idle.merges), (0, 0, 0));
+
+    let (start, start_checks) = table.start_install_window();
+    let second = table.put(batch(vec![2, 3, 4])).await.unwrap().revision();
+    table.await_queryable(second.clone()).await.unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    table.discard_local_checkpoint().await.unwrap();
+    let during = table.request_compaction().unwrap().wait().await.unwrap();
+    assert!(during.publication.is_none());
+    assert!(table.maintenance_sample().compaction.checks > start_checks);
+    assert!(
+        CheckpointTracker::await_checkpoint(&table, second)
+            .await
+            .is_ok()
+    );
+
+    let (in_window, end) = table.finish_install_window();
+    let recorded_checks = in_window.checks();
+    assert!(end.checkpoint > start.checkpoint);
+    assert!(recorded_checks >= 1);
+    assert_eq!(
+        in_window.end_checks,
+        in_window.start_checks + recorded_checks
+    );
+
+    let third = table
+        .put(batch(vec![5, 6, 7, 8, 9, 10]))
+        .await
+        .unwrap()
+        .revision();
+    table.await_queryable(third.clone()).await.unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    table.discard_local_checkpoint().await.unwrap();
+    let post = table.request_compaction().unwrap().wait().await.unwrap();
+    assert!(post.publication.is_none());
+    assert!(table.maintenance_sample().compaction.checks > in_window.end_checks);
+    assert!(table.progress().unwrap().checkpoint().revision >= third.revision);
+    assert_eq!(in_window.checks(), recorded_checks);
+
+    assert!(db.close().await.unwrap().unresolved_operation.is_none());
+}
