@@ -1,0 +1,19 @@
+format_version = 1
+[threads]
+total = 8
+[s3]
+prefix = "kivodb-bench"
+[write]
+index_workspace_bytes = 268435456
+maintenance_bytes = 805306368
+[checkpoint]
+publish = true
+interval = "40s"
+[backlog]
+enabled = true
+[compaction]
+enabled = true
+[analytics_write]
+shred_max_fields = 16
+shred_min_percent = 5
+scratch_bytes = 67108864

@@ -1,0 +1,237 @@
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+
+use crate::operation::{Job, Mutation};
+use crate::settings::{Arrival, RunKind, Settings};
+use crate::workload::{Generator, SchemaPhase, mix};
+
+pub struct Clock {
+    pub next: Instant,
+    pub ordinal: u64,
+    rate: f64,
+    arrival: Arrival,
+    seed: u64,
+    start: Instant,
+}
+
+impl Clock {
+    pub fn new(start: Instant, rate: f64, arrival: Arrival, seed: u64, end: Instant) -> Self {
+        Self {
+            next: if rate == 0.0 { end } else { start },
+            ordinal: 0,
+            rate,
+            arrival,
+            seed,
+            start,
+        }
+    }
+
+    /// Map ordinal to its exact cumulative arrival offset for piecewise-constant burst traffic:
+    /// 1 second at 2.5x target followed by 3 seconds at 0.5x target (4-second period, mean 1.0x).
+    fn burst_offset_seconds(ordinal: u64, rate: f64) -> f64 {
+        let cycle_arrivals = 4.0 * rate;
+        let burst_arrivals = 2.5 * rate;
+        let pos = ordinal as f64;
+        let cycle = (pos / cycle_arrivals).floor();
+        let rem = pos - cycle * cycle_arrivals;
+        let in_cycle = if rem < burst_arrivals {
+            rem / burst_arrivals
+        } else {
+            1.0 + (rem - burst_arrivals) / (0.5 * rate)
+        };
+        cycle * 4.0 + in_cycle
+    }
+
+    pub fn advance(&mut self, end: Instant) {
+        self.ordinal += 1;
+        let max_offset = end.saturating_duration_since(self.start).as_secs_f64();
+        let target = match self.arrival {
+            Arrival::Steady => {
+                let offset = (self.ordinal as f64 / self.rate).min(max_offset);
+                self.start + Duration::from_secs_f64(offset)
+            }
+            Arrival::Burst => {
+                let offset = Self::burst_offset_seconds(self.ordinal, self.rate).min(max_offset);
+                self.start + Duration::from_secs_f64(offset)
+            }
+            Arrival::Poisson => {
+                let uniform = (mix(self.seed.wrapping_add(self.ordinal)) >> 11) as f64;
+                let unit = -((uniform + 1.0) / (1u64 << 53) as f64).ln();
+                let step =
+                    (unit / self.rate).min(end.saturating_duration_since(self.next).as_secs_f64());
+                self.next + Duration::from_secs_f64(step)
+            }
+        };
+        self.next = target.max(self.next + Duration::from_nanos(1));
+    }
+}
+
+pub struct Keys {
+    pub next: i64,
+    live: VecDeque<i64>,
+    limit: usize,
+}
+
+impl Keys {
+    pub fn new(settings: &Settings) -> Self {
+        let next = settings.preload_rows as i64;
+        Self {
+            next,
+            live: ((next - settings.active_rows.min(settings.preload_rows) as i64)..next).collect(),
+            limit: settings.active_rows,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.live.len()
+    }
+
+    pub fn job(
+        &mut self,
+        settings: &Settings,
+        random: u64,
+        phase: SchemaPhase,
+    ) -> crate::Result<Job> {
+        let choice = random
+            % (u64::from(settings.insert_weight)
+                + u64::from(settings.correct_weight)
+                + u64::from(settings.delete_weight));
+        let op = if choice < u64::from(settings.insert_weight) {
+            Mutation::Insert
+        } else if choice < u64::from(settings.insert_weight) + u64::from(settings.correct_weight) {
+            Mutation::Correct
+        } else {
+            Mutation::Delete
+        };
+        if !matches!(op, Mutation::Insert) && self.live.len() < settings.batch_rows {
+            return Err("active key set exhausted at the requested mutation mix".into());
+        }
+        let mut ids = Vec::with_capacity(settings.batch_rows);
+        for index in 0..settings.batch_rows {
+            let key = match op {
+                Mutation::Insert => {
+                    let id = self.next;
+                    self.next += 1;
+                    id
+                }
+                Mutation::Correct | Mutation::Delete => {
+                    let sample = mix(random.wrapping_add(index as u64));
+                    let len = self.live.len();
+                    // The hot range contains the most recently active one percent of keys.
+                    let width = if sample % 100 < u64::from(settings.write_hot_percent) {
+                        (len / 100).max(1)
+                    } else {
+                        len
+                    };
+                    let idx = len - width + (mix(sample) as usize % width);
+                    self.live
+                        .swap_remove_front(idx)
+                        .ok_or("missing active key")?
+                }
+            };
+            ids.push(key);
+        }
+        if !matches!(op, Mutation::Delete) {
+            self.live.extend(ids.iter().copied());
+            self.live
+                .drain(..self.live.len().saturating_sub(self.limit));
+        }
+        Ok(Job::Write { op, ids, phase })
+    }
+}
+
+pub fn read(settings: &Settings, generator: &Generator, ordinal: u64, row_clock: i64) -> Job {
+    let policy_count = settings.policies.len() as u64;
+    let random = mix(settings.seed ^ (ordinal / policy_count));
+    let weight_sum: u64 = generator
+        .workload
+        .queries
+        .iter()
+        .map(|query| u64::from(query.weight))
+        .sum();
+    let mut weight = random % weight_sum;
+    let query_index = if settings.run_kind == RunKind::Smoke {
+        ordinal as usize / settings.policies.len() % generator.workload.queries.len()
+    } else {
+        generator
+            .workload
+            .queries
+            .iter()
+            .position(|query| {
+                if weight < u64::from(query.weight) {
+                    true
+                } else {
+                    weight -= u64::from(query.weight);
+                    false
+                }
+            })
+            .unwrap_or(0)
+    };
+    Job::Read {
+        query: query_index,
+        policy: settings.policies[ordinal as usize % settings.policies.len()],
+        ordinal: ordinal / policy_count,
+        end: generator.clock(row_clock as u64),
+    }
+}
+
+pub struct RoundPlan {
+    pub round_id: usize,
+    pub read_rate: f64,
+    pub write_rate: f64,
+    pub is_mixed: bool,
+    pub mixed_index: Option<usize>,
+}
+
+pub fn round_plans(settings: &Settings) -> Vec<RoundPlan> {
+    let mut plans = Vec::new();
+    let mut next_round_id = 1;
+    if settings.read_qps > 0.0 {
+        plans.push(RoundPlan {
+            round_id: next_round_id,
+            read_rate: settings.read_qps,
+            write_rate: 0.0,
+            is_mixed: false,
+            mixed_index: None,
+        });
+        next_round_id += 1;
+    }
+    for (step_index, step) in settings.steps.iter().enumerate() {
+        let read_scale = settings.read_steps.get(step_index).copied().unwrap_or(1.0);
+        plans.push(RoundPlan {
+            round_id: next_round_id,
+            read_rate: settings.read_qps * read_scale,
+            write_rate: step * settings.write_batches_per_sec,
+            is_mixed: true,
+            mixed_index: Some(step_index),
+        });
+        next_round_id += 1;
+    }
+    plans
+}
+
+pub fn digest(hash: &mut Sha256, job: &Job, offset: Duration) {
+    hash.update(offset.as_nanos().to_le_bytes());
+    match job {
+        Job::Write { op, ids, phase } => {
+            hash.update(op.name());
+            hash.update([u8::from(*phase == SchemaPhase::Evolved)]);
+            for id in ids {
+                hash.update(id.to_le_bytes());
+            }
+        }
+        Job::Read {
+            query,
+            ordinal,
+            end,
+            ..
+        } => {
+            hash.update(b"query");
+            hash.update((*query as u64).to_le_bytes());
+            hash.update(ordinal.to_le_bytes());
+            hash.update(end.to_le_bytes());
+        }
+    }
+}

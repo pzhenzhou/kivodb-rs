@@ -1,0 +1,130 @@
+window_counts_sql = """SELECT count(*),count(CASE WHEN event_type='playback' THEN 1 END) FROM behavior_events WHERE "timestamp">=$1 AND "timestamp"<$2"""
+extra_paths = 621
+users = 100000
+hot_percent = 20
+experiments = 8
+
+[file_descriptor]
+encoded = 1048576
+decoded = 4194304
+
+[columns]
+event_id = "row_id"
+timestamp = "event_time"
+user_id = "CASE WHEN probe THEN -1 ELSE person END"
+device_id = "device_sample % 100000"
+device_model = "concat('model-', CAST((device_sample % 100000) % 32 AS VARCHAR))"
+user_segment = "concat('segment-', CAST(person % 8 AS VARCHAR))"
+site_id = "CAST(site_sample % 256 AS INT)"
+region = "concat('region-', CAST((site_sample % 256) % 12 AS VARCHAR))"
+event_type = "CASE WHEN probe OR event_sample % 16 = 0 THEN 'playback' WHEN event_sample % 16 = 1 THEN 'impression' ELSE concat('type-', CAST(event_sample % 16 AS VARCHAR)) END"
+
+[[attributes]]
+name = "app_version"
+kind = "VARCHAR"
+expr = "CASE WHEN NOT probe THEN concat('v', CAST(((device_sample % 100000) / 32) % 20 AS VARCHAR)) END"
+[[attributes]]
+name = "os_name"
+kind = "VARCHAR"
+expr = "CASE WHEN NOT probe THEN CASE ((device_sample % 100000) / 640) % 4 WHEN 0 THEN 'ios' WHEN 1 THEN 'android' WHEN 2 THEN 'web' ELSE 'tv' END END"
+[[attributes]]
+name = "network_type"
+kind = "VARCHAR"
+expr = "CASE WHEN NOT probe AND attr_sample % 10 < 9 THEN CASE (attr_sample / 10) % 4 WHEN 0 THEN 'wifi' WHEN 1 THEN '5g' WHEN 2 THEN '4g' ELSE 'ethernet' END END"
+[[attributes]]
+name = "is_foreground"
+kind = "BOOLEAN"
+expr = "CASE WHEN NOT probe AND attr_sample % 5 < 4 THEN (attr_sample / 5) % 4 <> 0 END"
+[[attributes]]
+name = "battery_pct"
+kind = "BIGINT"
+expr = "CASE WHEN NOT probe AND attr_sample % 10 < 7 THEN (attr_sample / 10) % 101 END"
+[[attributes]]
+name = "latency_ms"
+kind = "DOUBLE"
+expr = "CASE WHEN NOT probe AND attr_sample % 5 < 3 THEN CAST(1 + (attr_sample % 5000) AS DOUBLE) / 10.0 END"
+[[attributes]]
+name = "session_seq"
+kind = "BIGINT"
+expr = "CASE WHEN NOT probe AND attr_sample % 2 = 0 THEN (attr_sample / 2) % 500 END"
+[[attributes]]
+name = "country_code"
+kind = "VARCHAR"
+expr = "CASE WHEN NOT probe AND attr_sample % 20 < 9 THEN concat('c', CAST((site_sample % 256) % 30 AS VARCHAR)) END"
+[[attributes]]
+name = "screen_name"
+kind = "VARCHAR"
+expr = "CASE WHEN NOT probe AND attr_sample % 5 < 2 THEN concat('screen-', CAST((attr_sample / 7) % 40 AS VARCHAR)) END"
+[[attributes]]
+name = "retry_count"
+kind = "BIGINT"
+expr = "CASE WHEN NOT probe AND attr_sample % 10 < 3 THEN (attr_sample / 11) % 6 END"
+[[attributes]]
+name = "bitrate_kbps"
+kind = "BIGINT"
+expr = "CASE WHEN NOT probe AND event_sample % 4 = 0 THEN 256 + ((attr_sample / 13) % 8000) END"
+[[attributes]]
+name = "buffer_ratio"
+kind = "DOUBLE"
+expr = "CASE WHEN NOT probe AND event_sample % 5 = 0 THEN CAST((attr_sample / 17) % 1000 AS DOUBLE) / 1000.0 END"
+[[attributes]]
+name = "has_error"
+kind = "BOOLEAN"
+expr = "CASE WHEN NOT probe AND attr_sample % 20 < 3 THEN (attr_sample / 19) % 5 = 0 END"
+[[attributes]]
+name = "duration_ms"
+kind = "BIGINT"
+expr = "CASE WHEN probe THEN CASE WHEN corrected THEN 30000 ELSE 10000 END WHEN event_sample % 16 = 0 THEN 1000 + (attr_sample % 300000) + CASE WHEN corrected THEN 20000 ELSE 0 END END"
+[[attributes]]
+name = "target_id"
+kind = "BIGINT"
+expr = "CASE WHEN NOT probe AND event_sample % 16 = 2 THEN person + (attr_sample % 1000) END"
+[[attributes]]
+name = "payment_method"
+kind = "VARCHAR"
+expr = "CASE WHEN NOT probe AND event_sample % 16 = 3 THEN CASE (attr_sample / 31) % 3 WHEN 0 THEN 'card' WHEN 1 THEN 'wallet' ELSE 'bank' END END"
+[[attributes]]
+name = "coupon_code"
+kind = "VARCHAR"
+expr = "CASE WHEN NOT probe AND attr_sample % 1000 < 55 THEN concat('promo-', CAST((attr_sample / 37) % 100 AS VARCHAR)) END"
+[[attributes]]
+name = "search_query_len"
+kind = "BIGINT"
+expr = "CASE WHEN NOT probe AND attr_sample % 1000 < 52 THEN (attr_sample / 41) % 120 END"
+[[attributes]]
+name = "experiment_id"
+kind = "VARCHAR"
+expr = "CASE WHEN probe AND NOT corrected THEN 'experiment-a' WHEN NOT probe AND event_sample % 16 = 1 AND attr_sample % 4 = 0 AND NOT corrected THEN concat('experiment-', CAST((attr_sample / 4) % 8 AS VARCHAR)) END"
+
+[[queries]]
+id = "playback"
+weight = 60
+params = ["start","end"]
+sql = """SELECT device_model,count(*),avg({{duration_ms}}) FROM behavior_events WHERE event_type='playback' AND "timestamp">=$1 AND "timestamp"<$2 GROUP BY device_model"""
+[[queries]]
+id = "experiment"
+weight = 30
+params = ["start","end","experiment"]
+sql = """SELECT site_id,count(*) FROM behavior_events WHERE event_type='impression' AND "timestamp">=$1 AND "timestamp"<$2 AND {{experiment_id}}=$3 GROUP BY site_id"""
+[[queries]]
+id = "history"
+weight = 10
+params = ["user","start","end"]
+sql = """SELECT event_id,"timestamp",user_id,device_id,device_model,user_segment,site_id,region,event_type,{{payload}} FROM behavior_events WHERE user_id=$1 AND "timestamp">=$2 AND "timestamp"<$3 ORDER BY "timestamp" DESC,event_id DESC LIMIT 100"""
+
+[[checks]]
+sql = "SELECT sum({{duration_ms}}) FROM behavior_events WHERE user_id=-1 AND event_id<>-11"
+expected = 130000
+[[checks]]
+sql = "SELECT count({{experiment_id}}) FROM behavior_events WHERE user_id=-1 AND event_id<>-11"
+expected = 7
+[[checks]]
+sql = "SELECT count({{attr_620}}) FROM behavior_events WHERE event_id=-620"
+expected = 1
+[[checks]]
+sql = 'SELECT event_id FROM behavior_events WHERE user_id=-1 ORDER BY "timestamp" DESC,event_id DESC LIMIT 1'
+expected = -11
+
+[history_check]
+sql = """SELECT event_id,{{duration_ms}},{{experiment_id}},{{attr_620}} FROM behavior_events WHERE user_id=-1 ORDER BY "timestamp" DESC,event_id DESC LIMIT 100"""
+expected_ids = [-11, -9, -8, -7, -6, -5, -4, -2, -1, -620]

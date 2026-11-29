@@ -1,0 +1,473 @@
+#![allow(dead_code)]
+
+#[path = "mixed/metrics.rs"]
+mod metrics;
+#[path = "mixed/operation.rs"]
+mod operation;
+#[path = "mixed/resources.rs"]
+mod resources;
+#[path = "mixed/round.rs"]
+mod round;
+#[path = "mixed/schedule.rs"]
+mod schedule;
+#[path = "mixed/settings.rs"]
+mod settings;
+#[path = "mixed/workload.rs"]
+mod workload;
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use arrow_array::{Array, BooleanArray, Int32Array, Int64Array, StringArray};
+use kivodb::ddl::parse_create_table;
+use serde_json::json;
+
+use crate::operation::{Job, Mutation};
+use crate::round::{Lane, Peaks, QueuedJob};
+use crate::schedule::Clock;
+use crate::settings::{Arrival, Settings};
+use crate::workload::{Generator, SchemaPhase};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+#[test]
+fn fault_workload_has_independent_dimensions_and_consistent_corrections() {
+    let generator = Generator::load(
+        Path::new("test/bench/workloads/device.sql"),
+        Path::new("test/bench/workloads/fault.toml"),
+        47,
+        100_000,
+    )
+    .unwrap();
+    let ids: Vec<i64> = (0..20_000).collect();
+    let inserted = generator
+        .batch(&ids, Mutation::Insert, SchemaPhase::Initial)
+        .unwrap();
+    let corrected = generator
+        .batch(&ids, Mutation::Correct, SchemaPhase::Initial)
+        .unwrap();
+
+    let ins_models = inserted
+        .column_by_name("device_model")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let ins_sites = inserted
+        .column_by_name("site_id")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    let ins_faults = inserted
+        .column_by_name("is_fault")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .unwrap();
+    let ins_codes = inserted
+        .column_by_name("fault_code")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+
+    let mut fault_models = HashSet::new();
+    let mut fault_sites = HashSet::new();
+    let mut fault_pairs = HashSet::new();
+    let mut fault_codes = HashSet::new();
+    for row in 0..ids.len() {
+        let is_fault = ins_faults.value(row);
+        assert_eq!(
+            is_fault,
+            ins_codes.is_valid(row),
+            "inserted row {row} must keep is_fault and fault_code consistent"
+        );
+        if is_fault {
+            let model = ins_models.value(row);
+            let site = ins_sites.value(row);
+            fault_models.insert(model.to_owned());
+            fault_sites.insert(site);
+            fault_pairs.insert((model.to_owned(), site));
+            fault_codes.insert(ins_codes.value(row).to_owned());
+        }
+    }
+    assert_eq!(
+        fault_models.len(),
+        32,
+        "all 32 models should observe faults"
+    );
+    assert!(
+        fault_sites.len() > 180,
+        "faults should span sites independently, got {}",
+        fault_sites.len()
+    );
+    assert!(
+        fault_pairs.len() > 300,
+        "fault (model, site) groups must not collapse to <=128, got {}",
+        fault_pairs.len()
+    );
+    assert!(
+        fault_codes.len() >= 8,
+        "fault_code should have multiple codes, got {:?}",
+        fault_codes
+    );
+
+    let cor_sites = corrected
+        .column_by_name("site_id")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    let cor_faults = corrected
+        .column_by_name("is_fault")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .unwrap();
+    let cor_codes = corrected
+        .column_by_name("fault_code")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+
+    let mut moved_faults = 0usize;
+    let mut cleared_faults = 0usize;
+    let mut promoted_faults = 0usize;
+    for row in 0..ids.len() {
+        let before_fault = ins_faults.value(row);
+        let after_fault = cor_faults.value(row);
+        assert_eq!(
+            after_fault,
+            cor_codes.is_valid(row),
+            "corrected row {row} must keep is_fault and fault_code consistent"
+        );
+        if before_fault && after_fault && cor_sites.value(row) != ins_sites.value(row) {
+            moved_faults += 1;
+        }
+        if before_fault && !after_fault {
+            cleared_faults += 1;
+        }
+        if !before_fault && after_fault {
+            promoted_faults += 1;
+        }
+    }
+    assert!(moved_faults > 50, "corrections must move active faults");
+    assert!(
+        cleared_faults > 50,
+        "corrections must clear false-positive faults"
+    );
+    assert!(
+        promoted_faults > 50,
+        "corrections must promote missed faults"
+    );
+}
+
+#[test]
+fn behavior_workload_has_independent_groups_multi_attributes_and_non_constant_values() {
+    let dynamic_gen = Generator::load(
+        Path::new("test/bench/workloads/behavior.sql"),
+        Path::new("test/bench/workloads/behavior.toml"),
+        47,
+        100_000,
+    )
+    .unwrap();
+    let wide_gen = Generator::load(
+        Path::new("test/bench/workloads/behavior-wide.sql"),
+        Path::new("test/bench/workloads/behavior.toml"),
+        47,
+        100_000,
+    )
+    .unwrap();
+    assert_eq!(dynamic_gen.physical_columns, 10);
+    assert_eq!(wide_gen.physical_columns, 650);
+    assert_eq!(dynamic_gen.workload.users, 100_000);
+
+    let ids: Vec<i64> = (0..8_192).collect();
+    let _dynamic_batch = dynamic_gen
+        .batch(&ids, Mutation::Insert, SchemaPhase::Initial)
+        .unwrap();
+    let wide_batch = wide_gen
+        .batch(&ids, Mutation::Insert, SchemaPhase::Initial)
+        .unwrap();
+    assert_eq!(
+        dynamic_gen.path_sample(),
+        wide_gen.path_sample(),
+        "DYNAMIC and wide arms must produce identical attribute distributions"
+    );
+
+    let models = wide_batch
+        .column_by_name("device_model")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let sites = wide_batch
+        .column_by_name("site_id")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    let event_types = wide_batch
+        .column_by_name("event_type")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let durations = wide_batch
+        .column_by_name("duration_ms")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let experiments = wide_batch
+        .column_by_name("experiment_id")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+
+    let mut playback_models = HashSet::new();
+    let mut duration_values = HashSet::new();
+    let mut experiment_sites = HashSet::new();
+    let mut experiment_values = HashSet::new();
+    for row in 0..ids.len() {
+        if event_types.value(row) == "playback" {
+            playback_models.insert(models.value(row).to_owned());
+            if durations.is_valid(row) {
+                duration_values.insert(durations.value(row));
+            }
+        }
+        if event_types.value(row) == "impression" && experiments.is_valid(row) {
+            experiment_sites.insert(sites.value(row));
+            experiment_values.insert(experiments.value(row).to_owned());
+        }
+    }
+    assert_eq!(
+        playback_models.len(),
+        32,
+        "playback must span all 32 device models"
+    );
+    assert!(
+        duration_values.len() > 200,
+        "duration_ms must not be constant, got {} distinct values",
+        duration_values.len()
+    );
+    assert!(
+        experiment_sites.len() > 50,
+        "experiment impressions must not collapse to 4 sites, got {}",
+        experiment_sites.len()
+    );
+    assert_eq!(
+        experiment_values.len(),
+        8,
+        "experiment_id should span all 8 configured experiments"
+    );
+
+    let sample = wide_gen.path_sample();
+    let hist = sample["generated_rows_by_field_count"].as_array().unwrap();
+    let total_fields: u64 = hist
+        .iter()
+        .enumerate()
+        .map(|(fields, count)| fields as u64 * count.as_u64().unwrap())
+        .sum();
+    let avg_fields = total_fields as f64 / ids.len() as f64;
+    assert!(
+        avg_fields >= 6.0,
+        "behavior rows should average >= 6 attributes, got {avg_fields:.2}"
+    );
+    let named = sample["named_attributes"].as_object().unwrap();
+    let shred_eligible = named
+        .values()
+        .filter(|entry| entry["fraction"].as_f64().unwrap() >= 0.05)
+        .count();
+    assert!(
+        shred_eligible >= 16,
+        "at least 16 paths must compete for shred_max_fields=16, got {shred_eligible}"
+    );
+
+    // Verify base extra path stays stable on correction after SchemaPhase::Evolved.
+    // Row 600 wraps modulo 557 (base vocabulary) to attr_043 instead of shifting to attr_600.
+    let initial_single = wide_gen
+        .batch(&[600], Mutation::Insert, SchemaPhase::Initial)
+        .unwrap();
+    let evolved_corrected = wide_gen
+        .batch(&[600], Mutation::Correct, SchemaPhase::Evolved)
+        .unwrap();
+    let base_col = format!("attr_{:03}", 600usize % (621 - 64));
+    assert!(
+        initial_single
+            .column_by_name(&base_col)
+            .unwrap()
+            .is_valid(0),
+        "initial row must set its base extra path"
+    );
+    assert!(
+        evolved_corrected
+            .column_by_name(&base_col)
+            .unwrap()
+            .is_valid(0),
+        "evolved correction must preserve the row's base extra path"
+    );
+}
+
+#[test]
+fn burst_clock_never_skips_burst_windows_at_low_rate() {
+    let start = Instant::now();
+    let end = start + Duration::from_secs(20);
+    let mut clock = Clock::new(start, 1.0, Arrival::Burst, 47, end);
+    let mut burst_hits = [0usize; 5];
+    let mut total = 0usize;
+    while clock.next < end {
+        let elapsed_secs = clock.next.duration_since(start).as_secs() as usize;
+        if elapsed_secs.is_multiple_of(4) {
+            burst_hits[elapsed_secs / 4] += 1;
+        }
+        total += 1;
+        clock.advance(end);
+    }
+    assert_eq!(total, 20, "mean rate over 20s at 1.0/s must be 20 arrivals");
+    assert_eq!(
+        burst_hits,
+        [3, 3, 3, 3, 3],
+        "every 4-second cycle must hit the 1-second burst window"
+    );
+}
+
+#[test]
+fn lane_dispatch_skips_conflicting_head_while_preserving_per_key_order() {
+    let now = Instant::now();
+    let mut lane = Lane::new(Clock::new(now, 0.0, Arrival::Steady, 1, now), 4);
+    lane.active_keys.insert(1);
+    lane.queue.push_back(QueuedJob {
+        due: now,
+        job: Job::Write {
+            op: Mutation::Correct,
+            ids: vec![1, 2],
+            phase: SchemaPhase::Initial,
+        },
+        bytes: 128,
+    });
+    lane.queue.push_back(QueuedJob {
+        due: now,
+        job: Job::Write {
+            op: Mutation::Correct,
+            ids: vec![2, 3],
+            phase: SchemaPhase::Initial,
+        },
+        bytes: 128,
+    });
+    lane.queue.push_back(QueuedJob {
+        due: now,
+        job: Job::Write {
+            op: Mutation::Insert,
+            ids: vec![4, 5],
+            phase: SchemaPhase::Initial,
+        },
+        bytes: 128,
+    });
+    // Index 0 conflicts with active key 1; index 1 conflicts with skipped key 2; index 2 is free.
+    assert_eq!(lane.next_dispatch_index(), Some(2));
+    assert!(lane.can_enqueue(100, 4, 200));
+    assert!(!lane.can_enqueue(201, 4, 200));
+}
+
+#[test]
+fn peaks_tracks_latest_lifetime_high_water_mark() {
+    let mut peaks = Peaks::default();
+    peaks.observe(
+        &json!({
+            "rss_bytes": 100,
+            "process_lifetime_peak_rss_bytes": 120,
+            "mem_available_bytes": 1000,
+            "host_cpu_percent": 10.0,
+            "process_user_cpu_s": 1.0,
+            "process_system_cpu_s": 0.5,
+        }),
+        50,
+    );
+    peaks.observe(
+        &json!({
+            "rss_bytes": 110,
+            "process_lifetime_peak_rss_bytes": 500,
+            "mem_available_bytes": 800,
+            "host_cpu_percent": 30.0,
+            "process_user_cpu_s": 2.0,
+            "process_system_cpu_s": 1.0,
+        }),
+        70,
+    );
+    assert_eq!(peaks.rss, Some(110));
+    assert_eq!(peaks.lifetime_peak_rss, Some(500));
+    assert_eq!(peaks.available, Some(800));
+    assert_eq!(peaks.disk, 70);
+}
+
+#[test]
+fn write_only_run_skips_idle_read_baseline_round() {
+    let mut settings = Settings {
+        read_qps: 0.0,
+        write_batches_per_sec: 50.0,
+        steps: vec![1.0, 2.0],
+        ..Settings::default()
+    };
+    let write_only = schedule::round_plans(&settings);
+    assert_eq!(write_only.len(), 2);
+    assert_eq!(write_only[0].round_id, 1);
+    assert!(write_only[0].is_mixed);
+    assert_eq!(write_only[0].write_rate, 50.0);
+
+    settings.read_qps = 10.0;
+    let mixed = schedule::round_plans(&settings);
+    assert_eq!(mixed.len(), 3);
+    assert!(!mixed[0].is_mixed);
+    assert_eq!(mixed[0].write_rate, 0.0);
+    assert_eq!(mixed[1].round_id, 2);
+    assert!(mixed[1].is_mixed);
+}
+
+#[test]
+fn schemas_and_ec2_config_match_expectations() {
+    let device_sql = std::fs::read_to_string("test/bench/workloads/device.sql").unwrap();
+    let device_plan = parse_create_table(&device_sql).unwrap();
+    let device_blooms = device_plan
+        .spec
+        .analytics
+        .as_ref()
+        .map(|spec| spec.layout.bloom_keys.len())
+        .unwrap_or(0);
+    assert_eq!(
+        device_blooms, 0,
+        "device.sql must not declare unused Bloom keys"
+    );
+
+    let behavior_sql = std::fs::read_to_string("test/bench/workloads/behavior.sql").unwrap();
+    let behavior_plan = parse_create_table(&behavior_sql).unwrap();
+    let behavior_blooms = behavior_plan
+        .spec
+        .analytics
+        .as_ref()
+        .map(|spec| spec.layout.bloom_keys.len())
+        .unwrap_or(0);
+    assert_eq!(
+        behavior_blooms, 1,
+        "behavior.sql should retain by_user Bloom"
+    );
+
+    let ec2: Settings = config::Config::builder()
+        .add_source(config::Config::try_from(&Settings::default()).unwrap())
+        .add_source(config::File::from(Path::new(
+            "test/bench/workloads/ec2.toml",
+        )))
+        .build()
+        .unwrap()
+        .try_deserialize()
+        .unwrap();
+    assert_eq!(ec2.preload_rows, 2_400_000);
+    assert_eq!(ec2.effective_rows_per_event_hour(), 100_000);
+    assert_eq!(ec2.effective_preload_batch_rows(), 1000);
+    assert_eq!(ec2.batch_rows, 100);
+    assert_eq!(ec2.active_rows, 200_000);
+}

@@ -1,0 +1,498 @@
+//! In-process, open-loop KivoDB benchmark. See BENCHMARK.md.
+mod metrics;
+mod operation;
+mod resources;
+mod round;
+mod schedule;
+mod settings;
+mod workload;
+
+use std::fs::{self, File};
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use datafusion::common::ScalarValue;
+use kivodb::api::{
+    Delete, Put, QueryRequest, QueryableTracker, Reader, RecordCursor, Visibility, Writer,
+};
+use kivodb::catalog::{AnalyticsSpec, CreateOptions, PhysicalLayoutSpec};
+use kivodb::common::config::{AnalyticsFormatLimits, KivoConfig, S3Config};
+use kivodb::database::Database;
+use kivodb::ddl::parse_create_table;
+use kivodb::object_store::{S3Credentials, S3Store};
+use kivodb::write::WriteTable;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::task::JoinSet;
+use uuid::Uuid;
+
+use crate::operation::Mutation;
+use crate::round::Run;
+use crate::settings::{Policy, RunKind, Settings};
+use crate::workload::{Generator, SchemaPhase};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+fn main() -> Result<()> {
+    let Some(settings) = Settings::load()? else {
+        return Ok(());
+    };
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?
+        .block_on(run(settings))
+}
+
+fn build_engine(
+    settings: &Settings,
+    local: &Path,
+    run_id: &str,
+) -> Result<(KivoConfig, Arc<S3Store>)> {
+    let mut config = if let Some(path) = &settings.engine_config {
+        KivoConfig::load(Some(path))?
+    } else {
+        KivoConfig::default()
+    };
+    let mut credentials = None;
+    if settings.run_kind == RunKind::Smoke && settings.engine_config.is_none() {
+        let addr = std::env::var("KIVODB_E2E_S3_ADDR").unwrap_or_else(|_| "127.0.0.1:18334".into());
+        if !addr.parse::<SocketAddr>()?.ip().is_loopback() {
+            return Err("fixture requires a loopback S3 endpoint".into());
+        }
+        config.s3 = S3Config {
+            bucket: "kivodb-rs-tests".into(),
+            region: "us-east-1".into(),
+            prefix: "bench".into(),
+            endpoint: format!("http://{addr}"),
+            force_path_style: true,
+        };
+        credentials = Some(S3Credentials {
+            access_key: "kivodb-rs-dev".into(),
+            secret_key: "local-test-only".into(),
+            token: None,
+        });
+        config.threads.total = 5;
+        config.compaction.enabled = true;
+        config.backlog.enabled = true;
+        config.write.index_workspace_bytes = 256 << 20;
+        config.write.maintenance_bytes = 768 << 20;
+        config.analytics_write.shred_max_fields = 16;
+        config.analytics_write.shred_min_percent = 5;
+    }
+    if settings.run_kind == RunKind::Performance
+        && (!config.s3.endpoint.is_empty()
+            || !config.compaction.enabled
+            || !config.backlog.enabled
+            || !config.checkpoint.publish)
+    {
+        return Err(
+            "performance needs AWS S3 and enabled publication, backlog and compaction".into(),
+        );
+    }
+    config.s3.prefix = format!(
+        "{}{run_id}/",
+        if config.s3.prefix.trim_matches('/').is_empty() {
+            String::new()
+        } else {
+            format!("{}/", config.s3.prefix.trim_matches('/'))
+        }
+    );
+    config.wal.dir = local.join("wal").display().to_string();
+    config.checkpoint.directory = local.join("checkpoints").display().to_string();
+    config.validate()?;
+    let store = S3Store::new(&config.s3, config.objects.clone(), credentials)?;
+    Ok((config, Arc::new(store)))
+}
+
+async fn run(settings: Settings) -> Result<()> {
+    let run_id = Uuid::new_v4().to_string();
+    let report_dir = settings.output.join(&run_id);
+    fs::create_dir_all(&report_dir)?;
+    fs::create_dir_all(&settings.local_root)?;
+    let local = tempfile::Builder::new()
+        .prefix("kivodb-bench-")
+        .tempdir_in(&settings.local_root)?;
+    let generator = Arc::new(Generator::load(
+        &settings.schema,
+        &settings.workload,
+        settings.seed,
+        settings.effective_rows_per_event_hour(),
+    )?);
+    let (config, store) = build_engine(&settings, local.path(), &run_id)?;
+    let intervals = File::create(report_dir.join("intervals.jsonl"))?;
+    let mut report = json!({
+        "schema_version": 1,
+        "run_id": run_id,
+        "run_kind": settings.run_kind,
+        "status": "running",
+        "capacity_verdict": "not_applicable",
+        "settings": settings,
+        "effective_rows_per_event_hour": settings.effective_rows_per_event_hour(),
+        "effective_preload_batch_rows": settings.effective_preload_batch_rows(),
+        "schema_sha256": format!("{:x}", Sha256::digest(generator.ddl.as_bytes())),
+        "workload_sha256": format!("{:x}", Sha256::digest(fs::read(&settings.workload)?)),
+        "workload": generator.workload,
+        "physical_columns": generator.physical_columns,
+        "engine_config": config,
+        "allocator": if cfg!(feature = "mimalloc") { "mimalloc" } else { "system" },
+        "driver_threads": 2,
+        "cpu_count": std::thread::available_parallelism()?.get(),
+        "crate_version": env!("CARGO_PKG_VERSION"),
+        "debug_assertions": cfg!(debug_assertions),
+        "kernel_release": fs::read_to_string("/proc/sys/kernel/osrelease")
+            .ok()
+            .map(|text| text.trim().to_owned()),
+        "cache_state": "first read after preload and checkpoint",
+        "unavailable_metrics": [
+            "resident_cache_bytes",
+            "shredded_path_count",
+            "object_store_transport_retries"
+        ],
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "generator_version": 2,
+        "histogram": {"unit": "us", "max": 86_400_000_000_u64, "significant_digits": 3},
+        "rounds": [],
+    });
+    if settings.run_kind == RunKind::Performance {
+        let mut binary = File::open(std::env::current_exe()?)?;
+        let mut hash = Sha256::new();
+        std::io::copy(&mut binary, &mut hash)?;
+        report["binary_sha256"] = json!(format!("{:x}", hash.finalize()));
+    }
+    println!("Report directory: {}", report_dir.display());
+    metrics::persist(&report_dir, &report)?;
+    let start = Instant::now();
+    let outcome = async {
+        let db = Database::initialize(store, config, run_id.clone()).await?;
+        let initialized = start.elapsed();
+        let work = async {
+            let mut plan = parse_create_table(&generator.ddl)?;
+            if let Some(caps) = generator.workload.file_descriptor {
+                let analytics = plan.spec.analytics.get_or_insert_with(|| AnalyticsSpec {
+                    layout: PhysicalLayoutSpec::default(),
+                    limits: AnalyticsFormatLimits::correctness_profile(),
+                });
+                analytics.limits.file_descriptor = caps;
+            }
+            let receipt = db
+                .catalog()
+                .create_table(
+                    plan.spec,
+                    CreateOptions {
+                        operation_id: "bench-create".into(),
+                        if_not_exists: plan.if_not_exists,
+                    },
+                )
+                .await?;
+            let table = db.writer(&receipt.identity)?;
+            let mut run = Run {
+                cfg: &settings,
+                generator: generator.clone(),
+                table,
+                db: &db,
+                keys: schedule::Keys::new(&settings),
+                intervals,
+                live_rows: settings.preload_rows as u64,
+                origin: start,
+                id: &run_id,
+                local: local.path(),
+            };
+            run.sequence(initialized, &report_dir, &mut report).await
+        }
+        .await;
+        let closed =
+            tokio::time::timeout(Duration::from_secs(settings.drain_seconds), db.close()).await??;
+        if closed.unresolved_operation.is_some() {
+            return Err("unresolved close".into());
+        }
+        work
+    }
+    .await;
+    report["status"] = json!(if outcome.is_ok() { "pass" } else { "fail" });
+    if report.get("checks").is_none() {
+        report["checks"] = json!({
+            "status": if generator.workload.checks.is_empty()
+                && generator.workload.history_check.is_none()
+            {
+                "not_configured"
+            } else {
+                "incomplete"
+            }
+        });
+    }
+    if settings.run_kind == RunKind::Performance {
+        report["capacity_verdict"] = json!(if outcome.is_ok() {
+            "highest_tested_passed"
+        } else {
+            "failed"
+        });
+    }
+    if let Err(error) = &outcome {
+        report["failure"] = json!(error.to_string());
+    }
+    metrics::persist(&report_dir, &report)?;
+    outcome
+}
+
+impl Run<'_> {
+    async fn preload(&self) -> Result<f64> {
+        let settings = self.cfg;
+        let generator = self.generator.clone();
+        let batch_rows = settings.effective_preload_batch_rows();
+        let max_in_flight = settings.write_concurrency.max(1);
+        let load_start = Instant::now();
+        let mut in_flight: JoinSet<Result<()>> = JoinSet::new();
+        for start_row in (0..settings.preload_rows).step_by(batch_rows) {
+            while in_flight.len() >= max_in_flight {
+                let completed = in_flight
+                    .join_next()
+                    .await
+                    .ok_or("preload task disappeared")?;
+                completed??;
+            }
+            let end_row = (start_row + batch_rows).min(settings.preload_rows);
+            let ids: Vec<i64> = (start_row..end_row).map(|row| row as i64).collect();
+            let table = self.table.clone();
+            let task_generator = generator.clone();
+            let deadline_seconds = settings.deadline_seconds;
+            in_flight.spawn(async move {
+                let batch = tokio::task::spawn_blocking(move || {
+                    task_generator.batch(&ids, Mutation::Insert, SchemaPhase::Initial)
+                })
+                .await
+                .map_err(|err| format!("preload builder failed: {err}"))??;
+                let ticket = table.submit_put(Put { records: batch })?;
+                ticket
+                    .wait_until(Instant::now() + Duration::from_secs(deadline_seconds))
+                    .await?;
+                Ok(())
+            });
+        }
+        while let Some(completed) = in_flight.join_next().await {
+            completed??;
+        }
+        Ok(load_start.elapsed().as_secs_f64())
+    }
+
+    async fn sequence(
+        &mut self,
+        initialized: Duration,
+        dir: &Path,
+        report: &mut Value,
+    ) -> Result<()> {
+        let settings = self.cfg;
+        let generator = self.generator.clone();
+        let load_seconds = self.preload().await?;
+        let drain_start = Instant::now();
+        round::drain(&self.table, Duration::from_secs(settings.drain_seconds)).await?;
+        report["preload"] = json!({
+            "round_id": 0,
+            "initialize_s": initialized.as_secs_f64(),
+            "ack_seconds": load_seconds,
+            "generated_attributes": generator.path_sample(),
+            "confirmed_rows": settings.preload_rows,
+            "confirmed_rows_per_s": settings.preload_rows as f64 / load_seconds,
+            "drain_s": drain_start.elapsed().as_secs_f64(),
+            "end": round::boundary(&self.table, self.db)?,
+        });
+        let plans = schedule::round_plans(settings);
+        let has_checks =
+            !generator.workload.checks.is_empty() || generator.workload.history_check.is_some();
+        for plan in plans {
+            report["first_failing_round"] = json!(plan.round_id);
+            let activates_paths = plan.mixed_index == Some(0);
+            let already_evolved = plan.mixed_index.is_some_and(|index| index > 0);
+            let mut measured = self
+                .round(
+                    plan.round_id,
+                    plan.read_rate,
+                    plan.write_rate,
+                    activates_paths,
+                    already_evolved,
+                )
+                .await?;
+            // Run correctness probes after the first mixed round drains so probe traffic
+            // cannot race with the round barrier or contaminate timed scan/cache counters.
+            if activates_paths && has_checks {
+                let probe_outcome = tokio::time::timeout(
+                    Duration::from_secs(settings.drain_seconds),
+                    verify(&self.table, &generator, &settings.policies),
+                )
+                .await;
+                let probe_error = probe_outcome
+                    .map_err(|err| err.to_string())
+                    .and_then(|res| res.map_err(|err| err.to_string()))
+                    .err();
+                // Drain probe writes so the next round starts from a clean C == Q == I boundary.
+                let drain_error = if probe_error.is_none() {
+                    round::drain(&self.table, Duration::from_secs(settings.drain_seconds))
+                        .await
+                        .err()
+                        .map(|err| err.to_string())
+                } else {
+                    None
+                };
+                let check_error = probe_error.or(drain_error);
+                report["checks"] = json!({
+                    "round_id": plan.round_id,
+                    "status": if check_error.is_none() { "pass" } else { "fail" },
+                    "templates": generator.workload.checks.len(),
+                    "history_check": generator.workload.history_check.is_some(),
+                    "policies": settings.policies,
+                    "error": check_error,
+                });
+                if let Some(error) = check_error {
+                    measured["status"] = json!("fail");
+                    measured["findings"]
+                        .as_array_mut()
+                        .ok_or("missing findings")?
+                        .push(json!({"code": "correctness", "detail": error}));
+                }
+            }
+            let failed = measured["status"] == "fail";
+            report["rounds"]
+                .as_array_mut()
+                .ok_or("missing round list")?
+                .push(measured);
+            if failed {
+                report["first_failing_round"] = json!(plan.round_id);
+                return Err(format!("round {} failed; see report findings", plan.round_id).into());
+            }
+            report["first_failing_round"] = Value::Null;
+            if plan.is_mixed && settings.run_kind == RunKind::Performance {
+                report["highest_passing_round"] = json!(plan.round_id);
+            }
+            metrics::persist(dir, report)?;
+        }
+        Ok(())
+    }
+}
+
+async fn verify(table: &WriteTable, generator: &Generator, policies: &[Policy]) -> Result<()> {
+    if generator.workload.checks.is_empty() && generator.workload.history_check.is_none() {
+        return Ok(());
+    }
+    let probe_extra_id = generator.probe_extra_id();
+    let initial_ids: Vec<i64> = (-9..0).chain([probe_extra_id, -11]).collect();
+    table
+        .put(Put {
+            records: generator.batch(&initial_ids, Mutation::Insert, SchemaPhase::Evolved)?,
+        })
+        .await?;
+    table
+        .put(Put {
+            records: generator.batch(&[-1, -2, -3], Mutation::Correct, SchemaPhase::Evolved)?,
+        })
+        .await?;
+    let last = table
+        .delete(Delete {
+            keys: generator.batch(&[-3], Mutation::Delete, SchemaPhase::Evolved)?,
+        })
+        .await?;
+    let mut modes = policies.to_vec();
+    modes.sort_by_key(|policy| if *policy == Policy::RealTime { 0 } else { 1 });
+    for policy in modes {
+        if policy != Policy::RealTime {
+            table.await_queryable(last.revision()).await?;
+        }
+        for check in &generator.workload.checks {
+            let mut request = QueryRequest::new(generator.sql(&check.sql));
+            if policy != Policy::RealTime {
+                request.visibility = Visibility::Indexed;
+            }
+            let mut cursor = table.query(request).await?;
+            let mut actual = Vec::new();
+            while let Some(batch) = cursor.next().await? {
+                if batch.num_columns() != 1 {
+                    return Err("probe must return one column".into());
+                }
+                for row in 0..batch.num_rows() {
+                    actual.push(ScalarValue::try_from_array(batch.column(0), row)?.to_string());
+                }
+            }
+            if actual != [check.expected.to_string()] {
+                return Err(format!(
+                    "probe {:?} expected {}, got {:?}",
+                    check.sql, check.expected, actual
+                )
+                .into());
+            }
+        }
+        if let Some(history_check) = &generator.workload.history_check {
+            verify_history(table, generator, policy, history_check, probe_extra_id).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn verify_history(
+    table: &WriteTable,
+    generator: &Generator,
+    policy: Policy,
+    history_check: &workload::HistoryCheck,
+    probe_extra_id: i64,
+) -> Result<()> {
+    let mut request = QueryRequest::new(generator.sql(&history_check.sql));
+    if policy != Policy::RealTime {
+        request.visibility = Visibility::Indexed;
+    }
+    let mut cursor = table.query(request).await?;
+    let mut observed_ids = Vec::new();
+    while let Some(batch) = cursor.next().await? {
+        if batch.num_columns() < 4 {
+            return Err("history_check must return event_id, duration_ms, experiment_id, and activated path".into());
+        }
+        for row in 0..batch.num_rows() {
+            let ScalarValue::Int64(Some(event_id)) =
+                ScalarValue::try_from_array(batch.column(0), row)?
+            else {
+                return Err("history_check event_id must be Int64".into());
+            };
+            observed_ids.push(event_id);
+            let duration = ScalarValue::try_from_array(batch.column(1), row)?;
+            let experiment = ScalarValue::try_from_array(batch.column(2), row)?;
+            let activated = ScalarValue::try_from_array(batch.column(3), row)?;
+            let expected_duration = if matches!(event_id, -1 | -2) {
+                ScalarValue::Int64(Some(30_000))
+            } else {
+                ScalarValue::Int64(Some(10_000))
+            };
+            if duration != expected_duration {
+                return Err(format!(
+                    "history_check row {event_id}: expected duration {expected_duration}, got {duration}"
+                )
+                .into());
+            }
+            let expected_experiment_present = !matches!(event_id, -1 | -2);
+            if experiment.is_null() == expected_experiment_present {
+                return Err(format!(
+                    "history_check row {event_id}: unexpected experiment_id {experiment}"
+                )
+                .into());
+            }
+            let expected_activated_present = event_id == probe_extra_id;
+            if activated.is_null() == expected_activated_present {
+                return Err(format!(
+                    "history_check row {event_id}: unexpected activated path {activated}"
+                )
+                .into());
+            }
+        }
+    }
+    if observed_ids != history_check.expected_ids {
+        return Err(format!(
+            "history_check expected order {:?}, got {:?}",
+            history_check.expected_ids, observed_ids
+        )
+        .into());
+    }
+    Ok(())
+}
