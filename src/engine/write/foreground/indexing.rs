@@ -142,8 +142,17 @@ pub(super) async fn turn(table: &Arc<Table>) {
         let _ = tokio::task::spawn_blocking(move || drop((built, previous))).await;
         return;
     }
+    let shrinks = std::mem::take(&mut built.shrinks);
+    let overlay_bytes = built.overlay_bytes;
     match publish(table, &previous, captured_i, built, dispatch) {
         Ok(replaced) => {
+            if let Some((last, others)) = shrinks.split_last() {
+                for (lease, actual) in others {
+                    lease.shrink("Q retained", *actual);
+                }
+                last.0
+                    .shrink("Q retained", last.1.saturating_add(overlay_bytes));
+            }
             table.index_changed.send_modify(|n| *n = n.wrapping_add(1));
             table.service.maintenance_lane.request(table);
             let _ = tokio::task::spawn_blocking(move || drop((replaced, previous))).await;
@@ -252,6 +261,7 @@ pub(super) async fn resolve_base(
                         });
                     }
                     built.roots.hide_base(&schema, &location)?;
+                    built.overlay_bytes = built.overlay_bytes.saturating_add(8192 + 256 + 2048);
                 }
             }
         }

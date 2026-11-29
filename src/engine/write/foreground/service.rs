@@ -208,6 +208,7 @@ impl WriteService {
             .index_workspace_bytes
             .checked_mul(config.checkpoint.workers as u64)
             .ok_or_else(|| input::invalid("handoff workspace overflow"))?;
+        let directory_workspace = config.analytics_tree.global_workspace_bytes;
         let mut completion = resources.reserve(
             &mut resources.lock(),
             vec![
@@ -235,6 +236,11 @@ impl WriteService {
                     maintenance_limits.compaction_temp_bytes,
                 ),
                 Claim::global("handoff workspace", handoff_workspace, handoff_workspace),
+                Claim::global(
+                    "directory workspace",
+                    directory_workspace,
+                    directory_workspace,
+                ),
             ],
             "service completion capacity",
         )?;
@@ -263,6 +269,10 @@ impl WriteService {
             checkpoint_workspace: ReservedPool::new(
                 completion.take("checkpoint workspace"),
                 "checkpoint workspace",
+            ),
+            directory_workspace: ReservedPool::new(
+                completion.take("directory workspace"),
+                "directory workspace",
             ),
             _completion: completion,
             operation_ids,

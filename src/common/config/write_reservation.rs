@@ -3,8 +3,8 @@
 // A full live page has 65,536 bits. The index builder also charges 256 bytes
 // for its dirty-page entry. Keep the page-copy bound in this cost model.
 const LIVE_PAGE_WORK_BYTES: u64 = 8192 + 256;
-// Each 16-entry imbl OrdMap node uses a 2 KiB conservative bound for keys, child pointers, and metadata.
-const NODE_BYTES: u64 = 2048;
+// Each 16-entry imbl OrdMap node uses a 1 KiB bound for keys, child pointers, and metadata.
+const NODE_BYTES: u64 = 1024;
 
 /// Retained bytes count shared backing allocations. Logical costs include
 /// every selected value each time the output materializes it.
@@ -14,6 +14,9 @@ pub(crate) struct WriteShape {
     pub expanded: u64,
     pub cells: u64,
     pub names: u64,
+    pub dynamic_expanded: u64,
+    pub dynamic_cells: u64,
+    pub dynamic_names: u64,
     pub schema: u64,
 }
 impl WriteShape {
@@ -22,9 +25,9 @@ impl WriteShape {
     /// overflow causes admission failure rather than a smaller reservation.
     pub fn reservation(self, dynamic: bool, key_fields: u64, record_limit: u64) -> u64 {
         let variant = if dynamic {
-            self.expanded
-                .saturating_add(self.cells.saturating_mul(32))
-                .saturating_add(self.names)
+            self.dynamic_expanded
+                .saturating_add(self.dynamic_cells.saturating_mul(32))
+                .saturating_add(self.dynamic_names)
                 .saturating_mul(8)
         } else {
             0
@@ -51,10 +54,12 @@ impl WriteShape {
 
 /// `IndexSnapshot` maintains `primary`, `live`, and `overlay` (`FileOverlay.pages`) `OrdMap`s
 /// with 16-entry nodes and >=8 branch children.
-/// Each revision copies at most 4 `OrdMap` edit paths for payload mutations (`primary`, new
-/// `live`, and either old `live` or `overlay` plus `overlay.pages`), plus at most 2 page bitmaps
-/// and `RowKeys` (`named` and `fields` vectors including `FieldPath` depth).
-/// Generation leases conservatively retain each revision's path allocation.
+/// Within one revision, `imbl::OrdMap` clones each touched node at most once, so distinct
+/// touched nodes per map are bounded by `rows * 2 + levels`, plus newly created `LivePage`
+/// bitmaps, at most one dirty prior/overlay page per mutation, and `RowKeys` (`named` and
+/// `fields` vectors including `FieldPath` depth).
+/// Generation leases retain each revision's conservative pre-index bound until `Q`
+/// publication shrinks them to the measured post-index footprint.
 /// Payload-free Delete records pass their mutation count and PK bytes with zero fields, paths,
 /// and path depth, bounding 2 `OrdMap` edits and 1 scratch page copy per mutation.
 /// Callers add the raw record cost to the returned workspace.
@@ -77,27 +82,29 @@ pub(crate) fn index_revision_cost(
     }
     let has_payload = fields > 0 || paths > 0;
     let maps = if has_payload { 4_u64 } else { 2_u64 };
-    let pages = if has_payload { 2_u64 } else { 0_u64 };
-    let scratch_pages = if has_payload { 2_u64 } else { 1_u64 };
+    let new_pages = if has_payload { rows.div_ceil(65536) } else { 0 };
+    let new_page_bytes = new_pages.saturating_mul(
+        rows.div_ceil(8)
+            .saturating_add(256)
+            .min(LIVE_PAGE_WORK_BYTES),
+    );
+    let dirty_pages = if has_payload { rows } else { 0 };
+    let path_nodes = rows.saturating_mul(2).saturating_add(levels);
     let row_keys = paths.saturating_mul(256).saturating_add(
         fields.saturating_mul(256_u64.saturating_add(path_depth.saturating_mul(8))),
     );
-    let state = rows
-        .saturating_mul(maps)
-        .saturating_mul(levels + 2)
+    let state = maps
+        .saturating_mul(path_nodes)
         .saturating_mul(NODE_BYTES)
-        .saturating_mul(3)
         .saturating_add(rows.saturating_mul(row_keys))
-        .saturating_add(key_bytes.saturating_mul(32))
-        .saturating_add(
-            rows.saturating_mul(pages)
-                .saturating_mul(LIVE_PAGE_WORK_BYTES),
-        )
+        .saturating_add(key_bytes.saturating_mul(8))
+        .saturating_add(new_page_bytes)
+        .saturating_add(dirty_pages.saturating_mul(LIVE_PAGE_WORK_BYTES))
         .saturating_add(4096);
     let scratch = key_bytes
         .saturating_mul(16)
         .saturating_add(
-            rows.saturating_mul(scratch_pages)
+            rows.saturating_add(new_pages)
                 .saturating_mul(LIVE_PAGE_WORK_BYTES),
         )
         .saturating_add(rows.saturating_mul(row_keys))

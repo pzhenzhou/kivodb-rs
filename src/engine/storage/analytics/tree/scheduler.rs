@@ -190,10 +190,10 @@ impl Scheduler {
         let mut out = Vec::with_capacity(keys.len());
         let mut chunk_len = self.config.keys_per_chunk;
         let mut start = 0;
+        let mut pages = PageSet::default();
+        let mut decoded = 0u64;
         while start < keys.len() {
             let mut end = (start + chunk_len).min(keys.len());
-            let mut pages = PageSet::default();
-            let mut decoded = 0u64;
             let values = loop {
                 self.check(deadline, cancellation)?;
                 let needed = match tree.lookup_batch(&keys[start..end], &pages) {
@@ -213,17 +213,30 @@ impl Scheduler {
                     )
                     .await
                 {
-                    if end - start > 1 && workspace_limit(&error) {
-                        end = start + (end - start).div_ceil(2);
+                    if workspace_limit(&error) {
+                        // Evict verified pages from earlier chunks before shrinking the chunk.
+                        let before = decoded;
                         shrink(
                             tree,
                             lookup_keys(&keys[start..end]),
                             &mut pages,
                             &mut decoded,
                         )?;
-                    } else {
-                        return Err(error);
+                        if decoded < before {
+                            continue;
+                        }
+                        if end - start > 1 {
+                            end = start + (end - start).div_ceil(2);
+                            shrink(
+                                tree,
+                                lookup_keys(&keys[start..end]),
+                                &mut pages,
+                                &mut decoded,
+                            )?;
+                            continue;
+                        }
                     }
+                    return Err(error);
                 }
             };
             out.extend(values);
@@ -257,10 +270,10 @@ impl Scheduler {
         let mut chunk_len = config.keys_per_chunk;
         // Even an empty mutation list returns a complete candidate.
         let mut start = 0;
+        let mut pages = PageSet::default();
+        let mut decoded = 0u64;
         loop {
             let mut end = (start + chunk_len).min(mutations.len());
-            let mut pages = PageSet::default();
-            let mut decoded = 0u64;
             loop {
                 self.check(deadline, &cancellation)?;
                 let chunk = &mutations[start..end];
@@ -278,17 +291,29 @@ impl Scheduler {
                         )
                         .await
                     {
-                        if end - start > 1 && workspace_limit(&error) {
-                            end = start + (end - start).div_ceil(2);
+                        if workspace_limit(&error) {
+                            let before = decoded;
                             shrink(
                                 &tree,
                                 mutation_keys(&mutations[start..end]),
                                 &mut pages,
                                 &mut decoded,
                             )?;
-                        } else {
-                            return Err(error);
+                            if decoded < before {
+                                continue;
+                            }
+                            if end - start > 1 {
+                                end = start + (end - start).div_ceil(2);
+                                shrink(
+                                    &tree,
+                                    mutation_keys(&mutations[start..end]),
+                                    &mut pages,
+                                    &mut decoded,
+                                )?;
+                                continue;
+                            }
                         }
+                        return Err(error);
                     }
                     continue;
                 }
@@ -328,31 +353,71 @@ impl Scheduler {
                             );
                         }
                         tree = candidate.tree.clone();
+                        pages.retain(|r| !replaced_set.contains(r));
+                        decoded = pages.decoded_bytes()?;
                         final_candidate = candidate;
                         break;
                     }
                     Err(BuildError::NeedPages(needed)) => {
-                        self.load(
-                            &tree,
-                            needed,
-                            &mut pages,
-                            &mut decoded,
-                            workspace.clone(),
-                            deadline,
-                            &cancellation,
-                        )
-                        .await?;
+                        if let Err(error) = self
+                            .load(
+                                &tree,
+                                needed,
+                                &mut pages,
+                                &mut decoded,
+                                workspace.clone(),
+                                deadline,
+                                &cancellation,
+                            )
+                            .await
+                        {
+                            if workspace_limit(&error) {
+                                let before = decoded;
+                                shrink(
+                                    &tree,
+                                    mutation_keys(&mutations[start..end]),
+                                    &mut pages,
+                                    &mut decoded,
+                                )?;
+                                if decoded < before {
+                                    continue;
+                                }
+                                if end - start > 1 {
+                                    end = start + (end - start).div_ceil(2);
+                                    shrink(
+                                        &tree,
+                                        mutation_keys(&mutations[start..end]),
+                                        &mut pages,
+                                        &mut decoded,
+                                    )?;
+                                    continue;
+                                }
+                            }
+                            return Err(error);
+                        }
                     }
-                    Err(BuildError::Format(FormatError::ResourceExhausted(_)))
-                        if end - start > 1 =>
-                    {
-                        end = start + (end - start).div_ceil(2);
+                    Err(BuildError::Format(FormatError::ResourceExhausted(_))) => {
+                        let before = decoded;
                         shrink(
                             &tree,
                             mutation_keys(&mutations[start..end]),
                             &mut pages,
                             &mut decoded,
                         )?;
+                        if decoded < before {
+                            continue;
+                        }
+                        if end - start > 1 {
+                            end = start + (end - start).div_ceil(2);
+                            shrink(
+                                &tree,
+                                mutation_keys(&mutations[start..end]),
+                                &mut pages,
+                                &mut decoded,
+                            )?;
+                            continue;
+                        }
+                        return Err(FormatError::ResourceExhausted("decoded page workspace").into());
                     }
                     Err(error) => return Err(error.into()),
                 }

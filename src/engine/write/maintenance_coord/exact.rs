@@ -149,7 +149,7 @@ pub(super) async fn recover(
         resources: table.service.exact_resources.clone(),
         caps: ArtifactCaps {
             encoded: object_bytes,
-            decoded: object_bytes.saturating_mul(2),
+            decoded: object_bytes.saturating_mul(3),
         },
         work: table.service.exact_work.clone(),
     }

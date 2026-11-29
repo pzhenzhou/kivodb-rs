@@ -87,6 +87,7 @@ pub struct S3Store {
     // It contains no connector, so a sibling cannot inherit a connection pool.
     builder: AmazonS3Builder,
     client_options: ClientOptions,
+    allow_http: bool,
     bucket_url: String,
     region: String,
     prefix: String,
@@ -109,16 +110,21 @@ impl S3Store {
         limits
             .validate()
             .map_err(|e| ObjectError::Configuration(e.to_string()))?;
+        let allow_http = config.endpoint.starts_with("http://");
+        // Allow HTTP at the underlying reqwest layer so AWS EC2 IMDSv2 / ECS local
+        // credential endpoints can run over link-local HTTP. ClassifiedHttp enforces
+        // HTTPS for all non-metadata requests whenever `allow_http` is false.
         let client = ClientOptions::new()
             .with_timeout(limits.timeout)
             .with_connect_timeout(limits.timeout)
-            .with_allow_http(config.endpoint.starts_with("http://"));
+            .with_allow_http(true);
         use object_store_client::client::{HttpClient, HttpConnector, ReqwestConnector};
-        let http = HttpClient::new(ClassifiedHttp(
-            ReqwestConnector::default()
+        let http = HttpClient::new(ClassifiedHttp {
+            inner: ReqwestConnector::default()
                 .connect(&client)
                 .map_err(|e| ObjectError::Configuration(e.to_string()))?,
-        ));
+            allow_http,
+        });
         let mut builder = AmazonS3Builder::from_env()
             .with_bucket_name(&config.bucket)
             .with_virtual_hosted_style_request(!config.force_path_style)
@@ -176,6 +182,7 @@ impl S3Store {
             http: Arc::new(http),
             builder,
             client_options: client,
+            allow_http,
             bucket_url,
             region,
             prefix,
@@ -198,11 +205,12 @@ impl S3Store {
     /// All siblings share request limits, byte limits, admission, and Close drain.
     pub fn sibling(&self) -> Result<Self, ObjectError> {
         use object_store_client::client::{HttpClient, HttpConnector, ReqwestConnector};
-        let http = HttpClient::new(ClassifiedHttp(
-            ReqwestConnector::default()
+        let http = HttpClient::new(ClassifiedHttp {
+            inner: ReqwestConnector::default()
                 .connect(&self.client_options)
                 .map_err(|e| ObjectError::Configuration(e.to_string()))?,
-        ));
+            allow_http: self.allow_http,
+        });
         let backend = self
             .builder
             .clone()
@@ -214,6 +222,7 @@ impl S3Store {
             http: Arc::new(http),
             builder: self.builder.clone(),
             client_options: self.client_options.clone(),
+            allow_http: self.allow_http,
             bucket_url: self.bucket_url.clone(),
             region: self.region.clone(),
             prefix: self.prefix.clone(),
@@ -757,8 +766,18 @@ impl object_store_client::client::HttpConnector for ClassifiedConnector {
 #[error("S3 endpoint ignored Range")]
 struct RangeIgnored;
 
+fn is_aws_metadata_host(host: Option<&str>) -> bool {
+    matches!(
+        host,
+        Some("169.254.169.254" | "169.254.170.2" | "[fd00:ec2::254]" | "fd00:ec2::254")
+    )
+}
+
 #[derive(Debug)]
-struct ClassifiedHttp(object_store_client::client::HttpClient);
+struct ClassifiedHttp {
+    inner: object_store_client::client::HttpClient,
+    allow_http: bool,
+}
 impl object_store_client::client::HttpService for ClassifiedHttp {
     fn call<'life0, 'async_trait>(
         &'life0 self,
@@ -780,8 +799,20 @@ impl object_store_client::client::HttpService for ClassifiedHttp {
     {
         Box::pin(async move {
             use object_store_client::client::{HttpError, HttpErrorKind};
+            if !self.allow_http
+                && request.uri().scheme_str() == Some("http")
+                && !is_aws_metadata_host(request.uri().host())
+            {
+                return Err(HttpError::new(
+                    HttpErrorKind::Unknown,
+                    std::io::Error::other(format!(
+                        "plain HTTP is not allowed for non-metadata URI {}",
+                        request.uri()
+                    )),
+                ));
+            }
             let ranged = request.headers().contains_key("range");
-            let response = self.0.execute(request).await?;
+            let response = self.inner.execute(request).await?;
             if ranged && response.status().is_success() && response.status().as_u16() != 206 {
                 return Err(HttpError::new(HttpErrorKind::Unknown, RangeIgnored));
             }
@@ -827,6 +858,29 @@ mod classification_tests {
             };
             assert!(
                 matches!(classify(e, writing), ObjectError::Unclassified { writing: actual, .. } if actual == writing)
+            );
+        }
+    }
+
+    #[test]
+    fn aws_metadata_hosts_are_recognized_for_imds_http() {
+        for allowed in [
+            Some("169.254.169.254"),
+            Some("169.254.170.2"),
+            Some("[fd00:ec2::254]"),
+            Some("fd00:ec2::254"),
+        ] {
+            assert!(is_aws_metadata_host(allowed), "should allow {allowed:?}");
+        }
+        for rejected in [
+            None,
+            Some("s3.ap-southeast-2.amazonaws.com"),
+            Some("127.0.0.1"),
+            Some("example.com"),
+        ] {
+            assert!(
+                !is_aws_metadata_host(rejected),
+                "should reject {rejected:?}"
             );
         }
     }

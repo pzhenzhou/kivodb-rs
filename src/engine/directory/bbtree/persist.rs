@@ -12,9 +12,9 @@ use crate::common::identity::LogIdentity;
 use crate::directory::{ExactMutation, Generation};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
-use crate::format::ObjectRef;
 use crate::format::page::{arrays, values};
 use crate::format::zonemap::codec;
+use crate::format::{FormatError, ObjectRef};
 
 pub(crate) const RECOVERY_BYTES: u64 = 775_926_618;
 
@@ -67,6 +67,13 @@ fn metadata(
     ])
 }
 
+fn encode_error(error: FormatError) -> EngineError {
+    match error {
+        FormatError::ResourceExhausted(resource) => EngineError::ResourceExhausted { resource },
+        other => failure::corrupt(other),
+    }
+}
+
 pub(crate) fn delta(
     identity: &LogIdentity,
     parent: Generation,
@@ -111,7 +118,7 @@ pub(crate) fn delta(
         )),
     ];
     let batch = RecordBatch::try_new(delta_schema(metadata), columns).map_err(failure::corrupt)?;
-    codec::encode(&batch, caps).map_err(failure::corrupt)
+    codec::encode(&batch, caps).map_err(encode_error)
 }
 
 pub(crate) use crate::format::exact::snapshot_schema;
@@ -160,7 +167,7 @@ pub(super) fn snapshot_bytes(
         file_ids,
     ];
     let batch = RecordBatch::try_new(schema, columns).map_err(failure::corrupt)?;
-    codec::encode(&batch, caps).map_err(failure::corrupt)
+    codec::encode(&batch, caps).map_err(encode_error)
 }
 
 pub(super) fn delta_schema(metadata: HashMap<String, String>) -> SchemaRef {

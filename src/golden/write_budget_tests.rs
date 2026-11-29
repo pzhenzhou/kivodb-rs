@@ -59,6 +59,7 @@ async fn readings_write_pressure(kind: model::Kind) -> Result<()> {
         let before = t.progress()?.ingested();
         let initial = t.golden_retained_bytes();
         let mut leases = Vec::new();
+        let mut exact_hold = None;
         if other_histories {
             let mut nodes = (global_limit - initial - remaining) / unit;
             for name in [Table::Telemetry, Table::Ledger] {
@@ -68,6 +69,8 @@ async fn readings_write_pressure(kind: model::Kind) -> Result<()> {
                 nodes -= count;
             }
             assert_eq!(nodes, 0);
+        } else if remaining == 0 {
+            exact_hold = Some(t.hold_retained_for_test(history_limit - initial));
         } else {
             let nodes = (history_limit - initial).saturating_sub(remaining) / unit;
             if nodes > 0 {
@@ -78,6 +81,9 @@ async fn readings_write_pressure(kind: model::Kind) -> Result<()> {
         let mut used_global = initial;
         for lease in &leases {
             used_global += lease.remaining_bytes()?;
+        }
+        if exact_hold.is_some() {
+            used_global += history_limit - initial;
         }
         let old = t.read_view()?;
         println!(
@@ -118,6 +124,7 @@ async fn readings_write_pressure(kind: model::Kind) -> Result<()> {
         assert!(err.is_none(), "{err:?}");
         assert_eq!(out.rows, [[Some(expected.into())]]);
         drop(old);
+        drop(exact_hold);
         drop(leases);
         db.close().await?;
     }
@@ -322,9 +329,18 @@ async fn synchronous_update_checks_both_retained_balances() -> Result<()> {
     let table = create(&db, Table::Telemetry).await?;
     let other = create(&db, Table::Ledger).await?;
     let patch = generated_update(Table::Telemetry, 101, 137);
-    let bound = 883_168;
+    let bound = {
+        let full = table.hold_retained_for_test(history);
+        let Err(EngineError::ReservationRejected(e)) = patch.submit(&table) else {
+            panic!("expected synchronous rejection when history balance is zero")
+        };
+        drop(full);
+        assert_eq!(e.dimension, "Q retained");
+        assert!(e.required > 0);
+        e.required
+    };
     for (balance, local) in [
-        (3_268_032, false),
+        (bound.saturating_mul(4), false),
         (bound - 1, false),
         (bound - 1, true),
         (bound, true),
@@ -392,7 +408,7 @@ async fn update_bounds_nonconsecutive_repeated_keys_and_missing_variable_keys() 
         panic!("missing site must take coarse path")
     };
     assert_eq!(error.available, 0);
-    assert_eq!(error.required, 390_944, "original coarse request");
+    assert_eq!(error.required, 84_129, "original coarse request");
     drop(held);
     db.close().await?;
     Ok(())

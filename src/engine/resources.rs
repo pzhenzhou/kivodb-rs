@@ -191,7 +191,7 @@ impl Ledger {
         }
         Ok(Lease {
             ledger: self.clone(),
-            claims,
+            claims: Mutex::new(claims),
         })
     }
 
@@ -210,7 +210,7 @@ impl Ledger {
 #[derive(Debug)]
 pub(crate) struct Lease {
     ledger: Arc<Ledger>,
-    claims: Vec<Claim>,
+    claims: Mutex<Vec<Claim>>,
 }
 
 /// A named capacity in the service ledger. This contains no separate counters.
@@ -243,11 +243,12 @@ impl Pool {
 }
 impl Lease {
     /// Return a split lease to its original owner without releasing ledger capacity.
-    pub(crate) fn merge(&mut self, mut other: Self) {
+    pub(crate) fn merge(&mut self, other: Self) {
         assert!(Arc::ptr_eq(&self.ledger, &other.ledger));
-        for claim in other.claims.drain(..) {
-            let target = self
-                .claims
+        let mut mine = self.claims.lock().unwrap_or_else(|e| e.into_inner());
+        let mut theirs = other.claims.lock().unwrap_or_else(|e| e.into_inner());
+        for claim in theirs.drain(..) {
+            let target = mine
                 .iter_mut()
                 .find(|c| c.key == claim.key)
                 .expect("split lease dimension");
@@ -257,12 +258,9 @@ impl Lease {
 
     /// Divide an existing reservation without an intervening release.
     pub fn split_amount(&mut self, dimension: &'static str, amount: u64) -> Self {
+        let mut mine = self.claims.lock().unwrap_or_else(|e| e.into_inner());
         let mut claims = Vec::new();
-        for claim in self
-            .claims
-            .iter_mut()
-            .filter(|c| c.key.dimension == dimension)
-        {
+        for claim in mine.iter_mut().filter(|c| c.key.dimension == dimension) {
             assert!(amount <= claim.amount, "split exceeds reservation");
             let mut part = claim.clone();
             part.amount = amount;
@@ -271,12 +269,14 @@ impl Lease {
         }
         Self {
             ledger: self.ledger.clone(),
-            claims,
+            claims: Mutex::new(claims),
         }
     }
 
     pub fn amount(&self, dimension: &'static str) -> u64 {
         self.claims
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|c| c.key.dimension == dimension)
             .map(|c| c.amount)
@@ -290,19 +290,39 @@ impl Lease {
     }
 
     pub fn take_many(&mut self, dimensions: &[&'static str]) -> Self {
+        let mut mine = self.claims.lock().unwrap_or_else(|e| e.into_inner());
         let mut taken = Vec::new();
         let mut kept = Vec::new();
-        for claim in self.claims.drain(..) {
+        for claim in mine.drain(..) {
             if dimensions.contains(&claim.key.dimension) {
                 taken.push(claim);
             } else {
                 kept.push(claim);
             }
         }
-        self.claims = kept;
+        *mine = kept;
         Self {
             ledger: self.ledger.clone(),
-            claims: taken,
+            claims: Mutex::new(taken),
+        }
+    }
+
+    /// Release excess capacity above `max_amount` for `dimension` through a shared lease.
+    /// Never increases a reservation and cannot fail.
+    pub fn shrink(&self, dimension: &'static str, max_amount: u64) {
+        let mut mine = self.claims.lock().unwrap_or_else(|e| e.into_inner());
+        let mut transaction = self.ledger.lock();
+        let state = &mut transaction.state.charges;
+        for claim in mine.iter_mut().filter(|c| c.key.dimension == dimension) {
+            if max_amount < claim.amount {
+                let delta = claim.amount - max_amount;
+                let used = state.get_mut(&claim.key).expect("live reservation");
+                *used -= delta;
+                if *used == 0 {
+                    state.remove(&claim.key);
+                }
+                claim.amount = max_amount;
+            }
         }
     }
 
@@ -312,9 +332,10 @@ impl Lease {
         amount: u64,
         phase: &'static str,
     ) -> Result<(), EngineError> {
+        let mut mine = self.claims.lock().unwrap_or_else(|e| e.into_inner());
         let mut transaction = self.ledger.lock();
         let state = &mut transaction.state.charges;
-        for claim in self.claims.iter().filter(|c| c.key.dimension == dimension) {
+        for claim in mine.iter().filter(|c| c.key.dimension == dimension) {
             let used = state.get(&claim.key).copied().unwrap_or(0);
             let available = claim.limit.saturating_sub(used - claim.amount);
             if amount > available {
@@ -330,11 +351,7 @@ impl Lease {
                 )));
             }
         }
-        for claim in self
-            .claims
-            .iter_mut()
-            .filter(|c| c.key.dimension == dimension)
-        {
+        for claim in mine.iter_mut().filter(|c| c.key.dimension == dimension) {
             let used = state.entry(claim.key.clone()).or_default();
             *used = *used - claim.amount + amount;
             claim.amount = amount;
@@ -344,9 +361,10 @@ impl Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
+        let mine = self.claims.get_mut().unwrap_or_else(|e| e.into_inner());
         let mut transaction = self.ledger.lock();
         let state = &mut transaction.state.charges;
-        for claim in &self.claims {
+        for claim in mine.iter() {
             if claim.amount == 0 {
                 continue;
             }
@@ -356,8 +374,7 @@ impl Drop for Lease {
                 state.remove(&claim.key);
             }
         }
-        if self
-            .claims
+        if mine
             .iter()
             .any(|claim| claim.key.dimension == encoding::JOBS && claim.amount > 0)
         {

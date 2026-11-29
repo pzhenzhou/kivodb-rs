@@ -164,6 +164,15 @@ impl KivoConfig {
                 && self.write.max_group_encoded_bytes <= self.wal.max_group_bytes,
             "write group limits exceed WAL limits",
         )?;
+        let handoff_floor = self
+            .write
+            .index_retained_global_bytes
+            .checked_add(self.write.index_handoff_bytes)
+            .and_then(|v| v.checked_add((self.wal.max_open_logs as u64).checked_mul(64 << 10)?));
+        ensure(
+            handoff_floor.is_some_and(|floor| self.write.index_handoff_pool_bytes >= floor),
+            "write.index_handoff_pool_bytes must cover index_retained_global_bytes + index_handoff_bytes + wal.max_open_logs * 64 KiB",
+        )?;
         self.maintenance_limits()?;
         ensure(
             self.write.index_workers + self.checkpoint.workers <= 128,
@@ -473,5 +482,22 @@ mod tests {
         )
         .unwrap_err();
         assert!(config.to_string().contains("write.max_rps"));
+    }
+
+    #[test]
+    fn validate_enforces_wal_max_open_logs_handoff_floor() {
+        let mut config = KivoConfig::default();
+        config.s3.bucket = "test".into();
+        let floor = config.write.index_retained_global_bytes
+            + config.write.index_handoff_bytes
+            + (config.wal.max_open_logs as u64) * (64 << 10);
+        config.write.index_handoff_pool_bytes = floor - 1;
+        let error = config.validate().unwrap_err();
+        assert!(
+            error.to_string().contains("wal.max_open_logs"),
+            "unexpected validation error: {error}"
+        );
+        config.write.index_handoff_pool_bytes = floor;
+        config.validate().unwrap();
     }
 }

@@ -36,6 +36,9 @@
 //!   - Foreground indexing (`Q`) borrows workspace strictly from `WriteService::q_workspace`.
 //!   - Background analytics publication rebase borrows workspace strictly from
 //!     `WriteService::handoff_workspace` (a separate pre-reserved pool).
+//!   - Checkpoint directory tree lookups and builds borrow workspace strictly from
+//!     `WriteService::directory_workspace` (a separate pre-reserved pool), so remote
+//!     directory I/O never blocks foreground `Q` indexing.
 //!   - Both paths drop `Table::publication` and `Table::checkpoint` before awaiting
 //!     a pause, rebase, or workspace reservation.
 //! - **E1 (No Encoding Slot Contention Under Table Locks)**:

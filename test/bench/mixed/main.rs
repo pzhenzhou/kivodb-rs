@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use datafusion::common::ScalarValue;
 use kivodb::api::{
-    Delete, Put, QueryRequest, QueryableTracker, Reader, RecordCursor, Visibility, Writer,
+    Delete, EngineError, Put, QueryRequest, QueryableTracker, Reader, RecordCursor, Visibility,
+    Writer,
 };
 use kivodb::catalog::{AnalyticsSpec, CreateOptions, PhysicalLayoutSpec};
 use kivodb::common::config::{AnalyticsFormatLimits, KivoConfig, S3Config};
@@ -82,6 +83,7 @@ fn build_engine(
         config.compaction.enabled = true;
         config.backlog.enabled = true;
         config.write.index_workspace_bytes = 256 << 20;
+        config.checkpoint.memory_bytes = 128 << 20;
         config.write.maintenance_bytes = 768 << 20;
         config.analytics_write.shred_max_fields = 16;
         config.analytics_write.shred_min_percent = 5;
@@ -273,7 +275,26 @@ impl Run<'_> {
                 })
                 .await
                 .map_err(|err| format!("preload builder failed: {err}"))??;
-                let ticket = table.submit_put(Put { records: batch })?;
+                let submit_deadline =
+                    Instant::now() + Duration::from_secs(deadline_seconds.max(30));
+                let mut backoff = Duration::from_millis(10);
+                let ticket = loop {
+                    match table.submit_put(Put {
+                        records: batch.clone(),
+                    }) {
+                        Ok(ticket) => break ticket,
+                        Err(err)
+                            if matches!(
+                                err,
+                                EngineError::Backlog { .. } | EngineError::ReservationRejected(_)
+                            ) && Instant::now() < submit_deadline =>
+                        {
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(Duration::from_millis(500));
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                };
                 ticket
                     .wait_until(Instant::now() + Duration::from_secs(deadline_seconds))
                     .await?;

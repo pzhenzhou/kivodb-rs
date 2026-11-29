@@ -266,6 +266,7 @@ struct Builder {
     dirty: HashMap<MemPageId, LivePage>,
     work: u64,
     limit: u64,
+    revision_live_bytes: u64,
 }
 impl Builder {
     fn charge(&mut self, bytes: u64) -> Result<(), EngineError> {
@@ -289,7 +290,9 @@ impl Builder {
         };
         if !self.dirty.contains_key(&id) {
             let old = self.roots.live.get(&id).cloned();
-            self.charge(LivePage::allocation_bytes(version.rows, id.page)? + 256)?;
+            let page_bytes = LivePage::allocation_bytes(version.rows, id.page)? + 256;
+            self.charge(page_bytes)?;
+            self.revision_live_bytes = self.revision_live_bytes.saturating_add(page_bytes);
             let page = match old {
                 Some(p) => p.as_ref().clone(),
                 None => LivePage::empty_for(version.rows, id.page).map_err(index_error)?,
@@ -330,6 +333,8 @@ pub(crate) struct Built {
     pub bytes: u64,
     pub cpu: Duration,
     pub overrun: bool,
+    pub shrinks: Vec<(Arc<crate::resources::Lease>, u64)>,
+    pub overlay_bytes: u64,
 }
 pub(crate) fn build(
     previous: &IndexSnapshot,
@@ -363,6 +368,7 @@ fn build_mode(
         dirty: HashMap::new(),
         work: 0,
         limit: config.index_workspace_bytes,
+        revision_live_bytes: 0,
     };
     let codec = KeyCodec::new(def.limits());
     let mut through = pin.interval().0;
@@ -372,7 +378,11 @@ fn build_mode(
     let mut edits = 0;
     let mut bytes: u64 = 0;
     let mut reserved_workspace = 0_u64;
+    let mut shrinks = Vec::new();
     for raw in pin.records() {
+        builder.revision_live_bytes = 0;
+        let mut rev_rows = 0_u64;
+        let mut rev_entry_cost = 0_u64;
         let record = &raw.record;
         if record.revision != through + 1 || record.schema_version != def.schema_version() {
             return Err(corrupt("index input revision/schema gap"));
@@ -496,6 +506,8 @@ fn build_mode(
                     }
                     builder.roots.estimated_bytes =
                         builder.roots.estimated_bytes.saturating_add(cost);
+                    rev_rows = rev_rows.saturating_add(1);
+                    rev_entry_cost = rev_entry_cost.saturating_add(cost);
                     let version = Arc::new(TailVersion {
                         stamp,
                         kind: mutation.kind,
@@ -518,6 +530,15 @@ fn build_mode(
             }
         }
         if let Some(lease) = &raw.q_lease {
+            let ordmap_nodes = rev_rows
+                .saturating_mul(2)
+                .saturating_add(16)
+                .saturating_mul(1024);
+            let actual = rev_entry_cost
+                .saturating_add(builder.revision_live_bytes)
+                .saturating_add(ordmap_nodes)
+                .saturating_add(4096);
+            shrinks.push((lease.clone(), actual));
             builder.roots.charges.push_back(lease.clone());
         }
         through = record.revision;
@@ -536,6 +557,8 @@ fn build_mode(
         bytes,
         cpu,
         overrun: bytes > config.index_max_input_bytes || cpu > config.index_cpu_budget,
+        shrinks,
+        overlay_bytes: 0,
     })
 }
 fn corrupt(reason: &str) -> EngineError {

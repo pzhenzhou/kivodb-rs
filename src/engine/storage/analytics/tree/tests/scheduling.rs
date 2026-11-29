@@ -371,3 +371,73 @@ async fn scheduler_cancelled_observer_keeps_io_lease_until_close_joins() {
     assert_eq!(ledger.used("Q workspace"), 0);
     assert_eq!(ledger.used("Q retained"), 0);
 }
+
+#[tokio::test]
+async fn scheduler_reuses_verified_pages_across_lookup_chunks() {
+    use std::sync::Mutex;
+
+    use scheduler::{PageRequest, PageSource, Scheduler};
+
+    use crate::common::config::TreeBuildConfig;
+    use crate::domain::error::EngineError;
+    use crate::resources::Ledger;
+    use crate::storage::analytics::read::ReadCancellation;
+
+    struct CountingSource {
+        stored: StoredPages,
+        loaded: Mutex<Vec<Arc<PageRef>>>,
+    }
+    impl PageSource for CountingSource {
+        fn load(
+            &self,
+            request: PageRequest,
+        ) -> BoxFuture<'_, Result<Vec<VerifiedPage>, EngineError>> {
+            Box::pin(async move {
+                self.loaded
+                    .lock()
+                    .unwrap()
+                    .extend(request.references.iter().cloned());
+                verified(&self.stored, &request.references)
+            })
+        }
+    }
+
+    let base = tree()
+        .apply(
+            &(0..80).map(|i| mutation(i, 1)).collect::<Vec<_>>(),
+            &PageSet::default(),
+            1 << 30,
+        )
+        .unwrap();
+    let (cold, pages, stored) = freeze(&base);
+    let source = Arc::new(CountingSource {
+        stored,
+        loaded: Mutex::new(Vec::new()),
+    });
+    let ledger = Arc::new(Ledger::default());
+    let config = TreeBuildConfig {
+        keys_per_chunk: 4,
+        ..TreeBuildConfig::default()
+    };
+    let scheduler = Scheduler::new(ledger, config, source.clone(), ReferenceBound::CAP).unwrap();
+    let mut keys = (0..80).map(|i| mutation(i, 1).key).collect::<Vec<_>>();
+    keys.sort();
+    let expected = cold.lookup_batch(&keys, &pages).unwrap();
+    let found = scheduler
+        .lookup(
+            &cold,
+            &keys,
+            Instant::now() + Duration::from_secs(30),
+            &ReadCancellation::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(found, expected);
+    let loaded = source.loaded.lock().unwrap();
+    let unique: std::collections::HashSet<_> = loaded.iter().collect();
+    assert_eq!(
+        loaded.len(),
+        unique.len(),
+        "shared tree pages must not be reloaded across lookup chunks"
+    );
+}
