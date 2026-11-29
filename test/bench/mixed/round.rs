@@ -297,12 +297,12 @@ impl Run<'_> {
         round_id: usize,
         read_rate: f64,
         write_rate: f64,
+        duration: Duration,
         activates_paths: bool,
         already_evolved: bool,
     ) -> Result<Value> {
         let settings = self.cfg;
         let start = Instant::now();
-        let duration = Duration::from_secs(settings.round_seconds);
         let end = start + duration;
         let drain_deadline = end + Duration::from_secs(settings.drain_seconds);
         let mut reads = Lane::new(

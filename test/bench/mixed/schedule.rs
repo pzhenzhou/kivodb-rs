@@ -181,29 +181,45 @@ pub struct RoundPlan {
     pub round_id: usize,
     pub read_rate: f64,
     pub write_rate: f64,
+    pub duration: Duration,
     pub is_mixed: bool,
     pub mixed_index: Option<usize>,
 }
 
 pub fn round_plans(settings: &Settings) -> Vec<RoundPlan> {
-    let mut plans = Vec::new();
+    let total_rounds = settings.planned_round_count();
+    let round_duration = |index: usize| -> Duration {
+        if let Some(total) = settings.duration {
+            let count = total_rounds as u64;
+            let base = total.as_secs() / count;
+            let remainder = total.as_secs() % count;
+            Duration::from_secs(base + u64::from((index as u64) < remainder))
+        } else {
+            Duration::from_secs(settings.round_seconds)
+        }
+    };
+    let mut plans = Vec::with_capacity(total_rounds);
     let mut next_round_id = 1;
     if settings.read_qps > 0.0 {
+        let index = plans.len();
         plans.push(RoundPlan {
             round_id: next_round_id,
             read_rate: settings.read_qps,
             write_rate: 0.0,
+            duration: round_duration(index),
             is_mixed: false,
             mixed_index: None,
         });
         next_round_id += 1;
     }
     for (step_index, step) in settings.steps.iter().enumerate() {
+        let index = plans.len();
         let read_scale = settings.read_steps.get(step_index).copied().unwrap_or(1.0);
         plans.push(RoundPlan {
             round_id: next_round_id,
             read_rate: settings.read_qps * read_scale,
             write_rate: step * settings.write_batches_per_sec,
+            duration: round_duration(index),
             is_mixed: true,
             mixed_index: Some(step_index),
         });

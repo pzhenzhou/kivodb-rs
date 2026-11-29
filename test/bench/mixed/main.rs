@@ -136,6 +136,10 @@ async fn run(settings: Settings) -> Result<()> {
         "settings": settings,
         "effective_rows_per_event_hour": settings.effective_rows_per_event_hour(),
         "effective_preload_batch_rows": settings.effective_preload_batch_rows(),
+        "effective_total_measurement_seconds": schedule::round_plans(&settings)
+            .iter()
+            .map(|plan| plan.duration.as_secs())
+            .sum::<u64>(),
         "schema_sha256": format!("{:x}", Sha256::digest(generator.ddl.as_bytes())),
         "workload_sha256": format!("{:x}", Sha256::digest(fs::read(&settings.workload)?)),
         "workload": generator.workload,
@@ -315,6 +319,7 @@ impl Run<'_> {
                     plan.round_id,
                     plan.read_rate,
                     plan.write_rate,
+                    plan.duration,
                     activates_paths,
                     already_evolved,
                 )

@@ -471,3 +471,108 @@ fn schemas_and_ec2_config_match_expectations() {
     assert_eq!(ec2.batch_rows, 100);
     assert_eq!(ec2.active_rows, 200_000);
 }
+
+#[test]
+fn duration_flag_splits_total_measurement_time_and_enforces_mutual_exclusion() {
+    // 20m across 5 rounds (1 read baseline + 4 mixed steps) => 240s each.
+    let parsed = Settings::load_from(lexopt::Parser::from_args([
+        "--duration",
+        "20m",
+        "--steps",
+        "0.5,1,2,4",
+    ]))
+    .unwrap()
+    .unwrap();
+    assert_eq!(parsed.duration, Some(Duration::from_secs(1200)));
+    let plans = schedule::round_plans(&parsed);
+    let durations: Vec<u64> = plans.iter().map(|plan| plan.duration.as_secs()).collect();
+    assert_eq!(durations, vec![240, 240, 240, 240, 240]);
+
+    // 1h write-only single step => 1 round of 3600s.
+    let write_only = Settings::load_from(lexopt::Parser::from_args([
+        "--duration",
+        "1h",
+        "--read-qps",
+        "0",
+        "--steps",
+        "1",
+    ]))
+    .unwrap()
+    .unwrap();
+    let write_plans = schedule::round_plans(&write_only);
+    assert_eq!(write_plans.len(), 1);
+    assert_eq!(write_plans[0].duration, Duration::from_secs(3600));
+
+    // Uneven split: 10s across 3 rounds => 4s, 3s, 3s (exact total 10s).
+    let uneven = Settings::load_from(lexopt::Parser::from_args([
+        "--duration",
+        "10s",
+        "--steps",
+        "1,2",
+    ]))
+    .unwrap()
+    .unwrap();
+    let uneven_durations: Vec<u64> = schedule::round_plans(&uneven)
+        .iter()
+        .map(|plan| plan.duration.as_secs())
+        .collect();
+    assert_eq!(uneven_durations, vec![4, 3, 3]);
+
+    // CLI --duration overrides round_seconds from --config file.
+    let overridden = Settings::load_from(lexopt::Parser::from_args([
+        "--config",
+        "test/bench/workloads/ec2.toml",
+        "--run-kind",
+        "smoke",
+        "--duration",
+        "20m",
+    ]))
+    .unwrap()
+    .unwrap();
+    assert_eq!(overridden.duration, Some(Duration::from_secs(1200)));
+
+    // Mutually exclusive on CLI.
+    assert!(
+        Settings::load_from(lexopt::Parser::from_args([
+            "--duration",
+            "20m",
+            "--round-seconds",
+            "60",
+        ]))
+        .is_err()
+    );
+
+    // Invalid durations: zero, sub-second, shorter than round count, > 7d.
+    for bad in ["0s", "500ms", "1s", "200h"] {
+        assert!(
+            Settings::load_from(lexopt::Parser::from_args(["--duration", bad])).is_err(),
+            "duration {bad} should be rejected"
+        );
+    }
+
+    // Config file specifying both duration and round_seconds is rejected unless CLI resolves it.
+    let temp = tempfile::tempdir().unwrap();
+    let both_path = temp.path().join("both.toml");
+    std::fs::write(&both_path, "duration = \"20m\"\nround_seconds = 60\n").unwrap();
+    assert!(
+        Settings::load_from(lexopt::Parser::from_args([
+            "--config",
+            both_path.to_str().unwrap(),
+        ]))
+        .is_err()
+    );
+
+    // CLI --round-seconds overrides duration from config file.
+    let dur_only_path = temp.path().join("dur.toml");
+    std::fs::write(&dur_only_path, "duration = \"20m\"\n").unwrap();
+    let cli_round = Settings::load_from(lexopt::Parser::from_args([
+        "--config",
+        dur_only_path.to_str().unwrap(),
+        "--round-seconds",
+        "5",
+    ]))
+    .unwrap()
+    .unwrap();
+    assert_eq!(cli_round.duration, None);
+    assert_eq!(cli_round.round_seconds, 5);
+}

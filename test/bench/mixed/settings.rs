@@ -1,9 +1,12 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use lexopt::ValueExt;
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
+
+const MAX_TOTAL_DURATION_SECS: u64 = 7 * 86_400;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -59,6 +62,8 @@ pub struct Settings {
     pub queue_slots: usize,
     pub queue_bytes: usize,
     pub round_seconds: u64,
+    #[serde(default, with = "humantime_serde")]
+    pub duration: Option<Duration>,
     pub steps: Vec<f64>,
     pub read_steps: Vec<f64>,
     pub write_hot_percent: u32,
@@ -100,6 +105,7 @@ impl Default for Settings {
             queue_slots: 64,
             queue_bytes: 64 * 1024 * 1024,
             round_seconds: 2,
+            duration: None,
             steps: vec![1.0],
             read_steps: Vec::new(),
             write_hot_percent: 0,
@@ -135,8 +141,15 @@ impl Settings {
             .max(1)
     }
 
+    pub fn planned_round_count(&self) -> usize {
+        self.steps.len() + usize::from(self.read_qps > 0.0)
+    }
+
     pub fn load() -> Result<Option<Self>> {
-        let mut parser = lexopt::Parser::from_env();
+        Self::load_from(lexopt::Parser::from_env())
+    }
+
+    pub fn load_from(mut parser: lexopt::Parser) -> Result<Option<Self>> {
         let mut config_file = None;
         let mut overrides = Vec::new();
         let mut target_ops = None;
@@ -146,7 +159,7 @@ impl Settings {
                 lexopt::Arg::Long("bench") => {}
                 lexopt::Arg::Long("help") | lexopt::Arg::Short('h') => {
                     println!(
-                        "kivodb-bench [--config FILE] [--schema SQL] [--workload TOML] [--run-kind smoke|performance]\n  --read-qps N --write-batches-per-sec N | --target-ops N --read-write-ratio R:W\n  --batch-rows N --preload-batch-rows N --rows-per-event-hour N --queue-bytes N\n  --read-concurrency N --write-concurrency N --steps 1,2,4\n  --policies real_time,indexed,wait_indexed --output DIR --engine-config FILE\nSee BENCHMARK.md for profiles and configuration."
+                        "kivodb-bench [--config FILE] [--schema SQL] [--workload TOML] [--run-kind smoke|performance]\n  --read-qps N --write-batches-per-sec N | --target-ops N --read-write-ratio R:W\n  --duration 20m|1h | --round-seconds N\n  --batch-rows N --preload-batch-rows N --rows-per-event-hour N --queue-bytes N\n  --read-concurrency N --write-concurrency N --steps 1,2,4\n  --policies real_time,indexed,wait_indexed --output DIR --engine-config FILE\nSee BENCHMARK.md for profiles and configuration."
                     );
                     return Ok(None);
                 }
@@ -163,10 +176,28 @@ impl Settings {
                 other => return Err(other.unexpected().into()),
             }
         }
+        let cli_has_duration = overrides.iter().any(|(key, _)| key == "duration");
+        let cli_has_round_seconds = overrides.iter().any(|(key, _)| key == "round_seconds");
+        if cli_has_duration && cli_has_round_seconds {
+            return Err("use either --duration or --round-seconds".into());
+        }
         let mut builder =
             config::Config::builder().add_source(config::Config::try_from(&Self::default())?);
         if let Some(path) = config_file {
+            if !cli_has_duration && !cli_has_round_seconds {
+                let file_only = config::Config::builder()
+                    .add_source(config::File::from(path.as_path()))
+                    .build()?;
+                if file_only.get_string("duration").is_ok()
+                    && file_only.get::<u64>("round_seconds").is_ok()
+                {
+                    return Err("config cannot specify both duration and round_seconds".into());
+                }
+            }
             builder = builder.add_source(config::File::from(path));
+        }
+        if cli_has_round_seconds {
+            builder = builder.set_override("duration", Option::<String>::None)?;
         }
         if target_ops.is_some() || read_write_ratio.is_some() {
             if overrides
@@ -245,6 +276,21 @@ impl Settings {
         .any(|seconds| !(1..=86400).contains(seconds))
         {
             return Err("invalid round or deadline duration".into());
+        }
+        if let Some(total) = self.duration {
+            if total.is_zero() || total.subsec_nanos() != 0 {
+                return Err(
+                    "duration must be a positive whole number of seconds (for example 30s, 20m, 1h)"
+                        .into(),
+                );
+            }
+            let rounds = self.planned_round_count() as u64;
+            if total.as_secs() < rounds || total.as_secs() > MAX_TOTAL_DURATION_SECS {
+                return Err(format!(
+                    "duration must be between {rounds}s (1s per round) and {MAX_TOTAL_DURATION_SECS}s"
+                )
+                .into());
+            }
         }
         if !(self.read_qps.is_finite()
             && self.read_qps >= 0.0
