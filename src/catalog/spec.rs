@@ -1,6 +1,6 @@
 //! Compile user declarations into stable, immutable business definitions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -8,8 +8,8 @@ use sha2::{Digest, Sha256};
 use crate::common::config::SchemaLimits;
 use crate::common::identity::LogIdentity;
 use crate::common::schema::{
-    Definition, Field, FieldPath, KeyDef, LogicalType, SchemaError, TableDef, ValueMode, invalid,
-    limit,
+    Definition, Field, FieldPath, KeyDef, KeyId, LogicalType, SchemaError, TableDef, ValueMode,
+    invalid, limit,
 };
 
 /// A declared column type. Lists use `element`; structs use named `fields`.
@@ -113,6 +113,40 @@ impl TableSpec {
     pub fn decode_json(bytes: &[u8], limits: &SchemaLimits) -> Result<Self, SchemaError> {
         limit("definition bytes", bytes.len(), limits.max_definition_bytes)?;
         crate::common::schema::decode_json(bytes, limits)
+    }
+
+    /// Resolve declared key names to their deterministic compiled KeyIDs.
+    /// Rejects unknown, invalid, or duplicate normalized key names.
+    pub fn resolve_key_ids(
+        &self,
+        names: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<Vec<KeyId>, SchemaError> {
+        let mut normalized = BTreeMap::new();
+        for key_name in self.keys.keys() {
+            let key = name(key_name)?;
+            if normalized.insert(key, ()).is_some() {
+                return Err(invalid("duplicate normalized key name"));
+            }
+        }
+        let ids: BTreeMap<String, KeyId> = normalized
+            .into_keys()
+            .enumerate()
+            .map(|(index, key_name)| (key_name, index as KeyId + 1))
+            .collect();
+        let mut resolved = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in names {
+            let raw = raw.as_ref();
+            let normalized_name = name(raw)?;
+            let id = *ids
+                .get(&normalized_name)
+                .ok_or_else(|| invalid(format!("unknown key name `{raw}`")))?;
+            if !seen.insert(id) {
+                return Err(invalid(format!("duplicate key name `{raw}`")));
+            }
+            resolved.push(id);
+        }
+        Ok(resolved)
     }
 
     /// Assign deterministic field/key IDs under the supplied fresh history.

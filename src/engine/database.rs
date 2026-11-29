@@ -4,7 +4,10 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{oneshot, watch};
 
 use crate::catalog::persistence::{self, Limits};
-use crate::catalog::{Catalog, CatalogCloseReport, CatalogError, MetadataObjects, TableLifecycle};
+use crate::catalog::{
+    Catalog, CatalogCloseReport, CatalogError, CreateOptions, DdlReceipt, MetadataObjects,
+    TableLifecycle,
+};
 use crate::common::config::{KivoConfig, SchemaLimits};
 use crate::common::identity::LogIdentity;
 use crate::lifecycle::{EngineLifecycle, Readers};
@@ -390,6 +393,25 @@ impl<O: MetadataObjects> Database<O> {
 
     pub fn catalog(&self) -> &Catalog {
         &self.inner.catalog
+    }
+
+    /// Parse a KivoDB `CREATE TABLE` SQL statement and publish it through Catalog
+    /// under the caller-supplied operation ID.
+    pub async fn create_table_sql(
+        &self,
+        sql: &str,
+        operation_id: impl Into<String>,
+    ) -> Result<DdlReceipt, CatalogError> {
+        let plan = crate::ddl::parse_create_table(sql)?;
+        self.catalog()
+            .create_table(
+                plan.spec,
+                CreateOptions {
+                    operation_id: operation_id.into(),
+                    if_not_exists: plan.if_not_exists,
+                },
+            )
+            .await
     }
 
     /// Get a writer for an activated immutable table history.
