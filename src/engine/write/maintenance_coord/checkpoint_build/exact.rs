@@ -68,9 +68,12 @@ impl<S: DataObjects + 'static> Ready<S> {
             self.exact_resources.clone(),
         )?;
         let generation = Generation(previous.generation + 1);
+        let object_bytes = self.table()?.service.config.objects.max_object_bytes as u64;
+        // Size PK artifacts against the object limit (matching recovery) rather than
+        // checkpoint.memory_bytes so a valid single-object delta is not rejected early.
         let caps = ArtifactCaps {
-            encoded: self.config.memory_bytes / 4,
-            decoded: self.config.memory_bytes / 2,
+            encoded: object_bytes,
+            decoded: object_bytes.saturating_mul(3),
         };
         let permit = self
             .exact_work

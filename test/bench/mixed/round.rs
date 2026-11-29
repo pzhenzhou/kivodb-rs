@@ -1,0 +1,757 @@
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::fs::File;
+use std::io::Write;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use arrow_array::Int64Array;
+use kivodb::api::{CheckpointTracker, QueryableTracker, Reader, RecordCursor};
+use kivodb::database::Database;
+use kivodb::object_store::S3Store;
+use kivodb::write::WriteTable;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::task::JoinSet;
+
+use crate::Result;
+use crate::metrics::{Metrics, snapshot};
+use crate::operation::{self, Completion, ExecutionContext, Job};
+use crate::resources::{self, Sampler};
+use crate::schedule::{self, Clock, Keys};
+use crate::settings::{RunKind, Settings};
+use crate::workload::{Generator, HOUR_US, SchemaPhase, mix};
+
+pub struct Run<'a> {
+    pub cfg: &'a Settings,
+    pub generator: Arc<Generator>,
+    pub table: WriteTable,
+    pub db: &'a Database<S3Store>,
+    pub keys: Keys,
+    pub intervals: File,
+    pub origin: Instant,
+    pub id: &'a str,
+    pub live_rows: u64,
+    pub local: &'a Path,
+}
+
+pub fn boundary(table: &WriteTable, db: &Database<S3Store>) -> Result<Value> {
+    let progress = table.progress()?;
+    let maint = table.maintenance_sample();
+    let cache = db.cache_sample();
+    let scan = table.read_sample();
+    let checkpoint = table.checkpoint_sample();
+    Ok(json!({
+        "i": progress.ingested().revision,
+        "q": progress.queryable().revision,
+        "c": progress.checkpoint().revision,
+        "index_lag": maint.queryable_lag,
+        "checkpoint_lag": maint.checkpoint_lag,
+        "index_backlog_bytes": maint.index_backlog_bytes,
+        "oldest_unindexed_us": maint.oldest_unindexed_age.as_micros() as u64,
+        "pending_bytes": table.backlog_sample().pending_bytes,
+        "uncheckpointed_bytes": maint.uncheckpointed_bytes,
+        "base_files": maint.base_files,
+        "compaction_active": maint.compaction_active,
+        "cache_hit_bytes": cache.hit_bytes,
+        "cache_miss_bytes": cache.miss_bytes,
+        "retained_view_bytes": maint.retained_view_bytes,
+        "upload_attempt_bytes": checkpoint.upload_attempt_bytes,
+        "local_checkpoint_read_bytes": checkpoint.local_read_bytes,
+        "resident_cache_bytes": null,
+        "scan_files": scan.scan_files,
+        "scan_bytes": scan.scan_bytes,
+    }))
+}
+
+pub async fn drain(table: &WriteTable, timeout: Duration) -> Result<()> {
+    if timeout.is_zero() {
+        return Err("round drain deadline exceeded".into());
+    }
+    tokio::time::timeout(timeout, async {
+        let token = table.request_maintenance()?;
+        table.await_checkpoint(token).await?;
+        loop {
+            let progress = table.progress()?;
+            if progress.checkpoint() == progress.ingested()
+                && !table.maintenance_sample().compaction_active
+            {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?
+}
+
+pub(crate) struct QueuedJob {
+    pub(crate) due: Instant,
+    pub(crate) job: Job,
+    pub(crate) bytes: usize,
+}
+
+pub(crate) struct Lane {
+    pub(crate) clock: Clock,
+    pub(crate) queue: VecDeque<QueuedJob>,
+    pub(crate) queued_bytes: usize,
+    pub(crate) tasks: JoinSet<Completion>,
+    pub(crate) limit: usize,
+    pub(crate) active_keys: HashSet<i64>,
+    pub(crate) submissions: BTreeMap<String, Arc<AtomicU64>>,
+}
+
+impl Lane {
+    pub(crate) fn new(clock: Clock, limit: usize) -> Self {
+        Self {
+            clock,
+            queue: VecDeque::new(),
+            queued_bytes: 0,
+            tasks: JoinSet::new(),
+            limit,
+            active_keys: HashSet::new(),
+            submissions: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn can_enqueue(&self, job_bytes: usize, max_slots: usize, max_bytes: usize) -> bool {
+        self.queue.len() < max_slots && self.queued_bytes.saturating_add(job_bytes) <= max_bytes
+    }
+
+    /// Select the earliest queued job that does not overlap either in-flight keys or
+    /// any earlier skipped queued write's keys, avoiding head-of-line blocking while
+    /// preserving per-key FIFO order.
+    pub(crate) fn next_dispatch_index(&self) -> Option<usize> {
+        let mut blocked_keys = HashSet::new();
+        for (index, item) in self.queue.iter().enumerate() {
+            match &item.job {
+                Job::Read { .. } => return Some(index),
+                Job::Write { ids, .. } => {
+                    if ids
+                        .iter()
+                        .any(|key| self.active_keys.contains(key) || blocked_keys.contains(key))
+                    {
+                        blocked_keys.extend(ids.iter().copied());
+                        continue;
+                    }
+                    return Some(index);
+                }
+            }
+        }
+        None
+    }
+
+    fn dispatch(&mut self, run: &Run<'_>) {
+        while self.tasks.len() < self.limit {
+            let Some(index) = self.next_dispatch_index() else {
+                break;
+            };
+            let Some(queued) = self.queue.remove(index) else {
+                break;
+            };
+            self.queued_bytes = self.queued_bytes.saturating_sub(queued.bytes);
+            if let Job::Write { ids, .. } = &queued.job {
+                self.active_keys.extend(ids.iter().copied());
+            }
+            let submissions = self
+                .submissions
+                .entry(queued.job.name(&run.generator))
+                .or_default()
+                .clone();
+            let context = ExecutionContext {
+                table: run.table.clone(),
+                generator: run.generator.clone(),
+                deadline: Duration::from_secs(run.cfg.deadline_seconds),
+                drain: Duration::from_secs(run.cfg.drain_seconds),
+                submissions,
+            };
+            self.tasks
+                .spawn(operation::execute(context, queued.job, queued.due));
+        }
+    }
+
+    fn done(&self) -> bool {
+        self.queue.is_empty() && self.tasks.is_empty()
+    }
+}
+
+fn account(metrics: &mut Metrics, completion: &Completion, end: Instant) {
+    let item = metrics.entry(completion.name.clone()).or_default();
+    if let Some(started) = completion.submitted_at {
+        item.submitted += 1;
+        item.scheduling
+            .record(started.duration_since(completion.planned));
+    }
+    if let Some(prep) = completion.output.preparation {
+        item.preparation.record(prep);
+    }
+    if let Some(error) = &completion.error {
+        if completion.output.timeout {
+            item.timeouts += 1;
+        } else {
+            item.errors += 1;
+        }
+        item.error.get_or_insert_with(|| error.clone());
+        item.unresolved += u64::from(completion.output.unresolved);
+        item.late_commits += u64::from(completion.output.late_commit);
+    } else {
+        item.finished += 1;
+        item.completed_in_load += u64::from(completion.finished <= end);
+        if let Some(lag) = completion.output.lag {
+            let bucket = match lag {
+                0 => "0",
+                1..=16 => "1-16",
+                17..=256 => "17-256",
+                _ => "257+",
+            };
+            item.lag_latency
+                .entry(bucket)
+                .or_default()
+                .record(completion.finished.duration_since(completion.planned));
+        }
+        item.rows += completion.output.rows;
+        item.returned_bytes += completion.output.bytes;
+        item.latency
+            .record(completion.finished.duration_since(completion.planned));
+        if let Some(engine_latency) = completion.output.engine_latency {
+            item.engine_latency.record(engine_latency);
+        }
+        if let Some(first_batch) = completion.output.first {
+            item.first.record(first_batch);
+        }
+        if let Some(index_wait) = completion.output.index_wait {
+            item.index_wait.record(index_wait);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Peaks {
+    pub(crate) rss: Option<u64>,
+    pub(crate) lifetime_peak_rss: Option<u64>,
+    pub(crate) disk: u64,
+    pub(crate) available: Option<u64>,
+    pub(crate) cpu: Option<f64>,
+    pub(crate) initial_cpu: Option<f64>,
+    pub(crate) last_cpu: Option<f64>,
+}
+
+impl Peaks {
+    pub(crate) fn observe(&mut self, value: &Value, disk: u64) {
+        if let Some(bytes) = value["rss_bytes"].as_u64() {
+            self.rss = Some(self.rss.unwrap_or(0).max(bytes));
+        }
+        if let Some(high_water) = value["process_lifetime_peak_rss_bytes"].as_u64() {
+            self.lifetime_peak_rss = Some(self.lifetime_peak_rss.unwrap_or(0).max(high_water));
+        }
+        if let Some(bytes) = value["mem_available_bytes"].as_u64() {
+            self.available = Some(self.available.unwrap_or(u64::MAX).min(bytes));
+        }
+        if let Some(percent) = value["host_cpu_percent"].as_f64() {
+            self.cpu = Some(self.cpu.unwrap_or(0.0).max(percent));
+        }
+        if let (Some(user), Some(system)) = (
+            value["process_user_cpu_s"].as_f64(),
+            value["process_system_cpu_s"].as_f64(),
+        ) {
+            self.initial_cpu.get_or_insert(user + system);
+            self.last_cpu = Some(user + system);
+        }
+        self.disk = self.disk.max(disk);
+    }
+}
+
+fn finding(code: &str, observed: Value, limit: Value) -> Value {
+    json!({"code": code, "observed": observed, "limit": limit})
+}
+
+impl Run<'_> {
+    async fn window_counts(&self) -> Result<Value> {
+        let end = self.generator.clock(self.keys.next as u64);
+        let Some(query) = self.generator.window_counts(end) else {
+            return Ok(Value::Null);
+        };
+        let mut cursor = self.table.query(query).await?;
+        let batch = cursor.next().await?.ok_or("missing window counts")?;
+        if batch.num_rows() != 1 || batch.num_columns() != 2 || cursor.next().await?.is_some() {
+            return Err("window_counts_sql must return two COUNT values in one row".into());
+        }
+        let count = |column_index| {
+            batch
+                .column(column_index)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .map(|array| array.value(0))
+                .ok_or("expected int64 count")
+        };
+        Ok(json!({
+            "start_us": end - HOUR_US,
+            "end_us": end,
+            "rows": count(0)?,
+            "matching_rows": count(1)?,
+        }))
+    }
+
+    pub async fn round(
+        &mut self,
+        round_id: usize,
+        read_rate: f64,
+        write_rate: f64,
+        duration: Duration,
+        activates_paths: bool,
+        already_evolved: bool,
+    ) -> Result<Value> {
+        let settings = self.cfg;
+        let start = Instant::now();
+        let end = start + duration;
+        let drain_deadline = end + Duration::from_secs(settings.drain_seconds);
+        let mut reads = Lane::new(
+            Clock::new(
+                start,
+                read_rate,
+                settings.read_arrival,
+                settings.seed ^ 1,
+                end,
+            ),
+            settings.read_concurrency,
+        );
+        let mut writes = Lane::new(
+            Clock::new(
+                start,
+                write_rate,
+                settings.write_arrival,
+                settings.seed ^ 2,
+                end,
+            ),
+            settings.write_concurrency,
+        );
+        let mut metrics = Metrics::new();
+        let mut interval = Metrics::new();
+        let mut sampler = Sampler::default();
+        let mut peaks = Peaks::default();
+        let mut last_tick = start;
+        let mut next_tick = start + Duration::from_secs(1);
+        let before = boundary(&self.table, self.db)?;
+        let mut load_end = None;
+        let mut trace_digest = Sha256::new();
+        let mut write_rows = 0u64;
+        let mut completed_queries = 0u64;
+        let mut interval_hash = Sha256::new();
+        let mut checkpoint_advances = 0u64;
+        let mut cycle_backlogs = Vec::new();
+        let mut evolution = None;
+        let event_start = self.generator.clock(self.keys.next as u64);
+        let start_disk = resources::disk_usage(self.local)?;
+        let mut previous_c = before["c"].as_u64();
+        let first_resources = sampler.sample();
+        peaks.observe(&first_resources, start_disk);
+
+        loop {
+            let now = Instant::now();
+            // Handle scheduled arrivals in chronological order even when the driver falls behind.
+            let read_first = reads.clock.next <= writes.clock.next;
+            let lane = if read_first { &mut reads } else { &mut writes };
+            if lane.clock.next < end && lane.clock.next <= now {
+                let due = lane.clock.next;
+                let ordinal = lane.clock.ordinal;
+                let job = if read_first {
+                    schedule::read(settings, &self.generator, ordinal, self.keys.next)
+                } else {
+                    let phase =
+                        if already_evolved || (activates_paths && due - start >= duration / 2) {
+                            SchemaPhase::Evolved
+                        } else {
+                            SchemaPhase::Initial
+                        };
+                    self.keys.job(
+                        settings,
+                        mix(settings.seed ^ ((round_id as u64) << 48) ^ ordinal),
+                        phase,
+                    )?
+                };
+                if activates_paths
+                    && evolution.is_none()
+                    && matches!(
+                        job,
+                        Job::Write {
+                            phase: SchemaPhase::Evolved,
+                            ..
+                        }
+                    )
+                    && self.generator.workload.extra_paths > 0
+                {
+                    evolution = Some(json!({
+                        "write_batch_ordinal": ordinal,
+                        "elapsed_us": (due - start).as_micros() as u64,
+                    }));
+                }
+                schedule::digest(&mut trace_digest, &job, due - start);
+                let name = job.name(&self.generator);
+                let job_bytes = job.estimated_bytes(&self.generator);
+                let rejected =
+                    !lane.can_enqueue(job_bytes, settings.queue_slots, settings.queue_bytes);
+                for bucket in [&mut metrics, &mut interval] {
+                    let entry = bucket.entry(name.clone()).or_default();
+                    entry.planned += 1;
+                    entry.unsent += u64::from(rejected);
+                }
+                if !rejected {
+                    lane.queued_bytes = lane.queued_bytes.saturating_add(job_bytes);
+                    lane.queue.push_back(QueuedJob {
+                        due,
+                        job,
+                        bytes: job_bytes,
+                    });
+                    lane.dispatch(self);
+                }
+                lane.clock.advance(end);
+            }
+            reads.dispatch(self);
+            writes.dispatch(self);
+            for lane in [&mut reads, &mut writes] {
+                while let Some(completion) = lane.tasks.try_join_next() {
+                    let completion = completion?;
+                    for key in &completion.keys {
+                        lane.active_keys.remove(key);
+                    }
+                    if completion.finished <= end && completion.error.is_none() {
+                        if completion.name.starts_with("write/") {
+                            write_rows += completion.output.rows;
+                        } else {
+                            completed_queries += 1;
+                        }
+                    }
+                    account(&mut metrics, &completion, end);
+                    account(&mut interval, &completion, end);
+                }
+            }
+            let done = reads.clock.next >= end
+                && writes.clock.next >= end
+                && reads.done()
+                && writes.done()
+                && now >= end;
+            if now >= next_tick || (now >= end && load_end.is_none()) || done {
+                let engine_boundary = boundary(&self.table, self.db)?;
+                let current_c = engine_boundary["c"].as_u64();
+                // Count advances through the end-of-load boundary sample, not during drain.
+                if current_c > previous_c && load_end.is_none() {
+                    cycle_backlogs.push(
+                        engine_boundary["index_backlog_bytes"]
+                            .as_u64()
+                            .unwrap_or_default(),
+                    );
+                    checkpoint_advances += 1;
+                }
+                previous_c = current_c;
+                let res = sampler.sample();
+                let disk = resources::disk_usage(self.local)?;
+                peaks.observe(&res, disk);
+                let phase = if load_end.is_some() { "drain" } else { "load" };
+                if now >= end && load_end.is_none() {
+                    load_end = Some(engine_boundary.clone());
+                }
+                for lane in [&reads, &writes] {
+                    for (name, submissions) in &lane.submissions {
+                        let count = submissions.swap(0, Ordering::Relaxed);
+                        if count != 0 || interval.contains_key(name) {
+                            interval.entry(name.clone()).or_default().submitted = count;
+                        }
+                    }
+                }
+                let line = json!({
+                    "schema_version": 1,
+                    "run_id": self.id,
+                    "round_id": round_id,
+                    "phase": phase,
+                    "elapsed_us": self.origin.elapsed().as_micros() as u64,
+                    "interval_us": (now - last_tick).as_micros() as u64,
+                    "operations": snapshot(&interval),
+                    "resources": res,
+                    "disk_bytes": disk,
+                    "engine": engine_boundary,
+                });
+                let bytes = serde_json::to_vec(&line)?;
+                interval_hash.update(&bytes);
+                self.intervals.write_all(&bytes)?;
+                self.intervals.write_all(b"\n")?;
+                interval.clear();
+                last_tick = now;
+                next_tick = now + Duration::from_secs(1);
+            }
+            if done {
+                break;
+            }
+            if now >= drain_deadline {
+                return Err("round drain deadline exceeded".into());
+            }
+            let next_arrival = reads.clock.next.min(writes.clock.next);
+            if next_arrival < end && next_arrival <= Instant::now() {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            let wake = if next_arrival < end {
+                next_tick.min(next_arrival)
+            } else if now < end {
+                next_tick.min(end)
+            } else {
+                next_tick.min(drain_deadline)
+            };
+            // Wake on a completion to fill an available lane immediately.
+            let joined = tokio::select! {
+                completion = reads.tasks.join_next(), if !reads.tasks.is_empty() => completion,
+                completion = writes.tasks.join_next(), if !writes.tasks.is_empty() => completion,
+                _ = tokio::time::sleep_until(wake.into()) => None,
+            };
+            if let Some(completion) = joined {
+                let completion = completion?;
+                for key in &completion.keys {
+                    writes.active_keys.remove(key);
+                }
+                if completion.finished <= end && completion.error.is_none() {
+                    if completion.name.starts_with("write/") {
+                        write_rows += completion.output.rows;
+                    } else {
+                        completed_queries += 1;
+                    }
+                }
+                account(&mut metrics, &completion, end);
+                account(&mut interval, &completion, end);
+            }
+        }
+        let load_end = load_end.ok_or("missing end of load sample")?;
+        let remaining_drain = drain_deadline.saturating_duration_since(Instant::now());
+        let barrier = drain(&self.table, remaining_drain);
+        tokio::pin!(barrier);
+        let barrier_outcome = loop {
+            let status = tokio::select! {
+                outcome = &mut barrier => Some(outcome),
+                _ = tokio::time::sleep(Duration::from_secs(1)) => None,
+            };
+            let now = Instant::now();
+            let res = sampler.sample();
+            let disk = resources::disk_usage(self.local)?;
+            peaks.observe(&res, disk);
+            let line = json!({
+                "schema_version": 1,
+                "run_id": self.id,
+                "round_id": round_id,
+                "phase": "maintenance",
+                "elapsed_us": self.origin.elapsed().as_micros() as u64,
+                "interval_us": (now - last_tick).as_micros() as u64,
+                "operations": {},
+                "resources": res,
+                "disk_bytes": disk,
+                "engine": boundary(&self.table, self.db)?,
+            });
+            let bytes = serde_json::to_vec(&line)?;
+            interval_hash.update(&bytes);
+            self.intervals.write_all(&bytes)?;
+            self.intervals.write_all(b"\n")?;
+            last_tick = now;
+            if let Some(outcome) = status {
+                break outcome;
+            }
+        };
+        let after = boundary(&self.table, self.db)?;
+        let drain_ms = end.elapsed().as_millis() as u64;
+        let mut findings = Vec::new();
+        if let Err(error) = barrier_outcome {
+            findings.push(finding(
+                "barrier",
+                json!(error.to_string()),
+                json!("installed and idle"),
+            ));
+        }
+        let window = if findings.is_empty() {
+            tokio::time::timeout(
+                Duration::from_secs(settings.deadline_seconds),
+                self.window_counts(),
+            )
+            .await??
+        } else {
+            Value::Null
+        };
+        let start_live_rows = self.live_rows;
+        self.live_rows += metrics.get("write/insert").map_or(0, |counts| counts.rows);
+        self.live_rows = self
+            .live_rows
+            .saturating_sub(metrics.get("write/delete").map_or(0, |counts| counts.rows));
+        let mut lost = 0;
+        for (name, stats) in &metrics {
+            lost += stats.unresolved;
+            for (code, count) in [
+                ("unsent", stats.unsent),
+                ("errors", stats.errors),
+                ("timeouts", stats.timeouts),
+                ("unresolved", stats.unresolved),
+            ] {
+                if count > 0 {
+                    let detail = if code == "unsent" {
+                        json!("queue full")
+                    } else {
+                        json!(stats.error)
+                    };
+                    findings.push(json!({
+                        "code": code,
+                        "operation": name,
+                        "observed": count,
+                        "limit": 0,
+                        "detail": detail,
+                    }));
+                }
+            }
+            if settings.run_kind == RunKind::Performance {
+                if (stats.completed_in_load as f64) * 100.0
+                    < (stats.planned as f64) * settings.min_completion_percent
+                {
+                    findings.push(json!({
+                        "code": "completion_percent",
+                        "operation": name,
+                        "observed": 100.0 * stats.completed_in_load as f64 / stats.planned as f64,
+                        "limit": settings.min_completion_percent,
+                    }));
+                }
+                let p99 = stats.latency.json()["p99_us"].as_u64();
+                let limit_us = if name.starts_with("query/") {
+                    self.generator
+                        .workload
+                        .queries
+                        .iter()
+                        .find(|query| {
+                            name.rsplit_once('/').is_some_and(|(key, _)| {
+                                key.strip_prefix("query/") == Some(query.id.as_str())
+                            })
+                        })
+                        .and_then(|query| query.p99_ms)
+                        .unwrap_or(settings.query_p99_ms)
+                } else {
+                    settings.write_p99_ms
+                } * 1000;
+                if let Some(observed_p99) = p99
+                    && observed_p99 > limit_us
+                {
+                    findings.push(json!({
+                        "code": "p99_us",
+                        "operation": name,
+                        "observed": observed_p99,
+                        "limit": limit_us,
+                    }));
+                }
+            }
+        }
+        if settings.run_kind == RunKind::Smoke {
+            for query in self
+                .generator
+                .workload
+                .queries
+                .iter()
+                .filter(|_| read_rate > 0.0)
+            {
+                for policy in &settings.policies {
+                    let name = format!("query/{}/{}", query.id, policy.name());
+                    if metrics.get(&name).is_none_or(|stats| stats.finished == 0) {
+                        findings.push(finding("missing_smoke_coverage", json!(name), json!(1)));
+                    }
+                }
+            }
+        } else {
+            let min_ratio = settings.min_completion_percent / 100.0;
+            for (code, actual_count, target_rate) in [
+                ("read_rate", completed_queries as f64, read_rate),
+                (
+                    "write_rows_rate",
+                    write_rows as f64,
+                    write_rate * settings.batch_rows as f64,
+                ),
+            ] {
+                let actual_rate = actual_count / duration.as_secs_f64();
+                if actual_rate < target_rate * min_ratio {
+                    findings.push(finding(
+                        code,
+                        json!(actual_rate),
+                        json!(target_rate * min_ratio),
+                    ));
+                }
+            }
+            let rss_limit_bytes = settings.rss_limit_mib * 1_048_576;
+            if peaks.rss.is_none_or(|bytes| bytes > rss_limit_bytes) {
+                findings.push(finding(
+                    "rss_bytes",
+                    json!(peaks.rss),
+                    json!(rss_limit_bytes),
+                ));
+            }
+            if let Some(high_water) = peaks.lifetime_peak_rss
+                && high_water > rss_limit_bytes
+            {
+                findings.push(finding(
+                    "lifetime_peak_rss_bytes",
+                    json!(high_water),
+                    json!(rss_limit_bytes),
+                ));
+            }
+            let disk_limit_bytes = settings.local_disk_limit_mib * 1_048_576;
+            if peaks.disk > disk_limit_bytes {
+                findings.push(finding(
+                    "disk_bytes",
+                    json!(peaks.disk),
+                    json!(disk_limit_bytes),
+                ));
+            }
+            if let [.., first, second, third] = cycle_backlogs.as_slice()
+                && first < second
+                && second < third
+            {
+                findings.push(finding(
+                    "growing_index_backlog_bytes",
+                    json!([first, second, third]),
+                    json!("no growth across three checkpoint observations"),
+                ));
+            }
+            if write_rate > 0.0 && checkpoint_advances < 3 {
+                findings.push(finding(
+                    "observed_checkpoint_advances",
+                    json!(checkpoint_advances),
+                    json!(3),
+                ));
+            }
+        }
+
+        Ok(json!({
+            "round_id": round_id,
+            "status": if findings.is_empty() { "pass" } else { "fail" },
+            "findings": findings,
+            "unresolved": lost,
+            "read_qps": read_rate,
+            "write_batches_per_sec": write_rate,
+            "write_rows_per_s": write_rows as f64 / duration.as_secs_f64(),
+            "queries_per_s": completed_queries as f64 / duration.as_secs_f64(),
+            "load_duration_s": duration.as_secs_f64(),
+            "drain_ms": drain_ms,
+            "operations": snapshot(&metrics),
+            "start": before,
+            "end_of_load": load_end,
+            "after_drain": after,
+            "generated_attributes": self.generator.path_sample(),
+            "path_activation": evolution,
+            "observed_index_backlog_at_checkpoints": cycle_backlogs,
+            "start_workload_rows": start_live_rows,
+            "end_workload_rows": self.live_rows,
+            "window": window,
+            "start_disk_bytes": start_disk,
+            "event_clock_start_us": event_start,
+            "active_keys": self.keys.len(),
+            "event_clock_end_us": self.generator.clock(self.keys.next as u64),
+            "start_resources": first_resources,
+            "peak_rss_bytes": peaks.rss,
+            "end_lifetime_peak_rss_bytes": peaks.lifetime_peak_rss,
+            "min_mem_available_bytes": peaks.available,
+            "peak_disk_bytes": peaks.disk,
+            "max_host_cpu_percent": peaks.cpu,
+            "process_cpu_seconds": peaks.last_cpu.zip(peaks.initial_cpu).map(|(end_cpu, start_cpu)| end_cpu - start_cpu),
+            "checkpoint_advances": checkpoint_advances,
+            "planned_trace_sha256": format!("{:x}", trace_digest.finalize()),
+            "intervals_digest": format!("{:x}", interval_hash.finalize()),
+        }))
+    }
+}

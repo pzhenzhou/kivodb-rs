@@ -78,7 +78,7 @@ impl WriteTable {
                 return Err(error);
             }
         };
-        let shape = input::shape(&records, retained)?;
+        let shape = input::shape(&self.inner.definition, &records, retained)?;
         let key_fields = self
             .inner
             .definition

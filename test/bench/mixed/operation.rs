@@ -1,0 +1,254 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use kivodb::api::{
+    Delete, EngineError, OperationState, OperationTracker, Put, QueryableTracker, Reader,
+    RecordCursor, Visibility, Writer,
+};
+use kivodb::write::WriteTable;
+use tokio::time::timeout_at;
+
+use crate::Result;
+use crate::settings::Policy;
+use crate::workload::{Generator, SchemaPhase};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mutation {
+    Insert,
+    Correct,
+    Delete,
+}
+
+impl Mutation {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Insert => "insert",
+            Self::Correct => "correct",
+            Self::Delete => "delete",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Job {
+    Write {
+        op: Mutation,
+        ids: Vec<i64>,
+        phase: SchemaPhase,
+    },
+    Read {
+        query: usize,
+        policy: Policy,
+        ordinal: u64,
+        end: i64,
+    },
+}
+
+impl Job {
+    pub fn name(&self, generator: &Generator) -> String {
+        match self {
+            Self::Write { op, .. } => format!("write/{}", op.name()),
+            Self::Read { query, policy, .. } => {
+                format!(
+                    "query/{}/{}",
+                    generator.workload.queries[*query].id,
+                    policy.name()
+                )
+            }
+        }
+    }
+
+    pub fn estimated_bytes(&self, generator: &Generator) -> usize {
+        match self {
+            Self::Write { op, ids, .. } => generator.estimated_write_bytes(ids.len(), *op),
+            Self::Read { .. } => 256,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Output {
+    pub rows: u64,
+    pub bytes: u64,
+    pub preparation: Option<Duration>,
+    pub engine_latency: Option<Duration>,
+    pub first: Option<Duration>,
+    pub index_wait: Option<Duration>,
+    pub lag: Option<u64>,
+    pub timeout: bool,
+    pub unresolved: bool,
+    pub late_commit: bool,
+}
+
+pub struct Completion {
+    pub name: String,
+    pub planned: Instant,
+    pub submitted_at: Option<Instant>,
+    pub keys: Vec<i64>,
+    pub finished: Instant,
+    pub output: Output,
+    pub error: Option<String>,
+}
+
+pub struct ExecutionContext {
+    pub table: WriteTable,
+    pub generator: Arc<Generator>,
+    pub deadline: Duration,
+    pub drain: Duration,
+    pub submissions: Arc<AtomicU64>,
+}
+
+pub async fn execute(context: ExecutionContext, job: Job, planned: Instant) -> Completion {
+    let name = job.name(&context.generator);
+    let mut submitted_at = None;
+    let mut keys = Vec::new();
+    let mut output = Output::default();
+    let end = planned + context.deadline;
+    let result: Result<()> = match job {
+        Job::Write { op, ids, phase } => {
+            let result = execute_write(
+                &context,
+                op,
+                &ids,
+                phase,
+                end,
+                &mut output,
+                &mut submitted_at,
+            )
+            .await;
+            keys = ids;
+            result
+        }
+        Job::Read {
+            query,
+            policy,
+            ordinal,
+            end: clock,
+        } => {
+            let mut request = context.generator.request(
+                &context.generator.workload.queries[query],
+                ordinal,
+                clock,
+            );
+            let read_future = async {
+                let submitted = Instant::now();
+                submitted_at = Some(submitted);
+                context.submissions.fetch_add(1, Ordering::Relaxed);
+                let progress = context.table.progress()?;
+                output.lag = Some(
+                    progress
+                        .ingested()
+                        .revision
+                        .saturating_sub(progress.queryable().revision),
+                );
+                if policy != Policy::RealTime {
+                    request.visibility = Visibility::Indexed;
+                }
+                if policy == Policy::WaitIndexed {
+                    let wait_start = Instant::now();
+                    context.table.await_queryable(progress.ingested()).await?;
+                    output.index_wait = Some(wait_start.elapsed());
+                }
+                let mut cursor = context.table.query(request).await?;
+                while let Some(batch) = cursor.next().await? {
+                    output.first.get_or_insert_with(|| planned.elapsed());
+                    output.rows += batch.num_rows() as u64;
+                    output.bytes += batch.get_array_memory_size() as u64;
+                }
+                output.engine_latency = Some(submitted.elapsed());
+                Ok(())
+            };
+            match timeout_at(end.into(), read_future).await {
+                Ok(result) => result,
+                Err(_) => {
+                    output.timeout = true;
+                    Err("read deadline expired".into())
+                }
+            }
+        }
+    };
+    Completion {
+        name,
+        planned,
+        submitted_at,
+        keys,
+        finished: Instant::now(),
+        output,
+        error: result.err().map(|err| err.to_string()),
+    }
+}
+
+async fn execute_write(
+    context: &ExecutionContext,
+    op: Mutation,
+    ids: &[i64],
+    phase: SchemaPhase,
+    end: Instant,
+    output: &mut Output,
+    submitted_at: &mut Option<Instant>,
+) -> Result<()> {
+    if Instant::now() >= end {
+        output.timeout = true;
+        return Err("deadline before write admission".into());
+    }
+    let prep_start = Instant::now();
+    let generator = context.generator.clone();
+    let batch_ids = ids.to_vec();
+    let batch = tokio::task::spawn_blocking(move || generator.batch(&batch_ids, op, phase))
+        .await
+        .map_err(|err| format!("batch builder task failed: {err}"))??;
+    output.preparation = Some(prep_start.elapsed());
+    if Instant::now() >= end {
+        output.timeout = true;
+        return Err("write batch preparation exceeded its deadline".into());
+    }
+    let submitted = Instant::now();
+    *submitted_at = Some(submitted);
+    context.submissions.fetch_add(1, Ordering::Relaxed);
+    let ticket = if matches!(op, Mutation::Delete) {
+        context.table.submit_delete(Delete { keys: batch })?
+    } else {
+        context.table.submit_put(Put { records: batch })?
+    };
+    match ticket.wait_until(end).await {
+        Ok(commit) => {
+            output.rows = commit.original.affected_rows;
+            output.engine_latency = Some(submitted.elapsed());
+            Ok(())
+        }
+        Err(error @ EngineError::OutcomeUnknown { .. }) => {
+            output.timeout = Instant::now() >= end;
+            output.unresolved = true;
+            let resolve = async {
+                loop {
+                    match context
+                        .table
+                        .resolve_operation(ticket.operation_id().clone())
+                        .await?
+                        .state
+                    {
+                        OperationState::Committed(resolved) => {
+                            output.rows = resolved.result.original.affected_rows;
+                            output.late_commit = true;
+                            break;
+                        }
+                        OperationState::NotCommitted => break,
+                        OperationState::Pending => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    }
+                }
+                Ok::<_, EngineError>(())
+            };
+            if matches!(
+                timeout_at((end + context.drain).into(), resolve).await,
+                Ok(Ok(()))
+            ) {
+                output.unresolved = false;
+            }
+            Err(error.into())
+        }
+        Err(error) => Err(error.into()),
+    }
+}

@@ -16,7 +16,7 @@ impl Default for TreeBuildConfig {
             workspace_bytes: 64 << 20,
             global_workspace_bytes: 128 << 20,
             workers: 2,
-            keys_per_chunk: 32,
+            keys_per_chunk: 256,
             pages_per_read: 16,
         }
     }

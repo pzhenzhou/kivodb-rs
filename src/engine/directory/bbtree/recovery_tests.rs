@@ -214,3 +214,21 @@ async fn local_restart_volume_loss_and_invalid_published_chains() {
         assert!(wrong.load(&objects).await.is_err());
     }
 }
+
+#[test]
+fn delta_cap_overflow_reports_resource_exhausted_not_corruption() {
+    let entries = vec![ExactMutation {
+        key: key(1, 16),
+        value: Some(location(1, 1)),
+    }];
+    let tiny = ArtifactCaps {
+        encoded: 16,
+        decoded: 32,
+    };
+    let err =
+        persist::delta(&history(0), Generation(0), Generation(1), 1, &entries, tiny).unwrap_err();
+    assert!(
+        matches!(err, EngineError::ResourceExhausted { .. }),
+        "expected ResourceExhausted, got {err:?}"
+    );
+}

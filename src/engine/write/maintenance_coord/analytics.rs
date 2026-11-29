@@ -23,7 +23,7 @@ impl WriteTable {
             self.inner.service.resources.clone(),
             self.inner.service.config.analytics_tree.clone(),
             source,
-            self.inner.service.q_workspace.clone(),
+            self.inner.service.directory_workspace.clone(),
             reference,
         )?;
         let mut owners = self
@@ -201,7 +201,7 @@ impl WriteTable {
             self.inner.service.resources.clone(),
             self.inner.service.config.analytics_tree.clone(),
             pages,
-            self.inner.service.q_workspace.clone(),
+            self.inner.service.directory_workspace.clone(),
             reference,
         )?;
         self.inner

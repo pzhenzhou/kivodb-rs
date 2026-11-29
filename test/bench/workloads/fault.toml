@@ -1,0 +1,22 @@
+window_counts_sql = """SELECT count(*),count(CASE WHEN is_fault THEN 1 END) FROM device_events WHERE "timestamp">=$1 AND "timestamp"<$2"""
+[columns]
+event_id = "row_id"
+timestamp = "event_time"
+device_id = "device_sample % 100000"
+device_model = "CASE WHEN probe THEN 'probe' ELSE concat('model-', CAST((device_sample % 100000) % 32 AS VARCHAR)) END"
+site_id = "CAST(CASE WHEN probe THEN CASE WHEN corrected THEN 2 ELSE 1 END WHEN corrected AND attr_sample % 3 = 0 THEN ((site_sample % 256) + 1) % 256 ELSE site_sample % 256 END AS INT)"
+is_fault = "probe OR (CASE WHEN NOT corrected THEN event_sample % 100 < 2 WHEN attr_sample % 3 = 0 THEN event_sample % 100 < 2 WHEN attr_sample % 3 = 1 THEN FALSE ELSE event_sample % 100 >= 2 AND event_sample % 100 < 4 END)"
+fault_code = "CASE WHEN probe THEN 'fault' WHEN (CASE WHEN NOT corrected THEN event_sample % 100 < 2 WHEN attr_sample % 3 = 0 THEN event_sample % 100 < 2 WHEN attr_sample % 3 = 1 THEN FALSE ELSE event_sample % 100 >= 2 AND event_sample % 100 < 4 END) THEN concat('fault-', CAST(attr_sample % 16 AS VARCHAR)) ELSE CAST(NULL AS VARCHAR) END"
+
+[[queries]]
+id = "fault-distribution"
+weight = 1
+params = ["start", "end"]
+sql = 'SELECT device_model,site_id,count(*) FROM device_events WHERE "timestamp">=$1 AND "timestamp"<$2 AND is_fault GROUP BY device_model,site_id'
+
+[[checks]]
+sql = "SELECT count(*) FROM device_events WHERE device_model='probe' AND timestamp >= TIMESTAMP '2025-01-01 00:00:00' AND timestamp < TIMESTAMP '2025-01-01 01:00:00' AND is_fault AND site_id=1"
+expected = 7
+[[checks]]
+sql = "SELECT count(*) FROM device_events WHERE device_model='probe' AND timestamp >= TIMESTAMP '2025-01-01 00:00:00' AND timestamp < TIMESTAMP '2025-01-01 01:00:00' AND is_fault AND site_id=2"
+expected = 2

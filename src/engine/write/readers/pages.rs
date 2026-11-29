@@ -1,18 +1,25 @@
+use std::collections::HashSet;
+
+use futures_util::future::try_join_all;
+
 use super::*;
 use crate::format::page::{Entries, LeafValue, VerifiedPage};
-use crate::format::{DirectoryKind, PageRef, PageSchema, ipc_schema, page_schema};
+use crate::format::{DirectoryKind, PackRef, PageRef, PageSchema, ipc_schema, page_schema};
 use crate::storage::analytics::tree::scheduler::{PageRequest, PageSource};
 
+struct VerifiedFooter {
+    binding: PageSchema,
+    blocks: HashSet<(u64, u64)>,
+}
+
 impl<S: MetadataObjects> Reader<S> {
-    pub(super) async fn page(
+    async fn load_footer(
         &self,
         kind: DirectoryKind,
-        reference: Arc<PageRef>,
+        pack: &PackRef,
         deadline: Instant,
-        lease: Retained,
-    ) -> Result<VerifiedPage, EngineError> {
+    ) -> Result<VerifiedFooter, EngineError> {
         let limits = self.format.limits();
-        let pack = reference.pack();
         if pack.footer().end().checked_add(10) != Some(pack.object().length()) {
             return Err(corrupt("directory pack footer range"));
         }
@@ -57,27 +64,47 @@ impl<S: MetadataObjects> Reader<S> {
         let records = footer
             .recordBatches()
             .ok_or_else(|| corrupt("directory pack blocks"))?;
-        let range = reference.range();
         if level >= 32
             || footer.version() != arrow_ipc::MetadataVersion::V5
             || footer.dictionaries().is_some_and(|d| !d.is_empty())
             || records.len() > limits.pack_pages as usize
-            || !records.iter().any(|block| {
-                u64::try_from(block.offset()) == Ok(range.offset())
-                    && block.bodyLength() >= 0
-                    && block.metaDataLength() > 0
-                    && block
-                        .bodyLength()
-                        .checked_add(i64::from(block.metaDataLength()))
-                        .and_then(|n| u64::try_from(n).ok())
-                        == Some(range.length())
-            })
         {
+            return Err(corrupt("directory pack page association"));
+        }
+        let mut blocks = HashSet::with_capacity(records.len());
+        for block in records.iter() {
+            if let (Ok(offset), Some(length)) = (
+                u64::try_from(block.offset()),
+                (block.bodyLength() >= 0 && block.metaDataLength() > 0)
+                    .then(|| {
+                        block
+                            .bodyLength()
+                            .checked_add(i64::from(block.metaDataLength()))
+                            .and_then(|n| u64::try_from(n).ok())
+                    })
+                    .flatten(),
+            ) {
+                blocks.insert((offset, length));
+            }
+        }
+        Ok(VerifiedFooter { binding, blocks })
+    }
+
+    async fn page_with_footer(
+        &self,
+        footer: &VerifiedFooter,
+        reference: Arc<PageRef>,
+        deadline: Instant,
+        lease: Retained,
+    ) -> Result<VerifiedPage, EngineError> {
+        let limits = self.format.limits();
+        let range = reference.range();
+        if !footer.blocks.contains(&(range.offset(), range.length())) {
             return Err(corrupt("directory pack page association"));
         }
         let bytes = self
             .range(
-                pack.object(),
+                reference.pack().object(),
                 range,
                 limits.directory_page.encoded,
                 deadline,
@@ -86,11 +113,23 @@ impl<S: MetadataObjects> Reader<S> {
         VerifiedPage::decode(
             reference,
             Bytes::from_owner(LeasedBytes(bytes, lease)),
-            binding,
+            footer.binding.clone(),
             self.schema.limits().max_key_bytes,
             limits.directory_page,
         )
         .map_err(format_error)
+    }
+
+    pub(super) async fn page(
+        &self,
+        kind: DirectoryKind,
+        reference: Arc<PageRef>,
+        deadline: Instant,
+        lease: Retained,
+    ) -> Result<VerifiedPage, EngineError> {
+        let footer = self.load_footer(kind, reference.pack(), deadline).await?;
+        self.page_with_footer(&footer, reference, deadline, lease)
+            .await
     }
 
     pub(super) async fn find(
@@ -150,28 +189,47 @@ impl<S: MetadataObjects> Reader<S> {
 impl<S: MetadataObjects> PageSource for Reader<S> {
     fn load(&self, request: PageRequest) -> BoxFuture<'_, Result<Vec<VerifiedPage>, EngineError>> {
         Box::pin(async move {
-            let mut pages = Vec::new();
+            if request.cancellation.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
             let mut remaining = request.decoded_bytes;
-            for reference in request.references {
-                if request.cancellation.is_cancelled() {
-                    return Err(EngineError::Cancelled);
-                }
+            let mut packs: Vec<Arc<PackRef>> = Vec::new();
+            let mut pack_indices = Vec::with_capacity(request.references.len());
+            for reference in &request.references {
                 remaining = remaining.checked_sub(reference.decoded_bytes()).ok_or(
                     EngineError::ResourceExhausted {
                         resource: "directory pages",
                     },
                 )?;
-                pages.push(
-                    self.page(
-                        request.binding.directory,
-                        reference,
-                        request.deadline,
-                        request.lease.clone(),
-                    )
-                    .await?,
-                );
+                let index = match packs.iter().position(|pack| pack == reference.pack()) {
+                    Some(index) => index,
+                    None => {
+                        packs.push(reference.pack().clone());
+                        packs.len() - 1
+                    }
+                };
+                pack_indices.push(index);
             }
-            Ok(pages)
+            let footers =
+                try_join_all(packs.iter().map(|pack| {
+                    self.load_footer(request.binding.directory, pack, request.deadline)
+                }))
+                .await?;
+            if request.cancellation.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
+            try_join_all(request.references.into_iter().zip(pack_indices).map(
+                |(reference, pack_index)| {
+                    let footer = &footers[pack_index];
+                    let lease = request.lease.clone();
+                    let deadline = request.deadline;
+                    async move {
+                        self.page_with_footer(footer, reference, deadline, lease)
+                            .await
+                    }
+                },
+            ))
+            .await
         })
     }
 }

@@ -4,6 +4,7 @@ use arrow_array::{Array, ArrayRef, RecordBatch, downcast_dictionary_array};
 use arrow_schema::DataType;
 
 use crate::common::config::WriteShape;
+use crate::common::schema::{LogicalType, TableDef};
 use crate::domain::error::EngineError;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -18,7 +19,11 @@ pub(super) fn invalid(reason: impl ToString) -> EngineError {
     }
 }
 
-pub(super) fn shape(batch: &RecordBatch, retained: u64) -> Result<WriteShape, EngineError> {
+pub(super) fn shape(
+    def: &TableDef,
+    batch: &RecordBatch,
+    retained: u64,
+) -> Result<WriteShape, EngineError> {
     let mut shape = WriteShape {
         retained,
         schema: batch.schema_ref().fields().size() as u64,
@@ -29,8 +34,15 @@ pub(super) fn shape(batch: &RecordBatch, retained: u64) -> Result<WriteShape, En
             .schema
             .saturating_add((key.capacity() + value.capacity() + 64) as u64);
     }
-    for column in batch.columns() {
-        range(&mut shape, column, 0, column.len(), 0)?;
+    let schema = batch.schema_ref();
+    for (index, column) in batch.columns().iter().enumerate() {
+        let name = schema.field(index).name();
+        let is_dynamic = def
+            .fields()
+            .iter()
+            .find(|field| field.name == *name)
+            .is_some_and(|field| field.logical_type == LogicalType::Dynamic);
+        measure_column(&mut shape, column, 0, column.len(), is_dynamic)?;
     }
     Ok(shape)
 }
@@ -39,8 +51,45 @@ pub(super) fn selected(
     shape: &mut WriteShape,
     array: &ArrayRef,
     row: usize,
+    is_dynamic: bool,
 ) -> Result<(), EngineError> {
-    range(shape, array, row, 1, 0)
+    measure_column(shape, array, row, 1, is_dynamic)
+}
+
+fn measure_column(
+    shape: &mut WriteShape,
+    array: &ArrayRef,
+    start: usize,
+    len: usize,
+    is_dynamic: bool,
+) -> Result<(), EngineError> {
+    let prev_expanded = shape.expanded;
+    let prev_cells = shape.cells;
+    let prev_names = shape.names;
+    range(shape, array, start, len, 0)?;
+    if is_dynamic {
+        let all_null = matches!(array.data_type(), DataType::Null)
+            || (start == 0 && len == array.len() && array.null_count() == len)
+            || (len == 1 && array.is_null(start));
+        if all_null {
+            // An all-null Dynamic column produces empty Variant buffers (validity + offsets only).
+            let n = len as u64;
+            shape.dynamic_expanded = shape
+                .dynamic_expanded
+                .saturating_add(n.div_ceil(8).saturating_add((n + 1).saturating_mul(8)));
+        } else {
+            shape.dynamic_expanded = shape
+                .dynamic_expanded
+                .saturating_add(shape.expanded.saturating_sub(prev_expanded));
+            shape.dynamic_cells = shape
+                .dynamic_cells
+                .saturating_add(shape.cells.saturating_sub(prev_cells));
+            shape.dynamic_names = shape
+                .dynamic_names
+                .saturating_add(shape.names.saturating_sub(prev_names));
+        }
+    }
+    Ok(())
 }
 
 fn range(

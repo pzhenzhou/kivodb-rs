@@ -102,6 +102,8 @@ pub(crate) struct ServiceCore {
     /// Shared by analytics publications while they pause and rebase an index.
     pub(in crate::write) handoff_workspace: Arc<ReservedPool>,
     pub(in crate::write) checkpoint_workspace: Arc<ReservedPool>,
+    /// Isolated workspace pool for background directory tree lookups and builds.
+    pub(in crate::write) directory_workspace: Arc<ReservedPool>,
     pub(in crate::write) cpu: Arc<Semaphore>,
     pub(in crate::write) finalizers: Arc<Semaphore>,
     pub(in crate::write) health: ServiceHealth,

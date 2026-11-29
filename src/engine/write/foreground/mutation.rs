@@ -81,16 +81,21 @@ enum ColumnSource<'a> {
 }
 
 impl ColumnSource<'_> {
-    fn measure(&self, rows: &MatchedRows, shape: &mut WriteShape) -> Result<(), EngineError> {
+    fn measure(
+        &self,
+        rows: &MatchedRows,
+        shape: &mut WriteShape,
+        is_dynamic: bool,
+    ) -> Result<(), EngineError> {
         match self {
             Self::Patch(column) => {
                 for &row in rows.patch.values() {
-                    super::input_shape::selected(shape, column, row as usize)?;
+                    super::input_shape::selected(shape, column, row as usize, is_dynamic)?;
                 }
             }
             Self::Stored(columns) => {
                 for &(batch, row) in &rows.stored {
-                    super::input_shape::selected(shape, columns[batch], row)?;
+                    super::input_shape::selected(shape, columns[batch], row, is_dynamic)?;
                 }
             }
         }
@@ -182,7 +187,9 @@ pub(super) async fn prepare(
                         ColumnSource::Stored(found.batches.iter().map(|b| b.column(i)).collect())
                     }
                 };
-                source.measure(&rows, &mut shape)?;
+                let is_dynamic = table.definition.fields()[i].logical_type
+                    == crate::common::schema::LogicalType::Dynamic;
+                source.measure(&rows, &mut shape, is_dynamic)?;
                 columns.push(source);
             }
             let key_fields = table

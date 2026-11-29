@@ -263,3 +263,37 @@ async fn full_handoff_expires_before_index_pause() {
         matches!(close, Err(crate::catalog::CatalogError::RecoveryRequired(reason)) if reason == "maintenance round deadline before analytics prepare")
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directory_workspace_does_not_block_foreground_indexing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = configured(&dir);
+    config.checkpoint.interval = Duration::ZERO;
+    let db = Database::initialize(Arc::new(Memory::default()), config, "db".into())
+        .await
+        .unwrap();
+    let table = create_table(&db, "dir_iso").await;
+    let service = &table.inner.service;
+    let dir_bytes = service.config.analytics_tree.global_workspace_bytes;
+    let q_bytes = service.config.write.index_workspace_bytes;
+    let occupied = service.directory_workspace.try_borrow(dir_bytes).unwrap();
+    assert_eq!(service.directory_workspace.available_bytes().unwrap(), 0);
+    assert_eq!(service.q_workspace.available_bytes().unwrap(), q_bytes);
+    let rev = table.put(batch(vec![1, 2, 3])).await.unwrap().revision();
+    time::timeout(Duration::from_secs(5), table.await_queryable(rev.clone()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(table.progress().unwrap().queryable(), rev);
+    assert_eq!(service.q_workspace.available_bytes().unwrap(), q_bytes);
+    drop(occupied);
+    assert_eq!(
+        service.directory_workspace.available_bytes().unwrap(),
+        dir_bytes
+    );
+    let close = time::timeout(Duration::from_secs(5), db.close())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(close.unresolved_operation.is_none());
+}

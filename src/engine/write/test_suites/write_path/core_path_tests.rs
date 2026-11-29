@@ -338,3 +338,121 @@ async fn profile_put_to_queryable() {
         db.close().await.unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn indexed_put_shrinks_q_retained_and_real_time_tolerates_unindexed_lag() {
+    use arrow_array::{Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field as ArrowField, Schema};
+
+    use crate::api::{Delete, QueryRequest, Reader, RecordCursor, Visibility};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = configured(&dir);
+    cfg.checkpoint.interval = std::time::Duration::ZERO;
+    let db = Database::initialize(Arc::new(Memory::default()), cfg, "db".into())
+        .await
+        .unwrap();
+    let t = create(&db, "shrink_lag").await;
+    let null_dynamic_batch = |start: i64, len: i64| {
+        let ids: Vec<i64> = (start..start + len).collect();
+        let ranks: Vec<i64> = vec![1; len as usize];
+        let nulls: Vec<Option<&str>> = vec![None; len as usize];
+        let schema = Arc::new(Schema::new(vec![
+            ArrowField::new("id", DataType::Int64, false),
+            ArrowField::new("rank", DataType::Int64, false),
+            ArrowField::new("value", DataType::Utf8, true),
+        ]));
+        Put {
+            records: RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(Int64Array::from(ids)),
+                    Arc::new(Int64Array::from(ranks)),
+                    Arc::new(StringArray::from(nulls)),
+                ],
+            )
+            .unwrap(),
+        }
+    };
+    // Verify all-null Dynamic input reservation stays tight and shrinks after indexing.
+    t.inner.publication.lock().unwrap().index.pause = Some("measure pre-index".into());
+    let first = t.put(null_dynamic_batch(0, 100)).await.unwrap().revision();
+    let pre_index = {
+        let pin = t
+            .inner
+            .publication
+            .lock()
+            .unwrap()
+            .runs
+            .pin(t.identity().clone(), 0, 1)
+            .unwrap();
+        let rec = pin.records().next().unwrap();
+        rec.q_lease.as_ref().unwrap().amount("Q retained")
+    };
+    t.inner.publication.lock().unwrap().index.pause = None;
+    t.inner.service.index_lane.request(&t.inner);
+    t.await_queryable(first).await.unwrap();
+    let post_index = {
+        let pin = t
+            .inner
+            .publication
+            .lock()
+            .unwrap()
+            .runs
+            .pin(t.identity().clone(), 0, 1)
+            .unwrap();
+        let rec = pin.records().next().unwrap();
+        rec.q_lease.as_ref().unwrap().amount("Q retained")
+    };
+    assert!(
+        post_index < pre_index,
+        "expected Q retained lease to shrink after indexing: pre={pre_index} post={post_index}"
+    );
+    // Pause Q and ingest 25 batches (2,500 rows) > old 13-batch cliff; real_time query & delete must succeed.
+    t.inner.publication.lock().unwrap().index.pause = Some("lag test".into());
+    for batch_idx in 1..=25_i64 {
+        t.put(null_dynamic_batch(batch_idx * 100, 100))
+            .await
+            .unwrap();
+    }
+    let mut cursor = t
+        .query(QueryRequest {
+            sql: "SELECT count(*) FROM shrink_lag".into(),
+            params: Vec::new(),
+            visibility: Visibility::RealTime,
+            threads: None,
+            memory_bytes: None,
+        })
+        .await
+        .expect("real_time query must succeed across 25 unindexed batches");
+    let mut total = 0_i64;
+    while let Some(batch) = cursor.next().await.unwrap() {
+        total += batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0);
+    }
+    assert_eq!(total, 2600);
+    let delete_schema = Arc::new(Schema::new(vec![ArrowField::new(
+        "id",
+        DataType::Int64,
+        false,
+    )]));
+    let del = t
+        .delete(Delete {
+            keys: RecordBatch::try_new(
+                delete_schema,
+                vec![Arc::new(Int64Array::from(vec![100_i64, 2500]))],
+            )
+            .unwrap(),
+        })
+        .await
+        .expect("delete must succeed across 25 unindexed batches");
+    assert_eq!(del.original.affected_rows, 2);
+    t.inner.publication.lock().unwrap().index.pause = None;
+    t.inner.service.index_lane.request(&t.inner);
+    t.await_queryable(del.revision()).await.unwrap();
+    db.close().await.unwrap();
+}

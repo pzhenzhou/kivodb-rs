@@ -1,6 +1,11 @@
 //! Opt-in thread-local allocation counters for this measurement executable only.
-use std::alloc::{GlobalAlloc, Layout, System};
+#[cfg(not(feature = "mimalloc"))]
+use std::alloc::System as BackingAllocator;
+use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
+
+#[cfg(feature = "mimalloc")]
+use mimalloc::MiMalloc as BackingAllocator;
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Counts {
     pub calls: u64,
@@ -32,12 +37,12 @@ fn add(size: usize, realloc: bool, moved: usize) {
         }
     });
 }
-// SAFETY: Every operation forwards the exact pointer/layout contract to System.
+// SAFETY: Every operation forwards the exact pointer/layout contract to BackingAllocator.
 // Counters use const-initialized TLS cells and perform no allocations. Teardown
 // failures are ignored. Returned pointers are never dereferenced by the counter.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc(layout) };
+        let p = unsafe { BackingAllocator.alloc(layout) };
         if !p.is_null() {
             add(layout.size(), false, 0);
         }
@@ -45,7 +50,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc_zeroed(layout) };
+        let p = unsafe { BackingAllocator.alloc_zeroed(layout) };
         if !p.is_null() {
             add(layout.size(), false, 0);
         }
@@ -53,7 +58,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        let p = unsafe { System.realloc(ptr, layout, size) };
+        let p = unsafe { BackingAllocator.realloc(ptr, layout, size) };
         if !p.is_null() {
             add(
                 size,
@@ -65,7 +70,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
+        unsafe { BackingAllocator.dealloc(ptr, layout) }
     }
 }
 pub fn start() {
