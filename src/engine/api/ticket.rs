@@ -72,11 +72,19 @@ impl PutTicket {
     }
 
     fn unknown(&self, cause: UnknownCause) -> EngineError {
-        EngineError::OutcomeUnknown {
+        let error = EngineError::OutcomeUnknown {
             identity: self.identity.clone(),
             operation: self.operation.clone(),
             cause,
-        }
+        };
+        crate::common::log::failure(
+            "kivodb::write",
+            "PutTicket::unknown",
+            &self.identity,
+            &self.operation,
+            &error,
+        );
+        error
     }
 }
 

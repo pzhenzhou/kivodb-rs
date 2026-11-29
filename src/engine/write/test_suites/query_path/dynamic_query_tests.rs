@@ -278,7 +278,7 @@ fn scalar_inputs() -> Vec<ArrayRef> {
     arrays
 }
 
-// Q8 fixes the permitted pairs. Compute expected numbers from decoded values,
+// Compute expected numbers from decoded values,
 // without the upstream conversion methods that the query kernel also uses.
 fn cast_model(value: &Variant<'_, '_>, target: &str) -> Option<ScalarValue> {
     let integral = match value {
@@ -288,7 +288,7 @@ fn cast_model(value: &Variant<'_, '_>, target: &str) -> Option<ScalarValue> {
         Variant::Int16(v) => Some(i128::from(*v)),
         Variant::Int32(v) => Some(i128::from(*v)),
         Variant::Int64(v) => Some(i128::from(*v)),
-        // The fixture floats are finite and within i128. Q8 truncates toward zero.
+        // The fixture floats are finite and within i128. The integer cast truncates toward zero.
         Variant::Float(v) => Some(v.trunc() as i128),
         Variant::Double(v) => Some(v.trunc() as i128),
         Variant::Decimal4(v) => Some(i128::from(v.integer()) / 10_i128.pow(u32::from(v.scale()))),

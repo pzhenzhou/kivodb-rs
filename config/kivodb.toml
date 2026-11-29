@@ -100,8 +100,6 @@ retained_low_bytes = 33554432
 wal_high_bytes = 0
 wal_low_bytes = 0
 
-# Compaction defaults. CP-D-03 kept every default except commit_window_target;
-# evidence and trade-offs are recorded in compaction-design.md section 10.
 [compaction]
 # Enable physical maintenance after its readers are bound.
 enabled = false
@@ -152,7 +150,7 @@ io_budget_window = "1m"
 # Commit feedback target, not a hard latency guarantee. A commit above it halves
 # the next job budget. Measured on the SeaweedFS fixture: compaction commits took
 # 0.2-0.8 s, and up to 3.0 s with concurrent Puts and flushes; 100 ms collapsed
-# the budget. 5 s is above every measured commit (CP-D-03).
+# the budget. The 5 s target leaves room for this contention.
 commit_window_target = "5s"
 # Fanout at which enabled maintenance reports a health warning.
 warn_fanout = 16

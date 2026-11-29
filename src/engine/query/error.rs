@@ -1,4 +1,4 @@
-//! Error mapping between KivoDB and DataFusion (HLD 1.1, E5, R7).
+//! Error mapping between KivoDB and DataFusion.
 //!
 //! A KivoDB error crosses DataFusion and Vortex as an external error and comes
 //! back unchanged, so its class survives the trip. This file is the only place

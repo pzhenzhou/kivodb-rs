@@ -5,8 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{ANALYTICS_DATA_MAX_BYTES, ConfigError, sections};
 
-/// Compaction policy and per-job limits. Defaults are calibrated by CP-D-03
-/// (`compaction-design.md` section 10); they are not production guarantees.
+/// Compaction admission uses these limits to bound each rewrite job.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CompactionConfig {

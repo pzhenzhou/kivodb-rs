@@ -19,7 +19,15 @@ impl Reader for WriteTable {
 
     async fn query(&self, request: QueryRequest) -> Result<QueryCursor, EngineError> {
         let drop_started = self.inner.drop_started.subscribe();
-        self.available()?;
+        self.available().inspect_err(|error| {
+            crate::common::log::failure(
+                "kivodb::query",
+                "query -> available",
+                self.identity(),
+                "admission",
+                error,
+            )
+        })?;
         let table = self.clone();
         execute_query(
             &self.inner.service,

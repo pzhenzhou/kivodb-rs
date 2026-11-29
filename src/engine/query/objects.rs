@@ -1,6 +1,6 @@
-//! Cache-miss object reads (HLD component 8, E1–E7).
+//! Cache-miss object reads.
 //!
-//! `ReadRetry` is the only retrier of query reads (E1). `FileReader` gives
+//! `ReadRetry` is the only retrier of query reads. `FileReader` gives
 //! Vortex positioned reads of one pinned data object through the `RangeSource`
 //! that composition installs.
 use std::future::Future;
@@ -38,7 +38,7 @@ impl ReadRetry {
         Instant::now() + self.config.total
     }
 
-    /// Run `attempt` until it succeeds or the read must stop (E2–E5).
+    /// Run `attempt` until it succeeds or the read must stop.
     /// `deadline` is the read's own deadline from `deadline()`, which its
     /// requests also carry.
     ///
@@ -135,7 +135,7 @@ fn entropy() -> u64 {
 }
 
 /// The object reads of one query. Each in-flight read holds the
-/// registration, so Close waits for accepted reads (K5).
+/// registration, so Close waits for accepted reads.
 #[derive(Clone)]
 pub(super) struct QueryReads {
     pub source: Arc<dyn RangeSource>,
@@ -212,7 +212,7 @@ pub(super) fn range_error(error: impl std::fmt::Display) -> EngineError {
     }
 }
 
-/// Vortex positioned reads of one pinned data object (E6). The object size
+/// Vortex positioned reads of one pinned data object. The object size
 /// comes from the pin, so opening a file needs no size request.
 #[derive(Clone)]
 pub(super) struct FileReader {

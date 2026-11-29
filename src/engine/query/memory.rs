@@ -1,4 +1,4 @@
-//! Query-class memory: one shared ledger and one view per query (HLD K4, K8, K9).
+//! Query-class memory: one shared ledger and one view per query.
 use std::fmt;
 use std::sync::Arc;
 #[cfg(test)]
@@ -53,7 +53,7 @@ impl QueryMemory {
         })
     }
 
-    /// Acquire the FIFO head, then pin and reserve from its snapshot (K9, 3.4).
+    /// Acquire the FIFO head, then pin and reserve from its snapshot.
     /// A failed reservation drops the snapshot before waiting for memory.
     ///
     /// The schema-bound plan supplies the number of operator instances.
@@ -167,8 +167,8 @@ pub(crate) struct MemoryGrant {
     pub(super) delta: MemoryReservation,
 }
 
-/// One query's view of the shared pool. It checks the per-query limit (K8),
-/// then forwards to the shared pool, and counts this query's bytes (O1).
+/// One query's view of the shared pool. It checks the per-query limit,
+/// then forwards to the shared pool, and counts this query's bytes.
 #[derive(Debug)]
 pub(crate) struct QueryMemoryView {
     name: String,

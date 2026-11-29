@@ -187,7 +187,7 @@ async fn requests_cannot_raise_bounds_and_grants_are_admitted_before_planning() 
     }
     assert_eq!(table.read_sample().queries_total, 0);
 
-    // A grant above this query's own bound can never be met (K9).
+    // A grant above this query's own bound can never be met.
     let error = table
         .query(QueryRequest {
             memory_bytes: Some(32 << 20),
@@ -255,7 +255,7 @@ async fn real_time_capture_pins_the_unindexed_delta_and_releases_it() {
     let dir = tempfile::tempdir().unwrap();
     let db = database(&dir).await;
     let table = create(&db, "realtime").await;
-    // With no unindexed data, real-time visibility plans like indexed (V7).
+    // With no unindexed data, real-time visibility plans like indexed.
     select_one(&table, QueryRequest::new("SELECT 1")).await;
     table.inner.publication.lock().unwrap().index.pause = Some("query test".into());
     let ids = vec![1, 2, 3];
@@ -413,4 +413,76 @@ async fn correctness_sql_timestamp_parse_errors() {
     );
     assert!(cursor.next().await.unwrap().is_none());
     db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn operation_logs_cover_admission_stream_and_commit() {
+    // The logger belongs to the process. Isolate this check from parallel tests.
+    const CHILD: &str = "KIVODB_TEST_OPERATION_LOGS";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    struct Capture(std::sync::Mutex<Vec<String>>);
+    impl log::Log for Capture {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            matches!(metadata.target(), "kivodb::write" | "kivodb::query")
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                self.0.lock().unwrap().push(record.args().to_string());
+            }
+        }
+
+        fn flush(&self) {}
+    }
+    static EVENTS: Capture = Capture(std::sync::Mutex::new(Vec::new()));
+    log::set_logger(&EVENTS).unwrap();
+    log::set_max_level(log::LevelFilter::Debug);
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(&dir).await;
+    let table = create(&db, "diagnostics").await;
+    use crate::api::QueryableTracker;
+
+    let commit = table.put(batch(vec![1])).await.unwrap();
+    table.await_queryable(commit.revision()).await.unwrap();
+    select_one(&table, indexed("SELECT 1")).await;
+    assert!(table.put(batch(vec![])).await.is_err());
+    assert!(
+        table
+            .query(indexed("SELECT unknown_column FROM diagnostics"))
+            .await
+            .is_err()
+    );
+    let mut cursor = table
+        .query(indexed("SELECT 100 / (id-1) FROM diagnostics"))
+        .await
+        .unwrap();
+    assert!(cursor.next().await.is_err());
+    assert!(cursor.next().await.is_err());
+    db.close().await.unwrap();
+    let events = EVENTS.0.lock().unwrap();
+    for message in [
+        "published durable write group",
+        "query stream finished",
+        "submit_put -> submit failed",
+        "query -> plan_request failed",
+        "query -> forward failed",
+    ] {
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.starts_with(message))
+                .count(),
+            1,
+            "{events:?}"
+        );
+    }
 }

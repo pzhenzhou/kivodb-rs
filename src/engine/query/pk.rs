@@ -1,9 +1,9 @@
-//! The PK access path (HLD part 5, L2–L5).
+//! The PK access path.
 //!
-//! `KeyLookup` finds the newest version of each key in L2 order: the Tail
+//! `KeyLookup` finds the newest version of each key by checking the tail
 //! `primary` index, then the exact PK directory, then data files that the
 //! directory does not cover. A Delete version and a directory tombstone are
-//! both `Absent`. The query reads no WAL and no `PkSnapshot` (5.1).
+//! both `Absent`. The query reads no WAL and no `PkSnapshot`.
 use std::fmt;
 use std::sync::Arc;
 

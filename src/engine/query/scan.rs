@@ -1,9 +1,6 @@
-//! The scan operator: T_q partitions over one shared task queue (HLD K1, K2,
-//! K6, M4, T3).
-//!
-//! Each partition takes the next task when it finishes one, so a slow file
-//! does not idle the other partitions and the number of concurrent files is
-//! T_q, not the number of files.
+//! Scan partitions share one task queue. A partition takes its next range
+//! as soon as it finishes. This keeps concurrency bounded by the query
+//! worker limit even when the snapshot contains many files.
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -41,7 +38,7 @@ pub(super) struct ScanContext {
     pub base: BaseScan,
     /// Keeps the executor of `base.session` alive while a plan exists.
     pub _executor: Arc<QueryExecutor>,
-    /// T_q (K1).
+    /// Maximum number of scan partitions for this query.
     pub partitions: usize,
     #[cfg(test)]
     pub probe: Arc<crate::runtime::probe::Probe>,
@@ -317,7 +314,7 @@ impl ExecutionPlan for ScanExec {
         .try_flatten()
         .map_err(move |error| {
             let error = super::error::from_datafusion(error);
-            registration.fail(&error);
+            registration.fail("query -> scan partition", &error);
             to_datafusion(error)
         })
         .map_ok(move |batch| {

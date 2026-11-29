@@ -399,6 +399,20 @@ impl Accepted {
         Ok(())
     }
 
+    // Tickets can disappear before the worker ends. Only the completion owner
+    // sees every terminal failure, including failures with no observer.
+    #[track_caller]
+    pub(in crate::write) fn fail(&self, path: &'static str, error: EngineError) {
+        crate::common::log::failure(
+            "kivodb::write",
+            path,
+            self.table.definition.identity(),
+            self.operation.get().map_or("unassigned", |id| id.as_str()),
+            &error,
+        );
+        self.finish(Err(error));
+    }
+
     pub(in crate::write) fn finish(&self, result: Result<CommitResult, EngineError>) {
         self.completion.send_replace(Some(result));
     }
@@ -417,7 +431,7 @@ impl Drop for Accepted {
             } else {
                 failed()
             };
-            self.completion.send_replace(Some(Err(error)));
+            self.fail("Accepted::drop", error);
         }
         // Drain is a release barrier, including the final accepted-work lease.
         if let Ok(lease) = self.lease.get_mut() {

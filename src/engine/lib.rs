@@ -18,6 +18,7 @@ pub mod wal;
 
 mod authority;
 pub mod database;
+pub mod ddl;
 pub mod gc;
 pub mod lifecycle;
 mod startup_format;

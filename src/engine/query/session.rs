@@ -1,7 +1,7 @@
-//! One DataFusion session per query (HLD 1.1, D1, D2, K1, K4, K7).
+//! One DataFusion session per query.
 //!
 //! DataFusion parses, plans, optimizes and executes SQL. KivoDB gives it one
-//! table at one snapshot, the query's memory view and T_q partitions. The
+//! table at one snapshot, the query's memory view and its partition limit. The
 //! session registers nothing that reads files or URLs.
 use std::sync::Arc;
 
@@ -81,7 +81,7 @@ pub(super) async fn bind(
     session
         .register_table(table, provider.clone())
         .map_err(from_datafusion)?;
-    // DDL, DML (`INSERT`, `COPY`) and statements (`SET`) are plan errors (D1).
+    // DDL, DML (`INSERT`, `COPY`) and statements (`SET`) are plan errors.
     let options = SQLOptions::new()
         .with_allow_ddl(false)
         .with_allow_dml(false)

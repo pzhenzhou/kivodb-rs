@@ -1,4 +1,4 @@
-//! The table provider: one table at one query snapshot (HLD 1.5, L1, T3, D4).
+//! The table provider: one table at one query snapshot.
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
@@ -19,7 +19,7 @@ use super::source::{BASE_TASK_ROWS, FileScan, Pushdown};
 use super::tail;
 
 /// The table at one snapshot. Every reference to the table in one query uses
-/// this snapshot (D2).
+/// this snapshot.
 #[derive(Debug)]
 pub(super) struct KivoTable {
     schema: SchemaRef,

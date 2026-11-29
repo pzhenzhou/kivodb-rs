@@ -1,4 +1,4 @@
-//! The pinned relation of one query (HLD 3.3–3.5, V3, V4, V7, M2).
+//! The pinned relation of one query.
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,7 +31,7 @@ use crate::visibility::ReadView;
 ///
 /// Dropping the snapshot releases its reader lease. The last reference to a
 /// large index root can be released here, so the release runs on a blocking
-/// thread of the current runtime, not on an async worker (HLD 3.5).
+/// thread of the current runtime, not on an async worker.
 pub(crate) struct QuerySnapshot {
     parts: Option<Parts>,
 }
@@ -50,7 +50,7 @@ enum Delta {
 }
 
 impl QuerySnapshot {
-    /// `increment` is `None` for indexed visibility and for an empty delta (V7).
+    /// `increment` is `None` for indexed visibility and for an empty delta.
     pub(crate) fn new(view: Arc<ReadView>, increment: Option<Increment>) -> Self {
         Self {
             parts: Some(Parts {
@@ -82,7 +82,7 @@ impl QuerySnapshot {
         &self.parts().view
     }
 
-    /// The only constructor of visible-row selections (M2).
+    /// The only constructor of visible-row selections.
     pub(crate) fn visible_rows(&self) -> VisibleRows<'_> {
         VisibleRows {
             parts: self.parts(),
@@ -219,7 +219,7 @@ impl Hidden {
     }
 }
 
-/// One Tail page and its live rows (M2).
+/// One Tail page and its live rows.
 #[derive(Clone)]
 pub(crate) struct TailPage {
     pub id: MemPageId,
@@ -227,7 +227,7 @@ pub(crate) struct TailPage {
 }
 
 /// Visible rows at Q: base rows not deleted by the persistent selection nor
-/// hidden by the in-memory `FileOverlay`, and Tail rows in `live` (M2, M5).
+/// hidden by the in-memory `FileOverlay`, and Tail rows in `live`.
 pub(crate) struct VisibleRows<'a> {
     parts: &'a Parts,
 }

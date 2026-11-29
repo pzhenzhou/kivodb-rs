@@ -1,12 +1,10 @@
-//! Dynamic in SQL: the plan check and the Variant functions (HLD 2.4–2.7, F1,
-//! F3).
+//! Dynamic in SQL: the plan check and the Variant functions.
 //!
 //! A Variant value is a struct of two binary fields. Equal values can have
 //! different bytes, so grouping, sorting, deduplication, comparisons, join
 //! keys, window functions and untyped aggregates on a Variant give wrong
-//! results (F1). Struct field access would
-//! return the physical fields instead of a Variant path (F3). `DynamicCheck`
-//! rejects both before the query runs.
+//! results. Struct field access would expose the physical fields. The plan
+//! check rejects both uses before the query runs.
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -33,8 +31,8 @@ mod lineage;
 
 use lineage::{Scope, Value};
 
-/// Reject the uses of Dynamic that 2.5 does not support, anywhere in the
-/// plan, including subqueries.
+/// Reject expressions that apply physical struct or byte semantics to a Dynamic value,
+/// including expressions inside subqueries.
 pub(super) fn check(plan: &LogicalPlan) -> Result<(), EngineError> {
     lineage::analyze(plan, None)
         .map(|_| ())
@@ -138,7 +136,7 @@ fn check_node(node: &LogicalPlan, scope: &Scope<'_>) -> Result<(), EngineError> 
 }
 
 /// Expressions that read the physical form of a Variant: struct field access
-/// (F3) and comparisons, which compare bytes, not values (F1).
+/// and comparisons, which compare bytes, not values.
 fn rejected_expr(expr: &Expr, scope: &Scope<'_>) -> Option<&'static str> {
     let dynamic = |expr: &Expr| scope.value(expr).contains_dynamic();
     match expr {
@@ -205,7 +203,7 @@ fn is_variant(field: &FieldRef) -> bool {
             .is_some_and(|name| name == VARIANT_EXTENSION)
 }
 
-/// The three Variant functions (2.4, 2.7).
+/// The three Variant functions.
 pub(super) fn functions() -> [ScalarUDF; 3] {
     [Function::Get, Function::TryGet, Function::ToJson].map(|function| {
         ScalarUDF::new_from_impl(VariantFunction {
@@ -244,7 +242,7 @@ fn invalid(reason: impl Into<String>) -> DataFusionError {
     })
 }
 
-/// Validate a path at plan time (2.4). The path is a string constant that
+/// Validate a path at plan time. The path is a string constant that
 /// selects one value: `$`, `.name`, `['name']` and `[n]`.
 pub(super) fn parse_path(path: &str) -> DataFusionResult<VariantPath<'_>> {
     let bad = || invalid(format!("invalid single-value Dynamic path {path:?}"));
@@ -376,7 +374,7 @@ impl ScalarUDFImpl for VariantFunction {
             return Ok(Arc::new(Field::new(name, DataType::Utf8, true)));
         }
         parse_path(constant(&arguments, 1, "path")?)?;
-        // A missing path is SQL NULL, so every result is nullable (2.6).
+        // A missing path is SQL NULL, so every result is nullable.
         Ok(Arc::new(match arguments.arg_fields.len() {
             2 => variant_field(name, true),
             _ => Field::new(name, target_type(constant(&arguments, 2, "type")?)?, true),
@@ -462,7 +460,7 @@ fn component(reason: impl ToString) -> DataFusionError {
 }
 
 /// Check only the unshredded physical structure. Put validates Variant bytes;
-/// S3 reads verify segment checksums at the boundary (HLD 6.5, E7). Values
+/// S3 reads verify segment checksums at the boundary. Values
 /// already in memory must not be validated again for each function call.
 fn validate(input: &ArrayRef) -> DataFusionResult<()> {
     let corrupt = |reason: String| to_datafusion(EngineError::Corruption { reason });

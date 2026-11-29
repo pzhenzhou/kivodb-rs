@@ -198,6 +198,17 @@ fn finish(table: &Arc<Table>, result: Result<RevisionToken, EngineError>) {
     {
         mark_service_failed(&table.service);
     }
+    match &result {
+        Ok(token) => log::debug!(target: "kivodb::write", table:debug = token.identity,
+            checkpoint = token.revision; "checkpoint publication finished"),
+        Err(error) => crate::common::log::failure(
+            "kivodb::write",
+            "spawn_publication -> finish",
+            table.definition.identity(),
+            "checkpoint publication",
+            error,
+        ),
+    }
     published.send_replace(Some(result));
     if let Some(cleanup) = cleanup {
         let table = table.clone();
@@ -207,7 +218,15 @@ fn finish(table: &Arc<Table>, result: Result<RevisionToken, EngineError>) {
             .checkpoint
             .clone()
             .spawn(async move {
-                let _ = checkpointing::finish_cleanup(&table, cleanup).await;
+                if let Err(error) = checkpointing::finish_cleanup(&table, cleanup).await {
+                    crate::common::log::failure(
+                        "kivodb::write",
+                        "publication::finish -> finish_cleanup",
+                        table.definition.identity(),
+                        "checkpoint cleanup",
+                        &error,
+                    );
+                }
             });
     }
     if let Some((orphan, evicted)) = diagnostic {

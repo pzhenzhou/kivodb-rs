@@ -16,6 +16,68 @@ KivoDB has the opposite goal: **while writes continue, query cost stays stable a
 
 - **Mutations by primary key.** A write is an atomic, ordered batch of upserts, partial updates or deletes. A batch becomes visible completely or not at all.
 - **Typed keys, flexible attributes.** The schema types the keys and the stable columns. A Dynamic column holds attributes that change by record, product version or customer. The application adds an attribute at any time, with no schema change and no rewrite of older records, and SQL filters and groups by it. Checkpoint files store frequent attribute paths as typed columns, so a query on one attribute reads that column alone.
+- **Explicit table models in `CREATE TABLE` SQL.** `Database::create_table_sql` parses `CREATE TABLE` statements through DataFusion and lowers them into catalog table declarations. Each table declares a primary key and selects one of three models through `WITH (model = 'kv' | 'hybrid' | 'nested')` or an explicit `value` column (`DYNAMIC` or `STRUCT<...>`). Place `WITH (...)` before `PARTITION BY` and `CLUSTER BY`.
+
+<table>
+<thead>
+<tr>
+<th><code>kv</code> (Key-Dynamic)</th>
+<th><code>hybrid</code> (Static Columns + Dynamic)</th>
+<th><code>nested</code> (Typed Struct Value)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Key columns only plus a Dynamic <code>value</code> column. Supports partitioning, clustering, and Bloom filters.</td>
+<td>Typed key columns, typed static non-key columns, and a Dynamic <code>value</code> column for flexible attributes.</td>
+<td>Typed key columns (plus optional static columns) and a fixed <code>STRUCT</code> <code>value</code> column.</td>
+</tr>
+<tr>
+<td valign="top"><pre lang="sql"><code>CREATE TABLE IF NOT EXISTS telemetry (
+    tenant VARCHAR NOT NULL,
+    device VARCHAR NOT NULL,
+    ts BIGINT NOT NULL,
+    site VARCHAR NOT NULL,
+    value DYNAMIC NULL,
+    PRIMARY KEY (tenant, device, ts),
+    KEY by_site (site)
+)
+WITH (
+    model = 'kv',
+    bloom_keys = 'pk, by_site'
+)
+PARTITION BY (tenant)
+CLUSTER BY (tenant, ts, device);</code></pre></td>
+<td valign="top"><pre lang="sql"><code>CREATE TABLE static_cols (
+    id BIGINT NOT NULL PRIMARY KEY,
+    price DECIMAL(12, 2),
+    score DOUBLE,
+    note VARCHAR,
+    loc STRUCT&lt;lat DOUBLE, zone VARCHAR&gt;,
+    tags ARRAY&lt;VARCHAR&gt;,
+    doc JSON,
+    value DYNAMIC NULL
+)
+WITH (model = 'hybrid');</code></pre></td>
+<td valign="top"><pre lang="sql"><code>CREATE TABLE readings (
+    id BIGINT NOT NULL,
+    at TIMESTAMP NOT NULL,
+    value STRUCT&lt;
+        metric DOUBLE,
+        doc JSON,
+        tags ARRAY&lt;VARCHAR&gt;,
+        loc STRUCT&lt;lat DOUBLE, zone VARCHAR&gt;
+    &gt; NULL,
+    PRIMARY KEY (id),
+    KEY by_time (at)
+)
+WITH (
+    model = 'nested',
+    sort_key = 'by_time'
+);</code></pre></td>
+</tr>
+</tbody>
+</table>
 
 ## Engineering principles
 

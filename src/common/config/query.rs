@@ -112,7 +112,7 @@ impl CacheConfig {
     }
 }
 
-/// Bounds of one cache-miss object read (HLD E3). Each attempt also has the
+/// Bounds of one cache-miss object read. Each attempt also has the
 /// object client's own timeout (`objects.timeout`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

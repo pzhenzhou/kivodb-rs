@@ -1,4 +1,4 @@
-//! Retry quota shared by every client of one store (HLD E4).
+//! Retry quota shared by every client of one store.
 //!
 //! A token bucket bounds the total retries during a wide object-store outage.
 //! First attempts never consume tokens. The costs follow the AWS SDK

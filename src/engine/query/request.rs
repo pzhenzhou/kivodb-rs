@@ -1,4 +1,4 @@
-//! One query request and its effective bounds (HLD V1, V2, K8).
+//! One query request and its effective bounds.
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 
@@ -16,7 +16,7 @@ pub(super) fn own_parameters(request: &mut QueryRequest, limit: usize) -> Result
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct QueryLimits {
     pub memory_bytes: u64,
-    /// T_q: DataFusion partitions and scan partitions of this query (K1).
+    /// DataFusion and the scan operator share this partition limit.
     pub threads: NonZeroUsize,
 }
 

@@ -12,7 +12,7 @@ pub struct RuntimeObjects<O> {
     pub maintenance: Arc<O>,
     /// Query cache-miss reads on the read runtime.
     pub read: Arc<O>,
-    /// One retry quota for all clients above, for reads and writes (HLD E4).
+    /// One retry quota for all clients above, for reads and writes.
     pub retry_quota: Arc<RetryQuota>,
 }
 

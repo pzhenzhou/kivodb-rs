@@ -326,6 +326,8 @@ fn publish(
         p.index.sample.publication += publish_start.elapsed();
         old
     };
+    log::debug!(target: "kivodb::write", table:debug = table.definition.identity(),
+        indexed = built.through; "published indexed prefix");
     Ok(replaced)
 }
 fn same_input(current: &ReadView, expected: &ReadView) -> bool {
@@ -340,9 +342,11 @@ fn same_input(current: &ReadView, expected: &ReadView) -> bool {
         && current.epoch == expected.epoch
         && current.queryable == expected.queryable
 }
+#[track_caller]
 fn fail(table: &Table, error: EngineError) {
     fail_at(table, error, None, "Q build");
 }
+#[track_caller]
 fn fail_at(table: &Table, error: EngineError, expected: Option<&ReadView>, phase: &'static str) {
     let mut p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
     if expected.is_some_and(|view| !same_input(&p.index.view, view)) {
@@ -357,9 +361,16 @@ fn fail_at(table: &Table, error: EngineError, expected: Option<&ReadView>, phase
         &table.service.config.checkpoint,
         Instant::now(),
     );
-    p.index.failure = Some(error);
+    p.index.failure = Some(error.clone());
     p.index.sample.failure_phase = Some(phase);
     drop(p);
+    crate::common::log::failure(
+        "kivodb::write",
+        "indexing::turn",
+        table.definition.identity(),
+        phase,
+        &error,
+    );
     table.index_changed.send_modify(|n| *n = n.wrapping_add(1));
 }
 
