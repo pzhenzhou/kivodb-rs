@@ -3,6 +3,7 @@ extra_paths = 128
 users = 100000
 hot_percent = 20
 experiments = 8
+update_columns = ["site_id", "is_fault", "fault_code"]
 
 [columns]
 event_id = "row_id"
@@ -80,21 +81,62 @@ name = "trace_id"
 kind = "VARCHAR"
 expr = "CASE WHEN NOT probe AND attr_sample % 5 = 0 THEN trace_hex END"
 
+# 7 mixed ClickBench + YCSB + HTAP queries spanning hot/cold windows,
+# high-cardinality distinct aggregation, dynamic shredding extraction,
+# Bloom-pruned device timeline, and bbtree PK point lookups.
 [[queries]]
 id = "fault-distribution"
-weight = 50
+weight = 20
+window_hours = 1
+lookback_hours = 0
 params = ["start", "end"]
-sql = 'SELECT device_model,event_name,site_id,count(*),avg({{lat_ms}}) FROM device_events WHERE "timestamp">=$1 AND "timestamp"<$2 AND is_fault GROUP BY device_model,event_name,site_id'
+sql = 'SELECT device_model,event_name,site_id,count(*) AS c,avg({{lat_ms}}) FROM device_events WHERE "timestamp">=$1 AND "timestamp"<$2 AND is_fault GROUP BY device_model,event_name,site_id ORDER BY c DESC LIMIT 20'
+
+[[queries]]
+id = "distinct-devices"
+weight = 15
+window_hours = 4
+lookback_hours = 24
+params = ["start", "end"]
+sql = 'SELECT event_name,count(*) AS c,count(DISTINCT device_id) AS uniq_dev FROM device_events WHERE "timestamp">=$1 AND "timestamp"<$2 GROUP BY event_name ORDER BY c DESC'
+
 [[queries]]
 id = "experiment-version"
-weight = 30
+weight = 15
+window_hours = 4
+lookback_hours = 24
 params = ["start", "end", "experiment"]
-sql = 'SELECT {{os_ver}},{{app_ver}},count(*) FROM device_events WHERE "timestamp">=$1 AND "timestamp"<$2 AND {{ab_group}}=$3 GROUP BY {{os_ver}},{{app_ver}}'
+sql = 'SELECT {{os_ver}},{{app_ver}},count(*) AS c,avg({{battery}}) FROM device_events WHERE "timestamp">=$1 AND "timestamp"<$2 AND {{ab_group}}=$3 GROUP BY {{os_ver}},{{app_ver}} ORDER BY c DESC LIMIT 20'
+
+[[queries]]
+id = "error-prefix-scan"
+weight = 10
+window_hours = 6
+lookback_hours = 24
+params = ["start", "end"]
+sql = "SELECT {{err_kind}},count(*) AS c FROM device_events WHERE \"timestamp\">=$1 AND \"timestamp\"<$2 AND event_name IN ('net_err','crash_lg','oom_warn') AND fault_code LIKE 'fault-1%' GROUP BY {{err_kind}} ORDER BY c DESC"
+
 [[queries]]
 id = "device-timeline"
-weight = 20
+weight = 15
+window_hours = 24
+lookback_hours = 0
 params = ["device", "start", "end"]
 sql = 'SELECT event_id,"timestamp",device_id,event_name,is_fault,fault_code,{{payload}} FROM device_events WHERE device_id=$1 AND "timestamp">=$2 AND "timestamp"<$3 ORDER BY "timestamp" DESC,event_id DESC LIMIT 100'
+
+[[queries]]
+id = "pk-point-lookup"
+weight = 15
+params = ["primary_keys"]
+sql = 'SELECT event_id,"timestamp",device_id,event_name,site_id,is_fault,{{payload}} FROM device_events WHERE event_id IN ({{pk_list}})'
+
+[[queries]]
+id = "wide-site-summary"
+weight = 10
+window_hours = 12
+lookback_hours = 24
+params = ["start", "end"]
+sql = 'SELECT site_id,count(*) AS c,sum(CASE WHEN is_fault THEN 1 ELSE 0 END) AS faults,max({{lat_ms}}) FROM device_events WHERE "timestamp">=$1 AND "timestamp"<$2 GROUP BY site_id ORDER BY c DESC LIMIT 50'
 
 [[checks]]
 sql = "SELECT count(*) FROM device_events WHERE device_model='probe' AND timestamp >= TIMESTAMP '2025-01-01 00:00:00' AND timestamp < TIMESTAMP '2025-01-01 01:00:00' AND is_fault AND site_id=1"
@@ -106,5 +148,7 @@ expected = 2
 sql = "SELECT count({{attr_127}}) FROM device_events WHERE event_id=-127"
 expected = 1
 [[checks]]
+# Partial Update on [-1, -2, -3] modifies site_id/is_fault/fault_code while preserving
+# value.ab_group; after deleting -3, 7 untouched + 2 updated surviving probe rows keep ab_group.
 sql = "SELECT count({{ab_group}}) FROM device_events WHERE device_id='00000000000000000000000000000001' AND event_id<>-11"
-expected = 7
+expected = 9

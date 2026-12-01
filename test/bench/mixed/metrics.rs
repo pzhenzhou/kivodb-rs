@@ -56,6 +56,7 @@ pub struct Counts {
     pub lag_latency: BTreeMap<&'static str, Distribution>,
     pub errors: u64,
     pub timeouts: u64,
+    pub admission_timeouts: u64,
     pub rows: u64,
     pub returned_bytes: u64,
     pub unresolved: u64,
@@ -84,6 +85,7 @@ impl Counts {
                 .collect::<BTreeMap<_, _>>(),
             "errors": self.errors,
             "timeouts": self.timeouts,
+            "admission_timeouts": self.admission_timeouts,
             "unresolved": self.unresolved,
             "late_commits": self.late_commits,
             "first_error": self.error,
@@ -171,13 +173,15 @@ pub fn persist(dir: &Path, report: &Value) -> Result<()> {
     }
     writeln!(
         summary,
-        "\n| Round | Write rows/s | Queries/s | Drain ms | Observed peak RSS bytes | Peak host CPU % | Minimum available memory bytes | Verdict / evidence |\n|---|---:|---:|---:|---:|---:|---:|---|"
+        "\n| Round | Rows (start→end) | Write rows/s | Queries/s | Drain ms | Observed peak RSS bytes | Peak host CPU % | Minimum available memory bytes | Verdict / evidence |\n|---|---|---:|---:|---:|---:|---:|---:|---|"
     )?;
     for round in report["rounds"].as_array().into_iter().flatten() {
         writeln!(
             summary,
-            "| {} | {} | {} | {} | {} | {} | {} | {} {} |",
+            "| {} | {}→{} | {} | {} | {} | {} | {} | {} | {} {} |",
             round["round_id"],
+            round["start_workload_rows"],
+            round["end_workload_rows"],
             round["write_rows_per_s"],
             round["queries_per_s"],
             round["drain_ms"],

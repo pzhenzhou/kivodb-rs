@@ -163,6 +163,8 @@ impl Lane {
                 generator: run.generator.clone(),
                 deadline: Duration::from_secs(run.cfg.deadline_seconds),
                 drain: Duration::from_secs(run.cfg.drain_seconds),
+                hot_window_percent: run.cfg.hot_window_percent,
+                active_rows: run.cfg.active_rows,
                 submissions,
             };
             self.tasks
@@ -188,6 +190,7 @@ fn account(metrics: &mut Metrics, completion: &Completion, end: Instant) {
     if let Some(error) = &completion.error {
         if completion.output.timeout {
             item.timeouts += 1;
+            item.admission_timeouts += u64::from(completion.output.admission_timeout);
         } else {
             item.errors += 1;
         }
@@ -292,6 +295,7 @@ impl Run<'_> {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn round(
         &mut self,
         round_id: usize,
@@ -300,6 +304,7 @@ impl Run<'_> {
         duration: Duration,
         activates_paths: bool,
         already_evolved: bool,
+        target_rows: Option<usize>,
     ) -> Result<Value> {
         let settings = self.cfg;
         let start = Instant::now();
@@ -355,7 +360,7 @@ impl Run<'_> {
                 let due = lane.clock.next;
                 let ordinal = lane.clock.ordinal;
                 let job = if read_first {
-                    schedule::read(settings, &self.generator, ordinal, self.keys.next)
+                    schedule::read(settings, &self.generator, round_id, ordinal, self.keys.next)
                 } else {
                     let phase =
                         if already_evolved || (activates_paths && due - start >= duration / 2) {
@@ -719,6 +724,7 @@ impl Run<'_> {
 
         Ok(json!({
             "round_id": round_id,
+            "target_rows": target_rows,
             "status": if findings.is_empty() { "pass" } else { "fail" },
             "findings": findings,
             "unresolved": lost,

@@ -52,6 +52,7 @@ pub struct Settings {
     pub run_kind: RunKind,
     pub seed: u64,
     pub preload_rows: usize,
+    pub row_steps: Vec<usize>,
     pub rows_per_event_hour: Option<u64>,
     pub preload_batch_rows: Option<usize>,
     pub batch_rows: usize,
@@ -67,6 +68,9 @@ pub struct Settings {
     pub steps: Vec<f64>,
     pub read_steps: Vec<f64>,
     pub write_hot_percent: u32,
+    pub hot_window_percent: u32,
+    pub pk_lookup_batch: usize,
+    pub queries: Vec<String>,
     pub read_arrival: Arrival,
     pub write_arrival: Arrival,
     pub policies: Vec<Policy>,
@@ -74,6 +78,7 @@ pub struct Settings {
     pub drain_seconds: u64,
     pub active_rows: usize,
     pub insert_weight: u32,
+    pub update_weight: u32,
     pub correct_weight: u32,
     pub delete_weight: u32,
     pub write_p99_ms: u64,
@@ -87,14 +92,15 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            schema: "test/bench/workloads/device.sql".into(),
-            workload: "test/bench/workloads/fault.toml".into(),
+            schema: "test/bench/workloads/device-rich.sql".into(),
+            workload: "test/bench/workloads/device-rich.toml".into(),
             engine_config: None,
             output: "tmp/kivodb-bench".into(),
             local_root: std::env::temp_dir(),
             run_kind: RunKind::Smoke,
             seed: 47,
             preload_rows: 1024,
+            row_steps: Vec::new(),
             rows_per_event_hour: None,
             preload_batch_rows: None,
             batch_rows: 16,
@@ -109,15 +115,19 @@ impl Default for Settings {
             steps: vec![1.0],
             read_steps: Vec::new(),
             write_hot_percent: 0,
+            hot_window_percent: 70,
+            pk_lookup_batch: 16,
+            queries: Vec::new(),
             read_arrival: Arrival::Steady,
             write_arrival: Arrival::Steady,
             policies: vec![Policy::RealTime, Policy::Indexed, Policy::WaitIndexed],
             deadline_seconds: 30,
             drain_seconds: 120,
             active_rows: 8192,
-            insert_weight: 95,
-            correct_weight: 4,
-            delete_weight: 1,
+            insert_weight: 85,
+            update_weight: 10,
+            correct_weight: 3,
+            delete_weight: 2,
             write_p99_ms: 1000,
             query_p99_ms: 1000,
             rss_limit_mib: 4096,
@@ -129,20 +139,28 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn effective_initial_rows(&self) -> usize {
+        self.row_steps.first().copied().unwrap_or(self.preload_rows)
+    }
+
     pub fn effective_rows_per_event_hour(&self) -> u64 {
         self.rows_per_event_hour
-            .unwrap_or_else(|| (self.preload_rows as u64 / 24).max(1))
+            .unwrap_or_else(|| (self.effective_initial_rows() as u64 / 24).max(1))
     }
 
     pub fn effective_preload_batch_rows(&self) -> usize {
         self.preload_batch_rows
             .unwrap_or(self.batch_rows)
-            .min(self.preload_rows)
+            .min(self.effective_initial_rows())
             .max(1)
     }
 
     pub fn planned_round_count(&self) -> usize {
-        self.steps.len() + usize::from(self.read_qps > 0.0)
+        if !self.row_steps.is_empty() {
+            self.row_steps.len() * self.steps.len()
+        } else {
+            self.steps.len() + usize::from(self.read_qps > 0.0)
+        }
     }
 
     pub fn load() -> Result<Option<Self>> {
@@ -159,7 +177,7 @@ impl Settings {
                 lexopt::Arg::Long("bench") => {}
                 lexopt::Arg::Long("help") | lexopt::Arg::Short('h') => {
                     println!(
-                        "kivodb-bench [--config FILE] [--schema SQL] [--workload TOML] [--run-kind smoke|performance]\n  --read-qps N --write-batches-per-sec N | --target-ops N --read-write-ratio R:W\n  --duration 20m|1h | --round-seconds N\n  --batch-rows N --preload-batch-rows N --rows-per-event-hour N --queue-bytes N\n  --read-concurrency N --write-concurrency N --steps 1,2,4\n  --policies real_time,indexed,wait_indexed --output DIR --engine-config FILE\nSee BENCHMARK.md for profiles and configuration."
+                        "kivodb-bench [--config FILE] [--schema SQL] [--workload TOML] [--run-kind smoke|performance]\n  --read-qps N --write-batches-per-sec N | --target-ops N --read-write-ratio R:W\n  --duration 20m|1h | --round-seconds N\n  --preload-rows N | --row-steps 1000000,2000000,3000000\n  --insert-weight 85 --update-weight 10 --correct-weight 3 --delete-weight 2\n  --queries id1,id2 --hot-window-percent 70 --pk-lookup-batch 16\n  --batch-rows N --preload-batch-rows N --rows-per-event-hour N --queue-bytes N\n  --read-concurrency N --write-concurrency N --steps 0.5,1,2\n  --policies real_time,indexed,wait_indexed --output DIR --engine-config FILE"
                     );
                     return Ok(None);
                 }
@@ -180,6 +198,11 @@ impl Settings {
         let cli_has_round_seconds = overrides.iter().any(|(key, _)| key == "round_seconds");
         if cli_has_duration && cli_has_round_seconds {
             return Err("use either --duration or --round-seconds".into());
+        }
+        let cli_has_preload_rows = overrides.iter().any(|(key, _)| key == "preload_rows");
+        let cli_has_row_steps = overrides.iter().any(|(key, _)| key == "row_steps");
+        if cli_has_preload_rows && cli_has_row_steps {
+            return Err("use either --preload-rows or --row-steps".into());
         }
         let mut builder =
             config::Config::builder().add_source(config::Config::try_from(&Self::default())?);
@@ -217,7 +240,10 @@ impl Settings {
                 .set_override("write_batches_per_sec", total * write_weight / weight_sum)?;
         }
         for (key, value) in overrides {
-            builder = if matches!(key.as_str(), "steps" | "read_steps" | "policies") {
+            builder = if matches!(
+                key.as_str(),
+                "steps" | "read_steps" | "policies" | "queries" | "row_steps"
+            ) {
                 let items: Vec<String> = if value.is_empty() {
                     Vec::new()
                 } else {
@@ -244,17 +270,23 @@ impl Settings {
         {
             return Err("supply steps and distinct policies".into());
         }
+        let initial_rows = self.effective_initial_rows();
         if self.batch_rows == 0
             || self.batch_rows > 65536
-            || self.preload_rows < self.batch_rows
+            || initial_rows < self.batch_rows
             || self.active_rows < self.batch_rows
-            || self.preload_rows > i64::MAX as usize
+            || initial_rows > i64::MAX as usize
             || self.rows_per_event_hour.is_some_and(|rows| rows == 0)
             || self
                 .preload_batch_rows
                 .is_some_and(|rows| !(1..=65536).contains(&rows))
+            || self
+                .row_steps
+                .iter()
+                .any(|&n| n < self.batch_rows || n > i64::MAX as usize)
+            || self.row_steps.windows(2).any(|w| w[0] >= w[1])
         {
-            return Err("invalid preload, active set or batch size".into());
+            return Err("invalid preload, row_steps, active set or batch size".into());
         }
         if [
             self.read_concurrency,
@@ -315,12 +347,15 @@ impl Settings {
             return Err("invalid offered load".into());
         }
         if u64::from(self.insert_weight)
+            + u64::from(self.update_weight)
             + u64::from(self.correct_weight)
             + u64::from(self.delete_weight)
             == 0
+            || self.hot_window_percent > 100
+            || !(1..=256).contains(&self.pk_lookup_batch)
             || !(0.0..=100.0).contains(&self.min_completion_percent)
         {
-            return Err("invalid weights or completion target".into());
+            return Err("invalid weights, query window or completion target".into());
         }
         if self.run_kind == RunKind::Performance
             && (self.engine_config.is_none()

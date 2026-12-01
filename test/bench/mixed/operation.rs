@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use kivodb::api::{
     Delete, EngineError, OperationState, OperationTracker, Put, QueryableTracker, Reader,
-    RecordCursor, Visibility, Writer,
+    RecordCursor, Update, Visibility, Writer,
 };
 use kivodb::write::WriteTable;
 use tokio::time::timeout_at;
@@ -16,6 +16,7 @@ use crate::workload::{Generator, SchemaPhase};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mutation {
     Insert,
+    Update,
     Correct,
     Delete,
 }
@@ -24,6 +25,7 @@ impl Mutation {
     pub fn name(self) -> &'static str {
         match self {
             Self::Insert => "insert",
+            Self::Update => "update",
             Self::Correct => "correct",
             Self::Delete => "delete",
         }
@@ -42,6 +44,7 @@ pub enum Job {
         policy: Policy,
         ordinal: u64,
         end: i64,
+        row_clock: i64,
     },
 }
 
@@ -77,6 +80,7 @@ pub struct Output {
     pub index_wait: Option<Duration>,
     pub lag: Option<u64>,
     pub timeout: bool,
+    pub admission_timeout: bool,
     pub unresolved: bool,
     pub late_commit: bool,
 }
@@ -96,6 +100,8 @@ pub struct ExecutionContext {
     pub generator: Arc<Generator>,
     pub deadline: Duration,
     pub drain: Duration,
+    pub hot_window_percent: u32,
+    pub active_rows: usize,
     pub submissions: Arc<AtomicU64>,
 }
 
@@ -125,11 +131,15 @@ pub async fn execute(context: ExecutionContext, job: Job, planned: Instant) -> C
             policy,
             ordinal,
             end: clock,
+            row_clock,
         } => {
             let mut request = context.generator.request(
                 &context.generator.workload.queries[query],
                 ordinal,
                 clock,
+                row_clock,
+                context.hot_window_percent,
+                context.active_rows,
             );
             let read_future = async {
                 let submitted = Instant::now();
@@ -206,16 +216,39 @@ async fn execute_write(
     let submitted = Instant::now();
     *submitted_at = Some(submitted);
     context.submissions.fetch_add(1, Ordering::Relaxed);
-    let ticket = if matches!(op, Mutation::Delete) {
-        context.table.try_submit_delete(Delete {
-            keys: batch,
-            timeout: None,
-        })?
-    } else {
-        context.table.try_submit_put(Put {
-            records: batch,
-            timeout: None,
-        })?
+    let remaining = end.saturating_duration_since(submitted);
+    if remaining.is_zero() {
+        output.timeout = true;
+        return Err("write deadline expired before submission".into());
+    }
+    let submit_result = match op {
+        Mutation::Delete => {
+            context
+                .table
+                .submit_delete(Delete::with_timeout(batch, remaining))
+                .await
+        }
+        Mutation::Update => {
+            context
+                .table
+                .submit_update(Update::with_timeout(batch, remaining))
+                .await
+        }
+        Mutation::Insert | Mutation::Correct => {
+            context
+                .table
+                .submit_put(Put::with_timeout(batch, remaining))
+                .await
+        }
+    };
+    let ticket = match submit_result {
+        Ok(ticket) => ticket,
+        Err(error @ EngineError::AdmissionTimeout { .. }) => {
+            output.timeout = true;
+            output.admission_timeout = true;
+            return Err(error.into());
+        }
+        Err(error) => return Err(error.into()),
     };
     match ticket.wait_until(end).await {
         Ok(commit) => {
