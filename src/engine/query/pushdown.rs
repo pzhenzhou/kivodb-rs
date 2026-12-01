@@ -14,19 +14,23 @@ use datafusion::physical_expr::{PhysicalExpr, utils};
 
 use crate::common::schema::TableDef;
 use crate::query::conform;
+use crate::query::dynamic_extract::DynamicPlan;
+use crate::query::snapshot::FileVisibility;
 
 /// Safe conjuncts over the file schema. DataFusion retains the full predicate.
 #[derive(Default)]
-pub(in crate::query) struct Pushdown(
-    Vec<Arc<dyn PhysicalExpr>>,
-    pub(in crate::query) Option<Arc<dyn PhysicalExpr>>,
-);
+pub(in crate::query) struct Pushdown {
+    filters: Vec<Arc<dyn PhysicalExpr>>,
+    dynamic_predicate: Option<Arc<dyn PhysicalExpr>>,
+    dynamic_plan: Option<Arc<DynamicPlan>>,
+}
 
 impl Pushdown {
     pub(in crate::query) fn new(
         predicate: Option<&Arc<dyn PhysicalExpr>>,
         table: &TableDef,
         relation: &SchemaRef,
+        dynamic_plan: Option<Arc<DynamicPlan>>,
     ) -> Self {
         let Some(predicate) = predicate else {
             return Self::default();
@@ -38,10 +42,21 @@ impl Pushdown {
                 dynamic |= matches!(fun.name(), "variant_get" | "try_variant_get");
                 strict |= fun.name() == "variant_get" && fun.args().len() == 3;
             }
+            if let Some(col) = e.downcast_ref::<Column>()
+                && dynamic_plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.find_by_name(col.name()).is_some())
+            {
+                dynamic = true;
+            }
             Ok(TreeNodeRecursion::Continue)
         });
         if strict {
-            return Self(Vec::new(), Some(predicate.clone()));
+            return Self {
+                filters: Vec::new(),
+                dynamic_predicate: Some(predicate.clone()),
+                dynamic_plan,
+            };
         }
         let stored = conform::file_schema(table, relation);
         let filters = utils::split_conjunction(predicate)
@@ -67,7 +82,20 @@ impl Pushdown {
                     .map(|rewritten| rewritten.data)
             })
             .collect();
-        Self(filters, dynamic.then(|| predicate.clone()))
+        Self {
+            filters,
+            dynamic_predicate: dynamic.then(|| predicate.clone()),
+            dynamic_plan,
+        }
+    }
+
+    /// Translate dynamic path predicates for one file when all referenced paths are complete.
+    pub(in crate::query) fn path_filter(
+        &self,
+        visibility: &FileVisibility,
+    ) -> Option<vortex::array::expr::Expression> {
+        let predicate = self.dynamic_predicate.as_ref()?;
+        crate::query::path_filter::for_file(predicate, visibility, self.dynamic_plan.as_deref())
     }
 
     /// Keep the existing source if the adapter cannot convert a safe conjunct.
@@ -76,7 +104,7 @@ impl Pushdown {
         source: Arc<dyn DataSource>,
         config: &ConfigOptions,
     ) -> DataFusionResult<Arc<dyn DataSource>> {
-        let pushed = source.try_pushdown_filters(self.0.clone(), config)?;
+        let pushed = source.try_pushdown_filters(self.filters.clone(), config)?;
         Ok(pushed.updated_node.unwrap_or(source))
     }
 }
@@ -104,7 +132,10 @@ fn eligible(expression: &Arc<dyn PhysicalExpr>, relation: &SchemaRef, stored: &S
     if let Some(column) = expression.downcast_ref::<Column>() {
         return relation.fields().get(column.index()).is_some_and(|field| {
             field.name() == column.name()
-                && stored.field(column.index()).data_type() == field.data_type()
+                && stored
+                    .fields()
+                    .get(column.index())
+                    .is_some_and(|stored_field| stored_field.data_type() == field.data_type())
         });
     }
     if expression.downcast_ref::<Literal>().is_some() {

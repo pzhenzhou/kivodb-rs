@@ -269,6 +269,128 @@ fn finding(code: &str, observed: Value, limit: Value) -> Value {
 }
 
 impl Run<'_> {
+    /// Run a read-only warmup window to populate query caches before timed rounds start.
+    /// Warmup traffic is excluded from `intervals.jsonl` and round latency histograms.
+    pub async fn warmup(&self, read_rate: f64, duration: Duration) -> Result<Value> {
+        let settings = self.cfg;
+        let start = Instant::now();
+        let end = start + duration;
+        let drain_deadline = end + Duration::from_secs(settings.drain_seconds);
+        let cache_before = self.db.cache_sample();
+        let mut reads = Lane::new(
+            Clock::new(
+                start,
+                read_rate,
+                settings.read_arrival,
+                settings.seed ^ 0x7761_726d,
+                end,
+            ),
+            settings.read_concurrency,
+        );
+        let mut planned = 0u64;
+        let mut submitted = 0u64;
+        let mut completed = 0u64;
+        let mut unsent = 0u64;
+        let mut errors = 0u64;
+        let mut timeouts = 0u64;
+        let mut first_error: Option<String> = None;
+
+        let mut account_warmup = |completion: Completion| {
+            if completion.submitted_at.is_some() {
+                submitted += 1;
+            }
+            if let Some(error) = completion.error {
+                if completion.output.timeout {
+                    timeouts += 1;
+                } else {
+                    errors += 1;
+                    first_error.get_or_insert(error);
+                }
+            } else {
+                completed += 1;
+            }
+        };
+
+        loop {
+            let now = Instant::now();
+            if reads.clock.next < end && reads.clock.next <= now {
+                let due = reads.clock.next;
+                let ordinal = reads.clock.ordinal;
+                let job = schedule::read(settings, &self.generator, 0, ordinal, self.keys.next);
+                let job_bytes = job.estimated_bytes(&self.generator);
+                planned += 1;
+                if reads.can_enqueue(job_bytes, settings.queue_slots, settings.queue_bytes) {
+                    reads.queued_bytes = reads.queued_bytes.saturating_add(job_bytes);
+                    reads.queue.push_back(QueuedJob {
+                        due,
+                        job,
+                        bytes: job_bytes,
+                    });
+                    reads.dispatch(self);
+                } else {
+                    unsent += 1;
+                }
+                reads.clock.advance(end);
+            }
+            reads.dispatch(self);
+            while let Some(completion) = reads.tasks.try_join_next() {
+                account_warmup(completion?);
+            }
+            if reads.clock.next >= end && reads.done() && now >= end {
+                break;
+            }
+            if now >= drain_deadline {
+                reads.tasks.abort_all();
+                return Err("warmup drain deadline exceeded".into());
+            }
+            if reads.clock.next < end && reads.clock.next <= Instant::now() {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            let wake = if reads.clock.next < end {
+                reads.clock.next
+            } else if now < end {
+                end
+            } else {
+                drain_deadline
+            };
+            let joined = tokio::select! {
+                completion = reads.tasks.join_next(), if !reads.tasks.is_empty() => completion,
+                _ = tokio::time::sleep_until(wake.into()) => None,
+            };
+            if let Some(completion) = joined {
+                account_warmup(completion?);
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(format!("warmup encountered {errors} query error(s): {error}").into());
+        }
+        let cache_after = self.db.cache_sample();
+        let hit_delta = [
+            cache_after.hit_bytes[0].saturating_sub(cache_before.hit_bytes[0]),
+            cache_after.hit_bytes[1].saturating_sub(cache_before.hit_bytes[1]),
+        ];
+        let miss_delta = [
+            cache_after.miss_bytes[0].saturating_sub(cache_before.miss_bytes[0]),
+            cache_after.miss_bytes[1].saturating_sub(cache_before.miss_bytes[1]),
+        ];
+        let total_elapsed = start.elapsed();
+        Ok(json!({
+            "duration_s": duration.as_secs_f64(),
+            "drain_s": total_elapsed.saturating_sub(duration).as_secs_f64(),
+            "read_qps": read_rate,
+            "planned": planned,
+            "submitted": submitted,
+            "completed": completed,
+            "unsent": unsent,
+            "errors": errors,
+            "timeouts": timeouts,
+            "cache_hit_bytes": hit_delta,
+            "cache_miss_bytes": miss_delta,
+            "end": boundary(&self.table, self.db)?,
+        }))
+    }
+
     async fn window_counts(&self) -> Result<Value> {
         let end = self.generator.clock(self.keys.next as u64);
         let Some(query) = self.generator.window_counts(end) else {

@@ -230,6 +230,13 @@ impl CheckpointConfig {
         self.memory_bytes.saturating_sub(32 << 10) / 8
     }
 
+    /// Single-file materialization runs after external merge sort finishes,
+    /// so it may use half of the checkpoint workspace while leaving the rest
+    /// for sort reader buffers and file metadata.
+    pub(crate) fn analytics_materialize_bytes(&self) -> u64 {
+        self.memory_bytes.saturating_sub(32 << 10) / 2
+    }
+
     /// Positive jitter preserves the configured minimum; saturating math caps cost.
     pub fn retry_delay(&self, failures: u64, entropy: u64) -> Duration {
         let exponent = failures.saturating_sub(1).min(31) as u32;

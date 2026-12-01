@@ -255,7 +255,65 @@ pub(crate) fn decode(column: ArrayRef, target: &Field) -> Result<ArrayRef, Error
     ))
 }
 
-fn is_shredded(field: &Field, physical: &DataType) -> bool {
+/// Unshred one scalar leaf struct `{value, typed_value}` using the root Variant metadata
+/// without touching any sibling shredded fields.
+pub(crate) fn decode_leaf(metadata: &ArrayRef, leaf: &ArrayRef) -> Result<ArrayRef, Error> {
+    let leaf = structure(leaf)?;
+    let bytes = binary(metadata)?;
+    let meta = bytes
+        .as_any()
+        .downcast_ref::<BinaryArray>()
+        .ok_or_else(|| invalid("metadata type"))?;
+    if meta.null_count() != 0 {
+        return Err(invalid("null shredded metadata"));
+    }
+    let value = binary(part(leaf, "value")?)?;
+    let typed = part(leaf, "typed_value")?;
+    let valid =
+        NullBuffer::from_iter((0..leaf.len()).map(|row| {
+            !meta.value(row).is_empty() && (value.is_valid(row) || typed.is_valid(row))
+        }));
+    let validity = (valid.null_count() != 0).then_some(valid);
+    let typed = match typed.data_type() {
+        DataType::Decimal128(9, s) => {
+            arrow_cast::cast(typed, &DataType::Decimal32(9, *s)).map_err(invalid)?
+        }
+        DataType::Decimal128(18, s) => {
+            arrow_cast::cast(typed, &DataType::Decimal64(18, *s)).map_err(invalid)?
+        }
+        _ => typed.clone(),
+    };
+    let columns = vec![
+        field("metadata", bytes, false),
+        field("value", value, true),
+        field("typed_value", typed, true),
+    ];
+    let logical = node(columns, validity, leaf.len())?;
+    let logical = VariantArray::try_new(logical.as_ref()).map_err(invalid)?;
+    let result = unshred_variant(&logical).map_err(invalid)?;
+    let mut children = Vec::new();
+    for child in [result.metadata_column(), result.value_column()] {
+        let values = binary(child)?;
+        let values = values
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .ok_or_else(|| invalid("unshredded binary"))?;
+        children.push(Arc::new(BinaryArray::new(
+            values.offsets().clone(),
+            values.values().clone(),
+            None,
+        )) as ArrayRef);
+    }
+    let variant_fields = Fields::from(vec![
+        Field::new("metadata", DataType::Binary, false),
+        Field::new("value", DataType::Binary, false),
+    ]);
+    Ok(Arc::new(
+        StructArray::try_new(variant_fields, children, result.nulls().cloned()).map_err(invalid)?,
+    ))
+}
+
+pub(crate) fn is_shredded(field: &Field, physical: &DataType) -> bool {
     field.metadata().contains_key("kivodb.variant_encoding")
         && matches!(physical, DataType::Struct(children) if children.find("typed_value").is_some())
 }

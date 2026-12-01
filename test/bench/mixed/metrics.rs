@@ -136,6 +136,17 @@ pub fn persist(dir: &Path, report: &Value) -> Result<()> {
             preload["drain_s"].as_f64().unwrap_or_default()
         )?;
     }
+    if let Some(warmup) = report.get("warmup") {
+        writeln!(
+            summary,
+            "Warmup ran read-only for {:.1} s (drain {:.3} s): {} completed, {} unsent, {} timeouts.\n",
+            warmup["duration_s"].as_f64().unwrap_or_default(),
+            warmup["drain_s"].as_f64().unwrap_or_default(),
+            warmup["completed"],
+            warmup["unsent"],
+            warmup["timeouts"]
+        )?;
+    }
     writeln!(
         summary,
         "Seed {}. Instance {}. Allocator {}. Correctness {}.\n",

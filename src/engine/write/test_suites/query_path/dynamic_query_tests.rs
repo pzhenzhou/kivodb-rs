@@ -1114,3 +1114,6 @@ mod binding;
 
 #[path = "../write_path/decimal_tests.rs"]
 mod decimal_tests;
+
+#[path = "dynamic_extract_tests.rs"]
+mod extract_tests;

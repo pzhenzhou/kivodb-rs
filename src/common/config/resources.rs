@@ -286,14 +286,14 @@ fn apply_memory_budgets(
         config.write.index_workspace_bytes = (unit * 2).clamp(16 << 20, 64 << 20);
     }
     if !has("checkpoint.memory_bytes") {
-        config.checkpoint.memory_bytes = unit.clamp(8 << 20, 64 << 20);
+        config.checkpoint.memory_bytes = unit.clamp(8 << 20, 256 << 20);
     }
     if !has("checkpoint.max_manifest_bytes") {
         config.checkpoint.max_manifest_bytes =
             (4 << 20).min(config.checkpoint.memory_bytes as usize);
     }
     if !has("compaction.memory_bytes") {
-        config.compaction.memory_bytes = unit.clamp(8 << 20, 64 << 20);
+        config.compaction.memory_bytes = unit.clamp(8 << 20, 256 << 20);
     }
     if !has("analytics_tree.workspace_bytes") {
         config.analytics_tree.workspace_bytes = (b.m_maint / 4).clamp(16 << 20, 64 << 20);
@@ -571,5 +571,31 @@ memory_bytes = 402653184
     #[test]
     fn auto_detected_memory_is_at_least_minimum_floor() {
         assert!(detect_available_memory_bytes() >= MIN_MEMORY_LIMIT_BYTES);
+    }
+
+    #[test]
+    fn maintenance_memory_scales_smoothly_up_to_256_mib_cap() {
+        let mut derived = Vec::new();
+        for mem in [512 << 20, 4 << 30, 12 << 30, 64 << 30] {
+            let mut cfg = KivoConfig::default();
+            cfg.s3.bucket = "test-bucket".into();
+            cfg.resources.memory_limit = Some(mem);
+            cfg.resources.local_disk_space = Some(32 << 30);
+            cfg.compaction.enabled = true;
+            cfg.gc.enabled = true;
+            cfg.resolve_resources().unwrap();
+            cfg.validate().unwrap();
+            assert!(
+                cfg.checkpoint.analytics_materialize_bytes()
+                    >= cfg.checkpoint.analytics_sort_chunk_bytes() * 4
+            );
+            assert!(cfg.checkpoint.memory_bytes <= 256 << 20);
+            assert!(cfg.compaction.memory_bytes <= 256 << 20);
+            derived.push(cfg.checkpoint.memory_bytes);
+        }
+        assert!(derived[0] < derived[1]);
+        assert!(derived[1] < derived[2]);
+        assert!(derived[2] > 128 << 20, "12 GiB host should derive >128 MiB");
+        assert_eq!(derived[3], 256 << 20);
     }
 }

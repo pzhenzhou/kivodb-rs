@@ -10,18 +10,18 @@ use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use arrow_array::{RecordBatch, RecordBatchOptions};
-use arrow_schema::SchemaRef;
+use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
+use arrow_schema::{Field, Schema, SchemaRef};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures_util::{StreamExt, stream};
 use tokio::sync::{OnceCell, oneshot};
 use vortex::array::expr::transform::replace;
-use vortex::array::expr::{Expression, root};
+use vortex::array::expr::{Expression, col, get_item, pack, root};
 use vortex::array::stats::StatsSet;
 use vortex::buffer::Buffer;
-use vortex::dtype::{DType, FieldPath};
+use vortex::dtype::{DType, FieldPath, Nullability};
 use vortex::error::VortexResult;
 use vortex::file::{Footer, OpenOptionsSessionExt, VortexFile};
 use vortex::io::session::RuntimeSessionExt;
@@ -35,9 +35,10 @@ use vortex_datafusion::v2::VortexDataSource;
 mod pushdown;
 pub(super) use pushdown::Pushdown;
 
-use super::access::FileProjection;
+use super::access::{FileProjection, ProjectionSlot};
 use super::cache::{FileDeletions, FileSegments, ReadCache};
 use super::conform;
+use super::dynamic_extract::{self, ColumnExtraction, VirtualDynamicColumn};
 use super::error::{from_datafusion, from_vortex, to_datafusion};
 use super::objects::{FileReader, QueryReads};
 use super::snapshot::{FileVisibility, Visible};
@@ -291,17 +292,112 @@ impl BaseScan {
             .arrow()
             .to_arrow_schema(opened.dtype())
             .map_err(from_vortex)?;
-        let projection = options
+        let path_filter = options.pushdown.path_filter(&file.visibility);
+        if !options.projection.has_virtuals() {
+            let projection =
+                options
+                    .projection
+                    .path_projection(options.stored, &inferred, &file.visibility);
+            let dtype = projection
+                .as_ref()
+                .map(|p| p.return_dtype(opened.dtype()))
+                .transpose()
+                .map_err(from_vortex)?;
+            let inferred = match &dtype {
+                Some(dtype) => self
+                    .session
+                    .arrow()
+                    .to_arrow_schema(dtype)
+                    .map_err(from_vortex)?,
+                None => inferred,
+            };
+            let stored = crate::storage::shredding::file_schema(options.stored, &inferred);
+            let output = options.output;
+            #[cfg(test)]
+            super::path_probe::record(
+                file.visibility.schema.identity(),
+                file.visibility.file().data().file_id(),
+                projection.as_ref(),
+                path_filter.is_some(),
+            );
+            let source = Arc::new(VisibleFileSource {
+                path_filter,
+                projection,
+                dtype,
+                inner: opened.data_source().map_err(from_vortex)?,
+                selection,
+                row_range: rows,
+            });
+            let adapter = VortexDataSource::builder(source, self.session.clone())
+                .with_arrow_schema(stored)
+                .with_some_projection(options.projection.for_file(file.visibility.file()))
+                .build()
+                .await
+                .map_err(from_vortex)?;
+            let adapter = options
+                .pushdown
+                .apply(Arc::new(adapter), context.session_config().options())
+                .map_err(from_datafusion)?;
+            let adapter =
+                match options.fetch {
+                    Some(fetch) => adapter.with_fetch(Some(fetch)).ok_or_else(|| {
+                        EngineError::ComponentFailed {
+                            component: "query file scan",
+                            reason: "the Vortex adapter rejected its fetch bound".into(),
+                        }
+                    })?,
+                    None => adapter,
+                };
+            let adapter = adapter
+                .repartitioned(TASK_SPLITS, 0, None)
+                .map_err(from_datafusion)?
+                .ok_or_else(|| EngineError::ComponentFailed {
+                    component: "query file scan",
+                    reason: "the Vortex adapter rejected its split bound".into(),
+                })?;
+            let batches = adapter.open(0, context).map_err(from_datafusion)?;
+            let schema = output.clone();
+            #[cfg(test)]
+            let history = file.visibility.schema.identity().clone();
+            let batches = batches.map(move |batch| {
+                let _charge = &charge;
+                // Classify file errors before the PK or scan stream reaches SQL evaluation.
+                let batch = batch.map_err(|error| to_datafusion(from_datafusion(error)))?;
+                if schema.fields().is_empty() {
+                    return RecordBatch::try_new_with_options(
+                        schema.clone(),
+                        Vec::new(),
+                        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+                    )
+                    .map_err(Into::into);
+                }
+                #[cfg(test)]
+                for (column, field) in batch.columns().iter().zip(schema.fields()) {
+                    if crate::storage::shredding::is_shredded(field, column.data_type()) {
+                        super::path_probe::record_unshred(&history);
+                    }
+                }
+                conform::conform(batch.columns().to_vec(), &schema).map_err(to_datafusion)
+            });
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                output.clone(),
+                batches,
+            )));
+        }
+
+        // Virtual Dynamic projection: emit complete-shredded paths directly from Vortex
+        // as native typed Arrow columns without calling `unshred_variant`.
+        let slots = options
             .projection
-            .paths
-            .as_ref()
-            .and_then(|paths| paths.projection(options.stored, &inferred, &file.visibility));
+            .slots_or_all(options.stored.fields().len());
+        let plan = build_virtual_vortex_plan(&slots, options.stored, &inferred, &file.visibility)?;
+        let projection = Some(plan.pack_expr);
         let dtype = projection
             .as_ref()
             .map(|p| p.return_dtype(opened.dtype()))
             .transpose()
             .map_err(from_vortex)?;
-        let inferred = match &dtype {
+        let projected_inferred = match &dtype {
             Some(dtype) => self
                 .session
                 .arrow()
@@ -309,13 +405,12 @@ impl BaseScan {
                 .map_err(from_vortex)?,
             None => inferred,
         };
-        let stored = crate::storage::shredding::file_schema(options.stored, &inferred);
+        let stored = build_virtual_arrow_schema(
+            options.stored,
+            &projected_inferred,
+            &plan.appended_arrow_overrides,
+        );
         let output = options.output;
-        let path_filter = options
-            .pushdown
-            .1
-            .as_ref()
-            .and_then(|p| super::path_filter::for_file(p, &file.visibility));
         #[cfg(test)]
         super::path_probe::record(
             file.visibility.schema.identity(),
@@ -333,7 +428,7 @@ impl BaseScan {
         });
         let adapter = VortexDataSource::builder(source, self.session.clone())
             .with_arrow_schema(stored)
-            .with_some_projection(options.projection.for_file(file.visibility.file()))
+            .with_some_projection(Some(plan.vortex_projection))
             .build()
             .await
             .map_err(from_vortex)?;
@@ -361,9 +456,11 @@ impl BaseScan {
             })?;
         let batches = adapter.open(0, context).map_err(from_datafusion)?;
         let schema = output.clone();
+        let output_builds = plan.output_builds;
+        #[cfg(test)]
+        let history = file.visibility.schema.identity().clone();
         let batches = batches.map(move |batch| {
             let _charge = &charge;
-            // Classify file errors before the PK or scan stream reaches SQL evaluation.
             let batch = batch.map_err(|error| to_datafusion(from_datafusion(error)))?;
             if schema.fields().is_empty() {
                 return RecordBatch::try_new_with_options(
@@ -373,7 +470,14 @@ impl BaseScan {
                 )
                 .map_err(Into::into);
             }
-            conform::conform(batch.columns().to_vec(), &schema).map_err(to_datafusion)
+            materialize_virtual_batch(
+                &batch,
+                &output_builds,
+                &schema,
+                #[cfg(test)]
+                &history,
+            )
+            .map_err(to_datafusion)
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             output.clone(),
@@ -515,4 +619,228 @@ impl DataSource for VisibleFileSource {
     {
         Box::pin(async { Ok(StatsSet::default()) })
     }
+}
+
+enum OutputBuild {
+    Direct(usize),
+    Partial {
+        meta_pos: usize,
+        leaf_pos: usize,
+        spec: VirtualDynamicColumn,
+    },
+    Unshredded {
+        raw_pos: usize,
+        source_field: Arc<Field>,
+        spec: VirtualDynamicColumn,
+    },
+}
+
+struct VirtualVortexPlan {
+    pack_expr: Expression,
+    vortex_projection: Vec<usize>,
+    appended_arrow_overrides: Vec<(usize, Arc<Field>)>,
+    output_builds: Vec<OutputBuild>,
+}
+
+fn select_vortex_column(vortex_projection: &mut Vec<usize>, index: usize) -> usize {
+    if let Some(pos) = vortex_projection.iter().position(|&item| item == index) {
+        return pos;
+    }
+    let pos = vortex_projection.len();
+    vortex_projection.push(index);
+    pos
+}
+
+fn build_virtual_vortex_plan(
+    slots: &[ProjectionSlot],
+    stored: &SchemaRef,
+    inferred: &Schema,
+    visibility: &FileVisibility,
+) -> Result<VirtualVortexPlan, EngineError> {
+    let mut pack_fields: Vec<(String, Expression)> = inferred
+        .fields()
+        .iter()
+        .map(|field| (field.name().clone(), col(field.name().as_str())))
+        .collect();
+    let mut vortex_projection = Vec::new();
+    let mut appended_arrow_overrides = Vec::new();
+    let mut output_builds = Vec::with_capacity(slots.len());
+    let mut metadata_positions: Vec<(usize, usize)> = Vec::new();
+
+    for (slot_index, slot) in slots.iter().enumerate() {
+        match slot {
+            ProjectionSlot::Real(real_index) => {
+                let pos = select_vortex_column(&mut vortex_projection, *real_index);
+                output_builds.push(OutputBuild::Direct(pos));
+            }
+            ProjectionSlot::Virtual(spec) => {
+                let dyn_stored = stored
+                    .fields()
+                    .get(spec.source_index)
+                    .ok_or_else(|| failure::corrupt("virtual Dynamic source outside file"))?;
+                let dyn_inferred = inferred
+                    .field_with_name(dyn_stored.name())
+                    .map_err(failure::corrupt)?;
+                match dynamic_extract::classify_for_file(spec, dyn_inferred, visibility) {
+                    ColumnExtraction::CompleteShredded => {
+                        let v_idx = pack_fields.len();
+                        pack_fields.push((
+                            spec.name.clone(),
+                            dynamic_extract::vortex_typed_expr(
+                                dyn_stored.name(),
+                                &spec.field_names,
+                            ),
+                        ));
+                        appended_arrow_overrides.push((v_idx, Arc::new(spec.field())));
+                        let pos = select_vortex_column(&mut vortex_projection, v_idx);
+                        output_builds.push(OutputBuild::Direct(pos));
+                    }
+                    ColumnExtraction::PartialShredded => {
+                        let meta_pos = if let Some(&(_, pos)) = metadata_positions
+                            .iter()
+                            .find(|&&(src, _)| src == spec.source_index)
+                        {
+                            pos
+                        } else {
+                            let meta_idx = pack_fields.len();
+                            pack_fields.push((
+                                format!("__kivo_dyn_meta_{}", spec.source_index),
+                                get_item("metadata", col(dyn_stored.name().as_str())),
+                            ));
+                            let pos = select_vortex_column(&mut vortex_projection, meta_idx);
+                            metadata_positions.push((spec.source_index, pos));
+                            pos
+                        };
+                        let leaf_idx = pack_fields.len();
+                        pack_fields.push((
+                            format!("__kivo_dyn_leaf_{slot_index}"),
+                            dynamic_extract::vortex_leaf_expr(dyn_stored.name(), &spec.field_names),
+                        ));
+                        let leaf_pos = select_vortex_column(&mut vortex_projection, leaf_idx);
+                        output_builds.push(OutputBuild::Partial {
+                            meta_pos,
+                            leaf_pos,
+                            spec: spec.clone(),
+                        });
+                    }
+                    ColumnExtraction::Unshredded => {
+                        let raw_pos =
+                            select_vortex_column(&mut vortex_projection, spec.source_index);
+                        output_builds.push(OutputBuild::Unshredded {
+                            raw_pos,
+                            source_field: dyn_stored.clone(),
+                            spec: spec.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let pack_expr = pack(
+        pack_fields
+            .iter()
+            .map(|(name, expr)| (name.as_str(), expr.clone())),
+        Nullability::NonNullable,
+    );
+    Ok(VirtualVortexPlan {
+        pack_expr,
+        vortex_projection,
+        appended_arrow_overrides,
+        output_builds,
+    })
+}
+
+fn build_virtual_arrow_schema(
+    stored: &SchemaRef,
+    projected_inferred: &Schema,
+    overrides: &[(usize, Arc<Field>)],
+) -> SchemaRef {
+    let base_schema = crate::storage::shredding::file_schema(stored, projected_inferred);
+    let mut fields: Vec<Arc<Field>> = base_schema.fields().to_vec();
+    for index in fields.len()..projected_inferred.fields().len() {
+        let field = overrides
+            .iter()
+            .find_map(|(target_idx, override_field)| {
+                (*target_idx == index).then(|| override_field.clone())
+            })
+            .unwrap_or_else(|| projected_inferred.fields()[index].clone());
+        fields.push(field);
+    }
+    Arc::new(Schema::new_with_metadata(fields, stored.metadata().clone()))
+}
+
+fn materialize_virtual_batch(
+    batch: &RecordBatch,
+    output_builds: &[OutputBuild],
+    schema: &SchemaRef,
+    #[cfg(test)] history: &crate::common::identity::LogIdentity,
+) -> Result<RecordBatch, EngineError> {
+    let mut decoded_roots: Vec<(usize, ArrayRef)> = Vec::new();
+    let mut columns = Vec::with_capacity(output_builds.len());
+    for build in output_builds {
+        match build {
+            OutputBuild::Direct(pos) => {
+                let column = batch
+                    .columns()
+                    .get(*pos)
+                    .ok_or_else(|| failure::corrupt("virtual Vortex column out of bounds"))?;
+                #[cfg(test)]
+                if let Some(field) = schema.fields().get(columns.len())
+                    && crate::storage::shredding::is_shredded(field, column.data_type())
+                {
+                    super::path_probe::record_unshred(history);
+                }
+                columns.push(column.clone());
+            }
+            OutputBuild::Partial {
+                meta_pos,
+                leaf_pos,
+                spec,
+            } => {
+                let metadata = batch
+                    .columns()
+                    .get(*meta_pos)
+                    .ok_or_else(|| failure::corrupt("virtual metadata column out of bounds"))?;
+                let leaf = batch
+                    .columns()
+                    .get(*leaf_pos)
+                    .ok_or_else(|| failure::corrupt("virtual leaf column out of bounds"))?;
+                let (extracted, used_unshred) =
+                    dynamic_extract::extract_from_partial_shredded(metadata, leaf, spec)?;
+                #[cfg(test)]
+                if used_unshred {
+                    super::path_probe::record_unshred(history);
+                }
+                let _ = used_unshred;
+                columns.push(extracted);
+            }
+            OutputBuild::Unshredded {
+                raw_pos,
+                source_field,
+                spec,
+            } => {
+                let decoded = if let Some((_, cached)) =
+                    decoded_roots.iter().find(|(pos, _)| pos == raw_pos)
+                {
+                    cached.clone()
+                } else {
+                    let raw = batch
+                        .columns()
+                        .get(*raw_pos)
+                        .ok_or_else(|| failure::corrupt("virtual raw column out of bounds"))?;
+                    #[cfg(test)]
+                    if crate::storage::shredding::is_shredded(source_field, raw.data_type()) {
+                        super::path_probe::record_unshred(history);
+                    }
+                    let unshredded = crate::storage::shredding::decode(raw.clone(), source_field)
+                        .map_err(failure::corrupt)?;
+                    decoded_roots.push((*raw_pos, unshredded.clone()));
+                    unshredded
+                };
+                columns.push(dynamic_extract::extract_from_unshredded(&decoded, spec)?);
+            }
+        }
+    }
+    conform::conform(columns, schema)
 }

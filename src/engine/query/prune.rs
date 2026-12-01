@@ -392,6 +392,7 @@ pub(super) fn rewrite(
     predicate: Arc<dyn PhysicalExpr>,
     table: &TableDef,
     schema: &SchemaRef,
+    dynamic_plan: Option<&crate::query::dynamic_extract::DynamicPlan>,
 ) -> Result<(Arc<dyn PhysicalExpr>, PruningColumns), EngineError> {
     let mut fields = schema.fields().to_vec();
     let mut paths: HashMap<String, (FieldPath, DataType)> = table
@@ -408,6 +409,15 @@ pub(super) fn rewrite(
         })
         .collect();
     let mut dynamic = HashMap::new();
+    if let Some(plan) = dynamic_plan {
+        for column in plan.columns() {
+            if let Some(path) =
+                crate::query::dynamic_extract::stats_path_for_column(plan, &column.name, table)
+            {
+                dynamic.insert(column.name.clone(), path);
+            }
+        }
+    }
     let mut strict = Vec::new();
     let rewritten = predicate
         .transform_up(|expression| {

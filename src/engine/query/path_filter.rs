@@ -10,16 +10,53 @@ use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use parquet_variant::VariantPathElement;
 use vortex::array::expr::{self, Expression};
 
+use super::dynamic_extract::{self, DynamicPlan};
 use super::path_statistics::Path;
 use super::snapshot::FileVisibility;
 
 pub(super) fn for_file(
     filter: &Arc<dyn PhysicalExpr>,
     visibility: &FileVisibility,
+    dynamic_plan: Option<&DynamicPlan>,
+) -> Option<Expression> {
+    let allow_partial_and = !contains_strict_variant_get(filter);
+    translate(filter, visibility, dynamic_plan, allow_partial_and)
+}
+
+fn contains_strict_variant_get(filter: &Arc<dyn PhysicalExpr>) -> bool {
+    let mut found = false;
+    let _ = datafusion::common::tree_node::TreeNode::apply(filter, |expr| {
+        if let Some(function) = expr.downcast_ref::<ScalarFunctionExpr>()
+            && function.name() == "variant_get"
+            && function.args().len() == 3
+        {
+            found = true;
+            return Ok(datafusion::common::tree_node::TreeNodeRecursion::Stop);
+        }
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    });
+    found
+}
+
+fn translate(
+    filter: &Arc<dyn PhysicalExpr>,
+    visibility: &FileVisibility,
+    dynamic_plan: Option<&DynamicPlan>,
+    allow_partial_and: bool,
 ) -> Option<Expression> {
     if let Some(binary) = filter.downcast_ref::<BinaryExpr>() {
-        let left = for_file(binary.left(), visibility)?;
-        let right = for_file(binary.right(), visibility)?;
+        if *binary.op() == Operator::And && allow_partial_and {
+            let left = translate(binary.left(), visibility, dynamic_plan, true);
+            let right = translate(binary.right(), visibility, dynamic_plan, true);
+            return match (left, right) {
+                (Some(left), Some(right)) => Some(expr::and(left, right)),
+                (Some(left), None) => Some(left),
+                (None, Some(right)) => Some(right),
+                (None, None) => None,
+            };
+        }
+        let left = translate(binary.left(), visibility, dynamic_plan, false)?;
+        let right = translate(binary.right(), visibility, dynamic_plan, false)?;
         let op = match binary.op() {
             Operator::Eq => expr::eq,
             Operator::NotEq => expr::not_eq,
@@ -34,10 +71,20 @@ pub(super) fn for_file(
         return Some(op(left, right));
     }
     if let Some(null) = filter.downcast_ref::<IsNullExpr>() {
-        return Some(expr::is_null(for_file(null.arg(), visibility)?));
+        return Some(expr::is_null(translate(
+            null.arg(),
+            visibility,
+            dynamic_plan,
+            false,
+        )?));
     }
     if let Some(null) = filter.downcast_ref::<IsNotNullExpr>() {
-        return Some(expr::is_not_null(for_file(null.arg(), visibility)?));
+        return Some(expr::is_not_null(translate(
+            null.arg(),
+            visibility,
+            dynamic_plan,
+            false,
+        )?));
     }
     if let Some(literal) = filter.downcast_ref::<Literal>() {
         return Some(match literal.value() {
@@ -48,6 +95,24 @@ pub(super) fn for_file(
             ScalarValue::Utf8(Some(v)) | ScalarValue::Utf8View(Some(v)) => expr::lit(v.as_str()),
             _ => return None,
         });
+    }
+    if let Some(column) = filter.downcast_ref::<Column>()
+        && let Some(plan) = dynamic_plan
+        && let Some(spec) = plan.find_by_name(column.name())
+    {
+        let path = spec.stats_path()?;
+        if !path.supports_vortex_pushdown() {
+            return None;
+        }
+        let directory = visibility.directories.as_ref()?.files.as_ref()?;
+        if !path.complete(directory, visibility.file().data().file_id()) {
+            return None;
+        }
+        let field = visibility.schema.fields().get(spec.source_index)?;
+        return Some(dynamic_extract::vortex_typed_expr(
+            &format!("f_{}", field.id),
+            &spec.field_names,
+        ));
     }
     let function = filter.downcast_ref::<ScalarFunctionExpr>()?;
     if !matches!(function.name(), "variant_get" | "try_variant_get") {

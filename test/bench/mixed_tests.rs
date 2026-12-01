@@ -937,3 +937,35 @@ fn row_steps_flag_generates_scale_plans_and_validates_strictly() {
         "default weights must generate all four write mutation types"
     );
 }
+
+#[test]
+fn warmup_seconds_flag_parses_defaults_and_validates() {
+    let defaults = Settings::default();
+    assert_eq!(defaults.warmup_seconds, 0);
+
+    let parsed = Settings::load_from(lexopt::Parser::from_args([
+        "--warmup-seconds",
+        "30",
+        "--duration",
+        "20s",
+        "--steps",
+        "1",
+    ]))
+    .unwrap()
+    .unwrap();
+    assert_eq!(parsed.warmup_seconds, 30);
+    let plans = schedule::round_plans(&parsed);
+    assert_eq!(plans.len(), 2);
+    assert_eq!(plans[0].duration.as_secs(), 10);
+    assert_eq!(plans[1].duration.as_secs(), 10);
+
+    let disabled = Settings::load_from(lexopt::Parser::from_args(["--warmup-seconds", "0"]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(disabled.warmup_seconds, 0);
+
+    assert!(
+        Settings::load_from(lexopt::Parser::from_args(["--warmup-seconds", "86401"])).is_err(),
+        "warmup exceeding 24h must fail validation"
+    );
+}

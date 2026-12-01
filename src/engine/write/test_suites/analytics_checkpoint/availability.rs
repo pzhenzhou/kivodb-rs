@@ -574,6 +574,9 @@ async fn checkpoint_spans_file_segments_and_keeps_one_revision_atomic() {
         if batch_rows == total_rows {
             config.checkpoint.rows_per_file = 2;
             // One revision crosses several file segments with the default max_rows.
+        } else {
+            // Keep the 8 MiB multi-batch payload spanning > max_files (4) byte-split segments.
+            config.checkpoint.memory_bytes = 4 << 20;
         }
         let store = Arc::new(Memory::default());
         let db = Database::initialize(store.clone(), config.clone(), "db".into())

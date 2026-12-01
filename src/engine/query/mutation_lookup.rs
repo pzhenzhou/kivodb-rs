@@ -85,8 +85,8 @@ impl QueryService {
                             threads: std::num::NonZeroUsize::MIN,
                         },
                     );
-                    let projection =
-                        FileProjection::new(Some((0..context.schema.fields().len()).collect()));
+                    let all_columns: Vec<usize> = (0..context.schema.fields().len()).collect();
+                    let projection = FileProjection::from_indices(Some(&all_columns), None);
                     let mut rows = RowFetch {
                         context: &context,
                         projection: &projection,

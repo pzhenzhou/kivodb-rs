@@ -62,6 +62,7 @@ pub struct Settings {
     pub write_concurrency: usize,
     pub queue_slots: usize,
     pub queue_bytes: usize,
+    pub warmup_seconds: u64,
     pub round_seconds: u64,
     #[serde(default, with = "humantime_serde")]
     pub duration: Option<Duration>,
@@ -110,6 +111,7 @@ impl Default for Settings {
             write_concurrency: 2,
             queue_slots: 64,
             queue_bytes: 64 * 1024 * 1024,
+            warmup_seconds: 0,
             round_seconds: 2,
             duration: None,
             steps: vec![1.0],
@@ -177,7 +179,7 @@ impl Settings {
                 lexopt::Arg::Long("bench") => {}
                 lexopt::Arg::Long("help") | lexopt::Arg::Short('h') => {
                     println!(
-                        "kivodb-bench [--config FILE] [--schema SQL] [--workload TOML] [--run-kind smoke|performance]\n  --read-qps N --write-batches-per-sec N | --target-ops N --read-write-ratio R:W\n  --duration 20m|1h | --round-seconds N\n  --preload-rows N | --row-steps 1000000,2000000,3000000\n  --insert-weight 85 --update-weight 10 --correct-weight 3 --delete-weight 2\n  --queries id1,id2 --hot-window-percent 70 --pk-lookup-batch 16\n  --batch-rows N --preload-batch-rows N --rows-per-event-hour N --queue-bytes N\n  --read-concurrency N --write-concurrency N --steps 0.5,1,2\n  --policies real_time,indexed,wait_indexed --output DIR --engine-config FILE"
+                        "kivodb-bench [--config FILE] [--schema SQL] [--workload TOML] [--run-kind smoke|performance]\n  --read-qps N --write-batches-per-sec N | --target-ops N --read-write-ratio R:W\n  --warmup-seconds N --duration 20m|1h | --round-seconds N\n  --preload-rows N | --row-steps 1000000,2000000,3000000\n  --insert-weight 85 --update-weight 10 --correct-weight 3 --delete-weight 2\n  --queries id1,id2 --hot-window-percent 70 --pk-lookup-batch 16\n  --batch-rows N --preload-batch-rows N --rows-per-event-hour N --queue-bytes N\n  --read-concurrency N --write-concurrency N --steps 0.5,1,2\n  --policies real_time,indexed,wait_indexed --output DIR --engine-config FILE"
                     );
                     return Ok(None);
                 }
@@ -306,8 +308,9 @@ impl Settings {
         ]
         .iter()
         .any(|seconds| !(1..=86400).contains(seconds))
+            || self.warmup_seconds > 86400
         {
-            return Err("invalid round or deadline duration".into());
+            return Err("invalid round, warmup or deadline duration".into());
         }
         if let Some(total) = self.duration {
             if total.is_zero() || total.subsec_nanos() != 0 {

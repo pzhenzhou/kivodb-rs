@@ -18,6 +18,10 @@ pub(super) struct Path {
 }
 
 impl Path {
+    pub(super) fn from_parts(key: Vec<u8>, kind: u8, target: DataType) -> Self {
+        Self { key, kind, target }
+    }
+
     pub(super) fn bind(function: &ScalarFunctionExpr, table: &TableDef) -> Option<Self> {
         let [root, path, target] = function.args() else {
             return None;

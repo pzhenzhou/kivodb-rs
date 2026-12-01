@@ -1,0 +1,347 @@
+//! Structural and differential verification for zero-serialization `DYNAMIC` extraction.
+use std::sync::Arc;
+
+use arrow_array::RecordBatch;
+use datafusion::common::ScalarValue;
+use serde_json::{Value, json};
+
+use super::{cells, checkpoint, encoded_json, put, run};
+use crate::api::QueryableTracker;
+use crate::domain::error::EngineError;
+use crate::write::analytics_checkpoint_tests::database::Database;
+use crate::write::maintenance_tests;
+use crate::write::publication_tests::Memory;
+
+fn rows_matrix(batches: &[RecordBatch]) -> Vec<Vec<ScalarValue>> {
+    let mut rows = Vec::new();
+    for batch in batches {
+        for row in 0..batch.num_rows() {
+            let values = (0..batch.num_columns())
+                .map(|col| ScalarValue::try_from_array(batch.column(col), row).unwrap())
+                .collect();
+            rows.push(values);
+        }
+    }
+    rows
+}
+
+fn column_names(batches: &[RecordBatch]) -> Vec<String> {
+    batches
+        .first()
+        .map(|batch| {
+            batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn complete_shredded_try_variant_get_skips_unshredding_and_preserves_pushdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let objects = Arc::new(Memory::default());
+    let mut config = crate::write::publication_tests::configured(&dir);
+    config.compaction.enabled = false;
+    config.checkpoint.interval = std::time::Duration::ZERO;
+    config.checkpoint.rows_per_file = 4_096;
+    config.checkpoint.max_rows = 32_768;
+    config.checkpoint.memory_bytes = 64 << 20;
+    config.write.maintenance_bytes += 64 << 20;
+    config.analytics_write.shred_max_fields = 8;
+    config.query.cache.disk_bytes = 0;
+
+    let db = Database::initialize(objects.clone(), config, "zero_ser".into())
+        .await
+        .unwrap();
+    let table = maintenance_tests::create(&db, "telemetry").await;
+
+    for start in (0..2_048i64).step_by(256) {
+        let ids: Vec<i64> = (start..start + 256).collect();
+        let values: Vec<Option<Value>> = ids
+            .iter()
+            .map(|id| {
+                let os_ver = if id % 2 == 0 { "iOS 17" } else { "Android 14" };
+                let ab_group = if id % 4 == 0 { "treatment" } else { "control" };
+                let payload =
+                    format!("{:016x}", (*id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)).repeat(16);
+                Some(json!({
+                    "os_ver": os_ver,
+                    "ab_group": ab_group,
+                    "battery": id % 100,
+                    "lat_ms": ((50 + (*id % 1950)) as f64) / 10.0,
+                    "payload": payload,
+                }))
+            })
+            .collect();
+        let rev = put(&table, ids, encoded_json(&values)).await;
+        table.await_queryable(rev).await.unwrap();
+    }
+    checkpoint(&table).await;
+
+    let trace = crate::query::path_probe::Trace::new(table.identity());
+    let queries = [
+        "SELECT try_variant_get(value, '$.os_ver', 'VARCHAR') FROM telemetry LIMIT 1",
+        "SELECT try_variant_get(value, '$.ab_group', 'VARCHAR') FROM telemetry LIMIT 1",
+        "SELECT try_variant_get(value, '$.battery', 'BIGINT') FROM telemetry LIMIT 1",
+        "SELECT try_variant_get(value, '$.lat_ms', 'DOUBLE') FROM telemetry LIMIT 1",
+        "SELECT try_variant_get(value, '$.os_ver', 'VARCHAR') AS os_ver, \
+                try_variant_get(value, '$.ab_group', 'VARCHAR') AS ab_group, \
+                COUNT(*) AS cnt, \
+                AVG(try_variant_get(value, '$.battery', 'BIGINT')) AS avg_bat, \
+                MAX(try_variant_get(value, '$.lat_ms', 'DOUBLE')) AS max_lat \
+         FROM telemetry \
+         GROUP BY 1, 2 \
+         ORDER BY 1, 2",
+        "SELECT id, try_variant_get(value, '$.os_ver', 'VARCHAR'), try_variant_get(value, '$.battery', 'BIGINT') \
+         FROM telemetry \
+         WHERE id >= 1000 AND try_variant_get(value, '$.ab_group', 'VARCHAR') = 'treatment' \
+         ORDER BY id",
+        "SELECT id, try_variant_get(value, '$.os_ver', 'VARCHAR'), try_variant_get(value, '$.lat_ms', 'DOUBLE') \
+         FROM telemetry \
+         WHERE id IN (10, 500, 1500) \
+         ORDER BY id",
+        "SELECT id, try_variant_get(value, '$.lat_ms', 'DOUBLE') AS lat \
+         FROM telemetry \
+         ORDER BY lat DESC, id DESC \
+         LIMIT 5",
+    ];
+
+    for sql in queries {
+        trace.reference(true);
+        let expected = run(&table, sql).await.unwrap();
+        let ref_unshred = trace.unshred_calls();
+        trace.scans();
+        assert!(
+            ref_unshred > 0,
+            "reference path must exercise unshred_variant for {sql}"
+        );
+
+        trace.reference(false);
+        let actual = run(&table, sql).await.unwrap();
+        let zero_ser_unshred = trace.unshred_calls();
+        let scans = trace.scans();
+
+        assert_eq!(
+            zero_ser_unshred, 0,
+            "complete-shredded query must not call unshred_variant: {sql}\nscans={scans:?}"
+        );
+        assert_eq!(column_names(&actual), column_names(&expected), "{sql}");
+        assert_eq!(rows_matrix(&actual), rows_matrix(&expected), "{sql}");
+        if sql.contains("ab_group") && sql.contains("WHERE") {
+            assert!(
+                scans.iter().any(|scan| scan.2),
+                "mixed static + dynamic predicate must keep Vortex path_filter pushdown: {scans:?}"
+            );
+        }
+    }
+
+    // Verify human-readable virtual column naming appears in EXPLAIN.
+    trace.reference(false);
+    let explain = run(
+        &table,
+        "EXPLAIN SELECT try_variant_get(value, '$.os_ver', 'VARCHAR') FROM telemetry",
+    )
+    .await
+    .unwrap();
+    let explain_text = cells(&explain, 1)
+        .into_iter()
+        .map(|value| value.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        explain_text.contains("__kivo_dyn_0_os_ver"),
+        "expected readable virtual column name in EXPLAIN:\n{explain_text}"
+    );
+
+    // Verify column pruning skips the large unprojected `payload` shredded column.
+    let mut read_bytes = Vec::new();
+    for reference in [true, false] {
+        trace.reference(reference);
+        crate::query::cache_tests::clear(&table.inner.service.queries).await;
+        objects.ranges.lock().unwrap().requests.clear();
+        let batches = run(
+            &table,
+            "SELECT id, try_variant_get(value, '$.battery', 'BIGINT') FROM telemetry ORDER BY id",
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows_matrix(&batches).len(), 2_048);
+        let bytes: u64 = objects
+            .ranges
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .map(|r| r.range.end - r.range.start)
+            .sum();
+        read_bytes.push(bytes);
+    }
+    assert!(
+        read_bytes[1] * 4 < read_bytes[0],
+        "virtual projection should skip large unused payload column: ref={} opt={}",
+        read_bytes[0],
+        read_bytes[1]
+    );
+
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn virtual_dynamic_differential_matrix_preserves_all_semantics() {
+    let dir = tempfile::tempdir().unwrap();
+    let objects = Arc::new(Memory::default());
+    let mut config = crate::write::publication_tests::configured(&dir);
+    config.compaction.enabled = false;
+    config.checkpoint.interval = std::time::Duration::ZERO;
+    config.analytics_write.shred_max_fields = 4;
+    let db = Database::initialize(objects, config, "dyn_diff".into())
+        .await
+        .unwrap();
+    let table = maintenance_tests::create(&db, "events").await;
+
+    // File 1: complete shredded (`score: i64`, `os_ver: str`, `nested.a: i64`).
+    let rev = put(
+        &table,
+        vec![1, 2, 3, 4],
+        encoded_json(&[
+            Some(json!({"score": 10, "os_ver": "iOS", "nested": {"a": 100}})),
+            Some(json!({"score": 20, "os_ver": "Android", "nested": {"a": 200}})),
+            Some(json!({"score": 30, "os_ver": "iOS", "nested": {"a": 300}})),
+            Some(json!({"score": 40, "os_ver": "Linux", "nested": {"a": 400}})),
+        ]),
+    )
+    .await;
+    table.await_queryable(rev).await.unwrap();
+    checkpoint(&table).await;
+
+    // File 2: partial shredded (`score` mixes i64, string, null, missing; SQL NULL root).
+    let rev = put(
+        &table,
+        vec![5, 6, 7, 8, 9],
+        encoded_json(&[
+            Some(json!({"score": 50, "os_ver": "iOS", "nested": {"a": 500}})),
+            Some(json!({"score": "bad", "os_ver": "Android", "nested": {"a": "oops"}})),
+            Some(json!({"score": null, "nested": {}})),
+            Some(json!({"other": 1})),
+            None,
+        ]),
+    )
+    .await;
+    table.await_queryable(rev).await.unwrap();
+    checkpoint(&table).await;
+
+    // File 3: unshredded sparse field (`rare_tag`).
+    let rev = put(
+        &table,
+        vec![10, 11, 12],
+        encoded_json(&[
+            Some(json!({"score": 60, "rare_tag": "gold", "nested": {"a": 600}})),
+            Some(json!({"score": 70, "nested": {"a": 700}})),
+            Some(json!({"score": 80, "nested": {"a": 800}})),
+        ]),
+    )
+    .await;
+    table.await_queryable(rev).await.unwrap();
+    checkpoint(&table).await;
+
+    // Live Tail rows (unshredded in-memory Variant).
+    let rev = put(
+        &table,
+        vec![13, 14],
+        encoded_json(&[
+            Some(json!({"score": 90, "os_ver": "iOS", "rare_tag": "tail", "nested": {"a": 900}})),
+            Some(json!({"score": "tail_str", "os_ver": "Web"})),
+        ]),
+    )
+    .await;
+    table.await_queryable(rev).await.unwrap();
+
+    let trace = crate::query::path_probe::Trace::new(table.identity());
+
+    // SELECT * must never leak internal `__kivo_dyn_*` columns.
+    trace.reference(false);
+    let star = run(
+        &table,
+        "SELECT * FROM events WHERE try_variant_get(value, '$.os_ver', 'VARCHAR') = 'iOS' ORDER BY id",
+    )
+    .await
+    .unwrap();
+    assert_eq!(column_names(&star), vec!["id", "value"]);
+    assert_eq!(
+        cells(&star, 0),
+        vec![
+            ScalarValue::Int64(Some(1)),
+            ScalarValue::Int64(Some(3)),
+            ScalarValue::Int64(Some(5)),
+            ScalarValue::Int64(Some(13)),
+        ]
+    );
+
+    let matrix = [
+        // Same path extracted with two different types in one query.
+        "SELECT id, try_variant_get(value, '$.score', 'BIGINT'), try_variant_get(value, '$.score', 'VARCHAR') \
+         FROM events ORDER BY id",
+        // Nested path + sparse unshredded path across complete, partial, unshredded, and Tail.
+        "SELECT id, try_variant_get(value, '$.nested.a', 'BIGINT'), try_variant_get(value, '$.rare_tag', 'VARCHAR') \
+         FROM events ORDER BY id",
+        // CASE WHEN and OR over virtual columns.
+        "SELECT id, CASE WHEN try_variant_get(value, '$.score', 'BIGINT') >= 50 \
+                         OR try_variant_get(value, '$.os_ver', 'VARCHAR') = 'iOS' \
+                         THEN 'hit' ELSE 'miss' END AS flag \
+         FROM events ORDER BY id",
+        // CTE + aggregate + ordering.
+        "WITH cte AS ( \
+            SELECT id, try_variant_get(value, '$.os_ver', 'VARCHAR') AS os, \
+                   try_variant_get(value, '$.score', 'BIGINT') AS score \
+            FROM events \
+         ) \
+         SELECT os, COUNT(*) AS cnt, SUM(score) AS total \
+         FROM cte GROUP BY os ORDER BY os",
+        // Self-join on both aliased tables.
+        "SELECT a.id, try_variant_get(a.value, '$.score', 'BIGINT') AS sa, \
+                      try_variant_get(b.value, '$.os_ver', 'VARCHAR') AS ob \
+         FROM events a JOIN events b ON a.id = b.id \
+         WHERE try_variant_get(a.value, '$.score', 'BIGINT') IS NOT NULL \
+         ORDER BY a.id",
+        // Left join checking NULL propagation on unmatched right rows.
+        "SELECT a.id, try_variant_get(b.value, '$.score', 'BIGINT') AS sb \
+         FROM events a LEFT JOIN events b ON a.id = b.id + 10 \
+         ORDER BY a.id",
+        // Derived table shadowing the `value` column name with a nested Variant.
+        "SELECT id, try_variant_get(value, '$.a', 'BIGINT') \
+         FROM (SELECT id, variant_get(value, '$.nested') AS value FROM events) sub \
+         ORDER BY id",
+        // Three-valued-logic IS NULL over a compound predicate.
+        "SELECT id FROM events \
+         WHERE (id > 0 AND try_variant_get(value, '$.score', 'BIGINT') = 10) IS NULL \
+         ORDER BY id",
+    ];
+
+    for sql in matrix {
+        trace.reference(true);
+        let expected = run(&table, sql).await.unwrap();
+        trace.reference(false);
+        let actual = run(&table, sql).await.unwrap();
+        assert_eq!(column_names(&actual), column_names(&expected), "{sql}");
+        assert_eq!(rows_matrix(&actual), rows_matrix(&expected), "{sql}");
+    }
+
+    // Strict `variant_get` error semantics must remain intact even alongside `try_variant_get`.
+    let strict_sql = "SELECT id, try_variant_get(value, '$.os_ver', 'VARCHAR'), \
+                             variant_get(value, '$.score', 'BIGINT') \
+                      FROM events ORDER BY id";
+    trace.reference(true);
+    let expected_err = run(&table, strict_sql).await.unwrap_err();
+    trace.reference(false);
+    let actual_err = run(&table, strict_sql).await.unwrap_err();
+    assert!(
+        matches!(expected_err, EngineError::InvalidInput { .. })
+            && matches!(actual_err, EngineError::InvalidInput { .. }),
+        "strict variant_get must still fail: ref={expected_err:?} opt={actual_err:?}"
+    );
+
+    db.close().await.unwrap();
+}

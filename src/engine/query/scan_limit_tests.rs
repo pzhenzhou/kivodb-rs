@@ -135,6 +135,7 @@ async fn t7_pushdown_reads_fewer_payload_segments() {
                 Some(&predicate),
                 context.snapshot.view().schema(),
                 &context.schema,
+                None,
             )
         } else {
             Pushdown::default()
@@ -163,7 +164,7 @@ async fn t7_pushdown_reads_fewer_payload_segments() {
         let plan = Arc::new(ScanExec::new(
             context.clone(),
             tasks,
-            FileProjection::new(Some((0..context.schema.fields().len()).collect())),
+            FileProjection::from_indices(Some(&(0..context.schema.fields().len()).collect()), None),
             context.schema.clone(),
             pushdown,
             None,

@@ -3,15 +3,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow_array::UInt64Array;
-use arrow_schema::{DataType, SchemaRef};
+use arrow_schema::{DataType, Schema, SchemaRef};
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{Expr, Operator};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
+use vortex::array::expr::Expression;
 
 pub(super) use self::prune::BloomReader;
 use self::prune::ZonemapStatistics;
-use super::snapshot::QuerySnapshot;
+use super::dynamic_extract::{DynamicPlan, VirtualDynamicColumn};
+use super::snapshot::{FileVisibility, QuerySnapshot};
 use crate::common::schema::{FieldPath, LogicalType, TableDef};
 use crate::domain::error::EngineError;
 use crate::index::{EncodedKey, KeyCodec};
@@ -222,6 +224,7 @@ impl Candidates {
         predicate: Option<Arc<dyn PhysicalExpr>>,
         schema: &SchemaRef,
         blooms: &BloomReader,
+        dynamic_plan: Option<&DynamicPlan>,
     ) -> Result<Selected, EngineError> {
         let Some(zonemap) = snapshot
             .view()
@@ -247,7 +250,8 @@ impl Candidates {
         let Some(predicate) = predicate.filter(|_| !files.is_empty()) else {
             return selected(files, 0);
         };
-        let (predicate, columns) = prune::rewrite(predicate, snapshot.view().schema(), schema)?;
+        let (predicate, columns) =
+            prune::rewrite(predicate, snapshot.view().schema(), schema, dynamic_plan)?;
         let Some(pruning) = PruningPredicateBuilder::new()
             .with_file_schema(columns.schema.clone())
             .build(predicate)
@@ -299,20 +303,48 @@ impl Candidates {
     }
 }
 
-/// The columns that a base task reads from one file.
+/// One output column requested from a base file or live Tail scan.
+#[derive(Clone, Debug)]
+pub(super) enum ProjectionSlot {
+    Real(usize),
+    Virtual(VirtualDynamicColumn),
+}
+
+/// The columns that a base or Tail task reads.
 #[derive(Clone)]
 pub(super) struct FileProjection {
-    columns: Option<Vec<usize>>,
-    pub(super) paths: Option<Arc<super::path_projection::Paths>>,
+    slots: Option<Vec<ProjectionSlot>>,
+    paths: Option<Arc<super::path_projection::Paths>>,
 }
 
 impl FileProjection {
-    /// `columns` are table column indices; `None` reads every column.
-    pub(super) fn new(columns: Option<Vec<usize>>) -> Self {
-        Self {
-            columns,
-            paths: None,
-        }
+    /// Build a projection over real base columns and optional virtual Dynamic columns.
+    pub(super) fn from_indices(
+        columns: Option<&Vec<usize>>,
+        dynamic_plan: Option<&DynamicPlan>,
+    ) -> Self {
+        let slots = match (columns, dynamic_plan) {
+            (Some(indices), Some(plan)) => Some(
+                indices
+                    .iter()
+                    .map(|&index| match plan.column_at(index) {
+                        Some(virtual_col) => ProjectionSlot::Virtual(virtual_col.clone()),
+                        None => ProjectionSlot::Real(index),
+                    })
+                    .collect(),
+            ),
+            (Some(indices), None) => {
+                Some(indices.iter().copied().map(ProjectionSlot::Real).collect())
+            }
+            (None, Some(plan)) if !plan.is_empty() => Some(
+                (0..plan.base_column_count())
+                    .map(ProjectionSlot::Real)
+                    .chain(plan.columns().iter().cloned().map(ProjectionSlot::Virtual))
+                    .collect(),
+            ),
+            (None, _) => None,
+        };
+        Self { slots, paths: None }
     }
 
     pub(super) fn with_paths(mut self, paths: Option<&Arc<super::path_projection::Paths>>) -> Self {
@@ -320,19 +352,44 @@ impl FileProjection {
         self
     }
 
-    /// Tail payloads have declaration-order columns, with no internal columns.
-    pub(super) fn for_tail(&self, columns: usize) -> impl Iterator<Item = usize> + '_ {
-        let count = self.columns.as_ref().map_or(columns, Vec::len);
-        (0..count).map(|index| {
-            self.columns
-                .as_ref()
-                .map_or(index, |columns| columns[index])
+    pub(super) fn path_projection(
+        &self,
+        stored: &SchemaRef,
+        inferred: &Schema,
+        visibility: &FileVisibility,
+    ) -> Option<Expression> {
+        self.paths
+            .as_ref()
+            .and_then(|paths| paths.projection(stored, inferred, visibility))
+    }
+
+    pub(super) fn has_virtuals(&self) -> bool {
+        self.slots.as_ref().is_some_and(|slots| {
+            slots
+                .iter()
+                .any(|slot| matches!(slot, ProjectionSlot::Virtual(_)))
         })
     }
 
-    /// Top-level columns in the projected file schema.
+    /// Output slots in projected schema order, expanding `None` to all real base columns.
+    pub(super) fn slots_or_all(&self, base_columns: usize) -> Vec<ProjectionSlot> {
+        match &self.slots {
+            Some(slots) => slots.clone(),
+            None => (0..base_columns).map(ProjectionSlot::Real).collect(),
+        }
+    }
+
+    /// Top-level real columns in the projected file schema when no virtual columns are active.
     pub(super) fn for_file(&self, _file: &FileState) -> Option<Vec<usize>> {
-        self.columns.clone()
+        self.slots.as_ref().map(|slots| {
+            slots
+                .iter()
+                .filter_map(|slot| match slot {
+                    ProjectionSlot::Real(index) => Some(*index),
+                    ProjectionSlot::Virtual(_) => None,
+                })
+                .collect()
+        })
     }
 }
 

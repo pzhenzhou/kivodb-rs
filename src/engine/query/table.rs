@@ -8,10 +8,11 @@ use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::DFSchema;
 use datafusion::error::Result as DataFusionResult;
 use datafusion::logical_expr::utils::conjunction;
-use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
+use datafusion::logical_expr::{Expr, LogicalPlan, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 
 use super::access::{BloomReader, Candidates, FileProjection, PkKeys};
+use super::dynamic_extract::DynamicPlan;
 use super::error::to_datafusion;
 use super::pk::PkLookupExec;
 use super::scan::{ScanContext, ScanExec, ScanTask};
@@ -25,6 +26,7 @@ pub(super) struct KivoTable {
     schema: SchemaRef,
     context: OnceLock<Arc<ScanContext>>,
     paths: OnceLock<Arc<super::path_projection::Paths>>,
+    dynamic_plan: OnceLock<Arc<DynamicPlan>>,
 }
 
 impl KivoTable {
@@ -33,6 +35,24 @@ impl KivoTable {
             schema,
             paths: OnceLock::new(),
             context: OnceLock::new(),
+            dynamic_plan: OnceLock::new(),
+        }
+    }
+
+    pub(super) fn bind_dynamic_plan(&self, plan: LogicalPlan) -> DataFusionResult<LogicalPlan> {
+        let (plan, dynamic_plan) = super::dynamic_extract::rewrite_plan(plan, &self.schema)?;
+        if let Some(dynamic_plan) = dynamic_plan {
+            self.dynamic_plan
+                .set(dynamic_plan)
+                .expect("dynamic plan bound once");
+        }
+        Ok(plan)
+    }
+
+    fn effective_schema(&self) -> SchemaRef {
+        match self.dynamic_plan.get() {
+            Some(plan) => plan.augmented_schema(&self.schema),
+            None => self.schema.clone(),
         }
     }
 
@@ -69,6 +89,7 @@ impl KivoTable {
             schema: context.schema.clone(),
             paths: OnceLock::new(),
             context: OnceLock::from(context),
+            dynamic_plan: OnceLock::new(),
         }
     }
 
@@ -79,15 +100,15 @@ impl KivoTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        let effective = self.effective_schema();
         let Some(context) = self.context.get() else {
             // Use the same partition ceiling as the real scan. The budget plan
             // has no snapshot, file statistics, range source or executable input.
             use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
-            let partition: Arc<dyn PartitionStream> =
-                Arc::new(BudgetPartition(self.schema.clone()));
+            let partition: Arc<dyn PartitionStream> = Arc::new(BudgetPartition(effective.clone()));
             let partitions = vec![partition; state.config().target_partitions()];
             return Ok(Arc::new(StreamingTableExec::try_new(
-                self.schema.clone(),
+                effective,
                 partitions,
                 projection,
                 [],
@@ -95,26 +116,32 @@ impl KivoTable {
                 limit,
             )?));
         };
-        let schema = context.schema.clone();
         let projected = match projection {
-            Some(columns) => Arc::new(schema.project(columns)?),
-            None => schema.clone(),
+            Some(columns) => Arc::new(effective.project(columns)?),
+            None => effective.clone(),
         };
         let table = context.snapshot.view().schema();
         let paths = self.paths.get();
+        let dynamic_plan = self.dynamic_plan.get();
         #[cfg(test)]
         let paths = paths.filter(|_| !super::path_probe::reference(table.identity()));
-        if let Some(keys) = PkKeys::recognize(filters, table, &schema) {
+        let scan_indices: Vec<usize> = projection
+            .cloned()
+            .unwrap_or_else(|| (0..effective.fields().len()).collect());
+        let file_projection =
+            FileProjection::from_indices(Some(&scan_indices), dynamic_plan.map(Arc::as_ref))
+                .with_paths(paths);
+        if let Some(keys) = PkKeys::recognize(filters, table, &effective) {
             return Ok(Arc::new(PkLookupExec::new(
                 context.clone(),
                 keys,
                 projected,
-                FileProjection::new(projection.cloned()).with_paths(paths),
+                file_projection,
             )));
         }
         let predicate = conjunction(filters.iter().cloned())
             .map(|filter| {
-                let input = DFSchema::try_from(schema.as_ref().clone())?;
+                let input = DFSchema::try_from(effective.as_ref().clone())?;
                 state.create_physical_expr(filter, &input)
             })
             .transpose()?;
@@ -128,15 +155,21 @@ impl KivoTable {
         };
         // Residual predicates must run before a row can count toward LIMIT.
         let limit = limit.filter(|_| filters.is_empty());
-        let pushdown = Pushdown::new(predicate.as_ref(), table, &schema);
+        let pushdown = Pushdown::new(predicate.as_ref(), table, &effective, dynamic_plan.cloned());
         let blooms = BloomReader {
             cache: context.base.cache.clone(),
             reads: context.base.reads.clone(),
             partitions: context.partitions,
         };
-        let selected = Candidates::select(&context.snapshot, predicate, &schema, &blooms)
-            .await
-            .map_err(to_datafusion)?;
+        let selected = Candidates::select(
+            &context.snapshot,
+            predicate,
+            &effective,
+            &blooms,
+            dynamic_plan.map(Arc::as_ref),
+        )
+        .await
+        .map_err(to_datafusion)?;
         debug_assert_eq!(
             selected.files.len() as u64 + selected.pruned,
             context
@@ -180,12 +213,7 @@ impl KivoTable {
         Ok(Arc::new(ScanExec::new(
             context.clone(),
             tasks,
-            FileProjection::new(Some(
-                projection
-                    .cloned()
-                    .unwrap_or_else(|| (0..schema.fields().len()).collect()),
-            ))
-            .with_paths(paths),
+            file_projection,
             projected,
             pushdown,
             limit,
@@ -198,7 +226,7 @@ type Boxed<'a, T> = Pin<Box<dyn Future<Output = DataFusionResult<T>> + Send + 'a
 
 impl TableProvider for KivoTable {
     fn schema(&self) -> SchemaRef {
-        self.schema.clone()
+        self.effective_schema()
     }
 
     fn table_type(&self) -> TableType {

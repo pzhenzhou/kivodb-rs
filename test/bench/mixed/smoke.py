@@ -40,7 +40,7 @@ def check_device_rich(binary, output):
     args = [
         binary, "--run-kind", "smoke", "--output", str(output / "device-rich"),
         "--preload-rows", "128", "--batch-rows", "4", "--read-qps", "16",
-        "--write-batches-per-sec", "8", "--round-seconds", "3",
+        "--write-batches-per-sec", "8", "--warmup-seconds", "1", "--round-seconds", "3",
         "--insert-weight", "40", "--update-weight", "25",
         "--correct-weight", "20", "--delete-weight", "15",
     ]
@@ -49,7 +49,11 @@ def check_device_rich(binary, output):
     assert report["schema_version"] == 1 and report["capacity_verdict"] == "not_applicable"
     assert report["status"] == report["checks"]["status"] == "pass"
     assert report["preload"]["confirmed_rows"] == 128 and len(report["rounds"]) == 2
+    assert report["warmup"]["completed"] > 0 and report["warmup"]["errors"] == 0, report["warmup"]
+    assert "warmed for 1s" in report["cache_state"], report["cache_state"]
     assert_round_accounting(directory, report)
+    intervals = [json.loads(line) for line in (directory / "intervals.jsonl").read_text().splitlines()]
+    assert all(i["round_id"] >= 1 for i in intervals), "warmup must not emit interval records"
     mixed_ops = report["rounds"][1]["operations"]
     assert all(mixed_ops.get(f"write/{op}", {}).get("completed", 0) > 0
                for op in ("insert", "update", "correct", "delete")), mixed_ops.keys()

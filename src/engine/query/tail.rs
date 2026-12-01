@@ -10,10 +10,10 @@ use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures_util::{TryStreamExt, stream};
 
-use super::access::FileProjection;
+use super::access::{FileProjection, ProjectionSlot};
 use super::registry::Registration;
 use super::snapshot::{QuerySnapshot, TailPage};
-use super::{conform, error};
+use super::{conform, dynamic_extract, error};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::domain::record::RecordBody;
@@ -148,16 +148,38 @@ fn read_page(
     }
     let indices =
         UInt64Array::from_iter_values(page.live.offsets().map(|offset| start + u64::from(offset)));
-    let columns = projection
-        .for_tail(payload.num_columns())
-        .map(|index| {
-            let column = payload
-                .columns()
-                .get(index)
-                .ok_or_else(|| failure::corrupt("Tail projection outside payload"))?;
-            take::take(column.as_ref(), &indices, None).map_err(failure::corrupt)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let slots = projection.slots_or_all(payload.num_columns());
+    let mut taken_dynamic: Option<(usize, arrow_array::ArrayRef)> = None;
+    let mut columns = Vec::with_capacity(slots.len());
+    for slot in &slots {
+        match slot {
+            ProjectionSlot::Real(index) => {
+                let column = payload
+                    .columns()
+                    .get(*index)
+                    .ok_or_else(|| failure::corrupt("Tail projection outside payload"))?;
+                columns
+                    .push(take::take(column.as_ref(), &indices, None).map_err(failure::corrupt)?);
+            }
+            ProjectionSlot::Virtual(spec) => {
+                let raw_value = match &taken_dynamic {
+                    Some((cached_index, array)) if *cached_index == spec.source_index => {
+                        array.clone()
+                    }
+                    _ => {
+                        let column = payload.columns().get(spec.source_index).ok_or_else(|| {
+                            failure::corrupt("Tail virtual source outside payload")
+                        })?;
+                        let array = take::take(column.as_ref(), &indices, None)
+                            .map_err(failure::corrupt)?;
+                        taken_dynamic = Some((spec.source_index, array.clone()));
+                        array
+                    }
+                };
+                columns.push(dynamic_extract::extract_from_unshredded(&raw_value, spec)?);
+            }
+        }
+    }
     let batch = conform::conform(columns, output)?;
     Ok(batch)
 }

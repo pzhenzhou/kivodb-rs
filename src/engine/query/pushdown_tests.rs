@@ -154,8 +154,8 @@ async fn t6_deleted_matching_rows_never_reach_output() {
             "deleted rows must match the pushed predicate"
         );
         let table = definition("Int64");
-        let filters = Pushdown::new(Some(&predicate), &table, &batch.schema());
-        assert!(!filters.0.is_empty());
+        let filters = Pushdown::new(Some(&predicate), &table, &batch.schema(), None);
+        assert!(!filters.filters.is_empty());
         let stored = RecordBatch::try_new(
             conform::file_schema(&table, &batch.schema()),
             batch.columns().to_vec(),
@@ -415,13 +415,13 @@ async fn t6_safe_scalar_operator_matrix_matches_datafusion() {
         let total = expressions.len();
         for (label, predicate) in expressions {
             let expected = model(&batch, &predicate, &visible);
-            let filters = Pushdown::new(Some(&predicate), &table, &batch.schema());
+            let filters = Pushdown::new(Some(&predicate), &table, &batch.schema(), None);
             assert!(
-                !filters.0.is_empty(),
+                !filters.filters.is_empty(),
                 "{name} {label}: safe predicate rejected"
             );
             let propagated = source
-                .try_pushdown_filters(filters.0.clone(), &ConfigOptions::new())
+                .try_pushdown_filters(filters.filters.clone(), &ConfigOptions::new())
                 .unwrap();
             assert!(
                 propagated
@@ -518,22 +518,24 @@ fn t6_whitelist_rejects_partial_and_unverified_expressions() {
         Arc::new(NotExpr::new(column)) as Arc<dyn PhysicalExpr>,
     ] {
         assert!(
-            Pushdown::new(Some(&expression), &table, &schema)
-                .0
+            Pushdown::new(Some(&expression), &table, &schema, None)
+                .filters
                 .is_empty(),
             "unsafe expression: {expression}"
         );
     }
     let conjunction = binary(safe.clone(), Operator::And, arithmetic.clone());
     assert_eq!(
-        Pushdown::new(Some(&conjunction), &table, &schema).0.len(),
+        Pushdown::new(Some(&conjunction), &table, &schema, None)
+            .filters
+            .len(),
         1,
         "safe conjunct survives"
     );
     let disjunction = binary(safe, Operator::Or, arithmetic);
     assert!(
-        Pushdown::new(Some(&disjunction), &table, &schema)
-            .0
+        Pushdown::new(Some(&disjunction), &table, &schema, None)
+            .filters
             .is_empty(),
         "partial OR cannot be pushed"
     );
@@ -547,8 +549,8 @@ fn t6_whitelist_rejects_partial_and_unverified_expressions() {
         .unwrap();
     for (label, predicate) in predicates(&floats, &float_schema) {
         assert!(
-            Pushdown::new(Some(&predicate), &table, &float_schema)
-                .0
+            Pushdown::new(Some(&predicate), &table, &float_schema, None)
+                .filters
                 .is_empty(),
             "unverified Float64 {label}"
         );
@@ -557,7 +559,9 @@ fn t6_whitelist_rejects_partial_and_unverified_expressions() {
     let dynamic: Arc<dyn PhysicalExpr> =
         Arc::new(IsNullExpr::new(Arc::new(Column::new("value", 2))));
     assert!(
-        Pushdown::new(Some(&dynamic), &table, &full).0.is_empty(),
+        Pushdown::new(Some(&dynamic), &table, &full, None)
+            .filters
+            .is_empty(),
         "Dynamic stays residual"
     );
     let stored = Arc::new(Schema::new(vec![

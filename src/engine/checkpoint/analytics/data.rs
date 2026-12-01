@@ -1,8 +1,11 @@
 //! Physical rows and admission share the same encoder shape and history limits.
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
+use arrow_select::concat::concat_batches;
+use arrow_select::take::take_record_batch;
 
 use crate::common::config::FileWriteConfig;
 use crate::common::schema::TableDef;
@@ -12,6 +15,12 @@ use crate::index::KeyCodec;
 use crate::storage::analytics::HistoryFormat;
 use crate::storage::analytics::file_write::{self, ArtifactBytes};
 use crate::storage::data_write::DataInput;
+
+/// Vectorized micro-batch size for checkpoint materialization, amortizing per-batch
+/// Arrow buffer overhead and grouping contiguous same-revision row takes.
+const MATERIALIZE_MICROBATCH_ROWS: usize = 512;
+const ROW_SORT_OVERHEAD_BYTES: u64 = 128;
+const BATCH_MATERIALIZE_OVERHEAD_BYTES: u64 = 256;
 
 /// Keep user arrays and their extension metadata. FieldID determines the
 /// physical top-level name; nested container names and types remain unchanged.
@@ -95,25 +104,33 @@ pub(crate) fn admit_rows(
     ) {
         *bytes += row.key.as_bytes().len() as u64;
     }
+    let sort_limit = checkpoint.analytics_sort_chunk_bytes();
+    let materialize_limit = checkpoint.analytics_materialize_bytes();
+    let max_key_bytes = key_bytes.iter().copied().max().unwrap_or(0);
+    if max_key_bytes.saturating_add(ROW_SORT_OVERHEAD_BYTES) > sort_limit {
+        return Err(EngineError::ResourceExhausted {
+            resource: "analytics single-row representation",
+        });
+    }
     let complete = physical(
         definition,
         batch,
         UInt64Array::from(vec![u64::MAX; batch.num_rows()]),
         UInt64Array::from(vec![u64::MAX; batch.num_rows()]),
     )?;
+    let row_overhead = ROW_SORT_OVERHEAD_BYTES + BATCH_MATERIALIZE_OVERHEAD_BYTES;
     if fits(&complete, format, writer)?
-        && complete.get_array_memory_size() as u64
-            + 256
-            + key_bytes.iter().copied().max().unwrap_or(0)
-            <= checkpoint.analytics_sort_chunk_bytes()
+        && (complete.get_array_memory_size() as u64)
+            .saturating_add(row_overhead)
+            .saturating_add(max_key_bytes)
+            <= materialize_limit
     {
         return Ok(());
     }
     drop(complete);
-    for (row, key_bytes) in key_bytes.iter().enumerate() {
-        let selected =
-            arrow_select::take::take_record_batch(batch, &UInt64Array::from(vec![row as u64]))
-                .map_err(super::super::corrupt)?;
+    for (row, key_len) in key_bytes.iter().enumerate() {
+        let selected = take_record_batch(batch, &UInt64Array::from(vec![row as u64]))
+            .map_err(super::super::corrupt)?;
         let physical = physical(
             definition,
             &selected,
@@ -121,8 +138,10 @@ pub(crate) fn admit_rows(
             UInt64Array::from(vec![u64::MAX]),
         )?;
         if !fits(&physical, format, writer)?
-            || physical.get_array_memory_size() as u64 + 256 + key_bytes
-                > checkpoint.analytics_sort_chunk_bytes()
+            || (physical.get_array_memory_size() as u64)
+                .saturating_add(row_overhead)
+                .saturating_add(*key_len)
+                > materialize_limit
         {
             return Err(EngineError::ResourceExhausted {
                 resource: "analytics single-row representation",
@@ -183,72 +202,127 @@ pub(crate) struct LocalData {
 struct Materializer {
     reader: super::sort::Reader,
     view: Arc<crate::visibility::ReadView>,
-    pending: Option<(super::sort::Row, RecordBatch)>,
+    pending: VecDeque<super::sort::Row>,
 }
+
+fn row_metadata_bytes(rows: &[super::sort::Row]) -> u64 {
+    rows.iter()
+        .map(|row| (row.cluster.len() + row.primary.len()) as u64 + ROW_SORT_OVERHEAD_BYTES)
+        .sum()
+}
+
 impl Materializer {
+    fn take_microbatch(&self, rows: &[super::sort::Row]) -> Result<RecordBatch, EngineError> {
+        let mut chunks = Vec::new();
+        let mut start = 0;
+        while start < rows.len() {
+            let revision = rows[start].revision;
+            let mut end = start + 1;
+            while end < rows.len() && rows[end].revision == revision {
+                end += 1;
+            }
+            let raw = self
+                .view
+                .tail()
+                .record(revision)
+                .ok_or_else(|| super::super::corrupt("missing captured winner revision"))?;
+            let crate::domain::record::RecordBody::Data {
+                payload: Some(payload),
+                mutations,
+                ..
+            } = &raw.record.body
+            else {
+                return Err(super::super::corrupt("winner without payload"));
+            };
+            let mut indices = Vec::with_capacity(end - start);
+            for row in &rows[start..end] {
+                if row.payload_row >= payload.num_rows() as u64
+                    || mutations
+                        .get(row.mutation as usize)
+                        .is_none_or(|mutation| mutation.payload_row != Some(row.payload_row))
+                {
+                    return Err(super::super::corrupt("winner payload ordinal"));
+                }
+                indices.push(row.payload_row);
+            }
+            let taken = take_record_batch(payload, &UInt64Array::from(indices))
+                .map_err(super::super::corrupt)?;
+            chunks.push(taken);
+            start = end;
+        }
+        if chunks.len() == 1 {
+            return Ok(chunks.pop().expect("single microbatch chunk"));
+        }
+        let schema = chunks[0].schema();
+        concat_batches(&schema, chunks.iter()).map_err(super::super::corrupt)
+    }
+
+    async fn fill_stage(&mut self, limit: usize) -> Result<Vec<super::sort::Row>, EngineError> {
+        let mut stage = Vec::with_capacity(limit);
+        while stage.len() < limit {
+            if let Some(row) = self.pending.pop_front() {
+                stage.push(row);
+                continue;
+            }
+            let Some(row) = self.reader.next_async().await? else {
+                break;
+            };
+            stage.push(row);
+        }
+        Ok(stage)
+    }
+
+    fn push_pending_front(&mut self, stage: Vec<super::sort::Row>) {
+        for row in stage.into_iter().rev() {
+            self.pending.push_front(row);
+        }
+    }
+
     async fn next(
         &mut self,
-        bytes: u64,
-        count: usize,
+        max_bytes: u64,
+        max_rows: usize,
     ) -> Result<Option<(Vec<super::sort::Row>, RecordBatch)>, EngineError> {
         let mut rows = Vec::new();
         let mut batches = Vec::new();
         let mut used = 0_u64;
-        while rows.len() < count {
-            let next = match self.pending.take() {
-                Some(value) => Some(value),
-                None => self
-                    .reader
-                    .next_async()
-                    .await?
-                    .map(|row| {
-                        let raw = self.view.tail().record(row.revision).ok_or_else(|| {
-                            super::super::corrupt("missing captured winner revision")
-                        })?;
-                        let crate::domain::record::RecordBody::Data {
-                            payload: Some(payload),
-                            mutations,
-                            ..
-                        } = &raw.record.body
-                        else {
-                            return Err(super::super::corrupt("winner without payload"));
-                        };
-                        if row.payload_row >= payload.num_rows() as u64
-                            || mutations
-                                .get(row.mutation as usize)
-                                .is_none_or(|m| m.payload_row != Some(row.payload_row))
-                        {
-                            return Err(super::super::corrupt("winner payload ordinal"));
-                        }
-                        let compact = arrow_select::take::take_record_batch(
-                            payload,
-                            &UInt64Array::from(vec![row.payload_row]),
-                        )
-                        .map_err(super::super::corrupt)?;
-                        Ok((row, compact))
-                    })
-                    .transpose()?,
-            };
-            let Some((row, batch)) = next else { break };
-            let charge = batch.get_array_memory_size() as u64
-                + row.cluster.len() as u64
-                + row.primary.len() as u64
-                + 256;
-            super::super::bound("checkpoint single-row workspace", charge, bytes)?;
-            if !rows.is_empty() && used.saturating_add(charge) > bytes {
-                self.pending = Some((row, batch));
+        let mut target_chunk = MATERIALIZE_MICROBATCH_ROWS;
+        while rows.len() < max_rows {
+            let limit = (max_rows - rows.len()).min(target_chunk);
+            let stage = self.fill_stage(limit).await?;
+            if stage.is_empty() {
                 break;
             }
-            used += charge;
-            rows.push(row);
+            let batch = self.take_microbatch(&stage)?;
+            let charge = (batch.get_array_memory_size() as u64)
+                .saturating_add(row_metadata_bytes(&stage))
+                .saturating_add(BATCH_MATERIALIZE_OVERHEAD_BYTES);
+            if used.saturating_add(charge) > max_bytes {
+                if !rows.is_empty() {
+                    self.push_pending_front(stage);
+                    break;
+                }
+                if stage.len() == 1 {
+                    super::super::bound("checkpoint single-row workspace", charge, max_bytes)?;
+                }
+                let next_chunk = (stage.len() / 2).max(1);
+                self.push_pending_front(stage);
+                target_chunk = next_chunk;
+                continue;
+            }
+            used = used.saturating_add(charge);
+            rows.extend(stage);
             batches.push(batch);
         }
         if rows.is_empty() {
             return Ok(None);
         }
-        let schema = batches[0].schema();
-        let joined = arrow_select::concat::concat_batches(&schema, batches.iter())
-            .map_err(super::super::corrupt)?;
+        let joined = if batches.len() == 1 {
+            batches.pop().expect("single materialized batch")
+        } else {
+            let schema = batches[0].schema();
+            concat_batches(&schema, batches.iter()).map_err(super::super::corrupt)?
+        };
         Ok(Some((rows, joined)))
     }
 }
@@ -261,14 +335,18 @@ pub(crate) async fn encode<S: crate::storage::analytics::file_write::DataObjects
     writer: Arc<crate::storage::analytics::file_write::FileWriter<S>>,
     config: crate::common::config::CheckpointConfig,
 ) -> Result<LocalData, EngineError> {
-    let chunk = config.analytics_sort_chunk_bytes();
+    let sort_chunk = config.analytics_sort_chunk_bytes();
+    let materialize_limit = config.analytics_materialize_bytes();
     let mut materializer = Materializer {
-        reader: sorted.open_async(chunk).await?,
+        reader: sorted.open_async(sort_chunk).await?,
         view: view.clone(),
-        pending: None,
+        pending: VecDeque::new(),
     };
     let mut files = Vec::new();
-    while let Some((rows, batch)) = materializer.next(chunk, config.rows_per_file).await? {
+    while let Some((rows, batch)) = materializer
+        .next(materialize_limit, config.rows_per_file)
+        .await?
+    {
         let physical = physical(
             materializer.view.schema(),
             &batch,

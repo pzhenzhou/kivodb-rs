@@ -25,6 +25,7 @@ use super::error::{from_datafusion, from_sql};
 use super::scan::ScanContext;
 use super::table::KivoTable;
 use super::{BatchStream, dynamic};
+use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
 
 /// Plan `sql` over the table of `context` and start its execution stream.
@@ -40,7 +41,7 @@ pub(super) async fn plan(context: Arc<ScanContext>, sql: &str) -> Result<BatchSt
     let table = Arc::new(KivoTable::new(context.clone()));
     let frame = bind(
         table,
-        context.snapshot.view().schema().name(),
+        context.snapshot.view().schema(),
         sql,
         &[],
         context.base.reads.registration.memory().clone(),
@@ -55,7 +56,7 @@ pub(super) async fn plan(context: Arc<ScanContext>, sql: &str) -> Result<BatchSt
 /// after the table has a snapshot and execution has an operator pool.
 pub(super) async fn bind(
     provider: Arc<KivoTable>,
-    name: &str,
+    table_def: &TableDef,
     sql: &str,
     params: &[ArrayRef],
     memory: Arc<dyn MemoryPool>,
@@ -77,7 +78,7 @@ pub(super) async fn bind(
     for function in dynamic::functions() {
         session.register_udf(function);
     }
-    let table = TableReference::bare(name);
+    let table = TableReference::bare(table_def.name());
     session
         .register_table(table, provider.clone())
         .map_err(from_datafusion)?;
@@ -120,10 +121,17 @@ pub(super) async fn bind(
             reason: error.to_string(),
         })?;
     dynamic::check(frame.logical_plan())?;
-    provider
-        .collect_paths(frame.logical_plan())
-        .map_err(from_datafusion)?;
     let (state, plan) = frame.into_parts();
+    #[cfg(test)]
+    let rewrite_dynamic = !super::path_probe::reference(table_def.identity());
+    #[cfg(not(test))]
+    let rewrite_dynamic = true;
+    let plan = if rewrite_dynamic {
+        provider.bind_dynamic_plan(plan).map_err(from_datafusion)?
+    } else {
+        plan
+    };
+    provider.collect_paths(&plan).map_err(from_datafusion)?;
     Ok(DataFrame::new(
         state,
         super::ordering::plan(plan).map_err(from_sql)?,

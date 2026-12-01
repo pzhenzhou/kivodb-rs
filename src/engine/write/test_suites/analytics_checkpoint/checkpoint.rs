@@ -669,3 +669,63 @@ async fn checkpoint_resets_anchor_counters_and_preresolves_survivors_without_tin
     let report = table.close().await.unwrap();
     assert!(report.failures.is_empty(), "{report:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vectorized_materializer_packs_full_file_without_fragmentation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = publication_tests::configured(&dir);
+    cfg.checkpoint.memory_bytes = 16 << 20;
+    cfg.checkpoint.rows_per_file = 8_192;
+    cfg.checkpoint.max_rows = 16_384;
+    cfg.checkpoint.batch_rows = 16_384;
+    cfg.checkpoint.batch_bytes = 64 << 20;
+    cfg.checkpoint.interval = Duration::ZERO;
+    cfg.checkpoint.trigger_bytes = u64::MAX;
+
+    let (_service, table, _memory, _reader) = setup(&cfg).await;
+
+    // Write 6,000 rows across 60 batches (100 rows each), mixing ascending and
+    // interleaved keys so the materializer exercises both contiguous same-revision
+    // takes and cross-revision micro-batch concatenation.
+    let mut latest = None;
+    for chunk in 0..60_i64 {
+        let start = chunk * 100;
+        let keys: Vec<i64> = if chunk % 2 == 0 {
+            (start..start + 100).collect()
+        } else {
+            (start..start + 100).rev().collect()
+        };
+        latest = Some(table.put(batch(keys)).await.unwrap().revision());
+    }
+    let last_rev = latest.expect("at least one batch written");
+    table.await_queryable(last_rev.clone()).await.unwrap();
+
+    let ready = table.request_checkpoint().unwrap().wait().await.unwrap();
+    assert_eq!(ready.target.revision, last_rev.revision);
+    assert_eq!(ready.utilization.winners, 6_000);
+    assert_eq!(
+        ready.utilization.artifact_count, 1,
+        "vectorized materializer must pack 6,000 rows into 1 file under 16 MiB checkpoint workspace, got {}",
+        ready.utilization.artifact_count
+    );
+
+    let published = table.publish_checkpoint().unwrap().wait().await.unwrap();
+    assert_eq!(published.revision, last_rev.revision);
+    table.discard_local_checkpoint().await.unwrap();
+
+    let view = table.read_view().unwrap();
+    let files = view
+        .directories()
+        .unwrap()
+        .files
+        .as_ref()
+        .unwrap()
+        .files()
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].data().row_count(), 6_000);
+    drop(view);
+
+    let report = table.close().await.unwrap();
+    assert!(report.failures.is_empty(), "{report:?}");
+}

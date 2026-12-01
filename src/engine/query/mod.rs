@@ -11,6 +11,7 @@ mod conform_tests;
 mod covered;
 mod cursor;
 mod dynamic;
+mod dynamic_extract;
 mod error;
 mod executor;
 mod memory;
@@ -292,7 +293,7 @@ impl QueryService {
         ));
         let frame = session::bind(
             provider.clone(),
-            table.name(),
+            table,
             &request.sql,
             &request.params,
             memory.clone(),
@@ -594,7 +595,7 @@ impl QueryService {
             context,
             access::PkKeys { keys },
             schema,
-            access::FileProjection::new(None),
+            access::FileProjection::from_indices(None, None),
         );
         plan.execute(0, Arc::new(TaskContext::default()))
             .map_err(error::from_datafusion)?

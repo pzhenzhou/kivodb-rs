@@ -215,10 +215,10 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
         crate::checkpoint::bound(
             "compaction output block",
             bytes,
-            config.analytics_sort_chunk_bytes(),
+            config.analytics_materialize_bytes(),
         )?;
         if !output.rows.is_empty()
-            && (output.bytes.saturating_add(bytes) > config.analytics_sort_chunk_bytes()
+            && (output.bytes.saturating_add(bytes) > config.analytics_materialize_bytes()
                 || output.rows.len() + rows.len() > config.rows_per_file)
         {
             output.emit(&view, directory, config, &writer).await?;

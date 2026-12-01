@@ -344,6 +344,22 @@ impl Run<'_> {
             "end": round::boundary(&self.table, self.db)?,
         });
         let plans = schedule::round_plans(settings);
+        if settings.warmup_seconds > 0 && settings.read_qps > 0.0 {
+            let warmup_rate = plans
+                .first()
+                .map(|plan| plan.read_rate)
+                .filter(|&rate| rate > 0.0)
+                .unwrap_or(settings.read_qps);
+            let warmup = self
+                .warmup(warmup_rate, Duration::from_secs(settings.warmup_seconds))
+                .await?;
+            report["warmup"] = warmup;
+            report["cache_state"] = json!(format!(
+                "warmed for {}s read-only after preload and checkpoint",
+                settings.warmup_seconds
+            ));
+            metrics::persist(dir, report)?;
+        }
         let has_checks =
             !generator.workload.checks.is_empty() || generator.workload.history_check.is_some();
         for plan in plans {
@@ -364,11 +380,18 @@ impl Run<'_> {
                 self.live_rows += delta as u64;
                 let topup_drain = Instant::now();
                 round::drain(&self.table, Duration::from_secs(settings.drain_seconds)).await?;
+                let topup_warmup = if settings.warmup_seconds > 0 && plan.read_rate > 0.0 {
+                    self.warmup(plan.read_rate, Duration::from_secs(settings.warmup_seconds))
+                        .await?
+                } else {
+                    Value::Null
+                };
                 topup_info = json!({
                     "target_rows": target,
                     "added_rows": delta,
                     "ack_seconds": ack_s,
                     "drain_s": topup_drain.elapsed().as_secs_f64(),
+                    "warmup": topup_warmup,
                 });
             }
             let activates_paths = plan.mixed_index == Some(0);
