@@ -94,7 +94,14 @@ async fn a1_tail_sql_matches_last_put_model() {
             ],
         )
         .unwrap();
-        put(&table, Put { records }).await;
+        put(
+            &table,
+            Put {
+                records,
+                timeout: None,
+            },
+        )
+        .await;
     }
     let expected: Vec<_> = model.iter().map(|(&key, &score)| (key, score)).collect();
     for threads in [1, 2] {
@@ -308,6 +315,7 @@ fn nested(key: i64, time: i64, label: ArrayRef) -> Put {
             vec![Arc::new(Int64Array::from(vec![key])), Arc::new(value)],
         )
         .unwrap(),
+        timeout: None,
     }
 }
 

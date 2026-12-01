@@ -334,7 +334,7 @@ async fn unknown_keeps_original_and_accepted_results_then_installs_survivors() {
     t.await_queryable(second.revision()).await.unwrap();
     let old = t.read_view().unwrap();
     t.inner.hooks.pause_ingest.store(true, Ordering::Release);
-    let accepted = t.submit_put(batch(vec![11])).unwrap();
+    let accepted = t.try_submit_put(batch(vec![11])).unwrap();
     until(|| t.inner.hooks.ingest_entered.load(Ordering::Acquire)).await;
     memory.mode.store(1, Ordering::Release);
     let publication = t.publish_checkpoint().unwrap();
@@ -345,7 +345,7 @@ async fn unknown_keeps_original_and_accepted_results_then_installs_survivors() {
         "{result:?}"
     );
     assert!(matches!(
-        t.submit_put(batch(vec![13])),
+        t.try_submit_put(batch(vec![13])),
         Err(EngineError::PublicationUnknown { .. })
     ));
     assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
@@ -611,7 +611,7 @@ async fn pre_cas_handoff_failure_never_publishes_and_stale_install_blocks() {
         Err(EngineError::ComponentFailed { .. })
     ));
     assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
-    assert!(t.submit_put(batch(vec![2])).is_err());
+    assert!(t.try_submit_put(batch(vec![2])).is_err());
     assert!(matches!(
         t.resolve_operation(put.operation).await.unwrap().state,
         OperationState::Committed(_)

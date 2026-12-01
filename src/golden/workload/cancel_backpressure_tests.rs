@@ -128,12 +128,19 @@ async fn write_ticket_cancellation_under_backlog_headroom_preserves_accepted_com
     // A write whose conservative reservation exceeds the remaining headroom
     // still hits `accepted completion headroom` while the dropped-ticket writes
     // are in flight.
-    assert!(matches!(
-        padded_telemetry_row("t0", "d0", 999, 4 << 10).submit(&table),
-        Err(EngineError::Backlog {
-            reason: "accepted completion headroom",
-        })
-    ));
+    let headroom = cfg.backlog.pending_bytes.saturating_sub(remaining_pending) as usize;
+    let probe_pad = (headroom / 2 + (4 << 10)).clamp(4 << 10, 600 << 10);
+    let probe = padded_telemetry_row("t0", "d0", 999, probe_pad).submit(&table);
+    assert!(
+        matches!(
+            probe,
+            Err(EngineError::Backlog {
+                reason: "accepted completion headroom",
+            })
+        ),
+        "remaining_pending={remaining_pending} pending_limit={} probe_pad={probe_pad} probe={probe:?}",
+        cfg.backlog.pending_bytes
+    );
 
     // Release the ingest barrier and verify every cancelled-observer write
     // commits cleanly and resolves to its exact original CommitResult.

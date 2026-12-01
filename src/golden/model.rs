@@ -29,9 +29,18 @@ impl Op {
     pub fn submit(&self, table: &WriteTable) -> Result<WriteTicket, EngineError> {
         let records = self.batch.clone();
         match self.kind {
-            Kind::Put => table.submit_put(Put { records }),
-            Kind::Update => table.submit_update(Update { records }),
-            Kind::Delete => table.submit_delete(Delete { keys: records }),
+            Kind::Put => table.try_submit_put(Put {
+                records,
+                timeout: None,
+            }),
+            Kind::Update => table.try_submit_update(Update {
+                records,
+                timeout: None,
+            }),
+            Kind::Delete => table.try_submit_delete(Delete {
+                keys: records,
+                timeout: None,
+            }),
         }
     }
 

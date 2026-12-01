@@ -631,6 +631,7 @@ async fn database_create_table_sql_round_trips_writes_queries_checkpoint_and_reo
     let commit = hybrid_table
         .put(Put {
             records: hybrid_batch,
+            timeout: None,
         })
         .await
         .expect("put hybrid");
@@ -679,6 +680,7 @@ async fn database_create_table_sql_round_trips_writes_queries_checkpoint_and_reo
     let nested_commit = nested_table
         .put(Put {
             records: nested_batch,
+            timeout: None,
         })
         .await
         .expect("put nested");

@@ -162,12 +162,17 @@ fn storage(error: crate::storage::StorageError) -> EngineError {
 #[derive(Clone)]
 pub(crate) struct LocalFile {
     pub id: String,
-    pub data: Arc<crate::storage::analytics::file_write::EncodedFile>,
+    pub rows: u64,
+    pub length: u64,
+    pub data: Option<Arc<crate::storage::analytics::file_write::EncodedFile>>,
     pub statistics: Arc<crate::storage::analytics::file_write::EncodedFile>,
     pub statistics_bytes: u64,
     pub statistics_block: std::ops::Range<usize>,
-    pub sparse: Arc<crate::storage::analytics::file_write::EncodedFile>,
-    pub blooms: Vec<(u64, Arc<crate::storage::analytics::file_write::EncodedFile>)>,
+    pub sparse: Option<Arc<crate::storage::analytics::file_write::EncodedFile>>,
+    pub blooms: Vec<(
+        u64,
+        Option<Arc<crate::storage::analytics::file_write::EncodedFile>>,
+    )>,
     pub cluster_min: Vec<u8>,
     pub cluster_max: Vec<u8>,
 }
@@ -370,15 +375,19 @@ pub(crate) async fn encode_block<
                 .wait()
                 .await?
                 .file;
-            blooms.push((key_id, bloom));
+            blooms.push((key_id, Some(bloom)));
         }
+        let rows_count = data.rows();
+        let data_length = data.length();
         files.push(LocalFile {
             id: crate::common::identity::fresh_id(),
-            data,
+            rows: rows_count,
+            length: data_length,
+            data: Some(data),
             statistics: statistics.file,
             statistics_block: statistics.metadata.0,
             statistics_bytes: statistics.metadata.1,
-            sparse,
+            sparse: Some(sparse),
             blooms,
             cluster_min: file_rows[0].cluster.clone(),
             cluster_max: file_rows[length - 1].cluster.clone(),

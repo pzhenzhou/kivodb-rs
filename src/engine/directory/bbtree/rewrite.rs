@@ -1,4 +1,5 @@
 //! Selective immutable shard rewrite. Publication owns installation of the result.
+use std::borrow::Cow;
 use std::iter::{self, Peekable};
 use std::path::Path;
 use std::sync::Arc;
@@ -32,36 +33,73 @@ enum Work {
     Rewrite(Group),
 }
 
-pub(super) fn rewrite_shards<'a, I: Iterator<Item = (&'a [u8], Value)>>(
+pub(super) fn rewrite_shards<'a, K, I>(
     existing_shards: &[Arc<Shard>],
     directory: &Path,
     resources: &ExactResources,
-    entries: impl Fn() -> I,
+    entries: impl Fn() -> Result<I, EngineError>,
     mut before_write: impl FnMut(usize) -> Result<(), EngineError>,
-) -> Result<(Vec<Arc<Shard>>, RewriteCounts), EngineError> {
+) -> Result<(Vec<Arc<Shard>>, RewriteCounts), EngineError>
+where
+    K: Into<Cow<'a, [u8]>> + AsRef<[u8]>,
+    I: Iterator<Item = Result<(K, Value), EngineError>>,
+{
     let maps = existing_shards
         .iter()
         .map(|shard| shard.open())
         .collect::<Result<Vec<_>, _>>()?;
-    let mut changes = entries().peekable();
+    let mut changes = entries()?.peekable();
     let mut work = Vec::new();
     // The synthetic empty range accepts the first base's inserts.
     for index in 0..existing_shards.len().max(1) {
         let upper = existing_shards
             .get(index + 1)
             .map(|shard| shard.lower.as_slice());
-        if !changes
-            .peek()
-            .is_some_and(|(key, _)| upper.is_none_or(|upper| *key < upper))
-        {
+        let has_change = match changes.peek() {
+            Some(Ok((key, _))) => upper.is_none_or(|upper| key.as_ref() < upper),
+            Some(Err(_)) => {
+                if let Some(Err(err)) = changes.next() {
+                    return Err(err);
+                }
+                unreachable!("peeked error")
+            }
+            None => false,
+        };
+        if !has_change {
             if index < maps.len() {
                 work.push(Work::Reuse(index));
             }
             continue;
         }
-        let base = maps.get(index).into_iter().flat_map(|map| map.iter());
-        let updates =
-            iter::from_fn(|| changes.next_if(|(key, _)| upper.is_none_or(|upper| *key < upper)));
+        let base = maps
+            .get(index)
+            .into_iter()
+            .flat_map(|map| map.iter().map(|(k, v)| (Cow::Borrowed(k), v)));
+        let mut stream_err: Option<EngineError> = None;
+        let updates = iter::from_fn(|| {
+            if stream_err.is_some() {
+                return None;
+            }
+            match changes.peek() {
+                Some(Ok((key, _))) if upper.is_none_or(|upper| key.as_ref() < upper) => {
+                    match changes.next() {
+                        Some(Ok((k, v))) => Some((k.into(), v)),
+                        Some(Err(e)) => {
+                            stream_err = Some(e);
+                            None
+                        }
+                        None => None,
+                    }
+                }
+                Some(Err(_)) => {
+                    if let Some(Err(err)) = changes.next() {
+                        stream_err = Some(err);
+                    }
+                    None
+                }
+                _ => None,
+            }
+        });
         let mut group = Group {
             start: index,
             end: (index + 1).min(maps.len()),
@@ -69,6 +107,7 @@ pub(super) fn rewrite_shards<'a, I: Iterator<Item = (&'a [u8], Value)>>(
             layout: KeyLayout::Fixed16,
         };
         for (key, _) in Merge::new(base, updates) {
+            let key = key.as_ref();
             if key.is_empty() || key.len() > 65_536 {
                 return Err(EngineError::InvalidInput {
                     reason: "exact shard key width".into(),
@@ -83,6 +122,9 @@ pub(super) fn rewrite_shards<'a, I: Iterator<Item = (&'a [u8], Value)>>(
             if key.len() != 16 {
                 group.layout = KeyLayout::Variable;
             }
+        }
+        if let Some(err) = stream_err {
+            return Err(err);
         }
         // Only adjacent ranges already selected for rewrite can merge.
         // A reused range is a barrier even when its neighbor becomes small.
@@ -103,7 +145,7 @@ pub(super) fn rewrite_shards<'a, I: Iterator<Item = (&'a [u8], Value)>>(
     let mut shards = Vec::new();
     let mut counts = RewriteCounts::default();
     let mut writers = 0;
-    let mut changes = entries().peekable();
+    let mut changes = entries()?.peekable();
     for item in work {
         match item {
             Work::Reuse(index) => {
@@ -117,9 +159,31 @@ pub(super) fn rewrite_shards<'a, I: Iterator<Item = (&'a [u8], Value)>>(
                     .map(|shard| shard.lower.as_slice());
                 let base = maps[group.start..group.end]
                     .iter()
-                    .flat_map(|map| map.iter());
+                    .flat_map(|map| map.iter().map(|(k, v)| (Cow::Borrowed(k), v)));
+                let mut stream_err: Option<EngineError> = None;
                 let updates = iter::from_fn(|| {
-                    changes.next_if(|(key, _)| upper.is_none_or(|upper| *key < upper))
+                    if stream_err.is_some() {
+                        return None;
+                    }
+                    match changes.peek() {
+                        Some(Ok((key, _))) if upper.is_none_or(|upper| key.as_ref() < upper) => {
+                            match changes.next() {
+                                Some(Ok((k, v))) => Some((k.into(), v)),
+                                Some(Err(e)) => {
+                                    stream_err = Some(e);
+                                    None
+                                }
+                                None => None,
+                            }
+                        }
+                        Some(Err(_)) => {
+                            if let Some(Err(err)) = changes.next() {
+                                stream_err = Some(err);
+                            }
+                            None
+                        }
+                        _ => None,
+                    }
                 });
                 let mut merged = Merge::new(base, updates);
                 let pieces = group.entries.div_ceil(EXACT_SHARD_ENTRIES);
@@ -145,6 +209,10 @@ pub(super) fn rewrite_shards<'a, I: Iterator<Item = (&'a [u8], Value)>>(
                         reason: "exact rewrite count changed".into(),
                     });
                 }
+                drop(merged);
+                if let Some(err) = stream_err {
+                    return Err(err);
+                }
             }
         }
     }
@@ -166,14 +234,16 @@ impl<B: Iterator, D: Iterator> Merge<B, D> {
 }
 impl<'a, B, D> Merge<B, D>
 where
-    B: Iterator<Item = (&'a [u8], Value)>,
-    D: Iterator<Item = (&'a [u8], Value)>,
+    B: Iterator<Item = (Cow<'a, [u8]>, Value)>,
+    D: Iterator<Item = (Cow<'a, [u8]>, Value)>,
 {
-    pub(super) fn next_entry(&mut self) -> Option<(&'a [u8], Value)> {
+    pub(super) fn next_entry(&mut self) -> Option<(Cow<'a, [u8]>, Value)> {
         match (self.base.peek(), self.changes.peek()) {
-            (Some((base, _)), Some((change, _))) if base < change => self.base.next(),
+            (Some((base, _)), Some((change, _))) if base.as_ref() < change.as_ref() => {
+                self.base.next()
+            }
             (Some((base, _)), Some((change, _))) => {
-                if base == change {
+                if base.as_ref() == change.as_ref() {
                     self.base.next();
                 }
                 self.changes.next()
@@ -185,10 +255,10 @@ where
 }
 impl<'a, B, D> Iterator for Merge<B, D>
 where
-    B: Iterator<Item = (&'a [u8], Value)>,
-    D: Iterator<Item = (&'a [u8], Value)>,
+    B: Iterator<Item = (Cow<'a, [u8]>, Value)>,
+    D: Iterator<Item = (Cow<'a, [u8]>, Value)>,
 {
-    type Item = (&'a [u8], Value);
+    type Item = (Cow<'a, [u8]>, Value);
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {

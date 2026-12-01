@@ -98,7 +98,13 @@ async fn dynamic_decimal_typed_put_checkpoint_round_trip() {
         for (first, values) in [(1, decimals), (4, Arc::new(nested) as ArrayRef)] {
             let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(first..first + 3));
             let records = RecordBatch::try_from_iter([("id", ids), ("value", values)]).unwrap();
-            let receipt = table.put(Put { records }).await.unwrap();
+            let receipt = table
+                .put(Put {
+                    records,
+                    timeout: None,
+                })
+                .await
+                .unwrap();
             assert_eq!(receipt.original.affected_rows, 3);
             table.await_queryable(receipt.revision()).await.unwrap();
         }
@@ -114,7 +120,12 @@ async fn dynamic_decimal_typed_put_checkpoint_round_trip() {
         ])
         .unwrap();
         assert!(matches!(
-            table.put(Put { records }).await,
+            table
+                .put(Put {
+                    records,
+                    timeout: None
+                })
+                .await,
             Err(EngineError::InvalidInput { .. })
         ));
         assert_eq!(table.progress().unwrap().ingested(), before);

@@ -207,9 +207,15 @@ async fn execute_write(
     *submitted_at = Some(submitted);
     context.submissions.fetch_add(1, Ordering::Relaxed);
     let ticket = if matches!(op, Mutation::Delete) {
-        context.table.submit_delete(Delete { keys: batch })?
+        context.table.try_submit_delete(Delete {
+            keys: batch,
+            timeout: None,
+        })?
     } else {
-        context.table.submit_put(Put { records: batch })?
+        context.table.try_submit_put(Put {
+            records: batch,
+            timeout: None,
+        })?
     };
     match ticket.wait_until(end).await {
         Ok(commit) => {

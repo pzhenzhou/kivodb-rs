@@ -49,11 +49,23 @@ pub(super) fn retained_input_bytes(batches: &[RecordBatch]) -> u64 {
 }
 
 /// A payload-free effect indexes only encoded primary keys and tombstones.
-pub(super) fn delete_index_cost(mutations: &[Mutation], retained: u64) -> (u64, u64) {
+pub(super) fn delete_index_cost(
+    mutations: &[Mutation],
+    retained: u64,
+    raw_retained_limit: u64,
+) -> (u64, u64) {
     let key_bytes = mutations.iter().fold(0_u64, |bytes, m| {
         bytes.saturating_add(m.primary_key.len() as u64)
     });
-    crate::common::config::index_revision_cost(mutations.len() as u64, key_bytes, 0, 0, 0, retained)
+    crate::common::config::index_revision_cost(
+        mutations.len() as u64,
+        key_bytes,
+        0,
+        0,
+        0,
+        retained,
+        raw_retained_limit,
+    )
 }
 
 /// Bound even a Delete that matches every input PK. Only one encoded key
@@ -62,6 +74,7 @@ pub(super) fn delete_input_cost(
     definition: &TableDef,
     batch: &RecordBatch,
     retained: u64,
+    raw_retained_limit: u64,
 ) -> Result<(u64, u64), EngineError> {
     let mut bytes = 0_u64;
     KeyCodec::new(definition.limits())
@@ -76,6 +89,7 @@ pub(super) fn delete_input_cost(
         0,
         0,
         retained,
+        raw_retained_limit,
     ))
 }
 
@@ -83,21 +97,23 @@ pub(super) fn index_cost(
     def: &TableDef,
     batch: &RecordBatch,
     retained: u64,
+    raw_retained_limit: u64,
 ) -> Result<(u64, u64), EngineError> {
     let codec = KeyCodec::new(def.limits());
     let bound = codec.bind(def, batch).map_err(invalid)?;
-    bound_index_cost(def, batch.num_rows(), &bound, retained)
+    bound_index_cost(def, batch.num_rows(), &bound, retained, raw_retained_limit)
 }
 
 pub(super) fn update_input_cost(
     def: &TableDef,
     batch: &RecordBatch,
     retained: u64,
+    raw_retained_limit: u64,
 ) -> Result<(u64, u64), EngineError> {
     let bound = KeyCodec::new(def.limits())
         .bind_update_sizes(def, batch)
         .map_err(key_error)?;
-    bound_index_cost(def, batch.num_rows(), &bound, retained)
+    bound_index_cost(def, batch.num_rows(), &bound, retained, raw_retained_limit)
 }
 
 // A matching subsequence can only remove encoded bytes and primary-key runs.
@@ -107,6 +123,7 @@ fn bound_index_cost(
     rows: usize,
     bound: &crate::index::BoundKeys<'_>,
     retained: u64,
+    raw_retained_limit: u64,
 ) -> Result<(u64, u64), EngineError> {
     let mut bytes = 0_u64;
     // Each adjacent run contributes at most one final PK. This bound uses
@@ -164,6 +181,7 @@ fn bound_index_cost(
         def.keys().len() as u64,
         fields.iter().map(|p| p.0.len() as u64).max().unwrap_or(1),
         retained,
+        raw_retained_limit,
     );
     Ok((
         state,

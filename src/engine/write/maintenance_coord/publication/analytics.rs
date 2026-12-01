@@ -365,24 +365,10 @@ pub(super) async fn prepare_analytics(
     }
     #[cfg(test)]
     table.analytics_full_rebases.fetch_add(1, Ordering::Relaxed);
-    let mut roots = IndexSnapshot::empty(&table.definition);
-    let mut through = pin.interval().0;
-    while through < pin.interval().1 {
-        let next = pin.subinterval(through, pin.interval().1)?;
-        let old_roots = Arc::new(roots);
-        let input = old_roots.clone();
-        let definition = table.definition.clone();
-        let config = table.service.config.write.clone();
-        let lease = workspace.clone();
-        let permit = cpu(table).await?;
-        let built = {
-            let _cpu = permit;
-            let _lease = lease;
-            crate::index::snapshot::build(&input, &definition, &next, &config, || false)?
-        };
-        if built.through <= through {
-            return Err(checkpoint::corrupt("analytics survivor progress"));
-        }
+    let rebased = previous.roots.rebase_survivors(snapshot.checkpoint);
+    let (mut roots, overlay_bytes) = if rebased.primary().is_empty() {
+        (rebased, 0)
+    } else {
         let prior = ReadView {
             protection: previous.protection.clone(),
             reader: None,
@@ -391,11 +377,12 @@ pub(super) async fn prepare_analytics(
             base: Some(manifest.clone()),
             directories: Some(snapshot.clone()),
             epoch: previous.epoch,
-            queryable: through,
-            roots: old_roots,
+            queryable: snapshot.checkpoint,
+            roots: Arc::new(IndexSnapshot::empty(&table.definition)),
             tail: pin.clone(),
         };
-        let built = indexing::resolve_base(
+        let built = crate::index::snapshot::Built::from_rebased(rebased, previous.queryable);
+        let resolved = indexing::resolve_base(
             table,
             &prior,
             snapshot.clone(),
@@ -404,10 +391,9 @@ pub(super) async fn prepare_analytics(
             deadline.into_std(),
         )
         .await?;
-        through = built.through;
-        roots = built.roots;
-    }
-    roots.adopt_handoff(handoff)?;
+        (resolved.roots, resolved.overlay_bytes)
+    };
+    roots.adopt_overlay_handoff(handoff, overlay_bytes)?;
     if tokio::time::Instant::now() >= deadline {
         return Err(EngineError::MaintenanceDeadline {
             phase: "analytics survivor rebase",

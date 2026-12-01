@@ -332,6 +332,25 @@ fn publish(
         sample.last_microbatch = built.revisions;
         sample.soft_overruns += u64::from(built.overrun);
         p.index.queryable_raw_bytes = p.runs.prefix_bytes(view.queryable());
+        p.index.anchor_raw_bytes = p.index.anchor_raw_bytes.saturating_add(built.bytes);
+        p.index.anchor_rows = p.index.anchor_rows.saturating_add(built.rows);
+        let cp_cfg = &table.service.config.checkpoint;
+        if (p.index.anchor_raw_bytes >= cp_cfg.batch_bytes
+            || p.index.anchor_rows >= cp_cfg.batch_rows)
+            && p.index.anchors.len() < cp_cfg.max_anchors
+            && p.index
+                .anchors
+                .back()
+                .is_none_or(|last| last.queryable < view.queryable())
+        {
+            p.index.anchors.push_back(super::lanes::CheckpointAnchor {
+                queryable: view.queryable(),
+                overlay_checkpoint: view.checkpoint(),
+                roots: view.roots.clone(),
+            });
+            p.index.anchor_raw_bytes = 0;
+            p.index.anchor_rows = 0;
+        }
         let old = std::mem::replace(&mut p.index.view, view);
         p.index.sample.publication += publish_start.elapsed();
         old

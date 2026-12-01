@@ -25,6 +25,7 @@ pub(super) fn shape(
     retained: u64,
 ) -> Result<WriteShape, EngineError> {
     let mut shape = WriteShape {
+        rows: batch.num_rows() as u64,
         retained,
         schema: batch.schema_ref().fields().size() as u64,
         ..Default::default()

@@ -279,8 +279,9 @@ impl Run<'_> {
                     Instant::now() + Duration::from_secs(deadline_seconds.max(30));
                 let mut backoff = Duration::from_millis(10);
                 let ticket = loop {
-                    match table.submit_put(Put {
+                    match table.try_submit_put(Put {
                         records: batch.clone(),
+                        timeout: None,
                     }) {
                         Ok(ticket) => break ticket,
                         Err(err)
@@ -411,16 +412,19 @@ async fn verify(table: &WriteTable, generator: &Generator, policies: &[Policy]) 
     table
         .put(Put {
             records: generator.batch(&initial_ids, Mutation::Insert, SchemaPhase::Evolved)?,
+            timeout: None,
         })
         .await?;
     table
         .put(Put {
             records: generator.batch(&[-1, -2, -3], Mutation::Correct, SchemaPhase::Evolved)?,
+            timeout: None,
         })
         .await?;
     let last = table
         .delete(Delete {
             keys: generator.batch(&[-3], Mutation::Delete, SchemaPhase::Evolved)?,
+            timeout: None,
         })
         .await?;
     let mut modes = policies.to_vec();

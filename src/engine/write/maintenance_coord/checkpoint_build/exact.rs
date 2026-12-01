@@ -58,10 +58,10 @@ impl<S: DataObjects + 'static> Ready<S> {
         state: &mut FreezeState,
         previous: &DirectorySnapshot,
         checkpoint: u64,
-        changes: &BTreeMap<Vec<u8>, Option<ExactLocation>>,
+        changes: crate::checkpoint::analytics::pk_run::PkChangeRun,
         retired: &mut RetirementCandidates,
     ) -> Result<crate::directory::checkpoint::Completed, EngineError> {
-        let build = crate::directory::checkpoint::Build::capture(
+        let build = crate::directory::checkpoint::Build::capture_run(
             previous,
             changes,
             self.exact_directory.clone(),
@@ -210,7 +210,8 @@ impl<S: DataObjects + 'static> Ready<S> {
             )?
             .wait()
             .await?;
-        state.objects.insert(name, object.clone());
+        state.objects.insert(name.clone(), object.clone());
+        state.artifacts.remove(&name);
         Ok(object)
     }
 }

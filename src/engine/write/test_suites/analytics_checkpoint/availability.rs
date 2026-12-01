@@ -722,7 +722,14 @@ async fn accepted_arrow_slices_release_external_owners() {
                 ("value", value),
             ])
             .unwrap();
-            tickets.push(writer.submit_put(crate::api::Put { records }).unwrap());
+            tickets.push(
+                writer
+                    .try_submit_put(crate::api::Put {
+                        records,
+                        timeout: None,
+                    })
+                    .unwrap(),
+            );
             owners.push(weak);
         }
         let live: usize = owners
@@ -876,7 +883,12 @@ async fn accepted_delete_finishes_through_close_and_resolves_after_replay() {
         .hooks
         .pause_ingest
         .store(true, Ordering::Release);
-    let ticket = writer.submit_delete(Delete { keys }).unwrap();
+    let ticket = writer
+        .try_submit_delete(Delete {
+            keys,
+            timeout: None,
+        })
+        .unwrap();
     let operation = ticket.operation_id().clone();
     crate::write::tests::until(|| writer.inner.hooks.ingest_entered.load(Ordering::Acquire)).await;
     drop(ticket);

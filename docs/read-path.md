@@ -56,6 +56,8 @@ On a cache miss or disk-cache failure, the reader fetches the pinned object vers
 
 ## Bound execution and failure
 
+Query execution (`M_query`) and the read cache (`M_cache`) occupy separate static memory partitions from writes (`M_write`) and maintenance (`M_maint`). A sustained write burst cannot starve query memory, and a large scan cannot consume maintenance memory needed by checkpoints. When a slow streaming query holds an older snapshot across checkpoints, its pinned view retains its memory leases until the cursor drops; write backpressure accounts for those retained bytes without forcing query out-of-memory failures.
+
 The engine bounds requests waiting for planning and reserves execution memory before starting a scan. Workers take file ranges and groups of tail rows from a shared queue. This balances uneven files while keeping concurrency independent of the file count. Sorts and aggregates can spill to bounded local disk. If work cannot fit, the query returns a resource error.
 
 Remote reads share a retry budget and keep the same object version across attempts. Transient failures have an attempt limit and a deadline. If a required object remains unreadable or its integrity check fails again, the result stream reports the failure. A caller can rely on completeness only after successful end of stream. Cancellation stops new work. In-flight reads retain their reservations and snapshot until they finish.

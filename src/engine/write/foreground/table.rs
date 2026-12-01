@@ -115,6 +115,13 @@ impl WriteTable {
             #[cfg(test)]
             hooks: tests::Hooks::default(),
         });
+        inner
+            .service
+            .register_table(inner.definition.identity().clone(), &inner);
+        inner
+            .service
+            .resources
+            .register_write_table(inner.definition.identity().clone());
         let owner = inner.clone();
         owner.service.executors.write.clone().spawn(async move {
             let child = owner.clone();
@@ -178,6 +185,11 @@ impl WriteTable {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .closed = true;
+        self.inner.service.unregister_table(self.identity());
+        self.inner
+            .service
+            .resources
+            .unregister_write_table(self.identity(), EngineError::Closed);
         for owner in self
             .inner
             .file_writers
@@ -396,9 +408,14 @@ impl WriteTable {
                         &self.inner.definition,
                         batch,
                         config.write.index_retained_bytes,
+                        config.write.retained_bytes,
                     )?
                 } else {
-                    input::delete_index_cost(mutations, config.write.index_retained_bytes)
+                    input::delete_index_cost(
+                        mutations,
+                        config.write.index_retained_bytes,
+                        config.write.retained_bytes,
+                    )
                 };
                 (raw, state, scratch.saturating_add(raw))
             }

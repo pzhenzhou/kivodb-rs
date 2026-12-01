@@ -53,6 +53,7 @@ impl RunPin {
         self.root.get(&revision)
     }
 
+    #[cfg(test)]
     pub(crate) fn subinterval(&self, after: u64, through: u64) -> Result<Self, EngineError> {
         if after < self.after || through > self.through || after > through {
             return Err(EngineError::InvalidInput {

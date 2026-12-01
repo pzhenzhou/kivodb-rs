@@ -196,7 +196,13 @@ async fn logical_primary_order_differs_from_exact_order() {
         ],
     )
     .unwrap();
-    let put = table.put(Put { records: input }).await.unwrap();
+    let put = table
+        .put(Put {
+            records: input,
+            timeout: None,
+        })
+        .await
+        .unwrap();
     table.await_queryable(put.revision()).await.unwrap();
     maintenance_tests::checkpoint(&table).await;
     let view = table.read_view().unwrap();
@@ -481,6 +487,7 @@ async fn pk_io_counts_follow_the_footer_model_and_not_file_count() {
             let first = table
                 .put(Put {
                     records: wide_batch(&table, (start..start + batch_rows).collect()),
+                    timeout: None,
                 })
                 .await
                 .unwrap();
@@ -526,6 +533,7 @@ async fn pk_io_counts_follow_the_footer_model_and_not_file_count() {
                 let put = table
                     .put(Put {
                         records: wide_batch(&table, ids.to_vec()),
+                        timeout: None,
                     })
                     .await
                     .unwrap();
@@ -571,6 +579,7 @@ async fn model_put(
     let put = table
         .put(Put {
             records: composite_batch(table, input),
+            timeout: None,
         })
         .await
         .unwrap();

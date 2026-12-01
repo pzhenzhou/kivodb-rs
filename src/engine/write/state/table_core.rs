@@ -1,7 +1,8 @@
 //! Shared core table/service state and request ownership.
+use std::collections::HashMap;
 use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
@@ -110,8 +111,38 @@ pub(crate) struct ServiceCore {
     pub(in crate::write) index_lane: IndexLane<Table>,
     pub(in crate::write) checkpoint_lane: CheckpointLane<Table>,
     pub(in crate::write) maintenance_lane: MaintenanceLane<Table>,
+    pub(in crate::write) active_tables: Mutex<HashMap<LogIdentity, Weak<Table>>>,
     pub(in crate::write) store: Arc<WalStore>,
     pub(in crate::write) wal: WalExecutor,
+}
+
+impl ServiceCore {
+    pub(in crate::write) fn register_table(&self, identity: LogIdentity, table: &Arc<Table>) {
+        let mut tables = self.active_tables.lock().unwrap_or_else(|e| e.into_inner());
+        tables.retain(|_, weak| weak.strong_count() > 0);
+        tables.insert(identity, Arc::downgrade(table));
+    }
+
+    pub(in crate::write) fn unregister_table(&self, identity: &LogIdentity) {
+        self.active_tables
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(identity);
+    }
+
+    /// Trigger an immediate checkpoint on `identity` outside all ledger locks.
+    pub(in crate::write) fn request_urgent_checkpoint(&self, identity: &LogIdentity) {
+        let target = {
+            self.active_tables
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(identity)
+                .and_then(Weak::upgrade)
+        };
+        if let Some(table) = target {
+            let _ = request_maintenance(&table);
+        }
+    }
 }
 
 pub(in crate::write) fn mark_service_failed(service: &ServiceCore) {

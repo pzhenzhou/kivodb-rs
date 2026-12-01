@@ -131,7 +131,10 @@ async fn single_file_rewrite_counts_only_inside_install_window() {
         .unwrap();
     let keys = batch(vec![2]).records.project(&[0]).unwrap();
     let deleted = table
-        .submit_delete(Delete { keys })
+        .try_submit_delete(Delete {
+            keys,
+            timeout: None,
+        })
         .unwrap()
         .wait()
         .await

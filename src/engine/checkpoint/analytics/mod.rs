@@ -1,7 +1,7 @@
 //! Incremental analytics checkpoint construction on one captured ReadView.
 pub(crate) mod data;
 pub(crate) mod metadata;
-
+pub(crate) mod pk_run;
 pub(crate) mod sort;
 
 pub(crate) use crate::format::format_error;

@@ -200,7 +200,7 @@ async fn index_failure_keeps_successful_i_and_close_joins_actual_build() {
     a.inner.index_hooks.fail.store(true, Ordering::Release);
     let result = a.put(batch(vec![1])).await.unwrap();
     until(|| a.inner.index_hooks.entered.load(Ordering::Acquire) == 1).await;
-    let ticket = a.submit_put(batch(vec![2])).unwrap();
+    let ticket = a.try_submit_put(batch(vec![2])).unwrap();
     let id = ticket.operation_id().clone();
     drop(ticket);
     until(|| a.progress().unwrap().ingested().revision == 2).await;
@@ -216,7 +216,7 @@ async fn index_failure_keeps_successful_i_and_close_joins_actual_build() {
         OperationState::Committed(_)
     ));
     assert!(matches!(
-        a.submit_put(batch(vec![3])),
+        a.try_submit_put(batch(vec![3])),
         Err(EngineError::Corruption { .. })
     ));
     let b = &tables[1];
@@ -327,6 +327,7 @@ fn complete_revision_budgets_live_selections_and_tombstones() {
             ],
         )
         .unwrap(),
+        timeout: None,
     };
     let one = make(vec![7, 9, 7], vec!["A", "A", "B"], vec![10, 11, 12]);
     let two = make(vec![7, 9, 7], vec!["C", "A", "D"], vec![20, 21, 22]);
@@ -668,7 +669,8 @@ impl WriteTable {
     ) {
         let def = &self.inner.definition;
         let limit = self.inner.service.config.write.index_retained_bytes;
-        let bound = input::update_input_cost(def, patch, limit).unwrap();
+        let raw_limit = self.inner.service.config.write.retained_bytes;
+        let bound = input::update_input_cost(def, patch, limit, raw_limit).unwrap();
         for mask in 0..(1usize << full.num_rows()) {
             let ordinals = arrow_array::UInt64Array::from_iter_values(
                 (0..full.num_rows())
@@ -676,7 +678,7 @@ impl WriteTable {
                     .map(|n| n as u64),
             );
             let selected = arrow_select::take::take_record_batch(full, &ordinals).unwrap();
-            let actual = input::index_cost(def, &selected, limit).unwrap();
+            let actual = input::index_cost(def, &selected, limit, raw_limit).unwrap();
             assert!(
                 actual.0 <= bound.0 && actual.1 <= bound.1,
                 "mask={mask} actual={actual:?} bound={bound:?}"

@@ -25,6 +25,7 @@ fn update(revision: i64) -> Put {
             ("value", Arc::new(Int64Array::from(readings)) as ArrayRef),
         ])
         .unwrap(),
+        timeout: None,
     }
 }
 

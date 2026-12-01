@@ -24,8 +24,8 @@
 //! Rank 10: TableGarbage       Table::garbage (optional GC turn state)
 //! Rank 11: ExactMaintenance   WriteService::exact_maintenance (exact PK rewrite requests)
 //! Rank 12: TableLeaf          Leaf mutexes that NEVER acquire another write mutex:
-//!                             Table::{pk_source, operation_source, file_writers,
-//!                             checkpoint_writers}, Accepted::lease,
+//!                             ServiceCore::active_tables, Table::{pk_source, operation_source,
+//!                             file_writers, checkpoint_writers}, Accepted::lease,
 //!                             checkpoint_state::Pending::fence, checkpoint_build::Ready::state,
 //!                             operation_id::State
 //! ```

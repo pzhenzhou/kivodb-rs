@@ -2,7 +2,7 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
@@ -12,23 +12,49 @@ use crate::api::{CommitResult, Put, PutTicket, Writer};
 use crate::common::config;
 use crate::common::schema::ValueMode;
 use crate::domain::error::{EngineError, ResourceRejection};
-use crate::resources::Claim;
+use crate::resources::{Claim, Lease, write_credit};
 use crate::write::{input, worker};
 
 impl Writer for WriteTable {
-    fn submit_put(&self, input: Put) -> Result<PutTicket, EngineError> {
-        self.submit(input.records, None)
+    fn try_submit_put(&self, input: Put) -> Result<PutTicket, EngineError> {
+        self.try_submit(input.records, None)
+            .inspect_err(|error| self.log_rejection("try_submit_put -> try_submit", error))
+    }
+
+    async fn submit_put(&self, input: Put) -> Result<PutTicket, EngineError> {
+        self.submit_async(input.records, None, input.timeout)
+            .await
             .inspect_err(|error| self.log_rejection("submit_put -> submit", error))
     }
 
-    fn submit_delete(&self, input: crate::api::Delete) -> Result<PutTicket, EngineError> {
-        self.submit(input.keys, Some(crate::write::mutation::Kind::Delete))
-            .inspect_err(|error| self.log_rejection("submit_delete -> submit", error))
+    fn try_submit_delete(&self, input: crate::api::Delete) -> Result<PutTicket, EngineError> {
+        self.try_submit(input.keys, Some(crate::write::mutation::Kind::Delete))
+            .inspect_err(|error| self.log_rejection("try_submit_delete -> try_submit", error))
     }
 
-    fn submit_update(&self, input: crate::api::Update) -> Result<PutTicket, EngineError> {
-        self.submit(input.records, Some(crate::write::mutation::Kind::Update))
-            .inspect_err(|error| self.log_rejection("submit_update -> submit", error))
+    async fn submit_delete(&self, input: crate::api::Delete) -> Result<PutTicket, EngineError> {
+        self.submit_async(
+            input.keys,
+            Some(crate::write::mutation::Kind::Delete),
+            input.timeout,
+        )
+        .await
+        .inspect_err(|error| self.log_rejection("submit_delete -> submit", error))
+    }
+
+    fn try_submit_update(&self, input: crate::api::Update) -> Result<PutTicket, EngineError> {
+        self.try_submit(input.records, Some(crate::write::mutation::Kind::Update))
+            .inspect_err(|error| self.log_rejection("try_submit_update -> try_submit", error))
+    }
+
+    async fn submit_update(&self, input: crate::api::Update) -> Result<PutTicket, EngineError> {
+        self.submit_async(
+            input.records,
+            Some(crate::write::mutation::Kind::Update),
+            input.timeout,
+        )
+        .await
+        .inspect_err(|error| self.log_rejection("submit_update -> submit", error))
     }
 
     async fn exec(&self, _sql: String) -> Result<CommitResult, EngineError> {
@@ -40,20 +66,28 @@ impl Writer for WriteTable {
     }
 }
 
+struct PreparedSubmit {
+    columns: input::Columns,
+    raw_bytes: u64,
+    bytes: u64,
+    q_work: u64,
+    claims: Vec<Claim>,
+}
+
 impl WriteTable {
     #[track_caller]
     fn log_rejection(&self, path: &'static str, error: &EngineError) {
         crate::common::log::failure("kivodb::write", path, self.identity(), "admission", error);
     }
 
-    fn submit(
+    fn prepare_submit(
         &self,
-        records: arrow_array::RecordBatch,
+        records: &arrow_array::RecordBatch,
         kind: Option<crate::write::mutation::Kind>,
-    ) -> Result<PutTicket, EngineError> {
+    ) -> Result<PreparedSubmit, EngineError> {
         self.available()?;
         let config = &self.inner.service.config;
-        let retained = input::input_bytes(&records);
+        let retained = input::input_bytes(records);
         if retained > config.dynamic.max_input_bytes as u64 {
             return Err(EngineError::ReservationRejected(Arc::new(
                 ResourceRejection {
@@ -78,7 +112,7 @@ impl WriteTable {
                 return Err(error);
             }
         };
-        let shape = input::shape(&self.inner.definition, &records, retained)?;
+        let shape = input::shape(&self.inner.definition, records, retained)?;
         let key_fields = self
             .inner
             .definition
@@ -120,6 +154,7 @@ impl WriteTable {
             paths,
             path_depth,
             self.inner.service.config.write.index_retained_bytes,
+            self.inner.service.config.write.retained_bytes,
         );
         let q_work = q_work.saturating_add((records.num_rows() as u64).saturating_mul(64));
         let mut global = Claim::global(
@@ -133,7 +168,7 @@ impl WriteTable {
             q_state,
             config.write.index_retained_bytes,
         );
-        let mut resources = self.inner.service.resources.lock();
+        let resources = self.inner.service.resources.lock();
         // Measure known keys only when the coarse bound would exclude the request.
         // The final reservation checks both balances again under the ledger lock.
         let q_work = if q_work.saturating_add(bytes) > config.write.index_workspace_bytes
@@ -148,15 +183,16 @@ impl WriteTable {
             };
             let (state, work) = measured(
                 &self.inner.definition,
-                &records,
+                records,
                 config.write.index_retained_bytes,
+                config.write.retained_bytes,
             )
             .unwrap_or((q_state, q_work));
             global.amount = state;
             history.amount = state;
-            resources = self.inner.service.resources.lock();
             work
         } else {
+            drop(resources);
             q_work
         };
         let q_work = q_work.saturating_add(bytes);
@@ -172,49 +208,152 @@ impl WriteTable {
                 },
             )));
         }
+        let claims = vec![
+            Claim::global(
+                "accepted requests",
+                1,
+                self.inner.service.config.write.queue_capacity as u64,
+            ),
+            Claim::global(
+                "accepted bytes",
+                bytes,
+                self.inner.service.config.write.accepted_bytes,
+            ),
+            Claim::history(
+                "raw retained",
+                self.identity(),
+                bytes,
+                self.inner.service.config.write.retained_bytes,
+            ),
+            global,
+            history,
+        ];
+        Ok(PreparedSubmit {
+            columns,
+            raw_bytes: retained,
+            bytes,
+            q_work,
+            claims,
+        })
+    }
+
+    fn try_submit(
+        &self,
+        records: arrow_array::RecordBatch,
+        kind: Option<crate::write::mutation::Kind>,
+    ) -> Result<PutTicket, EngineError> {
+        let prepared = self.prepare_submit(&records, kind)?;
+        let mut resources = self.inner.service.resources.lock();
         let mut gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
         check_available(&self.inner, &gate)?;
         self.inner.service.admission.check()?;
-        self.admit_backlog(&gate, bytes)?;
-        let lease = self.inner.service.resources.reserve(
-            &mut resources,
-            vec![
-                Claim::global(
-                    "accepted requests",
-                    1,
-                    self.inner.service.config.write.queue_capacity as u64,
-                ),
-                Claim::global(
-                    "accepted bytes",
-                    bytes,
-                    self.inner.service.config.write.accepted_bytes,
-                ),
-                Claim::history(
-                    "raw retained",
-                    self.identity(),
-                    bytes,
-                    self.inner.service.config.write.retained_bytes,
-                ),
-                global,
-                history,
-            ],
-            "submit",
-        )?;
+        self.admit_backlog(&gate, prepared.bytes)?;
+        let lease =
+            self.inner
+                .service
+                .resources
+                .reserve(&mut resources, prepared.claims, "submit")?;
         let (completion, receiver) = watch::channel(None);
         gate.accepted += 1;
-        gate.pending_bytes += bytes;
+        gate.pending_bytes += prepared.bytes;
         let accepted = Arc::new(Accepted {
             table: self.inner.clone(),
             operation: OnceLock::new(),
             completion,
             lease: Mutex::new(lease),
-            bytes: AtomicU64::new(bytes),
-            q_workspace: AtomicU64::new(q_work),
+            bytes: AtomicU64::new(prepared.bytes),
+            q_workspace: AtomicU64::new(prepared.q_work),
             accepted: Instant::now(),
             wal_started: Arc::new(AtomicBool::new(false)),
         });
         drop(gate);
         drop(resources);
+        self.finish_submit(
+            accepted,
+            receiver,
+            records,
+            kind,
+            prepared.columns,
+            prepared.bytes,
+        )
+    }
+
+    async fn submit_async(
+        &self,
+        records: arrow_array::RecordBatch,
+        kind: Option<crate::write::mutation::Kind>,
+        timeout: Option<Duration>,
+    ) -> Result<PutTicket, EngineError> {
+        let effective_timeout =
+            timeout.unwrap_or(self.inner.service.config.write.admission_timeout);
+        if effective_timeout.is_zero() {
+            return self.try_submit(records, kind);
+        }
+        let prepared = self.prepare_submit(&records, kind)?;
+        {
+            let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+            check_available(&self.inner, &gate)?;
+            self.admit_backlog(&gate, prepared.bytes)?;
+        }
+        let lease: Lease = match write_credit::admit_write(
+            &self.inner.service.resources,
+            self.identity(),
+            prepared.claims,
+            prepared.raw_bytes,
+            effective_timeout,
+            "submit",
+        )? {
+            write_credit::WriteAdmission::Granted(lease) => lease,
+            write_credit::WriteAdmission::Wait {
+                waiter,
+                heaviest_floating,
+            } => {
+                // Strictly outside Ledger (Rank 0) and all table locks:
+                // drive the heaviest floating borrower to checkpoint first.
+                let target = heaviest_floating.unwrap_or_else(|| self.identity().clone());
+                self.inner.service.request_urgent_checkpoint(&target);
+                waiter.acquire().await?
+            }
+        };
+        let (accepted, receiver) = {
+            let mut gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
+            check_available(&self.inner, &gate)?;
+            self.inner.service.admission.check()?;
+            self.admit_backlog(&gate, prepared.bytes)?;
+            let (completion, receiver) = watch::channel(None);
+            gate.accepted += 1;
+            gate.pending_bytes += prepared.bytes;
+            let accepted = Arc::new(Accepted {
+                table: self.inner.clone(),
+                operation: OnceLock::new(),
+                completion,
+                lease: Mutex::new(lease),
+                bytes: AtomicU64::new(prepared.bytes),
+                q_workspace: AtomicU64::new(prepared.q_work),
+                accepted: Instant::now(),
+                wal_started: Arc::new(AtomicBool::new(false)),
+            });
+            (accepted, receiver)
+        };
+        self.finish_submit(
+            accepted,
+            receiver,
+            records,
+            kind,
+            prepared.columns,
+            prepared.bytes,
+        )
+    }
+
+    fn finish_submit(
+        &self,
+        accepted: Arc<Accepted>,
+        receiver: watch::Receiver<Option<Result<CommitResult, EngineError>>>,
+        records: arrow_array::RecordBatch,
+        kind: Option<crate::write::mutation::Kind>,
+        columns: input::Columns,
+        bytes: u64,
+    ) -> Result<PutTicket, EngineError> {
         // Arrow does not expose the allocation backing a custom buffer. Copy
         // under the accepted byte lease and release caller-owned arrays here.
         let detached = crate::storage::owned_arrays::owned(

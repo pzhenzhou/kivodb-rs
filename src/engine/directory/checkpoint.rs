@@ -2,28 +2,27 @@
 //! The caller owns uploads and publication. This module owns representation,
 //! rewrite selection, retained children, and local installation.
 use std::any::Any;
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::bbtree::{BbtreeDirectory, ExactResources, persist};
-use super::{DirectorySnapshot, ExactDirectory, ExactLocation, ExactMutation, Generation};
+use super::{DirectorySnapshot, ExactDirectory, Generation};
+use crate::checkpoint::analytics::pk_run::PkChangeRun;
 use crate::common::config::ArtifactCaps;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
-use crate::domain::key::EncodedKey;
 use crate::format::ObjectRef;
 
 pub(crate) struct Build {
     base: BbtreeDirectory,
     generation: Generation,
     parent: Generation,
-    mutations: Vec<ExactMutation>,
+    mutations: PkChangeRun,
 }
 impl Build {
-    pub(crate) fn capture(
+    pub(crate) fn capture_run(
         previous: &DirectorySnapshot,
-        changes: &BTreeMap<Vec<u8>, Option<ExactLocation>>,
+        mutations: PkChangeRun,
         path: PathBuf,
         resources: Arc<ExactResources>,
     ) -> Result<Self, EngineError> {
@@ -34,13 +33,6 @@ impl Build {
                 .ok_or_else(|| failure::corrupt("PK generation exhausted"))?,
         );
         let parent = Generation(previous.generation);
-        let mut mutations = Vec::with_capacity(changes.len());
-        for (key, value) in changes {
-            mutations.push(ExactMutation {
-                key: EncodedKey::from_record(key)?,
-                value: value.clone(),
-            });
-        }
         let base = match &previous.exact {
             Some(base) => (base.as_ref() as &dyn Any)
                 .downcast_ref::<BbtreeDirectory>()
@@ -79,25 +71,31 @@ impl Build {
             mutations,
         } = self;
         let identity = base.identity().clone();
-        let delta = persist::delta(&identity, parent, generation, checkpoint, &mutations, caps)?;
+        let delta = persist::delta_stream(
+            &identity,
+            parent,
+            generation,
+            checkpoint,
+            mutations.iter()?,
+            caps,
+        )?;
         let directory = if let Some(cached) = cached {
             cached
         } else {
             let over_download =
                 base.recovery_bytes().saturating_add(delta.len() as u64) > persist::RECOVERY_BYTES;
             let candidate = if over_download || requested {
-                base.rewrite_updated(generation, &mutations)?.directory
+                base.rewrite_updated_stream(generation, &mutations)?
+                    .directory
             } else {
-                match base.batch_upsert(generation, &mutations) {
-                    Ok(directory) => (directory.as_ref() as &dyn Any)
-                        .downcast_ref::<BbtreeDirectory>()
-                        .ok_or_else(|| failure::corrupt("PK update backend changed"))?
-                        .clone(),
+                match base.updated_stream(generation, &mutations) {
+                    Ok(directory) => directory,
                     Err(EngineError::ReservationRejected(rejection))
                         if rejection.dimension == "exact memory layers"
                             && rejection.history.as_ref() == Some(&identity) =>
                     {
-                        base.rewrite_updated(generation, &mutations)?.directory
+                        base.rewrite_updated_stream(generation, &mutations)?
+                            .directory
                     }
                     Err(error) => return Err(error),
                 }

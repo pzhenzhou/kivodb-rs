@@ -318,6 +318,7 @@ mod routing_tests {
                 let put = table
                     .put(Put {
                         records: crate::write::tests::batch(values).records,
+                        timeout: None,
                     })
                     .await
                     .unwrap();

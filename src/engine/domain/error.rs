@@ -22,6 +22,16 @@ pub enum EngineError {
     /// Atomic resource admission failed before ownership was published.
     #[error("resource reservation rejected: {0:?}")]
     ReservationRejected(Arc<ResourceRejection>),
+    /// Write admission timed out waiting for memory credits before WAL or ID assignment.
+    #[error(
+        "write admission timed out for {identity:?} after {waited:?} (needed {needed_bytes} B, available {available_bytes} B)"
+    )]
+    AdmissionTimeout {
+        identity: LogIdentity,
+        waited: std::time::Duration,
+        needed_bytes: u64,
+        available_bytes: u64,
+    },
     #[error("maintenance round deadline before {phase}")]
     MaintenanceDeadline { phase: &'static str },
     /// Source and authority-side-effect evidence retained by the publication owner.
@@ -171,6 +181,7 @@ impl EngineError {
             | Self::CheckpointCapacity { .. }
             | Self::ResourceExhausted { .. }
             | Self::ReservationRejected(_)
+            | Self::AdmissionTimeout { .. }
             | Self::Object(O::ResourceExhausted) => R::Capacity,
             Self::Closed | Self::Dropped | Self::DropPending { .. } | Self::Object(O::Closed) => {
                 R::Lifecycle

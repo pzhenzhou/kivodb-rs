@@ -94,6 +94,7 @@ pub(in crate::write) fn batch(ids: Vec<i64>) -> Put {
             ],
         )
         .unwrap(),
+        timeout: None,
     }
 }
 pub(in crate::write) async fn fixture(

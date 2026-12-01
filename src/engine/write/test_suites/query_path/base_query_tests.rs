@@ -132,7 +132,14 @@ impl Fixture {
             vec![Arc::new(Int64Array::from(keys)), Arc::new(nested)],
         )
         .unwrap();
-        let result = self.table.put(Put { records }).await.unwrap();
+        let result = self
+            .table
+            .put(Put {
+                records,
+                timeout: None,
+            })
+            .await
+            .unwrap();
         self.table.await_queryable(result.revision()).await.unwrap();
     }
 

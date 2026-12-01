@@ -75,10 +75,10 @@ impl Shard {
 
     /// Consume an admitted, strictly ordered stream without copying its keys.
     /// The caller checks key widths and limits the stream to one shard.
-    pub(super) fn build_stream<'a>(
+    pub(super) fn build_stream<K: AsRef<[u8]>>(
         directory: &Path,
         layout: KeyLayout,
-        entries: impl Iterator<Item = (&'a [u8], Value)>,
+        entries: impl Iterator<Item = (K, Value)>,
         local_files: &Arc<LocalFiles>,
     ) -> Result<Arc<Self>, EngineError> {
         let mut entries = entries.peekable();
@@ -86,6 +86,7 @@ impl Shard {
             .peek()
             .ok_or_else(|| corrupt("empty shard stream"))?
             .0
+            .as_ref()
             .to_vec();
         local_files.reclaim()?;
         fs::create_dir_all(directory).map_err(io)?;
@@ -99,11 +100,11 @@ impl Shard {
         let mut owned = local_files.own(path);
         match layout {
             KeyLayout::Fixed16 => {
-                let writer = FileWriter::<[u8; 16], Value>::from_ascending(
-                    entries
-                        .map(|(key, value)| (key.try_into().expect("checked 16-byte key"), value)),
-                )
-                .map_err(|_| corrupt("exact shard order"))?;
+                let writer =
+                    FileWriter::<[u8; 16], Value>::from_ascending(entries.map(|(key, value)| {
+                        (key.as_ref().try_into().expect("checked 16-byte key"), value)
+                    }))
+                    .map_err(|_| corrupt("exact shard order"))?;
                 if writer.len() > EXACT_SHARD_ENTRIES {
                     return Err(corrupt("exact shard exceeds entry limit"));
                 }
@@ -116,7 +117,7 @@ impl Shard {
                 let mut arena = ByteArena::default();
                 let writer =
                     FileWriter::<VarBytes, Value, WithInlineKey, HeapPages>::from_ascending(
-                        entries.map(|(key, value)| (arena.push(key), value)),
+                        entries.map(|(key, value)| (arena.push(key.as_ref()), value)),
                     )
                     .map_err(|_| corrupt("exact shard order"))?;
                 if writer.len() > EXACT_SHARD_ENTRIES {

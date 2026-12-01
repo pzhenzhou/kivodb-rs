@@ -66,6 +66,24 @@ pub(super) async fn install(
             table.service.protection.legacy_authority(&head)?;
         }
         let old = mem::replace(&mut publication.index.view, pending.prepared.clone());
+        let new_checkpoint = pending.current.checkpoint;
+        while publication
+            .index
+            .anchors
+            .front()
+            .is_some_and(|anchor| anchor.queryable <= new_checkpoint)
+        {
+            publication.index.anchors.pop_front();
+        }
+        for anchor in &mut publication.index.anchors {
+            anchor.roots = Arc::new(anchor.roots.rebase_survivors(new_checkpoint));
+        }
+        if publication.index.anchors.is_empty()
+            && publication.index.view.queryable() == new_checkpoint
+        {
+            publication.index.anchor_raw_bytes = 0;
+            publication.index.anchor_rows = 0;
+        }
         publication.index.pause = None;
         checkpoint_state.complete_install(
             head,

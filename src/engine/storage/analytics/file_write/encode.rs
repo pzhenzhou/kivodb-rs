@@ -192,6 +192,23 @@ impl<S: DataObjects> FileWriter<S> {
                 resource: "analytics encoding shape",
             });
         }
+        let scratch_claim = if config.shred_max_fields > 0 {
+            shape
+                .canonical_bytes()
+                .saturating_mul(4)
+                .saturating_add(16 << 20)
+                .min(config.scratch_bytes)
+        } else {
+            shape
+                .canonical_bytes()
+                .saturating_mul(2)
+                .saturating_add(4 << 20)
+                .min(config.scratch_bytes)
+        };
+        let footer_claim = (shape.canonical_bytes() / 4)
+            .max(shape.array_nodes.saturating_mul(2048))
+            .max(4 << 20)
+            .min(config.footer_bytes);
         let active = self.registry.enter()?;
         let admission = crate::resources::encoding::admit(
             &self.ledger,
@@ -205,12 +222,12 @@ impl<S: DataObjects> FileWriter<S> {
                 ),
                 Claim::global(
                     "file scratch",
-                    config.scratch_bytes,
+                    scratch_claim,
                     config.scratch_bytes * config.jobs as u64,
                 ),
                 Claim::global(
                     "file footer",
-                    config.footer_bytes,
+                    footer_claim,
                     config.footer_bytes * config.jobs as u64,
                 ),
                 Claim::global(
@@ -242,7 +259,7 @@ impl<S: DataObjects> FileWriter<S> {
             let joined = task::spawn_blocking(move || {
                 let _active = work_active;
                 let _lease = lease;
-                owner.encode_blocking(batch, temporary, &runtime)
+                owner.encode_blocking(batch, temporary, scratch_claim, footer_claim, &runtime)
             })
             .await;
             let _ = reply.send(joined.map_err(join_error).and_then(|r| r));
@@ -255,6 +272,8 @@ impl<S: DataObjects> FileWriter<S> {
         &self,
         batch: RecordBatch,
         temporary: Arc<Lease>,
+        scratch_limit: u64,
+        footer_limit: u64,
         runtime: &Handle,
     ) -> Result<Vec<Arc<EncodedFile>>, EngineError> {
         fs::create_dir_all(&self.directory).map_err(local)?;
@@ -331,10 +350,8 @@ impl<S: DataObjects> FileWriter<S> {
                     failure: None,
                 };
                 let logical = compact.schema();
-                let workspace = self
-                    .config
-                    .scratch_bytes
-                    .saturating_sub(shape.canonical_bytes().saturating_mul(2));
+                let workspace =
+                    scratch_limit.saturating_sub(shape.canonical_bytes().saturating_mul(2));
                 let mut dynamic_layout = None;
                 let compact = if allow_shredding
                     && logical
@@ -354,9 +371,8 @@ impl<S: DataObjects> FileWriter<S> {
                             after.data_type() == before.data_type()
                                 || after.data_type().size() as u64 <= FILE_METADATA_BYTES / 2
                         })
-                        && DataInput::inspect(&shredded).is_ok_and(|s| {
-                            s.canonical_bytes().saturating_mul(2) <= self.config.scratch_bytes
-                        })
+                        && DataInput::inspect(&shredded)
+                            .is_ok_and(|s| s.canonical_bytes().saturating_mul(2) <= scratch_limit)
                     {
                         dynamic_layout = logical
                             .fields()
@@ -379,7 +395,7 @@ impl<S: DataObjects> FileWriter<S> {
                     compact,
                     logical,
                     &mut sink,
-                    self.config.footer_bytes,
+                    footer_limit,
                 ));
                 if let Err(error) = written {
                     let failure = sink.failure.take();

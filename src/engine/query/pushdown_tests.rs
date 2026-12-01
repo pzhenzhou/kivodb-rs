@@ -667,7 +667,14 @@ impl Fixture {
                 ],
             )
             .unwrap();
-            let outcome = self.table.put(Put { records }).await.unwrap();
+            let outcome = self
+                .table
+                .put(Put {
+                    records,
+                    timeout: None,
+                })
+                .await
+                .unwrap();
             self.table
                 .await_queryable(outcome.revision())
                 .await

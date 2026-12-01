@@ -85,9 +85,9 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                         },
                         publication: Some(id.clone()),
                         utilization: Utilization {
-                            winners: data.files.iter().map(|f| f.data.rows()).sum(),
+                            winners: data.files.iter().map(|f| f.rows).sum(),
                             result_records: view.queryable() - view.checkpoint(),
-                            artifact_bytes: data.files.iter().map(|f| f.data.length()).sum(),
+                            artifact_bytes: data.files.iter().map(|f| f.length).sum(),
                             artifact_count: data.files.len(),
                             workspace_bytes: config.memory_bytes,
                             build_time: started.elapsed(),
@@ -214,9 +214,9 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                         },
                         publication: Some(id.clone()),
                         utilization: Utilization {
-                            winners: data.files.iter().map(|f| f.data.rows()).sum(),
+                            winners: data.files.iter().map(|f| f.rows).sum(),
                             result_records: view.queryable() - view.checkpoint(),
-                            artifact_bytes: data.files.iter().map(|f| f.data.length()).sum(),
+                            artifact_bytes: data.files.iter().map(|f| f.length).sum(),
                             artifact_count: data.files.len(),
                             workspace_bytes: config.memory_bytes,
                             build_time: started.elapsed(),

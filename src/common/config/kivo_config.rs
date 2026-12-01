@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 
 use config::{Config, ConfigError, Environment, File, FileFormat, Map, Source, Value, ValueKind};
@@ -17,6 +18,7 @@ pub struct KivoConfig {
     pub format_version: u32,
     #[serde(rename = "env")]
     pub environment: String,
+    pub resources: super::ResourceConfig,
     pub threads: super::ThreadConfig,
     pub s3: S3Config,
     pub objects: super::ObjectLimits,
@@ -39,6 +41,7 @@ impl Default for KivoConfig {
         Self {
             format_version: FORMAT_VERSION,
             environment: "dev".into(),
+            resources: super::ResourceConfig::default(),
             threads: super::ThreadConfig::default(),
             s3: S3Config::default(),
             objects: super::ObjectLimits::default(),
@@ -73,6 +76,7 @@ impl KivoConfig {
         let defaults = Config::try_from(&Self::default())?;
         let shape = defaults.collect()?;
         let mut explicit_wal_dir = false;
+        let mut explicit_keys = HashSet::new();
         let mut builder = Config::builder().add_source(defaults.clone());
         if let Some(path) = path {
             let fields = File::from(path)
@@ -83,7 +87,7 @@ impl KivoConfig {
                 !fields.contains_key("env"),
                 "TOML: env is environment-only; use KIVODB_ENV",
             )?;
-            check_shape(&fields, &shape, "", false)?;
+            check_shape(&fields, &shape, "", false, Some(&mut explicit_keys))?;
             explicit_wal_dir = fields.get("wal").is_some_and(
                 |value| matches!(&value.kind, ValueKind::Table(table) if table.contains_key("dir")),
             );
@@ -109,19 +113,35 @@ impl KivoConfig {
                 &format!("environment field {key:?} must select a setting"),
             )?;
             explicit_wal_dir |= key == "wal.dir";
+            explicit_keys.insert(key.clone());
             builder = builder.set_override(key, value)?;
         }
         let merged = builder.build()?;
         // config permits weak scalar conversions. Reject cross-type values while
         // still letting a valid environment override replace an invalid file value.
-        check_shape(&merged.collect()?, &shape, "", true)?;
-        let config: Self = merged.try_deserialize()?;
+        check_shape(&merged.collect()?, &shape, "", true, None)?;
+        let mut config: Self = merged.try_deserialize()?;
         ensure(
             config.environment != "prod" || explicit_wal_dir,
             "prod requires an explicit wal.dir on a persistent volume",
         )?;
+        super::resources::apply_resources(&mut config, &explicit_keys)?;
         config.validate()?;
         Ok(config)
+    }
+
+    /// Derive fine-grained memory and disk budgets from `resources.memory_limit`
+    /// and `resources.local_disk_space` if they have not already been applied.
+    pub fn resolve_resources(&mut self) -> Result<super::CapacityProfile, ConfigError> {
+        if self.resources.applied {
+            return Ok(self.capacity_profile());
+        }
+        super::resources::apply_resources(self, &HashSet::new())
+    }
+
+    /// Compute the effective startup capacity profile for this configuration.
+    pub fn capacity_profile(&self) -> super::CapacityProfile {
+        super::CapacityProfile::from_effective(self)
     }
 
     /// Validate effective values without I/O. File/environment provenance rules
@@ -138,6 +158,7 @@ impl KivoConfig {
             ),
             "KIVODB_ENV must be dev, test, staging, or prod",
         )?;
+        self.resources.validate()?;
         self.threads.groups()?;
         self.s3.validate()?;
         self.objects.validate()?;
@@ -206,6 +227,7 @@ fn check_shape(
     defaults: &Map<String, Value>,
     prefix: &str,
     check_values: bool,
+    mut explicit: Option<&mut HashSet<String>>,
 ) -> Result<(), ConfigError> {
     for (key, value) in fields {
         let path = format!("{prefix}{key}");
@@ -216,45 +238,55 @@ fn check_shape(
             let ValueKind::Table(fields) = &value.kind else {
                 return Err(ConfigError::Message(format!("{path} must be a table")));
             };
-            check_shape(fields, children, &format!("{path}."), check_values)?;
-        } else if check_values {
-            let valid = match (&expected.kind, &value.kind) {
-                // Nil defaults mean optional nonnegative integers. Currently only
-                // query.cache.disk_io_threads uses this rule. Adding an optional
-                // field of another type requires changing this rule.
-                (ValueKind::Nil, ValueKind::Nil) => true,
-                (ValueKind::String(_), ValueKind::String(_))
-                | (ValueKind::Boolean(_), ValueKind::Boolean(_)) => true,
-                (ValueKind::Boolean(_), ValueKind::String(text)) => {
-                    matches!(text.as_str(), "true" | "false")
-                }
-                (ValueKind::Float(_), ValueKind::Float(number)) => number.is_finite(),
-                (ValueKind::Float(_), ValueKind::String(text)) => {
-                    text.trim() == text && text.parse::<f64>().is_ok_and(f64::is_finite)
-                }
-                (
-                    ValueKind::Nil | ValueKind::I64(_) | ValueKind::U64(_),
-                    ValueKind::I64(number),
-                ) => *number >= 0,
-                (
-                    ValueKind::Nil | ValueKind::I64(_) | ValueKind::U64(_),
-                    ValueKind::U64(number),
-                ) => *number <= i64::MAX as u64,
-                (
-                    ValueKind::Nil | ValueKind::I64(_) | ValueKind::U64(_),
-                    ValueKind::String(text),
-                ) => {
-                    !text.is_empty()
-                        && (text == "0" || !text.starts_with('0'))
-                        && text.bytes().all(|byte| byte.is_ascii_digit())
-                        && text.parse::<i64>().is_ok()
-                }
-                _ => false,
-            };
-            ensure(
-                valid,
-                &format!("{path} has an invalid value type or integer range"),
+            check_shape(
+                fields,
+                children,
+                &format!("{path}."),
+                check_values,
+                explicit.as_deref_mut(),
             )?;
+        } else {
+            if let Some(set) = explicit.as_deref_mut() {
+                set.insert(path.clone());
+            }
+            if check_values {
+                let valid = match (&expected.kind, &value.kind) {
+                    // Nil defaults mean optional nonnegative integers (disk_io_threads,
+                    // resources.memory_limit, resources.local_disk_space).
+                    (ValueKind::Nil, ValueKind::Nil) => true,
+                    (ValueKind::String(_), ValueKind::String(_))
+                    | (ValueKind::Boolean(_), ValueKind::Boolean(_)) => true,
+                    (ValueKind::Boolean(_), ValueKind::String(text)) => {
+                        matches!(text.as_str(), "true" | "false")
+                    }
+                    (ValueKind::Float(_), ValueKind::Float(number)) => number.is_finite(),
+                    (ValueKind::Float(_), ValueKind::String(text)) => {
+                        text.trim() == text && text.parse::<f64>().is_ok_and(f64::is_finite)
+                    }
+                    (
+                        ValueKind::Nil | ValueKind::I64(_) | ValueKind::U64(_),
+                        ValueKind::I64(number),
+                    ) => *number >= 0,
+                    (
+                        ValueKind::Nil | ValueKind::I64(_) | ValueKind::U64(_),
+                        ValueKind::U64(number),
+                    ) => *number <= i64::MAX as u64,
+                    (
+                        ValueKind::Nil | ValueKind::I64(_) | ValueKind::U64(_),
+                        ValueKind::String(text),
+                    ) => {
+                        !text.is_empty()
+                            && (text == "0" || !text.starts_with('0'))
+                            && text.bytes().all(|byte| byte.is_ascii_digit())
+                            && text.parse::<i64>().is_ok()
+                    }
+                    _ => false,
+                };
+                ensure(
+                    valid,
+                    &format!("{path} has an invalid value type or integer range"),
+                )?;
+            }
         }
     }
     Ok(())

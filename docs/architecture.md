@@ -39,7 +39,19 @@ A query pins one history, schema and generation plus the recent rows it needs. A
 
 ## Resource policy
 
-Reads, writes and maintenance share the host's CPU, memory, disk and object-store bandwidth. Indexing needs capacity to advance Q. Checkpoints need capacity to advance C and release old WAL and memory. The engine reserves capacity for both even during a large scan or compaction. When ingestion outpaces maintenance, it applies backpressure before accepting more work.
+Reads, writes and maintenance share the host's CPU, memory, disk and object-store bandwidth. Indexing needs capacity to advance Q. Checkpoints need capacity to advance C and release old WAL and memory. The engine reserves capacity for both even during a large scan or compaction.
+
+Operators configure two primary capacity knobs: `resources.memory_limit` and `resources.local_disk_space`. When omitted, the engine detects container or host memory (minimum 512 MiB) and defaults local disk space to 32 GiB (minimum 2 GiB). From these two limits, the engine derives five static memory partitions and five local disk partitions at startup:
+
+- **Maintenance (`M_maint`)**: Fixed floor for checkpoint encoding, sorting, uploads, compaction and garbage collection. Reads and writes cannot borrow from this partition.
+- **Write buffer (`M_write`)**: Retained raw batches, indexed tail snapshots and in-memory primary-key directory layers.
+- **Wait queue (`W_wait`)**: Bounded memory for pending write batches waiting under backpressure.
+- **Query execution (`M_query`)**: Memory reserved for SQL planning, scanning, hashing and sorting.
+- **Read cache (`M_cache`)**: In-memory cache for immutable segments, footers and filters.
+
+Detailed subsystem settings remain optional overrides. Validation rejects overrides whose combined demand exceeds the configured memory or local disk limit. `Database::capacity_profile()` reports the derived partition sizes and effective concurrency bounds.
+
+Within `M_write`, a process-wide credit pool manages write backpressure. Each active table receives an exclusive credit floor and borrows extra capacity from a shared floating pool. Released credits return to the floating pool first. When a table cannot fit a write batch, the engine triggers an urgent checkpoint on the table holding the most floating credits and queues the request within `W_wait` until credits are released or the write's admission timeout expires.
 
 Admission accounts for retained bytes as well as task count. A small slice can keep a large buffer alive. A cancelled request can leave I/O in flight. In both cases, the work that holds the resource keeps its reservation until release. Budgets guide admission and leave headroom for dependency allocations and the operating system.
 

@@ -82,22 +82,15 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
                 .map_err(wal_rejected)?;
                 let size_hint = payload.size_hint().map_err(wal_rejected)?;
                 let cost = input::input_bytes(&batch)
-                    .saturating_mul(2)
                     .saturating_add(payload.retained_bytes())
-                    .saturating_add(
-                        mutations
-                            .iter()
-                            .map(|m| m.primary_key.capacity() as u64 + 128)
-                            .sum::<u64>(),
-                    )
-                    .saturating_add(size_hint.saturating_add(20).saturating_mul(3))
+                    .saturating_add(size_hint.saturating_add(20).saturating_mul(2))
                     .saturating_add(4096);
                 owner.tighten(cost)?;
                 let raw_cost = input::input_bytes(&batch)
                     .saturating_add(
                         mutations
                             .iter()
-                            .map(|m| m.primary_key.capacity() as u64 + 128)
+                            .map(|m| m.primary_key.capacity() as u64 + 64)
                             .sum::<u64>(),
                     )
                     .saturating_add(2048);
@@ -105,6 +98,7 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
                     &owner.table.definition,
                     &batch,
                     owner.table.service.config.write.index_retained_bytes,
+                    owner.table.service.config.write.retained_bytes,
                 )?;
                 let scratch = scratch.saturating_add(raw_cost);
                 let mut lease = owner.lease.lock().unwrap_or_else(|e| e.into_inner());

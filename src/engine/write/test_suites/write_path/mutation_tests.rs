@@ -98,6 +98,7 @@ async fn native_mutations_survive_index_lag_checkpoint_and_restart() {
                 Some(&[1, 2, 3]),
                 Some(&[Some("old"), Some("two"), Some("three")]),
             ),
+            timeout: None,
         })
         .await
         .unwrap();
@@ -108,13 +109,15 @@ async fn native_mutations_survive_index_lag_checkpoint_and_restart() {
         }
         objects.ranges.lock().unwrap().requests.clear();
         let left = w
-            .submit_update(Update {
+            .try_submit_update(Update {
                 records: cols(&[1, 99, 1], Some(&[6, 2, 7]), None),
+                timeout: None,
             })
             .unwrap();
         let right = w
-            .submit_update(Update {
+            .try_submit_update(Update {
                 records: cols(&[1], None, Some(&[Some("new")])),
+                timeout: None,
             })
             .unwrap();
         assert_eq!(left.wait().await.unwrap().original.affected_rows, 2);
@@ -130,20 +133,23 @@ async fn native_mutations_survive_index_lag_checkpoint_and_restart() {
         let null = w
             .update(Update {
                 records: cols(&[2], None, Some(&[None])),
+                timeout: None,
             })
             .await
             .unwrap();
         let before = w.progress().unwrap().ingested();
         assert!(
             w.delete(Delete {
-                keys: cols(&[2], Some(&[9]), None)
+                keys: cols(&[2], Some(&[9]), None),
+                timeout: None
             })
             .await
             .is_err()
         );
         assert!(
             w.update(Update {
-                records: cols(&[2], None, None)
+                records: cols(&[2], None, None),
+                timeout: None
             })
             .await
             .is_err()
@@ -158,11 +164,19 @@ async fn native_mutations_survive_index_lag_checkpoint_and_restart() {
             ),
         ])
         .unwrap();
-        assert!(w.update(Update { records: invalid }).await.is_err());
+        assert!(
+            w.update(Update {
+                records: invalid,
+                timeout: None
+            })
+            .await
+            .is_err()
+        );
         assert_eq!(w.progress().unwrap().ingested(), before);
         let deleted = w
             .delete(Delete {
                 keys: cols(&[3, 3, 99], None, None),
+                timeout: None,
             })
             .await
             .unwrap();
@@ -170,6 +184,7 @@ async fn native_mutations_survive_index_lag_checkpoint_and_restart() {
         let noop = w
             .update(Update {
                 records: cols(&[3], Some(&[6]), None),
+                timeout: None,
             })
             .await
             .unwrap();
@@ -177,6 +192,7 @@ async fn native_mutations_survive_index_lag_checkpoint_and_restart() {
         let noop_delete = w
             .delete(Delete {
                 keys: cols(&[99], None, None),
+                timeout: None,
             })
             .await
             .unwrap();
@@ -205,6 +221,7 @@ async fn native_mutations_survive_index_lag_checkpoint_and_restart() {
         }
         w.put(Put {
             records: cols(&[3], Some(&[7]), Some(&[Some("back")])),
+            timeout: None,
         })
         .await
         .unwrap();
@@ -214,13 +231,15 @@ async fn native_mutations_survive_index_lag_checkpoint_and_restart() {
         );
         // Either commit order is legal. The receipts specify the serial outcome.
         let erase = w
-            .submit_delete(Delete {
+            .try_submit_delete(Delete {
                 keys: cols(&[3], None, None),
+                timeout: None,
             })
             .unwrap();
         let patch = w
-            .submit_update(Update {
+            .try_submit_update(Update {
                 records: cols(&[3], Some(&[9]), None),
+                timeout: None,
             })
             .unwrap();
         let (erase, patch) = tokio::join!(erase.wait(), patch.wait());
@@ -287,6 +306,7 @@ async fn correctness_dictionary_keys_survive_wal_and_checkpoint() {
         let err = w
             .put(Put {
                 records: with_ids(&batch, bad),
+                timeout: None,
             })
             .await
             .unwrap_err();
@@ -299,6 +319,7 @@ async fn correctness_dictionary_keys_survive_wal_and_checkpoint() {
     let err = w
         .put(Put {
             records: with_ids(&batch, oversized),
+            timeout: None,
         })
         .await
         .unwrap_err();
@@ -323,7 +344,13 @@ async fn correctness_dictionary_keys_survive_wal_and_checkpoint() {
         ),
         batch,
     ] {
-        let result = w.put(Put { records }).await.unwrap();
+        let result = w
+            .put(Put {
+                records,
+                timeout: None,
+            })
+            .await
+            .unwrap();
         assert_eq!(result.original.affected_rows, 3);
         w.await_queryable(result.revision()).await.unwrap();
         assert_eq!(rows(&w, "").await, expected);
@@ -336,6 +363,7 @@ async fn correctness_dictionary_keys_survive_wal_and_checkpoint() {
                 &cols(&[1], Some(&[30]), Some(&[Some("c")])),
                 dict(vec![Some(1)], values.clone()),
             ),
+            timeout: None,
         })
         .await
         .unwrap();
@@ -358,6 +386,7 @@ async fn correctness_dictionary_keys_survive_wal_and_checkpoint() {
     let r = w
         .update(Update {
             records: with_ids(&cols(&[1], Some(&[42]), None), keys.clone()),
+            timeout: None,
         })
         .await
         .unwrap();
@@ -366,6 +395,7 @@ async fn correctness_dictionary_keys_survive_wal_and_checkpoint() {
     let r = w
         .delete(Delete {
             keys: with_ids(&cols(&[1], None, None), keys),
+            timeout: None,
         })
         .await
         .unwrap();

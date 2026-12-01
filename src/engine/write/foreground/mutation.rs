@@ -173,6 +173,7 @@ pub(super) async fn prepare(
                 .ok_or_else(|| input::invalid("missing primary key"))?;
             let mut columns = Vec::with_capacity(schema.fields().len());
             let mut shape = WriteShape {
+                rows: rows.patch.len() as u64,
                 schema: schema.fields().size() as u64,
                 ..Default::default()
             };
@@ -261,7 +262,7 @@ pub(super) async fn prepare(
     };
     let key_bytes = mutations
         .iter()
-        .map(|m| m.primary_key.capacity() as u64 + 128)
+        .map(|m| m.primary_key.capacity() as u64 + 64)
         .sum::<u64>();
     let raw = batch
         .as_ref()
@@ -269,10 +270,17 @@ pub(super) async fn prepare(
         .saturating_add(key_bytes)
         .saturating_add(2048);
     let (state, scratch) = match &batch {
-        Some(batch) => {
-            input::index_cost(&table.definition, batch, config.write.index_retained_bytes)?
-        }
-        None => input::delete_index_cost(&mutations, config.write.index_retained_bytes),
+        Some(batch) => input::index_cost(
+            &table.definition,
+            batch,
+            config.write.index_retained_bytes,
+            config.write.retained_bytes,
+        )?,
+        None => input::delete_index_cost(
+            &mutations,
+            config.write.index_retained_bytes,
+            config.write.retained_bytes,
+        ),
     };
     let workspace = scratch.saturating_add(raw);
     if workspace > config.write.index_workspace_bytes {

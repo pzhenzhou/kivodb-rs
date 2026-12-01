@@ -44,6 +44,13 @@ pub(crate) struct Reader {
     chunk_bytes: u64,
 }
 impl Run {
+    pub(crate) fn dir(&self) -> PathBuf {
+        self.path
+            .parent()
+            .expect("sort run has parent directory")
+            .to_path_buf()
+    }
+
     pub(crate) fn open(&self, chunk_bytes: u64) -> Result<Reader, EngineError> {
         let reader =
             StreamReader::try_new(File::open(&self.path).map_err(io)?, None).map_err(corrupt)?;

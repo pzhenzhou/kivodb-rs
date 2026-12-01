@@ -232,7 +232,7 @@ async fn analytics_compaction_actual_no_benefit_cleans_output_and_is_not_rebuilt
     let local = Directory::reserved(path.clone(), permit);
     let mut actual = config.checkpoint.clone();
     actual.rows_per_file = 4; // Force an encoding split that the estimate did not predict.
-    let input = Input { view };
+    let input = Input::new(view);
     let result = backend
         .compact(input, local, actual, Some(readers.clone()))
         .await;

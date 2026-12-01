@@ -70,6 +70,7 @@ async fn put(
     let outcome = table
         .put(Put {
             records: batch(values),
+            timeout: None,
         })
         .await
         .unwrap();
@@ -500,6 +501,7 @@ async fn compound_primary_model(kind: MutationKind) {
         let first = table
             .put(Put {
                 records: compound_batch(1, 10, 1),
+                timeout: None,
             })
             .await
             .unwrap();
@@ -513,6 +515,7 @@ async fn compound_primary_model(kind: MutationKind) {
                 table
                     .put(Put {
                         records: compound_batch(1, 10, 2),
+                        timeout: None,
                     })
                     .await
                     .unwrap();

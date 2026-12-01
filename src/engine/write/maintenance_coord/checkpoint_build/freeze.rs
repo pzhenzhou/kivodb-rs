@@ -63,7 +63,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                             min: file.cluster_min.clone(),
                             max: file.cluster_max.clone(),
                         },
-                        file.data.rows(),
+                        file.rows,
                     )
                 })
                 .collect();
@@ -140,7 +140,21 @@ impl<S: DataObjects + 'static> Ready<S> {
         let mut statistics_reservations = Vec::new();
         let statistics_schema =
             crate::checkpoint::analytics::metadata::statistics_schema(self.view.schema());
-        let mut primary_changes = BTreeMap::new();
+        // Upload data, sparse, and bloom artifacts with bounded concurrency and
+        // immediately drop each local temporary file once S3 confirms its identity.
+        self.upload_files(
+            state,
+            &self.writer,
+            deadline,
+            self.config.upload_concurrency,
+            false,
+        )
+        .await?;
+        let mut pk_writer = crate::checkpoint::analytics::pk_run::PkChangeWriter::new(
+            state.data.sorted.dir(),
+            self.config.analytics_sort_chunk_bytes(),
+            self.config.temp_bytes,
+        );
         let sorted = state
             .data
             .sorted
@@ -195,58 +209,27 @@ impl<S: DataObjects + 'static> Ready<S> {
             }
             let file = state.data.files[i].clone();
             let data_name = format!("data-{}", file.id);
-            let data = if let Some(data) = state.objects.get(&data_name) {
-                data.clone()
-            } else {
-                let uploaded = self
-                    .writer
-                    .upload_before(
-                        file.data.clone(),
-                        self.key(&data_name)?,
-                        deadline,
-                        Some(self.output.clone()),
-                    )?
-                    .wait()
-                    .await?;
-                state
+            let data = state
+                .objects
+                .get(&data_name)
+                .cloned()
+                .ok_or_else(|| corrupt("missing uploaded data reference"))?;
+            let mut refs = Vec::with_capacity(1 + file.blooms.len());
+            let sparse_name = format!("sparse-{}", file.id);
+            let sparse_ref = state
+                .objects
+                .get(&sparse_name)
+                .cloned()
+                .ok_or_else(|| corrupt("missing uploaded sparse reference"))?;
+            refs.push((None, sparse_ref));
+            for (key, _) in &file.blooms {
+                let bloom_name = format!("bloom-{}-{key}", file.id);
+                let bloom_ref = state
                     .objects
-                    .insert(data_name.clone(), uploaded.data.clone());
-                uploaded.data
-            };
-            let mut refs = Vec::new();
-            let mut artifacts = vec![(
-                format!("sparse-{}", file.id),
-                ObjectKind::Sparse,
-                file.sparse.clone(),
-                None,
-            )];
-            artifacts.extend(file.blooms.iter().map(|(key, bytes)| {
-                (
-                    format!("bloom-{}-{key}", file.id),
-                    ObjectKind::Bloom,
-                    bytes.clone(),
-                    Some(*key),
-                )
-            }));
-            for (name, kind, bytes, key) in artifacts {
-                let reference = if let Some(object) = state.objects.get(&name) {
-                    object.clone()
-                } else {
-                    let object = self
-                        .writer
-                        .upload_object_owned(
-                            bytes,
-                            self.key(&name)?,
-                            kind,
-                            Some(deadline),
-                            Some(self.output.clone()),
-                        )?
-                        .wait()
-                        .await?;
-                    state.objects.insert(name, object.clone());
-                    object
-                };
-                refs.push((key, reference));
+                    .get(&bloom_name)
+                    .cloned()
+                    .ok_or_else(|| corrupt("missing uploaded bloom reference"))?;
+                refs.push((Some(*key), bloom_ref));
             }
             // This descriptor contains only object identities. Statistics and
             // Bloom payloads stay in their binary artifacts.
@@ -263,7 +246,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 DataFileRef::new(
                     file.id.clone(),
                     data,
-                    file.data.rows(),
+                    file.rows,
                     *self.view.schema().fingerprint(),
                     1,
                     format
@@ -284,7 +267,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                     previous.identity.table_id.clone(),
                     previous.identity.history_epoch.clone(),
                     file.id,
-                    file.data.rows(),
+                    file.rows,
                     0,
                     SelectionMode::None,
                 )
@@ -347,7 +330,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 key: file_key.clone(),
                 value: Some(file_state),
             });
-            for ordinal in 0..file.data.rows() {
+            for ordinal in 0..file.rows {
                 let row = sorted
                     .next_async()
                     .await?
@@ -355,11 +338,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 if row.cluster < file.cluster_min || row.cluster > file.cluster_max {
                     return Err(corrupt("final cluster extent"));
                 }
-                charge(
-                    &mut mutation_bytes,
-                    (row.primary.len() + file_key.encoded().len() + 256) as u64,
-                    self.config.memory_bytes,
-                )?;
+                let mut skip_pk = false;
                 if let (Some(commit), Some(mapping)) = (&commit, &self.mapping) {
                     let origin = commit
                         .origins
@@ -378,10 +357,11 @@ impl<S: DataObjects + 'static> Ready<S> {
                     );
                     if origin.deleted {
                         expected_skips.insert(row.primary.clone());
+                        skip_pk = true;
                     }
                 }
-                if primary_changes
-                    .insert(
+                if !skip_pk {
+                    pk_writer.push(
                         row.primary,
                         Some(ExactLocation {
                             stamp: VersionStamp {
@@ -391,10 +371,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                             file: file_key.clone(),
                             ordinal,
                         }),
-                    )
-                    .is_some()
-                {
-                    return Err(corrupt("duplicate PK winner"));
+                    )?;
                 }
             }
         }
@@ -407,12 +384,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 let physical = codec
                     .physical_primary(self.view.schema(), format.layout(), key)
                     .map_err(crate::checkpoint::key_error)?;
-                charge(
-                    &mut mutation_bytes,
-                    physical.as_bytes().len() as u64 + 256,
-                    self.config.memory_bytes,
-                )?;
-                primary_changes.insert(physical.as_bytes().to_vec(), None);
+                pk_writer.push(physical.as_bytes().to_vec(), None)?;
             }
         }
         for key in &self.removed {
@@ -645,25 +617,11 @@ impl<S: DataObjects + 'static> Ready<S> {
             return Err(corrupt("operation already in base"));
         }
         self.check_exact_origins(&previous, &expectations, &expected_skips)?;
-        for key in &expected_skips {
-            primary_changes.remove(key);
-        }
-        debug_assert!(
-            expectations.keys().all(|key| {
-                expected_skips.contains(key)
-                    || primary_changes.get(key).is_some_and(|location| {
-                        location.as_ref().is_some_and(|location| {
-                            output_states.iter().any(|file| {
-                                location.file == FileKey::from_file(file.data())
-                                    && location.ordinal < file.data().row_count()
-                            })
-                        })
-                    })
-            }),
-            "every surviving compaction output has its new exact location"
-        );
+        let primary_changes = tokio::task::spawn_blocking(move || pk_writer.finish())
+            .await
+            .map_err(crate::checkpoint::worker_error)??;
         let exact = Some(
-            self.exact_directory(state, &previous, target, &primary_changes, &mut retired)
+            self.exact_directory(state, &previous, target, primary_changes, &mut retired)
                 .await?,
         );
         if let (Some(commit), Some(mapping), Some(evidence)) =

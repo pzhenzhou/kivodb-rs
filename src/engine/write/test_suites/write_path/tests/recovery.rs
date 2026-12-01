@@ -55,7 +55,12 @@ async fn dynamic_null_containers_recover_privately() {
             vec![Arc::new(Int64Array::from(vec![1; value.len()])), value],
         )
         .unwrap();
-        t.put(Put { records }).await.unwrap();
+        t.put(Put {
+            records,
+            timeout: None,
+        })
+        .await
+        .unwrap();
     }
     // An invalid overwritten row must reject the entire request before revision.
     let bad = RecordBatch::try_new(
@@ -70,7 +75,11 @@ async fn dynamic_null_containers_recover_privately() {
     )
     .unwrap();
     assert!(matches!(
-        t.put(Put { records: bad }).await,
+        t.put(Put {
+            records: bad,
+            timeout: None
+        })
+        .await,
         Err(EngineError::InvalidInput { .. })
     ));
     let unsupported = RecordBatch::try_new(
@@ -86,7 +95,8 @@ async fn dynamic_null_containers_recover_privately() {
     .unwrap();
     assert!(matches!(
         t.put(Put {
-            records: unsupported
+            records: unsupported,
+            timeout: None
         })
         .await,
         Err(EngineError::Unsupported { .. })

@@ -10,17 +10,17 @@ async fn independent_history_sync_reaches_i_and_close_drains_canceled_observers(
     let (store, service, tables) = fixture(&c, &["one", "two"]).await;
     let fault = store.sync_fault(tables[0].identity());
     fault.arm(false);
-    let first = tables[0].submit_put(batch(vec![1])).unwrap();
+    let first = tables[0].try_submit_put(batch(vec![1])).unwrap();
     let f = fault.clone();
     tokio::task::spawn_blocking(move || f.wait()).await.unwrap();
-    let later = tables[0].submit_put(batch(vec![2])).unwrap();
-    let other = tables[1].submit_put(batch(vec![3])).unwrap();
+    let later = tables[0].try_submit_put(batch(vec![2])).unwrap();
+    let other = tables[1].try_submit_put(batch(vec![3])).unwrap();
     until(|| {
         tables[0].inner.hooks.prepared.load(Ordering::Acquire) == 2
             && tables[1].inner.hooks.prepared.load(Ordering::Acquire) == 1
     })
     .await;
-    let overflow = tables[0].submit_put(batch(vec![99])).unwrap();
+    let overflow = tables[0].try_submit_put(batch(vec![99])).unwrap();
     drop(later);
     let other_result = tokio::time::timeout(Duration::from_secs(5), other.wait())
         .await
@@ -154,7 +154,7 @@ async fn three_histories_wait_for_wal_capacity_and_close_drains_waiter() {
     for table in &tables[..2] {
         let fault = store.sync_fault(table.identity());
         fault.arm(false);
-        tickets.push(table.submit_put(batch(vec![1])).unwrap());
+        tickets.push(table.try_submit_put(batch(vec![1])).unwrap());
         let hold = fault.clone();
         tokio::task::spawn_blocking(move || hold.wait())
             .await
@@ -174,7 +174,7 @@ async fn three_histories_wait_for_wal_capacity_and_close_drains_waiter() {
             "test pressure",
         )
         .unwrap();
-    let third = tables[2].submit_put(batch(vec![3])).unwrap();
+    let third = tables[2].try_submit_put(batch(vec![3])).unwrap();
     until(|| tables[2].inner.hooks.prepared.load(Ordering::Acquire) == 1).await;
     assert_eq!(service.resources.used("WAL bytes"), c.wal.max_buffer_bytes);
     assert_eq!(tables[2].progress().unwrap().ingested().revision, 0);

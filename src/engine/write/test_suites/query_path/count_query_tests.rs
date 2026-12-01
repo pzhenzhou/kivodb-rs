@@ -316,7 +316,13 @@ async fn t16_one_tail_revision_crosses_page_boundary() {
         ],
     )
     .unwrap();
-    let token = table.put(Put { records }).await.unwrap();
+    let token = table
+        .put(Put {
+            records,
+            timeout: None,
+        })
+        .await
+        .unwrap();
     table.await_queryable(token.revision()).await.unwrap();
     assert_eq!(token.revision().revision, 1);
     let view = table.read_view().unwrap();
@@ -481,7 +487,13 @@ async fn t18_increment_filters_limit_and_nullable_count_use_rows() {
         ],
     )
     .unwrap();
-    let token = table.put(Put { records: null }).await.unwrap();
+    let token = table
+        .put(Put {
+            records: null,
+            timeout: None,
+        })
+        .await
+        .unwrap();
     table.await_queryable(token.revision()).await.unwrap();
     let non_null: Vec<_> = model.iter().filter(|&&id| id != 2).collect();
     assert_eq!(

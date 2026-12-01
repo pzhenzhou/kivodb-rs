@@ -180,6 +180,14 @@ pub struct CheckpointConfig {
     pub max_result_bytes: usize,
     /// Deprecated. Accepted for compatibility with older configurations and ignored.
     pub max_result_records: usize,
+    /// Maximum uncheckpointed raw bytes accumulated per incremental checkpoint round.
+    pub batch_bytes: u64,
+    /// Maximum uncheckpointed mutations accumulated per incremental checkpoint round.
+    pub batch_rows: u64,
+    /// Maximum retained zero-copy checkpoint anchors in `IndexState`.
+    pub max_anchors: usize,
+    /// Bounded concurrent artifact uploads during checkpoint freeze.
+    pub upload_concurrency: usize,
 }
 
 impl Default for CheckpointConfig {
@@ -207,6 +215,10 @@ impl Default for CheckpointConfig {
             max_manifest_bytes: 4 << 20,
             max_result_bytes: 8 << 20,
             max_result_records: 65_536,
+            batch_bytes: 64 << 20,
+            batch_rows: 131_072,
+            max_anchors: 8,
+            upload_concurrency: 2,
         }
     }
 }
@@ -284,6 +296,13 @@ impl CheckpointConfig {
                 && (1..=1024).contains(&self.max_files)
                 && (2..=65536).contains(&self.zonemap_shard_rows),
             "invalid checkpoint row, file segment, or zonemap shard limit",
+        )?;
+        ensure(
+            self.batch_bytes > 0
+                && self.batch_rows > 0
+                && (1..=64).contains(&self.max_anchors)
+                && (1..=16).contains(&self.upload_concurrency),
+            "invalid checkpoint batch, anchor, or upload concurrency limit",
         )
     }
 }
@@ -414,6 +433,11 @@ pub struct WriteConfig {
     pub retained_bytes: u64,
     #[serde(with = "humantime_serde")]
     pub group_delay: Duration,
+    /// Default timeout for async write admission waiting for memory credits.
+    #[serde(with = "humantime_serde")]
+    pub admission_timeout: Duration,
+    /// Hard cap (`W_wait`) on total raw bytes of writes currently waiting in the credit queue.
+    pub wait_bytes_limit: u64,
 }
 
 impl Default for WriteConfig {
@@ -441,6 +465,8 @@ impl Default for WriteConfig {
             accepted_bytes: 256 << 20,
             retained_bytes: 512 << 20,
             group_delay: Duration::from_micros(200),
+            admission_timeout: Duration::from_secs(10),
+            wait_bytes_limit: 64 << 20,
         }
     }
 }
@@ -510,6 +536,11 @@ impl WriteConfig {
             "invalid index turn limits",
         )?;
         validate_duration(self.index_cpu_budget, false, "write.index_cpu_budget")?;
-        validate_duration(self.group_delay, true, "write.group_delay")
+        validate_duration(self.group_delay, true, "write.group_delay")?;
+        validate_duration(self.admission_timeout, true, "write.admission_timeout")?;
+        ensure(
+            self.wait_bytes_limit > 0,
+            "write.wait_bytes_limit must be positive",
+        )
     }
 }

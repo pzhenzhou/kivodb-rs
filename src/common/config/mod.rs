@@ -22,6 +22,7 @@ mod dynamic;
 mod kivo_config;
 mod maintenance;
 mod posting;
+mod resources;
 mod schema;
 mod sections;
 mod storage;
@@ -31,6 +32,11 @@ pub use dynamic::DynamicLimits;
 pub use kivo_config::KivoConfig;
 pub use maintenance::MaintenanceLimits;
 pub use posting::PostingLimits;
+pub use resources::{
+    CapacityProfile, DEFAULT_FALLBACK_MEMORY_BYTES, DEFAULT_LOCAL_DISK_SPACE_BYTES,
+    MIN_LOCAL_DISK_SPACE_BYTES, MIN_MEMORY_LIMIT_BYTES, ResolvedBudgets, ResourceConfig,
+    detect_available_memory_bytes,
+};
 pub use schema::SchemaLimits;
 pub use sections::{
     CatalogConfig, CheckpointConfig, FORMAT_VERSION, S3Config, WalConfig, WriteConfig,

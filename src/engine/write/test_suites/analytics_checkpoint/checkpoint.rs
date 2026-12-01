@@ -304,7 +304,7 @@ async fn analytics_checkpoint_unknown_keeps_original_prepared_state() {
     ));
     assert_eq!(table.progress().unwrap().checkpoint().revision, 0);
     assert!(matches!(
-        table.submit_put(batch(vec![4])),
+        table.try_submit_put(batch(vec![4])),
         Err(EngineError::PublicationUnknown { .. })
     ));
     let before = memory.attempts.lock().unwrap().clone();
@@ -506,6 +506,96 @@ async fn analytics_checkpoint_schema_result_only_and_delete_have_complete_covera
         matches!(result.state,OperationState::Committed(r) if r.result.original==original && r.request_digest==[7;32])
     );
     table.discard_local_checkpoint().await.unwrap();
+    let report = table.close().await.unwrap();
+    assert!(report.failures.is_empty(), "{report:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incremental_anchors_checkpoint_multiple_bounded_rounds_and_release_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = publication_tests::configured(&dir);
+    c.checkpoint.interval = Duration::ZERO;
+    c.checkpoint.trigger_bytes = u64::MAX;
+    c.checkpoint.retry_round_timeout = Duration::from_secs(30);
+    c.checkpoint.batch_bytes = 64 << 20;
+    c.checkpoint.batch_rows = 2_000;
+    c.checkpoint.max_anchors = 8;
+    // Small checkpoint workspace forces PkChangeRun external streaming and
+    // proves per-row primary_changes no longer blow memory_bytes.
+    c.checkpoint.memory_bytes = 4 << 20;
+    c.checkpoint.temp_bytes = 16 << 20;
+    c.checkpoint.upload_concurrency = 2;
+    let (_service, table, _memory, _reader) = setup(&c).await;
+
+    // Write 10,000 rows across 20 batches (including repeated overwrites of
+    // earlier keys in later rounds to test cross-round anchor overlay rebase).
+    let mut last_rev = None;
+    for round in 0_i64..20 {
+        let keys: Vec<i64> = (0..500)
+            .map(|i| {
+                if round >= 10 && i < 50 {
+                    i
+                } else {
+                    round * 500 + i
+                }
+            })
+            .collect();
+        last_rev = Some(table.put(batch(keys)).await.unwrap().revision());
+    }
+    let final_rev = last_rev.unwrap();
+    table.await_queryable(final_rev.clone()).await.unwrap();
+
+    let anchor_count = table.inner.publication.lock().unwrap().index.anchors.len();
+    assert!(
+        anchor_count >= 4,
+        "expected >= 4 incremental anchors for 10,000 rows at batch_rows=2000, got {anchor_count}"
+    );
+    let peak_q_retained = table.golden_retained_bytes();
+    assert!(peak_q_retained > 0);
+
+    // Drain incremental rounds until C catches up to Q.
+    let mut rounds = 0usize;
+    let mut prev_c = 0u64;
+    while table.progress().unwrap().checkpoint().revision < final_rev.revision {
+        let ready = table.request_checkpoint().unwrap().wait().await.unwrap();
+        let published = table.publish_checkpoint().unwrap().wait().await.unwrap();
+        assert_eq!(published.revision, ready.target.revision);
+        assert!(published.revision > prev_c);
+        prev_c = published.revision;
+        rounds += 1;
+        table.discard_local_checkpoint().await.unwrap();
+        if rounds == 1 {
+            // Releasing Round 1 must reduce retained Q memory immediately even
+            // while later anchors remain uncheckpointed.
+            assert!(
+                table.golden_retained_bytes() < peak_q_retained,
+                "round 1 must release Q retained memory ({} >= {})",
+                table.golden_retained_bytes(),
+                peak_q_retained
+            );
+        }
+        assert!(rounds <= 10, "too many checkpoint rounds: {rounds}");
+    }
+    assert!(
+        rounds >= 4,
+        "expected >= 4 bounded incremental checkpoint rounds, got {rounds}"
+    );
+    let view = table.read_view().unwrap();
+    assert_eq!(view.checkpoint(), final_rev.revision);
+    assert!(view.roots().primary().is_empty());
+    assert!(view.directories().unwrap().generation >= 4);
+    assert!(
+        table
+            .inner
+            .publication
+            .lock()
+            .unwrap()
+            .index
+            .anchors
+            .is_empty()
+    );
+    drop(view);
+    assert_eq!(table.golden_retained_bytes(), 0);
     let report = table.close().await.unwrap();
     assert!(report.failures.is_empty(), "{report:?}");
 }

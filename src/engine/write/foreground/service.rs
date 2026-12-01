@@ -195,8 +195,18 @@ impl WriteService {
                 "handoff pool must cover retained generations, roots and one install",
             ));
         }
-        let resources = Arc::new(Ledger::with_encoding_wait_limit(
+        let total_write_limit = config
+            .write
+            .retained_bytes
+            .saturating_add(config.write.index_retained_global_bytes);
+        let credit_config = crate::resources::write_credit::WriteCreditConfig::from_limits(
+            total_write_limit,
+            config.wal.max_open_logs,
+            config.write.wait_bytes_limit,
+        );
+        let resources = Arc::new(Ledger::with_write_credit(
             config.checkpoint.workers + config.compaction.workers,
+            credit_config,
         ));
         let q_workspace = config
             .write
@@ -296,6 +306,7 @@ impl WriteService {
             index_lane,
             checkpoint_lane,
             maintenance_lane,
+            active_tables: Mutex::new(std::collections::HashMap::new()),
             store: store.clone(),
             wal: WalExecutor::with_resources(
                 store,

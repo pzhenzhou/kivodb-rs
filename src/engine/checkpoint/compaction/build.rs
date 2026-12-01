@@ -389,7 +389,7 @@ impl Output {
         let mut records = vec![Vec::new(); mapping.inputs.len()];
         let mut origins = std::mem::take(&mut self.origins).into_iter();
         for (index, file) in self.files.iter().enumerate().skip(first_output) {
-            for ordinal in 0..file.data.rows() {
+            for ordinal in 0..file.rows {
                 let (input, old_ordinal) = origins
                     .next()
                     .ok_or_else(|| crate::checkpoint::corrupt("mapping output count"))?;

@@ -68,4 +68,16 @@ pub(crate) struct Failure {
 /// Runs only inside a scheduler-owned blocking task with a full workspace lease.
 pub(crate) struct Input {
     pub view: Arc<ReadView>,
+    /// True when `view` was materialized from a surviving incremental anchor
+    /// whose base overlay must be resolved against the installed `directories`.
+    pub needs_overlay: bool,
+}
+
+impl Input {
+    pub(crate) fn new(view: Arc<ReadView>) -> Self {
+        Self {
+            view,
+            needs_overlay: false,
+        }
+    }
 }
