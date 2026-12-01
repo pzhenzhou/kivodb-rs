@@ -16,6 +16,7 @@ use kivodb::common::config::ArtifactCaps;
 use kivodb::ddl::parse_create_table;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::Result;
 use crate::operation::Mutation;
@@ -61,6 +62,7 @@ pub enum Param {
     Start,
     End,
     User,
+    Device,
     Experiment,
 }
 
@@ -242,6 +244,8 @@ impl Generator {
             Field::new("event_sample", DataType::Int64, false),
             Field::new("attr_sample", DataType::Int64, false),
             Field::new("person", DataType::Int64, false),
+            Field::new("device_uid", DataType::Utf8, false),
+            Field::new("trace_hex", DataType::Utf8, false),
             Field::new(
                 "event_time",
                 DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
@@ -382,6 +386,25 @@ impl Generator {
         (mix(sample) % range) as i64
     }
 
+    /// Deterministic 32-character uppercase hex UID (iPhone-style UDID/UUID)
+    /// drawn from the configured device pool with hot-tail skew.
+    fn device_uid(&self, sample: u64) -> String {
+        let pool = self.workload.users.max(1);
+        let range = if sample % 100 < u64::from(self.workload.hot_percent) {
+            (pool / 5).max(1)
+        } else {
+            pool
+        };
+        let bucket = mix(sample) % range;
+        let digest = Sha256::digest(bucket.to_le_bytes());
+        let mut out = String::with_capacity(32);
+        for byte in &digest[..16] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{byte:02X}");
+        }
+        out
+    }
+
     fn experiment_value(&self, ordinal: u64) -> String {
         if self.workload.experiments <= 1 {
             "experiment-a".to_owned()
@@ -401,6 +424,9 @@ impl Generator {
                 Param::End => time_array(vec![end]),
                 Param::User => Arc::new(Int64Array::from(vec![
                     self.person(mix(self.seed ^ ordinal ^ PERSON_SALT)),
+                ])) as ArrayRef,
+                Param::Device => Arc::new(StringArray::from(vec![
+                    self.device_uid(mix(self.seed ^ ordinal ^ DEVICE_SALT)),
                 ])) as ArrayRef,
                 Param::Experiment => {
                     Arc::new(StringArray::from(vec![self.experiment_value(ordinal)])) as ArrayRef
@@ -478,6 +504,14 @@ impl Generator {
             .iter()
             .map(|id| self.person(mix(*id as u64 ^ self.seed ^ PERSON_SALT)))
             .collect();
+        let device_uids: Vec<String> = ids
+            .iter()
+            .map(|id| self.device_uid(mix(*id as u64 ^ self.seed ^ DEVICE_SALT)))
+            .collect();
+        let trace_hexes: Vec<String> = ids
+            .iter()
+            .map(|id| format!("{:016x}", mix(*id as u64 ^ self.seed ^ ATTR_SALT)))
+            .collect();
         let times = ids
             .iter()
             .zip(&samples)
@@ -512,6 +546,8 @@ impl Generator {
                 )),
                 Arc::new(Int64Array::from(attr_samples)),
                 Arc::new(Int64Array::from(people)),
+                Arc::new(StringArray::from(device_uids)),
+                Arc::new(StringArray::from(trace_hexes)),
                 time_array(times),
                 Arc::new(BooleanArray::from(vec![corrected; ids.len()])),
                 Arc::new(BooleanArray::from_iter(ids.iter().map(|id| Some(*id < 0)))),

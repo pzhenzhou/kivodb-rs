@@ -576,3 +576,101 @@ fn duration_flag_splits_total_measurement_time_and_enforces_mutual_exclusion() {
     assert_eq!(cli_round.duration, None);
     assert_eq!(cli_round.round_seconds, 5);
 }
+
+#[test]
+fn device_rich_workload_generates_uid_event_names_and_tiered_dynamic_payloads() {
+    let generator = Generator::load(
+        Path::new("test/bench/workloads/device-rich.sql"),
+        Path::new("test/bench/workloads/device-rich.toml"),
+        47,
+        50_000,
+    )
+    .unwrap();
+    assert_eq!(generator.workload.queries.len(), 3);
+    assert_eq!(generator.workload.checks.len(), 4);
+
+    let ids: Vec<i64> = (0..1_000).collect();
+    let batch = generator
+        .batch(&ids, Mutation::Insert, SchemaPhase::Evolved)
+        .unwrap();
+
+    let device_ids = batch
+        .column_by_name("device_id")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let event_names = batch
+        .column_by_name("event_name")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let value_col = batch.column_by_name("value").unwrap();
+    assert_eq!(
+        value_col.null_count(),
+        0,
+        "device-rich dynamic value column must be populated on every row"
+    );
+
+    let mut distinct_devices = HashSet::new();
+    let mut distinct_events = HashSet::new();
+    for row in 0..ids.len() {
+        let uid = device_ids.value(row);
+        assert_eq!(uid.len(), 32, "device_id must be a 32-char hex UID: {uid}");
+        assert!(
+            uid.bytes().all(|b| b.is_ascii_hexdigit()),
+            "device_id must be hex: {uid}"
+        );
+        distinct_devices.insert(uid.to_owned());
+
+        let event = event_names.value(row);
+        assert!(
+            (6..=8).contains(&event.len()),
+            "event_name must be 6..=8 chars: {event}"
+        );
+        distinct_events.insert(event.to_owned());
+    }
+    assert!(
+        distinct_devices.len() > 800,
+        "expected high device_id cardinality, got {}",
+        distinct_devices.len()
+    );
+    assert_eq!(
+        distinct_events.len(),
+        16,
+        "expected all 16 configured 6-8 char event names, got {:?}",
+        distinct_events
+    );
+
+    let sample = generator.path_sample();
+    let hist = sample["generated_rows_by_field_count"].as_array().unwrap();
+    let total_fields: u64 = hist
+        .iter()
+        .enumerate()
+        .map(|(fields, count)| fields as u64 * count.as_u64().unwrap())
+        .sum();
+    let avg_fields = total_fields as f64 / ids.len() as f64;
+    assert!(
+        avg_fields >= 7.0,
+        "device-rich rows should average >= 7 dynamic keys, got {avg_fields:.2}"
+    );
+    assert!(
+        sample["distinct_generated_paths"].as_u64().unwrap() >= 80,
+        "expected >= 80 distinct dynamic paths, got {}",
+        sample["distinct_generated_paths"]
+    );
+
+    // Verify Param::Device produces a 32-char uppercase hex UID for device-timeline queries.
+    let timeline = &generator.workload.queries[2];
+    assert_eq!(timeline.id, "device-timeline");
+    let req = generator.request(timeline, 1, workload::EPOCH_US + workload::HOUR_US);
+    assert_eq!(req.params.len(), 3);
+    let param_uid = req.params[0]
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap()
+        .value(0);
+    assert_eq!(param_uid.len(), 32);
+    assert!(param_uid.bytes().all(|b| b.is_ascii_hexdigit()));
+}

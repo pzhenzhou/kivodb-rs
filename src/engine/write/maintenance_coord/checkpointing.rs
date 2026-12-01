@@ -17,7 +17,16 @@ fn capture_build_input(table: &Table) -> Result<checkpoint::build::Input, Engine
     let view = &publication.index.view;
     let c = view.checkpoint();
     let q = view.queryable();
-    if let Some(anchor) = publication.index.anchors.front()
+    let cp_cfg = &table.service.config.checkpoint;
+    let uncheckpointed_bytes = publication
+        .index
+        .queryable_raw_bytes
+        .saturating_sub(publication.index.checkpoint_raw_bytes);
+    let uncheckpointed_rows = view.roots.primary().len() as u64;
+    let exceeds_single_batch =
+        uncheckpointed_bytes > cp_cfg.batch_bytes || uncheckpointed_rows > cp_cfg.batch_rows;
+    if exceeds_single_batch
+        && let Some(anchor) = publication.index.anchors.front()
         && anchor.queryable > c
         && anchor.queryable < q
     {

@@ -1,0 +1,110 @@
+window_counts_sql = """SELECT count(*),count(CASE WHEN is_fault THEN 1 END) FROM device_events WHERE "timestamp">=$1 AND "timestamp"<$2"""
+extra_paths = 128
+users = 100000
+hot_percent = 20
+experiments = 8
+
+[columns]
+event_id = "row_id"
+timestamp = "event_time"
+device_id = "CASE WHEN probe THEN '00000000000000000000000000000001' ELSE device_uid END"
+event_name = """CASE
+  WHEN probe THEN 'crash_lg'
+  WHEN event_sample % 100 < 18 THEN 'app_open'
+  WHEN event_sample % 100 < 34 THEN 'page_vw'
+  WHEN event_sample % 100 < 48 THEN 'btn_clk'
+  WHEN event_sample % 100 < 60 THEN 'hb_ping'
+  WHEN event_sample % 100 < 68 THEN 'api_req'
+  WHEN event_sample % 100 < 74 THEN 'vid_ply'
+  WHEN event_sample % 100 < 79 THEN 'vid_end'
+  WHEN event_sample % 100 < 84 THEN 'img_load'
+  WHEN event_sample % 100 < 87 THEN 'push_rcv'
+  WHEN event_sample % 100 < 90 THEN 'cfg_sync'
+  WHEN event_sample % 100 < 92 THEN 'net_err'
+  WHEN event_sample % 100 < 94 THEN 'crash_lg'
+  WHEN event_sample % 100 < 95 THEN 'oom_warn'
+  WHEN event_sample % 100 < 97 THEN 'pay_init'
+  WHEN event_sample % 100 < 99 THEN 'pay_done'
+  ELSE 'usr_auth'
+END"""
+device_model = "CASE WHEN probe THEN 'probe' ELSE concat('model-', CAST((device_sample % 100000) % 32 AS VARCHAR)) END"
+site_id = "CAST(CASE WHEN probe THEN CASE WHEN corrected THEN 2 ELSE 1 END WHEN corrected AND attr_sample % 3 = 0 THEN ((site_sample % 256) + 1) % 256 ELSE site_sample % 256 END AS INT)"
+is_fault = "probe OR (CASE WHEN NOT corrected THEN event_sample % 100 >= 90 AND event_sample % 100 < 95 WHEN attr_sample % 3 = 0 THEN event_sample % 100 >= 90 AND event_sample % 100 < 95 WHEN attr_sample % 3 = 1 THEN FALSE ELSE event_sample % 100 >= 95 AND event_sample % 100 < 97 END)"
+fault_code = "CASE WHEN probe THEN 'fault' WHEN (CASE WHEN NOT corrected THEN event_sample % 100 >= 90 AND event_sample % 100 < 95 WHEN attr_sample % 3 = 0 THEN event_sample % 100 >= 90 AND event_sample % 100 < 95 WHEN attr_sample % 3 = 1 THEN FALSE ELSE event_sample % 100 >= 95 AND event_sample % 100 < 97 END) THEN concat('fault-', CAST(attr_sample % 16 AS VARCHAR)) ELSE CAST(NULL AS VARCHAR) END"
+
+# Tier 1: High-frequency core attributes (shredded into typed Vortex columns).
+[[attributes]]
+name = "os_ver"
+kind = "VARCHAR"
+expr = "CASE WHEN NOT probe THEN CASE ((device_sample % 100000) / 32) % 12 WHEN 0 THEN 'iOS-17.4' WHEN 1 THEN 'iOS-17.5' WHEN 2 THEN 'iOS-17.6' WHEN 3 THEN 'iOS-18.0' WHEN 4 THEN 'iOS-18.1' WHEN 5 THEN 'iOS-18.2' WHEN 6 THEN 'iOS-18.3' WHEN 7 THEN 'Android-13' WHEN 8 THEN 'Android-14' WHEN 9 THEN 'Android-15' WHEN 10 THEN 'iPadOS-18' ELSE 'macOS-15' END END"
+[[attributes]]
+name = "app_ver"
+kind = "VARCHAR"
+expr = "CASE WHEN NOT probe THEN concat('4.', CAST(10 + (((device_sample % 100000) / 384) % 20) AS VARCHAR), '.0') END"
+[[attributes]]
+name = "net_type"
+kind = "VARCHAR"
+expr = "CASE WHEN NOT probe AND attr_sample % 10 < 9 THEN CASE (attr_sample / 10) % 4 WHEN 0 THEN 'wifi' WHEN 1 THEN '5g' WHEN 2 THEN '4g' ELSE 'offline' END END"
+[[attributes]]
+name = "carrier"
+kind = "VARCHAR"
+expr = "CASE WHEN NOT probe AND attr_sample % 5 < 4 THEN CASE (attr_sample / 5) % 8 WHEN 0 THEN 'att' WHEN 1 THEN 'verizon' WHEN 2 THEN 'tmobile' WHEN 3 THEN 'cmcc' WHEN 4 THEN 'ctcc' WHEN 5 THEN 'cucc' WHEN 6 THEN 'docomo' ELSE 'softbank' END END"
+[[attributes]]
+name = "battery"
+kind = "BIGINT"
+expr = "CASE WHEN NOT probe AND attr_sample % 4 < 3 THEN (attr_sample / 7) % 101 END"
+[[attributes]]
+name = "mem_mb"
+kind = "BIGINT"
+expr = "CASE WHEN NOT probe AND attr_sample % 10 < 7 THEN 256 + (((attr_sample / 11) % 93) * 64) END"
+
+# Tier 2: Conditional and high-cardinality attributes.
+[[attributes]]
+name = "lat_ms"
+kind = "DOUBLE"
+expr = "CASE WHEN probe THEN CASE WHEN corrected THEN 300.0 ELSE 100.0 END WHEN attr_sample % 20 < 9 THEN CASE WHEN attr_sample % 10 = 0 THEN CAST(2000 + (attr_sample % 43000) AS DOUBLE) / 10.0 ELSE CAST(50 + (attr_sample % 1950) AS DOUBLE) / 10.0 END END"
+[[attributes]]
+name = "http_code"
+kind = "BIGINT"
+expr = "CASE WHEN NOT probe AND attr_sample % 10 < 3 THEN CASE (attr_sample / 13) % 12 WHEN 0 THEN 200 WHEN 1 THEN 200 WHEN 2 THEN 200 WHEN 3 THEN 201 WHEN 4 THEN 204 WHEN 5 THEN 304 WHEN 6 THEN 400 WHEN 7 THEN 401 WHEN 8 THEN 404 WHEN 9 THEN 429 WHEN 10 THEN 500 ELSE 503 END END"
+[[attributes]]
+name = "ab_group"
+kind = "VARCHAR"
+expr = "CASE WHEN probe AND NOT corrected THEN 'experiment-a' WHEN NOT probe AND attr_sample % 4 = 0 AND NOT corrected THEN concat('experiment-', CAST((attr_sample / 4) % 8 AS VARCHAR)) END"
+[[attributes]]
+name = "err_kind"
+kind = "VARCHAR"
+expr = "CASE WHEN NOT probe AND event_sample % 100 >= 85 THEN CASE (attr_sample / 17) % 8 WHEN 0 THEN 'tls' WHEN 1 THEN 'dns' WHEN 2 THEN 'timeout' WHEN 3 THEN 'codec' WHEN 4 THEN 'oom' WHEN 5 THEN 'disk' WHEN 6 THEN 'auth' ELSE 'rpc' END END"
+[[attributes]]
+name = "trace_id"
+kind = "VARCHAR"
+expr = "CASE WHEN NOT probe AND attr_sample % 5 = 0 THEN trace_hex END"
+
+[[queries]]
+id = "fault-distribution"
+weight = 50
+params = ["start", "end"]
+sql = 'SELECT device_model,event_name,site_id,count(*),avg({{lat_ms}}) FROM device_events WHERE "timestamp">=$1 AND "timestamp"<$2 AND is_fault GROUP BY device_model,event_name,site_id'
+[[queries]]
+id = "experiment-version"
+weight = 30
+params = ["start", "end", "experiment"]
+sql = 'SELECT {{os_ver}},{{app_ver}},count(*) FROM device_events WHERE "timestamp">=$1 AND "timestamp"<$2 AND {{ab_group}}=$3 GROUP BY {{os_ver}},{{app_ver}}'
+[[queries]]
+id = "device-timeline"
+weight = 20
+params = ["device", "start", "end"]
+sql = 'SELECT event_id,"timestamp",device_id,event_name,is_fault,fault_code,{{payload}} FROM device_events WHERE device_id=$1 AND "timestamp">=$2 AND "timestamp"<$3 ORDER BY "timestamp" DESC,event_id DESC LIMIT 100'
+
+[[checks]]
+sql = "SELECT count(*) FROM device_events WHERE device_model='probe' AND timestamp >= TIMESTAMP '2025-01-01 00:00:00' AND timestamp < TIMESTAMP '2025-01-01 01:00:00' AND is_fault AND site_id=1"
+expected = 7
+[[checks]]
+sql = "SELECT count(*) FROM device_events WHERE device_model='probe' AND timestamp >= TIMESTAMP '2025-01-01 00:00:00' AND timestamp < TIMESTAMP '2025-01-01 01:00:00' AND is_fault AND site_id=2"
+expected = 2
+[[checks]]
+sql = "SELECT count({{attr_127}}) FROM device_events WHERE event_id=-127"
+expected = 1
+[[checks]]
+sql = "SELECT count({{ab_group}}) FROM device_events WHERE device_id='00000000000000000000000000000001' AND event_id<>-11"
+expected = 7

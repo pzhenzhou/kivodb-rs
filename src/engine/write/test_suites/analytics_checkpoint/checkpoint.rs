@@ -599,3 +599,73 @@ async fn incremental_anchors_checkpoint_multiple_bounded_rounds_and_release_memo
     let report = table.close().await.unwrap();
     assert!(report.failures.is_empty(), "{report:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_resets_anchor_counters_and_preresolves_survivors_without_tiny_slices() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = publication_tests::configured(&dir);
+    cfg.checkpoint.batch_rows = 10;
+    cfg.checkpoint.batch_bytes = 1 << 20;
+    cfg.checkpoint.max_anchors = 8;
+    cfg.checkpoint.interval = Duration::ZERO;
+    cfg.checkpoint.trigger_bytes = u64::MAX;
+
+    let (_service, table, _memory, _reader) = setup(&cfg).await;
+
+    // Write 8 rows (< batch_rows = 10), index them, and start checkpoint A.
+    let first = table
+        .put(batch((1..=8).collect()))
+        .await
+        .unwrap()
+        .revision();
+    table.await_queryable(first.clone()).await.unwrap();
+    let ready_a = table.request_checkpoint().unwrap().wait().await.unwrap();
+    assert_eq!(ready_a.target.revision, first.revision);
+
+    // While checkpoint A is ready (before publication), write 3 more batches:
+    // overlapping keys (1, 2) plus fresh keys (9, 10, 11) so two-phase survivor
+    // pre-resolution resolves base overrides and Q > C when A installs.
+    let mut latest = first.clone();
+    for keys in [vec![1, 9], vec![2, 10], vec![11]] {
+        latest = table.put(batch(keys)).await.unwrap().revision();
+    }
+    table.await_queryable(latest.clone()).await.unwrap();
+
+    // Publish checkpoint A (`c = first`, `q = latest > c`).
+    let published_a = table.publish_checkpoint().unwrap().wait().await.unwrap();
+    assert_eq!(published_a.revision, first.revision);
+    table.discard_local_checkpoint().await.unwrap();
+
+    // Verify anchor counters reset to surviving tail instead of keeping pre-C rows.
+    {
+        let pub_state = table.inner.publication.lock().unwrap();
+        assert!(pub_state.index.anchors.is_empty());
+        assert!(
+            pub_state.index.anchor_rows <= 5,
+            "anchor_rows must reflect only surviving tail keys, got {}",
+            pub_state.index.anchor_rows
+        );
+    }
+
+    // Write 3 more rows (total surviving = 8 <= batch_rows = 10) and confirm the
+    // next checkpoint advances directly to Q in a single round with no tiny slice.
+    let final_rev = table.put(batch(vec![12, 13, 14])).await.unwrap().revision();
+    table.await_queryable(final_rev.clone()).await.unwrap();
+
+    let ready_b = table.request_checkpoint().unwrap().wait().await.unwrap();
+    assert_eq!(
+        ready_b.target.revision, final_rev.revision,
+        "next checkpoint must not slice to a stale tiny anchor"
+    );
+    let published_b = table.publish_checkpoint().unwrap().wait().await.unwrap();
+    assert_eq!(published_b.revision, final_rev.revision);
+    table.discard_local_checkpoint().await.unwrap();
+
+    let view = table.read_view().unwrap();
+    assert_eq!(view.checkpoint(), final_rev.revision);
+    assert!(view.roots().primary().is_empty());
+    drop(view);
+    assert_eq!(table.golden_retained_bytes(), 0);
+    let report = table.close().await.unwrap();
+    assert!(report.failures.is_empty(), "{report:?}");
+}

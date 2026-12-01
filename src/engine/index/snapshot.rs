@@ -101,6 +101,12 @@ impl IndexSnapshot {
         }
     }
 
+    /// Carry forward already-resolved base overlay pages for keys that were
+    /// pre-resolved against the same immutable target checkpoint snapshot.
+    pub(crate) fn inherit_overlay(&mut self, from: &Self) {
+        self.overlay = from.overlay.clone();
+    }
+
     /// Charge only newly constructed base-overlay bitmaps to `index handoff`.
     /// Surviving revisions retain their original `Q retained` leases.
     pub(crate) fn adopt_overlay_handoff(

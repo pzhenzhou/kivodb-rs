@@ -78,11 +78,25 @@ pub(super) async fn install(
         for anchor in &mut publication.index.anchors {
             anchor.roots = Arc::new(anchor.roots.rebase_survivors(new_checkpoint));
         }
-        if publication.index.anchors.is_empty()
-            && publication.index.view.queryable() == new_checkpoint
-        {
-            publication.index.anchor_raw_bytes = 0;
-            publication.index.anchor_rows = 0;
+        let cp_cfg = &table.service.config.checkpoint;
+        while let Some(front) = publication.index.anchors.front() {
+            let span_bytes = publication
+                .runs
+                .prefix_bytes(front.queryable)
+                .saturating_sub(publication.index.checkpoint_raw_bytes);
+            let span_rows = front.roots.primary().len() as u64;
+            if span_bytes < cp_cfg.batch_bytes && span_rows < cp_cfg.batch_rows {
+                publication.index.anchors.pop_front();
+            } else {
+                break;
+            }
+        }
+        if publication.index.anchors.is_empty() {
+            publication.index.anchor_raw_bytes = publication
+                .index
+                .queryable_raw_bytes
+                .saturating_sub(publication.index.checkpoint_raw_bytes);
+            publication.index.anchor_rows = publication.index.view.roots.primary().len() as u64;
         }
         publication.index.pause = None;
         checkpoint_state.complete_install(
