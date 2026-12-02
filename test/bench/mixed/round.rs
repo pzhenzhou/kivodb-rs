@@ -42,7 +42,10 @@ pub fn boundary(table: &WriteTable, db: &Database<S3Store>) -> Result<Value> {
     let cache = db.cache_sample();
     let scan = table.read_sample();
     let checkpoint = table.checkpoint_sample();
-    Ok(json!({
+    let index = table.index_sample();
+    let write = table.write_totals();
+    let dur_us = |d: Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+    let mut value = json!({
         "i": progress.ingested().revision,
         "q": progress.queryable().revision,
         "c": progress.checkpoint().revision,
@@ -65,7 +68,59 @@ pub fn boundary(table: &WriteTable, db: &Database<S3Store>) -> Result<Value> {
         "resident_cache_bytes": null,
         "scan_files": scan.scan_files,
         "scan_bytes": scan.scan_bytes,
-    }))
+    });
+    let map = value.as_object_mut().expect("boundary is a JSON object");
+    for (key, counter) in [
+        ("write_put_groups", write.put_groups),
+        ("write_put_requests", write.put_requests),
+        ("write_mutation_requests", write.mutation_requests),
+        ("write_put_prepare_queue_us", write.put_prepare_queue_us),
+        ("write_put_prepare_cpu_us", write.put_prepare_cpu_us),
+        ("write_put_commit_queue_us", write.put_commit_queue_us),
+        ("write_commit_decide_us", write.commit_decide_us),
+        ("write_wal_append_us", write.wal_append_us),
+        ("write_wal_sync_us", write.wal_sync_us),
+        ("write_wal_sync_calls", write.wal_sync_calls),
+        ("write_mutation_queue_us", write.mutation_queue_us),
+        ("write_mutation_prepare_us", write.mutation_prepare_us),
+        ("write_mutation_lookup_us", write.mutation_lookup_us),
+        ("write_mutation_merge_us", write.mutation_merge_us),
+        ("index_publications", index.publications),
+        ("index_cpu_us", dur_us(index.cpu)),
+        ("index_dispatch_us", dur_us(index.dispatch)),
+        ("index_base_lookup_us", dur_us(index.base_lookup)),
+        ("index_exact_work_wait_us", dur_us(index.exact_work_wait)),
+        ("index_publication_us", dur_us(index.publication)),
+        ("checkpoint_builds", checkpoint.builds),
+        ("checkpoint_build_queue_us", dur_us(checkpoint.build_queue)),
+        (
+            "checkpoint_upload_cpu_queue_us",
+            dur_us(checkpoint.upload_cpu_queue),
+        ),
+        (
+            "checkpoint_prepare_install_cpu_queue_us",
+            dur_us(checkpoint.prepare_install_cpu_queue),
+        ),
+        (
+            "checkpoint_overlay_rebase_us",
+            dur_us(checkpoint.overlay_rebase),
+        ),
+        (
+            "checkpoint_exact_prepare_us",
+            dur_us(checkpoint.exact_prepare),
+        ),
+        (
+            "checkpoint_exact_shard_upload_us",
+            dur_us(checkpoint.exact_shard_upload),
+        ),
+        (
+            "checkpoint_exact_install_us",
+            dur_us(checkpoint.exact_install),
+        ),
+    ] {
+        map.insert(key.to_owned(), json!(counter));
+    }
+    Ok(value)
 }
 
 pub async fn drain(table: &WriteTable, timeout: Duration) -> Result<()> {
@@ -240,6 +295,8 @@ pub(crate) struct Peaks {
     pub(crate) cpu: Option<f64>,
     pub(crate) initial_cpu: Option<f64>,
     pub(crate) last_cpu: Option<f64>,
+    pub(crate) initial_thread_cpu: Option<BTreeMap<String, f64>>,
+    pub(crate) last_thread_cpu: Option<BTreeMap<String, f64>>,
 }
 
 impl Peaks {
@@ -263,7 +320,33 @@ impl Peaks {
             self.initial_cpu.get_or_insert(user + system);
             self.last_cpu = Some(user + system);
         }
+        if let Some(map) = value["thread_cpu_s"].as_object() {
+            let snapshot: BTreeMap<String, f64> = map
+                .iter()
+                .filter_map(|(group, seconds)| seconds.as_f64().map(|s| (group.clone(), s)))
+                .collect();
+            if !snapshot.is_empty() {
+                self.initial_thread_cpu
+                    .get_or_insert_with(|| snapshot.clone());
+                self.last_thread_cpu = Some(snapshot);
+            }
+        }
         self.disk = self.disk.max(disk);
+    }
+
+    pub(crate) fn thread_cpu_seconds(&self) -> Option<BTreeMap<String, f64>> {
+        let (start, end) = self
+            .initial_thread_cpu
+            .as_ref()
+            .zip(self.last_thread_cpu.as_ref())?;
+        Some(
+            end.iter()
+                .map(|(group, &end_s)| {
+                    let start_s = start.get(group).copied().unwrap_or(0.0);
+                    (group.clone(), (end_s - start_s).max(0.0))
+                })
+                .collect(),
+        )
     }
 }
 
@@ -880,6 +963,7 @@ impl Run<'_> {
             "peak_disk_bytes": peaks.disk,
             "max_host_cpu_percent": peaks.cpu,
             "process_cpu_seconds": peaks.last_cpu.zip(peaks.initial_cpu).map(|(end_cpu, start_cpu)| end_cpu - start_cpu),
+            "thread_cpu_seconds": peaks.thread_cpu_seconds(),
             "checkpoint_advances": checkpoint_advances,
             "planned_trace_sha256": format!("{:x}", trace_digest.finalize()),
             "intervals_digest": format!("{:x}", interval_hash.finalize()),

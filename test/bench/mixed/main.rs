@@ -46,6 +46,7 @@ fn main() -> Result<()> {
     };
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
+        .thread_name("bench-driver")
         .enable_all()
         .build()?
         .block_on(run(settings))

@@ -107,7 +107,7 @@ use runs::RunStore;
 pub use runs::{RawRecord, RunPin};
 pub(crate) use service::WriteService;
 pub use table::WriteTable;
-pub use table_core::WriteSample;
+pub use table_core::{WriteSample, WriteTotals};
 use table_core::{check_available, failed};
 #[cfg(test)]
 use tokio::sync::Notify;

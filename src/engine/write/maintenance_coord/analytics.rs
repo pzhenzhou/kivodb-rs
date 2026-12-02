@@ -187,7 +187,8 @@ impl WriteTable {
         let primary = Arc::new(Binding {
             initial: primary,
             exact: ExactPkSource::new(index_deletions, self.inner.service.exact_work.clone())
-                .with_uncovered(pk_files),
+                .with_uncovered(pk_files)
+                .with_wait_counter(self.inner.exact_work_wait_us.clone()),
         });
         let writer = crate::storage::analytics::file_write::FileWriter::new(
             objects.checkpoint.clone(),

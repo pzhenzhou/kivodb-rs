@@ -220,6 +220,10 @@ pub struct CheckpointSample {
     pub build_queue: Duration,
     pub upload_cpu_queue: Duration,
     pub prepare_install_cpu_queue: Duration,
+    pub overlay_rebase: Duration,
+    pub exact_prepare: Duration,
+    pub exact_shard_upload: Duration,
+    pub exact_install: Duration,
     pub publication_id: Option<String>,
     pub publication_age: Option<Duration>,
     pub attempts: u64,
@@ -722,6 +726,10 @@ impl CheckpointState {
             build_queue: self.stats.build_queue,
             upload_cpu_queue: self.stats.upload_cpu_queue,
             prepare_install_cpu_queue: self.stats.prepare_install_cpu_queue,
+            overlay_rebase: Duration::ZERO,
+            exact_prepare: Duration::ZERO,
+            exact_shard_upload: Duration::ZERO,
+            exact_install: Duration::ZERO,
             publication_id: self
                 .round
                 .bundle()

@@ -969,3 +969,47 @@ fn warmup_seconds_flag_parses_defaults_and_validates() {
         "warmup exceeding 24h must fail validation"
     );
 }
+
+#[test]
+fn proc_task_stat_parser_and_thread_group_deltas_handle_linux_comm_truncation() {
+    // Linux truncates /proc/<pid>/task/<tid>/stat comm to 15 bytes and may include spaces/parens.
+    assert_eq!(resources::thread_group("kivodb-read"), "read");
+    assert_eq!(resources::thread_group("kivodb-write"), "write");
+    assert_eq!(resources::thread_group("kivodb-index"), "index");
+    assert_eq!(resources::thread_group("kivodb-checkpoi"), "checkpoint");
+    assert_eq!(resources::thread_group("kivodb-maintena"), "maintenance");
+    assert_eq!(resources::thread_group("bench-driver"), "driver");
+    assert_eq!(resources::thread_group("kivodb-shutdown"), "other");
+
+    let stat_line =
+        "12345 (kivodb-checkpoi) R 1 123 123 0 -1 4194304 100 0 0 0 420 35 0 0 20 0 12 0 999";
+    assert_eq!(
+        resources::parse_task_stat(stat_line),
+        Some(("kivodb-checkpoi".to_owned(), 455))
+    );
+    let weird_comm = "77 (worker (io) 1) S 1 1 1 0 -1 0 0 0 0 0 10 5 0 0";
+    assert_eq!(
+        resources::parse_task_stat(weird_comm),
+        Some(("worker (io) 1".to_owned(), 15))
+    );
+    assert_eq!(resources::parse_task_stat("malformed line"), None);
+
+    let mut peaks = Peaks::default();
+    peaks.observe(
+        &json!({
+            "thread_cpu_s": {"read": 10.0, "write": 2.5, "checkpoint": 1.0, "driver": 0.5}
+        }),
+        0,
+    );
+    peaks.observe(
+        &json!({
+            "thread_cpu_s": {"read": 14.5, "write": 5.0, "checkpoint": 3.25, "driver": 1.5}
+        }),
+        0,
+    );
+    let delta = peaks.thread_cpu_seconds().expect("thread cpu delta");
+    assert!((delta["read"] - 4.5).abs() < 1e-9);
+    assert!((delta["write"] - 2.5).abs() < 1e-9);
+    assert!((delta["checkpoint"] - 2.25).abs() < 1e-9);
+    assert!((delta["driver"] - 1.0).abs() < 1e-9);
+}

@@ -36,6 +36,7 @@ pub(super) async fn install_snapshot(
         return Ok(());
     };
     let install = crate::directory::checkpoint::installation(directory.as_ref())?;
+    let install_started = std::time::Instant::now();
     let permit = table
         .service
         .exact_work
@@ -43,12 +44,16 @@ pub(super) async fn install_snapshot(
         .acquire_owned()
         .await
         .map_err(|_| EngineError::Closed)?;
-    task::spawn_blocking(move || {
+    let outcome = task::spawn_blocking(move || {
         let _permit = permit;
         install()
     })
     .await
-    .map_err(checkpoint::worker_error)?
+    .map_err(checkpoint::worker_error)?;
+    table
+        .checkpoint_timings
+        .record_exact_install(install_started.elapsed());
+    outcome
 }
 
 struct RemoteSource<'a, S> {

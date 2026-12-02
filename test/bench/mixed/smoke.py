@@ -75,6 +75,13 @@ def check_device_rich(binary, output):
             k.startswith(f"query/{qid}/") and v["completed"] > 0
             for k, v in mixed_ops.items()
         ), f"missing completed samples for {qid}: {list(mixed_ops.keys())}"
+    mixed_end = report["rounds"][1]["after_drain"]
+    assert mixed_end["write_put_requests"] > 0, mixed_end
+    assert mixed_end["write_mutation_requests"] > 0, mixed_end
+    assert mixed_end["write_wal_append_us"] > 0, mixed_end
+    assert mixed_end["index_publications"] > 0, mixed_end
+    assert mixed_end["checkpoint_exact_prepare_us"] > 0, mixed_end
+    assert "Stage & thread CPU probe" in (directory / "summary.md").read_text()
 
 
 def check_row_steps(binary, output):

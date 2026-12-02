@@ -449,6 +449,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
             .iter()
             .map(|p| p.accepted.wal_started.clone())
             .collect();
+        let wal_started = Instant::now();
         let outcome = match table
             .service
             .wal
@@ -460,6 +461,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
                 source: Box::new(e),
             })),
         };
+        let wal_elapsed = wal_started.elapsed();
         match outcome {
             Ok(receipt)
                 if receipt.receipt.identity == *table.definition.identity()
@@ -471,6 +473,9 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
                 #[cfg(test)]
                 table.hooks.before_ingest().await;
                 decision.sample.wal = receipt.timings;
+                table
+                    .write_totals
+                    .record_commit(isolated, &decision.sample, wal_elapsed);
                 let now = Instant::now();
                 let old = {
                     let mut publication =

@@ -122,6 +122,7 @@ pub(super) async fn prepare(
 ) -> Result<Prepared, EngineError> {
     let table = &accepted.table;
     let config = &table.service.config;
+    let queue_wait = accepted.accepted.elapsed();
     let started = Instant::now();
     let permit = table
         .service
@@ -134,6 +135,7 @@ pub(super) async fn prepare(
         input::partial(&table.definition, &records, &config.dynamic, kind, columns)?;
     let distinct = keys.iter().cloned().collect::<BTreeSet<_>>();
     drop(permit);
+    let lookup_started = Instant::now();
     let (view, delta) = pin_active_write(table, Visibility::RealTime)?;
     let snapshot = QuerySnapshot::new(view, delta.map(Increment::new));
     let mut found = lookup_mutation_rows(
@@ -143,6 +145,8 @@ pub(super) async fn prepare(
         kind == Kind::Update,
     )
     .await?;
+    let lookup_elapsed = lookup_started.elapsed();
+    let merge_started = Instant::now();
     let _permit = table
         .service
         .cpu
@@ -308,8 +312,13 @@ pub(super) async fn prepare(
     )
     .map_err(wal_rejected)?;
     let size_hint = payload.size_hint().map_err(wal_rejected)?;
+    let merge_elapsed = merge_started.elapsed();
+    let total_elapsed = started.elapsed();
+    table
+        .write_totals
+        .record_mutation(queue_wait, total_elapsed, lookup_elapsed, merge_elapsed);
     let sample = WriteSample {
-        validation_digest: started.elapsed(),
+        validation_digest: total_elapsed,
         ..Default::default()
     };
     Ok(Prepared {

@@ -1,5 +1,6 @@
 //! Same-manifest validation between an exact directory and Q's PK lookup contract.
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures_util::future::BoxFuture;
 use tokio::sync::Semaphore;
@@ -21,6 +22,7 @@ pub struct ExactPkSource {
     deletions: Arc<dyn DeletionSource>,
     work: Arc<Semaphore>,
     uncovered: Option<Arc<dyn PkSnapshot>>,
+    wait_us: Option<Arc<AtomicU64>>,
 }
 impl ExactPkSource {
     pub fn new(deletions: Arc<dyn DeletionSource>, work: Arc<Semaphore>) -> Self {
@@ -28,12 +30,18 @@ impl ExactPkSource {
             deletions,
             work,
             uncovered: None,
+            wait_us: None,
         }
     }
 }
 impl ExactPkSource {
     pub(crate) fn with_uncovered(mut self, source: Arc<dyn PkSnapshot>) -> Self {
         self.uncovered = Some(source);
+        self
+    }
+
+    pub(crate) fn with_wait_counter(mut self, counter: Arc<AtomicU64>) -> Self {
+        self.wait_us = Some(counter);
         self
     }
 }
@@ -83,10 +91,15 @@ impl PkSnapshot for ExactPkSource {
             } else {
                 None
             };
+            let wait_started = Instant::now();
             let permit = time::timeout_at(deadline, self.work.clone().acquire_owned())
                 .await
                 .map_err(|_| expired())?
                 .map_err(|_| EngineError::Closed)?;
+            if let Some(wait_us) = &self.wait_us {
+                let elapsed = u64::try_from(wait_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                wait_us.fetch_add(elapsed, Ordering::Relaxed);
+            }
             let snapshot = request.snapshot.clone();
             let output_bytes = request.output_bytes;
             let lease = request.lease.clone();

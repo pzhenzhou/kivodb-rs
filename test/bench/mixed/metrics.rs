@@ -203,5 +203,59 @@ pub fn persist(dir: &Path, report: &Value) -> Result<()> {
             round["findings"]
         )?;
     }
+    let rounds = report["rounds"].as_array().into_iter().flatten();
+    if rounds.clone().next().is_some() {
+        writeln!(
+            summary,
+            "\n### Stage & thread CPU probe (load window deltas)\n\n| Round | Thread CPU (s) | Put prepQ / commitQ (ms/req) | Mut prep / lookup / merge (ms) | WAL append / sync (ms) | Exact wait / prep / shardUp / install (ms) | Overlay rebase (ms) |\n|---|---|---:|---:|---:|---:|---:|"
+        )?;
+        for round in rounds {
+            let delta = |key: &str| -> u64 {
+                let end = round["end_of_load"][key].as_u64().unwrap_or(0);
+                let start = round["start"][key].as_u64().unwrap_or(0);
+                end.saturating_sub(start)
+            };
+            let thread_cpu = round["thread_cpu_seconds"]
+                .as_object()
+                .map(|map| {
+                    map.iter()
+                        .filter_map(|(group, val)| val.as_f64().map(|s| format!("{group}={s:.1}")))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_else(|| "n/a".into());
+            let put_reqs = delta("write_put_requests").max(1) as f64;
+            let prep_q_ms = delta("write_put_prepare_queue_us") as f64 / 1000.0 / put_reqs;
+            let commit_q_ms = delta("write_put_commit_queue_us") as f64 / 1000.0 / put_reqs;
+            let mut_prep_ms = delta("write_mutation_prepare_us") as f64 / 1000.0;
+            let mut_lookup_ms = delta("write_mutation_lookup_us") as f64 / 1000.0;
+            let mut_merge_ms = delta("write_mutation_merge_us") as f64 / 1000.0;
+            let wal_append_ms = delta("write_wal_append_us") as f64 / 1000.0;
+            let wal_sync_ms = delta("write_wal_sync_us") as f64 / 1000.0;
+            let exact_wait_ms = delta("index_exact_work_wait_us") as f64 / 1000.0;
+            let exact_prep_ms = delta("checkpoint_exact_prepare_us") as f64 / 1000.0;
+            let shard_up_ms = delta("checkpoint_exact_shard_upload_us") as f64 / 1000.0;
+            let exact_inst_ms = delta("checkpoint_exact_install_us") as f64 / 1000.0;
+            let overlay_ms = delta("checkpoint_overlay_rebase_us") as f64 / 1000.0;
+            writeln!(
+                summary,
+                "| {} | {} | {:.2} / {:.2} | {:.1} / {:.1} / {:.1} | {:.1} / {:.1} | {:.1} / {:.1} / {:.1} / {:.1} | {:.1} |",
+                round["round_id"],
+                thread_cpu,
+                prep_q_ms,
+                commit_q_ms,
+                mut_prep_ms,
+                mut_lookup_ms,
+                mut_merge_ms,
+                wal_append_ms,
+                wal_sync_ms,
+                exact_wait_ms,
+                exact_prep_ms,
+                shard_up_ms,
+                exact_inst_ms,
+                overlay_ms,
+            )?;
+        }
+    }
     Ok(())
 }

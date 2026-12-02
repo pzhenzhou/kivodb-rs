@@ -1,6 +1,7 @@
 //! PK artifacts use the same output identity, receipt cache and CAS as data.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use tokio::task;
 
@@ -75,6 +76,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             encoded: object_bytes,
             decoded: object_bytes.saturating_mul(3),
         };
+        let prepare_started = Instant::now();
         let permit = self
             .exact_work
             .clone()
@@ -89,6 +91,11 @@ impl<S: DataObjects + 'static> Ready<S> {
         })
         .await
         .map_err(checkpoint::worker_error)?;
+        if let Ok(table) = self.table() {
+            table
+                .checkpoint_timings
+                .record_exact_prepare(prepare_started.elapsed());
+        }
         let prepared = match prepared {
             Err(EngineError::ReservationRejected(rejection))
                 if rejection.dimension == "exact memory layers" =>
@@ -133,6 +140,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                     .await?;
                 self.output.borrowed_metadata(identity, &bytes, caps)?;
             }
+            let shard_started = Instant::now();
             let mut objects = Vec::new();
             for (index, reused) in directory.shard_objects() {
                 let object = if let Some(object) = reused {
@@ -141,6 +149,11 @@ impl<S: DataObjects + 'static> Ready<S> {
                     self.exact_shard(state, index, candidate.clone()).await?
                 };
                 objects.push(object);
+            }
+            if let Ok(table) = self.table() {
+                table
+                    .checkpoint_timings
+                    .record_exact_shard_upload(shard_started.elapsed());
             }
             directory.bind_shards(objects)?;
             let snapshot = directory.clone();

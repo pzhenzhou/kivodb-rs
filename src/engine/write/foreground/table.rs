@@ -2,6 +2,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::sync::{Notify, mpsc, watch};
 
@@ -17,8 +18,9 @@ use super::service::WriteService;
 #[cfg(test)]
 use super::table_core::request_exact_rewrite;
 use super::table_core::{
-    Gate, PublicationState, Table, WriteSample, admission_sample, available, compaction_update,
-    mark_service_failed, pin_active_write, request_maintenance,
+    CheckpointTimings, Gate, PublicationState, Table, WriteSample, WriteTotals,
+    WriteTotalsCounters, admission_sample, available, compaction_update, mark_service_failed,
+    pin_active_write, request_maintenance,
 };
 use super::{
     backlog, checkpointing, compaction, garbage, indexing, input, maintenance, mutation,
@@ -102,6 +104,10 @@ impl WriteTable {
             index_idle: watch::channel(true).0,
             index_changed: watch::channel(0).0,
             index_notifications: AtomicU64::new(0),
+            index_base_lookup_us: AtomicU64::new(0),
+            exact_work_wait_us: Arc::new(AtomicU64::new(0)),
+            write_totals: WriteTotalsCounters::default(),
+            checkpoint_timings: CheckpointTimings::default(),
             #[cfg(test)]
             checkpoint_hooks: checkpoint_tests::Hooks::default(),
             #[cfg(test)]
@@ -295,6 +301,10 @@ impl WriteTable {
             )
         };
         sample.notifications = self.inner.index_notifications.load(Ordering::Relaxed);
+        sample.base_lookup =
+            Duration::from_micros(self.inner.index_base_lookup_us.load(Ordering::Relaxed));
+        sample.exact_work_wait =
+            Duration::from_micros(self.inner.exact_work_wait_us.load(Ordering::Relaxed));
         for raw in pin.records() {
             sample.backlog_bytes = sample.backlog_bytes.saturating_add(raw.logical_bytes());
             sample.oldest_unindexed_age =
@@ -324,6 +334,11 @@ impl WriteTable {
             .unwrap_or_else(|e| e.into_inner())
             .last_write
             .clone()
+    }
+
+    /// Cumulative write-path stage counters across committed groups and mutations.
+    pub fn write_totals(&self) -> WriteTotals {
+        self.inner.write_totals.snapshot()
     }
 
     pub(crate) fn recovered_reclaim(&self, through: u64) {

@@ -1,6 +1,7 @@
 //! Checkpoint build execution, local cleanup, and build admission.
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -85,11 +86,13 @@ pub(super) fn request_build(
 }
 
 pub(super) fn sample(table: &Table) -> CheckpointSample {
-    table
+    let mut sample = table
         .checkpoint
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .sample()
+        .sample();
+    table.checkpoint_timings.apply(&mut sample);
+    sample
 }
 
 /// Discard only a completed local proposal. A failed cleanup keeps its
@@ -179,6 +182,7 @@ pub(super) async fn turn(
     if input.needs_overlay
         && let Some(directories) = input.view.directories().cloned()
     {
+        let overlay_started = Instant::now();
         let resolved = async {
             let workspace = Arc::new(
                 tokio::time::timeout_at(
@@ -220,6 +224,9 @@ pub(super) async fn turn(
             .await
         }
         .await;
+        table
+            .checkpoint_timings
+            .record_overlay_rebase(overlay_started.elapsed());
         match resolved {
             Ok(resolved) => {
                 let mut view = (*input.view).clone();

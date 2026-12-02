@@ -79,6 +79,8 @@ pub struct IndexSample {
     pub input_bytes: u64,
     pub cpu: Duration,
     pub dispatch: Duration,
+    pub base_lookup: Duration,
+    pub exact_work_wait: Duration,
     pub publication: Duration,
     pub max_microbatch: usize,
     pub last_microbatch: usize,
