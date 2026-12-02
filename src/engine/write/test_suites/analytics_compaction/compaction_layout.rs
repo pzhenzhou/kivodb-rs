@@ -240,10 +240,7 @@ async fn analytics_compaction_actual_no_benefit_cleans_output_and_is_not_rebuilt
         Err(failure) => failure,
         Ok(_) => panic!("no-progress rewrite published"),
     };
-    assert!(matches!(
-        failure.error,
-        EngineError::CompactionNoBenefit { .. }
-    ));
+    assert!(matches!(failure.error, EngineError::CompactionNoBenefit));
     assert!(failure.debt.is_none() && failure.cleanup_failure.is_none());
     assert!(!path.exists());
     super::super::compaction::finished(

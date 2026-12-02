@@ -33,8 +33,9 @@ pub(super) fn input_bytes(batch: &RecordBatch) -> u64 {
 
 /// Source batches from a lookup can share an IPC allocation.
 pub(super) fn retained_input_bytes(batches: &[RecordBatch]) -> u64 {
-    let buffers =
-        crate::common::arrow_memory::retained_bytes(batches.iter().flat_map(RecordBatch::columns));
+    let buffers = crate::resources::arrow_memory::retained_bytes(
+        batches.iter().flat_map(RecordBatch::columns),
+    );
     batches.iter().fold(buffers as u64, |bytes, batch| {
         let schema = batch.schema_ref();
         schema.metadata().iter().fold(

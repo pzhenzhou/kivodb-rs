@@ -51,9 +51,7 @@ pub(crate) async fn prepare(
         catalog.entries.len() as u64 * 2,
         config.max_boundaries as u64,
     )?;
-    let reject = || EngineError::CompactionNoBenefit {
-        plan: candidate.identity.clone(),
-    };
+    let reject = || EngineError::CompactionNoBenefit;
     let mut inputs = Vec::new();
     let mut added = Vec::new();
     let mut capture_dead = 0u64;

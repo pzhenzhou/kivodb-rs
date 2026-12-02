@@ -11,7 +11,7 @@ use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::format::page::{Entries, LeafEntry, LeafValue};
 use crate::object_store::{ListedObject, ObjectIdentity};
-use crate::resources::{Lease, Retained};
+use crate::resources::{Claim, Lease, Ledger, Retained};
 use crate::storage::analytics::FormatError;
 use crate::storage::analytics::file_write::{DataObjects, FileWriter};
 use crate::storage::analytics::read::ReadCancellation;
@@ -26,6 +26,7 @@ pub(super) struct Transaction<S: DataObjects> {
     pub objects: Arc<S>,
     pub config: GcConfig,
     pub lease: Arc<Lease>,
+    ledger: Arc<Ledger>,
     reader: PageReader<S>,
     pending: Option<Commit<S>>,
     children: BTreeMap<String, CachedChildren>,
@@ -114,15 +115,25 @@ impl<S: DataObjects> Transaction<S> {
         current: Recovered,
         writer: Arc<FileWriter<S>>,
         objects: Arc<S>,
-        lease: Arc<Lease>,
+        ledger: Arc<Ledger>,
         config: GcConfig,
     ) -> Result<Self, EngineError> {
+        let lease = Arc::new(ledger.reserve(
+            &mut ledger.lock(),
+            vec![Claim::global(
+                "GC graph workspace",
+                config.scan_bytes,
+                config.scan_bytes,
+            )],
+            "GC graph owner",
+        )?);
         let reader = current.reader(writer.clone(), config.persistence.clone())?;
         Ok(Self {
             current,
             #[cfg(test)]
             evaluations: std::sync::atomic::AtomicUsize::new(0),
             lease,
+            ledger,
             writer,
             objects,
             config,
@@ -133,6 +144,20 @@ impl<S: DataObjects> Transaction<S> {
             durable_bytes: None,
             pending_bytes: None,
         })
+    }
+
+    pub(super) fn reserve_completion(&self) -> Result<Arc<Lease>, EngineError> {
+        self.ledger
+            .reserve(
+                &mut self.ledger.lock(),
+                vec![Claim::global(
+                    "GC completion",
+                    self.config.scan_bytes / 4,
+                    self.config.completion_bytes,
+                )],
+                "GC completion reserve",
+            )
+            .map(Arc::new)
     }
 
     async fn evaluate<T: Send + 'static>(

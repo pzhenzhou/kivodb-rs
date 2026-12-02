@@ -1,5 +1,6 @@
 //! One reservation ledger for service and history resource dimensions.
 //! A lease releases capacity only when its last actual owner releases it.
+pub(crate) mod arrow_memory;
 pub(crate) mod encoding;
 pub(crate) mod write_credit;
 

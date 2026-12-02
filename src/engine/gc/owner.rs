@@ -368,6 +368,7 @@ pub(crate) async fn start<S: DataObjects>(
     current: Recovered,
     writer: Arc<FileWriter<S>>,
     objects: Arc<S>,
+    ledger: Arc<crate::resources::Ledger>,
     registry: Arc<Registry>,
     client: Arc<super::Client>,
     config: GcConfig,
@@ -377,8 +378,7 @@ pub(crate) async fn start<S: DataObjects>(
         .enabled
         .then(|| objects.clone().maintenance())
         .flatten();
-    let workspace = registry.reserve_workspace(config.scan_bytes)?;
-    let transaction = Transaction::new(current, writer, objects, workspace, config)?;
+    let transaction = Transaction::new(current, writer, objects, ledger, config)?;
     let mut driver = Driver {
         transaction,
         registry,

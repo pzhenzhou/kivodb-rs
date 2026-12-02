@@ -35,7 +35,7 @@ fn root_rejects_unprotected_edges_foreign_capabilities_and_changed_receipts() {
     let schema = object(&output, "schema");
     let bytes = manifest(&schema);
     assert!(
-        output.seal(&bytes, vec![]).is_err(),
+        output.seal(bytes.clone(), vec![]).is_err(),
         "identity alone is not output proof"
     );
     drop(output);
@@ -43,18 +43,22 @@ fn root_rejects_unprotected_edges_foreign_capabilities_and_changed_receipts() {
     let schema = object(&output, "schema");
     output.confirmed(schema.clone(), vec![]).unwrap();
     let bytes = manifest(&schema);
-    let proof = output.seal(&bytes, vec![]).unwrap();
+    let sealed = output.seal(bytes.clone(), vec![]).unwrap();
+    let proof = sealed.construction;
     let mut wrong = receipt(&output, &bytes);
     wrong.sha256 = [0; 32];
     assert!(proof.adopt(wrong).is_err());
     let root = proof.adopt(receipt(&output, &bytes)).unwrap();
     let foreign = Output::open(&Arc::new(Registry::default())).unwrap();
-    assert!(foreign.seal(&bytes, vec![root.clone()]).is_err());
+    assert!(foreign.seal(bytes.clone(), vec![root.clone()]).is_err());
     let next = Output::open(&registry).unwrap();
-    let inherited = next.seal(&bytes, vec![root.clone()]).unwrap();
-    let next_root = inherited.adopt(receipt(&next, &bytes)).unwrap();
+    let inherited = next.seal(bytes.clone(), vec![root.clone()]).unwrap();
+    let next_root = inherited
+        .construction
+        .adopt(receipt(&next, &bytes))
+        .unwrap();
     assert_eq!(edges::manifest(bytes.as_slice()).unwrap(), vec![schema]);
-    drop((output, proof, inherited, next, root));
+    drop((output, proof, sealed.bytes, inherited, next, root));
     assert_eq!(
         registry.state.lock().unwrap().pins.len(),
         1,
@@ -77,5 +81,5 @@ fn all_output_edges_are_checked_even_when_manifest_does_not_use_output() {
     output
         .confirmed(object(&output, "metadata-forged"), vec![unknown])
         .unwrap();
-    assert!(output.seal(&manifest(&schema), vec![]).is_err());
+    assert!(output.seal(manifest(&schema), vec![]).is_err());
 }

@@ -19,9 +19,6 @@ mod threads;
 mod tree_build;
 
 pub use backlog::BacklogConfig;
-pub(crate) use bounds::{
-    ANALYTICS_BLOOM_BITS_PER_ROW, ANALYTICS_BLOOM_HASHES, ANALYTICS_SPARSE_ROWS,
-};
 pub use bounds::{
     ANALYTICS_DATA_MAX_BYTES, AnalyticsFormatLimits, AnalyticsIoLimits, ArtifactCaps,
     MAX_ANALYTICS_DATA_DEPTH, PackBudget, PostingLimits, SchemaLimits, StorageLimits,
@@ -30,7 +27,7 @@ pub use bounds::{
 pub use compaction::{CompactionConfig, GcConfig, GcPersistenceConfig};
 pub use config::ConfigError;
 pub use derived::{MaintenanceLimits, WalExecutionLimits};
-pub(crate) use derived::{WriteShape, encoded_wal_bytes, index_revision_cost};
+pub(crate) use derived::{WriteShape, index_revision_cost};
 pub use dynamic::DynamicLimits;
 pub use exact::{
     EXACT_L0_BATCH_ENTRIES, EXACT_L0_LAYERS, EXACT_MIN_MEMORY_BYTES, EXACT_SHARD_ENTRIES,

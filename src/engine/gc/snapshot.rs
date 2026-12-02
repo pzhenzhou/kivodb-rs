@@ -226,7 +226,7 @@ impl<S: DataObjects> Commit<S> {
             candidates.work.tree.limits().clone(),
             None,
         );
-        snapshot.tree()?;
+        snapshot.open_trees()?;
         let work = IndexCommit::new(candidates.work)?;
         let source = IndexCommit::new(candidates.source)?;
         let graph = IndexCommit::new(candidates.graph)?;
@@ -296,19 +296,15 @@ pub async fn recover<S: DataObjects>(
     {
         return Err(failure::corrupt("GC snapshot authority binding"));
     }
-    let tree = snapshot.tree()?;
-    let source = snapshot.source_tree()?;
-    let graph = snapshot.graph_tree()?;
-    let graph_job = snapshot.graph_job_tree()?;
-    let sweep = snapshot.sweep_tree()?;
+    let trees = snapshot.open_trees()?;
     Ok(Recovered {
         current,
         snapshot,
-        tree,
-        source,
-        graph,
-        graph_job,
-        sweep,
+        tree: trees.work,
+        source: trees.source,
+        graph: trees.graph,
+        graph_job: trees.graph_job,
+        sweep: trees.sweep,
         _lease: Retained::from_arc(lease),
     })
 }

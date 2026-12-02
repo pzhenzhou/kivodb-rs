@@ -119,13 +119,14 @@ impl<S: DataObjects> SnapshotPublication<S> {
                 current.snapshot().length,
                 &self.config,
             )?)?;
+        let trees = self.snapshot.open_trees()?;
         let recovered = Recovered {
             current,
-            tree: self.snapshot.tree()?,
-            source: self.snapshot.source_tree()?,
-            graph: self.snapshot.graph_tree()?,
-            graph_job: self.snapshot.graph_job_tree()?,
-            sweep: self.snapshot.sweep_tree()?,
+            tree: trees.work,
+            source: trees.source,
+            graph: trees.graph,
+            graph_job: trees.graph_job,
+            sweep: trees.sweep,
             snapshot: self.snapshot.clone(),
             _lease: Retained::from_arc(allocation),
         };

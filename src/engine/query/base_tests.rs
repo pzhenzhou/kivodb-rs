@@ -12,11 +12,11 @@ use vortex::buffer::ByteBuffer;
 use vortex::file::{OpenOptionsSessionExt, SegmentSpec};
 use vortex::io::runtime::tokio::TokioRuntime;
 
+use super::exec::{KivoTable, session};
 use super::request::QueryLimits;
 use super::snapshot::QuerySnapshot;
 use super::source::BASE_TASK_ROWS;
-use super::table::KivoTable;
-use super::{BatchStream, QueryService, session, tests};
+use super::{BatchStream, QueryService, tests};
 use crate::domain::error::EngineError;
 use crate::object_store::{ObjectError, ObjectKey};
 use crate::storage::analytics::FileState;

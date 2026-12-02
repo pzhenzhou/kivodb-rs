@@ -9,9 +9,6 @@ mod schema;
 mod storage;
 mod tuple_budget;
 
-pub(crate) use analytics::{
-    ANALYTICS_BLOOM_BITS_PER_ROW, ANALYTICS_BLOOM_HASHES, ANALYTICS_SPARSE_ROWS,
-};
 pub use analytics::{AnalyticsFormatLimits, ArtifactCaps, MAX_ANALYTICS_DATA_DEPTH};
 pub use analytics_io::{
     ANALYTICS_DATA_MAX_BYTES, AnalyticsIoLimits, index_node_charge, validate_analytics_handoff,

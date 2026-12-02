@@ -7,7 +7,10 @@ use crate::common::config::KivoConfig;
 use crate::domain::error::EngineError;
 use crate::storage::owned_arrays;
 
-pub(super) fn own_parameters(request: &mut QueryRequest, limit: usize) -> Result<(), EngineError> {
+pub(in crate::query) fn own_parameters(
+    request: &mut QueryRequest,
+    limit: usize,
+) -> Result<(), EngineError> {
     request.params = owned_arrays::owned(&request.params, limit, "query parameter bytes")?;
     Ok(())
 }

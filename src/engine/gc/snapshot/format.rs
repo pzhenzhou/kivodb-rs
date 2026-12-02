@@ -146,6 +146,14 @@ impl Root {
         .map_err(failure::corrupt)
     }
 }
+pub(super) struct Trees {
+    pub work: Tree,
+    pub source: Tree,
+    pub graph: Tree,
+    pub graph_job: Tree,
+    pub sweep: Tree,
+}
+
 impl Snapshot {
     pub fn new(
         database: String,
@@ -168,27 +176,7 @@ impl Snapshot {
         }
     }
 
-    pub fn tree(&self) -> Result<Tree, EngineError> {
-        self.index_tree(DirectoryKind::GcWork)
-    }
-
-    pub fn source_tree(&self) -> Result<Tree, EngineError> {
-        self.index_tree(DirectoryKind::GcSource)
-    }
-
-    pub fn graph_tree(&self) -> Result<Tree, EngineError> {
-        self.index_tree(DirectoryKind::GcGraph)
-    }
-
-    pub fn graph_job_tree(&self) -> Result<Tree, EngineError> {
-        self.index_tree(DirectoryKind::GcGraphJob)
-    }
-
-    pub fn sweep_tree(&self) -> Result<Tree, EngineError> {
-        self.index_tree(DirectoryKind::GcSweep)
-    }
-
-    fn index_tree(&self, directory: DirectoryKind) -> Result<Tree, EngineError> {
+    pub fn open_trees(&self) -> Result<Trees, EngineError> {
         if self.database.is_empty()
             || self.database.len() > 256
             || self.fence.is_empty()
@@ -197,14 +185,20 @@ impl Snapshot {
             return Err(failure::corrupt("GC snapshot identity"));
         }
         self.limits.validate().map_err(failure::corrupt)?;
-        let root = match directory {
-            DirectoryKind::GcWork => &self.work,
-            DirectoryKind::GcSource => &self.source,
-            DirectoryKind::GcGraph => &self.graph,
-            DirectoryKind::GcGraphJob => &self.graph_job,
-            DirectoryKind::GcSweep => &self.sweep,
-            _ => return Err(failure::corrupt("non-GC snapshot index")),
-        };
+        Ok(Trees {
+            work: self.open_tree(DirectoryKind::GcWork, &self.work)?,
+            source: self.open_tree(DirectoryKind::GcSource, &self.source)?,
+            graph: self.open_tree(DirectoryKind::GcGraph, &self.graph)?,
+            graph_job: self.open_tree(DirectoryKind::GcGraphJob, &self.graph_job)?,
+            sweep: self.open_tree(DirectoryKind::GcSweep, &self.sweep)?,
+        })
+    }
+
+    fn open_tree(
+        &self,
+        directory: DirectoryKind,
+        root: &Option<Root>,
+    ) -> Result<Tree, EngineError> {
         match root {
             None => Tree::empty(
                 index_binding(&self.database, directory, 0)?,
@@ -225,11 +219,7 @@ impl Snapshot {
     }
 
     pub fn encode(&self, config: &GcPersistenceConfig) -> Result<Vec<u8>, EngineError> {
-        self.tree()?;
-        self.source_tree()?;
-        self.graph_tree()?;
-        self.graph_job_tree()?;
-        self.sweep_tree()?;
+        self.open_trees()?;
         let bytes = control::encode(self, config.snapshot_bytes)
             .map_err(|e| gc::metadata_error("GC snapshot metadata", e))?;
         Ok(bytes.as_slice().to_vec())
@@ -249,11 +239,7 @@ impl Snapshot {
         }
         let snapshot: Self = control::decode(bytes.as_slice(), config.snapshot_bytes)
             .map_err(|e| gc::metadata_error("GC snapshot metadata", e))?;
-        snapshot.tree()?;
-        snapshot.source_tree()?;
-        snapshot.graph_tree()?;
-        snapshot.graph_job_tree()?;
-        snapshot.sweep_tree()?;
+        snapshot.open_trees()?;
         Ok(snapshot)
     }
 }

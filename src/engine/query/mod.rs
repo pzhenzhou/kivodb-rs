@@ -5,39 +5,17 @@
 //! outcome. All query work runs on kivodb's read runtime.
 mod access;
 mod cache;
-mod conform;
-#[cfg(test)]
-mod conform_tests;
-mod covered;
-mod cursor;
 mod dynamic;
-mod dynamic_extract;
 mod error;
-mod executor;
+mod exec;
 mod memory;
 mod objects;
 mod ordering;
-mod path_filter;
-#[cfg(test)]
-pub(crate) mod path_probe;
-mod path_projection;
-mod path_statistics;
-mod pk;
-mod pk_fetch;
-#[cfg(test)]
-pub(crate) mod pk_tests;
 mod registry;
 mod request;
 mod sample;
-mod scan;
-mod session;
 mod snapshot;
 mod source;
-mod spill;
-mod table;
-mod tail;
-#[cfg(test)]
-pub(crate) mod tail_tests;
 
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -53,21 +31,23 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use self::cache::ReadCache;
 #[cfg(test)]
 pub(crate) use self::cache::tests as cache_tests;
-use self::cursor::Message;
-pub use self::cursor::QueryCursor;
-pub(crate) use self::cursor::RESULT_QUEUE;
-use self::executor::QueryExecutor;
+#[cfg(test)]
+pub(crate) use self::dynamic::probe as path_probe;
+pub use self::exec::QueryCursor;
+pub(crate) use self::exec::RESULT_QUEUE;
+use self::exec::{Message, QueryExecutor, ScanContext, cursor, session, table};
+#[cfg(test)]
+pub(crate) use self::exec::{pk_tests, tail_tests};
 use self::memory::QueryMemory;
+use self::memory::spill::Spill;
 use self::objects::{QueryReads, ReadRetry};
 pub use self::registry::{QueryId, QueryInfo, QueryState};
 use self::registry::{Registering, Registration, Registry};
 use self::request::QueryLimits;
 pub(crate) use self::sample::QueryMetrics;
 pub use self::sample::{CacheSample, QueryErrorCounts, ReadSample};
-use self::scan::ScanContext;
 pub(crate) use self::snapshot::{Increment, QuerySnapshot};
 use self::source::BaseScan;
-use self::spill::Spill;
 pub use crate::api::{QueryRequest, Visibility};
 use crate::common::config::KivoConfig;
 use crate::common::schema::TableDef;
@@ -591,7 +571,7 @@ impl QueryService {
         };
         let context = self.context(&registration, &Arc::new(snapshot), limits);
         let schema = context.schema.clone();
-        let plan = pk::PkLookupExec::new(
+        let plan = exec::pk::PkLookupExec::new(
             context,
             access::PkKeys { keys },
             schema,
@@ -637,9 +617,9 @@ pub(crate) mod tests {
     use tokio::runtime::{Handle, Id as RuntimeId};
     use tokio::sync::oneshot;
 
+    use super::Visibility;
     pub(crate) use super::memory::QueryMemory;
     pub(crate) use super::registry::{Registering, Registration, Registry};
-    use super::request::Visibility;
     use crate::common::config::QueryConfig;
     use crate::common::identity::LogIdentity;
 
@@ -754,8 +734,7 @@ pub(crate) mod tests {
 #[cfg(test)]
 pub(crate) mod base_tests;
 
-mod mutation_lookup;
-pub(crate) use mutation_lookup::MutationRows;
+pub(crate) use self::exec::MutationRows;
 
 #[cfg(test)]
 pub(crate) fn sql_functions() -> [datafusion::logical_expr::ScalarUDF; 3] {

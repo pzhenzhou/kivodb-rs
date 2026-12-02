@@ -129,21 +129,21 @@ pub struct CacheSample {
 }
 
 #[derive(Default)]
-pub(super) struct CacheMetrics {
+pub(in crate::query) struct CacheMetrics {
     hit: [AtomicU64; 2],
     miss: [AtomicU64; 2],
 }
 
 impl CacheMetrics {
-    pub(super) fn hit(&self, tier: usize, bytes: u64) {
+    pub(in crate::query) fn hit(&self, tier: usize, bytes: u64) {
         self.hit[tier].fetch_add(bytes, Ordering::Relaxed);
     }
 
-    pub(super) fn miss(&self, tier: usize, bytes: u64) {
+    pub(in crate::query) fn miss(&self, tier: usize, bytes: u64) {
         self.miss[tier].fetch_add(bytes, Ordering::Relaxed);
     }
 
-    pub(super) fn sample(&self) -> CacheSample {
+    pub(in crate::query) fn sample(&self) -> CacheSample {
         CacheSample {
             hit_bytes: array::from_fn(|tier| self.hit[tier].load(Ordering::Relaxed)),
             miss_bytes: array::from_fn(|tier| self.miss[tier].load(Ordering::Relaxed)),

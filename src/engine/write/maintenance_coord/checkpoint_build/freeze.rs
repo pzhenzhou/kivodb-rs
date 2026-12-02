@@ -747,9 +747,9 @@ impl<S: DataObjects + 'static> Ready<S> {
                 inputs.push(root);
             }
         }
-        let construction = self.output.seal(&bytes, inputs)?;
+        let sealed = self.output.seal(bytes, inputs)?;
         Ok(Frozen {
-            construction,
+            construction: sealed.construction,
             upload_work: state.upload_work.clone(),
             relocation: self.mapping.clone().map(|mapping| Relocation {
                 page_work: state.page_work.clone().expect("compaction page allowance"),
@@ -772,7 +772,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                     self.writer.reserve_artifact_metadata(root_bytes)?,
                 )),
             },
-            bytes: self.output.hold_bytes(bytes)?,
+            bytes: sealed.bytes,
         })
     }
 }

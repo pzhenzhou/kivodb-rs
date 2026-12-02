@@ -211,14 +211,11 @@ pub(super) fn transaction(
     current: Recovered,
     config: GcConfig,
 ) -> Transaction<Store> {
-    let lease = crate::protection::Registry::with_ledger(fixture.ledger.clone(), config.clone())
-        .reserve_workspace(config.scan_bytes)
-        .unwrap();
     Transaction::new(
         current,
         fixture.writer.clone(),
         fixture.store.clone(),
-        lease,
+        fixture.ledger.clone(),
         config,
     )
     .unwrap()
@@ -767,6 +764,7 @@ async fn cancelled_observer_queue_capacity_and_close_keep_actual_owner() {
             current,
             fixture.writer.clone(),
             fixture.store.clone(),
+            fixture.ledger.clone(),
             registry.clone(),
             client.clone(),
             config(),
@@ -870,6 +868,7 @@ async fn static_history_final_reader_release_wakes_database_owner() {
         current,
         fixture.writer.clone(),
         fixture.store.clone(),
+        fixture.ledger.clone(),
         registry.clone(),
         client.clone(),
         config(),
@@ -959,6 +958,7 @@ async fn dropped_history_retains_reader_then_service_finishes_without_table() {
         initial,
         fixture.writer.clone(),
         fixture.store.clone(),
+        fixture.ledger.clone(),
         registry.clone(),
         client.clone(),
         config(),

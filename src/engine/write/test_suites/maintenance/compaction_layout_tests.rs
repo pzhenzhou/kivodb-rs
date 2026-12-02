@@ -191,7 +191,7 @@ async fn analytics_compaction_layout_model_matches_write_path() {
                     Ok(ready) => ready,
                     // The publication gate rejected the built plan; the
                     // simulator records the same outcome as a rejected job.
-                    Err(EngineError::CompactionNoBenefit { .. }) => {
+                    Err(EngineError::CompactionNoBenefit) => {
                         rejected += 1;
                         assert!(predicted.is_some(), "{name} step {step}: model has no plan");
                         mirror.reject_predicted();

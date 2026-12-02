@@ -1,0 +1,113 @@
+//! Exact committed row lookup for the table commit owner. Its lifetime belongs
+//! to the accepted write, even when the public query registry is sealed.
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use arrow_array::RecordBatch;
+use datafusion::execution::TaskContext;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use futures_util::TryStreamExt;
+
+use super::pk::{KeyHit, KeyLookup};
+use super::pk_fetch::RowFetch;
+use crate::domain::error::EngineError;
+use crate::index::EncodedKey;
+use crate::query::access::FileProjection;
+use crate::query::error::from_datafusion;
+use crate::query::registry::{Registering, Registry};
+use crate::query::request::QueryLimits;
+use crate::query::{QueryService, QuerySnapshot, Visibility};
+
+pub(crate) struct MutationRows {
+    pub present: BTreeSet<EncodedKey>,
+    pub batches: Vec<RecordBatch>,
+    _charge: Arc<MemoryReservation>,
+}
+
+impl QueryService {
+    pub(crate) async fn mutation_rows(
+        self: &Arc<Self>,
+        snapshot: QuerySnapshot,
+        keys: Vec<EncodedKey>,
+        fetch: bool,
+    ) -> Result<MutationRows, EngineError> {
+        let service = self.clone();
+        self.read
+            .spawn(async move {
+                let budget = service.config.query.max_query_memory_bytes;
+                let registry = Arc::new(Registry::default());
+                let registration = registry.register(
+                    registry.next_id(),
+                    Registering {
+                        table: snapshot.view().identity().clone(),
+                        visibility: Visibility::RealTime,
+                        metrics: Arc::default(),
+                        memory: service.memory.view("mutation lookup".into(), budget),
+                    },
+                )?;
+                let pool: Arc<dyn MemoryPool> = registration.memory().clone();
+                let delta = MemoryConsumer::new("mutation index delta").register(&pool);
+                if let Some(increment) = snapshot.increment() {
+                    delta
+                        .try_grow(usize::try_from(increment.grant_bytes()?).unwrap_or(usize::MAX))
+                        .map_err(from_datafusion)?;
+                }
+                let snapshot = Arc::new(
+                    snapshot
+                        .with_grant(delta)
+                        .resolve(&service.read, &service.config.write, || false)
+                        .await?,
+                );
+                let charge = Arc::new(MemoryConsumer::new("mutation row lookup").register(&pool));
+                charge
+                    .try_grow(
+                        keys.iter()
+                            .map(|k| k.as_bytes().len().saturating_mul(2) + 256)
+                            .sum(),
+                    )
+                    .map_err(from_datafusion)?;
+                let hits = KeyLookup::new(&snapshot, budget, registration.clone(), charge.clone())
+                    .lookup(&keys)
+                    .await?;
+                let present = keys
+                    .into_iter()
+                    .zip(&hits)
+                    .filter(|(_, hit)| !matches!(hit, KeyHit::Absent))
+                    .map(|(key, _)| key)
+                    .collect();
+                let mut batches = Vec::new();
+                if fetch {
+                    let context = service.context(
+                        &registration,
+                        &snapshot,
+                        QueryLimits {
+                            memory_bytes: budget,
+                            threads: std::num::NonZeroUsize::MIN,
+                        },
+                    );
+                    let all_columns: Vec<usize> = (0..context.schema.fields().len()).collect();
+                    let projection = FileProjection::from_indices(Some(&all_columns), None);
+                    let mut rows = RowFetch {
+                        context: &context,
+                        projection: &projection,
+                        output: &context.schema,
+                    }
+                    .fetch(hits, Arc::new(TaskContext::default()))
+                    .await?;
+                    while let Some(batch) = rows.try_next().await.map_err(from_datafusion)? {
+                        charge
+                            .try_grow(batch.get_array_memory_size())
+                            .map_err(from_datafusion)?;
+                        batches.push(batch);
+                    }
+                }
+                Ok(MutationRows {
+                    present,
+                    batches,
+                    _charge: charge,
+                })
+            })
+            .await
+            .map_err(crate::checkpoint::worker_error)?
+    }
+}

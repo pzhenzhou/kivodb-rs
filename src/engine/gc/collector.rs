@@ -82,20 +82,14 @@ impl Collector {
         // This reserve is held through intent publication, actual remote work,
         // and completion publication, including an unknown metadata CAS.
         if self.completion.is_none() {
-            self.completion = Some(registry.reserve_completion(
-                transaction.config.scan_bytes / 4,
-                transaction.config.completion_bytes,
-            )?);
+            self.completion = Some(transaction.reserve_completion()?);
         }
         let mut first_error = None;
         let chunks: Vec<_> = rows.chunks(concurrency).collect();
         let mut prefetched = None;
         for (index, chunk) in chunks.iter().enumerate() {
             if self.completion.is_none() {
-                self.completion = Some(registry.reserve_completion(
-                    transaction.config.scan_bytes / 4,
-                    transaction.config.completion_bytes,
-                )?);
+                self.completion = Some(transaction.reserve_completion()?);
             }
             let proofs = match prefetched.take() {
                 Some(proofs) => proofs,

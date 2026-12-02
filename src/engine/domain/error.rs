@@ -97,9 +97,7 @@ pub enum EngineError {
     ResourceExhausted { resource: &'static str },
     /// Actual output has no admissible progress under this exact plan.
     #[error("compaction output has no admissible progress")]
-    CompactionNoBenefit {
-        plan: Arc<super::plan::PlanIdentity>,
-    },
+    CompactionNoBenefit,
     /// Shutdown prevents new admission. Accepted operations retain their outcome.
     #[error("engine is closed")]
     Closed,
@@ -177,7 +175,7 @@ impl EngineError {
             Self::PublicationUnknown { .. } | Self::GcRetirementUnknown { .. } => {
                 R::PublicationUnknown
             }
-            Self::CompactionNoBenefit { .. }
+            Self::CompactionNoBenefit
             | Self::CheckpointCapacity { .. }
             | Self::ResourceExhausted { .. }
             | Self::ReservationRejected(_)

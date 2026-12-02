@@ -22,14 +22,10 @@ field-leak kivodb::gc::transaction::Transaction::current
 field-leak kivodb::gc::transaction::Transaction::writer
 field-leak kivodb::wal::codec::Bounded::bytes
 shallow-module kivodb::common
-shallow-module kivodb::common::config
 shallow-module kivodb::common::schema
-shallow-module kivodb::domain
 shallow-module kivodb::domain::layout
-shallow-module kivodb::gc::snapshot::format
 shallow-module kivodb::protection
 wide-directory src/engine/
 wide-directory src/engine/directory/bbtree/
 wide-directory src/engine/format/
-wide-directory src/engine/query/
 wide-directory src/engine/wal/

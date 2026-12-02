@@ -388,9 +388,9 @@ impl Model {
                 self.publish(&inputs, built.outputs);
                 self.counters.published_jobs += 1;
             }
-            Err(EngineError::CompactionNoBenefit { plan }) => {
+            Err(EngineError::CompactionNoBenefit) => {
                 self.counters.rejected_jobs += 1;
-                policy.rejected.push(plan);
+                policy.rejected.push(candidate.identity.clone());
             }
             Err(error) => panic!("unexpected verification error: {error}"),
         }

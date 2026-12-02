@@ -96,7 +96,7 @@ impl<S: DataObjects> Recovery<S> {
             limits,
             None,
         );
-        snapshot.tree()?;
+        snapshot.open_trees()?;
         owner.pending = Some(SnapshotPublication::prepare(
             owner.objects.clone(),
             owner.writer.clone(),

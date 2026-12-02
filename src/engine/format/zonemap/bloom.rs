@@ -1,9 +1,12 @@
 //! Stable named-key Bloom encoding shared by checkpoint writers and queries.
-use crate::common::config::{ANALYTICS_BLOOM_BITS_PER_ROW, ANALYTICS_BLOOM_HASHES};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::format::{FormatError, ObjectKind, ObjectRef};
 use crate::object_store;
+
+/// Correctness defaults. The binary filter records its actual size and hash count.
+const ANALYTICS_BLOOM_BITS_PER_ROW: u64 = 10;
+const ANALYTICS_BLOOM_HASHES: u32 = 7;
 
 /// File-bound filters use a versioned library bit layout and stable typed-key
 /// hashes. Rust's Hash trait and randomized default seeds never define the wire.

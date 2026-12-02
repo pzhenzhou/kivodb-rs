@@ -6,4 +6,3 @@ pub mod record;
 pub mod wal_error;
 
 pub mod layout;
-pub mod plan;

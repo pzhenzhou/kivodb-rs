@@ -62,6 +62,7 @@ pub(super) fn start<S: DataObjects>(
 ) -> BoxFuture<'static, Result<Owner, EngineError>> {
     Box::pin(async move {
         let config = request.config;
+        let ledger = request.ledger.clone();
         let writer = FileWriter::new(
             request.objects.clone(),
             request.ledger,
@@ -107,6 +108,7 @@ pub(super) fn start<S: DataObjects>(
                     current,
                     writer.clone(),
                     request.objects,
+                    ledger,
                     request.protection,
                     request.client,
                     config.gc.clone(),

@@ -163,30 +163,6 @@ impl Registry {
         self.changed.notified()
     }
 
-    pub(crate) fn reserve_workspace(&self, bytes: u64) -> Result<Arc<Lease>, EngineError> {
-        self.ledger
-            .reserve(
-                &mut self.ledger.lock(),
-                vec![Claim::global("GC graph workspace", bytes, bytes)],
-                "GC graph owner",
-            )
-            .map(Arc::new)
-    }
-
-    pub(crate) fn reserve_completion(
-        &self,
-        bytes: u64,
-        limit: u64,
-    ) -> Result<Arc<Lease>, EngineError> {
-        self.ledger
-            .reserve(
-                &mut self.ledger.lock(),
-                vec![Claim::global("GC completion", bytes, limit)],
-                "GC completion reserve",
-            )
-            .map(Arc::new)
-    }
-
     pub(super) fn check_healthy(&self) -> Result<(), EngineError> {
         drop(self.state.lock().map_err(poisoned)?);
         Ok(())

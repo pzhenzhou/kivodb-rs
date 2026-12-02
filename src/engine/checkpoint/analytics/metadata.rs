@@ -171,16 +171,15 @@ pub(crate) fn statistics(
     Ok(batch)
 }
 
+/// Fixed logical file-boundary spacing; it does not describe Vortex blocks.
+const ANALYTICS_SPARSE_ROWS: usize = 8192;
+
 /// Last entry is the exclusive file end. Equal adjacent tuples deliberately
 /// overlap; a future reader must include every interval with a matching bound.
 pub(crate) fn sparse(rows: &[super::sort::Row]) -> Result<RecordBatch, EngineError> {
     let mut starts = Vec::new();
     let mut keys = Vec::new();
-    for (ordinal, row) in rows
-        .iter()
-        .enumerate()
-        .step_by(crate::common::config::ANALYTICS_SPARSE_ROWS)
-    {
+    for (ordinal, row) in rows.iter().enumerate().step_by(ANALYTICS_SPARSE_ROWS) {
         starts.push(ordinal as u64);
         keys.push(row.cluster.as_slice());
     }

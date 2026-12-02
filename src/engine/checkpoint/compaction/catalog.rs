@@ -39,8 +39,44 @@ impl Accounting {
     }
 }
 
-pub(crate) use crate::domain::plan::Entry;
-use crate::domain::plan::LeaseGuard;
+#[derive(Debug)]
+pub(crate) struct Entry {
+    pub key: FileKey,
+    pub state: FileState,
+    pub charge: u64,
+    _lease: Option<Retained>,
+}
+impl Entry {
+    pub fn rows(&self) -> u64 {
+        self.state.data().row_count()
+    }
+
+    pub fn deleted(&self) -> u64 {
+        self.state.deleted().cardinality()
+    }
+
+    pub fn live(&self) -> u64 {
+        self.rows() - self.deleted()
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.state.data().data().length()
+    }
+
+    pub fn live_bytes(&self) -> f64 {
+        self.bytes() as f64 * self.live() as f64 / self.rows() as f64
+    }
+
+    pub fn bounds(&self) -> (&[u8], &[u8]) {
+        self.state.data().cluster_bounds()
+    }
+}
+impl PartialEq for Entry {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.state == other.state
+    }
+}
+impl Eq for Entry {}
 
 pub(crate) fn entry(
     state: FileState,
@@ -70,7 +106,7 @@ pub(crate) fn entry(
         key,
         state,
         charge,
-        _lease: lease.map(|lease| LeaseGuard::new(Retained::from_arc(lease))),
+        _lease: lease.map(Retained::from_arc),
     }))
 }
 
@@ -216,8 +252,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejected_plan_retains_catalog_lease_until_last_error_is_released() {
-        use crate::domain::plan::PlanIdentity;
+    fn rejected_plan_retains_catalog_lease_until_last_reference_is_released() {
+        use super::super::plan::PlanIdentity;
 
         let ledger = Arc::new(Ledger::default());
         let accounting = Accounting {
@@ -228,16 +264,14 @@ mod tests {
         let retained = super::entry(file.state.clone(), Some(&accounting)).unwrap();
         assert_eq!(retained.as_ref(), file.as_ref());
         let charge = retained.charge;
-        let error = EngineError::CompactionNoBenefit {
-            plan: Arc::new(PlanIdentity {
-                inputs: vec![retained.key.clone()],
-                cuts: Vec::new(),
-                layout: vec![retained.clone()],
-            }),
-        };
-        let observer = error.clone();
+        let plan = Arc::new(PlanIdentity {
+            inputs: vec![retained.key.clone()],
+            cuts: Vec::new(),
+            layout: vec![retained.clone()],
+        });
+        let observer = plan.clone();
         drop(retained);
-        drop(error);
+        drop(plan);
         assert_eq!(ledger.used("compaction state"), charge);
         drop(observer);
         assert_eq!(ledger.used("compaction state"), 0);

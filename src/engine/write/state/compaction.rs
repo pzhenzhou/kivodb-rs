@@ -119,6 +119,23 @@ struct IoCharge {
     bytes: u64,
 }
 
+#[derive(Clone, Default)]
+enum LastFailure {
+    #[default]
+    None,
+    Error(EngineError),
+    NoBenefit(Arc<PlanIdentity>),
+}
+impl LastFailure {
+    fn as_error(&self) -> Option<EngineError> {
+        match self {
+            Self::None => None,
+            Self::Error(error) => Some(error.clone()),
+            Self::NoBenefit(_) => Some(EngineError::CompactionNoBenefit),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct State {
     work: Arc<Mutex<Work>>,
@@ -149,7 +166,7 @@ pub(crate) struct State {
     capacity_conflict: bool,
     unserviceable: bool,
     dirty: bool,
-    failure: Option<EngineError>,
+    failure: LastFailure,
 }
 
 impl Default for State {
@@ -183,7 +200,7 @@ impl Default for State {
             capacity_conflict: false,
             unserviceable: false,
             dirty: true,
-            failure: None,
+            failure: LastFailure::None,
         }
     }
 }
@@ -212,13 +229,11 @@ impl State {
     }
 
     pub(crate) fn no_benefit_error(&self) -> Result<EngineError, EngineError> {
-        let plan = self
+        let _ = self
             .candidate
             .as_ref()
-            .ok_or_else(|| checkpoint::corrupt("missing compaction plan"))?
-            .identity
-            .clone();
-        Ok(EngineError::CompactionNoBenefit { plan })
+            .ok_or_else(|| checkpoint::corrupt("missing compaction plan"))?;
+        Ok(EngineError::CompactionNoBenefit)
     }
 
     pub(crate) fn active_catalog(&self) -> Option<Arc<Catalog>> {
@@ -236,7 +251,13 @@ impl State {
         config: &CompactionConfig,
     ) -> Result<(), EngineError> {
         if let Some(error) = error {
-            self.failure = Some(error.clone());
+            self.failure = match error {
+                EngineError::CompactionNoBenefit => match &self.candidate {
+                    Some(candidate) => LastFailure::NoBenefit(candidate.identity.clone()),
+                    None => LastFailure::Error(error.clone()),
+                },
+                other => LastFailure::Error(other.clone()),
+            };
         }
         self.settle_io(config, None)?;
         self.candidate = None;
@@ -340,7 +361,7 @@ impl State {
         account: &Accounting,
     ) -> Result<(), EngineError> {
         self.dirty = false;
-        self.failure = None;
+        self.failure = LastFailure::None;
         self.checks += 1;
         self.max_fanout = selected.max_fanout;
         self.rejections = selected.rejections;
@@ -476,7 +497,7 @@ impl State {
             reset_rounds: self.resets,
             catalog_generation: self.catalog.as_ref().map(|catalog| catalog.generation.0),
             catalog_bytes: self.catalog.as_ref().map_or(0, |catalog| catalog.bytes),
-            failure: self.failure.clone(),
+            failure: self.failure.as_error(),
             recovery: self.pause.map(|_| {
                 "resume after capacity/layout change; explicit reset_no_benefit starts a new bounded round"
             }),
@@ -559,14 +580,20 @@ impl State {
         config: &CompactionConfig,
     ) -> Result<(), EngineError> {
         let budget = self.budget;
-        self.failure = error.cloned();
+        self.failure = match error {
+            None => LastFailure::None,
+            Some(EngineError::CompactionNoBenefit) => {
+                LastFailure::NoBenefit(candidate.identity.clone())
+            }
+            Some(other) => LastFailure::Error(other.clone()),
+        };
         if let Some(error) = error {
             self.candidate = None;
             self.settle_io(config, None)?;
             if matches!(error, EngineError::Unsupported { .. } | EngineError::Closed) {
                 return Ok(());
             }
-            let no_benefit = matches!(error, EngineError::CompactionNoBenefit { .. });
+            let no_benefit = matches!(error, EngineError::CompactionNoBenefit);
             if let Some(record) = self
                 .records
                 .iter_mut()
@@ -739,9 +766,9 @@ impl State {
             }
         }
         self.records = kept;
-        if matches!(&self.failure, Some(EngineError::CompactionNoBenefit { plan }) if !crate::checkpoint::compaction::plan::matches_layout(plan, &files))
+        if matches!(&self.failure, LastFailure::NoBenefit(plan) if !crate::checkpoint::compaction::plan::matches_layout(plan, &files))
         {
-            self.failure = None;
+            self.failure = LastFailure::None;
         }
         if self.pause == Some(PauseReason::NoBenefitCapacity) && self.space(1, config) {
             self.pause = None;
