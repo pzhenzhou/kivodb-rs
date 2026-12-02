@@ -1,6 +1,6 @@
 //! Bounds for one checkpoint data artifact and its physical schema.
 
-use super::ConfigError;
+use config::ConfigError;
 
 /// Codec input/output limits, not a process-memory or compression-scratch quota.
 /// Maintenance must separately bound concurrent work and retained artifacts.

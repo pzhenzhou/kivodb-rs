@@ -10,7 +10,7 @@ pub const ANALYTICS_SPARSE_ROWS: usize = 8192;
 pub const ANALYTICS_BLOOM_BITS_PER_ROW: u64 = 10;
 pub const ANALYTICS_BLOOM_HASHES: u32 = 7;
 
-use super::ConfigError;
+use config::ConfigError;
 
 /// Encoded and decoded allocation caps are independent quantities.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -47,6 +47,8 @@ mod mutation;
 pub(crate) mod operation_id;
 #[path = "foreground/progress.rs"]
 mod progress;
+#[path = "foreground/registry.rs"]
+mod registry;
 #[path = "foreground/runs.rs"]
 mod runs;
 #[path = "foreground/service.rs"]

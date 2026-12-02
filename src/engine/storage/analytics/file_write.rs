@@ -80,7 +80,7 @@ impl DataObjects for S3Store {
     }
 
     fn version_bytes(&self) -> usize {
-        S3Store::version_bytes(self)
+        self.version_token_bytes()
     }
 }
 
@@ -284,6 +284,9 @@ pub(crate) struct UploadStats {
     pub bytes: u64,
     pub read_bytes: u64,
     pub attempt_bytes: u64,
+    pub data_files: u64,
+    pub shredded_data_files: u64,
+    pub shred_workspace_skips: u64,
     pub last_key: String,
 }
 /// Encodes local analytics files for one history and uploads them create-only.

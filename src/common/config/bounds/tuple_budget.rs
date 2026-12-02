@@ -1,5 +1,7 @@
 //! Codec-provided linear bounds; configuration owns effective schema limits.
-use super::{AnalyticsFormatLimits, ConfigError, SchemaLimits};
+use config::ConfigError;
+
+use super::{AnalyticsFormatLimits, SchemaLimits};
 
 /// A proved upper bound `fixed + key_copies * maximum_tuple_bytes` for a
 /// mandatory page shape. Fixed charges include worst-case alignment padding.

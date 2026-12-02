@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::bbtree::{BbtreeDirectory, ExactResources, persist};
+use super::change_run::PkChangeRun;
 use super::{DirectorySnapshot, ExactDirectory, Generation};
-use crate::checkpoint::analytics::pk_run::PkChangeRun;
 use crate::common::config::ArtifactCaps;
 use crate::domain::error::EngineError;
 use crate::domain::failure;

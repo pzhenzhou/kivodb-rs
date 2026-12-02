@@ -214,6 +214,9 @@ pub struct CheckpointSample {
     pub local_read_bytes: u64,
     pub cleaned_bytes: u64,
     pub upload_attempt_bytes: u64,
+    pub data_files: u64,
+    pub shredded_data_files: u64,
+    pub shred_workspace_skips: u64,
     pub build_queue: Duration,
     pub upload_cpu_queue: Duration,
     pub prepare_install_cpu_queue: Duration,
@@ -268,6 +271,9 @@ struct Stats {
     local_read_bytes: u64,
     cleaned_bytes: u64,
     upload_attempt_bytes: u64,
+    data_files: u64,
+    shredded_data_files: u64,
+    shred_workspace_skips: u64,
     build_queue: Duration,
     upload_cpu_queue: Duration,
     prepare_install_cpu_queue: Duration,
@@ -709,6 +715,9 @@ impl CheckpointState {
             local_read_bytes: self.stats.local_read_bytes,
             cleaned_bytes: self.stats.cleaned_bytes,
             upload_attempt_bytes: self.stats.upload_attempt_bytes,
+            data_files: self.stats.data_files,
+            shredded_data_files: self.stats.shredded_data_files,
+            shred_workspace_skips: self.stats.shred_workspace_skips,
             phase: self.phase(),
             build_queue: self.stats.build_queue,
             upload_cpu_queue: self.stats.upload_cpu_queue,
@@ -1154,6 +1163,9 @@ impl CheckpointState {
     ) {
         self.stats.local_read_bytes += stats.read_bytes;
         self.stats.upload_attempt_bytes += stats.attempt_bytes;
+        self.stats.data_files += stats.data_files;
+        self.stats.shredded_data_files += stats.shredded_data_files;
+        self.stats.shred_workspace_skips += stats.shred_workspace_skips;
         self.upload_diagnostic = Some(OrphanDiagnostic {
             identity: history.clone(),
             publication_id: id.into(),

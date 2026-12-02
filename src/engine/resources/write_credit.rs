@@ -662,14 +662,14 @@ pub(crate) fn admit_write(
     tx.state.write_credit.expire_waiters(now);
     let has_waiters = tx.state.write_credit.has_waiters(identity);
     if !has_waiters
-        && claims_fit(&tx.state.charges, &claims)
+        && tx.claims_fit(&claims)
         && tx
             .state
             .write_credit
             .try_charge(identity, credit_needed, false)
             .is_ok()
     {
-        apply_claims(&mut tx.state.charges, &claims);
+        tx.apply_claims(&claims);
         return Ok(WriteAdmission::Granted(Lease::from_reserved(
             ledger.clone(),
             claims,

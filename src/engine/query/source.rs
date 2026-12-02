@@ -623,6 +623,10 @@ impl DataSource for VisibleFileSource {
 
 enum OutputBuild {
     Direct(usize),
+    Widen {
+        pos: usize,
+        target: arrow_schema::DataType,
+    },
     Partial {
         meta_pos: usize,
         leaf_pos: usize,
@@ -682,7 +686,7 @@ fn build_virtual_vortex_plan(
                     .field_with_name(dyn_stored.name())
                     .map_err(failure::corrupt)?;
                 match dynamic_extract::classify_for_file(spec, dyn_inferred, visibility) {
-                    ColumnExtraction::CompleteShredded => {
+                    ColumnExtraction::CompleteShredded { physical } => {
                         let v_idx = pack_fields.len();
                         pack_fields.push((
                             spec.name.clone(),
@@ -691,9 +695,19 @@ fn build_virtual_vortex_plan(
                                 &spec.field_names,
                             ),
                         ));
-                        appended_arrow_overrides.push((v_idx, Arc::new(spec.field())));
+                        appended_arrow_overrides.push((
+                            v_idx,
+                            Arc::new(Field::new(&spec.name, physical.clone(), true)),
+                        ));
                         let pos = select_vortex_column(&mut vortex_projection, v_idx);
-                        output_builds.push(OutputBuild::Direct(pos));
+                        if physical == spec.target_type {
+                            output_builds.push(OutputBuild::Direct(pos));
+                        } else {
+                            output_builds.push(OutputBuild::Widen {
+                                pos,
+                                target: spec.target_type.clone(),
+                            });
+                        }
                     }
                     ColumnExtraction::PartialShredded => {
                         let meta_pos = if let Some(&(_, pos)) = metadata_positions
@@ -792,6 +806,13 @@ fn materialize_virtual_batch(
                     super::path_probe::record_unshred(history);
                 }
                 columns.push(column.clone());
+            }
+            OutputBuild::Widen { pos, target } => {
+                let column = batch
+                    .columns()
+                    .get(*pos)
+                    .ok_or_else(|| failure::corrupt("virtual Vortex column out of bounds"))?;
+                columns.push(dynamic_extract::widen_typed_array(column, target)?);
             }
             OutputBuild::Partial {
                 meta_pos,

@@ -1,6 +1,6 @@
 //! Bounds for the standard Roaring payload inside one posting page.
 
-use super::ConfigError;
+use config::ConfigError;
 
 #[derive(Clone, Debug)]
 pub struct PostingLimits {

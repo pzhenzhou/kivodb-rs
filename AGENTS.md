@@ -61,7 +61,8 @@ These principles explain the binding wording in [.agents/engineering-contracts.m
 - Before you choose a solution, state the outcome: the user-visible result, the constraints, and the acceptance check, with a numeric target when the outcome is measurable.
 - Treat a proposed implementation as a hypothesis unless the user or a contract requires it. Propose a better path with its evidence. Do not change the outcome or widen the scope without agreement.
 - Start from primary evidence: code, a reproducible workload, profiles, counters, and failure logs. Summaries and earlier progress notes are claims to confirm.
-- Test a stated cause against the evidence, then remove the demonstrated cause, not a symptom.
+- Treat every root-cause analysis as a hypothesis until a probe or reproducer confirms it. Before you present a root cause as a confirmed conclusion or change production code, build and run a minimal probe or failing reproducer on the current code to verify the trigger condition and consequence. If the probe does not confirm the stated cause, revise the hypothesis instead of patching a symptom. If the required environment is not available, label the finding explicitly as an unverified hypothesis and name the probe needed to confirm it.
+- Remove the demonstrated cause, not a symptom.
 - If no executable check exists for the outcome, build one first. If a required environment is not available, report the check as not run.
 - Read the relevant code and design before you change behavior. Batch independent reads and checks; serialize edits and dependent operations.
 - For a complex task, record progress, completed checks, and remaining work in `tmp/<task-name>-progress.md`. `tmp/` is gitignored and is not durable design. Do not update a design document only because the implementation or its checks succeeded.

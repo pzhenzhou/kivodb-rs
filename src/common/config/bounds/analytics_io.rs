@@ -9,7 +9,7 @@ pub fn index_node_charge(decoded_page_cap: u64) -> Result<u64, ConfigError> {
         .ok_or_else(|| ConfigError::Message("invalid index node charge".into()))
 }
 
-use super::ConfigError;
+use config::ConfigError;
 
 /// Independent file/transport capacities. Composition must reserve these in
 /// the unified resource owner before using them; this value grants no lease.

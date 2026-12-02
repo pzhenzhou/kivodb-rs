@@ -28,7 +28,11 @@ impl HistoryLog {
 
     #[cfg(test)]
     pub(crate) fn fail_next_write(&self) {
-        self.shared.enter().unwrap().resources().fail_after_write = true;
+        self.shared
+            .enter()
+            .unwrap()
+            .resources()
+            .arm_fail_after_write();
     }
 
     pub(in crate::wal) fn admit_append(&self) -> Result<EnteredAppend, WalError> {
@@ -55,13 +59,11 @@ impl HistoryLog {
         let resources = operation.resources();
         let config = &self.shared.config;
         let prepared = (|| {
-            let history = resources
-                .history
-                .as_ref()
-                .filter(|h| h.metadata.identity == prepared.identity)
-                .ok_or_else(|| WalError::HistoryNotFound {
+            let history = resources.history_for(&prepared.identity).ok_or_else(|| {
+                WalError::HistoryNotFound {
                     identity: prepared.identity.clone(),
-                })?;
+                }
+            })?;
             if history.metadata.retired {
                 return Err(WalError::Conflict {
                     reason: "retired history".into(),
@@ -133,7 +135,6 @@ impl HistoryLog {
         let result = resources.write(&mut batch);
         measure::update(|m| m.backend = backend_start.elapsed());
         if let Err(source) = result {
-            resources.failed = true;
             return Err(AppendError::OutcomeUnknown {
                 identity: receipt.identity,
                 first_revision: receipt.first_revision,
@@ -142,9 +143,7 @@ impl HistoryLog {
             });
         }
         let history = resources
-            .history
-            .as_mut()
-            .filter(|h| h.metadata.identity == receipt.identity)
+            .history_for_mut(&receipt.identity)
             .expect("validated history under exclusive operation");
         history.metadata = metadata;
         history.schemas = schemas;

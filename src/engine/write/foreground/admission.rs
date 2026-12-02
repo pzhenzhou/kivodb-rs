@@ -311,7 +311,7 @@ impl WriteTable {
                 // Strictly outside Ledger (Rank 0) and all table locks:
                 // drive the heaviest floating borrower to checkpoint first.
                 let target = heaviest_floating.unwrap_or_else(|| self.identity().clone());
-                self.inner.service.request_urgent_checkpoint(&target);
+                self.tables.request_urgent_checkpoint(&target);
                 waiter.acquire().await?
             }
         };

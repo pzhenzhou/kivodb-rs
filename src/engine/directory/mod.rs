@@ -5,4 +5,5 @@ pub mod bbtree;
 mod snapshot;
 pub use snapshot::DirectorySnapshot;
 
+pub(crate) mod change_run;
 pub(crate) mod checkpoint;

@@ -39,6 +39,29 @@ fn temporary_claim(shape: &DataInput, config: &FileWriteConfig) -> u64 {
         .saturating_add(config.max_files as u64 * FILE_METADATA_BYTES)
 }
 
+/// Scratch bytes reserved for one batch, derived from the encoder's own
+/// workspace estimate for Variant columns.
+pub(super) fn scratch_claim(
+    shape: &DataInput,
+    batch: &RecordBatch,
+    config: &FileWriteConfig,
+) -> u64 {
+    let workspace = crate::storage::shredding::workspace_bytes(batch, config);
+    if workspace > 0 {
+        shape
+            .canonical_bytes()
+            .saturating_mul(2)
+            .saturating_add(workspace)
+            .min(config.scratch_bytes)
+    } else {
+        shape
+            .canonical_bytes()
+            .saturating_mul(2)
+            .saturating_add(4 << 20)
+            .min(config.scratch_bytes)
+    }
+}
+
 /// Return whether one encoding job can hold the input, one canonical copy with
 /// the encoded output (which is never larger), and the admission claim.
 pub(crate) fn admits(shape: &DataInput, config: &FileWriteConfig) -> bool {
@@ -192,19 +215,7 @@ impl<S: DataObjects> FileWriter<S> {
                 resource: "analytics encoding shape",
             });
         }
-        let scratch_claim = if config.shred_max_fields > 0 {
-            shape
-                .canonical_bytes()
-                .saturating_mul(4)
-                .saturating_add(16 << 20)
-                .min(config.scratch_bytes)
-        } else {
-            shape
-                .canonical_bytes()
-                .saturating_mul(2)
-                .saturating_add(4 << 20)
-                .min(config.scratch_bytes)
-        };
+        let scratch_claim = scratch_claim(&shape, &batch, config);
         let footer_claim = (shape.canonical_bytes() / 4)
             .max(shape.array_nodes.saturating_mul(2048))
             .max(4 << 20)
@@ -283,6 +294,8 @@ impl<S: DataObjects> FileWriter<S> {
         // releases its bytes only after the removal.
         let mut grown = Vec::new();
         let mut output = Vec::new();
+        let mut shredded_files = 0_u64;
+        let mut workspace_skips = 0_u64;
         let mut offset = 0;
         let mut remaining = temporary.amount("file temporary");
         while offset < batch.num_rows() {
@@ -353,39 +366,52 @@ impl<S: DataObjects> FileWriter<S> {
                 let workspace =
                     scratch_limit.saturating_sub(shape.canonical_bytes().saturating_mul(2));
                 let mut dynamic_layout = None;
+                let mut workspace_skipped = false;
                 let compact = if allow_shredding
                     && logical
                         .fields()
                         .iter()
                         .any(|f| f.metadata().contains_key("kivodb.variant_encoding"))
                 {
-                    let shredded =
+                    let (shredded, outcome) =
                         crate::storage::shredding::encode(&compact, &self.config, workspace)
                             .map_err(storage)?;
-                    if shredded
-                        .schema_ref()
-                        .fields()
-                        .iter()
-                        .zip(logical.fields())
-                        .all(|(after, before)| {
-                            after.data_type() == before.data_type()
-                                || after.data_type().size() as u64 <= FILE_METADATA_BYTES / 2
-                        })
-                        && DataInput::inspect(&shredded)
-                            .is_ok_and(|s| s.canonical_bytes().saturating_mul(2) <= scratch_limit)
-                    {
-                        dynamic_layout = logical
-                            .fields()
-                            .iter()
-                            .zip(shredded.schema_ref().fields())
-                            .find_map(|(before, after)| {
-                                (before.metadata().contains_key("kivodb.variant_encoding")
-                                    && before.data_type() != after.data_type())
-                                .then(|| after.data_type().clone())
+                    match outcome {
+                        crate::storage::shredding::ShredOutcome::Shredded => {
+                            let fits_layout = shredded
+                                .schema_ref()
+                                .fields()
+                                .iter()
+                                .zip(logical.fields())
+                                .all(|(after, before)| {
+                                    after.data_type() == before.data_type()
+                                        || after.data_type().size() as u64
+                                            <= FILE_METADATA_BYTES / 2
+                                });
+                            let fits_scratch = DataInput::inspect(&shredded).is_ok_and(|s| {
+                                s.canonical_bytes().saturating_mul(2) <= scratch_limit
                             });
-                        shredded
-                    } else {
-                        compact
+                            if fits_layout && fits_scratch {
+                                dynamic_layout = logical
+                                    .fields()
+                                    .iter()
+                                    .zip(shredded.schema_ref().fields())
+                                    .find_map(|(before, after)| {
+                                        (before.metadata().contains_key("kivodb.variant_encoding")
+                                            && before.data_type() != after.data_type())
+                                        .then(|| after.data_type().clone())
+                                    });
+                                shredded
+                            } else {
+                                workspace_skipped = !fits_scratch;
+                                compact
+                            }
+                        }
+                        crate::storage::shredding::ShredOutcome::WorkspaceExceeded => {
+                            workspace_skipped = true;
+                            compact
+                        }
+                        crate::storage::shredding::ShredOutcome::NoCandidatePaths => compact,
                     }
                 } else {
                     compact
@@ -440,6 +466,7 @@ impl<S: DataObjects> FileWriter<S> {
                 let digest = digest_file(&mut sink.file, length)?;
                 drop(sink);
                 // The completed owner now has the same path and lease; disarm the temporary guard.
+                let is_shredded = dynamic_layout.is_some();
                 let artifact = Arc::new(EncodedFile {
                     path: guard.path.clone(),
                     digest,
@@ -456,6 +483,11 @@ impl<S: DataObjects> FileWriter<S> {
                         .expect("a temporary path keeps its growth lease until completion"),
                 );
                 remaining = remaining.saturating_sub(length);
+                if is_shredded {
+                    shredded_files += 1;
+                } else if workspace_skipped {
+                    workspace_skips += 1;
+                }
                 output.push(artifact);
                 offset += rows;
                 break;
@@ -490,6 +522,13 @@ impl<S: DataObjects> FileWriter<S> {
             Arc::get_mut(file)
                 .ok_or_else(|| invalid("escaped private file"))?
                 .lease = completed.clone();
+        }
+        {
+            let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            stats.data_files = stats.data_files.saturating_add(output.len() as u64);
+            stats.shredded_data_files = stats.shredded_data_files.saturating_add(shredded_files);
+            stats.shred_workspace_skips =
+                stats.shred_workspace_skips.saturating_add(workspace_skips);
         }
         Ok(output)
     }

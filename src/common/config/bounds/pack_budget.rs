@@ -1,5 +1,7 @@
 //! Checked byte accounting for a homogeneous IPC pack before writer allocation.
-use super::{AnalyticsFormatLimits, ConfigError};
+use config::ConfigError;
+
+use super::AnalyticsFormatLimits;
 
 /// The caller obtains header/footer bounds from the schema and IPC codec.
 /// A successful reservation does not confirm upload or create a PageRef.

@@ -329,7 +329,7 @@ impl BbtreeDirectory {
     pub(crate) fn updated_stream(
         &self,
         generation: Generation,
-        mutations: &crate::checkpoint::analytics::pk_run::PkChangeRun,
+        mutations: &crate::directory::change_run::PkChangeRun,
     ) -> Result<Self, EngineError> {
         if self.generation.0.checked_add(1) != Some(generation.0) {
             return Err(EngineError::Conflict {
@@ -493,7 +493,7 @@ impl BbtreeDirectory {
     pub(crate) fn rewrite_updated_stream(
         &self,
         generation: Generation,
-        mutations: &crate::checkpoint::analytics::pk_run::PkChangeRun,
+        mutations: &crate::directory::change_run::PkChangeRun,
     ) -> Result<LocalRewrite, EngineError> {
         if self.generation.0.checked_add(1) != Some(generation.0) {
             return Err(EngineError::Conflict {

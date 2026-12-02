@@ -449,7 +449,9 @@ async fn shredded_scalars_keep_variant_types_across_vortex_row_blocks() {
         shred_min_percent: 1,
         ..Default::default()
     };
-    let physical = super::super::shredding::encode(&batch, &config, config.scratch_bytes).unwrap();
+    let (physical, outcome) =
+        super::super::shredding::encode(&batch, &config, config.scratch_bytes).unwrap();
+    assert_eq!(outcome, super::super::shredding::ShredOutcome::Shredded);
     let DataType::Struct(parts) = physical.column(0).data_type() else {
         panic!("physical object")
     };

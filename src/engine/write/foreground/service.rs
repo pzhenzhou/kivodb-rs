@@ -8,6 +8,7 @@ use tokio::task;
 
 use super::compaction_state::Queue as CompactionQueue;
 use super::lanes::{CheckpointLane, IndexLane, MaintenanceLane, ServiceHealth};
+use super::registry::TableRegistry;
 use super::table_core::{ServiceCore, WriteClock, mark_service_failed, wal_rejected};
 use super::{checkpointing, indexing, input, maintenance, operation_id};
 use crate::admission::PutAdmission;
@@ -26,6 +27,7 @@ use crate::wal::{WalExecutor, WalStore};
 /// never depend on orchestration handlers.
 pub(crate) struct WriteService {
     core: Arc<ServiceCore>,
+    tables: Arc<TableRegistry>,
 }
 
 impl Deref for WriteService {
@@ -39,6 +41,10 @@ impl Deref for WriteService {
 impl WriteService {
     pub(in crate::write) fn core(&self) -> Arc<ServiceCore> {
         self.core.clone()
+    }
+
+    pub(in crate::write) fn tables(&self) -> Arc<TableRegistry> {
+        self.tables.clone()
     }
 
     pub(crate) fn mark_failed(&self) {
@@ -306,7 +312,6 @@ impl WriteService {
             index_lane,
             checkpoint_lane,
             maintenance_lane,
-            active_tables: Mutex::new(std::collections::HashMap::new()),
             store: store.clone(),
             wal: WalExecutor::with_resources(
                 store,
@@ -318,6 +323,9 @@ impl WriteService {
             queries: Arc::new(QueryService::new(config, &executors, queries)?),
             executors,
         });
-        Ok(Arc::new(Self { core }))
+        Ok(Arc::new(Self {
+            core,
+            tables: Arc::new(TableRegistry::default()),
+        }))
     }
 }

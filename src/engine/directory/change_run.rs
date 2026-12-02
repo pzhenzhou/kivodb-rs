@@ -12,10 +12,10 @@ use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
-use super::super::{bound, corrupt, io};
 use crate::common::identity::VersionStamp;
 use crate::directory::{ExactLocation, ExactMutation};
 use crate::domain::error::EngineError;
+use crate::domain::failure::{bound, corrupt, io};
 use crate::domain::key::EncodedKey;
 use crate::format::page::FileKey;
 
@@ -326,7 +326,7 @@ impl FileReader {
                     revision,
                     mutation_ordinal,
                 },
-                file: FileKey::new(cluster_min, file_id).map_err(super::format_error)?,
+                file: FileKey::new(cluster_min, file_id).map_err(crate::format::format_error)?,
                 ordinal,
             })
         };

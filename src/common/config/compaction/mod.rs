@@ -194,7 +194,6 @@ impl GcConfig {
 }
 
 #[cfg(test)]
-#[path = "compaction_tests.rs"]
 mod tests;
 
 /// Bounds for GC snapshot control metadata and one admitted pack read.

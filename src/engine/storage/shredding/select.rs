@@ -89,11 +89,17 @@ impl Survey {
     }
 }
 
+pub(super) enum Selection {
+    Schema(DataType),
+    NoCandidatePaths,
+    BudgetExceeded,
+}
+
 pub(super) fn select(
     array: &VariantArray,
     config: &FileWriteConfig,
     budget: usize,
-) -> Result<Option<DataType>, Error> {
+) -> Result<Selection, Error> {
     let mut survey = Survey {
         paths: BTreeMap::new(),
         depth: config.shred_max_depth,
@@ -102,7 +108,7 @@ pub(super) fn select(
     let mut path = Vec::new();
     for row in 0..array.len() {
         if !array.is_null(row) && !survey.visit(&mut path, array.try_value(row).map_err(invalid)?) {
-            return Ok(None);
+            return Ok(Selection::BudgetExceeded);
         }
     }
     let threshold = array
@@ -142,5 +148,9 @@ pub(super) fn select(
         schema = schema.with_path(parts, &kind).map_err(invalid)?;
         leaves.insert(path);
     }
-    Ok((!leaves.is_empty()).then(|| schema.build()))
+    if leaves.is_empty() {
+        Ok(Selection::NoCandidatePaths)
+    } else {
+        Ok(Selection::Schema(schema.build()))
+    }
 }

@@ -58,7 +58,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         state: &mut FreezeState,
         previous: &DirectorySnapshot,
         checkpoint: u64,
-        changes: crate::checkpoint::analytics::pk_run::PkChangeRun,
+        changes: crate::directory::change_run::PkChangeRun,
         retired: &mut RetirementCandidates,
     ) -> Result<crate::directory::checkpoint::Completed, EngineError> {
         let build = crate::directory::checkpoint::Build::capture_run(

@@ -1,5 +1,5 @@
 //! Derived execution bounds for independent history WAL backends.
-use super::{ConfigError, WalConfig, WriteConfig};
+use super::super::{ConfigError, WalConfig, WriteConfig};
 #[derive(Clone, Debug)]
 pub struct WalExecutionLimits {
     pub physical_workers: usize,

@@ -11,6 +11,7 @@ use super::checkpoint_state::{
 use super::compaction_state::State as CompactionState;
 use super::lanes::{GarbageState, IndexSample, IndexState};
 use super::maintenance_state::{MaintenanceSample, MaintenanceState};
+use super::registry::TableRegistry;
 use super::runs::{self, RunPin, RunStore};
 use super::service::WriteService;
 #[cfg(test)]
@@ -42,6 +43,7 @@ use crate::wal::{DecidedRecord, RecordBody};
 #[derive(Clone)]
 pub struct WriteTable {
     pub(crate) inner: Arc<Table>,
+    pub(in crate::write) tables: Arc<TableRegistry>,
 }
 
 impl WriteTable {
@@ -115,9 +117,8 @@ impl WriteTable {
             #[cfg(test)]
             hooks: tests::Hooks::default(),
         });
-        inner
-            .service
-            .register_table(inner.definition.identity().clone(), &inner);
+        let tables = service.tables();
+        tables.register(inner.definition.identity().clone(), &inner);
         inner
             .service
             .resources
@@ -130,7 +131,7 @@ impl WriteTable {
             }
             owner.worker_done.send_replace(true);
         });
-        Self { inner }
+        Self { inner, tables }
     }
 
     pub(crate) fn activate(&self) -> Result<(), EngineError> {
@@ -185,7 +186,7 @@ impl WriteTable {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .closed = true;
-        self.inner.service.unregister_table(self.identity());
+        self.tables.unregister(self.identity());
         self.inner
             .service
             .resources

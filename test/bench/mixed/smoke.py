@@ -49,6 +49,10 @@ def check_device_rich(binary, output):
     assert report["schema_version"] == 1 and report["capacity_verdict"] == "not_applicable"
     assert report["status"] == report["checks"]["status"] == "pass"
     assert report["preload"]["confirmed_rows"] == 128 and len(report["rounds"]) == 2
+    preload_end = report["preload"]["end"]
+    assert preload_end["data_files"] > 0, preload_end
+    assert preload_end["shredded_data_files"] == preload_end["data_files"], preload_end
+    assert preload_end["shred_workspace_skips"] == 0, preload_end
     assert report["warmup"]["completed"] > 0 and report["warmup"]["errors"] == 0, report["warmup"]
     assert "warmed for 1s" in report["cache_state"], report["cache_state"]
     assert_round_accounting(directory, report)

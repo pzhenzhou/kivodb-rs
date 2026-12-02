@@ -58,7 +58,10 @@ async fn siblings_have_separate_clients_and_global_budgets() {
         assert!(store.data_slots.try_acquire().is_err());
         assert_eq!(store.scope, clients.write.scope);
         assert_eq!(store.bucket_url, clients.write.bucket_url);
-        assert_eq!(store.version_bytes(), clients.write.version_bytes());
+        assert_eq!(
+            store.version_token_bytes(),
+            clients.write.version_token_bytes()
+        );
         let token = clients.write.token(Some("etag".into()), None).unwrap();
         assert!(store.decode_token(&token).is_ok());
     }

@@ -345,3 +345,314 @@ async fn virtual_dynamic_differential_matrix_preserves_all_semantics() {
 
     db.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shredding_budget_skip_is_counted_and_results_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let objects = Arc::new(Memory::default());
+    let mut config = crate::write::publication_tests::configured(&dir);
+    config.compaction.enabled = false;
+    config.checkpoint.interval = std::time::Duration::ZERO;
+    config.checkpoint.rows_per_file = 8_192;
+    config.checkpoint.max_rows = 32_768;
+    config.checkpoint.memory_bytes = 64 << 20;
+    config.write.maintenance_bytes += 64 << 20;
+    config.analytics_write.shred_max_fields = 128;
+    config.analytics_write.scratch_bytes = 48 << 20;
+    config.query.cache.disk_bytes = 0;
+
+    let db = Database::initialize(objects.clone(), config, "shred_skip".into())
+        .await
+        .unwrap();
+    let table = maintenance_tests::create(&db, "telemetry").await;
+
+    // 4,096 rows * 128 fields * 128 B = 64 MiB alone, exceeding scratch_bytes = 48 MiB
+    // while leaving enough scratch for binary metadata artifact encoding (40 MiB).
+    for start in (0..4_096i64).step_by(512) {
+        let ids: Vec<i64> = (start..start + 512).collect();
+        let values: Vec<Option<Value>> = ids
+            .iter()
+            .map(|id| {
+                Some(json!({
+                    "os_ver": if id % 2 == 0 { "iOS 17" } else { "Android 14" },
+                    "battery": id % 100,
+                    "lat_ms": ((50 + (*id % 500)) as f64) / 10.0,
+                }))
+            })
+            .collect();
+        let rev = put(&table, ids, encoded_json(&values)).await;
+        table.await_queryable(rev).await.unwrap();
+    }
+    checkpoint(&table).await;
+
+    let sample = table.checkpoint_sample();
+    assert_eq!(sample.data_files, 1, "expected one data file: {sample:?}");
+    assert_eq!(
+        sample.shredded_data_files, 0,
+        "expected shredding skip: {sample:?}"
+    );
+    assert_eq!(
+        sample.shred_workspace_skips, 1,
+        "expected workspace skip counter: {sample:?}"
+    );
+
+    let trace = crate::query::path_probe::Trace::new(table.identity());
+    let queries = [
+        "SELECT try_variant_get(value, '$.os_ver', 'VARCHAR') AS os, \
+                COUNT(*) AS cnt, \
+                SUM(try_variant_get(value, '$.battery', 'BIGINT')) AS total_bat \
+         FROM telemetry GROUP BY 1 ORDER BY 1",
+        "SELECT id, variant_get(value, '$.lat_ms', 'DOUBLE') AS lat \
+         FROM telemetry WHERE id IN (0, 1000, 4095) ORDER BY id",
+    ];
+    for sql in queries {
+        trace.reference(true);
+        let expected = run(&table, sql).await.unwrap();
+        trace.reference(false);
+        let actual = run(&table, sql).await.unwrap();
+        assert_eq!(column_names(&actual), column_names(&expected), "{sql}");
+        assert_eq!(rows_matrix(&actual), rows_matrix(&expected), "{sql}");
+    }
+
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn narrow_physical_paths_read_typed_values_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let objects = Arc::new(Memory::default());
+    let mut config = crate::write::publication_tests::configured(&dir);
+    config.compaction.enabled = false;
+    config.checkpoint.interval = std::time::Duration::ZERO;
+    config.checkpoint.rows_per_file = 4_096;
+    config.checkpoint.max_rows = 32_768;
+    config.checkpoint.memory_bytes = 64 << 20;
+    config.write.maintenance_bytes += 64 << 20;
+    config.analytics_write.shred_max_fields = 8;
+    config.query.cache.disk_bytes = 0;
+
+    let db = Database::initialize(objects.clone(), config, "narrow_typed".into())
+        .await
+        .unwrap();
+    let table = maintenance_tests::create(&db, "telemetry").await;
+
+    for start in (0..2_048i64).step_by(256) {
+        let ids: Vec<i64> = (start..start + 256).collect();
+        let values: Vec<Option<Value>> = ids
+            .iter()
+            .map(|id| {
+                // Include an unshredded unique key per row so `value.metadata` is large,
+                // proving that reading `typed_value` alone skips `metadata` bytes.
+                let unique_key = format!("tag_{id:05}_padding_key_name");
+                let payload =
+                    format!("{:016x}", (*id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)).repeat(8);
+                let mut map = serde_json::Map::new();
+                if *id % 17 != 0 {
+                    map.insert("battery".into(), json!(id % 100)); // Int8
+                }
+                if *id % 23 == 0 {
+                    map.insert("http_code".into(), Value::Null); // JSON null
+                } else {
+                    map.insert("http_code".into(), json!(200 + (id % 300))); // Int16
+                }
+                map.insert("lat_ms".into(), json!(((50 + (*id % 1950)) as f64) / 10.0)); // Decimal(9, 1)
+                map.insert("payload".into(), json!(payload));
+                map.insert(unique_key, json!("sparse"));
+                Some(Value::Object(map))
+            })
+            .collect();
+        let rev = put(&table, ids, encoded_json(&values)).await;
+        table.await_queryable(rev).await.unwrap();
+    }
+    checkpoint(&table).await;
+
+    let trace = crate::query::path_probe::Trace::new(table.identity());
+
+    // 1. `try_variant_get` over narrow physical types must read ONLY `typed_value`,
+    //    never projecting `metadata` or leaf `value`, and with 0 unshred calls.
+    let try_queries = [
+        "SELECT id, try_variant_get(value, '$.battery', 'BIGINT') AS bat, \
+                    try_variant_get(value, '$.http_code', 'BIGINT') AS code, \
+                    try_variant_get(value, '$.lat_ms', 'DOUBLE') AS lat \
+         FROM telemetry ORDER BY id",
+        "SELECT COUNT(*) AS cnt, \
+                SUM(try_variant_get(value, '$.battery', 'BIGINT')) AS sum_bat, \
+                AVG(try_variant_get(value, '$.http_code', 'BIGINT')) AS avg_code, \
+                MAX(try_variant_get(value, '$.lat_ms', 'DOUBLE')) AS max_lat \
+         FROM telemetry \
+         WHERE try_variant_get(value, '$.battery', 'BIGINT') > 50 \
+           AND try_variant_get(value, '$.lat_ms', 'DOUBLE') >= 100.0",
+    ];
+    for sql in try_queries {
+        trace.reference(true);
+        crate::query::cache_tests::clear(&table.inner.service.queries).await;
+        objects.ranges.lock().unwrap().requests.clear();
+        let expected = run(&table, sql).await.unwrap();
+        let ref_bytes: u64 = objects
+            .ranges
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .map(|r| r.range.end - r.range.start)
+            .sum();
+        trace.unshred_calls();
+        trace.scans();
+
+        trace.reference(false);
+        crate::query::cache_tests::clear(&table.inner.service.queries).await;
+        objects.ranges.lock().unwrap().requests.clear();
+        let actual = run(&table, sql).await.unwrap();
+        let opt_bytes: u64 = objects
+            .ranges
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .map(|r| r.range.end - r.range.start)
+            .sum();
+        let opt_unshred = trace.unshred_calls();
+        let scans = trace.scans();
+
+        assert_eq!(opt_unshred, 0, "must not unshred for {sql}: {scans:?}");
+        assert!(!scans.is_empty(), "expected scans for {sql}");
+        for (_, projection, _) in &scans {
+            let proj = projection.as_deref().unwrap_or("");
+            assert!(
+                !proj.contains("metadata"),
+                "CompleteShredded narrow path must not project metadata: {proj}"
+            );
+            assert!(
+                !proj.contains("__kivo_dyn_leaf_"),
+                "CompleteShredded narrow path must not project leaf struct: {proj}"
+            );
+        }
+        assert!(
+            opt_bytes * 3 <= ref_bytes,
+            "narrow CompleteShredded must read <= 1/3 of reference bytes: ref={ref_bytes} opt={opt_bytes} sql={sql}"
+        );
+        assert_eq!(column_names(&actual), column_names(&expected), "{sql}");
+        assert_eq!(rows_matrix(&actual), rows_matrix(&expected), "{sql}");
+    }
+
+    // 2. Typed `variant_get` over narrow physical types must use `pure` path projection
+    //    (replacing `value.metadata` with a literal dictionary and `value` with null).
+    let strict_sql = "SELECT id, variant_get(value, '$.battery', 'BIGINT') AS bat, \
+                                 variant_get(value, '$.http_code', 'BIGINT') AS code, \
+                                 variant_get(value, '$.lat_ms', 'DOUBLE') AS lat \
+                      FROM telemetry ORDER BY id";
+    trace.reference(true);
+    let expected = run(&table, strict_sql).await.unwrap();
+    trace.scans();
+
+    trace.reference(false);
+    let actual = run(&table, strict_sql).await.unwrap();
+    let scans = trace.scans();
+    assert!(!scans.is_empty());
+    for (_, projection, _) in &scans {
+        let proj = projection.as_deref().unwrap_or("");
+        assert!(
+            !proj.contains(".metadata"),
+            "pure variant_get projection must replace value.metadata with literal: {proj}"
+        );
+    }
+    assert_eq!(column_names(&actual), column_names(&expected));
+    assert_eq!(rows_matrix(&actual), rows_matrix(&expected));
+
+    // 3. Untyped `variant_get` must NOT use `pure` (must keep reading metadata/residual
+    //    to distinguish JSON null from missing path).
+    let untyped_sql = "SELECT id, variant_get(value, '$.http_code') AS raw_code \
+                       FROM telemetry WHERE id IN (0, 23, 24) ORDER BY id";
+    trace.reference(true);
+    let expected = run(&table, untyped_sql).await.unwrap();
+    trace.scans();
+    trace.reference(false);
+    let actual = run(&table, untyped_sql).await.unwrap();
+    let scans = trace.scans();
+    assert!(
+        scans
+            .iter()
+            .any(|(_, p, _)| p.as_deref().is_some_and(|s| s.contains(".metadata"))),
+        "untyped variant_get must keep metadata/residual: {scans:?}"
+    );
+    assert_eq!(rows_matrix(&actual), rows_matrix(&expected));
+
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn narrow_paths_with_residual_stay_partial() {
+    let dir = tempfile::tempdir().unwrap();
+    let objects = Arc::new(Memory::default());
+    let mut config = crate::write::publication_tests::configured(&dir);
+    config.compaction.enabled = false;
+    config.checkpoint.interval = std::time::Duration::ZERO;
+    config.checkpoint.rows_per_file = 4_096;
+    config.checkpoint.max_rows = 32_768;
+    config.checkpoint.memory_bytes = 64 << 20;
+    config.write.maintenance_bytes += 64 << 20;
+    config.analytics_write.shred_max_fields = 8;
+    config.query.cache.disk_bytes = 0;
+
+    let db = Database::initialize(objects.clone(), config, "narrow_partial".into())
+        .await
+        .unwrap();
+    let table = maintenance_tests::create(&db, "telemetry").await;
+
+    let ids: Vec<i64> = (0..256).collect();
+    let values: Vec<Option<Value>> = ids
+        .iter()
+        .map(|id| {
+            // Most rows are Int8 / Int16 / Decimal(9,1), but a few rows carry residuals:
+            // string residual on battery, Int32 residual on http_code, scale-2 Decimal on lat_ms.
+            let battery = if *id == 10 {
+                json!("invalid_battery")
+            } else {
+                json!(id % 100)
+            };
+            let http_code = if *id == 20 {
+                json!(100_000) // Int32 residual when majority is Int16
+            } else {
+                json!(200 + (id % 300))
+            };
+            let lat_ms = if *id == 30 {
+                json!(12.34) // scale 2 residual when majority is scale 1
+            } else {
+                json!(((50 + (*id % 100)) as f64) / 10.0)
+            };
+            Some(json!({
+                "battery": battery,
+                "http_code": http_code,
+                "lat_ms": lat_ms,
+            }))
+        })
+        .collect();
+    let rev = put(&table, ids, encoded_json(&values)).await;
+    table.await_queryable(rev).await.unwrap();
+    checkpoint(&table).await;
+
+    let trace = crate::query::path_probe::Trace::new(table.identity());
+    let sql = "SELECT id, try_variant_get(value, '$.battery', 'BIGINT') AS bat, \
+                          try_variant_get(value, '$.http_code', 'BIGINT') AS code, \
+                          try_variant_get(value, '$.lat_ms', 'DOUBLE') AS lat \
+               FROM telemetry ORDER BY id";
+    trace.reference(true);
+    let expected = run(&table, sql).await.unwrap();
+    trace.scans();
+
+    trace.reference(false);
+    let actual = run(&table, sql).await.unwrap();
+    let scans = trace.scans();
+    assert!(!scans.is_empty());
+    for (_, projection, _) in &scans {
+        let proj = projection.as_deref().unwrap_or("");
+        assert!(
+            proj.contains("__kivo_dyn_meta_") && proj.contains("__kivo_dyn_leaf_"),
+            "narrow paths with residuals must stay PartialShredded: {proj}"
+        );
+    }
+    assert_eq!(column_names(&actual), column_names(&expected));
+    assert_eq!(rows_matrix(&actual), rows_matrix(&expected));
+
+    db.close().await.unwrap();
+}

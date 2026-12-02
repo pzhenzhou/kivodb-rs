@@ -277,8 +277,8 @@ impl S3Store {
             version,
         })
         .map_err(|e| ObjectError::Corruption(e.to_string()))?;
-        // Directory pages are sized with `version_bytes`; never exceed it.
-        if token.len() > self.version_bytes() {
+        // Directory pages are sized with `version_token_bytes`; never exceed it.
+        if token.len() > self.version_token_bytes() {
             return Err(ObjectError::Unsupported(
                 "version token exceeds its bound".into(),
             ));
@@ -466,7 +466,7 @@ impl S3Store {
     }
 
     /// Upper bound of every version token this store returns.
-    pub fn version_bytes(&self) -> usize {
+    pub fn version_token_bytes(&self) -> usize {
         version_token_bound(&self.scope)
     }
 

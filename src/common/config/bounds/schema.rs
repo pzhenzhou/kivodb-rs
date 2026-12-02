@@ -27,9 +27,9 @@ impl Default for SchemaLimits {
 impl SchemaLimits {
     /// A logical nesting level uses several JSON objects and arrays. Keep the
     /// parser bound separate from the business type depth and below a fixed cap.
-    pub(crate) fn json_depth(&self) -> Result<usize, super::ConfigError> {
+    pub(crate) fn json_depth(&self) -> Result<usize, config::ConfigError> {
         if !(1..=64).contains(&self.max_depth) {
-            return Err(super::ConfigError::Message(
+            return Err(config::ConfigError::Message(
                 "schema max_depth must be in 1..=64".into(),
             ));
         }

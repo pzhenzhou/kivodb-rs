@@ -1,6 +1,6 @@
 //! Derived capacities for future maintenance composition and artifact codecs.
 
-use super::{
+use super::super::{
     CheckpointConfig, CompactionConfig, ConfigError, DynamicLimits, FileWriteConfig, GcConfig,
     StorageLimits, WriteConfig,
 };
@@ -205,7 +205,7 @@ mod tests {
     use super::*;
     #[test]
     fn independent_maintenance_cannot_consume_checkpoint_completion_reserve() {
-        let mut config = super::super::KivoConfig::default();
+        let mut config = super::super::super::KivoConfig::default();
         let base = config.maintenance_limits().unwrap();
         config.compaction.enabled = true;
         config.gc.enabled = true;

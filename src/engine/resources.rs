@@ -107,6 +107,18 @@ impl Transaction<'_> {
         self.state.charges.get(key)
     }
 
+    pub(super) fn claims_fit(&self, claims: &[Claim]) -> bool {
+        claims
+            .iter()
+            .all(|claim| claim.amount <= self.available(claim))
+    }
+
+    pub(super) fn apply_claims(&mut self, claims: &[Claim]) {
+        for claim in claims {
+            *self.state.charges.entry(claim.key.clone()).or_default() += claim.amount;
+        }
+    }
+
     fn expire_encoding(&mut self, now: tokio::time::Instant) {
         self.state.encoding.expire(now);
     }

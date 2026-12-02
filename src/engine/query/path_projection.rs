@@ -73,19 +73,42 @@ impl Paths {
         Ok(paths)
     }
 
-    fn complete(&self, visibility: &FileVisibility, names: &mut Vec<String>) -> bool {
+    fn complete(
+        &self,
+        field: &Field,
+        visibility: &FileVisibility,
+        names: &mut Vec<String>,
+    ) -> bool {
         if self.whole {
             return false;
         }
-        let Some(directory) = visibility
-            .directories
-            .as_ref()
-            .and_then(|dirs| dirs.files.as_ref())
-        else {
+        let DataType::Struct(parts) = field.data_type() else {
             return false;
         };
-        for target in &self.targets {
-            let Some(tag) = target.as_ref().and_then(statistics::tag) else {
+        let Some((_, typed)) = parts.find("typed_value") else {
+            return false;
+        };
+        if !self.targets.is_empty() {
+            // Untyped extraction returns a Variant, so it must preserve JSON null vs SQL NULL.
+            if self.targets.iter().any(Option::is_none) {
+                return false;
+            }
+            if matches!(typed.data_type(), DataType::Struct(_)) {
+                return false;
+            }
+            let Some(directory) = visibility
+                .directories
+                .as_ref()
+                .and_then(|dirs| dirs.files.as_ref())
+            else {
+                return false;
+            };
+            let physical = match typed.data_type() {
+                DataType::Utf8View => &DataType::Utf8,
+                DataType::BinaryView => &DataType::Binary,
+                other => other,
+            };
+            let Some(tag) = statistics::physical_tag(physical) else {
                 return false;
             };
             let Some(key) = statistics::key(names.iter().map(String::as_str)) else {
@@ -102,9 +125,18 @@ impl Paths {
                 return false;
             }
         }
+        if self.children.is_empty() {
+            return true;
+        }
+        let DataType::Struct(children) = typed.data_type() else {
+            return false;
+        };
         self.children.iter().all(|(name, child)| {
+            let Some((_, child_field)) = children.find(name) else {
+                return false;
+            };
             names.push(name.clone());
-            let complete = child.complete(visibility, names);
+            let complete = child.complete(child_field, visibility, names);
             names.pop();
             complete
         })
@@ -129,7 +161,7 @@ impl Paths {
             return None;
         }
         let mut metadata = WritableMetadataBuilder::default();
-        let pure = self.complete(visibility, &mut Vec::new());
+        let pure = self.complete(actual, visibility, &mut Vec::new());
         let mut dynamic = self.node(actual, col(field.name().as_str()), pure, &mut metadata)?;
         let dictionary = if pure {
             metadata.finish();

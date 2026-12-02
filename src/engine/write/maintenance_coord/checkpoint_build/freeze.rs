@@ -150,7 +150,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             false,
         )
         .await?;
-        let mut pk_writer = crate::checkpoint::analytics::pk_run::PkChangeWriter::new(
+        let mut pk_writer = crate::directory::change_run::PkChangeWriter::new(
             state.data.sorted.dir(),
             self.config.analytics_sort_chunk_bytes(),
             self.config.temp_bytes,
