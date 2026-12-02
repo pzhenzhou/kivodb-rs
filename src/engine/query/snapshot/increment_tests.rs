@@ -112,6 +112,7 @@ fn pin(definition: &TableDef) -> RunPin {
                 cumulative_bytes: revision * 4096,
                 retention: Arc::new(Retention::new(None)),
                 ingested_at: Instant::now(),
+                tail_bounds: std::sync::OnceLock::new(),
             }),
         );
     }

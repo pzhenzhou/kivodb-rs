@@ -623,5 +623,81 @@ async fn t0_reordered_primary_delete_matches_model() {
     compound_primary_model(MutationKind::Delete).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_realtime_exact_delta_skips_covered_base_pk_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = Arc::new(Memory::default());
+    let db = Database::initialize(
+        memory.clone(),
+        publication_tests::configured(&dir),
+        "exact-delta".into(),
+    )
+    .await
+    .unwrap();
+    let table = create(&db).await;
+    let mut model = BTreeMap::new();
+    // Base checkpoint: keys 0..64.
+    let initial: Vec<_> = (0..64).map(|k| (k, k * 10)).collect();
+    put(&table, &mut model, &initial, true).await;
+    checkpoint(&table).await;
+    // Indexed tail (Q): new keys 64..80 + update base key 10 (creates FileOverlay at Q).
+    let mut indexed_batch: Vec<_> = (64..80).map(|k| (k, k * 10)).collect();
+    indexed_batch.push((10, 10_001));
+    put(&table, &mut model, &indexed_batch, true).await;
+
+    // Pause indexing so (Q, I] has all 4 mutation classes:
+    // 1. brand-new inserts (100..120)
+    // 2. update of base key absent from Q (5)
+    // 3. delete of base key absent from Q (7)
+    // 4. update of base key already overlaid in Q (10)
+    table.inner.publication.lock().unwrap().index.pause = Some("exact delta test".into());
+    let mut delta_puts: Vec<_> = (100..120).map(|k| (k, k * 10)).collect();
+    delta_puts.push((5, 5_001));
+    delta_puts.push((10, 10_002));
+    put(&table, &mut model, &delta_puts, false).await;
+    delete(&table, &mut model, &[7]).await;
+
+    let identity = table.identity().clone();
+    crate::query::reset_covered_calls(&identity);
+    assert_model(&table, &model, Visibility::RealTime).await;
+    assert_eq!(
+        crate::query::covered_calls(&identity),
+        0,
+        "exact local directory must resolve RealTime delta without base PK pre-reads"
+    );
+
+    // Compare cold-cache range requests for projecting a non-PK column:
+    // RealTime with an active delta must not read base PK segments either.
+    let mut requests = Vec::new();
+    for request in [
+        query_tests::indexed("SELECT version FROM realtime_model"),
+        QueryRequest::new("SELECT version FROM realtime_model"),
+    ] {
+        cache_tests::clear(&table.inner.service.queries).await;
+        memory.ranges.lock().unwrap().requests.clear();
+        let _ = collect(&table, request).await;
+        released(&table, 0).await;
+        let mut reads = memory
+            .ranges
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .map(|r| (r.key.as_str().to_owned(), r.range.start, r.range.end))
+            .collect::<Vec<_>>();
+        reads.sort_unstable();
+        requests.push(reads);
+    }
+    assert_eq!(
+        requests[0], requests[1],
+        "RealTime with exact directory coverage must issue no extra base range requests"
+    );
+    assert_eq!(crate::query::covered_calls(&identity), 0);
+
+    table.inner.publication.lock().unwrap().index.pause = None;
+    table.inner.service.index_lane.request(&table.inner);
+    db.close().await.unwrap();
+}
+
 #[path = "pruning_query_tests.rs"]
 mod pruning_query_tests;

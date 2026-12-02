@@ -34,6 +34,8 @@ use vortex_datafusion::v2::VortexDataSource;
 pub(super) mod conform;
 #[cfg(test)]
 mod conform_tests;
+#[cfg(test)]
+pub(crate) use covered::{reset_test_calls as reset_covered_calls, test_calls as covered_calls};
 mod covered;
 mod pushdown;
 pub(super) use pushdown::Pushdown;
@@ -43,7 +45,7 @@ use super::cache::{FileDeletions, FileSegments, ReadCache};
 use super::dynamic::extract::{self as dynamic_extract, ColumnExtraction, VirtualDynamicColumn};
 use super::error::{from_datafusion, from_vortex, to_datafusion};
 use super::objects::{FileReader, QueryReads};
-use super::snapshot::{FileVisibility, Visible};
+use super::snapshot::{DeltaCoverage, FileVisibility, Visible};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::storage::segment_checksum;
@@ -152,14 +154,30 @@ impl BaseScan {
             .get_or_try_init(|| async {
                 let pool: Arc<dyn MemoryPool> = self.reads.registration.memory().clone();
                 let charge = MemoryConsumer::new("file visibility").register(&pool);
-                let covered = match &file.visibility.hidden {
-                    Some(hidden) => {
+                let deletions = FileDeletions::new(self.cache.clone(), self.reads.clone());
+                let selection = match &file.visibility.delta {
+                    DeltaCoverage::None => {
+                        file.visibility
+                            .selection(&deletions, &[], &charge, self.reads.deadline())
+                            .await?
+                    }
+                    DeltaCoverage::Ordinals(ordinals) => {
+                        file.visibility
+                            .selection(
+                                &deletions,
+                                ordinals.as_ref(),
+                                &charge,
+                                self.reads.deadline(),
+                            )
+                            .await?
+                    }
+                    DeltaCoverage::Scan(hidden) => {
                         if self.reads.registration.is_cancelled() {
                             return Err(EngineError::Cancelled);
                         }
                         let segments = Arc::new(MemoryConsumer::new("PK segments").register(&pool));
                         let opened = self.open(file, segments).await?;
-                        self::covered::ordinals(
+                        let covered = self::covered::ordinals(
                             &opened,
                             &self.session,
                             &file.visibility,
@@ -167,18 +185,17 @@ impl BaseScan {
                             &self.reads.registration,
                             &charge,
                         )
-                        .await?
+                        .await?;
+                        let selection = file
+                            .visibility
+                            .selection(&deletions, &covered, &charge, self.reads.deadline())
+                            .await?;
+                        let covered_bytes = covered.capacity() * size_of::<u64>();
+                        drop(covered);
+                        charge.shrink(covered_bytes);
+                        selection
                     }
-                    None => Vec::new(),
                 };
-                let deletions = FileDeletions::new(self.cache.clone(), self.reads.clone());
-                let selection = file
-                    .visibility
-                    .selection(&deletions, &covered, &charge, self.reads.deadline())
-                    .await?;
-                let covered_bytes = covered.capacity() * size_of::<u64>();
-                drop(covered);
-                charge.shrink(covered_bytes);
                 Ok::<_, EngineError>(Arc::new(VisibleSelection {
                     selection,
                     _charge: charge,

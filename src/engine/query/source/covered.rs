@@ -1,4 +1,9 @@
 //! Read PK leaves through the query cache before selecting visible base rows.
+#[cfg(test)]
+use std::collections::HashMap;
+#[cfg(test)]
+use std::sync::{Mutex, OnceLock};
+
 use arrow_array::{Array, StructArray};
 use datafusion::execution::memory_pool::MemoryReservation;
 use futures_util::StreamExt;
@@ -16,6 +21,28 @@ use crate::query::registry::Registration;
 use crate::query::snapshot::{FileVisibility, Hidden};
 use crate::storage::pk_columns;
 
+#[cfg(test)]
+fn calls_map() -> &'static Mutex<HashMap<crate::common::identity::LogIdentity, u64>> {
+    static CALLS: OnceLock<Mutex<HashMap<crate::common::identity::LogIdentity, u64>>> =
+        OnceLock::new();
+    CALLS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+pub(crate) fn reset_test_calls(identity: &crate::common::identity::LogIdentity) {
+    calls_map().lock().unwrap().remove(identity);
+}
+
+#[cfg(test)]
+pub(crate) fn test_calls(identity: &crate::common::identity::LogIdentity) -> u64 {
+    calls_map()
+        .lock()
+        .unwrap()
+        .get(identity)
+        .copied()
+        .unwrap_or(0)
+}
+
 /// Covered ordinals are ascending and charged until selection is complete.
 pub(super) async fn ordinals(
     opened: &VortexFile,
@@ -25,6 +52,14 @@ pub(super) async fn ordinals(
     registration: &Registration,
     charge: &MemoryReservation,
 ) -> Result<Vec<u64>, EngineError> {
+    #[cfg(test)]
+    {
+        *calls_map()
+            .lock()
+            .unwrap()
+            .entry(visibility.schema.identity().clone())
+            .or_insert(0) += 1;
+    }
     if registration.is_cancelled() {
         return Err(EngineError::Cancelled);
     }

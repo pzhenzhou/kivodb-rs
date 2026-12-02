@@ -271,6 +271,7 @@ impl RunStore {
                 retention,
                 run: crate::common::identity::RunId::fresh(),
                 ingested_at: std::time::Instant::now(),
+                tail_bounds: std::sync::OnceLock::new(),
             }),
         );
         Ok(())

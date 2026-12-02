@@ -363,3 +363,221 @@ async fn a4_tail_corruption_is_sticky_error_and_cancellation_stops_between_pages
     .await;
     db.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_tail_pruning_and_two_phase_dynamic_extraction() {
+    use arrow_array::{BinaryArray, BooleanArray};
+    use arrow_schema::Fields;
+
+    use crate::ddl::parse_create_table;
+
+    const HOUR_US: i64 = 3_600_000_000;
+    const EPOCH_US: i64 = 1_735_689_600_000_000;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(&dir).await;
+    let ddl = r#"CREATE TABLE tail_events (
+        event_id BIGINT PRIMARY KEY,
+        "timestamp" TIMESTAMP NOT NULL,
+        is_fault BOOLEAN NOT NULL,
+        value DYNAMIC NULL,
+        KEY by_time ("timestamp")
+    ) WITH (model = 'hybrid') CLUSTER BY ("timestamp", event_id)"#;
+    let spec = parse_create_table(ddl).unwrap().spec;
+    let created = db
+        .catalog()
+        .create_table(
+            spec,
+            CreateOptions {
+                operation_id: "create-tail-events".into(),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap();
+    let table = db.writer(&created.identity).unwrap();
+
+    // Insert 20 small uncheckpointed Tail batches (200 rows across hours 0..20).
+    // 10% have is_fault=true, 10% have ab_group='exp-a', some have null/missing fields.
+    let variant_fields: Fields = ["metadata", "value"]
+        .into_iter()
+        .map(|name| Field::new(name, DataType::Binary, false))
+        .collect();
+    let variant_field = Field::new("value", DataType::Struct(variant_fields.clone()), true)
+        .with_metadata(
+            [
+                (
+                    "ARROW:extension:name".into(),
+                    "arrow.parquet.variant".into(),
+                ),
+                ("ARROW:extension:metadata".into(), String::new()),
+                ("kivodb.variant_encoding".into(), "parquet.variant/1".into()),
+            ]
+            .into(),
+        );
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("event_id", DataType::Int64, false),
+        Field::new(
+            "timestamp",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+        Field::new("is_fault", DataType::Boolean, false),
+        variant_field,
+    ]));
+
+    for hour in 0..20_i64 {
+        let mut ids_vec = Vec::with_capacity(10);
+        let mut ts_vec = Vec::with_capacity(10);
+        let mut fault_vec = Vec::with_capacity(10);
+        let mut jsons: Vec<Option<String>> = Vec::with_capacity(10);
+        for offset in 0..10_i64 {
+            let id = hour * 10 + offset;
+            ids_vec.push(id);
+            ts_vec.push(EPOCH_US + hour * HOUR_US + offset * 1_000);
+            fault_vec.push(offset == 0);
+            if offset == 9 {
+                // SQL NULL Dynamic value.
+                jsons.push(None);
+            } else if offset == 8 {
+                // Explicit JSON null and non-integer battery for strict variant_get check.
+                jsons.push(Some(
+                    r#"{"ab_group":null,"os_ver":"ios","battery":"bad"}"#.into(),
+                ));
+            } else if offset == 0 {
+                jsons.push(Some(format!(
+                    r#"{{"ab_group":"exp-a","os_ver":"ios-{hour}","app_ver":"4.1.0","battery":{},"lat_ms":12.5}}"#,
+                    50 + hour
+                )));
+            } else {
+                jsons.push(Some(format!(
+                    r#"{{"ab_group":"exp-b","os_ver":"and-{hour}","app_ver":"4.2.0","battery":{},"lat_ms":20.0}}"#,
+                    60 + offset
+                )));
+            }
+        }
+        let json_arr = StringArray::from(jsons);
+        let encoded =
+            parquet_variant_compute::json_to_variant(&(Arc::new(json_arr) as ArrayRef)).unwrap();
+        let children: Vec<ArrayRef> = [encoded.metadata_column(), encoded.value_column()]
+            .into_iter()
+            .map(|child| {
+                let cast = arrow_cast::cast(child, &DataType::Binary).unwrap();
+                let binary = cast.as_any().downcast_ref::<BinaryArray>().unwrap();
+                Arc::new(BinaryArray::new(
+                    binary.offsets().clone(),
+                    binary.values().clone(),
+                    None,
+                )) as ArrayRef
+            })
+            .collect();
+        let value_col: ArrayRef = Arc::new(StructArray::new(
+            variant_fields.clone(),
+            children,
+            encoded.nulls().cloned(),
+        ));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(ids_vec)),
+                Arc::new(TimestampMicrosecondArray::from(ts_vec).with_timezone("UTC")),
+                Arc::new(BooleanArray::from(fault_vec)),
+                value_col,
+            ],
+        )
+        .unwrap();
+        put(
+            &table,
+            Put {
+                records: batch,
+                timeout: None,
+            },
+        )
+        .await;
+    }
+
+    let identity = table.identity().clone();
+
+    // 1. Cold window outside [0..20h): all 20 Tail pages pruned, 0 Variant extractions.
+    crate::query::reset_tail_counters(&identity);
+    let cold = read(
+        &table,
+        indexed(
+            "SELECT count(*), avg(try_variant_get(value, '$.lat_ms', 'DOUBLE')) \
+             FROM tail_events \
+             WHERE \"timestamp\" >= TIMESTAMP '2025-01-02 01:00:00' \
+               AND \"timestamp\" < TIMESTAMP '2025-01-02 02:00:00'",
+        ),
+    )
+    .await;
+    assert_eq!(ids(&cold), vec![0]);
+    let (pruned, calls, rows) = crate::query::tail_counters(&identity);
+    assert_eq!(pruned, 20, "cold window must prune all 20 Tail pages");
+    assert_eq!(calls, 0);
+    assert_eq!(rows, 0);
+
+    // 2. Selective real-column filter (is_fault matches 20/200 rows):
+    //    extract_from_unshredded must run on only the 20 surviving rows.
+    crate::query::reset_tail_counters(&identity);
+    let fault = read(
+        &table,
+        indexed(
+            "SELECT count(*), avg(try_variant_get(value, '$.lat_ms', 'DOUBLE')) \
+             FROM tail_events \
+             WHERE \"timestamp\" >= TIMESTAMP '2025-01-01 00:00:00' \
+               AND \"timestamp\" < TIMESTAMP '2025-01-02 00:00:00' \
+               AND is_fault",
+        ),
+    )
+    .await;
+    assert_eq!(ids(&fault), vec![20]);
+    let (_, calls, rows) = crate::query::tail_counters(&identity);
+    assert_eq!(calls, 1, "coalesced Tail chunk should extract in 1 call");
+    assert_eq!(
+        rows, 20,
+        "only the 20 is_fault=true rows should decode Variant"
+    );
+
+    // 3. Hot-window two-phase dynamic filter (experiment-version pattern):
+    //    Stage 2 extracts $.ab_group (200 rows), filters to 20 rows, then Stage 3
+    //    extracts $.os_ver, $.app_ver, $.battery on only those 20 rows (200 + 3*20 = 260, not 800).
+    crate::query::reset_tail_counters(&identity);
+    let exp = read(
+        &table,
+        indexed(
+            "SELECT count(*), avg(try_variant_get(value, '$.battery', 'BIGINT')), \
+                    min(try_variant_get(value, '$.os_ver', 'VARCHAR')), \
+                    max(try_variant_get(value, '$.app_ver', 'VARCHAR')) \
+             FROM tail_events \
+             WHERE \"timestamp\" >= TIMESTAMP '2025-01-01 00:00:00' \
+               AND \"timestamp\" < TIMESTAMP '2025-01-02 00:00:00' \
+               AND try_variant_get(value, '$.ab_group', 'VARCHAR') = 'exp-a'",
+        ),
+    )
+    .await;
+    assert_eq!(ids(&exp), vec![20]);
+    let (_, calls, rows) = crate::query::tail_counters(&identity);
+    assert_eq!(calls, 4);
+    assert_eq!(
+        rows, 260,
+        "two-phase extraction must decode filter path (200) + 3 output paths on 20 survivors (60)"
+    );
+
+    // 4. Strict variant_get must still surface type cast errors (no unsafe pushdown).
+    let mut strict_cursor = table
+        .query(indexed(
+            "SELECT count(*) FROM tail_events WHERE variant_get(value, '$.battery', 'BIGINT') > 0",
+        ))
+        .await
+        .unwrap();
+    let mut saw_error = false;
+    while let Some(item) = strict_cursor.next().await.transpose() {
+        if item.is_err() {
+            saw_error = true;
+            break;
+        }
+    }
+    assert!(saw_error, "strict variant_get error must be preserved");
+
+    db.close().await.unwrap();
+}

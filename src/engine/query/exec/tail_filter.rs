@@ -1,0 +1,522 @@
+//! Safe Tail range pruning and two-phase filter-before-project planning.
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use datafusion::common::ScalarValue;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::expressions::{
+    BinaryExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, LikeExpr, Literal, NotExpr,
+};
+use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr, utils};
+
+use crate::domain::error::EngineError;
+use crate::domain::failure;
+use crate::query::dynamic::extract::{DynamicPlan, VirtualDynamicColumn};
+use crate::query::source::conform;
+use crate::storage::runs::{BoundValue, ColumnBounds, TailBounds};
+
+/// Range comparison against cached `RawRecord` scalar column bounds.
+#[derive(Clone, Copy, Debug)]
+struct BoundCheck {
+    column: usize,
+    op: BoundOp,
+    value: BoundValue,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BoundOp {
+    Eq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+}
+
+/// Outcome of running a filter stage over a chunk.
+pub(super) enum RowSelectionOutcome {
+    Empty,
+    All,
+    Selected(Vec<u64>),
+}
+
+/// Outcome of Stage 2 (virtual Dynamic filter), carrying extracted filter columns for Stage 3 reuse.
+pub(super) struct VirtualStageOutcome {
+    pub final_rows: RowSelectionOutcome,
+    pub stage2_relative: Option<Vec<u64>>,
+    pub extracted: HashMap<String, ArrayRef>,
+}
+
+/// One compiled filter stage bound to a compact schema of only its required columns.
+struct FilterStage {
+    schema: SchemaRef,
+    real_cols: Vec<usize>,
+    virtual_specs: Vec<VirtualDynamicColumn>,
+    expr: Arc<dyn PhysicalExpr>,
+}
+
+impl FilterStage {
+    /// Evaluate the stage predicate and return surviving row offsets (`NULL` is false).
+    fn surviving_rows(&self, batch: &RecordBatch) -> Result<Vec<u64>, EngineError> {
+        let rows = batch.num_rows();
+        if rows == 0 {
+            return Ok(Vec::new());
+        }
+        let evaluated = self
+            .expr
+            .evaluate(batch)
+            .map_err(|error| EngineError::ComponentFailed {
+                component: "Tail filter",
+                reason: error.to_string(),
+            })?
+            .into_array(rows)
+            .map_err(|error| EngineError::ComponentFailed {
+                component: "Tail filter",
+                reason: error.to_string(),
+            })?;
+        let mask = evaluated
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .ok_or_else(|| failure::corrupt("Tail filter did not return BooleanArray"))?;
+        let mut surviving = Vec::new();
+        for row in 0..rows {
+            if mask.is_valid(row) && mask.value(row) {
+                surviving.push(row as u64);
+            }
+        }
+        Ok(surviving)
+    }
+}
+
+/// Conservative Tail pruning and two-phase filter plan.
+///
+/// DataFusion retains the full residual filter above `ScanExec` (`Inexact`), so
+/// ignoring any unsupported or fallible expression preserves exact SQL semantics.
+#[derive(Default)]
+pub(in crate::query) struct TailFilter {
+    bounds: Vec<BoundCheck>,
+    real_stage: Option<FilterStage>,
+    virtual_stage: Option<FilterStage>,
+}
+
+impl TailFilter {
+    pub(super) fn new(
+        predicate: Option<&Arc<dyn PhysicalExpr>>,
+        effective: &SchemaRef,
+        real_column_count: usize,
+        dynamic_plan: Option<&DynamicPlan>,
+    ) -> Self {
+        let Some(predicate) = predicate else {
+            return Self::default();
+        };
+        if has_strict_variant_get(predicate) {
+            return Self::default();
+        }
+        let mut real_conjuncts = Vec::new();
+        let mut virtual_conjuncts = Vec::new();
+        let mut bounds = Vec::new();
+
+        for conjunct in utils::split_conjunction(predicate) {
+            if conjunct.data_type(effective).ok() != Some(DataType::Boolean) {
+                continue;
+            }
+            if !is_safe_tail_expr(conjunct, effective) {
+                continue;
+            }
+            let refs = referenced_columns(conjunct);
+            if refs.is_empty() {
+                continue;
+            }
+            let touches_virtual = refs.iter().any(|&index| index >= real_column_count);
+            if touches_virtual {
+                let all_known = refs.iter().all(|&index| {
+                    index < real_column_count
+                        || dynamic_plan.is_some_and(|plan| {
+                            plan.find_by_name(effective.field(index).name()).is_some()
+                        })
+                });
+                if all_known {
+                    virtual_conjuncts.push(conjunct.clone());
+                }
+            } else {
+                if let Some(check) = extract_bound_check(conjunct, real_column_count) {
+                    bounds.push(check);
+                }
+                real_conjuncts.push(conjunct.clone());
+            }
+        }
+
+        let real_stage = build_stage(&real_conjuncts, effective, real_column_count, None);
+        let virtual_stage = build_stage(
+            &virtual_conjuncts,
+            effective,
+            real_column_count,
+            dynamic_plan,
+        );
+        Self {
+            bounds,
+            real_stage,
+            virtual_stage,
+        }
+    }
+
+    pub(super) fn has_bound_checks(&self) -> bool {
+        !self.bounds.is_empty()
+    }
+
+    pub(super) fn has_row_filter(&self) -> bool {
+        self.real_stage.is_some() || self.virtual_stage.is_some()
+    }
+
+    /// Return `false` only when cached `RawRecord` bounds prove no row can match.
+    pub(super) fn may_match_bounds(&self, bounds: &TailBounds) -> bool {
+        for check in &self.bounds {
+            let Some(Some(column)) = bounds.columns.get(check.column) else {
+                continue;
+            };
+            if !column_may_match(*column, check.op, check.value) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Stage 1: evaluate real-column predicates before touching Dynamic `value`.
+    pub(super) fn eval_real_stage(
+        &self,
+        total_rows: usize,
+        mut load_column: impl FnMut(usize) -> Result<ArrayRef, EngineError>,
+    ) -> Result<RowSelectionOutcome, EngineError> {
+        let Some(stage) = &self.real_stage else {
+            return Ok(RowSelectionOutcome::All);
+        };
+        let mut columns = Vec::with_capacity(stage.real_cols.len());
+        for &col_idx in &stage.real_cols {
+            columns.push(load_column(col_idx)?);
+        }
+        let batch = conform::conform(columns, &stage.schema)?;
+        let surviving = stage.surviving_rows(&batch)?;
+        if surviving.is_empty() {
+            Ok(RowSelectionOutcome::Empty)
+        } else if surviving.len() == total_rows {
+            Ok(RowSelectionOutcome::All)
+        } else {
+            Ok(RowSelectionOutcome::Selected(surviving))
+        }
+    }
+
+    /// Stage 2: evaluate filter-referenced virtual Dynamic columns on Stage-1 survivors only.
+    pub(super) fn eval_virtual_stage(
+        &self,
+        stage1: Option<Vec<u64>>,
+        total_rows: usize,
+        mut load_real: impl FnMut(usize) -> Result<ArrayRef, EngineError>,
+        mut extract_virtual: impl FnMut(&VirtualDynamicColumn) -> Result<ArrayRef, EngineError>,
+    ) -> Result<VirtualStageOutcome, EngineError> {
+        let Some(stage) = &self.virtual_stage else {
+            let final_rows = match stage1 {
+                Some(rows) => RowSelectionOutcome::Selected(rows),
+                None => RowSelectionOutcome::All,
+            };
+            return Ok(VirtualStageOutcome {
+                final_rows,
+                stage2_relative: None,
+                extracted: HashMap::new(),
+            });
+        };
+        let mut columns = Vec::with_capacity(stage.real_cols.len() + stage.virtual_specs.len());
+        for &col_idx in &stage.real_cols {
+            columns.push(load_real(col_idx)?);
+        }
+        let mut extracted = HashMap::with_capacity(stage.virtual_specs.len());
+        for spec in &stage.virtual_specs {
+            let array = extract_virtual(spec)?;
+            extracted.insert(spec.name.clone(), array.clone());
+            columns.push(array);
+        }
+        let batch = conform::conform(columns, &stage.schema)?;
+        let relative = stage.surviving_rows(&batch)?;
+        if relative.is_empty() {
+            return Ok(VirtualStageOutcome {
+                final_rows: RowSelectionOutcome::Empty,
+                stage2_relative: None,
+                extracted,
+            });
+        }
+        let stage1_len = stage1.as_ref().map_or(total_rows, Vec::len);
+        if relative.len() == stage1_len {
+            let final_rows = match stage1 {
+                Some(rows) => RowSelectionOutcome::Selected(rows),
+                None => RowSelectionOutcome::All,
+            };
+            Ok(VirtualStageOutcome {
+                final_rows,
+                stage2_relative: None,
+                extracted,
+            })
+        } else {
+            let mapped = match &stage1 {
+                Some(rows) => relative.iter().map(|&pos| rows[pos as usize]).collect(),
+                None => relative.clone(),
+            };
+            Ok(VirtualStageOutcome {
+                final_rows: RowSelectionOutcome::Selected(mapped),
+                stage2_relative: Some(relative),
+                extracted,
+            })
+        }
+    }
+}
+
+fn has_strict_variant_get(predicate: &Arc<dyn PhysicalExpr>) -> bool {
+    let mut strict = false;
+    let _ = predicate.apply(|node| {
+        if let Some(fun) = node.downcast_ref::<ScalarFunctionExpr>()
+            && fun.name() == "variant_get"
+            && fun.args().len() == 3
+        {
+            strict = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    strict
+}
+
+fn is_safe_tail_expr(expr: &Arc<dyn PhysicalExpr>, schema: &SchemaRef) -> bool {
+    if let Some(column) = expr.downcast_ref::<Column>() {
+        return schema
+            .fields()
+            .get(column.index())
+            .is_some_and(|field| field.name() == column.name());
+    }
+    if expr.downcast_ref::<Literal>().is_some() {
+        return true;
+    }
+    if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
+        let supported = matches!(
+            binary.op(),
+            Operator::And
+                | Operator::Or
+                | Operator::Eq
+                | Operator::NotEq
+                | Operator::Lt
+                | Operator::LtEq
+                | Operator::Gt
+                | Operator::GtEq
+        );
+        return supported
+            && is_safe_tail_expr(binary.left(), schema)
+            && is_safe_tail_expr(binary.right(), schema);
+    }
+    if let Some(in_list) = expr.downcast_ref::<InListExpr>() {
+        return is_safe_tail_expr(in_list.expr(), schema)
+            && in_list
+                .list()
+                .iter()
+                .all(|item| is_safe_tail_expr(item, schema));
+    }
+    if let Some(like) = expr.downcast_ref::<LikeExpr>() {
+        return is_safe_tail_expr(like.expr(), schema) && is_safe_tail_expr(like.pattern(), schema);
+    }
+    if let Some(not) = expr.downcast_ref::<NotExpr>() {
+        return is_safe_tail_expr(not.arg(), schema);
+    }
+    if let Some(is_null) = expr.downcast_ref::<IsNullExpr>() {
+        return is_safe_tail_expr(is_null.arg(), schema);
+    }
+    if let Some(is_not_null) = expr.downcast_ref::<IsNotNullExpr>() {
+        return is_safe_tail_expr(is_not_null.arg(), schema);
+    }
+    false
+}
+
+fn referenced_columns(expr: &Arc<dyn PhysicalExpr>) -> BTreeSet<usize> {
+    let mut columns = BTreeSet::new();
+    let _ = expr.apply(|node| {
+        if let Some(column) = node.downcast_ref::<Column>() {
+            columns.insert(column.index());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    columns
+}
+
+fn build_stage(
+    conjuncts: &[Arc<dyn PhysicalExpr>],
+    effective: &SchemaRef,
+    real_column_count: usize,
+    dynamic_plan: Option<&DynamicPlan>,
+) -> Option<FilterStage> {
+    if conjuncts.is_empty() {
+        return None;
+    }
+    let mut real_set = BTreeSet::new();
+    let mut virtual_set = BTreeSet::new();
+    for conjunct in conjuncts {
+        for index in referenced_columns(conjunct) {
+            if index < real_column_count {
+                real_set.insert(index);
+            } else {
+                virtual_set.insert(index);
+            }
+        }
+    }
+    let real_cols: Vec<usize> = real_set.into_iter().collect();
+    let virtual_indices: Vec<usize> = virtual_set.into_iter().collect();
+    let mut virtual_specs = Vec::with_capacity(virtual_indices.len());
+    for &index in &virtual_indices {
+        let spec = dynamic_plan?.find_by_name(effective.field(index).name())?;
+        virtual_specs.push(spec.clone());
+    }
+
+    let mut fields: Vec<Arc<Field>> = Vec::with_capacity(real_cols.len() + virtual_indices.len());
+    for &index in &real_cols {
+        fields.push(effective.fields()[index].clone());
+    }
+    for &index in &virtual_indices {
+        fields.push(effective.fields()[index].clone());
+    }
+    let schema = Arc::new(Schema::new_with_metadata(
+        fields,
+        effective.metadata().clone(),
+    ));
+
+    let remap_index = |orig: usize| -> Option<usize> {
+        if orig < real_column_count {
+            real_cols.binary_search(&orig).ok()
+        } else {
+            virtual_indices
+                .binary_search(&orig)
+                .ok()
+                .map(|pos| real_cols.len() + pos)
+        }
+    };
+
+    let mut rewritten = Vec::with_capacity(conjuncts.len());
+    for conjunct in conjuncts {
+        let expr = conjunct
+            .clone()
+            .transform_up(|node| {
+                let Some(column) = node.downcast_ref::<Column>() else {
+                    return Ok(Transformed::no(node));
+                };
+                let target = remap_index(column.index()).expect("referenced column remapped");
+                Ok(Transformed::yes(
+                    Arc::new(Column::new(column.name(), target)) as Arc<dyn PhysicalExpr>,
+                ))
+            })
+            .ok()?
+            .data;
+        rewritten.push(expr);
+    }
+
+    let combined = rewritten
+        .into_iter()
+        .reduce(|left, right| Arc::new(BinaryExpr::new(left, Operator::And, right)))?;
+
+    Some(FilterStage {
+        schema,
+        real_cols,
+        virtual_specs,
+        expr: combined,
+    })
+}
+
+fn extract_bound_check(
+    expr: &Arc<dyn PhysicalExpr>,
+    real_column_count: usize,
+) -> Option<BoundCheck> {
+    let binary = expr.downcast_ref::<BinaryExpr>()?;
+    let (column, op, literal) = if let (Some(col), Some(lit)) = (
+        binary.left().downcast_ref::<Column>(),
+        binary.right().downcast_ref::<Literal>(),
+    ) {
+        (col.index(), bound_op(*binary.op())?, lit.value())
+    } else if let (Some(lit), Some(col)) = (
+        binary.left().downcast_ref::<Literal>(),
+        binary.right().downcast_ref::<Column>(),
+    ) {
+        (
+            col.index(),
+            flip_bound_op(bound_op(*binary.op())?),
+            lit.value(),
+        )
+    } else {
+        return None;
+    };
+    if column >= real_column_count {
+        return None;
+    }
+    let value = scalar_to_bound(literal)?;
+    Some(BoundCheck { column, op, value })
+}
+
+fn bound_op(op: Operator) -> Option<BoundOp> {
+    match op {
+        Operator::Eq => Some(BoundOp::Eq),
+        Operator::Lt => Some(BoundOp::Lt),
+        Operator::LtEq => Some(BoundOp::LtEq),
+        Operator::Gt => Some(BoundOp::Gt),
+        Operator::GtEq => Some(BoundOp::GtEq),
+        _ => None,
+    }
+}
+
+fn flip_bound_op(op: BoundOp) -> BoundOp {
+    match op {
+        BoundOp::Eq => BoundOp::Eq,
+        BoundOp::Lt => BoundOp::Gt,
+        BoundOp::LtEq => BoundOp::GtEq,
+        BoundOp::Gt => BoundOp::Lt,
+        BoundOp::GtEq => BoundOp::LtEq,
+    }
+}
+
+fn scalar_to_bound(value: &ScalarValue) -> Option<BoundValue> {
+    match value {
+        ScalarValue::Int32(Some(v)) => Some(BoundValue::Int32(*v)),
+        ScalarValue::Int64(Some(v)) => Some(BoundValue::Int64(*v)),
+        ScalarValue::UInt64(Some(v)) => Some(BoundValue::UInt64(*v)),
+        ScalarValue::TimestampMicrosecond(Some(v), Some(zone)) if zone.as_ref() == "UTC" => {
+            Some(BoundValue::TimestampMicros(*v))
+        }
+        _ => None,
+    }
+}
+
+fn column_may_match(bounds: ColumnBounds, op: BoundOp, value: BoundValue) -> bool {
+    let (Some(min), Some(max)) = (bounds.min, bounds.max) else {
+        // All-NULL column cannot satisfy any SQL comparison (`=`, `<`, `<=`, `>`, `>=`).
+        return false;
+    };
+    match (min, max, value) {
+        (BoundValue::Int32(min), BoundValue::Int32(max), BoundValue::Int32(target)) => {
+            range_may_match(min, max, op, target)
+        }
+        (BoundValue::Int64(min), BoundValue::Int64(max), BoundValue::Int64(target)) => {
+            range_may_match(min, max, op, target)
+        }
+        (BoundValue::UInt64(min), BoundValue::UInt64(max), BoundValue::UInt64(target)) => {
+            range_may_match(min, max, op, target)
+        }
+        (
+            BoundValue::TimestampMicros(min),
+            BoundValue::TimestampMicros(max),
+            BoundValue::TimestampMicros(target),
+        ) => range_may_match(min, max, op, target),
+        _ => true,
+    }
+}
+
+fn range_may_match<T: Ord>(min: T, max: T, op: BoundOp, target: T) -> bool {
+    match op {
+        BoundOp::Eq => min <= target && target <= max,
+        BoundOp::Lt => min < target,
+        BoundOp::LtEq => min <= target,
+        BoundOp::Gt => max > target,
+        BoundOp::GtEq => max >= target,
+    }
+}

@@ -395,6 +395,7 @@ fn multi_key_put_reservation_bounds_snapshot_roots_without_secondary_maps() {
         cumulative_bytes: raw_bytes,
         retention: Arc::new(Retention::new(None)),
         ingested_at: Instant::now(),
+        tail_bounds: std::sync::OnceLock::new(),
     });
     let mut root = imbl::OrdMap::new();
     root.insert(1, record);

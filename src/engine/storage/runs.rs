@@ -1,11 +1,38 @@
 //! Immutable ingested records and interval ownership, independent of writers.
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use arrow_array::{
+    Array, Int32Array, Int64Array, RecordBatch, TimestampMicrosecondArray, UInt64Array,
+};
+use arrow_schema::{DataType, TimeUnit};
 use imbl::OrdMap;
 
 use crate::common::identity::LogIdentity;
 use crate::domain::error::EngineError;
-use crate::domain::record::DecidedRecord;
+use crate::domain::record::{DecidedRecord, RecordBody};
+
+/// Typed scalar bound value used for lazy Tail page pruning without depending on DataFusion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BoundValue {
+    Int32(i32),
+    Int64(i64),
+    UInt64(u64),
+    TimestampMicros(i64),
+}
+
+/// Conservative per-column bounds covering all rows of one immutable `RawRecord` payload.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ColumnBounds {
+    pub min: Option<BoundValue>,
+    pub max: Option<BoundValue>,
+}
+
+/// Cached per-column scalar bounds for one `RawRecord` payload.
+#[derive(Clone, Debug)]
+pub(crate) struct TailBounds {
+    pub columns: Vec<Option<ColumnBounds>>,
+}
+
 /// A complete raw logical record; row order is the mutation-vector order.
 #[derive(Debug)]
 pub struct RawRecord {
@@ -18,6 +45,7 @@ pub struct RawRecord {
     pub(crate) cumulative_bytes: u64,
     pub(crate) retention: Arc<crate::storage::Retention>,
     pub(crate) ingested_at: std::time::Instant,
+    pub(crate) tail_bounds: OnceLock<TailBounds>,
 }
 /// A fixed, fully ingested interval (after, through] in one history.
 /// This is an ingestion consumer interface, not a query ReadView at Q.
@@ -93,6 +121,85 @@ impl RawRecord {
     pub(crate) fn logical_bytes(&self) -> u64 {
         self.logical_bytes
     }
+
+    /// Lazily compute and cache conservative scalar column bounds for this payload.
+    pub(crate) fn tail_bounds(&self) -> Option<&TailBounds> {
+        let RecordBody::Data {
+            payload: Some(payload),
+            ..
+        } = &self.record.body
+        else {
+            return None;
+        };
+        Some(
+            self.tail_bounds
+                .get_or_init(|| compute_tail_bounds(payload)),
+        )
+    }
+}
+
+fn compute_tail_bounds(batch: &RecordBatch) -> TailBounds {
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| compute_column_bounds(column.as_ref()))
+        .collect();
+    TailBounds { columns }
+}
+
+fn compute_column_bounds(array: &dyn Array) -> Option<ColumnBounds> {
+    match array.data_type() {
+        DataType::Int32 => {
+            let values = array.as_any().downcast_ref::<Int32Array>()?;
+            let (min, max) = min_max_ord(values.iter().flatten());
+            Some(ColumnBounds {
+                min: min.map(BoundValue::Int32),
+                max: max.map(BoundValue::Int32),
+            })
+        }
+        DataType::Int64 => {
+            let values = array.as_any().downcast_ref::<Int64Array>()?;
+            let (min, max) = min_max_ord(values.iter().flatten());
+            Some(ColumnBounds {
+                min: min.map(BoundValue::Int64),
+                max: max.map(BoundValue::Int64),
+            })
+        }
+        DataType::UInt64 => {
+            let values = array.as_any().downcast_ref::<UInt64Array>()?;
+            let (min, max) = min_max_ord(values.iter().flatten());
+            Some(ColumnBounds {
+                min: min.map(BoundValue::UInt64),
+                max: max.map(BoundValue::UInt64),
+            })
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, Some(zone)) if zone.as_ref() == "UTC" => {
+            let values = array.as_any().downcast_ref::<TimestampMicrosecondArray>()?;
+            let (min, max) = min_max_ord(values.iter().flatten());
+            Some(ColumnBounds {
+                min: min.map(BoundValue::TimestampMicros),
+                max: max.map(BoundValue::TimestampMicros),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn min_max_ord<T: Ord + Copy>(mut iter: impl Iterator<Item = T>) -> (Option<T>, Option<T>) {
+    let Some(first) = iter.next() else {
+        return (None, None);
+    };
+    let mut min = first;
+    let mut max = first;
+    for value in iter {
+        if value < min {
+            min = value;
+        }
+        if value > max {
+            max = value;
+        }
+    }
+    (Some(min), Some(max))
 }
 
 pub(crate) fn interval(

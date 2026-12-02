@@ -13,14 +13,14 @@ use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 use super::cache::FileDeletions;
 use crate::common::config::WriteConfig;
 use crate::common::schema::TableDef;
-use crate::directory::DirectorySnapshot;
+use crate::directory::{DirectorySnapshot, Generation};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::format::page::FileKey;
 use crate::format::row_selection::{Domain, DomainKind, Membership, RowSelection, SelectionPage};
 use crate::format::{self, SelectionPayload};
 use crate::index::snapshot::{self, FileOverlay};
-use crate::index::{EncodedKey, IndexSnapshot, LivePage, MemPageId};
+use crate::index::{EncodedKey, IndexSnapshot, KeyCodec, LivePage, MemPageId};
 use crate::object_store::ObjectError;
 use crate::storage::analytics::{FileState, SELECTION_PAGE_ROWS, SelectionMode};
 use crate::storage::runs::RunPin;
@@ -46,7 +46,23 @@ struct Parts {
 enum Delta {
     None,
     Pinned(Increment),
-    Resolved { after: u64 },
+    Resolved { coverage: BaseCoverage },
+}
+
+/// How a resolved `(Q, I]` increment identifies superseded base rows.
+#[derive(Clone)]
+enum BaseCoverage {
+    Empty,
+    Exact(Arc<BTreeMap<FileKey, Arc<[u64]>>>),
+    Scan(Hidden),
+}
+
+/// Per-file base coverage attached to `FileVisibility`.
+#[derive(Clone)]
+pub(in crate::query) enum DeltaCoverage {
+    None,
+    Ordinals(Arc<[u64]>),
+    Scan(Hidden),
 }
 
 impl QuerySnapshot {
@@ -127,12 +143,21 @@ impl QuerySnapshot {
             let after = parts.view.queryable();
             let tail = parts.view.tail().extend(&increment.delta)?;
             let mut view = (*parts.view).clone();
-            view.roots = Arc::new(built.roots);
+            let roots = Arc::new(built.roots);
+            let coverage = resolve_base_coverage(
+                &view,
+                &roots,
+                after,
+                built.new_keys.as_deref().unwrap_or(&[]),
+                workspace,
+                &cancelled,
+            )?;
+            view.roots = roots;
             view.tail = tail;
             view.queryable = through;
             self.parts = Some(Parts {
                 view: Arc::new(view),
-                delta: Delta::Resolved { after },
+                delta: Delta::Resolved { coverage },
                 grant: parts.grant,
             });
             Ok(self)
@@ -201,6 +226,108 @@ fn resolution_budget(write: &WriteConfig, workspace: u64) -> WriteConfig {
         index_workspace_bytes: workspace,
         ..write.clone()
     }
+}
+
+/// Resolve base rows superseded by `(Q, I]` keys absent from `Q` using the
+/// local exact PK directory (no remote S3 reads). Falls back to per-file PK
+/// scans only when a test fixture lacks full exact directory coverage.
+fn resolve_base_coverage(
+    view: &ReadView,
+    roots: &Arc<IndexSnapshot>,
+    after: u64,
+    new_keys: &[EncodedKey],
+    workspace: u64,
+    cancelled: &(impl Fn() -> bool + Send),
+) -> Result<BaseCoverage, EngineError> {
+    let Some(directories) = view.directories() else {
+        return Ok(BaseCoverage::Empty);
+    };
+    let Some(files) = directories.files.as_ref() else {
+        return Ok(BaseCoverage::Empty);
+    };
+    if files.directory.is_empty() || new_keys.is_empty() {
+        return Ok(BaseCoverage::Empty);
+    }
+    let uncovered = files.has_uncovered_files().map_err(failure::corrupt)?;
+    let Some(exact) = directories.exact.as_ref().filter(|_| !uncovered) else {
+        return Ok(BaseCoverage::Scan(Hidden {
+            roots: roots.clone(),
+            after,
+        }));
+    };
+    if exact.identity() != &directories.identity
+        || exact.generation() != Generation(directories.generation)
+    {
+        return Err(failure::corrupt("exact PK version identity"));
+    }
+    let schema = view.schema();
+    let layout = directories.format.layout();
+    let codec = KeyCodec::new(schema.limits());
+    let mut by_file: BTreeMap<FileKey, Vec<u64>> = BTreeMap::new();
+    let mut retained_bytes = 0_u64;
+    const LOOKUP_CHUNK: usize = 1024;
+    let mut physical = Vec::with_capacity(new_keys.len().min(LOOKUP_CHUNK));
+    for chunk in new_keys.chunks(LOOKUP_CHUNK) {
+        if cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+        physical.clear();
+        let mut chunk_bytes = 0_u64;
+        for (index, key) in chunk.iter().enumerate() {
+            if index % 256 == 0 && cancelled() {
+                return Err(EngineError::Cancelled);
+            }
+            let encoded = codec
+                .physical_primary(schema, layout, key)
+                .map_err(failure::corrupt)?;
+            chunk_bytes = chunk_bytes
+                .checked_add(encoded.as_bytes().len() as u64 + size_of::<EncodedKey>() as u64)
+                .filter(|bytes| retained_bytes.saturating_add(*bytes) <= workspace)
+                .ok_or_else(memory_error)?;
+            physical.push(encoded);
+        }
+        let lookup_budget = workspace.saturating_sub(retained_bytes.saturating_add(chunk_bytes));
+        let found = exact.lookup_batch(&physical, lookup_budget)?;
+        if found.len() != physical.len() {
+            return Err(failure::corrupt("exact PK result count differs from keys"));
+        }
+        for location in found.into_iter().flatten() {
+            if location.stamp.revision > directories.checkpoint {
+                return Err(failure::corrupt("exact PK revision exceeds checkpoint"));
+            }
+            let state = files
+                .file(&location.file)
+                .map_err(failure::corrupt)?
+                .ok_or_else(|| failure::corrupt("exact PK file missing from manifest"))?;
+            if location.ordinal >= state.data().row_count() {
+                return Err(failure::corrupt("exact PK row domain"));
+            }
+            let entry = by_file.entry(location.file);
+            if matches!(entry, std::collections::btree_map::Entry::Vacant(_)) {
+                retained_bytes = retained_bytes
+                    .checked_add(size_of::<FileKey>() as u64 + 64)
+                    .filter(|bytes| *bytes <= workspace)
+                    .ok_or_else(memory_error)?;
+            }
+            retained_bytes = retained_bytes
+                .checked_add(size_of::<u64>() as u64)
+                .filter(|bytes| *bytes <= workspace)
+                .ok_or_else(memory_error)?;
+            entry.or_default().push(location.ordinal);
+        }
+    }
+    if by_file.is_empty() {
+        return Ok(BaseCoverage::Empty);
+    }
+    let finalized: BTreeMap<FileKey, Arc<[u64]>> = by_file
+        .into_iter()
+        .map(|(file, mut ordinals)| {
+            ordinals.sort_unstable();
+            ordinals.dedup();
+            (file, Arc::from(ordinals))
+        })
+        .collect();
+    Ok(BaseCoverage::Exact(Arc::new(finalized)))
 }
 
 /// The increment covers a base PK when its latest version is newer than Q.
@@ -282,23 +409,22 @@ impl VisibleRows<'_> {
 
     /// The visibility of one base file of this snapshot's manifest.
     pub(crate) fn file(&self, file: FileState) -> FileVisibility {
-        let overlay = self
-            .parts
-            .view
-            .roots
-            .base_overlay()
-            .get(&FileKey::from_file(file.data()))
-            .cloned();
-        let hidden = match self.parts.delta {
-            Delta::Resolved { after } => Some(Hidden {
-                roots: self.parts.view.roots.clone(),
-                after,
-            }),
-            Delta::None | Delta::Pinned(_) => None,
+        let key = FileKey::from_file(file.data());
+        let overlay = self.parts.view.roots.base_overlay().get(&key).cloned();
+        let delta = match &self.parts.delta {
+            Delta::Resolved { coverage } => match coverage {
+                BaseCoverage::Empty => DeltaCoverage::None,
+                BaseCoverage::Exact(by_file) => match by_file.get(&key) {
+                    Some(ordinals) => DeltaCoverage::Ordinals(ordinals.clone()),
+                    None => DeltaCoverage::None,
+                },
+                BaseCoverage::Scan(hidden) => DeltaCoverage::Scan(hidden.clone()),
+            },
+            Delta::None | Delta::Pinned(_) => DeltaCoverage::None,
         };
         FileVisibility {
             schema: self.parts.view.schema.clone(),
-            hidden,
+            delta,
             directories: self.parts.view.directories.clone(),
             file,
             overlay,
@@ -309,7 +435,7 @@ impl VisibleRows<'_> {
     /// persistent deletion selection and overlay without a PK pre-read.
     pub(crate) fn file_for_key(&self, file: FileState) -> FileVisibility {
         let mut visibility = self.file(file);
-        visibility.hidden = None;
+        visibility.delta = DeltaCoverage::None;
         visibility
     }
 
@@ -342,7 +468,7 @@ pub(crate) enum Visible {
 #[derive(Clone)]
 pub(crate) struct FileVisibility {
     pub(super) schema: Arc<TableDef>,
-    pub(super) hidden: Option<Hidden>,
+    pub(super) delta: DeltaCoverage,
     pub(super) directories: Option<Arc<DirectorySnapshot>>,
     file: FileState,
     overlay: Option<FileOverlay>,

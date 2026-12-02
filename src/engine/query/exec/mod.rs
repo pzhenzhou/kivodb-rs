@@ -13,6 +13,7 @@ pub(in crate::query) mod table;
 pub(in crate::query) mod tail;
 #[cfg(not(test))]
 mod tail;
+pub(in crate::query) mod tail_filter;
 #[cfg(test)]
 pub(crate) mod tail_tests;
 

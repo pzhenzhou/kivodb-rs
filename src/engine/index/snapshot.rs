@@ -383,6 +383,10 @@ pub(crate) struct Built {
     pub overrun: bool,
     pub shrinks: Vec<(Arc<crate::resources::Lease>, u64)>,
     pub overlay_bytes: u64,
+    /// Keys absent from `previous.primary()` inserted during this build.
+    /// `None` means the snapshot was rebased and all keys in `roots.primary()`
+    /// must be resolved against the base directory.
+    pub new_keys: Option<Vec<EncodedKey>>,
 }
 impl Built {
     pub(crate) fn from_rebased(roots: IndexSnapshot, through: u64) -> Self {
@@ -398,6 +402,7 @@ impl Built {
             overrun: false,
             shrinks: Vec::new(),
             overlay_bytes: 0,
+            new_keys: None,
         }
     }
 }
@@ -444,6 +449,7 @@ fn build_mode(
     let mut bytes: u64 = 0;
     let mut reserved_workspace = 0_u64;
     let mut shrinks = Vec::new();
+    let mut new_keys = Vec::new();
     for raw in pin.records() {
         builder.revision_live_bytes = 0;
         let mut rev_rows = 0_u64;
@@ -568,6 +574,9 @@ fn build_mode(
                         builder.memberships(&old, false)?;
                         builder.roots.estimated_bytes =
                             builder.roots.estimated_bytes.saturating_sub(old.cost);
+                    } else {
+                        builder.charge(size_of::<EncodedKey>() as u64)?;
+                        new_keys.push(primary.clone());
                     }
                     builder.roots.estimated_bytes =
                         builder.roots.estimated_bytes.saturating_add(cost);
@@ -624,6 +633,7 @@ fn build_mode(
         overrun: bytes > config.index_max_input_bytes || cpu > config.index_cpu_budget,
         shrinks,
         overlay_bytes: 0,
+        new_keys: Some(new_keys),
     })
 }
 fn corrupt(reason: &str) -> EngineError {

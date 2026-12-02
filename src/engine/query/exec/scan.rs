@@ -24,6 +24,7 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 
 use super::executor::QueryExecutor;
 use super::tail;
+use super::tail_filter::TailFilter;
 use crate::domain::error::EngineError;
 use crate::query::access::FileProjection;
 use crate::query::error::{self, to_datafusion};
@@ -119,18 +120,21 @@ pub(in crate::query) struct ScanExec {
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
     pushdown: Arc<Pushdown>,
+    tail_filter: Arc<TailFilter>,
     limit: Option<usize>,
     rows: Option<VisibleCount>,
 }
 
 impl ScanExec {
     /// `schema` is the projected table schema.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::query) fn new(
         context: Arc<ScanContext>,
         tasks: Vec<ScanTask>,
         projection: FileProjection,
         schema: SchemaRef,
         pushdown: Pushdown,
+        tail_filter: Arc<TailFilter>,
         limit: Option<usize>,
         rows: Option<VisibleCount>,
     ) -> Self {
@@ -148,12 +152,14 @@ impl ScanExec {
             schema,
             properties: Arc::new(properties),
             pushdown: Arc::new(pushdown),
+            tail_filter,
             limit,
             rows,
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     context: Arc<ScanContext>,
     projection: FileProjection,
@@ -161,6 +167,7 @@ async fn run(
     task: ScanTask,
     task_context: Arc<TaskContext>,
     pushdown: Arc<Pushdown>,
+    tail_filter: Arc<TailFilter>,
     fetch: Option<usize>,
 ) -> Result<SendableRecordBatchStream, EngineError> {
     #[cfg(test)]
@@ -190,6 +197,7 @@ async fn run(
             pages,
             projection,
             output,
+            tail_filter,
             task_context.session_config().batch_size(),
         )),
     }
@@ -253,6 +261,7 @@ impl ExecutionPlan for ScanExec {
             schema: self.schema.clone(),
             properties: self.properties.clone(),
             pushdown: self.pushdown.clone(),
+            tail_filter: self.tail_filter.clone(),
             limit: self.limit,
             rows: self.rows,
         }))
@@ -287,6 +296,7 @@ impl ExecutionPlan for ScanExec {
         let projection = self.projection.clone();
         let output = self.schema.clone();
         let pushdown = self.pushdown.clone();
+        let tail_filter = self.tail_filter.clone();
         let limit = self.limit;
         let fetch_queue = queue.clone();
         let completed = queue.clone();
@@ -307,6 +317,7 @@ impl ExecutionPlan for ScanExec {
                 task,
                 task_context.clone(),
                 pushdown.clone(),
+                tail_filter.clone(),
                 fetch_queue.remaining(limit),
             )
         })

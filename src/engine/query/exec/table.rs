@@ -14,6 +14,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use super::pk::PkLookupExec;
 use super::scan::{ScanContext, ScanExec, ScanTask};
 use super::tail;
+use super::tail_filter::TailFilter;
 use crate::query::access::{BloomReader, Candidates, FileProjection, PkKeys};
 use crate::query::dynamic::extract::{self as dynamic_extract, DynamicPlan};
 #[cfg(test)]
@@ -162,6 +163,12 @@ impl KivoTable {
         // Residual predicates must run before a row can count toward LIMIT.
         let limit = limit.filter(|_| filters.is_empty());
         let pushdown = Pushdown::new(predicate.as_ref(), table, &effective, dynamic_plan.cloned());
+        let tail_filter = Arc::new(TailFilter::new(
+            predicate.as_ref(),
+            &effective,
+            self.schema.fields().len(),
+            dynamic_plan.map(Arc::as_ref),
+        ));
         let blooms = BloomReader {
             cache: context.base.cache.clone(),
             reads: context.base.reads.clone(),
@@ -200,7 +207,8 @@ impl KivoTable {
                     })
             })
             .collect();
-        let tail = tail::groups(rows.tail());
+        let tail_pages = tail::prune_pages(&context.snapshot, rows.tail(), &tail_filter);
+        let tail = tail::groups(tail_pages);
         if let Some(limit) = limit {
             let tail_rows: u64 = tail
                 .iter()
@@ -222,6 +230,7 @@ impl KivoTable {
             file_projection,
             projected,
             pushdown,
+            tail_filter,
             limit,
             count,
         )))

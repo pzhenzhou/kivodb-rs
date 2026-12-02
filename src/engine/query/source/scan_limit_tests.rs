@@ -165,6 +165,7 @@ async fn t7_pushdown_reads_fewer_payload_segments() {
             FileProjection::from_indices(Some(&(0..context.schema.fields().len()).collect()), None),
             context.schema.clone(),
             pushdown,
+            Arc::new(crate::query::exec::tail_filter::TailFilter::default()),
             None,
             None,
         ));

@@ -35,6 +35,10 @@ pub(crate) use self::cache::tests as cache_tests;
 pub(crate) use self::dynamic::probe as path_probe;
 pub use self::exec::QueryCursor;
 pub(crate) use self::exec::RESULT_QUEUE;
+#[cfg(test)]
+pub(crate) use self::exec::tail::{
+    reset_test_counters as reset_tail_counters, test_counters as tail_counters,
+};
 use self::exec::{Message, QueryExecutor, ScanContext, cursor, session, table};
 #[cfg(test)]
 pub(crate) use self::exec::{pk_tests, tail_tests};
@@ -48,6 +52,8 @@ pub(crate) use self::sample::QueryMetrics;
 pub use self::sample::{CacheSample, QueryErrorCounts, ReadSample};
 pub(crate) use self::snapshot::{Increment, QuerySnapshot};
 use self::source::BaseScan;
+#[cfg(test)]
+pub(crate) use self::source::{covered_calls, reset_covered_calls};
 pub use crate::api::{QueryRequest, Visibility};
 use crate::common::config::KivoConfig;
 use crate::common::schema::TableDef;
