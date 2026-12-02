@@ -65,7 +65,7 @@ These principles explain the binding wording in [.agents/engineering-contracts.m
 - Remove the demonstrated cause, not a symptom.
 - If no executable check exists for the outcome, build one first. If a required environment is not available, report the check as not run.
 - Read the relevant code and design before you change behavior. Batch independent reads and checks; serialize edits and dependent operations.
-- For a complex task, record progress, completed checks, and remaining work in `tmp/<task-name>-progress.md`. `tmp/` is gitignored and is not durable design. Do not update a design document only because the implementation or its checks succeeded.
+- For a complex task, create a task directory `tmp/<task-name>/` and store all task records (such as `progress.md`, `session-summary.md`, logs, and scratch files) inside it instead of placing loose files directly under `tmp/`. `tmp/` is gitignored and is not durable design. Do not update a design document only because the implementation or its checks succeeded.
 - If the target is not reached, report the measured bottleneck, the attempts and their results, and the next experiment.
 - After each task, remove its build outputs, test data, temporary fixtures, and other disposable files. Keep test code, progress reports, logs, deliverables, and pre-existing files. Record the cleanup in the progress report.
 
