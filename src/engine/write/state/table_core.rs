@@ -210,6 +210,8 @@ pub(in crate::write) struct CheckpointTimings {
     pub(in crate::write) exact_install_us: AtomicU64,
     pub(in crate::write) exact_shards_rewritten: AtomicU64,
     pub(in crate::write) exact_shard_max_upload_us: AtomicU64,
+    pub(in crate::write) exact_shard_max_bytes: AtomicU64,
+    pub(in crate::write) exact_shard_total_bytes: AtomicU64,
 }
 
 impl CheckpointTimings {
@@ -227,6 +229,8 @@ impl CheckpointTimings {
         sample.exact_shards_rewritten = self.exact_shards_rewritten.load(Ordering::Relaxed);
         sample.exact_shard_max_upload =
             Duration::from_micros(self.exact_shard_max_upload_us.load(Ordering::Relaxed));
+        sample.exact_shard_max_bytes = self.exact_shard_max_bytes.load(Ordering::Relaxed);
+        sample.exact_shard_total_bytes = self.exact_shard_total_bytes.load(Ordering::Relaxed);
     }
 }
 

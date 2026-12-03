@@ -541,3 +541,243 @@ async fn shredding_claim_matches_encoder_requirement() {
     }
     writer.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t2_shared_ledger_upload_admission_waits_for_metadata_and_bytes() {
+    use std::time::Duration;
+
+    use tokio::sync::Semaphore;
+
+    use crate::object_store::ObjectVersion;
+
+    struct HoldStore {
+        entered: Semaphore,
+        release: Semaphore,
+    }
+
+    impl MetadataObjects for HoldStore {
+        async fn read(&self, _: ReadTarget, _: usize) -> Result<Object, ObjectError> {
+            Err(ObjectError::Unsupported("hold".into()))
+        }
+
+        async fn put(
+            &self,
+            _: ObjectKey,
+            _: ObjectBytes,
+            _: WriteCondition,
+        ) -> Result<ObjectIdentity, ObjectError> {
+            Err(ObjectError::Unsupported("hold".into()))
+        }
+
+        async fn close(&self) {}
+    }
+
+    impl DataObjects for HoldStore {
+        async fn put_data(
+            &self,
+            key: ObjectKey,
+            bytes: VerifiedBytes,
+        ) -> Result<ObjectIdentity, ObjectError> {
+            self.entered.add_permits(1);
+            let permit = self.release.acquire().await.unwrap();
+            permit.forget();
+            Ok(ObjectIdentity {
+                key,
+                version: ObjectVersion("v1".into()),
+                length: bytes.bytes().len() as u64,
+                sha256: bytes.sha256(),
+            })
+        }
+
+        async fn verify_data(
+            &self,
+            _: ObjectKey,
+            _: u64,
+            _: [u8; 32],
+        ) -> Result<ObjectIdentity, ObjectError> {
+            Err(ObjectError::NotFound)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(Ledger::default());
+    let store = Arc::new(HoldStore {
+        entered: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    let mk_writer = |sub: &str| {
+        FileWriter::new(
+            store.clone(),
+            ledger.clone(),
+            FileWriteConfig::default(),
+            dir.path().join(sub),
+            LogIdentity {
+                table_id: "t".into(),
+                history_epoch: "h".into(),
+            },
+        )
+        .unwrap()
+    };
+    let compaction_writer = mk_writer("compaction");
+    let checkpoint_writer = mk_writer("checkpoint");
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    // Hold 4 uploads on compaction_writer (saturating default 4 MiB upload metadata).
+    let mut held_tickets = Vec::new();
+    for i in 0..4 {
+        let EncodedArtifact { file, .. } = compaction_writer
+            .encode_artifact(1024, 4096, move || {
+                Ok(ArtifactBytes {
+                    bytes: vec![i as u8; 128],
+                    metadata: (),
+                })
+            })
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        let ticket = compaction_writer
+            .upload_object_owned(
+                file,
+                ObjectKey::new(format!("rust-analytics-1/compaction-{i}")).unwrap(),
+                ObjectKind::PkShard,
+                Some(deadline),
+                None,
+            )
+            .unwrap();
+        held_tickets.push(ticket);
+    }
+    tokio::time::timeout(Duration::from_secs(5), store.entered.acquire_many(4))
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+
+    // A 5th upload with a deadline on checkpoint_writer must queue and succeed
+    // once an earlier lease drops, rather than failing immediately with ReservationRejected.
+    let EncodedArtifact { file: fifth, .. } = checkpoint_writer
+        .encode_artifact(1024, 4096, || {
+            Ok(ArtifactBytes {
+                bytes: vec![9; 128],
+                metadata: (),
+            })
+        })
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let fifth_ticket = checkpoint_writer
+        .upload_object_owned(
+            fifth.clone(),
+            ObjectKey::new("rust-analytics-1/checkpoint-fifth").unwrap(),
+            ObjectKind::PkShard,
+            Some(deadline),
+            None,
+        )
+        .expect("deadline-bearing upload must queue instead of failing immediately");
+
+    // A non-waiting (deadline = None) upload must still fail immediately while saturated.
+    assert!(matches!(
+        checkpoint_writer.upload_object(
+            fifth.clone(),
+            ObjectKey::new("rust-analytics-1/checkpoint-nowait").unwrap(),
+            ObjectKind::PkShard,
+        ),
+        Err(EngineError::ReservationRejected(_))
+    ));
+
+    // A short-deadline upload must fail with MaintenanceDeadline (Transient), not ReservationRejected.
+    let expired_ticket = checkpoint_writer
+        .upload_object_owned(
+            fifth,
+            ObjectKey::new("rust-analytics-1/checkpoint-expire").unwrap(),
+            ObjectKind::PkShard,
+            Some(Instant::now() + Duration::from_millis(20)),
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        expired_ticket.wait().await,
+        Err(EngineError::MaintenanceDeadline { .. })
+    ));
+
+    store.release.add_permits(5);
+    for ticket in held_tickets {
+        ticket.wait().await.unwrap();
+    }
+    fifth_ticket.wait().await.unwrap();
+    compaction_writer.close().await.unwrap();
+    checkpoint_writer.close().await.unwrap();
+    assert_eq!(ledger.used("file upload"), 0);
+    assert_eq!(ledger.used("file upload metadata"), 0);
+    assert_eq!(ledger.used("file temporary"), 0);
+}
+
+#[test]
+fn t3_encode_artifact_offloads_closure_off_async_worker_and_detects_tamper() {
+    use std::sync::{Barrier, mpsc};
+    use std::time::Duration;
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let ledger = Arc::new(Ledger::default());
+            let writer = writer(
+                dir.path().join("files"),
+                FileWriteConfig::default(),
+                ledger.clone(),
+            );
+            let barrier = Arc::new(Barrier::new(2));
+            let worker_barrier = barrier.clone();
+            let ticket = writer
+                .encode_artifact(1024, 4096, move || {
+                    // If this closure ran on the single-threaded Tokio worker, this wait
+                    // would deadlock because the sibling async task could never be polled.
+                    worker_barrier.wait();
+                    Ok(ArtifactBytes {
+                        bytes: vec![42_u8; 256],
+                        metadata: (),
+                    })
+                })
+                .unwrap();
+            let unblocker = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                barrier.wait();
+            });
+            let EncodedArtifact { file, .. } = ticket.wait().await.unwrap();
+            unblocker.await.unwrap();
+
+            // Tampering with the encoded temp file must still be rejected on reread SHA-256.
+            let mut source = OpenOptions::new().write(true).open(file.path()).unwrap();
+            source.write_all(b"tampered").unwrap();
+            drop(source);
+            assert!(matches!(
+                writer
+                    .upload_object(
+                        file.clone(),
+                        ObjectKey::new("rust-analytics-1/tampered").unwrap(),
+                        ObjectKind::PkShard,
+                    )
+                    .unwrap()
+                    .wait()
+                    .await,
+                Err(EngineError::Corruption { .. })
+            ));
+            drop(file);
+            writer.close().await.unwrap();
+            assert_eq!(ledger.used("file encoding jobs"), 0);
+            assert_eq!(ledger.used("file temporary"), 0);
+            assert_eq!(ledger.used("file upload"), 0);
+        });
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("encode_artifact closure blocked the single-threaded Tokio async worker");
+    handle.join().unwrap();
+}

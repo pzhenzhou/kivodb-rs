@@ -130,24 +130,24 @@ impl<S: DataObjects> FileWriter<S> {
             let joined = async move {
                 let mut lease = admission.acquire().await?;
                 let temporary = Arc::new(lease.take("file temporary"));
-                let ArtifactBytes { bytes, metadata } = encode()?;
-                if bytes.is_empty() || bytes.len() as u64 > bound {
-                    return Err(EngineError::Corruption {
-                        reason: "binary artifact bound violated".into(),
-                    });
-                }
-                if bytes.len() as u64 > ANALYTICS_DATA_MAX_BYTES {
-                    return Err(format_error(FormatError::ResourceExhausted(
-                        "encoded artifact length",
-                    )));
-                }
-                let digest = FileDigest {
-                    length: bytes.len() as u64,
-                    whole: object_store::digest(&bytes),
-                };
                 task::spawn_blocking(move || {
                     let _active = held;
                     let _scratch = lease;
+                    let ArtifactBytes { bytes, metadata } = encode()?;
+                    if bytes.is_empty() || bytes.len() as u64 > bound {
+                        return Err(EngineError::Corruption {
+                            reason: "binary artifact bound violated".into(),
+                        });
+                    }
+                    if bytes.len() as u64 > ANALYTICS_DATA_MAX_BYTES {
+                        return Err(format_error(FormatError::ResourceExhausted(
+                            "encoded artifact length",
+                        )));
+                    }
+                    let digest = FileDigest {
+                        length: bytes.len() as u64,
+                        whole: object_store::digest(&bytes),
+                    };
                     fs::create_dir_all(&owner.directory).map_err(local)?;
                     let path = owner
                         .directory

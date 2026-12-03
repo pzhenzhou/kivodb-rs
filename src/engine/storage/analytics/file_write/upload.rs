@@ -13,11 +13,11 @@ use super::{
     DataObjects, EncodedFile, FileTicket, FileWriter, UploadOwner, UploadedArtifact, UploadedFile,
     VerifiedUpload, invalid, join_error, local, object_ref,
 };
-use crate::common::config::{ANALYTICS_DATA_MAX_BYTES, COMPACTION_UPLOADS};
+use crate::common::config::ANALYTICS_DATA_MAX_BYTES;
 use crate::domain::error::EngineError;
 use crate::object_store::{ObjectBytes, ObjectError, ObjectKey, VerifiedBytes};
 use crate::protection::Output;
-use crate::resources::Claim;
+use crate::resources::{Claim, upload as upload_admission};
 use crate::storage::analytics::{ObjectKind, ObjectRef, references};
 
 impl<S: DataObjects> FileWriter<S> {
@@ -139,13 +139,19 @@ impl<S: DataObjects> FileWriter<S> {
             return Err(invalid("analytics object prefix"));
         }
         let active = self.registry.enter()?;
-        let lease = self.reserve(
+        let admission = upload_admission::admit(
+            &self.ledger,
+            deadline,
             vec![
-                Claim::global("file upload", file.length(), self.config.upload_bytes),
                 Claim::global(
-                    "file upload metadata",
+                    upload_admission::BYTES,
+                    file.length(),
+                    self.config.upload_bytes,
+                ),
+                Claim::global(
+                    upload_admission::METADATA,
                     1 << 20,
-                    (COMPACTION_UPLOADS as u64) << 20,
+                    self.ledger.upload_metadata_bytes(),
                 ),
             ],
             "data upload",
@@ -153,6 +159,23 @@ impl<S: DataObjects> FileWriter<S> {
         let owner = self.clone();
         let (reply, result) = oneshot::channel();
         tokio::spawn(async move {
+            let wait_started = std::time::Instant::now();
+            let lease = match admission.acquire().await {
+                Ok(lease) => {
+                    let wait_us =
+                        u64::try_from(wait_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    if wait_us > 0 {
+                        let mut stats = owner.stats.lock().unwrap_or_else(|e| e.into_inner());
+                        stats.admission_wait_us = stats.admission_wait_us.saturating_add(wait_us);
+                    }
+                    lease
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                    drop(active);
+                    return;
+                }
+            };
             let recording = protection.clone();
             let held = active.clone();
             let source = file.clone();
@@ -235,7 +258,9 @@ impl<S: DataObjects> FileWriter<S> {
                                 && let (Some(warmer), Some(warm_bytes)) =
                                     (&owner.cache_warmer, warm_bytes)
                             {
-                                warmer.warm(artifact.object.clone(), kind, warm_bytes).await;
+                                warmer
+                                    .warm(artifact.object.clone(), kind, warm_bytes, deadline)
+                                    .await;
                             }
                             recorded.map(|()| artifact)
                         }

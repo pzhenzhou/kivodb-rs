@@ -219,6 +219,7 @@ pub struct CheckpointSample {
     pub shred_workspace_skips: u64,
     pub build_queue: Duration,
     pub upload_cpu_queue: Duration,
+    pub upload_admission_wait: Duration,
     pub prepare_install_cpu_queue: Duration,
     pub sort_winners: Duration,
     pub data_encode: Duration,
@@ -230,6 +231,8 @@ pub struct CheckpointSample {
     pub exact_install: Duration,
     pub exact_shards_rewritten: u64,
     pub exact_shard_max_upload: Duration,
+    pub exact_shard_max_bytes: u64,
+    pub exact_shard_total_bytes: u64,
     pub publication_id: Option<String>,
     pub publication_age: Option<Duration>,
     pub attempts: u64,
@@ -286,6 +289,7 @@ struct Stats {
     shred_workspace_skips: u64,
     build_queue: Duration,
     upload_cpu_queue: Duration,
+    upload_admission_wait: Duration,
     prepare_install_cpu_queue: Duration,
     orphan_rounds: u64,
     possible_orphan_bytes: u64,
@@ -731,6 +735,7 @@ impl CheckpointState {
             phase: self.phase(),
             build_queue: self.stats.build_queue,
             upload_cpu_queue: self.stats.upload_cpu_queue,
+            upload_admission_wait: self.stats.upload_admission_wait,
             prepare_install_cpu_queue: self.stats.prepare_install_cpu_queue,
             sort_winners: Duration::ZERO,
             data_encode: Duration::ZERO,
@@ -742,6 +747,8 @@ impl CheckpointState {
             exact_install: Duration::ZERO,
             exact_shards_rewritten: 0,
             exact_shard_max_upload: Duration::ZERO,
+            exact_shard_max_bytes: 0,
+            exact_shard_total_bytes: 0,
             publication_id: self
                 .round
                 .bundle()
@@ -1183,6 +1190,7 @@ impl CheckpointState {
     ) {
         self.stats.local_read_bytes += stats.read_bytes;
         self.stats.upload_attempt_bytes += stats.attempt_bytes;
+        self.stats.upload_admission_wait += Duration::from_micros(stats.admission_wait_us);
         self.stats.data_files += stats.data_files;
         self.stats.shredded_data_files += stats.shredded_data_files;
         self.stats.shred_workspace_skips += stats.shred_workspace_skips;

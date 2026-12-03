@@ -285,6 +285,7 @@ pub(crate) struct UploadStats {
     pub bytes: u64,
     pub read_bytes: u64,
     pub attempt_bytes: u64,
+    pub admission_wait_us: u64,
     pub data_files: u64,
     pub shredded_data_files: u64,
     pub shred_workspace_skips: u64,
@@ -298,6 +299,7 @@ pub(crate) trait ObjectCacheWarm: Send + Sync {
         object: Arc<ObjectRef>,
         kind: ObjectKind,
         bytes: crate::object_store::ObjectBytes,
+        deadline: Option<tokio::time::Instant>,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 

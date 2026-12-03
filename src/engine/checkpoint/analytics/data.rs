@@ -259,8 +259,8 @@ impl Materializer {
                 .iter()
                 .enumerate()
                 .all(|(offset, &(_, row_idx))| row_idx == start + offset);
-            if contiguous {
-                return Ok(source.slice(start, indices.len()));
+            if start == 0 && indices.len() == source.num_rows() && contiguous {
+                return Ok(source.clone());
             }
             let take_ids = UInt64Array::from_iter_values(
                 indices.into_iter().map(|(_, row_idx)| row_idx as u64),
@@ -491,4 +491,141 @@ pub(crate) async fn encode_block<
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::OnceLock;
+
+    use arrow_array::BinaryArray;
+
+    use super::*;
+    use crate::common::config::CheckpointConfig;
+    use crate::domain::record::{
+        DecidedRecord, Mutation, MutationKind, OperationResult, OperationStatus, RecordBody,
+    };
+    use crate::storage::runs::{RawRecord, RunPin};
+    use crate::visibility::ReadView;
+
+    #[tokio::test]
+    async fn t4_materializer_single_row_fallback_does_not_overcharge_parent_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec: crate::catalog::TableSpec = serde_json::from_value(serde_json::json!({
+            "name": "mat_single_row",
+            "columns": {"id": {"type": "int64"}, "blob": {"type": "binary"}},
+            "keys": {"pk": ["id"]},
+            "primary_key": "pk"
+        }))
+        .unwrap();
+        let identity = crate::api::LogIdentity {
+            table_id: "t".into(),
+            history_epoch: "h".into(),
+        };
+        let definition = Arc::new(spec.compile(identity.clone(), &Default::default()).unwrap());
+        // 64 rows * 4 KiB = ~256 KiB total parent batch, ~4 KiB per single compact row.
+        let ids: Vec<i64> = (0..64).collect();
+        let blobs: Vec<Vec<u8>> = (0..64).map(|i| vec![i as u8; 4096]).collect();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("blob", DataType::Binary, false),
+        ]));
+        let payload = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(arrow_array::Int64Array::from(ids)),
+                Arc::new(BinaryArray::from_iter_values(
+                    blobs.iter().map(Vec::as_slice),
+                )),
+            ],
+        )
+        .unwrap();
+        let parent_bytes = payload.get_array_memory_size() as u64;
+        assert!(parent_bytes > 200_000);
+        let mutations: Vec<Mutation> = (0..64_u64)
+            .map(|row| Mutation {
+                primary_key: vec![1, 3, 0, 0, 0, 0, 0, 0, 0, row as u8],
+                kind: MutationKind::Put,
+                payload_row: Some(row),
+            })
+            .collect();
+        let raw = Arc::new(RawRecord {
+            record: DecidedRecord {
+                revision: 1,
+                schema_version: 1,
+                body: RecordBody::Data {
+                    operation_id: "op-1".into(),
+                    request_digest: [0; 32],
+                    effect_digest: None,
+                    result: OperationResult {
+                        status: OperationStatus::Succeeded,
+                        revision: 1,
+                        observed_checkpoint: 0,
+                        affected_rows: 64,
+                    },
+                    mutations,
+                    payload: Some(payload),
+                },
+            },
+            q_workspace: 0,
+            q_lease: None,
+            run: crate::common::identity::RunId::fresh(),
+            logical_bytes: parent_bytes,
+            cumulative_bytes: parent_bytes,
+            retention: Arc::new(crate::storage::Retention::new(None)),
+            ingested_at: std::time::Instant::now(),
+            tail_bounds: OnceLock::new(),
+        });
+        let tail = RunPin::from_records(identity, 0, vec![raw]);
+        let view = Arc::new(ReadView {
+            reader: None,
+            schema: definition,
+            history_format: None,
+            base: None,
+            protection: None,
+            directories: None,
+            epoch: 0,
+            queryable: 1,
+            roots: Arc::new(crate::index::IndexSnapshot::default()),
+            tail,
+        });
+
+        let rows: Vec<super::super::sort::Row> = (0..4_u64)
+            .map(|i| super::super::sort::Row {
+                cluster: vec![i as u8],
+                primary: vec![i as u8],
+                revision: 1,
+                mutation: i,
+                payload_row: i,
+            })
+            .collect();
+        let permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .unwrap();
+        let mut build_dir =
+            super::super::super::build::Directory::reserved(dir.path().join("runs"), permit);
+        std::fs::create_dir(&build_dir.path).unwrap();
+        let mut iter = rows.into_iter();
+        let run =
+            super::super::sort::emit(&mut build_dir, &CheckpointConfig::default(), 4096, || {
+                Ok(iter.next())
+            })
+            .unwrap();
+
+        let mut materializer = Materializer {
+            reader: run.open_async(4096).await.unwrap(),
+            view,
+            pending: VecDeque::new(),
+        };
+        // Budget fits compact single-row batches (~4 KiB) easily, but is far smaller than
+        // the ~256 KiB parent batch. A zero-copy slice(start, 1) overcharges parent_bytes.
+        let max_bytes = 32_768_u64;
+        let mut total = 0usize;
+        while let Some((got_rows, batch)) = materializer.next(max_bytes, 64).await.unwrap() {
+            assert_eq!(got_rows.len(), batch.num_rows());
+            assert!((batch.get_array_memory_size() as u64) <= max_bytes);
+            total += batch.num_rows();
+        }
+        assert_eq!(total, 4);
+        build_dir.cleanup().unwrap();
+    }
 }

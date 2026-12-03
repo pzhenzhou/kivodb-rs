@@ -210,10 +210,28 @@ impl WriteService {
             config.wal.max_open_logs,
             config.write.wait_bytes_limit,
         );
-        let resources = Arc::new(Ledger::with_write_credit(
-            config.checkpoint.workers + config.compaction.workers,
-            credit_config,
-        ));
+        let upload_slots = config
+            .checkpoint
+            .workers
+            .saturating_mul(config.checkpoint.upload_concurrency)
+            .saturating_add(
+                config
+                    .compaction
+                    .workers
+                    .saturating_mul(crate::common::config::COMPACTION_UPLOADS),
+            )
+            .max(crate::common::config::COMPACTION_UPLOADS);
+        let upload_metadata_bytes = (upload_slots as u64) << 20;
+        let upload_wait_limit = upload_slots
+            .saturating_add(crate::common::config::COMPACTION_UPLOADS)
+            .max(16);
+        let resources = Arc::new(
+            Ledger::with_write_credit(
+                config.checkpoint.workers + config.compaction.workers,
+                credit_config,
+            )
+            .with_upload_limits(upload_metadata_bytes, upload_wait_limit),
+        );
         let q_workspace = config
             .write
             .index_workspace_bytes

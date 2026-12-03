@@ -255,12 +255,13 @@ impl ReadCache {
     /// storage. Every cached entry copies into an independent aligned buffer so
     /// Foyer never retains the multi-MB upload buffer or its resource lease.
     pub(super) async fn warm_uploaded(
-        &self,
+        self: &Arc<Self>,
         object: Arc<ObjectRef>,
         kind: crate::storage::analytics::ObjectKind,
         bytes: crate::object_store::ObjectBytes,
+        deadline: Option<Instant>,
     ) {
-        if !self.store.is_warmable() {
+        if !self.store.is_warmable() || deadline.is_some_and(|end| Instant::now() >= end) {
             return;
         }
         match kind {
@@ -273,16 +274,17 @@ impl ReadCache {
                 );
             }
             crate::storage::analytics::ObjectKind::Data => {
-                self.warm_data_object(object, bytes).await;
+                self.warm_data_object(object, bytes, deadline).await;
             }
             _ => {}
         }
     }
 
     async fn warm_data_object(
-        &self,
+        self: &Arc<Self>,
         object: Arc<ObjectRef>,
         bytes: crate::object_store::ObjectBytes,
+        deadline: Option<Instant>,
     ) {
         use vortex::file::OpenOptionsSessionExt;
         use vortex::io::runtime::tokio::TokioRuntime;
@@ -320,37 +322,59 @@ impl ReadCache {
         let footer = opened.footer().clone();
         drop(opened);
         let segments = footer.segment_map().clone();
-        let copied = tokio::task::spawn_blocking(move || {
+        let cache = self.clone();
+        let _ = tokio::task::spawn_blocking(move || {
             let raw = bytes.as_slice();
-            let mut entries = Vec::with_capacity(segments.len());
             for (index, spec) in segments.iter().enumerate() {
-                let &expected = checksums.get(index)?;
-                let start = usize::try_from(spec.offset).ok()?;
-                let end = start.checked_add(spec.length as usize)?;
-                let slice = raw.get(start..end)?;
+                if deadline.is_some_and(|end| Instant::now() >= end) {
+                    return;
+                }
+                let Some(&expected) = checksums.get(index) else {
+                    return;
+                };
+                let Ok(start) = usize::try_from(spec.offset) else {
+                    return;
+                };
+                let Some(end) = start.checked_add(spec.length as usize) else {
+                    return;
+                };
+                let Some(slice) = raw.get(start..end) else {
+                    return;
+                };
                 if crc32c::crc32c(slice) != expected {
-                    return None;
+                    return;
                 }
                 let owned = ByteBuffer::copy_from_aligned(slice, spec.alignment);
-                entries.push((SegmentId::from(index as u32), owned));
+                cache.store.admit(
+                    CacheKey::Segment {
+                        object: &object,
+                        segment: SegmentId::from(index as u32),
+                    }
+                    .stored(),
+                    CacheValue::Bytes(owned),
+                );
             }
-            Some(entries)
+            if deadline.is_none_or(|end| Instant::now() < end) {
+                cache.put_footer(&object, footer);
+            }
         })
         .await;
-        let Ok(Some(entries)) = copied else {
-            return;
-        };
-        for (segment, owned) in entries {
-            self.store.admit(
-                CacheKey::Segment {
-                    object: &object,
-                    segment,
-                }
-                .stored(),
-                CacheValue::Bytes(owned),
-            );
-        }
-        self.put_footer(&object, footer);
+    }
+}
+
+/// Narrow `ObjectCacheWarm` adapter owning an `Arc<ReadCache>` so streaming
+/// warm-up can move the cache handle into `spawn_blocking`.
+pub(super) struct CacheWarmer(pub(super) Arc<ReadCache>);
+
+impl crate::storage::analytics::file_write::ObjectCacheWarm for CacheWarmer {
+    fn warm(
+        &self,
+        object: Arc<ObjectRef>,
+        kind: crate::storage::analytics::ObjectKind,
+        bytes: crate::object_store::ObjectBytes,
+        deadline: Option<Instant>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(self.0.warm_uploaded(object, kind, bytes, deadline))
     }
 }
 
@@ -391,17 +415,6 @@ impl vortex::io::VortexReadAt for CopyingReadAt {
                 slice, alignment,
             )))
         })
-    }
-}
-
-impl crate::storage::analytics::file_write::ObjectCacheWarm for ReadCache {
-    fn warm(
-        &self,
-        object: Arc<ObjectRef>,
-        kind: crate::storage::analytics::ObjectKind,
-        bytes: crate::object_store::ObjectBytes,
-    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        Box::pin(self.warm_uploaded(object, kind, bytes))
     }
 }
 

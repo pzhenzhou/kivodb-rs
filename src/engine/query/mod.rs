@@ -323,7 +323,7 @@ impl QueryService {
     pub(crate) fn cache_warmer(
         &self,
     ) -> Arc<dyn crate::storage::analytics::file_write::ObjectCacheWarm> {
-        self.cache.clone()
+        Arc::new(cache::CacheWarmer(self.cache.clone()))
     }
 
     pub(crate) fn list(&self) -> Result<Vec<QueryInfo>, EngineError> {

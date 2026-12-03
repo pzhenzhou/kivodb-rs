@@ -2,6 +2,7 @@
 //! A lease releases capacity only when its last actual owner releases it.
 pub(crate) mod arrow_memory;
 pub(crate) mod encoding;
+pub(crate) mod upload;
 pub(crate) mod write_credit;
 
 use std::collections::HashMap;
@@ -78,16 +79,30 @@ impl Claim {
         }
     }
 }
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub(crate) struct Ledger {
     state: Mutex<State>,
     encoding_wait_limit: usize,
+    upload_metadata_bytes: u64,
+    upload_wait_limit: usize,
+}
+
+impl Default for Ledger {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+            encoding_wait_limit: 0,
+            upload_metadata_bytes: (crate::common::config::COMPACTION_UPLOADS as u64) << 20,
+            upload_wait_limit: 16,
+        }
+    }
 }
 
 #[derive(Default, Debug)]
 struct State {
     charges: HashMap<Key, u64>,
     encoding: encoding::Queue,
+    upload: upload::Queue,
     write_credit: write_credit::WriteCreditState,
 }
 /// A counter transaction. Callers can inspect usage and reserve atomically,
@@ -148,6 +163,35 @@ impl Transaction<'_> {
     fn encoding_len(&self) -> usize {
         self.state.encoding.len()
     }
+
+    fn expire_upload(&mut self, now: tokio::time::Instant) {
+        self.state.upload.expire(now);
+    }
+
+    fn upload_empty(&self) -> bool {
+        self.state.upload.is_empty()
+    }
+
+    fn enqueue_upload(
+        &mut self,
+        waiter: Arc<upload::Waiter>,
+        limit: usize,
+    ) -> Result<(), EngineError> {
+        self.state.upload.enqueue(waiter, limit)
+    }
+
+    fn is_upload_front(&self, waiter: &Arc<upload::Waiter>) -> bool {
+        self.state.upload.is_front(waiter)
+    }
+
+    fn remove_upload(&mut self, waiter: &Arc<upload::Waiter>) {
+        self.state.upload.remove(waiter);
+    }
+
+    #[cfg(test)]
+    fn upload_len(&self) -> usize {
+        self.state.upload.len()
+    }
 }
 impl Ledger {
     #[cfg(test)]
@@ -158,6 +202,24 @@ impl Ledger {
         }
     }
 
+    pub(crate) fn with_upload_limits(
+        mut self,
+        upload_metadata_bytes: u64,
+        upload_wait_limit: usize,
+    ) -> Self {
+        self.upload_metadata_bytes = upload_metadata_bytes;
+        self.upload_wait_limit = upload_wait_limit;
+        self
+    }
+
+    pub(crate) fn upload_metadata_bytes(&self) -> u64 {
+        self.upload_metadata_bytes
+    }
+
+    pub(crate) fn upload_wait_limit(&self) -> usize {
+        self.upload_wait_limit
+    }
+
     pub(crate) fn with_write_credit(
         encoding_wait_limit: usize,
         credit: write_credit::WriteCreditConfig,
@@ -166,9 +228,11 @@ impl Ledger {
             state: Mutex::new(State {
                 charges: HashMap::new(),
                 encoding: encoding::Queue::default(),
+                upload: upload::Queue::default(),
                 write_credit: write_credit::WriteCreditState::new(credit),
             }),
             encoding_wait_limit,
+            ..Self::default()
         }
     }
 
@@ -469,6 +533,7 @@ impl Lease {
         }
         let mut released_table: Option<LogIdentity> = None;
         let mut any_write_released = false;
+        let mut any_upload_released = false;
         for claim in mine.iter_mut().filter(|c| c.key.dimension == dimension) {
             let old = claim.amount;
             let used = state.charges.entry(claim.key.clone()).or_default();
@@ -486,9 +551,14 @@ impl Lease {
                     any_write_released = true;
                 } else if is_write_dimension(claim.key.dimension) {
                     any_write_released = true;
+                } else if matches!(claim.key.dimension, upload::BYTES | upload::METADATA) {
+                    any_upload_released = true;
                 }
             }
             claim.amount = amount;
+        }
+        if any_upload_released {
+            state.upload.wake_front();
         }
         if any_write_released {
             state.write_credit.wake_waiters(
@@ -531,6 +601,11 @@ impl Drop for Lease {
             .any(|claim| claim.key.dimension == encoding::JOBS && claim.amount > 0)
         {
             state.encoding.wake_front();
+        }
+        if mine.iter().any(|claim| {
+            matches!(claim.key.dimension, upload::BYTES | upload::METADATA) && claim.amount > 0
+        }) {
+            state.upload.wake_front();
         }
         if any_write_released {
             state.write_credit.wake_waiters(

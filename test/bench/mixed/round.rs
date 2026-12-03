@@ -110,6 +110,10 @@ pub fn boundary(table: &WriteTable, db: &Database<S3Store>) -> Result<Value> {
             dur_us(checkpoint.upload_cpu_queue),
         ),
         (
+            "checkpoint_upload_admission_wait_us",
+            dur_us(checkpoint.upload_admission_wait),
+        ),
+        (
             "checkpoint_prepare_install_cpu_queue_us",
             dur_us(checkpoint.prepare_install_cpu_queue),
         ),
@@ -146,6 +150,14 @@ pub fn boundary(table: &WriteTable, db: &Database<S3Store>) -> Result<Value> {
         (
             "checkpoint_exact_shard_max_upload_us",
             dur_us(checkpoint.exact_shard_max_upload),
+        ),
+        (
+            "checkpoint_exact_shard_max_bytes",
+            checkpoint.exact_shard_max_bytes,
+        ),
+        (
+            "checkpoint_exact_shard_total_bytes",
+            checkpoint.exact_shard_total_bytes,
         ),
     ] {
         map.insert(key.to_owned(), json!(counter));

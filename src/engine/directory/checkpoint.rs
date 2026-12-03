@@ -117,6 +117,11 @@ impl PendingVersion {
         self.0.shard_payload(index)
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_multi_shard(path: &std::path::Path, shard_count: usize) -> Arc<Self> {
+        Arc::new(Self(BbtreeDirectory::test_multi_shard(path, shard_count)))
+    }
+
     pub(crate) fn shard_objects(&self) -> impl Iterator<Item = (usize, Option<Arc<ObjectRef>>)> {
         self.0.shard_objects()
     }

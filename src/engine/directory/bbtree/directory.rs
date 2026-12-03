@@ -601,6 +601,37 @@ impl BbtreeDirectory {
         self.shards[index].bytes()
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_multi_shard(path: &std::path::Path, shard_count: usize) -> Self {
+        let resources = ExactResources::new(crate::common::config::ExactConfig::default()).unwrap();
+        let identity = LogIdentity {
+            table_id: "t".into(),
+            history_epoch: "h".into(),
+        };
+        let mut dir = Self::empty(identity, Generation(1), path.into(), resources);
+        let mut ordinal = 0_u64;
+        for _ in 0..shard_count {
+            let mut entries = Vec::with_capacity(8);
+            for _ in 0..8 {
+                let mut key = vec![1_u8, 3_u8];
+                key.extend_from_slice(&ordinal.to_be_bytes());
+                let loc = ExactLocation {
+                    stamp: crate::common::identity::VersionStamp {
+                        revision: 1,
+                        mutation_ordinal: ordinal,
+                    },
+                    file: crate::format::page::FileKey::new(vec![0], "f0".into()).unwrap(),
+                    ordinal,
+                };
+                entries.push((key, dir.files.encode(Some(&loc)).unwrap()));
+                ordinal += 1;
+            }
+            dir.shards
+                .push(dir.resources.build_shard(path, &entries).unwrap());
+        }
+        dir
+    }
+
     pub(crate) fn shard_objects(&self) -> impl Iterator<Item = (usize, Option<Arc<ObjectRef>>)> {
         let known: HashMap<_, _> = self
             .remote

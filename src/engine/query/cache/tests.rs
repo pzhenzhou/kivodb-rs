@@ -706,3 +706,47 @@ pub(crate) async fn checked_segment_admissions(
     service.cache.store.stop_observing();
     batches
 }
+
+#[tokio::test]
+async fn warm_uploaded_respects_expired_deadline() {
+    use std::time::Duration;
+
+    use super::CacheWarmer;
+    use crate::object_store::ObjectBytes;
+    use crate::storage::analytics::ObjectKind;
+    use crate::storage::analytics::file_write::ObjectCacheWarm;
+
+    let SegmentFixture {
+        cache,
+        object,
+        model,
+        ..
+    } = segment_fixture().await;
+    let receiver = cache.store.observe_admissions();
+    let warmer = CacheWarmer(cache.clone());
+    let expired = tokio::time::Instant::now()
+        .checked_sub(Duration::from_millis(1))
+        .unwrap_or_else(tokio::time::Instant::now);
+    let len = model.len();
+    warmer
+        .warm(
+            object.clone(),
+            ObjectKind::Bloom,
+            ObjectBytes::new(model.clone(), len).unwrap(),
+            Some(expired),
+        )
+        .await;
+    assert_eq!(receiver.try_iter().count(), 0);
+
+    warmer
+        .warm(
+            object,
+            ObjectKind::Bloom,
+            ObjectBytes::new(model, len).unwrap(),
+            Some(tokio::time::Instant::now() + Duration::from_secs(5)),
+        )
+        .await;
+    assert_eq!(receiver.try_iter().count(), 1);
+    cache.store.stop_observing();
+    cache.close().await;
+}
