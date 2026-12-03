@@ -108,16 +108,32 @@ impl QuerySnapshot {
     /// Resolve the complete captured increment on the read blocking pool.
     /// The query owner retains its admission grant until this job completes.
     pub(crate) async fn resolve(
+        self,
+        read: &Handle,
+        write: &WriteConfig,
+        cancelled: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Self, EngineError> {
+        self.resolve_measured(read, write, None, cancelled).await
+    }
+
+    /// Resolve the captured increment and record blocking-pool queue delay when
+    /// a query registration is attached.
+    pub(crate) async fn resolve_measured(
         mut self,
         read: &Handle,
         write: &WriteConfig,
+        registration: Option<Arc<super::registry::Registration>>,
         cancelled: impl Fn() -> bool + Send + 'static,
     ) -> Result<Self, EngineError> {
         if !matches!(self.parts().delta, Delta::Pinned(_)) {
             return Ok(self);
         }
         let write = write.clone();
+        let queued_at = std::time::Instant::now();
         read.spawn_blocking(move || {
+            if let Some(registration) = &registration {
+                registration.record_read_blocking_queue(queued_at.elapsed());
+            }
             let parts = self.parts.take().expect("resolution owns snapshot parts");
             let Delta::Pinned(increment) = parts.delta else {
                 unreachable!("only pinned snapshots enter resolution");

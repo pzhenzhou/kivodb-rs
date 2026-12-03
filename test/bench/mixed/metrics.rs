@@ -262,6 +262,60 @@ pub fn persist(dir: &Path, report: &Value) -> Result<()> {
                 overlay_ms,
             )?;
         }
+        writeln!(
+            summary,
+            "\n### Read & checkpoint breakdown probe (load window deltas)\n\n| Round | Scan files / opens / segReqs | Scan CRC (MB) | Tail chunks / stage1 / dynRows / maxPoll (ms) | Read async / blocking Q (ms) | Ckpt sort / encode / upload / freeze (ms) | PK shards / maxUp (ms) |\n|---|---:|---:|---:|---:|---:|---:|"
+        )?;
+        for round in report["rounds"].as_array().into_iter().flatten() {
+            let delta = |key: &str| -> u64 {
+                let end = round["end_of_load"][key].as_u64().unwrap_or(0);
+                let start = round["start"][key].as_u64().unwrap_or(0);
+                end.saturating_sub(start)
+            };
+            let scan_files = delta("scan_files");
+            let scan_opens = delta("scan_opens");
+            let scan_seg_reqs = delta("scan_segment_requests");
+            let scan_crc_mb = delta("scan_crc_bytes") as f64 / (1024.0 * 1024.0);
+            let tail_chunks = delta("tail_chunks");
+            let tail_stage1 = delta("tail_stage1_survivor_rows");
+            let tail_dyn = delta("tail_dynamic_extract_rows");
+            let tail_max_ms = round["end_of_load"]["tail_poll_max_us"]
+                .as_u64()
+                .unwrap_or(0) as f64
+                / 1000.0;
+            let read_async_ms = delta("read_async_spawn_to_poll_us") as f64 / 1000.0;
+            let read_blk_ms = delta("read_blocking_queue_us") as f64 / 1000.0;
+            let sort_ms = delta("checkpoint_sort_winners_us") as f64 / 1000.0;
+            let enc_ms = delta("checkpoint_data_encode_us") as f64 / 1000.0;
+            let up_ms = delta("checkpoint_upload_files_us") as f64 / 1000.0;
+            let freeze_ms = delta("checkpoint_freeze_us") as f64 / 1000.0;
+            let pk_shards = delta("checkpoint_exact_shards_rewritten");
+            let pk_max_ms = round["end_of_load"]["checkpoint_exact_shard_max_upload_us"]
+                .as_u64()
+                .unwrap_or(0) as f64
+                / 1000.0;
+            writeln!(
+                summary,
+                "| {} | {} / {} / {} | {:.1} | {} / {} / {} / {:.2} | {:.1} / {:.1} | {:.1} / {:.1} / {:.1} / {:.1} | {} / {:.1} |",
+                round["round_id"],
+                scan_files,
+                scan_opens,
+                scan_seg_reqs,
+                scan_crc_mb,
+                tail_chunks,
+                tail_stage1,
+                tail_dyn,
+                tail_max_ms,
+                read_async_ms,
+                read_blk_ms,
+                sort_ms,
+                enc_ms,
+                up_ms,
+                freeze_ms,
+                pk_shards,
+                pk_max_ms,
+            )?;
+        }
     }
     Ok(())
 }

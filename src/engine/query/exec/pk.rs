@@ -100,8 +100,10 @@ impl<'a> KeyLookup<'a> {
             let output_bytes = self.output_bytes;
             let registration = self.registration.clone();
             let charge = self.charge.clone();
+            let queued_at = std::time::Instant::now();
             // Exact lookups are bounded blocking work (directory contract).
             let found = tokio::task::spawn_blocking(move || {
+                registration.record_read_blocking_queue(queued_at.elapsed());
                 let _owners = (registration, charge);
                 exact.lookup_batch(&lookup, output_bytes)
             })

@@ -4,6 +4,7 @@ use std::mem;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, UInt64Array};
 use arrow_schema::SchemaRef;
@@ -162,8 +163,10 @@ pub(super) fn scan(
                     .next_completed_batch()
                     .map(|batch| (batch, state)));
             };
+            let chunk_started = Instant::now();
             if let Some(batch) = eval_chunk(
                 &state.snapshot,
+                &state.registration,
                 &chunk,
                 &state.projection,
                 &state.output,
@@ -172,6 +175,15 @@ pub(super) fn scan(
             {
                 state.pending = Some(batch);
             }
+            state.registration.record_tail_poll_us(
+                u64::try_from(chunk_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            );
+            if state.registration.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
+            // Yield between chunks so selective tail scans do not monopolize a
+            // read worker across dozens of filtered chunks.
+            tokio::task::yield_now().await;
             if state.registration.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
@@ -284,13 +296,108 @@ fn next_chunk(state: &mut Scan) -> Result<Option<Chunk>, EngineError> {
     Ok(Some(Chunk { pages, total_rows }))
 }
 
+enum PageSlice {
+    Full {
+        page_idx: usize,
+        start: usize,
+        len: usize,
+    },
+    Take {
+        page_idx: usize,
+        indices: UInt64Array,
+    },
+}
+
+/// Reusable per-page row selection built once per filter stage and shared
+/// across all projected real columns and per-page virtual Dynamic extractions.
+struct PageSlicePlan {
+    slices: Vec<PageSlice>,
+}
+
+impl PageSlicePlan {
+    fn full_chunk(chunk: &Chunk) -> Self {
+        let mut slices = Vec::with_capacity(chunk.pages.len());
+        for (page_idx, page) in chunk.pages.iter().enumerate() {
+            if page.full_live {
+                slices.push(PageSlice::Full {
+                    page_idx,
+                    start: page.start as usize,
+                    len: (page.end - page.start) as usize,
+                });
+            } else {
+                let indices = UInt64Array::from_iter_values(
+                    page.live
+                        .offsets()
+                        .map(|offset| page.start + u64::from(offset)),
+                );
+                slices.push(PageSlice::Take { page_idx, indices });
+            }
+        }
+        Self { slices }
+    }
+
+    fn for_selection(chunk: &Chunk, selected: &[u64]) -> Self {
+        let mut slices = Vec::new();
+        let mut cursor = 0usize;
+        for (page_idx, page) in chunk.pages.iter().enumerate() {
+            if cursor >= selected.len() {
+                break;
+            }
+            let page_end = page.chunk_offset + page.row_count as u64;
+            if selected[cursor] >= page_end {
+                continue;
+            }
+            let mut page_end_cursor = cursor;
+            while page_end_cursor < selected.len() && selected[page_end_cursor] < page_end {
+                page_end_cursor += 1;
+            }
+            let page_rows = &selected[cursor..page_end_cursor];
+            cursor = page_end_cursor;
+
+            if page.full_live {
+                let first = page_rows[0];
+                let last = page_rows[page_rows.len() - 1];
+                if last - first + 1 == page_rows.len() as u64 {
+                    slices.push(PageSlice::Full {
+                        page_idx,
+                        start: (page.start + (first - page.chunk_offset)) as usize,
+                        len: page_rows.len(),
+                    });
+                } else {
+                    let indices = UInt64Array::from_iter_values(
+                        page_rows
+                            .iter()
+                            .map(|&row| page.start + (row - page.chunk_offset)),
+                    );
+                    slices.push(PageSlice::Take { page_idx, indices });
+                }
+            } else {
+                let offsets: Vec<u64> = page
+                    .live
+                    .offsets()
+                    .map(|offset| page.start + u64::from(offset))
+                    .collect();
+                let indices = UInt64Array::from_iter_values(
+                    page_rows
+                        .iter()
+                        .map(|&row| offsets[(row - page.chunk_offset) as usize]),
+                );
+                slices.push(PageSlice::Take { page_idx, indices });
+            }
+        }
+        Self { slices }
+    }
+}
+
 fn eval_chunk(
     #[cfg_attr(not(test), allow(unused_variables))] snapshot: &QuerySnapshot,
+    registration: &Registration,
     chunk: &Chunk,
     projection: &FileProjection,
     output: &SchemaRef,
     filter: &TailFilter,
 ) -> Result<Option<RecordBatch>, EngineError> {
+    registration.record_tail_chunk();
     let num_real = chunk.pages[0].payload.num_columns();
     if output.fields().is_empty() && !filter.has_row_filter() {
         let options = RecordBatchOptions::new().with_row_count(Some(chunk.total_rows));
@@ -300,10 +407,12 @@ fn eval_chunk(
     }
 
     // Stage 1: evaluate non-dynamic real-column predicates before touching Dynamic `value`.
+    let full_plan: std::cell::OnceCell<PageSlicePlan> = std::cell::OnceCell::new();
     let mut cached_full_real: HashMap<usize, ArrayRef> = HashMap::new();
     let stage1_rows: Option<Vec<u64>> =
         match filter.eval_real_stage(chunk.total_rows, |col_idx| {
-            let array = gather_chunk_column(chunk, col_idx)?;
+            let plan = full_plan.get_or_init(|| PageSlicePlan::full_chunk(chunk));
+            let array = gather_plan_column(chunk, col_idx, plan)?;
             cached_full_real.insert(col_idx, array.clone());
             Ok(array)
         })? {
@@ -311,29 +420,47 @@ fn eval_chunk(
             RowSelectionOutcome::All => None,
             RowSelectionOutcome::Selected(rows) => Some(rows),
         };
+    let stage1_count = stage1_rows
+        .as_ref()
+        .map_or(chunk.total_rows, |rows| rows.len());
+    registration.record_tail_stage1_survivors(stage1_count as u64);
 
     // Stage 2: evaluate filter-referenced virtual Dynamic columns on Stage-1 survivors only.
-    let mut cached_stage2_raw: Option<(usize, ArrayRef)> = None;
+    let mut stage1_plan: std::cell::OnceCell<PageSlicePlan> = std::cell::OnceCell::new();
+    let mut cached_stage2_raw_slices: Option<(usize, Vec<ArrayRef>)> = None;
     let stage1_ref = stage1_rows.clone();
     let stage2 = filter.eval_virtual_stage(
         stage1_rows,
         chunk.total_rows,
-        |col_idx| load_real_for_selection(chunk, col_idx, stage1_ref.as_deref(), &cached_full_real),
+        |col_idx| {
+            if let Some(full) = cached_full_real.get(&col_idx) {
+                return match stage1_ref.as_deref() {
+                    Some(rows) => take_indices(full, rows),
+                    None => Ok(full.clone()),
+                };
+            }
+            let plan = match stage1_ref.as_deref() {
+                Some(rows) => stage1_plan.get_or_init(|| PageSlicePlan::for_selection(chunk, rows)),
+                None => full_plan.get_or_init(|| PageSlicePlan::full_chunk(chunk)),
+            };
+            gather_plan_column(chunk, col_idx, plan)
+        },
         |spec| {
-            let raw_value = match &cached_stage2_raw {
-                Some((cached_idx, array)) if *cached_idx == spec.source_index => array.clone(),
+            let slices = match &cached_stage2_raw_slices {
+                Some((cached_idx, slices)) if *cached_idx == spec.source_index => slices,
                 _ => {
-                    let array = load_real_for_selection(
-                        chunk,
-                        spec.source_index,
-                        stage1_ref.as_deref(),
-                        &cached_full_real,
-                    )?;
-                    cached_stage2_raw = Some((spec.source_index, array.clone()));
-                    array
+                    let plan = match stage1_ref.as_deref() {
+                        Some(rows) => {
+                            stage1_plan.get_or_init(|| PageSlicePlan::for_selection(chunk, rows))
+                        }
+                        None => full_plan.get_or_init(|| PageSlicePlan::full_chunk(chunk)),
+                    };
+                    let gathered = gather_plan_slices(chunk, spec.source_index, plan)?;
+                    cached_stage2_raw_slices = Some((spec.source_index, gathered));
+                    &cached_stage2_raw_slices.as_ref().expect("just populated").1
                 }
             };
-            extract_unshredded_counted(snapshot, &raw_value, spec)
+            extract_unshredded_slices(snapshot, registration, slices, stage1_count, spec)
         },
     )?;
     let final_rows = match stage2.final_rows {
@@ -358,18 +485,36 @@ fn eval_chunk(
     }
 
     // Stage 3: materialize remaining output columns on final surviving rows only.
+    // Reuse the Stage-1 plan directly when Stage 2 did not narrow the selection.
+    let mut final_plan: Option<PageSlicePlan> = if stage2_relative.is_none() {
+        stage1_plan.take()
+    } else {
+        None
+    };
+    let mut final_raw_slices: Option<(usize, Vec<ArrayRef>)> = if stage2_relative.is_none() {
+        cached_stage2_raw_slices.take()
+    } else {
+        None
+    };
     let slots = projection.slots_or_all(num_real);
-    let mut final_raw_dynamic: Option<(usize, ArrayRef)> = None;
     let mut columns = Vec::with_capacity(slots.len());
     for slot in &slots {
         match slot {
             ProjectionSlot::Real(col_idx) => {
-                columns.push(load_real_for_selection(
-                    chunk,
-                    *col_idx,
-                    final_rows.as_deref(),
-                    &cached_full_real,
-                )?);
+                if let Some(full) = cached_full_real.get(col_idx) {
+                    let array = match final_rows.as_deref() {
+                        Some(rows) => take_indices(full, rows)?,
+                        None => full.clone(),
+                    };
+                    columns.push(array);
+                } else {
+                    let plan = match final_rows.as_deref() {
+                        Some(rows) => final_plan
+                            .get_or_insert_with(|| PageSlicePlan::for_selection(chunk, rows)),
+                        None => full_plan.get_or_init(|| PageSlicePlan::full_chunk(chunk)),
+                    };
+                    columns.push(gather_plan_column(chunk, *col_idx, plan)?);
+                }
             }
             ProjectionSlot::Virtual(spec) => {
                 if let Some(already) = cached_stage2_virtuals.get(&spec.name) {
@@ -380,28 +525,26 @@ fn eval_chunk(
                     columns.push(array);
                     continue;
                 }
-                let raw_value = match &final_raw_dynamic {
-                    Some((cached_idx, array)) if *cached_idx == spec.source_index => array.clone(),
+                let slices = match &final_raw_slices {
+                    Some((cached_idx, slices)) if *cached_idx == spec.source_index => slices,
                     _ => {
-                        let array = match &cached_stage2_raw {
-                            Some((cached_idx, stage2_raw)) if *cached_idx == spec.source_index => {
-                                match &stage2_relative {
-                                    Some(relative) => take_indices(stage2_raw, relative)?,
-                                    None => stage2_raw.clone(),
-                                }
-                            }
-                            _ => load_real_for_selection(
-                                chunk,
-                                spec.source_index,
-                                final_rows.as_deref(),
-                                &cached_full_real,
-                            )?,
+                        let plan = match final_rows.as_deref() {
+                            Some(rows) => final_plan
+                                .get_or_insert_with(|| PageSlicePlan::for_selection(chunk, rows)),
+                            None => full_plan.get_or_init(|| PageSlicePlan::full_chunk(chunk)),
                         };
-                        final_raw_dynamic = Some((spec.source_index, array.clone()));
-                        array
+                        let gathered = gather_plan_slices(chunk, spec.source_index, plan)?;
+                        final_raw_slices = Some((spec.source_index, gathered));
+                        &final_raw_slices.as_ref().expect("just populated").1
                     }
                 };
-                columns.push(extract_unshredded_counted(snapshot, &raw_value, spec)?);
+                columns.push(extract_unshredded_slices(
+                    snapshot,
+                    registration,
+                    slices,
+                    surviving_count,
+                    spec,
+                )?);
             }
         }
     }
@@ -409,117 +552,72 @@ fn eval_chunk(
     Ok(Some(batch))
 }
 
-fn extract_unshredded_counted(
+fn extract_unshredded_slices(
     #[cfg_attr(not(test), allow(unused_variables))] snapshot: &QuerySnapshot,
-    raw_value: &ArrayRef,
+    registration: &Registration,
+    slices: &[ArrayRef],
+    total_rows: usize,
     spec: &crate::query::dynamic::extract::VirtualDynamicColumn,
 ) -> Result<ArrayRef, EngineError> {
+    registration.record_tail_dynamic_extract(total_rows as u64);
     #[cfg(test)]
     {
         let mut map = counters_map().lock().unwrap();
         let entry = map.entry(snapshot.view().identity().clone()).or_default();
         entry.extract_calls += 1;
-        entry.extract_rows += raw_value.len() as u64;
+        entry.extract_rows += total_rows as u64;
     }
-    dynamic_extract::extract_from_unshredded(raw_value, spec)
+    let mut parts = Vec::with_capacity(slices.len());
+    for slice in slices {
+        parts.push(dynamic_extract::extract_from_unshredded(slice, spec)?);
+    }
+    concat_arrays(parts)
 }
 
-fn load_real_for_selection(
+fn gather_plan_slices(
     chunk: &Chunk,
     col_idx: usize,
-    selected: Option<&[u64]>,
-    cached_full_real: &HashMap<usize, ArrayRef>,
+    plan: &PageSlicePlan,
+) -> Result<Vec<ArrayRef>, EngineError> {
+    let mut parts = Vec::with_capacity(plan.slices.len());
+    for slice in &plan.slices {
+        match slice {
+            PageSlice::Full {
+                page_idx,
+                start,
+                len,
+            } => {
+                let column = chunk.pages[*page_idx]
+                    .payload
+                    .columns()
+                    .get(col_idx)
+                    .ok_or_else(|| failure::corrupt("Tail projection outside payload"))?;
+                parts.push(column.slice(*start, *len));
+            }
+            PageSlice::Take { page_idx, indices } => {
+                let column = chunk.pages[*page_idx]
+                    .payload
+                    .columns()
+                    .get(col_idx)
+                    .ok_or_else(|| failure::corrupt("Tail projection outside payload"))?;
+                parts.push(take::take(column.as_ref(), indices, None).map_err(failure::corrupt)?);
+            }
+        }
+    }
+    Ok(parts)
+}
+
+fn gather_plan_column(
+    chunk: &Chunk,
+    col_idx: usize,
+    plan: &PageSlicePlan,
 ) -> Result<ArrayRef, EngineError> {
-    if let Some(full) = cached_full_real.get(&col_idx) {
-        return match selected {
-            Some(rows) => take_indices(full, rows),
-            None => Ok(full.clone()),
-        };
-    }
-    match selected {
-        Some(rows) => gather_selected_column(chunk, col_idx, rows),
-        None => gather_chunk_column(chunk, col_idx),
-    }
+    concat_arrays(gather_plan_slices(chunk, col_idx, plan)?)
 }
 
 fn take_indices(array: &ArrayRef, rows: &[u64]) -> Result<ArrayRef, EngineError> {
     let indices = UInt64Array::from_iter_values(rows.iter().copied());
     take::take(array.as_ref(), &indices, None).map_err(failure::corrupt)
-}
-
-fn gather_chunk_column(chunk: &Chunk, col_idx: usize) -> Result<ArrayRef, EngineError> {
-    let mut parts = Vec::with_capacity(chunk.pages.len());
-    for page in &chunk.pages {
-        let column = page
-            .payload
-            .columns()
-            .get(col_idx)
-            .ok_or_else(|| failure::corrupt("Tail projection outside payload"))?;
-        if page.full_live {
-            parts.push(column.slice(page.start as usize, (page.end - page.start) as usize));
-        } else {
-            let indices = UInt64Array::from_iter_values(
-                page.live
-                    .offsets()
-                    .map(|offset| page.start + u64::from(offset)),
-            );
-            parts.push(take::take(column.as_ref(), &indices, None).map_err(failure::corrupt)?);
-        }
-    }
-    concat_arrays(parts)
-}
-
-fn gather_selected_column(
-    chunk: &Chunk,
-    col_idx: usize,
-    selected: &[u64],
-) -> Result<ArrayRef, EngineError> {
-    let mut parts = Vec::new();
-    let mut cursor = 0usize;
-    for page in &chunk.pages {
-        if cursor >= selected.len() {
-            break;
-        }
-        let page_end = page.chunk_offset + page.row_count as u64;
-        if selected[cursor] >= page_end {
-            continue;
-        }
-        let mut page_end_cursor = cursor;
-        while page_end_cursor < selected.len() && selected[page_end_cursor] < page_end {
-            page_end_cursor += 1;
-        }
-        let page_rows = &selected[cursor..page_end_cursor];
-        cursor = page_end_cursor;
-
-        let column = page
-            .payload
-            .columns()
-            .get(col_idx)
-            .ok_or_else(|| failure::corrupt("Tail projection outside payload"))?;
-        if page.full_live && page_rows.len() == page.row_count {
-            parts.push(column.slice(page.start as usize, (page.end - page.start) as usize));
-        } else if page.full_live {
-            let indices = UInt64Array::from_iter_values(
-                page_rows
-                    .iter()
-                    .map(|&row| page.start + (row - page.chunk_offset)),
-            );
-            parts.push(take::take(column.as_ref(), &indices, None).map_err(failure::corrupt)?);
-        } else {
-            let offsets: Vec<u64> = page
-                .live
-                .offsets()
-                .map(|offset| page.start + u64::from(offset))
-                .collect();
-            let indices = UInt64Array::from_iter_values(
-                page_rows
-                    .iter()
-                    .map(|&row| offsets[(row - page.chunk_offset) as usize]),
-            );
-            parts.push(take::take(column.as_ref(), &indices, None).map_err(failure::corrupt)?);
-        }
-    }
-    concat_arrays(parts)
 }
 
 fn concat_arrays(mut parts: Vec<ArrayRef>) -> Result<ArrayRef, EngineError> {

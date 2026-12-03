@@ -1,282 +1,268 @@
 ---
 name: kivodb-performance-design
-description: Design, review, or measure changes to KivoDB query, ingestion, maintenance, and shared-resource costs. Use for hot paths, algorithm ports, caching, CPU or byte budgets, object I/O, performance regressions, and benchmark interpretation. One change can affect several operations.
+description: Design, review, or measure changes to KivoDB query, ingestion, maintenance, and shared-resource costs. Use for hot paths, C/Q/I watermark lag, RealTime and Indexed visibility costs, Vortex and DataFusion scan pruning and column projection, Dynamic shredding, BbtreeDirectory, write-credit backpressure and AdmissionTimeout, read or write amplification, caching, CPU or byte budgets, object I/O, algorithm ports, performance regressions, and kivodb-bench or profile analysis.
 ---
 
 # KivoDB performance design
 
-## Identify the affected operations
+## Workflow
 
-1. Start from the proposed behavior during design or the actual diff during review.
-   Trace the changed work through its callers. For a change to stored data, follow
-   both the producer and its consumers. For a change to a limit, identify which
-   operations acquire the same resource.
-2. For each affected operation, name the change, its expected effect, and the
-   observable completion point or counter. A WAL grouping delay can affect Put
-   completion. Checkpoint file sizing can affect both checkpoint output and the
-   files opened by a later SQL scan. Revisit this mapping if the implementation changes.
-3. Open the relevant entries in the [measurement guide](references/measurement.md#2-select-evidence-by-operation).
-   Run each affected path in isolation first. Add a concurrent case when the
-   question concerns interference or the call paths contend for a shared resource.
+Follow these five steps in order. Keep facts, analytic estimates, and proposals
+separate (`AGENTS.md`).
 
-Use the practices below to identify unnecessary work. Use Part 2 to test the
-cost prediction. First remove work, then reduce its cost, then consider
-parallelism. The [S5 case study](references/case-study-s5.md) records how that
-order worked on a historical directory implementation.
-
-The repository rules in AGENTS.md still apply: correctness contracts come first,
-performance claims need a stated workload, and facts, estimates and proposals
-stay separate. Write findings with trigger, consequence and evidence.
+1. **Define the outcome and workload.** State the target metric, the observable
+   completion point — ingested (`I`), indexed (`Q`), checkpointed (`C`), first
+   result batch, or end of stream — the constraints, and the numeric acceptance
+   check. Store logs, baselines, and progress notes in `tmp/<task-name>/` for
+   complex tasks.
+2. **Trace direct callers and coupled paths.** Follow the changed work through
+   its callers. For stored data, trace both the producer and every reader.
+   Identify which operations share static resource partitions (`M_maint`,
+   `M_write`, `W_wait`, `M_query`, `M_cache`; see `Database::capacity_profile()`)
+   or cross-watermark state (for example, `I - Q` lag expanding
+   `Visibility::RealTime` delta work, or pinned snapshots retaining `M_write`
+   memory).
+3. **Confirm the cause with a probe before changing production code.** Write the
+   analytic expectation (`M1`). Separate queue or permit wait time from CPU and
+   I/O service time (`M8`). Build and run a minimal probe, stage counter, or
+   failing reproducer on the current code to verify both the trigger condition
+   and the consequence. Revise the hypothesis if the probe does not confirm the
+   cause. When the target environment is unavailable, label the finding as an
+   unverified hypothesis and name the probe needed to confirm it.
+4. **Optimize in strict order.** First narrow the scope and remove unnecessary
+   work (prune ranges, candidate files, columns, rows, and duplicate passes).
+   Next reduce the cost per unit (process vectorized batches, decode directly,
+   and choose matching data structures). Add bounded parallelism or offload
+   blocking work last (`kivodb-rust-style`, `references/concurrency.md` §3).
+   Never weaken correctness or boundary verification
+   (`.agents/engineering-contracts.md`) to save cost.
+5. **Guard structure and verify in layers.** Add a deterministic structural
+   guard test (`M9`) and confirm that it fails without the fix. Open the
+   relevant entries in the
+   [measurement guide](references/measurement.md#2-select-evidence-by-operation).
+   Run each affected path in isolation first. Run concurrent or mixed workloads
+   (`cargo bench --locked --bench kivodb-bench` in `test/bench/mixed/`, or
+   integrated profiles) when paths share resources or watermarks. When cloud
+   hardware or AWS S3 is unavailable, report local probe and smoke results and
+   list unrun system checks explicitly.
 
 ## Files in this skill
 
-| File | Part | Contents |
-|---|---|---|
-| [references/case-study-s5.md](references/case-study-s5.md) | Evidence | Historical evidence for practices 1–10. |
-| [references/code-anchors.md](references/code-anchors.md) | 1 | Where practices 2, 3, 4 and 11 are implemented in the code today. |
-| [references/rust-practices.md](references/rust-practices.md) | 1 | General Rust performance practices from external guides, with a KivoDB verdict for each. |
-| [references/measurement.md](references/measurement.md) | 2 | Instruments, commands, counters, comparison rules and the report checklist. |
-| [references/example-compaction-ablation.md](references/example-compaction-ablation.md) | 2 | A complete example report: a deterministic ablation matrix. |
-| [scripts/compare_logs.py](scripts/compare_logs.py) | 2 | Compares matching rows in space-separated `KIND key=value` logs. |
-| [scripts/compare_matrix.py](scripts/compare_matrix.py) | 2 | Checks reported costs in deterministic `MATRIX,...` logs against a baseline. |
+Read only the reference files that your task needs:
 
-Lock, async and concurrency performance rules are in the `kivodb-rust-style`
-skill, `references/concurrency.md` §3. This skill does not repeat them.
+| File | Part | When to read |
+|---|---|---|
+| [references/measurement.md](references/measurement.md) | 2 | Selecting `kivodb-bench` and profile instruments, commands, stage counters, comparison rules, and the report checklist. |
+| [references/code-anchors.md](references/code-anchors.md) | 1 | Checking concrete `src/` anchors for practices 1–10 across query, write, directory, checkpoint, and resource modules. |
+| [references/rust-practices.md](references/rust-practices.md) | 1 | Evaluating general Rust micro-optimizations (capacity, buffer reuse, telemetry, future size) on hot paths. |
+| [references/case-study-s5.md](references/case-study-s5.md) | Evidence | Reviewing historical copy-on-write (COW) tree measurements or porting an external tree algorithm (`bbolt`). |
+| [references/example-compaction-ablation.md](references/example-compaction-ablation.md) | 2 | Formatting a complete deterministic ablation report (`M1`, `M5`–`M7`, `M10`). |
+| [scripts/compare_bench.py](scripts/compare_bench.py) | 2 | Comparing round throughput, operation percentiles, failures, and stage deltas across two `kivodb-bench` `report.json` runs. |
+| [scripts/compare_logs.py](scripts/compare_logs.py) | 2 | Comparing matching rows in space-separated `KIND key=value` profile logs. |
+| [scripts/compare_matrix.py](scripts/compare_matrix.py) | 2 | Checking deterministic `MATRIX,...` compaction logs against a baseline. |
+
+Lock, async, and concurrency performance rules live in the `kivodb-rust-style` skill (`references/concurrency.md` §3). This skill does not repeat them.
 
 ## Part 1: Performance coding practices
 
-Walk the checklist when you design or review a change. Each item names the
-practice, the question to ask, and the failure it prevents.
+Walk this checklist when you design or review a change. Each item states the
+practice, the question to ask, and the regression it prevents.
 
-### 1. Work scales with touched nodes, not with entries
+### 1. Scale work with the delta and touched units, not total state
 
-Ask: for a batch of m changes over pages of n entries, is the cost
-O(touched pages × n) or O(m × n)?
+Ask: for a batch or transition of `m` changes over `N` stored entries, does work
+scale with `m` and touched units, or with `N`?
 
-A copy-on-write tree should copy and rebuild each touched node once per batch.
-Applying mutations one by one copies the whole root-to-leaf path m times. Group
-work by the unit that is rewritten (page, node, file), then apply all changes to
-that unit in one pass (for sorted inputs, a merge). Equal keys keep input order
-so ordered batch semantics hold.
+Group mutations by the unit that changes and process only the delta across
+`C <= Q <= I` transitions. A COW page tree or `BbtreeDirectory` shard rewrite
+rebuilds each touched page or shard once per batch and keeps input order for
+equal primary keys (PKs). Index construction resolves `O(delta)` new keys
+instead of rescanning all base keys. `Visibility::RealTime` resolves `(Q, I]`
+deltas against `ExactDirectory` instead of scanning base PK columns. Checkpoint
+installation rebases only surviving tail entries above the checkpoint target `T`.
 
-### 2. Verify once and carry the proof in a type
+### 2. Verify once at real boundaries and carry the proof in a type
 
-Ask: does any layer re-hash, re-encode or re-validate bytes that an earlier
-layer already checked?
+Ask: does any internal layer re-hash, re-encode, or re-validate bytes that an
+earlier boundary already checked?
 
-Give verified data a type that only the verifying constructor can create.
-Consumers accept that type and trust it. Keep verification that protects a real
-boundary: untrusted remote bytes, a reread local file that could change, an
-upload receipt. Hashing costs CPU in proportion to the bytes hashed, so count
-passes per byte explicitly in a design.
+Wrap verified data in a type that only the verifying constructor creates
+(`VerifiedPage`, `VerifiedBytes`). Downstream code accepts that type and trusts
+it. Keep every check that protects a real trust boundary: untrusted remote
+reads, segment CRC32C or whole-object SHA-256 checks, reread local files, and
+upload receipts. Count digest passes per byte explicitly in designs, and move
+heavy hashing off async workers.
 
-### 3. Size by actual values; admit by hard caps
+### 3. Prune files and project narrow columns before reading and decoding
 
-Ask: is a bound computed from the format cap where the actual value is known?
+Ask: does a scan open files, decode columns, or unshred `Dynamic` values that
+cannot affect visible output?
 
-Format caps (for example the object string cap and the key cap) guarantee
-representability and bound untrusted input. Using them to size every value
-inflates bounds, which cuts fanout, splits pages early, and inflates every
-reservation derived from the bound. Record actual maxima in the page shape,
-and keep the per-value cap only for admission. For values that do not exist
-yet (a child pack's version token), use an explicit planning bound from the
-owner and recheck the actual value at freeze.
+Spend work in increasing order of cost (`.agents/engineering-contracts.md`).
+Intersect clustering-key ranges first, evaluate resident ZoneMap bounds second,
+check optional Bloom filters third, and read only the surviving `Vortex`
+segments and `Tail` page ranges. Request only columns needed for visibility,
+residual predicates, and output projection. For `Dynamic` (Variant) queries,
+read complete-shredded typed columns directly without full `unshred_variant`
+when file coverage permits. Evaluate selective filters before projecting
+expensive residual columns.
 
-### 4. Conservative accounting is a performance bug
+### 4. Process columnar batches directly and remove intermediate forms
 
-Ask: does each charge match memory that is actually live at the same time? Are
-factors multiplied twice?
+Ask: does the path convert columnar arrays into row or cell intermediates, or
+decode more rows than the caller consumes?
 
-A reservation that is several times larger than real use makes budgets fail
-early. The failure path (shrink, retry, reload) then dominates the run. Derive
-each charge from what is live: one decoded copy per touched node, not "4x per
-visit"; a node charge equal to its own bound, not a whole page-cap unit; a
-decoded factor that matches the copies the decoder really keeps. Keep one
-constant for a factor and use it in every derivation that depends on it.
+Operate on typed `Arrow` `RecordBatch` slices, selection vectors, and bounded
+micro-batches across `DataFusion`, `Vortex`, and checkpoint materialization. On
+point or routing paths, borrow from sorted columns and materialize owned
+structures lazily (`OnceLock`) only when a caller rewrites them. Share one typed
+decoder between single-row and batch paths so semantics cannot drift. Measure
+unavoidable copies instead of assuming zero-copy.
 
-### 5. Retries keep completed work
+### 5. Size by actual values; admit by format caps
 
-Ask: when a step fails for capacity, what does the retry throw away?
+Ask: does a capacity or fanout calculation substitute a worst-case format cap
+where actual value lengths are known?
 
-A retry that clears verified pages and restarts at full size repeats the same
-failure on every chunk. Shrink the unit, keep the work it still needs, and grow
-the unit back after success (adaptive chunk length). Then check that a larger
-configured batch is never slower than a smaller one on the same input.
+Format caps (such as `OBJECT_STRING_CAP` and key caps) validate untrusted input
+and guarantee representability. Sizing every entry at the format cap inflates
+derived bounds, shrinks fanout, triggers early page splits, and wastes memory
+reservations. Record actual maxima (`PageShape`) in persisted metadata and use
+per-value caps only at admission. When a value does not exist yet (such as a
+child pack version token), use an explicit planning bound (`ReferenceBound`)
+from the owner and recheck the actual length at freeze.
 
-### 6. Read paths borrow; materialize lazily
+### 6. Match reservations to simultaneously live resources and unify estimation with claims
 
-Ask: does a read-only path copy or decode more than it returns?
+Ask: does each reservation match peak simultaneously live bytes, and do the
+planner and executor share one formula?
 
-Route and look up by borrowing (binary search on sorted keys or Arrow columns,
-read one row). Materialize an owned structure only when the caller rewrites it,
-and cache that materialization (`OnceLock`). Keep validation equivalent: check
-cheap structural invariants eagerly (digest, layout, strict order), validate
-the returned entry, and run full semantic validation on materialization.
+Overstated reservations exhaust `M_maint`, `M_write`, or `M_query` early and
+push execution into shrink, retry, or `EngineError::AdmissionTimeout` paths.
+Mismatched formulas between preflight estimation and actual scratch claims also
+cause silent feature skips (for example, skipping `Dynamic` shredding when
+scratch estimation diverges from encoder claims). Derive each charge from live
+state using one shared constant or helper (`DECODED_COPIES`). Avoid
+double-charging shared `Arrow` buffers across slices.
 
-### 7. Remove intermediate representations
+### 7. Keep completed work across retries and optimistic conflict checks
 
-Ask: is data converted into a generic row/cell form and then into the final form?
+Ask: when a capacity retry or concurrent write conflict occurs, what completed
+work does the path discard?
 
-Each intermediate form costs allocations and a copy. Decode from the typed
-source (Arrow arrays) straight into owned values. Prefer one row decoder that
-serves both full materialization and single-row reads, so the two paths cannot
-drift.
+A capacity retry that clears verified pages and restarts at the full chunk size
+repeats the same failure on every chunk. Shrink the unit adaptively, retain
+loaded pages on active paths, and grow the chunk back after success. Likewise,
+perform expensive `Update` or `Delete` base lookups outside the serial commit
+loop, revalidate only the concurrent `(I0, I1]` interval before commit, and
+relook up only when keys actually conflict.
 
-### 8. Choose structures for the access pattern
+### 8. Choose data structures for the access pattern and critical-section cost
 
-Ask: is there a linear search in a loop, a `Vec::contains` on a growing list,
-or a per-candidate recomputation?
+Ask: does a loop or lock guard execute linear scans, `O(n log n)` rebuilds, or
+repeated candidate recomputations?
 
-Use hash maps for identity lookups (for example, pages keyed by reference),
-hash sets for deduplication, and prefix accumulation for split-point search
-(compare PostgreSQL `_bt_findsplitloc`). Make sure `Hash` is consistent with
-`Eq`.
+Match each structure to its operation costs: hash maps and sets for identity
+lookup and deduplication (with `Hash` consistent with `Eq`), prefix accumulation
+for one-pass split search, and persistent sequences with `O(log n)` slice and
+append inside publication critical sections. Build replacement state outside
+locks and swap immutable references inside short guards.
 
-### 9. Group outputs to fill budgets
+### 9. Group outputs to fill budgets and isolate foreground permits from bulk work
 
-Ask: does an emission order cut objects or requests smaller than the budget
-allows?
+Ask: how many object-store requests does one operation issue, and can bulk
+maintenance starve latency-sensitive foreground work?
 
-Order outputs so each compatible group is contiguous (for packs: by level,
-children first), then fill each object up to its byte and page budget. State
-the trade-off: larger objects keep dead pages alive longer until GC.
+Every remote request (`GET`, `PUT`, `HEAD`, `LIST`, `DELETE`, and each retry)
+carries fixed latency and cost. Sort compatible outputs (such as tree packs by
+level) to fill byte and page budgets per `PUT`, and state the garbage collection
+(GC) retention trade-off. Reuse injected clients with zero transport retries on
+the client, bound response bodies before reading, and acquire store request and
+byte permits on every fan-out. Separate foreground lookup semaphores and
+connection pools from background checkpoint or compaction bulk work while
+sharing global resource limits.
 
 ### 10. Port the cost model with the algorithm
 
-Ask: when this code follows a reference implementation (bbolt, PostgreSQL,
-InnoDB, a paper), which reference mechanisms make each operation cheap, and
-does the port keep them?
-
-A reference teaches correctness rules and edge cases, but its speed often comes
-from structure around those rules: a per-transaction node cache, in-place
-mutation of private copies, work deferred to commit, sizes from actual bytes,
-zero-copy reads. Kivo adaptations (immutable published roots, async page
-loading with NeedPages replay, bounded workspaces, authenticated remote pages,
-proved IPC bounds) are often necessary, and each can silently change the cost
-per operation. The S5 directory tree followed bbolt's put, delete, split and
-rebalance rules, but replaced its per-transaction node cache and commit-time
-spill with per-mutation path copying and eager splits, which made one mutation
-cost tree height × page size.
-
-Before and after porting:
-
-1. Write a cost table: for each operation (lookup, put, delete, split, merge,
-   commit), give the reference cost and its source location, then the port's
-   cost. Name the amortizing mechanism, for example bbolt `Bucket.node()`
-   caching in `b.nodes`, `node.put` in place, `rebalance`/`spill` at
-   `Tx.Commit`, and one-pass `splitIndex` over `node.size()`.
-2. For each Kivo adaptation, state how it changes a row of the table and how
-   the port restores the amortization (for example, batch per touched node
-   instead of a mutable cache).
-3. Guard the cost invariants with tests (method M9): node materializations or
-   constructions per batch ≤ touched nodes, one split pass per node, no
-   full-page copy on read-only paths.
-4. Measure the port on a hot workload (one page, many updates) and a scattered
-   workload before you declare the port done (Part 2). Record the remaining
-   gap explicitly.
-
-### 11. Count remote requests and bound them
-
-Ask: how many object-store requests does one operation issue, and what limits
+Ask: when adapting an external design (`bbolt`, PostgreSQL, InnoDB, or a paper),
+which upstream mechanisms amortize cost, and how do KivoDB adaptations affect
 them?
 
-Each request has a fixed latency and a price that do not depend on its size.
-Write the request count per operation in the design: GET, PUT, HEAD, LIST,
-DELETE, and retries. A retry is a request. Practice 9 reduces PUTs by grouping;
-this practice covers the rest of the remote path:
-
-- Reuse the client supplied by composition. Read, write and maintenance can
-  use separate connection pools while sharing the store’s resource limits.
-- Bound requests in flight and bytes in flight with the store's request and
-  byte limits. A new fan-out acquires these limits; it does not add an
-  unbounded loop around them.
-- Bound each response body before you read it, with the store's object-size
-  limit and the limit argument of the read call. An unbounded body is an
-  unbounded allocation.
-- Bound queueing and I/O for the operation. Give logical retries a budget with
-  one owner (AGENTS.md). The store sets the transport retries of the client to
-  zero, so a hidden transport retry cannot repeat a conditional write. Keep it
-  that way.
-
-[references/code-anchors.md](references/code-anchors.md) names the code that
-implements practices 2, 3, 4 and 11 today.
+Upstream correctness rules often rely on mutable per-transaction caches,
+deferred commit-time splits, or in-place updates. KivoDB adaptations (immutable
+roots, async page replay, bounded workspaces, authenticated pages) can turn
+`O(touched nodes)` work into `O(mutations × height)` if ported mechanically.
+Write a per-operation cost table (upstream mechanism vs KivoDB adaptation),
+restore amortization explicitly (for example, batching per touched node), guard
+structural counts with `M9` tests, and verify both hot and scattered workloads
+([case study](references/case-study-s5.md)).
 
 ### General Rust performance practices
 
-[references/rust-practices.md](references/rust-practices.md) lists practices
-from the Microsoft Pragmatic Rust Guidelines and the Rust Performance Book
-(initial capacity, buffer reuse, telemetry cost, async future size, and
-others). Apply them in new code where
-they cost nothing in clarity. Change existing code for them only on a hot path
-that a profile or a counter has identified (Part 2).
+[references/rust-practices.md](references/rust-practices.md) evaluates general
+guidelines from the Microsoft Pragmatic Rust Guidelines and the Rust Performance
+Book. Apply zero-cost habits (such as `Vec::with_capacity` from actual counts
+and batch-level telemetry) in new code. Apply refactoring-only
+micro-optimizations to existing code only after `M8` identifies the hot path.
 
 ## Part 2: Measurement method
 
-Follow [references/measurement.md](references/measurement.md) for instruments,
-commands, counters and the report format. A complete example report is in
-[references/example-compaction-ablation.md](references/example-compaction-ablation.md).
-The short form:
+Follow [references/measurement.md](references/measurement.md) for `kivodb-bench`
+and profile instruments, commands, stage counters, and report checklists.
+[references/example-compaction-ablation.md](references/example-compaction-ablation.md)
+provides a complete example report.
 
-**M1 Write the analytic model first.** Before you measure, write what a simple
-model predicts for the workload. Example: uniform random updates touch
-L·(1 − e^(−k/L)) of L leaves for k updates. If the measurement matches the
-model, check the predicted scaling on another workload size. Investigate
-differences in both the implementation and the model assumptions.
-
-**M2 Fix the conditions.** Use the same host, toolchain, release profile,
-workload matrix and parameters as the baseline. Run cases sequentially with no
-other cargo work. Do not edit sources while a measurement runs; each case
-recompiles and would mix code versions.
-
-**M3 Keep baselines unchanged.** Do not rewrite a baseline log or script.
-Write each new run under a new name.
-
-**M4 Record counters next to times.** Pages fetched and cache hits, hashed
-bytes and calls, requests and upload bytes, node constructions, retained bytes,
-tree height, rows rewritten. Counters explain time.
-
-**M5 Compare by the kind of value.** A deterministic counter (same input and
-seed give the same value) permits exact comparison. Specify the expected
-direction of each cost or throughput metric. Treat workload and context
-counts as explanatory. A timing needs five or more samples when the difference is
-small relative to noise; report the median and spread. A single timing sample
-is acceptable only for a large effect, and the report must say "one sample".
-
-**M6 Change one variable per comparison.** Run controlled A/B variants (chunk 1
-vs 32, page size, one policy mechanism removed). A mechanism has a measured
-benefit only if removing it makes some metric worse on some workload. For each
-fix, confirm that removing it makes a test fail.
-
-**M7 Check a model against the real path before you trust it.** A simulator or
-analytic model can drift from the code. Compare its predicted state with the
-real path step by step on a small case (the compaction fidelity test is the
-example). Report results from the model only after that check passes.
-
-**M8 Attribute before you optimize.** Use a sampling profiler (`sample` on
-macOS, `perf` on Linux). Timing spans give approximate shares only; say which
-you used.
-
-**M9 Guard structure, not time, in tests.** Node constructions equal reachable
-new nodes, one pack per level, no duplicate page requests, observed shape
-equals written shape, strict decrease of a progress potential.
-
-**M10 Report gains and regressions together.** Report before → after with
-ratios. List each regression separately with its number and cause; do not hide
-it in an average. Larger pages reduce requests but raise rewrite bytes for
-random inserts; lazy materialization speeds cold scattered lookups but slows
-repeated hits on one page. State the scope: a component measurement is not
-Query latency or production capacity.
+- **M1 Write the analytic model first.** Predict structural counts before
+  measuring (for example, `L · (1 − e^(−k/L))` touched leaves for `k` uniform
+  updates over `L` leaves). Check scaling on a second size and investigate any
+  gap between model and code.
+- **M2 Fix the conditions.** Hold host, toolchain, release profile, warmup, and
+  workload parameters constant. Run cases sequentially with no concurrent
+  `cargo` builds or source edits.
+- **M3 Keep baselines unchanged.** Store baselines and candidate logs under
+  `tmp/<task-name>/` with distinct filenames. Never overwrite a baseline file.
+- **M4 Record counters and watermarks next to times.** Capture fetched pages,
+  cache hits, hashed bytes, remote requests and bytes, stage wait and service
+  counters, allocated nodes, process resident set size (RSS) alongside ledger
+  charges, and `I - Q` / `Q - C` lag. Counters explain latency.
+- **M5 Compare by value kind and direction.** Compare deterministic counters
+  (fixed input and seed) with zero tolerance. State whether lower (latency,
+  bytes, amplification) or higher (throughput, completion rate) is better. For
+  noisy timings, run five or more samples and report median and spread. Label
+  any single-sample run explicitly as `"one sample"`.
+- **M6 Change one variable per comparison.** Isolate each mechanism in a
+  controlled two-variant (`A/B`) or ablation run. Split compound changes before
+  attributing gains, and confirm that removing a bug fix makes its guard test
+  fail.
+- **M7 Validate models against the real path.** Step-check any simulator or
+  analytic layout model against the production execution path on a small fixture
+  before reporting model results.
+- **M8 Separate waiting from service before optimizing.** Break end-to-end time
+  into admission/queue/lock/permit wait vs active CPU and I/O service time using
+  stage counters, per-thread CPU shares, and sampling profilers (`sample` on
+  macOS, `perf` on Linux). State the instrument used.
+- **M9 Guard structure, not wall time, in tests.** Assert deterministic
+  structural invariants in unit and integration tests: touched-node bounds,
+  single-pass splits, zero redundant page or base-file reads, monotonic
+  compaction potential, and budget release on completion.
+- **M10 Report gains, regressions, and scope together.** Present
+  `before → after` with ratios. List every regression with its number and cause
+  instead of hiding it in an average. State what the measurement level does not
+  prove (for example, component profiles and local loopback smoke runs do not
+  establish cloud S3 capacity or `p99` latency).
 
 ## Output when this skill is used for a review
 
-Use this structure so findings stay comparable across reviews:
+Use this template so findings stay comparable and hypotheses stay distinct from confirmed causes:
 
-```
-Conclusion: <2–5 lines: what costs too much, why, expected effect of the fix>
+```markdown
+Conclusion: <2–5 lines: bottleneck, confirmed or hypothesized cause, and expected effect>
 
-| Practice | Trigger (code location) | Consequence | Evidence (measured or model) |
+| Practice | Trigger (code location) | Consequence | Status (confirmed probe / hypothesis) | Evidence (counter, profile, or model) |
+| --- | --- | --- | --- | --- |
 
-Proposals: <ordered by expected gain; mark each as measured or estimated>
-Measurement plan: <model (M1), cases, counters, baseline logs, A/B variants, tests that guard the fix>
-Trade-offs: <what may get worse and how it will be measured>
+Required probes: <minimal probe or reproducer needed for each unverified hypothesis; omit if all findings are confirmed>
+Proposals: <ordered by expected gain; label each effect as measured fact or analytic estimate>
+Measurement plan: <analytic model (M1), isolated and mixed workloads, stage/resource counters, tmp/<task-name>/ baselines, A/B variants, and M9 structural guard tests>
+Trade-offs and scope: <metrics or workloads that may regress, how they will be measured, and what environment checks remain unrun>
 ```

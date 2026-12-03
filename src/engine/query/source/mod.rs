@@ -72,9 +72,6 @@ pub(super) struct ScanOptions<'a> {
     pub fetch: Option<usize>,
 }
 
-/// Two Vortex splits per task.
-pub(super) const BASE_TASK_ROWS: u64 = 16_384;
-
 /// Shared immutable inputs of all row-range tasks of one file.
 #[derive(Clone)]
 pub(super) struct FileScan {
@@ -510,6 +507,7 @@ impl BaseScan {
         file: &FileScan,
         charge: Arc<MemoryReservation>,
     ) -> Result<VortexFile, EngineError> {
+        self.reads.registration.record_scan_open();
         let object = file.visibility.file().data().data();
         let footer = file
             .footer

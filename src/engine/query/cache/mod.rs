@@ -250,6 +250,159 @@ impl ReadCache {
             object,
         }
     }
+
+    /// Best-effort cache warm-up after an immutable upload is confirmed by object
+    /// storage. Every cached entry copies into an independent aligned buffer so
+    /// Foyer never retains the multi-MB upload buffer or its resource lease.
+    pub(super) async fn warm_uploaded(
+        &self,
+        object: Arc<ObjectRef>,
+        kind: crate::storage::analytics::ObjectKind,
+        bytes: crate::object_store::ObjectBytes,
+    ) {
+        if !self.store.is_warmable() {
+            return;
+        }
+        match kind {
+            crate::storage::analytics::ObjectKind::Bloom
+            | crate::storage::analytics::ObjectKind::Selection => {
+                let owned = ByteBuffer::copy_from(bytes.as_slice());
+                self.store.admit(
+                    CacheKey::Object { object: &object }.stored(),
+                    CacheValue::Bytes(owned),
+                );
+            }
+            crate::storage::analytics::ObjectKind::Data => {
+                self.warm_data_object(object, bytes).await;
+            }
+            _ => {}
+        }
+    }
+
+    async fn warm_data_object(
+        &self,
+        object: Arc<ObjectRef>,
+        bytes: crate::object_store::ObjectBytes,
+    ) {
+        use vortex::file::OpenOptionsSessionExt;
+        use vortex::io::runtime::tokio::TokioRuntime;
+
+        let session = crate::storage::segment_checksum::vortex_session(TokioRuntime::current());
+        let opened = match session
+            .open_options()
+            .with_file_size(bytes.len() as u64)
+            .open_read(CopyingReadAt(bytes.clone()))
+            .await
+        {
+            Ok(opened) => opened,
+            Err(error) => {
+                log::debug!(
+                    target: "kivodb::query::cache",
+                    object = object.key(),
+                    error:display = error;
+                    "skipping write-through warm-up for unreadable Vortex data object"
+                );
+                return;
+            }
+        };
+        let checksums = match crate::storage::segment_checksum::checksums(&opened) {
+            Ok(checksums) => checksums,
+            Err(error) => {
+                log::debug!(
+                    target: "kivodb::query::cache",
+                    object = object.key(),
+                    error:display = error;
+                    "skipping write-through warm-up for data object without checksums"
+                );
+                return;
+            }
+        };
+        let footer = opened.footer().clone();
+        drop(opened);
+        let segments = footer.segment_map().clone();
+        let copied = tokio::task::spawn_blocking(move || {
+            let raw = bytes.as_slice();
+            let mut entries = Vec::with_capacity(segments.len());
+            for (index, spec) in segments.iter().enumerate() {
+                let &expected = checksums.get(index)?;
+                let start = usize::try_from(spec.offset).ok()?;
+                let end = start.checked_add(spec.length as usize)?;
+                let slice = raw.get(start..end)?;
+                if crc32c::crc32c(slice) != expected {
+                    return None;
+                }
+                let owned = ByteBuffer::copy_from_aligned(slice, spec.alignment);
+                entries.push((SegmentId::from(index as u32), owned));
+            }
+            Some(entries)
+        })
+        .await;
+        let Ok(Some(entries)) = copied else {
+            return;
+        };
+        for (segment, owned) in entries {
+            self.store.admit(
+                CacheKey::Segment {
+                    object: &object,
+                    segment,
+                }
+                .stored(),
+                CacheValue::Bytes(owned),
+            );
+        }
+        self.put_footer(&object, footer);
+    }
+}
+
+/// In-memory `VortexReadAt` adapter that copies every requested range into an
+/// independent aligned `ByteBuffer` so the parsed `Footer` never pins the
+/// caller's full upload buffer.
+#[derive(Clone)]
+struct CopyingReadAt(crate::object_store::ObjectBytes);
+
+impl vortex::io::VortexReadAt for CopyingReadAt {
+    fn concurrency(&self) -> usize {
+        1
+    }
+
+    fn size(&self) -> futures_util::future::BoxFuture<'static, vortex::error::VortexResult<u64>> {
+        let len = self.0.len() as u64;
+        Box::pin(async move { Ok(len) })
+    }
+
+    fn read_at(
+        &self,
+        offset: u64,
+        length: usize,
+        alignment: Alignment,
+    ) -> futures_util::future::BoxFuture<'static, vortex::error::VortexResult<BufferHandle>> {
+        let bytes = self.0.clone();
+        Box::pin(async move {
+            let start = usize::try_from(offset)
+                .map_err(|_| vortex::error::vortex_err!("footer offset overflow"))?;
+            let end = start
+                .checked_add(length)
+                .ok_or_else(|| vortex::error::vortex_err!("footer range overflow"))?;
+            let slice = bytes
+                .as_slice()
+                .get(start..end)
+                .ok_or_else(|| vortex::error::vortex_err!("footer range out of bounds"))?;
+            Ok(BufferHandle::new_host(ByteBuffer::copy_from_aligned(
+                slice, alignment,
+            )))
+        })
+    }
+}
+
+impl crate::storage::analytics::file_write::ObjectCacheWarm for ReadCache {
+    fn warm(
+        &self,
+        object: Arc<ObjectRef>,
+        kind: crate::storage::analytics::ObjectKind,
+        bytes: crate::object_store::ObjectBytes,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(self.warm_uploaded(object, kind, bytes))
+    }
 }
 
 #[derive(Clone)]
@@ -304,6 +457,7 @@ impl SegmentSource for FileSegments {
         let expected = self.checksums.get(*id as usize).copied();
         let charge = self.charge.clone();
         let registration = self.reads.registration.clone();
+        registration.record_scan_segment_request();
         async move {
             let corrupt = |message: &str| {
                 to_vortex(failure::corrupt(format!(

@@ -231,6 +231,10 @@ impl<S: DataObjects + 'static> Ready<S> {
                 }
             }
         }
+        let table_ref = self.table.upgrade();
+        let _upload_timer = table_ref.as_ref().map(|table| {
+            crate::common::metrics::ElapsedMicros::start(&table.checkpoint_timings.upload_files_us)
+        });
         let mut jobs = jobs.into_iter();
         let limit = concurrency.max(1);
         loop {
@@ -426,6 +430,10 @@ impl<S: DataObjects + 'static> Proposal for Ready<S> {
                 self.writer.limit_upload_work(uploads.clone())?;
                 state.upload_work = Some(uploads);
             }
+            let table_ref = self.table.upgrade();
+            let _freeze_timer = table_ref.as_ref().map(|table| {
+                crate::common::metrics::ElapsedMicros::start(&table.checkpoint_timings.freeze_us)
+            });
             let frozen = self.freeze_inner(state, head).await?;
             state.frozen = Some(frozen.clone());
             Ok(frozen)

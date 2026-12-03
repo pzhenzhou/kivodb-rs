@@ -200,20 +200,33 @@ impl WriteTotalsCounters {
 
 #[derive(Default)]
 pub(in crate::write) struct CheckpointTimings {
+    pub(in crate::write) sort_winners_us: AtomicU64,
+    pub(in crate::write) data_encode_us: AtomicU64,
+    pub(in crate::write) upload_files_us: AtomicU64,
+    pub(in crate::write) freeze_us: AtomicU64,
     pub(in crate::write) overlay_rebase_us: AtomicU64,
     pub(in crate::write) exact_prepare_us: AtomicU64,
     pub(in crate::write) exact_shard_upload_us: AtomicU64,
     pub(in crate::write) exact_install_us: AtomicU64,
+    pub(in crate::write) exact_shards_rewritten: AtomicU64,
+    pub(in crate::write) exact_shard_max_upload_us: AtomicU64,
 }
 
 impl CheckpointTimings {
     pub(in crate::write) fn apply(&self, sample: &mut super::checkpoint_state::CheckpointSample) {
+        sample.sort_winners = Duration::from_micros(self.sort_winners_us.load(Ordering::Relaxed));
+        sample.data_encode = Duration::from_micros(self.data_encode_us.load(Ordering::Relaxed));
+        sample.upload_files = Duration::from_micros(self.upload_files_us.load(Ordering::Relaxed));
+        sample.freeze = Duration::from_micros(self.freeze_us.load(Ordering::Relaxed));
         sample.overlay_rebase =
             Duration::from_micros(self.overlay_rebase_us.load(Ordering::Relaxed));
         sample.exact_prepare = Duration::from_micros(self.exact_prepare_us.load(Ordering::Relaxed));
         sample.exact_shard_upload =
             Duration::from_micros(self.exact_shard_upload_us.load(Ordering::Relaxed));
         sample.exact_install = Duration::from_micros(self.exact_install_us.load(Ordering::Relaxed));
+        sample.exact_shards_rewritten = self.exact_shards_rewritten.load(Ordering::Relaxed);
+        sample.exact_shard_max_upload =
+            Duration::from_micros(self.exact_shard_max_upload_us.load(Ordering::Relaxed));
     }
 }
 

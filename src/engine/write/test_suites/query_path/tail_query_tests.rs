@@ -578,5 +578,146 @@ async fn t_tail_pruning_and_two_phase_dynamic_extraction() {
     }
     assert!(saw_error, "strict variant_get error must be preserved");
 
+    // 5. Partial-live pages (updates + deletes) preserve 3-state Dynamic semantics
+    //    (SQL NULL, explicit JSON null, missing path) across per-page slice extraction.
+    let before_sample = table.read_sample();
+    let update_json = StringArray::from(vec![Some(
+        r#"{"ab_group":"exp-a","os_ver":"ios-updated","app_ver":"4.9.0","battery":99}"#,
+    )]);
+    let update_encoded =
+        parquet_variant_compute::json_to_variant(&(Arc::new(update_json) as ArrayRef)).unwrap();
+    let update_children: Vec<ArrayRef> = [
+        update_encoded.metadata_column(),
+        update_encoded.value_column(),
+    ]
+    .into_iter()
+    .map(|child| {
+        let cast = arrow_cast::cast(child, &DataType::Binary).unwrap();
+        let binary = cast.as_any().downcast_ref::<BinaryArray>().unwrap();
+        Arc::new(BinaryArray::new(
+            binary.offsets().clone(),
+            binary.values().clone(),
+            None,
+        )) as ArrayRef
+    })
+    .collect();
+    let update_batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![0_i64])),
+            Arc::new(TimestampMicrosecondArray::from(vec![EPOCH_US]).with_timezone("UTC")),
+            Arc::new(BooleanArray::from(vec![true])),
+            Arc::new(StructArray::new(
+                variant_fields.clone(),
+                update_children,
+                update_encoded.nulls().cloned(),
+            )) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    put(
+        &table,
+        Put {
+            records: update_batch,
+            timeout: None,
+        },
+    )
+    .await;
+    let del_batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            "event_id",
+            DataType::Int64,
+            false,
+        )])),
+        vec![Arc::new(Int64Array::from(vec![10_i64]))],
+    )
+    .unwrap();
+    let del_commit = table
+        .delete(crate::api::Delete {
+            keys: del_batch,
+            timeout: None,
+        })
+        .await
+        .unwrap();
+    table.await_queryable(del_commit.revision()).await.unwrap();
+
+    // 19 exp-a rows remain (id=10 deleted); 18 have $.lat_ms (id=0 updated without $.lat_ms).
+    let partial = read(
+        &table,
+        indexed(
+            "SELECT count(*), count(try_variant_get(value, '$.lat_ms', 'DOUBLE')), \
+                    count(try_variant_get(value, '$.ab_group', 'VARCHAR')) \
+             FROM tail_events \
+             WHERE \"timestamp\" >= TIMESTAMP '2025-01-01 00:00:00' \
+               AND \"timestamp\" < TIMESTAMP '2025-01-02 00:00:00' \
+               AND is_fault",
+        ),
+    )
+    .await;
+    assert_eq!(partial.len(), 1);
+    assert_eq!(
+        partial[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        19
+    );
+    assert_eq!(
+        partial[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        18
+    );
+    assert_eq!(
+        partial[0]
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        19
+    );
+
+    // Non-fault rows contain SQL NULL (offset 9) and explicit JSON null (offset 8) in $.ab_group.
+    let null_check = read(
+        &table,
+        indexed(
+            "SELECT count(*), count(try_variant_get(value, '$.ab_group', 'VARCHAR')) \
+             FROM tail_events \
+             WHERE \"timestamp\" >= TIMESTAMP '2025-01-01 00:00:00' \
+               AND \"timestamp\" < TIMESTAMP '2025-01-02 00:00:00' \
+               AND NOT is_fault",
+        ),
+    )
+    .await;
+    // 180 non-fault rows total (9 per hour * 20 hours); 40 have SQL NULL or JSON null ab_group -> 140 non-null.
+    assert_eq!(
+        null_check[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        180
+    );
+    assert_eq!(
+        null_check[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        140
+    );
+    let after_sample = table.read_sample();
+    assert!(after_sample.tail_chunks > before_sample.tail_chunks);
+    assert!(after_sample.tail_stage1_survivor_rows > before_sample.tail_stage1_survivor_rows);
+    assert!(after_sample.tail_dynamic_extract_rows > before_sample.tail_dynamic_extract_rows);
+
     db.close().await.unwrap();
 }

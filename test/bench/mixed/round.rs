@@ -68,6 +68,15 @@ pub fn boundary(table: &WriteTable, db: &Database<S3Store>) -> Result<Value> {
         "resident_cache_bytes": null,
         "scan_files": scan.scan_files,
         "scan_bytes": scan.scan_bytes,
+        "scan_opens": scan.scan_opens,
+        "scan_segment_requests": scan.scan_segment_requests,
+        "scan_crc_bytes": scan.scan_crc_bytes,
+        "tail_chunks": scan.tail_chunks,
+        "tail_stage1_survivor_rows": scan.tail_stage1_survivor_rows,
+        "tail_dynamic_extract_rows": scan.tail_dynamic_extract_rows,
+        "tail_poll_max_us": scan.tail_poll_max_us,
+        "read_async_spawn_to_poll_us": scan.read_async_spawn_to_poll_us,
+        "read_blocking_queue_us": scan.read_blocking_queue_us,
     });
     let map = value.as_object_mut().expect("boundary is a JSON object");
     for (key, counter) in [
@@ -105,6 +114,16 @@ pub fn boundary(table: &WriteTable, db: &Database<S3Store>) -> Result<Value> {
             dur_us(checkpoint.prepare_install_cpu_queue),
         ),
         (
+            "checkpoint_sort_winners_us",
+            dur_us(checkpoint.sort_winners),
+        ),
+        ("checkpoint_data_encode_us", dur_us(checkpoint.data_encode)),
+        (
+            "checkpoint_upload_files_us",
+            dur_us(checkpoint.upload_files),
+        ),
+        ("checkpoint_freeze_us", dur_us(checkpoint.freeze)),
+        (
             "checkpoint_overlay_rebase_us",
             dur_us(checkpoint.overlay_rebase),
         ),
@@ -119,6 +138,14 @@ pub fn boundary(table: &WriteTable, db: &Database<S3Store>) -> Result<Value> {
         (
             "checkpoint_exact_install_us",
             dur_us(checkpoint.exact_install),
+        ),
+        (
+            "checkpoint_exact_shards_rewritten",
+            checkpoint.exact_shards_rewritten,
+        ),
+        (
+            "checkpoint_exact_shard_max_upload_us",
+            dur_us(checkpoint.exact_shard_max_upload),
         ),
     ] {
         map.insert(key.to_owned(), json!(counter));

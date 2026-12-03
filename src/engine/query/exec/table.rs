@@ -21,7 +21,7 @@ use crate::query::dynamic::extract::{self as dynamic_extract, DynamicPlan};
 use crate::query::dynamic::probe as path_probe;
 use crate::query::dynamic::projection as path_projection;
 use crate::query::error::to_datafusion;
-use crate::query::source::{BASE_TASK_ROWS, FileScan, Pushdown};
+use crate::query::source::{FileScan, Pushdown};
 
 /// The table at one snapshot. Every reference to the table in one query uses
 /// this snapshot.
@@ -196,15 +196,16 @@ impl KivoTable {
         let mut tasks: Vec<ScanTask> = selected
             .files
             .into_iter()
-            .flat_map(|file| {
+            .filter_map(|file| {
                 let count = file.data().row_count();
+                if count == 0 {
+                    return None;
+                }
                 let file = Arc::new(FileScan::new(rows.file(file)));
-                (0..count)
-                    .step_by(BASE_TASK_ROWS as usize)
-                    .map(move |start| ScanTask::Base {
-                        file: file.clone(),
-                        rows: start..(start + BASE_TASK_ROWS).min(count),
-                    })
+                Some(ScanTask::Base {
+                    file,
+                    rows: 0..count,
+                })
             })
             .collect();
         let tail_pages = tail::prune_pages(&context.snapshot, rows.tail(), &tail_filter);

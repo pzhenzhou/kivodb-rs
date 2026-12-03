@@ -1,7 +1,11 @@
 //! PK artifacts use the same output identity, receipt cache and CAS as data.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use tokio::task;
 
 use super::{FreezeState, Ready, RetirementCandidates};
@@ -12,7 +16,7 @@ use crate::directory::checkpoint::base_snapshot;
 use crate::directory::{DirectorySnapshot, ExactLocation, Generation};
 use crate::domain::error::EngineError;
 use crate::index::EncodedKey;
-use crate::storage::analytics::file_write::{ArtifactBytes, DataObjects};
+use crate::storage::analytics::file_write::{ArtifactBytes, DataObjects, EncodedFile};
 use crate::storage::analytics::{ObjectKind, ObjectRef, references};
 
 impl<S: DataObjects + 'static> Ready<S> {
@@ -144,16 +148,8 @@ impl<S: DataObjects + 'static> Ready<S> {
                 let _timer = table_ref.as_ref().map(|table| {
                     ElapsedMicros::start(&table.checkpoint_timings.exact_shard_upload_us)
                 });
-                let mut objects = Vec::new();
-                for (index, reused) in directory.shard_objects() {
-                    let object = if let Some(object) = reused {
-                        object
-                    } else {
-                        self.exact_shard(state, index, candidate.clone()).await?
-                    };
-                    objects.push(object);
-                }
-                objects
+                self.upload_exact_shards(state, &directory, &candidate, table_ref.as_deref())
+                    .await?
             };
             directory.bind_shards(objects)?;
             let snapshot = directory.clone();
@@ -184,48 +180,124 @@ impl<S: DataObjects + 'static> Ready<S> {
         directory.finish(previous, |object| retired.push(&self.writer, object))
     }
 
-    async fn exact_shard(
+    async fn upload_exact_shards(
         &self,
         state: &mut FreezeState,
-        index: usize,
-        directory: Arc<crate::directory::checkpoint::PendingVersion>,
-    ) -> Result<Arc<ObjectRef>, EngineError> {
-        let name = format!("pk-shard-{index}");
-        if let Some(object) = state.objects.get(&name) {
-            return Ok(object.clone());
+        directory: &crate::directory::checkpoint::PendingVersion,
+        candidate: &Arc<crate::directory::checkpoint::PendingVersion>,
+        table: Option<&crate::write::table_core::Table>,
+    ) -> Result<Vec<Arc<ObjectRef>>, EngineError> {
+        let mut objects: Vec<Option<Arc<ObjectRef>>> = Vec::new();
+        let mut pending: Vec<(usize, String, Option<Arc<EncodedFile>>)> = Vec::new();
+        for (index, reused) in directory.shard_objects() {
+            if let Some(object) = reused {
+                objects.push(Some(object));
+                continue;
+            }
+            let name = format!("pk-shard-{index}");
+            if let Some(object) = state.objects.get(&name) {
+                objects.push(Some(object.clone()));
+                continue;
+            }
+            let cached = state.artifacts.get(&name).cloned();
+            objects.push(None);
+            pending.push((index, name, cached));
         }
-        let encoded = if let Some(encoded) = state.artifacts.get(&name) {
-            encoded.clone()
-        } else {
-            let bound = directory.shard_payload(index).len() as u64;
-            let encoded = self
-                .writer
-                .encode_artifact(bound, 4096, move || {
-                    Ok(ArtifactBytes {
-                        bytes: directory.shard_payload(index).to_vec(),
-                        metadata: (),
-                    })
-                })?
-                .wait()
-                .await?
-                .file;
-            state.artifacts.insert(name.clone(), encoded.clone());
-            encoded
+        if let Some(table) = table {
+            table
+                .checkpoint_timings
+                .exact_shards_rewritten
+                .fetch_add(pending.len() as u64, Ordering::Relaxed);
+        }
+        let limit = self.config.upload_concurrency.max(1);
+        let mut jobs = pending.into_iter();
+        let mut inflight = FuturesUnordered::new();
+        let deadline = state.deadline;
+        let launch = |index: usize, name: String, cached: Option<Arc<EncodedFile>>| {
+            let key = self.key(&name);
+            let writer = self.writer.clone();
+            let output = self.output.clone();
+            let candidate = candidate.clone();
+            async move {
+                let started = Instant::now();
+                let key = match key {
+                    Ok(key) => key,
+                    Err(error) => return Err((name, None, error)),
+                };
+                let (encoded, newly_encoded) = if let Some(encoded) = cached {
+                    (encoded, None)
+                } else {
+                    let bound = candidate.shard_payload(index).len() as u64;
+                    let encoded = match writer.encode_artifact(bound, 4096, move || {
+                        Ok(ArtifactBytes {
+                            bytes: candidate.shard_payload(index).to_vec(),
+                            metadata: (),
+                        })
+                    }) {
+                        Ok(ticket) => match ticket.wait().await {
+                            Ok(encoded) => encoded.file,
+                            Err(error) => return Err((name, None, error)),
+                        },
+                        Err(error) => return Err((name, None, error)),
+                    };
+                    (encoded.clone(), Some(encoded))
+                };
+                let uploaded = match writer.upload_object_owned(
+                    encoded,
+                    key,
+                    ObjectKind::PkShard,
+                    deadline,
+                    Some(output),
+                ) {
+                    Ok(ticket) => ticket.wait().await,
+                    Err(error) => Err(error),
+                };
+                let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                match uploaded {
+                    Ok(object) => Ok((index, name, object, elapsed_us)),
+                    Err(error) => Err((name, newly_encoded, error)),
+                }
+            }
         };
-        let object = self
-            .writer
-            .upload_object_owned(
-                encoded,
-                self.key(&name)?,
-                ObjectKind::PkShard,
-                state.deadline,
-                Some(self.output.clone()),
-            )?
-            .wait()
-            .await?;
-        state.objects.insert(name.clone(), object.clone());
-        state.artifacts.remove(&name);
-        Ok(object)
+        for (index, name, cached) in jobs.by_ref().take(limit) {
+            inflight.push(launch(index, name, cached));
+        }
+        let mut failure = None;
+        while let Some(result) = inflight.next().await {
+            match result {
+                Ok((index, name, object, elapsed_us)) => {
+                    state.objects.insert(name.clone(), object.clone());
+                    state.artifacts.remove(&name);
+                    if let Some(slot) = objects.get_mut(index) {
+                        *slot = Some(object);
+                    }
+                    if let Some(table) = table {
+                        table
+                            .checkpoint_timings
+                            .exact_shard_max_upload_us
+                            .fetch_max(elapsed_us, Ordering::Relaxed);
+                    }
+                    if failure.is_none()
+                        && let Some((next_index, next_name, next_cached)) = jobs.next()
+                    {
+                        inflight.push(launch(next_index, next_name, next_cached));
+                    }
+                }
+                Err((name, newly_encoded, error)) => {
+                    if let Some(encoded) = newly_encoded {
+                        state.artifacts.insert(name, encoded);
+                    }
+                    failure.get_or_insert(error);
+                }
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        objects
+            .into_iter()
+            .map(|object| object.ok_or_else(|| checkpoint::corrupt("missing uploaded PK shard")))
+            .collect()
     }
 }
 

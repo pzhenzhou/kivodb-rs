@@ -168,14 +168,21 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
             writer.reset_upload_stats();
             let started = Instant::now();
             let view = input.view;
+            let table_ref = self.table.upgrade();
             let work_view = view.clone();
             let work_config = config.clone();
+            let sort_timer = table_ref.as_ref().map(|table| {
+                crate::common::metrics::ElapsedMicros::start(
+                    &table.checkpoint_timings.sort_winners_us,
+                )
+            });
             let result = task::spawn_blocking(move || {
                 let mut directory = directory;
                 let sorted = sort::winners(&work_view, &mut directory, &work_config);
                 (directory, sorted)
             })
             .await;
+            drop(sort_timer);
             let (mut directory, sorted) = match result {
                 Ok(value) => value,
                 Err(e) => {
@@ -189,13 +196,20 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
             };
             let encoded = match sorted {
                 Ok(sorted) => {
-                    crate::checkpoint::analytics::data::encode(
+                    let encode_timer = table_ref.as_ref().map(|table| {
+                        crate::common::metrics::ElapsedMicros::start(
+                            &table.checkpoint_timings.data_encode_us,
+                        )
+                    });
+                    let res = crate::checkpoint::analytics::data::encode(
                         view.clone(),
                         sorted,
                         writer.clone(),
                         config.clone(),
                     )
-                    .await
+                    .await;
+                    drop(encode_timer);
+                    res
                 }
                 Err(error) => Err(error),
             };

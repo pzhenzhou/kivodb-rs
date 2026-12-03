@@ -228,6 +228,11 @@ impl Store {
         self.cache.get()?.as_ref()
     }
 
+    pub(super) fn is_warmable(&self) -> bool {
+        self.tiers()
+            .is_some_and(|cache| cache.memory().capacity() > 0)
+    }
+
     #[cfg(test)]
     pub(super) async fn flush_bytes(&self) -> usize {
         let cache = self.tiers().unwrap();

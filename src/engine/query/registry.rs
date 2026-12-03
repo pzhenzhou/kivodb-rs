@@ -336,6 +336,40 @@ impl Registration {
         self.metrics.scan_bytes(bytes);
     }
 
+    pub(crate) fn record_scan_open(&self) {
+        self.metrics.scan_open();
+    }
+
+    pub(crate) fn record_scan_segment_request(&self) {
+        self.metrics.scan_segment_request();
+    }
+
+    pub(crate) fn record_tail_chunk(&self) {
+        self.metrics.tail_chunk();
+    }
+
+    pub(crate) fn record_tail_stage1_survivors(&self, rows: u64) {
+        self.metrics.tail_stage1_survivors(rows);
+    }
+
+    pub(crate) fn record_tail_dynamic_extract(&self, rows: u64) {
+        self.metrics.tail_dynamic_extract(rows);
+    }
+
+    pub(crate) fn record_tail_poll_us(&self, micros: u64) {
+        self.metrics.tail_poll_us(micros);
+    }
+
+    pub(crate) fn record_read_async_spawn_to_poll(&self, elapsed: Duration) {
+        self.metrics
+            .read_async_spawn_to_poll_us(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
+    }
+
+    pub(crate) fn record_read_blocking_queue(&self, elapsed: Duration) {
+        self.metrics
+            .read_blocking_queue_us(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
+    }
+
     #[cfg(test)]
     pub(crate) fn metrics_sample(&self) -> ReadSample {
         self.metrics.sample()

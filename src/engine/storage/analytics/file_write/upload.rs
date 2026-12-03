@@ -187,14 +187,9 @@ impl<S: DataObjects> FileWriter<S> {
                     _active: held,
                     _protection: protection,
                 });
-                ObjectBytes::from_bytes(body, ANALYTICS_DATA_MAX_BYTES as usize)
-                    .map_err(EngineError::from)
-            })
-            .await
-            .map_err(join_error)
-            .and_then(|result| result)
-            .and_then(|body| {
-                // The reread source is hashed once; the adapter carries this proof.
+                let body = ObjectBytes::from_bytes(body, ANALYTICS_DATA_MAX_BYTES as usize)
+                    .map_err(EngineError::from)?;
+                // The reread source is hashed once off async workers; the adapter carries this proof.
                 let verified = VerifiedBytes::hash(body);
                 if verified.sha256() != expected {
                     return Err(changed_source());
@@ -208,9 +203,22 @@ impl<S: DataObjects> FileWriter<S> {
                     bytes: verified,
                     children,
                 })
-            });
+            })
+            .await
+            .map_err(join_error)
+            .and_then(|result| result);
             let result = match read {
                 Ok(VerifiedUpload { bytes, children }) => {
+                    let warm_bytes = owner
+                        .cache_warmer
+                        .as_ref()
+                        .filter(|_| {
+                            matches!(
+                                kind,
+                                ObjectKind::Data | ObjectKind::Bloom | ObjectKind::Selection
+                            )
+                        })
+                        .map(|_| bytes.bytes().clone());
                     match owner.upload_inner(file, key, bytes, kind, deadline).await {
                         Ok(artifact) => {
                             let recorded = if let Some(output) = recording
@@ -223,6 +231,12 @@ impl<S: DataObjects> FileWriter<S> {
                             } else {
                                 Ok(())
                             };
+                            if recorded.is_ok()
+                                && let (Some(warmer), Some(warm_bytes)) =
+                                    (&owner.cache_warmer, warm_bytes)
+                            {
+                                warmer.warm(artifact.object.clone(), kind, warm_bytes).await;
+                            }
                             recorded.map(|()| artifact)
                         }
                         Err(error) => Err(error),

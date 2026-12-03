@@ -1,10 +1,11 @@
 //! Physical rows and admission share the same encoder shape and history limits.
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 use arrow_select::concat::concat_batches;
+use arrow_select::interleave::interleave_record_batch;
 use arrow_select::take::take_record_batch;
 
 use crate::common::config::FileWriteConfig;
@@ -17,8 +18,8 @@ use crate::storage::analytics::file_write::{self, ArtifactBytes};
 use crate::storage::data_write::DataInput;
 
 /// Vectorized micro-batch size for checkpoint materialization, amortizing per-batch
-/// Arrow buffer overhead and grouping contiguous same-revision row takes.
-const MATERIALIZE_MICROBATCH_ROWS: usize = 512;
+/// Arrow buffer overhead via a single interleave across interleaved tail revisions.
+const MATERIALIZE_MICROBATCH_ROWS: usize = 4_096;
 const ROW_SORT_OVERHEAD_BYTES: u64 = 128;
 const BATCH_MATERIALIZE_OVERHEAD_BYTES: u64 = 256;
 
@@ -213,48 +214,60 @@ fn row_metadata_bytes(rows: &[super::sort::Row]) -> u64 {
 
 impl Materializer {
     fn take_microbatch(&self, rows: &[super::sort::Row]) -> Result<RecordBatch, EngineError> {
-        let mut chunks = Vec::new();
-        let mut start = 0;
-        while start < rows.len() {
-            let revision = rows[start].revision;
-            let mut end = start + 1;
-            while end < rows.len() && rows[end].revision == revision {
-                end += 1;
-            }
-            let raw = self
-                .view
-                .tail()
-                .record(revision)
-                .ok_or_else(|| super::super::corrupt("missing captured winner revision"))?;
-            let crate::domain::record::RecordBody::Data {
-                payload: Some(payload),
-                mutations,
-                ..
-            } = &raw.record.body
-            else {
-                return Err(super::super::corrupt("winner without payload"));
-            };
-            let mut indices = Vec::with_capacity(end - start);
-            for row in &rows[start..end] {
-                if row.payload_row >= payload.num_rows() as u64
-                    || mutations
-                        .get(row.mutation as usize)
-                        .is_none_or(|mutation| mutation.payload_row != Some(row.payload_row))
-                {
-                    return Err(super::super::corrupt("winner payload ordinal"));
+        let mut source_map: HashMap<u64, usize> = HashMap::new();
+        let mut sources: Vec<&RecordBatch> = Vec::new();
+        let mut mutations_by_source: Vec<&[crate::domain::record::Mutation]> = Vec::new();
+        let mut indices: Vec<(usize, usize)> = Vec::with_capacity(rows.len());
+        for row in rows {
+            let source_idx = match source_map.get(&row.revision) {
+                Some(&idx) => idx,
+                None => {
+                    let raw =
+                        self.view.tail().record(row.revision).ok_or_else(|| {
+                            super::super::corrupt("missing captured winner revision")
+                        })?;
+                    let crate::domain::record::RecordBody::Data {
+                        payload: Some(payload),
+                        mutations,
+                        ..
+                    } = &raw.record.body
+                    else {
+                        return Err(super::super::corrupt("winner without payload"));
+                    };
+                    let idx = sources.len();
+                    source_map.insert(row.revision, idx);
+                    sources.push(payload);
+                    mutations_by_source.push(mutations.as_slice());
+                    idx
                 }
-                indices.push(row.payload_row);
+            };
+            let payload = sources[source_idx];
+            let mutations = mutations_by_source[source_idx];
+            if row.payload_row >= payload.num_rows() as u64
+                || mutations
+                    .get(row.mutation as usize)
+                    .is_none_or(|mutation| mutation.payload_row != Some(row.payload_row))
+            {
+                return Err(super::super::corrupt("winner payload ordinal"));
             }
-            let taken = take_record_batch(payload, &UInt64Array::from(indices))
-                .map_err(super::super::corrupt)?;
-            chunks.push(taken);
-            start = end;
+            indices.push((source_idx, row.payload_row as usize));
         }
-        if chunks.len() == 1 {
-            return Ok(chunks.pop().expect("single microbatch chunk"));
+        if sources.len() == 1 {
+            let source = sources[0];
+            let start = indices[0].1;
+            let contiguous = indices
+                .iter()
+                .enumerate()
+                .all(|(offset, &(_, row_idx))| row_idx == start + offset);
+            if contiguous {
+                return Ok(source.slice(start, indices.len()));
+            }
+            let take_ids = UInt64Array::from_iter_values(
+                indices.into_iter().map(|(_, row_idx)| row_idx as u64),
+            );
+            return take_record_batch(source, &take_ids).map_err(super::super::corrupt);
         }
-        let schema = chunks[0].schema();
-        concat_batches(&schema, chunks.iter()).map_err(super::super::corrupt)
+        interleave_record_batch(&sources, &indices).map_err(super::super::corrupt)
     }
 
     async fn fill_stage(&mut self, limit: usize) -> Result<Vec<super::sort::Row>, EngineError> {
@@ -435,18 +448,19 @@ pub(crate) async fn encode_block<
                     let bound = codec
                         .bind(&definition, &logical)
                         .map_err(super::super::key_error)?;
-                    let keys = (0..logical.num_rows()).map(|row| {
-                        bound
-                            .encode_row(row as u64)
-                            .map_err(super::super::key_error)?
-                            .named
-                            .into_iter()
-                            .find(|(id, _)| *id == key_id)
-                            .map(|(_, key)| key.as_bytes().to_vec())
-                            .ok_or_else(|| super::super::corrupt("missing declared Bloom key"))
-                    });
+                    let mut scratch = Vec::new();
+                    let bytes =
+                        bloom::encode_with(logical.num_rows() as u64, caps.encoded, |insert| {
+                            for row in 0..logical.num_rows() {
+                                bound
+                                    .encode_named_key_into(key_id, row, &mut scratch)
+                                    .map_err(super::super::key_error)?;
+                                insert(&scratch);
+                            }
+                            Ok(())
+                        })?;
                     Ok(ArtifactBytes {
-                        bytes: bloom::encode(logical.num_rows() as u64, keys, caps.encoded)?,
+                        bytes,
                         metadata: (),
                     })
                 })?

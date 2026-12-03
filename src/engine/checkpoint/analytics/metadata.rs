@@ -55,6 +55,8 @@ pub(crate) fn statistics(
                 let mut minimum: Option<Extremum> = None;
                 let mut maximum: Option<Extremum> = None;
                 let mut comparable = true;
+                let mut encoder: Option<crate::index::ScalarEncoder<'_>> = None;
+                let mut scratch = Vec::new();
                 for row in 0..array.len() {
                     if array.is_null(row) || parents.iter().any(|p| p.is_null(row)) {
                         nulls += 1;
@@ -63,22 +65,46 @@ pub(crate) fn statistics(
                     if !comparable {
                         continue;
                     }
-                    match crate::index::scalar_value(
-                        array.as_ref(),
-                        &declared.logical_type,
-                        row,
-                        self.key_cap,
-                    ) {
-                        Ok(key) => {
-                            if minimum.as_ref().is_none_or(|value| key < value.key) {
+                    let bound = match encoder.as_ref() {
+                        Some(bound) => bound,
+                        None => match crate::index::ScalarEncoder::bind(
+                            array.as_ref(),
+                            &declared.logical_type,
+                        ) {
+                            Ok(bound) => encoder.insert(bound),
+                            Err(
+                                crate::index::KeyError::ResourceExhausted { .. }
+                                | crate::index::KeyError::Unsupported(_),
+                            ) => {
+                                comparable = false;
+                                minimum = None;
+                                maximum = None;
+                                continue;
+                            }
+                            Err(error) => return Err(super::super::key_error(error)),
+                        },
+                    };
+                    match bound.encode_into(row, self.key_cap, &mut scratch) {
+                        Ok(()) => {
+                            if let Some(current) = minimum.as_mut() {
+                                if scratch.as_slice() < current.key.as_slice() {
+                                    current.key.clone_from(&scratch);
+                                    current.row = row as u64;
+                                }
+                            } else {
                                 minimum = Some(Extremum {
-                                    key: key.clone(),
+                                    key: scratch.clone(),
                                     row: row as u64,
                                 });
                             }
-                            if maximum.as_ref().is_none_or(|value| key > value.key) {
+                            if let Some(current) = maximum.as_mut() {
+                                if scratch.as_slice() > current.key.as_slice() {
+                                    current.key.clone_from(&scratch);
+                                    current.row = row as u64;
+                                }
+                            } else {
                                 maximum = Some(Extremum {
-                                    key,
+                                    key: scratch.clone(),
                                     row: row as u64,
                                 });
                             }
@@ -428,6 +454,257 @@ mod statistics_tests {
         assert_eq!(actual, stats);
         assert_eq!(actual.column(0).data_type(), &DataType::UInt64);
         assert_eq!(actual.column(3).data_type(), &DataType::Int64);
+    }
+
+    #[test]
+    fn named_key_bloom_matches_full_row_encode_byte_for_byte() {
+        use crate::index::KeyCodec;
+
+        let spec: crate::catalog::TableSpec = serde_json::from_value(serde_json::json!({
+            "name": "bloom_equiv",
+            "columns": {
+                "id": {"type": "int64"},
+                "tenant": {"type": "utf8"},
+                "device": {"type": "utf8"}
+            },
+            "keys": {
+                "pk": ["id"],
+                "by_tenant": ["tenant"],
+                "by_device": ["device"]
+            },
+            "primary_key": "pk",
+            "value": {"mode": "nested", "nullable": true, "fields": {"dummy": {"type": "int32", "nullable": true}}}
+        }))
+        .unwrap();
+        let definition = spec
+            .compile(
+                crate::api::LogIdentity {
+                    table_id: "t".into(),
+                    history_epoch: "h".into(),
+                },
+                &Default::default(),
+            )
+            .unwrap();
+        let tenant_key = definition
+            .keys()
+            .iter()
+            .find(|k| k.name == "by_tenant")
+            .unwrap()
+            .id;
+        let dummy_field = Arc::new(Field::new("dummy", DataType::Int32, true));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("device", DataType::Utf8, false),
+            Field::new(
+                "value",
+                DataType::Struct(vec![dummy_field.clone()].into()),
+                true,
+            ),
+        ]));
+        let value_col = StructArray::new(
+            vec![dummy_field].into(),
+            vec![Arc::new(arrow_array::Int32Array::from(vec![
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(4),
+            ]))],
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(arrow_array::Int64Array::from(vec![10, 20, 30, 40])),
+                Arc::new(arrow_array::StringArray::from(vec![
+                    "alpha",
+                    "beta\0zero",
+                    "gamma",
+                    "alpha",
+                ])),
+                Arc::new(arrow_array::StringArray::from(vec!["d1", "d2", "d3", "d4"])),
+                Arc::new(value_col),
+            ],
+        )
+        .unwrap();
+        let codec = KeyCodec::new(definition.limits());
+        let bound = codec.bind(&definition, &batch).unwrap();
+
+        let reference_keys = (0..batch.num_rows()).map(|row| {
+            let encoded = bound.encode_row(row as u64).unwrap();
+            let (_, key) = encoded
+                .named
+                .into_iter()
+                .find(|(id, _)| *id == tenant_key)
+                .unwrap();
+            Ok(key.as_bytes().to_vec())
+        });
+        let reference =
+            zonemap::bloom::encode(batch.num_rows() as u64, reference_keys, 1 << 20).unwrap();
+
+        let mut scratch = Vec::new();
+        let fast = zonemap::bloom::encode_with(batch.num_rows() as u64, 1 << 20, |insert| {
+            for row in 0..batch.num_rows() {
+                bound
+                    .encode_named_key_into(tenant_key, row, &mut scratch)
+                    .unwrap();
+                insert(&scratch);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fast, reference);
+    }
+
+    #[test]
+    fn scalar_encoder_and_statistics_handle_decimal_cap_and_struct_parent_nulls() {
+        use arrow_buffer::NullBuffer;
+
+        use crate::common::config::SchemaLimits;
+        use crate::index::{ScalarEncoder, scalar_value};
+
+        // Verify Decimal128 ScalarEncoder matches scalar_value byte-for-byte.
+        let dec = arrow_array::Decimal128Array::from(vec![Some(-500), Some(0), Some(12345)])
+            .with_precision_and_scale(10, 2)
+            .unwrap();
+        let dec_ty = LogicalType::Decimal {
+            precision: 10,
+            scale: 2,
+        };
+        let enc = ScalarEncoder::bind(&dec, &dec_ty).unwrap();
+        let mut scratch = Vec::new();
+        for row in 0..dec.len() {
+            enc.encode_into(row, 1024, &mut scratch).unwrap();
+            assert_eq!(scratch, scalar_value(&dec, &dec_ty, row, 1024).unwrap());
+        }
+
+        // Verify statistics with nested Struct parent NULLs and oversized string key_cap fallback.
+        let limits = SchemaLimits {
+            max_key_bytes: 16,
+            ..SchemaLimits::default()
+        };
+        let spec: crate::catalog::TableSpec = serde_json::from_value(serde_json::json!({
+            "name": "stats_equiv",
+            "columns": {
+                "id": {"type": "int64"},
+                "big": {"type": "utf8", "nullable": true}
+            },
+            "keys": {"pk": ["id"]},
+            "primary_key": "pk",
+            "value": {
+                "mode": "nested",
+                "nullable": true,
+                "fields": {"score": {"type": "int32", "nullable": false}}
+            }
+        }))
+        .unwrap();
+        let definition = spec
+            .compile(
+                crate::api::LogIdentity {
+                    table_id: "t".into(),
+                    history_epoch: "h".into(),
+                },
+                &limits,
+            )
+            .unwrap();
+        let child_field = Arc::new(Field::new("score", DataType::Int32, false));
+        let struct_array = StructArray::try_new(
+            vec![child_field.clone()].into(),
+            vec![Arc::new(arrow_array::Int32Array::from(vec![100, 10, 50])) as ArrayRef],
+            Some(NullBuffer::from(vec![false, true, true])),
+        )
+        .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("big", DataType::Utf8, true),
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Struct(vec![child_field].into()), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(arrow_array::StringArray::from(vec![
+                    Some("ok"),
+                    Some("exceeds_sixteen_bytes_key_cap"),
+                    None,
+                ])),
+                Arc::new(arrow_array::Int64Array::from(vec![3, 1, 2])),
+                Arc::new(struct_array),
+            ],
+        )
+        .unwrap();
+        let caps = ArtifactCaps {
+            encoded: 1 << 20,
+            decoded: 1 << 20,
+        };
+        let stats = statistics(&definition, &batch, caps, None).unwrap();
+        // big (field 0): oversized key makes min/max NULL while preserving null_count=1
+        assert!(stats.column(0).is_null(0));
+        assert!(stats.column(1).is_null(0));
+        assert_eq!(
+            stats
+                .column(2)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap()
+                .value(0),
+            1
+        );
+        // id (field 1): min=1, max=3, nulls=0
+        assert_eq!(
+            stats
+                .column(3)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap()
+                .value(0),
+            1
+        );
+        assert_eq!(
+            stats
+                .column(4)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap()
+                .value(0),
+            3
+        );
+        assert_eq!(
+            stats
+                .column(5)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap()
+                .value(0),
+            0
+        );
+        // value.score: row 0 has parent NULL -> min=10, max=50, nulls=1 (100 excluded!)
+        assert_eq!(
+            stats
+                .column(6)
+                .as_any()
+                .downcast_ref::<arrow_array::Int32Array>()
+                .unwrap()
+                .value(0),
+            10
+        );
+        assert_eq!(
+            stats
+                .column(7)
+                .as_any()
+                .downcast_ref::<arrow_array::Int32Array>()
+                .unwrap()
+                .value(0),
+            50
+        );
+        assert_eq!(
+            stats
+                .column(8)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap()
+                .value(0),
+            1
+        );
     }
 }
 

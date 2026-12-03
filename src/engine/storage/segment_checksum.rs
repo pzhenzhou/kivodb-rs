@@ -273,6 +273,13 @@ struct VerifyingSource {
     checksums: Arc<[u32]>,
 }
 
+static CRC_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Cumulative segment bytes verified by `VerifyingSource` across this process.
+pub(crate) fn crc_bytes() -> u64 {
+    CRC_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl SegmentSource for VerifyingSource {
     fn request(&self, id: SegmentId) -> SegmentFuture {
         let expected = self.checksums.get(*id as usize).copied();
@@ -283,7 +290,9 @@ impl SegmentSource for VerifyingSource {
             let bytes = handle
                 .as_host_opt()
                 .ok_or_else(|| vortex_err!("segment {id} is not in host memory"))?;
-            if crc32c::crc32c(bytes.as_slice()) != expected {
+            let slice = bytes.as_slice();
+            CRC_BYTES.fetch_add(slice.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            if crc32c::crc32c(slice) != expected {
                 vortex_bail!("segment {id} checksum mismatch");
             }
             Ok(handle)

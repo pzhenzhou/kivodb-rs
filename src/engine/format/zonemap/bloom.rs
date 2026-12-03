@@ -10,10 +10,25 @@ const ANALYTICS_BLOOM_HASHES: u32 = 7;
 
 /// File-bound filters use a versioned library bit layout and stable typed-key
 /// hashes. Rust's Hash trait and randomized default seeds never define the wire.
+#[cfg(test)]
 pub(crate) fn encode(
     rows: u64,
     keys: impl IntoIterator<Item = Result<Vec<u8>, EngineError>>,
     cap: u64,
+) -> Result<Vec<u8>, EngineError> {
+    encode_with(rows, cap, |insert| {
+        for key in keys {
+            insert(&key?);
+        }
+        Ok(())
+    })
+}
+
+/// Zero-allocation streaming Bloom encoder using a caller-supplied callback.
+pub(crate) fn encode_with(
+    rows: u64,
+    cap: u64,
+    feed: impl FnOnce(&mut dyn FnMut(&[u8])) -> Result<(), EngineError>,
 ) -> Result<Vec<u8>, EngineError> {
     let bits = rows
         .checked_mul(ANALYTICS_BLOOM_BITS_PER_ROW)
@@ -27,12 +42,13 @@ pub(crate) fn encode(
     let mut filter = fastbloom::BloomFilter::with_num_bits(bits as usize)
         .seed(&0)
         .hashes(ANALYTICS_BLOOM_HASHES);
-    for key in keys {
-        let digest = object_store::digest(&key?);
-        filter.insert_hash(u64::from_le_bytes(
-            digest[..8].try_into().map_err(failure::corrupt)?,
-        ));
-    }
+    let mut insert = |key: &[u8]| {
+        let digest = object_store::digest(key);
+        let mut prefix = [0; 8];
+        prefix.copy_from_slice(&digest[..8]);
+        filter.insert_hash(u64::from_le_bytes(prefix));
+    };
+    feed(&mut insert)?;
     let mut bytes = b"KIVOBL01".to_vec();
     bytes.extend_from_slice(&filter.num_hashes().to_le_bytes());
     bytes.extend_from_slice(&(filter.as_slice().len() as u64).to_le_bytes());

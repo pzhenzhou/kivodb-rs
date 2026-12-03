@@ -170,7 +170,9 @@ impl QueryService {
         let (planned, outcome) = oneshot::channel();
         let service = self.clone();
         let owner = registration.clone();
+        let spawned_at = Instant::now();
         self.read.spawn(async move {
+            owner.record_read_async_spawn_to_poll(spawned_at.elapsed());
             let binding = service
                 .plan_request(&owner, &table, request, limits, &mut drop_started, pending)
                 .await;
@@ -316,6 +318,12 @@ impl QueryService {
 
     pub(crate) fn cache_sample(&self) -> CacheSample {
         self.cache.sample()
+    }
+
+    pub(crate) fn cache_warmer(
+        &self,
+    ) -> Arc<dyn crate::storage::analytics::file_write::ObjectCacheWarm> {
+        self.cache.clone()
     }
 
     pub(crate) fn list(&self) -> Result<Vec<QueryInfo>, EngineError> {
@@ -477,11 +485,16 @@ impl QueryService {
         let resolution = self.hooks.resolution_probe();
         let snapshot = snapshot
             .with_grant(grant.delta)
-            .resolve(&self.read, &self.config.write, move || {
-                #[cfg(test)]
-                resolution.check();
-                cancellation.is_cancelled()
-            })
+            .resolve_measured(
+                &self.read,
+                &self.config.write,
+                Some(registration.clone()),
+                move || {
+                    #[cfg(test)]
+                    resolution.check();
+                    cancellation.is_cancelled()
+                },
+            )
             .await?;
         // Report the pinned revision here. A later read of the table's live
         // watermarks could describe a different snapshot.

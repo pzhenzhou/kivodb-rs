@@ -257,6 +257,7 @@ async fn b2_1_base_nested_schema_matches_last_put_model() {
     fixture.checkpoint().await;
     assert!(fixture.table.read_view().unwrap().roots.live().is_empty());
     fixture.reset_reads();
+    crate::query::cache_tests::clear(&fixture.table.inner.service.queries).await;
     fixture.check_sql().await;
     assert!(!fixture.memory.ranges.lock().unwrap().requests.is_empty());
     fixture.db.close().await.unwrap();
@@ -298,8 +299,25 @@ async fn b2_3_ranges_share_one_deletion_read() {
     fixture.put(vec![3, 16_384, 19_999], 1).await;
     fixture.checkpoint().await;
     fixture.reset_reads();
+    crate::query::cache_tests::clear(&fixture.table.inner.service.queries).await;
+    let sample_before = fixture.table.read_sample();
     fixture.check(&fixture.read("SELECT * FROM base_model").await);
+    let sample_after = fixture.table.read_sample();
     let files = fixture.files();
+    assert_eq!(
+        sample_after.scan_opens - sample_before.scan_opens,
+        files.len() as u64,
+        "each candidate base file must open once even when row_count > 16,384"
+    );
+    assert_eq!(
+        fixture
+            .read("SELECT id FROM base_model LIMIT 10")
+            .await
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>(),
+        10
+    );
     let large = files
         .iter()
         .find(|f| f.data().row_count() > 16_384)
@@ -392,6 +410,7 @@ async fn b2_6_projection_reads_fewer_bytes_without_internal_columns() {
     fixture.put((0..256).collect(), 0).await;
     fixture.checkpoint().await;
     fixture.reset_reads();
+    crate::query::cache_tests::clear(&fixture.table.inner.service.queries).await;
     fixture.check(&fixture.read("SELECT * FROM base_model").await);
     let wide: u64 = fixture
         .memory
