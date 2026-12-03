@@ -17,6 +17,9 @@ pub(in crate::write) struct Hooks {
     pub(in crate::write) pause_ingest: AtomicBool,
     pub(in crate::write) ingest_entered: AtomicBool,
     pub(super) resume: Notify,
+    pub(in crate::write) pause_mutation_lookup: AtomicBool,
+    pub(in crate::write) mutation_lookup_entered: AtomicBool,
+    pub(in crate::write) mutation_lookup_resume: Notify,
 }
 impl Hooks {
     pub fn before_prepare(&self, b: &RecordBatch) {
@@ -50,11 +53,23 @@ impl Hooks {
         }
     }
 
+    pub async fn after_mutation_lookup(&self) {
+        if self.pause_mutation_lookup.swap(false, Ordering::AcqRel) {
+            let notified = self.mutation_lookup_resume.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            self.mutation_lookup_entered.store(true, Ordering::Release);
+            notified.await;
+        }
+    }
+
     pub(in crate::write) fn release(&self) {
         self.prepare.lock().unwrap().2 = true;
         self.changed.notify_all();
         self.pause_ingest.store(false, Ordering::Release);
         self.resume.notify_one();
+        self.pause_mutation_lookup.store(false, Ordering::Release);
+        self.mutation_lookup_resume.notify_waiters();
     }
 }
 pub(in crate::write) fn config(dir: &tempfile::TempDir) -> KivoConfig {

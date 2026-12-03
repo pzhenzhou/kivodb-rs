@@ -1,13 +1,13 @@
 //! PK artifacts use the same output identity, receipt cache and CAS as data.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::Instant;
 
 use tokio::task;
 
 use super::{FreezeState, Ready, RetirementCandidates};
 use crate::checkpoint;
 use crate::common::config::ArtifactCaps;
+use crate::common::metrics::ElapsedMicros;
 use crate::directory::checkpoint::base_snapshot;
 use crate::directory::{DirectorySnapshot, ExactLocation, Generation};
 use crate::domain::error::EngineError;
@@ -76,7 +76,10 @@ impl<S: DataObjects + 'static> Ready<S> {
             encoded: object_bytes,
             decoded: object_bytes.saturating_mul(3),
         };
-        let prepare_started = Instant::now();
+        let table_ref = self.table().ok();
+        let prepare_timer = table_ref
+            .as_ref()
+            .map(|table| ElapsedMicros::start(&table.checkpoint_timings.exact_prepare_us));
         let permit = self
             .exact_work
             .clone()
@@ -91,11 +94,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         })
         .await
         .map_err(checkpoint::worker_error)?;
-        if let Ok(table) = self.table() {
-            table
-                .checkpoint_timings
-                .record_exact_prepare(prepare_started.elapsed());
-        }
+        drop(prepare_timer);
         let prepared = match prepared {
             Err(EngineError::ReservationRejected(rejection))
                 if rejection.dimension == "exact memory layers" =>
@@ -140,21 +139,22 @@ impl<S: DataObjects + 'static> Ready<S> {
                     .await?;
                 self.output.borrowed_metadata(identity, &bytes, caps)?;
             }
-            let shard_started = Instant::now();
-            let mut objects = Vec::new();
-            for (index, reused) in directory.shard_objects() {
-                let object = if let Some(object) = reused {
-                    object
-                } else {
-                    self.exact_shard(state, index, candidate.clone()).await?
-                };
-                objects.push(object);
-            }
-            if let Ok(table) = self.table() {
-                table
-                    .checkpoint_timings
-                    .record_exact_shard_upload(shard_started.elapsed());
-            }
+            let objects = {
+                let table_ref = self.table().ok();
+                let _timer = table_ref.as_ref().map(|table| {
+                    ElapsedMicros::start(&table.checkpoint_timings.exact_shard_upload_us)
+                });
+                let mut objects = Vec::new();
+                for (index, reused) in directory.shard_objects() {
+                    let object = if let Some(object) = reused {
+                        object
+                    } else {
+                        self.exact_shard(state, index, candidate.clone()).await?
+                    };
+                    objects.push(object);
+                }
+                objects
+            };
             directory.bind_shards(objects)?;
             let snapshot = directory.clone();
             let permit = self

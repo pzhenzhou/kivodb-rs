@@ -397,15 +397,7 @@ fn multi_key_put_reservation_bounds_snapshot_roots_without_secondary_maps() {
         ingested_at: Instant::now(),
         tail_bounds: std::sync::OnceLock::new(),
     });
-    let mut root = imbl::OrdMap::new();
-    root.insert(1, record);
-    let pin = RunPin {
-        reader: None,
-        identity: eight_definition.identity().clone(),
-        after: 0,
-        through: 1,
-        root,
-    };
+    let pin = RunPin::from_records(eight_definition.identity().clone(), 0, [record]);
     let write_config = WriteConfig {
         index_workspace_bytes: eight_scratch + raw_bytes,
         ..Default::default()

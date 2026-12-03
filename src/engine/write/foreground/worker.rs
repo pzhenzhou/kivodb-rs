@@ -334,18 +334,19 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
             };
             match work {
                 Work::Put(p) => pending.push_back(*p),
-                Work::Mutation(accepted, kind, input, columns) => {
+                Work::Mutation(prefetched) => {
+                    let accepted = prefetched.accepted.clone();
                     if table.service.health.is_failed() {
                         accepted.fail("worker::run", failed());
                         continue;
                     }
-                    match super::mutation::prepare(accepted.clone(), kind, input, columns).await {
+                    match super::mutation::finish(*prefetched).await {
                         Ok(p) => {
                             isolated = true;
                             pending.push_back(p);
                         }
                         Err(e) => {
-                            accepted.fail("worker::run -> mutation::prepare", e);
+                            accepted.fail("worker::run -> mutation::finish", e);
                             continue;
                         }
                     }

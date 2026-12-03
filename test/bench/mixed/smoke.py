@@ -78,6 +78,9 @@ def check_device_rich(binary, output):
     mixed_end = report["rounds"][1]["after_drain"]
     assert mixed_end["write_put_requests"] > 0, mixed_end
     assert mixed_end["write_mutation_requests"] > 0, mixed_end
+    assert "write_mutation_relookups" in mixed_end, mixed_end
+    assert mixed_end["write_mutation_base_files"] > 0, mixed_end
+    assert mixed_end["write_mutation_base_rows"] > 0, mixed_end
     assert mixed_end["write_wal_append_us"] > 0, mixed_end
     assert mixed_end["index_publications"] > 0, mixed_end
     assert mixed_end["checkpoint_exact_prepare_us"] > 0, mixed_end

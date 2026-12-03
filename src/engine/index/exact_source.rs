@@ -1,6 +1,6 @@
 //! Same-manifest validation between an exact directory and Q's PK lookup contract.
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 
 use futures_util::future::BoxFuture;
 use tokio::sync::Semaphore;
@@ -13,6 +13,7 @@ use super::base::{
 use super::exact::{ExactLocation, Generation};
 #[cfg(test)]
 use super::exact_tests;
+use crate::common::metrics::ElapsedMicros;
 use crate::domain::error::EngineError;
 use crate::storage::analytics::{DataFileRef, ObjectRef, SELECTION_PAGE_ROWS, SelectionMode};
 
@@ -91,15 +92,12 @@ impl PkSnapshot for ExactPkSource {
             } else {
                 None
             };
-            let wait_started = Instant::now();
+            let wait_timer = self.wait_us.as_deref().map(ElapsedMicros::start);
             let permit = time::timeout_at(deadline, self.work.clone().acquire_owned())
                 .await
                 .map_err(|_| expired())?
                 .map_err(|_| EngineError::Closed)?;
-            if let Some(wait_us) = &self.wait_us {
-                let elapsed = u64::try_from(wait_started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                wait_us.fetch_add(elapsed, Ordering::Relaxed);
-            }
+            drop(wait_timer);
             let snapshot = request.snapshot.clone();
             let output_bytes = request.output_bytes;
             let lease = request.lease.clone();

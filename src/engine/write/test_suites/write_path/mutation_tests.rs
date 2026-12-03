@@ -403,3 +403,123 @@ async fn correctness_dictionary_keys_survive_wal_and_checkpoint() {
     assert_eq!(rows(&w, "").await, expected[1..]);
     db.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_lookup_does_not_block_concurrent_put() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use tokio::time;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = configured(&dir);
+    let db = Database::initialize(Arc::new(Memory::default()), config, "db".into())
+        .await
+        .unwrap();
+    let id = events(&db).await;
+    let w = db.writer(&id).unwrap();
+    w.put(Put {
+        records: cols(&[1], Some(&[10]), Some(&[Some("init")])),
+        timeout: None,
+    })
+    .await
+    .unwrap();
+    w.inner
+        .hooks
+        .pause_mutation_lookup
+        .store(true, Ordering::Release);
+    let update = w
+        .try_submit_update(Update {
+            records: cols(&[1], Some(&[20]), None),
+            timeout: None,
+        })
+        .unwrap();
+    time::timeout(Duration::from_secs(5), async {
+        while !w
+            .inner
+            .hooks
+            .mutation_lookup_entered
+            .load(Ordering::Acquire)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("update must reach mutation lookup hook");
+    let put_result = time::timeout(
+        Duration::from_secs(2),
+        w.put(Put {
+            records: cols(&[2], Some(&[30]), Some(&[Some("two")])),
+            timeout: None,
+        }),
+    )
+    .await;
+    w.inner.hooks.mutation_lookup_resume.notify_waiters();
+    put_result
+        .expect("Put must commit while Update is paused outside commit loop")
+        .unwrap();
+    update.wait().await.unwrap();
+    assert_eq!(
+        rows(&w, "").await,
+        vec![(1, 20, Some("init".into())), (2, 30, Some("two".into()))]
+    );
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_conflicting_update_relooks_up_and_preserves_both_columns() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use tokio::time;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = configured(&dir);
+    let db = Database::initialize(Arc::new(Memory::default()), config, "db".into())
+        .await
+        .unwrap();
+    let id = events(&db).await;
+    let w = db.writer(&id).unwrap();
+    w.put(Put {
+        records: cols(&[1], Some(&[10]), Some(&[Some("init")])),
+        timeout: None,
+    })
+    .await
+    .unwrap();
+    // Pause M2 right after it prefetches key 1 at I0 (rank=10, value="init").
+    w.inner
+        .hooks
+        .pause_mutation_lookup
+        .store(true, Ordering::Release);
+    let m2 = w
+        .try_submit_update(Update {
+            records: cols(&[1], None, Some(&[Some("from-m2")])),
+            timeout: None,
+        })
+        .unwrap();
+    time::timeout(Duration::from_secs(5), async {
+        while !w
+            .inner
+            .hooks
+            .mutation_lookup_entered
+            .load(Ordering::Acquire)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("M2 must pause after prefetch");
+    // Commit M1 on the same key modifying a different column (rank=99).
+    w.update(Update {
+        records: cols(&[1], Some(&[99]), None),
+        timeout: None,
+    })
+    .await
+    .unwrap();
+    // Release M2: finish must detect the key conflict in (I0, I1] and relookup at I1.
+    w.inner.hooks.mutation_lookup_resume.notify_waiters();
+    m2.wait().await.unwrap();
+    assert_eq!(rows(&w, "").await, vec![(1, 99, Some("from-m2".into()))]);
+    assert_eq!(w.write_totals().mutation_relookups, 1);
+    db.close().await.unwrap();
+}

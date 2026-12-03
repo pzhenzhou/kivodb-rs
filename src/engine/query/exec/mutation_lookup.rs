@@ -21,6 +21,8 @@ use crate::query::{QueryService, QuerySnapshot, Visibility};
 pub(crate) struct MutationRows {
     pub present: BTreeSet<EncodedKey>,
     pub batches: Vec<RecordBatch>,
+    pub base_files: u64,
+    pub base_rows: u64,
     _charge: Arc<MemoryReservation>,
 }
 
@@ -69,6 +71,16 @@ impl QueryService {
                 let hits = KeyLookup::new(&snapshot, budget, registration.clone(), charge.clone())
                     .lookup(&keys)
                     .await?;
+                let mut distinct_base_files = BTreeSet::new();
+                let mut base_rows = 0_u64;
+                for hit in &hits {
+                    if let KeyHit::Base(location) = hit {
+                        base_rows += 1;
+                        distinct_base_files.insert(location.file.encoded());
+                    }
+                }
+                let base_files = distinct_base_files.len() as u64;
+                drop(distinct_base_files);
                 let present = keys
                     .into_iter()
                     .zip(&hits)
@@ -104,6 +116,8 @@ impl QueryService {
                 Ok(MutationRows {
                     present,
                     batches,
+                    base_files,
+                    base_rows,
                     _charge: charge,
                 })
             })

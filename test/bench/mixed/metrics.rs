@@ -207,7 +207,7 @@ pub fn persist(dir: &Path, report: &Value) -> Result<()> {
     if rounds.clone().next().is_some() {
         writeln!(
             summary,
-            "\n### Stage & thread CPU probe (load window deltas)\n\n| Round | Thread CPU (s) | Put prepQ / commitQ (ms/req) | Mut prep / lookup / merge (ms) | WAL append / sync (ms) | Exact wait / prep / shardUp / install (ms) | Overlay rebase (ms) |\n|---|---|---:|---:|---:|---:|---:|"
+            "\n### Stage & thread CPU probe (load window deltas)\n\n| Round | Thread CPU (s) | Put prepQ / commitQ (ms/req) | Mut prep / lookup / merge (ms) | Mut relookups | Mut base files / rows | WAL append / sync (ms) | Exact wait / prep / shardUp / install (ms) | Overlay rebase (ms) |\n|---|---|---:|---:|---:|---:|---:|---:|---:|"
         )?;
         for round in rounds {
             let delta = |key: &str| -> u64 {
@@ -230,6 +230,9 @@ pub fn persist(dir: &Path, report: &Value) -> Result<()> {
             let mut_prep_ms = delta("write_mutation_prepare_us") as f64 / 1000.0;
             let mut_lookup_ms = delta("write_mutation_lookup_us") as f64 / 1000.0;
             let mut_merge_ms = delta("write_mutation_merge_us") as f64 / 1000.0;
+            let mut_relookups = delta("write_mutation_relookups");
+            let mut_base_files = delta("write_mutation_base_files");
+            let mut_base_rows = delta("write_mutation_base_rows");
             let wal_append_ms = delta("write_wal_append_us") as f64 / 1000.0;
             let wal_sync_ms = delta("write_wal_sync_us") as f64 / 1000.0;
             let exact_wait_ms = delta("index_exact_work_wait_us") as f64 / 1000.0;
@@ -239,7 +242,7 @@ pub fn persist(dir: &Path, report: &Value) -> Result<()> {
             let overlay_ms = delta("checkpoint_overlay_rebase_us") as f64 / 1000.0;
             writeln!(
                 summary,
-                "| {} | {} | {:.2} / {:.2} | {:.1} / {:.1} / {:.1} | {:.1} / {:.1} | {:.1} / {:.1} / {:.1} / {:.1} | {:.1} |",
+                "| {} | {} | {:.2} / {:.2} | {:.1} / {:.1} / {:.1} | {} | {} / {} | {:.1} / {:.1} | {:.1} / {:.1} / {:.1} / {:.1} | {:.1} |",
                 round["round_id"],
                 thread_cpu,
                 prep_q_ms,
@@ -247,6 +250,9 @@ pub fn persist(dir: &Path, report: &Value) -> Result<()> {
                 mut_prep_ms,
                 mut_lookup_ms,
                 mut_merge_ms,
+                mut_relookups,
+                mut_base_files,
+                mut_base_rows,
                 wal_append_ms,
                 wal_sync_ms,
                 exact_wait_ms,

@@ -35,6 +35,12 @@ impl EncodedKey {
     }
 }
 
+impl std::borrow::Borrow<[u8]> for EncodedKey {
+    fn borrow(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// A complete input row's primary key. Duplicate keys keep distinct ordinals.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrimaryRow {

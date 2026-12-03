@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 use super::table::WriteTable;
-use super::table_core::{Accepted, Work, check_available, failed};
+use super::table_core::{Accepted, check_available, failed};
 use crate::api::{CommitResult, Put, PutTicket, Writer};
 use crate::common::config;
 use crate::common::schema::ValueMode;
@@ -399,29 +399,7 @@ impl WriteTable {
         drop(gate);
         match kind {
             None => worker::prepare(accepted, records, columns),
-            Some(kind) => {
-                let sender = accepted
-                    .table
-                    .gate
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .sender
-                    .clone();
-                let Some(sender) = sender else {
-                    accepted.finish(Err(EngineError::Closed));
-                    return Err(EngineError::Closed);
-                };
-                let executor = accepted.table.service.executors.write.clone();
-                executor.spawn(async move {
-                    if sender
-                        .send(Work::Mutation(accepted.clone(), kind, records, columns))
-                        .await
-                        .is_err()
-                    {
-                        accepted.fail("submit -> mutation dispatch", EngineError::Closed);
-                    }
-                });
-            }
+            Some(kind) => super::mutation::dispatch(accepted, kind, records, columns),
         }
         Ok(PutTicket {
             identity: self.identity().clone(),

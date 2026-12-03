@@ -11,13 +11,14 @@ use sha2::{Digest, Sha256};
 use super::input;
 pub(super) use super::input_shape::MutationKind as Kind;
 use super::table_core::{
-    Accepted, Prepared, WriteSample, failed, lookup_mutation_rows, pin_active_write, wal_rejected,
+    Accepted, PrefetchedMutation, Prepared, Table, Work, WriteSample, failed, lookup_mutation_rows,
+    mark_service_failed, pin_active_write, wal_rejected,
 };
 use crate::common::config::WriteShape;
 use crate::domain::error::EngineError;
 use crate::index::{EncodedKey, KeyCodec};
 use crate::query::{Increment, MutationRows, QuerySnapshot, Visibility};
-use crate::wal::{Mutation, MutationKind, PutPayload};
+use crate::wal::{Mutation, MutationKind, PutPayload, RecordBody};
 
 pub(super) fn delete_digest(mutations: &[Mutation]) -> [u8; 32] {
     let mut hash = Sha256::new();
@@ -114,16 +115,69 @@ impl ColumnSource<'_> {
     }
 }
 
-pub(super) async fn prepare(
+/// Prefetch matching rows on the write runtime before entering the commit loop.
+pub(super) fn dispatch(
     accepted: Arc<Accepted>,
     kind: Kind,
     records: RecordBatch,
     columns: input::Columns,
-) -> Result<Prepared, EngineError> {
+) {
+    accepted
+        .table
+        .service
+        .executors
+        .write
+        .clone()
+        .spawn(async move {
+            let service = accepted.table.service.clone();
+            let owner = accepted.clone();
+            let output =
+                tokio::spawn(async move { prefetch(owner, kind, records, columns).await }).await;
+            match output {
+                Ok(Ok(mut prefetched)) => {
+                    #[cfg(test)]
+                    accepted.table.hooks.after_mutation_lookup().await;
+                    let sender = accepted
+                        .table
+                        .gate
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .sender
+                        .clone();
+                    match sender {
+                        Some(sender) => {
+                            prefetched.ready = Instant::now();
+                            if sender
+                                .send(Work::Mutation(Box::new(prefetched)))
+                                .await
+                                .is_err()
+                            {
+                                accepted.fail("mutation::dispatch", EngineError::Closed);
+                            }
+                        }
+                        None => accepted.fail("mutation::dispatch", EngineError::Closed),
+                    }
+                }
+                Ok(Err(e)) => accepted.fail("mutation::dispatch", e),
+                Err(_) => {
+                    mark_service_failed(&service);
+                    accepted.fail("mutation::dispatch", failed());
+                }
+            }
+        });
+}
+
+async fn prefetch(
+    accepted: Arc<Accepted>,
+    kind: Kind,
+    records: RecordBatch,
+    columns: input::Columns,
+) -> Result<PrefetchedMutation, EngineError> {
     let table = &accepted.table;
+    if table.service.health.is_failed() {
+        return Err(failed());
+    }
     let config = &table.service.config;
-    let queue_wait = accepted.accepted.elapsed();
-    let started = Instant::now();
     let permit = table
         .service
         .cpu
@@ -137,15 +191,97 @@ pub(super) async fn prepare(
     drop(permit);
     let lookup_started = Instant::now();
     let (view, delta) = pin_active_write(table, Visibility::RealTime)?;
+    let observed = delta
+        .as_ref()
+        .map_or(view.queryable(), |pin| pin.interval().1);
     let snapshot = QuerySnapshot::new(view, delta.map(Increment::new));
-    let mut found = lookup_mutation_rows(
+    let found = lookup_mutation_rows(
         &table.service,
         snapshot,
-        distinct.into_iter().collect(),
+        distinct.iter().cloned().collect(),
         kind == Kind::Update,
     )
     .await?;
     let lookup_elapsed = lookup_started.elapsed();
+    Ok(PrefetchedMutation {
+        accepted,
+        kind,
+        patch,
+        keys,
+        distinct,
+        digest,
+        found,
+        observed,
+        lookup_elapsed,
+        ready: Instant::now(),
+    })
+}
+
+fn has_conflict(table: &Table, observed: u64, distinct: &BTreeSet<EncodedKey>) -> bool {
+    let delta = {
+        let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
+        let current = p.runs.ingested_revision();
+        if current == observed {
+            return false;
+        }
+        p.runs
+            .pin(table.definition.identity().clone(), observed, current)
+    };
+    let Ok(delta) = delta else {
+        return true;
+    };
+    for raw in delta.records() {
+        match &raw.record.body {
+            RecordBody::Schema { .. } => return true,
+            RecordBody::Data { mutations, .. } => {
+                if mutations
+                    .iter()
+                    .any(|m| distinct.contains(m.primary_key.as_slice()))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Revalidate prefetched rows at the commit position I1 and materialize the mutation.
+pub(super) async fn finish(prefetched: PrefetchedMutation) -> Result<Prepared, EngineError> {
+    let PrefetchedMutation {
+        accepted,
+        kind,
+        patch,
+        keys,
+        distinct,
+        digest,
+        mut found,
+        observed,
+        lookup_elapsed,
+        ready,
+    } = prefetched;
+    let table = &accepted.table;
+    let config = &table.service.config;
+    let queue_wait = ready.elapsed();
+    let started = Instant::now();
+    let mut base_files = found.base_files;
+    let mut base_rows = found.base_rows;
+    let mut relookups = 0_u64;
+    if has_conflict(table, observed, &distinct) {
+        drop(found);
+        let (view, delta) = pin_active_write(table, Visibility::RealTime)?;
+        let snapshot = QuerySnapshot::new(view, delta.map(Increment::new));
+        found = lookup_mutation_rows(
+            &table.service,
+            snapshot,
+            distinct.into_iter().collect(),
+            kind == Kind::Update,
+        )
+        .await?;
+        base_files = base_files.saturating_add(found.base_files);
+        base_rows = base_rows.saturating_add(found.base_rows);
+        relookups = 1;
+    }
     let merge_started = Instant::now();
     let _permit = table
         .service
@@ -314,9 +450,15 @@ pub(super) async fn prepare(
     let size_hint = payload.size_hint().map_err(wal_rejected)?;
     let merge_elapsed = merge_started.elapsed();
     let total_elapsed = started.elapsed();
-    table
-        .write_totals
-        .record_mutation(queue_wait, total_elapsed, lookup_elapsed, merge_elapsed);
+    table.write_totals.record_mutation(
+        queue_wait,
+        total_elapsed,
+        lookup_elapsed,
+        merge_elapsed,
+        relookups,
+        base_files,
+        base_rows,
+    );
     let sample = WriteSample {
         validation_digest: total_elapsed,
         ..Default::default()

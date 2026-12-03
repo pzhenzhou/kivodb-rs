@@ -1,4 +1,5 @@
 //! Shared core table/service state and request ownership.
+use std::collections::BTreeSet;
 use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -84,6 +85,9 @@ pub struct WriteTotals {
     pub mutation_prepare_us: u64,
     pub mutation_lookup_us: u64,
     pub mutation_merge_us: u64,
+    pub mutation_relookups: u64,
+    pub mutation_base_files: u64,
+    pub mutation_base_rows: u64,
 }
 
 #[derive(Default)]
@@ -102,6 +106,9 @@ pub(in crate::write) struct WriteTotalsCounters {
     mutation_prepare_us: AtomicU64,
     mutation_lookup_us: AtomicU64,
     mutation_merge_us: AtomicU64,
+    mutation_relookups: AtomicU64,
+    mutation_base_files: AtomicU64,
+    mutation_base_rows: AtomicU64,
 }
 
 fn duration_us(duration: Duration) -> u64 {
@@ -140,22 +147,32 @@ impl WriteTotalsCounters {
             .fetch_add(sample.wal.sync_calls, Ordering::Relaxed);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::write) fn record_mutation(
         &self,
         queue: Duration,
-        total: Duration,
+        commit_loop: Duration,
         lookup: Duration,
         merge: Duration,
+        relookups: u64,
+        base_files: u64,
+        base_rows: u64,
     ) {
         self.mutation_requests.fetch_add(1, Ordering::Relaxed);
         self.mutation_queue_us
             .fetch_add(duration_us(queue), Ordering::Relaxed);
         self.mutation_prepare_us
-            .fetch_add(duration_us(total), Ordering::Relaxed);
+            .fetch_add(duration_us(commit_loop), Ordering::Relaxed);
         self.mutation_lookup_us
             .fetch_add(duration_us(lookup), Ordering::Relaxed);
         self.mutation_merge_us
             .fetch_add(duration_us(merge), Ordering::Relaxed);
+        self.mutation_relookups
+            .fetch_add(relookups, Ordering::Relaxed);
+        self.mutation_base_files
+            .fetch_add(base_files, Ordering::Relaxed);
+        self.mutation_base_rows
+            .fetch_add(base_rows, Ordering::Relaxed);
     }
 
     pub(in crate::write) fn snapshot(&self) -> WriteTotals {
@@ -174,39 +191,22 @@ impl WriteTotalsCounters {
             mutation_prepare_us: self.mutation_prepare_us.load(Ordering::Relaxed),
             mutation_lookup_us: self.mutation_lookup_us.load(Ordering::Relaxed),
             mutation_merge_us: self.mutation_merge_us.load(Ordering::Relaxed),
+            mutation_relookups: self.mutation_relookups.load(Ordering::Relaxed),
+            mutation_base_files: self.mutation_base_files.load(Ordering::Relaxed),
+            mutation_base_rows: self.mutation_base_rows.load(Ordering::Relaxed),
         }
     }
 }
 
 #[derive(Default)]
 pub(in crate::write) struct CheckpointTimings {
-    overlay_rebase_us: AtomicU64,
-    exact_prepare_us: AtomicU64,
-    exact_shard_upload_us: AtomicU64,
-    exact_install_us: AtomicU64,
+    pub(in crate::write) overlay_rebase_us: AtomicU64,
+    pub(in crate::write) exact_prepare_us: AtomicU64,
+    pub(in crate::write) exact_shard_upload_us: AtomicU64,
+    pub(in crate::write) exact_install_us: AtomicU64,
 }
 
 impl CheckpointTimings {
-    pub(in crate::write) fn record_overlay_rebase(&self, elapsed: Duration) {
-        self.overlay_rebase_us
-            .fetch_add(duration_us(elapsed), Ordering::Relaxed);
-    }
-
-    pub(in crate::write) fn record_exact_prepare(&self, elapsed: Duration) {
-        self.exact_prepare_us
-            .fetch_add(duration_us(elapsed), Ordering::Relaxed);
-    }
-
-    pub(in crate::write) fn record_exact_shard_upload(&self, elapsed: Duration) {
-        self.exact_shard_upload_us
-            .fetch_add(duration_us(elapsed), Ordering::Relaxed);
-    }
-
-    pub(in crate::write) fn record_exact_install(&self, elapsed: Duration) {
-        self.exact_install_us
-            .fetch_add(duration_us(elapsed), Ordering::Relaxed);
-    }
-
     pub(in crate::write) fn apply(&self, sample: &mut super::checkpoint_state::CheckpointSample) {
         sample.overlay_rebase =
             Duration::from_micros(self.overlay_rebase_us.load(Ordering::Relaxed));
@@ -232,6 +232,10 @@ pub(crate) struct ServiceCore {
     pub(in crate::write) exact_maintenance: ExactCoordinator<Table>,
     pub(crate) exact_resources: Arc<crate::directory::bbtree::ExactResources>,
     pub(crate) exact_work: Arc<Semaphore>,
+    /// Bounds index-side exact and uncovered PK lookups. Lookups read pinned,
+    /// immutable directories and data files, so they do not wait for
+    /// `exact_work`, which serializes directory construction and installation.
+    pub(in crate::write) exact_lookups: Arc<Semaphore>,
     pub(in crate::write) operation_ids: Arc<dyn operation_id::OperationIds>,
     pub(in crate::write) config: KivoConfig,
     pub(in crate::write) admission: PutAdmission<WriteClock>,
@@ -304,7 +308,21 @@ pub(in crate::write) async fn lookup_mutation_rows(
 
 pub(in crate::write) enum Work {
     Put(Box<Prepared>),
-    Mutation(Arc<Accepted>, MutationKind, RecordBatch, input::Columns),
+    Mutation(Box<PrefetchedMutation>),
+}
+
+/// Partial mutation rows read at `observed` = I0 outside the commit owner.
+pub(in crate::write) struct PrefetchedMutation {
+    pub(in crate::write) accepted: Arc<Accepted>,
+    pub(in crate::write) kind: MutationKind,
+    pub(in crate::write) patch: RecordBatch,
+    pub(in crate::write) keys: Vec<crate::index::EncodedKey>,
+    pub(in crate::write) distinct: BTreeSet<crate::index::EncodedKey>,
+    pub(in crate::write) digest: [u8; 32],
+    pub(in crate::write) found: crate::query::MutationRows,
+    pub(in crate::write) observed: u64,
+    pub(in crate::write) lookup_elapsed: Duration,
+    pub(in crate::write) ready: Instant,
 }
 
 pub(in crate::write) struct Prepared {

@@ -1,7 +1,6 @@
 //! Checkpoint build execution, local cleanup, and build admission.
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
 
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -182,51 +181,52 @@ pub(super) async fn turn(
     if input.needs_overlay
         && let Some(directories) = input.view.directories().cloned()
     {
-        let overlay_started = Instant::now();
-        let resolved = async {
-            let workspace = Arc::new(
-                tokio::time::timeout_at(
-                    deadline,
-                    table
-                        .service
-                        .handoff_workspace
-                        .borrow(table.service.config.write.index_workspace_bytes),
+        let resolved = {
+            let _timer = crate::common::metrics::ElapsedMicros::start(
+                &table.checkpoint_timings.overlay_rebase_us,
+            );
+            async {
+                let workspace = Arc::new(
+                    tokio::time::timeout_at(
+                        deadline,
+                        table
+                            .service
+                            .handoff_workspace
+                            .borrow(table.service.config.write.index_workspace_bytes),
+                    )
+                    .await
+                    .map_err(|_| EngineError::MaintenanceDeadline {
+                        phase: "checkpoint anchor overlay",
+                    })??,
+                );
+                let prior = crate::visibility::ReadView {
+                    protection: input.view.protection.clone(),
+                    reader: None,
+                    schema: input.view.schema.clone(),
+                    history_format: input.view.history_format.clone(),
+                    base: input.view.base.clone(),
+                    directories: Some(directories.clone()),
+                    epoch: input.view.epoch,
+                    queryable: input.view.checkpoint(),
+                    roots: Arc::new(crate::index::IndexSnapshot::empty(&table.definition)),
+                    tail: input.view.tail.clone(),
+                };
+                let built = crate::index::snapshot::Built::from_rebased(
+                    (*input.view.roots).clone(),
+                    input.view.queryable(),
+                );
+                super::indexing::resolve_base(
+                    table,
+                    &prior,
+                    directories,
+                    built,
+                    workspace,
+                    deadline.into_std(),
                 )
                 .await
-                .map_err(|_| EngineError::MaintenanceDeadline {
-                    phase: "checkpoint anchor overlay",
-                })??,
-            );
-            let prior = crate::visibility::ReadView {
-                protection: input.view.protection.clone(),
-                reader: None,
-                schema: input.view.schema.clone(),
-                history_format: input.view.history_format.clone(),
-                base: input.view.base.clone(),
-                directories: Some(directories.clone()),
-                epoch: input.view.epoch,
-                queryable: input.view.checkpoint(),
-                roots: Arc::new(crate::index::IndexSnapshot::empty(&table.definition)),
-                tail: input.view.tail.clone(),
-            };
-            let built = crate::index::snapshot::Built::from_rebased(
-                (*input.view.roots).clone(),
-                input.view.queryable(),
-            );
-            super::indexing::resolve_base(
-                table,
-                &prior,
-                directories,
-                built,
-                workspace,
-                deadline.into_std(),
-            )
+            }
             .await
-        }
-        .await;
-        table
-            .checkpoint_timings
-            .record_overlay_rebase(overlay_started.elapsed());
+        };
         match resolved {
             Ok(resolved) => {
                 let mut view = (*input.view).clone();

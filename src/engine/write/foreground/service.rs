@@ -273,6 +273,9 @@ impl WriteService {
             exact_maintenance: Default::default(),
             exact_resources: ExactResources::new(config.exact.clone())?,
             exact_work: Arc::new(Semaphore::new(1)),
+            exact_lookups: Arc::new(Semaphore::new(
+                config.write.index_workers + config.checkpoint.workers,
+            )),
             compaction_workspace: ReservedPool::new(
                 completion.take("compaction workspace"),
                 "compaction workspace",

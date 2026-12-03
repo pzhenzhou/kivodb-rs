@@ -355,7 +355,7 @@ async fn w3_stored_schemas_follow_declaration_and_rows_match_model() {
         model.extend(rows);
     }
     let view = table.read_view().unwrap();
-    for raw in view.tail().root.values() {
+    for raw in view.tail().records() {
         let RecordBody::Data {
             payload: Some(payload),
             ..

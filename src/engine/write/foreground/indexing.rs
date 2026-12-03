@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::table_core::Table;
+use crate::common::metrics::ElapsedMicros;
 use crate::domain::error::EngineError;
 use crate::resources::Retained;
 pub use crate::visibility::ReadView;
@@ -120,20 +121,18 @@ pub(super) async fn turn(table: &Arc<Table>) {
         }
     };
     if let Some(directories) = &previous.directories {
-        let lookup_started = Instant::now();
-        let resolved = resolve_base(
-            table,
-            &previous,
-            directories.clone(),
-            built,
-            workspace,
-            deadline,
-        )
-        .await;
-        table.index_base_lookup_us.fetch_add(
-            u64::try_from(lookup_started.elapsed().as_micros()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
+        let resolved = {
+            let _timer = ElapsedMicros::start(&table.index_base_lookup_us);
+            resolve_base(
+                table,
+                &previous,
+                directories.clone(),
+                built,
+                workspace,
+                deadline,
+            )
+            .await
+        };
         match resolved {
             Ok(resolved) => built = resolved,
             Err(EngineError::Closed) if table.index_stopped.load(Ordering::Acquire) => return,

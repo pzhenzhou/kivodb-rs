@@ -328,12 +328,11 @@ async fn a4_tail_corruption_is_sticky_error_and_cancellation_stops_between_pages
     put(&table, batch(vec![2])).await;
     for missing in [true, false] {
         let mut view = table.read_view().unwrap().as_ref().clone();
-        let revisions: Vec<_> = view.tail.root.keys().copied().collect();
         if missing {
-            view.tail.root.remove(&revisions[0]);
+            view.tail.records.clear();
         } else {
-            let other = view.tail.root[&revisions[1]].clone();
-            view.tail.root.insert(revisions[0], other);
+            let other = view.tail.records[1].clone();
+            view.tail.records[0] = other;
         }
         let view = Arc::new(view);
         let mut cursor = table

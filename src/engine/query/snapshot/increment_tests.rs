@@ -4,7 +4,6 @@ use std::time::Instant;
 
 use arrow_array::{Int64Array, NullArray, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
-use imbl::OrdMap;
 use tokio::runtime::Handle;
 
 use super::{Increment, QuerySnapshot};
@@ -44,7 +43,7 @@ pub(super) fn definition() -> Arc<TableDef> {
 
 fn pin(definition: &TableDef) -> RunPin {
     let ledger = Arc::new(Ledger::default());
-    let mut root = OrdMap::new();
+    let mut records = Vec::new();
     let mut seed = 731_u64;
     for revision in 1..=32 {
         let ids = (0..17)
@@ -85,44 +84,35 @@ fn pin(definition: &TableDef) -> RunPin {
                 "increment test",
             )
             .unwrap();
-        root.insert(
-            revision,
-            Arc::new(RawRecord {
-                record: DecidedRecord {
-                    revision,
-                    schema_version: definition.schema_version(),
-                    body: RecordBody::Data {
-                        effect_digest: None,
-                        operation_id: format!("revision-{revision}"),
-                        request_digest: [0; 32],
-                        result: OperationResult {
-                            status: OperationStatus::Succeeded,
-                            revision,
-                            observed_checkpoint: 0,
-                            affected_rows: 17,
-                        },
-                        mutations,
-                        payload: (!delete).then_some(payload),
+        records.push(Arc::new(RawRecord {
+            record: DecidedRecord {
+                revision,
+                schema_version: definition.schema_version(),
+                body: RecordBody::Data {
+                    effect_digest: None,
+                    operation_id: format!("revision-{revision}"),
+                    request_digest: [0; 32],
+                    result: OperationResult {
+                        status: OperationStatus::Succeeded,
+                        revision,
+                        observed_checkpoint: 0,
+                        affected_rows: 17,
                     },
+                    mutations,
+                    payload: (!delete).then_some(payload),
                 },
-                run: RunId::fresh(),
-                q_workspace: 1 << 20,
-                q_lease: Some(Arc::new(lease)),
-                logical_bytes: 4096,
-                cumulative_bytes: revision * 4096,
-                retention: Arc::new(Retention::new(None)),
-                ingested_at: Instant::now(),
-                tail_bounds: std::sync::OnceLock::new(),
-            }),
-        );
+            },
+            run: RunId::fresh(),
+            q_workspace: 1 << 20,
+            q_lease: Some(Arc::new(lease)),
+            logical_bytes: 4096,
+            cumulative_bytes: revision * 4096,
+            retention: Arc::new(Retention::new(None)),
+            ingested_at: Instant::now(),
+            tail_bounds: std::sync::OnceLock::new(),
+        }));
     }
-    RunPin {
-        reader: None,
-        identity: definition.identity().clone(),
-        after: 0,
-        through: 32,
-        root,
-    }
+    RunPin::from_records(definition.identity().clone(), 0, records)
 }
 
 fn query(definition: Arc<TableDef>, pin: RunPin) -> QuerySnapshot {
@@ -219,9 +209,7 @@ fn t3_adjacent_pins_share_records_and_reject_other_histories() {
 async fn resolution_preserves_error_categories_and_rejects_missing_reservations() {
     let definition = definition();
     let mut missing = pin(&definition);
-    Arc::get_mut(missing.root.get_mut(&1).unwrap())
-        .unwrap()
-        .q_lease = None;
+    Arc::get_mut(&mut missing.records[0]).unwrap().q_lease = None;
     assert!(matches!(
         Increment::new(missing).grant_bytes(),
         Err(EngineError::Corruption { .. })
@@ -233,7 +221,7 @@ async fn resolution_preserves_error_categories_and_rejects_missing_reservations(
         .unwrap();
     assert!(matches!(error, EngineError::Cancelled));
     let mut invalid = pin(&definition);
-    Arc::get_mut(invalid.root.get_mut(&1).unwrap())
+    Arc::get_mut(&mut invalid.records[0])
         .unwrap()
         .record
         .schema_version += 1;

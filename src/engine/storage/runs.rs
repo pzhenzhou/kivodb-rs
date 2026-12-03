@@ -5,7 +5,7 @@ use arrow_array::{
     Array, Int32Array, Int64Array, RecordBatch, TimestampMicrosecondArray, UInt64Array,
 };
 use arrow_schema::{DataType, TimeUnit};
-use imbl::OrdMap;
+use imbl::Vector;
 
 use crate::common::identity::LogIdentity;
 use crate::domain::error::EngineError;
@@ -55,7 +55,8 @@ pub struct RunPin {
     pub(crate) identity: LogIdentity,
     pub(crate) after: u64,
     pub(crate) through: u64,
-    pub(crate) root: OrdMap<u64, Arc<RawRecord>>,
+    /// Dense records for revisions `after + 1 ..= through`; index = `revision - after - 1`.
+    pub(crate) records: Vector<Arc<RawRecord>>,
 }
 impl RunPin {
     /// Join adjacent intervals from the same history without copying records.
@@ -65,12 +66,14 @@ impl RunPin {
                 reason: "non-adjacent run pins".into(),
             });
         }
+        let mut records = self.records.clone();
+        records.append(next.records.clone());
         Ok(Self {
             reader: self.reader.clone(),
             identity: self.identity.clone(),
             after: self.after,
             through: next.through,
-            root: self.root.clone().union(next.root.clone()),
+            records,
         })
     }
 
@@ -78,7 +81,7 @@ impl RunPin {
         if revision <= self.after || revision > self.through {
             return None;
         }
-        self.root.get(&revision)
+        self.records.get((revision - self.after - 1) as usize)
     }
 
     #[cfg(test)]
@@ -93,8 +96,25 @@ impl RunPin {
             identity: self.identity.clone(),
             after,
             through,
-            root: interval(&self.root, after, through),
+            records: slice_records(&self.records, self.after, after, through),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_records(
+        identity: LogIdentity,
+        after: u64,
+        records: impl IntoIterator<Item = Arc<RawRecord>>,
+    ) -> Self {
+        let records: Vector<_> = records.into_iter().collect();
+        let through = after + records.len() as u64;
+        Self {
+            reader: None,
+            identity,
+            after,
+            through,
+            records,
+        }
     }
 
     /// History whose complete ingestion prefix owns this pin.
@@ -109,12 +129,7 @@ impl RunPin {
 
     /// Enumerate complete raw records without holding a publication lock.
     pub fn records(&self) -> impl Iterator<Item = &Arc<RawRecord>> {
-        self.root
-            .range((
-                std::ops::Bound::Excluded(self.after),
-                std::ops::Bound::Included(self.through),
-            ))
-            .map(|(_, r)| r)
+        self.records.iter()
     }
 }
 impl RawRecord {
@@ -202,17 +217,20 @@ fn min_max_ord<T: Ord + Copy>(mut iter: impl Iterator<Item = T>) -> (Option<T>, 
     (Some(min), Some(max))
 }
 
-pub(crate) fn interval(
-    root: &OrdMap<u64, Arc<RawRecord>>,
+/// Slice revisions `(after, through]` from a dense vector starting at `base + 1` in `O(log n)`.
+pub(crate) fn slice_records(
+    records: &Vector<Arc<RawRecord>>,
+    base: u64,
     after: u64,
     through: u64,
-) -> OrdMap<u64, Arc<RawRecord>> {
-    let (_, _, tail) = root.split_lookup(&after);
-    let (mut selected, last, _) = tail.split_lookup(&through);
-    if let Some(last) = last {
-        selected.insert(through, last);
+) -> Vector<Arc<RawRecord>> {
+    let len = (through - after) as usize;
+    if len == 0 {
+        return Vector::new();
     }
-    selected
+    let offset = (after - base) as usize;
+    let mut selected = records.clone();
+    selected.slice(offset..(offset + len))
 }
 
 pub(crate) struct ReaderLease(Arc<std::sync::atomic::AtomicUsize>);

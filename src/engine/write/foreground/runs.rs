@@ -1,20 +1,22 @@
 //! Immutable raw revision roots. Pins retain complete intervals independently of Close.
 use std::sync::Arc;
 
-use imbl::{HashMap, OrdMap};
+use imbl::{HashMap, Vector};
 
 use crate::api::RetainedResult;
 use crate::common::identity::{LogIdentity, OperationId};
 use crate::domain::error::EngineError;
 pub(crate) use crate::storage::runs::ReaderLease;
-use crate::storage::runs::interval;
+use crate::storage::runs::slice_records;
 pub use crate::storage::runs::{RawRecord, RunPin};
 use crate::wal::DecidedRecord;
 #[derive(Clone, Default)]
 pub(super) struct RunStore {
     ingested: u64,
     covered: u64,
-    runs: OrdMap<u64, Arc<RawRecord>>,
+    /// Revision immediately before `runs[0]`; `runs` holds `base + 1 ..= ingested`.
+    base: u64,
+    runs: Vector<Arc<RawRecord>>,
     results: HashMap<OperationId, RetainedResult>,
     result_leases: HashMap<OperationId, Arc<crate::resources::Lease>>,
     pub bytes: u64,
@@ -36,6 +38,7 @@ impl RunStore {
         Self {
             ingested: checkpoint,
             covered: checkpoint,
+            base: checkpoint,
             ..Self::default()
         }
     }
@@ -75,14 +78,15 @@ impl RunStore {
             index_backlog_bytes: 0,
             oldest_unindexed_age: std::time::Duration::ZERO,
         };
-        for (revision, raw) in &self.runs {
-            if *revision > checkpoint {
+        for raw in &self.runs {
+            let revision = raw.record.revision;
+            if revision > checkpoint {
                 metrics.uncheckpointed_bytes += raw.logical_bytes();
                 metrics.oldest_uncheckpointed_age = metrics
                     .oldest_uncheckpointed_age
                     .max(raw.ingested_at.elapsed());
             }
-            if *revision > queryable {
+            if revision > queryable {
                 metrics.index_backlog_bytes += raw.logical_bytes();
                 metrics.oldest_unindexed_age =
                     metrics.oldest_unindexed_age.max(raw.ingested_at.elapsed());
@@ -93,7 +97,10 @@ impl RunStore {
 
     #[cfg(test)]
     pub(super) fn run_at(&self, revision: u64) -> Option<&Arc<RawRecord>> {
-        self.runs.get(&revision)
+        if revision <= self.base || revision > self.ingested {
+            return None;
+        }
+        self.runs.get((revision - self.base - 1) as usize)
     }
 
     #[cfg(test)]
@@ -103,15 +110,18 @@ impl RunStore {
 
     /// Readers own their interval roots; removing covered entries cannot revoke a pin.
     pub fn trim(&mut self, covered: u64) -> Vec<Arc<RawRecord>> {
-        let removed: Vec<_> = self
-            .runs
-            .range(..=covered)
-            .map(|(_, r)| r.clone())
-            .collect();
-        for raw in &removed {
-            self.covered_raw_bytes = raw.cumulative_bytes;
-            self.runs.remove(&raw.record.revision);
-            self.bytes = self.bytes.saturating_sub(raw.logical_bytes());
+        let trim_through = covered.min(self.ingested);
+        let count = trim_through.saturating_sub(self.base) as usize;
+        let mut removed = Vec::with_capacity(count);
+        if count > 0 {
+            let remaining = self.runs.split_off(count);
+            let trimmed = std::mem::replace(&mut self.runs, remaining);
+            for raw in trimmed {
+                self.covered_raw_bytes = raw.cumulative_bytes;
+                self.bytes = self.bytes.saturating_sub(raw.logical_bytes());
+                removed.push(raw);
+            }
+            self.base = trim_through;
         }
         self.covered = self.covered.max(covered);
         removed
@@ -147,7 +157,7 @@ impl RunStore {
         after: u64,
         through: u64,
     ) -> Result<RunPin, EngineError> {
-        if after < self.covered || after > through || through > self.ingested {
+        if after < self.covered || after < self.base || after > through || through > self.ingested {
             return Err(EngineError::InvalidInput {
                 reason: "pin exceeds complete ingestion".into(),
             });
@@ -157,7 +167,7 @@ impl RunStore {
             identity,
             after,
             through,
-            root: interval(&self.runs, after, through),
+            records: slice_records(&self.runs, self.base, after, through),
         })
     }
 
@@ -260,20 +270,17 @@ impl RunStore {
                 .map_err(super::input_shape::invalid)?;
         }
         self.ingested = record.revision;
-        self.runs.insert(
-            record.revision,
-            Arc::new(RawRecord {
-                record,
-                q_lease: reservation.q,
-                q_workspace: reservation.workspace,
-                logical_bytes: charge,
-                cumulative_bytes: self.total_raw_bytes,
-                retention,
-                run: crate::common::identity::RunId::fresh(),
-                ingested_at: std::time::Instant::now(),
-                tail_bounds: std::sync::OnceLock::new(),
-            }),
-        );
+        self.runs.push_back(Arc::new(RawRecord {
+            record,
+            q_lease: reservation.q,
+            q_workspace: reservation.workspace,
+            logical_bytes: charge,
+            cumulative_bytes: self.total_raw_bytes,
+            retention,
+            run: crate::common::identity::RunId::fresh(),
+            ingested_at: std::time::Instant::now(),
+            tail_bounds: std::sync::OnceLock::new(),
+        }));
         Ok(())
     }
 }
@@ -288,12 +295,136 @@ pub(super) struct RevisionReservation {
 impl RunStore {
     /// Prefix sums live in immutable roots. Published counters exclude private preparation.
     pub(super) fn prefix_bytes(&self, revision: u64) -> u64 {
-        if revision <= self.covered {
+        if revision <= self.covered || revision <= self.base {
             self.covered_raw_bytes
         } else {
             self.runs
-                .get(&revision)
+                .get((revision - self.base - 1) as usize)
                 .map_or(self.total_raw_bytes, |r| r.cumulative_bytes)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::record::{OperationResult, OperationStatus, RecordBody};
+
+    fn identity() -> LogIdentity {
+        LogIdentity {
+            table_id: "runs-test".into(),
+            history_epoch: "epoch-1".into(),
+        }
+    }
+
+    fn record(revision: u64) -> DecidedRecord {
+        DecidedRecord {
+            revision,
+            schema_version: 1,
+            body: RecordBody::Data {
+                operation_id: format!("op-{revision}"),
+                request_digest: [0; 32],
+                effect_digest: None,
+                result: OperationResult {
+                    status: OperationStatus::Succeeded,
+                    revision,
+                    observed_checkpoint: 0,
+                    affected_rows: 1,
+                },
+                mutations: Vec::new(),
+                payload: None,
+            },
+        }
+    }
+
+    fn pin_revs(pin: &RunPin) -> Vec<u64> {
+        pin.records().map(|r| r.record.revision).collect()
+    }
+
+    #[test]
+    fn pin_subinterval_extend_and_trim_preserve_dense_intervals() {
+        let id = identity();
+        let mut store = RunStore::recovered(10);
+        for rev in 11..=30 {
+            store.append(&id, record(rev), u64::MAX).unwrap();
+        }
+        // Empty, full, prefix, suffix, and middle intervals.
+        let empty = store.pin(id.clone(), 10, 10).unwrap();
+        assert!(pin_revs(&empty).is_empty());
+        assert!(empty.record(10).is_none() && empty.record(11).is_none());
+
+        let full = store.pin(id.clone(), 10, 30).unwrap();
+        assert_eq!(pin_revs(&full), (11..=30).collect::<Vec<_>>());
+        for rev in 11..=30 {
+            assert_eq!(full.record(rev).unwrap().record.revision, rev);
+        }
+        assert!(full.record(10).is_none() && full.record(31).is_none());
+
+        let prefix = store.pin(id.clone(), 10, 15).unwrap();
+        let middle = store.pin(id.clone(), 15, 22).unwrap();
+        let suffix = store.pin(id.clone(), 22, 30).unwrap();
+        assert_eq!(pin_revs(&prefix), (11..=15).collect::<Vec<_>>());
+        assert_eq!(pin_revs(&middle), (16..=22).collect::<Vec<_>>());
+        assert_eq!(pin_revs(&suffix), (23..=30).collect::<Vec<_>>());
+
+        // Subinterval matches direct pin.
+        assert_eq!(
+            pin_revs(&full.subinterval(15, 22).unwrap()),
+            pin_revs(&middle)
+        );
+        assert!(pin_revs(&full.subinterval(20, 20).unwrap()).is_empty());
+
+        // Extend rejoins adjacent slices and shares Arcs.
+        let rejoined = prefix.extend(&middle).unwrap().extend(&suffix).unwrap();
+        assert_eq!(rejoined.interval(), (10, 30));
+        for rev in 11..=30 {
+            assert!(Arc::ptr_eq(
+                rejoined.record(rev).unwrap(),
+                full.record(rev).unwrap()
+            ));
+        }
+
+        // Trim advances base and returns removed records in order without revoking existing pins.
+        let removed = store.trim(18);
+        assert_eq!(
+            removed
+                .iter()
+                .map(|r| r.record.revision)
+                .collect::<Vec<_>>(),
+            (11..=18).collect::<Vec<_>>()
+        );
+        assert!(store.pin(id.clone(), 17, 25).is_err());
+        assert_eq!(pin_revs(&full), (11..=30).collect::<Vec<_>>());
+
+        // Post-trim append and pin keep index math exact.
+        for rev in 31..=35 {
+            store.append(&id, record(rev), u64::MAX).unwrap();
+        }
+        let after_trim = store.pin(id.clone(), 18, 35).unwrap();
+        assert_eq!(pin_revs(&after_trim), (19..=35).collect::<Vec<_>>());
+        for rev in 19..=35 {
+            assert_eq!(after_trim.record(rev).unwrap().record.revision, rev);
+            assert_eq!(store.run_at(rev).unwrap().record.revision, rev);
+        }
+        assert!(store.run_at(18).is_none());
+        assert_eq!(
+            store.prefix_bytes(18),
+            removed.last().unwrap().cumulative_bytes
+        );
+        assert_eq!(
+            store.prefix_bytes(25),
+            store.run_at(25).unwrap().cumulative_bytes
+        );
+
+        // Trim all remaining records and append again.
+        let rest = store.trim(35);
+        assert_eq!(
+            rest.iter().map(|r| r.record.revision).collect::<Vec<_>>(),
+            (19..=35).collect::<Vec<_>>()
+        );
+        assert!(store.trim(35).is_empty());
+        store.append(&id, record(36), u64::MAX).unwrap();
+        let single = store.pin(id, 35, 36).unwrap();
+        assert_eq!(pin_revs(&single), vec![36]);
     }
 }

@@ -297,3 +297,42 @@ async fn directory_workspace_does_not_block_foreground_indexing() {
         .unwrap();
     assert!(close.unresolved_operation.is_none());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exact_lookup_completes_while_exact_work_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = configured(&dir);
+    config.checkpoint.interval = Duration::ZERO;
+    let db = Database::initialize(Arc::new(Memory::default()), config, "db".into())
+        .await
+        .unwrap();
+    let table = create_table(&db, "exact_iso").await;
+    let first = table.put(batch(vec![1, 2])).await.unwrap().revision();
+    table.await_queryable(first).await.unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    // Hold exact_work as checkpoint directory construction/installation does.
+    let occupied = table
+        .inner
+        .service
+        .exact_work
+        .clone()
+        .acquire_owned()
+        .await
+        .unwrap();
+    let second = table.put(batch(vec![1, 3])).await.unwrap().revision();
+    time::timeout(
+        Duration::from_secs(2),
+        table.await_queryable(second.clone()),
+    )
+    .await
+    .expect("foreground index exact lookup must not block on exact_work")
+    .unwrap();
+    assert_eq!(table.progress().unwrap().queryable(), second);
+    drop(occupied);
+    let close = time::timeout(Duration::from_secs(5), db.close())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(close.unresolved_operation.is_none());
+}
