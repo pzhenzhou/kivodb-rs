@@ -4,7 +4,7 @@
 
 KivoDB embeds in an application that analyzes mutable records. A typical query filters events by a time range and groups them by a field such as account or region. An event can arrive late, change, or be deleted. An aggregate must count each surviving record once, even when an update moves the record into a different group.
 
-The table schema declares the primary key that identifies a record. Partition and sort keys describe how to cluster records for scans. A logical partition can span files, and a file can cover multiple partition values. This lets the engine size files for columnar reads. Time participates in the layout when the application declares it. Queries that omit a time condition still cover the whole table.
+The table schema declares the primary key that identifies a record, plus optional partition and sort keys that cluster records for scans. Each table selects one of three data models (`kv`, `hybrid`, or `nested`): typed key columns paired with a schemaless `Dynamic` value column, typed keys plus static columns plus a `Dynamic` column, or typed keys plus a fixed `STRUCT` value column. A logical partition can span files, and a file can cover multiple partition values. This lets the engine size files for columnar reads. Time participates in the layout when the application declares it. Queries that omit a time condition still cover the whole table.
 
 ## Authority and ownership
 
@@ -39,9 +39,9 @@ A query pins one history, schema and generation plus the recent rows it needs. A
 
 ## Resource policy
 
-Reads, writes and maintenance share the host's CPU, memory, disk and object-store bandwidth. Indexing needs capacity to advance Q. Checkpoints need capacity to advance C and release old WAL and memory. The engine reserves capacity for both even during a large scan or compaction.
+Reads, writes and maintenance share the host's CPU, memory, disk and object-store bandwidth. Indexing needs capacity to advance Q. Checkpoints need capacity to advance C and release old WAL and memory. The engine isolates CPU across five dedicated runtimes (`read`, `write`, `index`, `checkpoint` and `maintenance`), bounds each runtime's blocking pool, and lowers OS scheduling priority for background checkpoint, maintenance and index threads on Linux so foreground queries retain CPU priority. The engine also reserves memory and disk capacity for indexing and checkpoints even during a large scan or compaction.
 
-Operators configure two primary capacity knobs: `resources.memory_limit` and `resources.local_disk_space`. When omitted, the engine detects container or host memory (minimum 512 MiB) and defaults local disk space to 32 GiB (minimum 2 GiB). From these two limits, the engine derives five static memory partitions and five local disk partitions at startup:
+Operators configure two primary capacity knobs: `resources.memory_limit` and `resources.local_disk_space`. When omitted, the engine detects container or host memory and budgets 75% of it (minimum 512 MiB, fallback 4 GiB if detection is unavailable), and defaults local disk space to 32 GiB (minimum 2 GiB). From these two limits, the engine derives five static memory partitions and five local disk partitions at startup:
 
 - **Maintenance (`M_maint`)**: Fixed floor for checkpoint encoding, sorting, uploads, compaction and garbage collection. Reads and writes cannot borrow from this partition.
 - **Write buffer (`M_write`)**: Retained raw batches, indexed tail snapshots and in-memory primary-key directory layers.
