@@ -953,14 +953,13 @@ impl Run<'_> {
                     json!(disk_limit_bytes),
                 ));
             }
-            if let [.., first, second, third] = cycle_backlogs.as_slice()
-                && first < second
-                && second < third
-            {
+            if let Some(observed) = growing_index_backlog(&cycle_backlogs) {
                 findings.push(finding(
                     "growing_index_backlog_bytes",
-                    json!([first, second, third]),
-                    json!("no growth across three checkpoint observations"),
+                    json!(observed),
+                    json!(format!(
+                        "no growth above {GROWING_INDEX_BACKLOG_MIN_BYTES} bytes across three checkpoint observations"
+                    )),
                 ));
             }
             if write_rate > 0.0 && checkpoint_advances < 3 {
@@ -1011,4 +1010,20 @@ impl Run<'_> {
             "intervals_digest": format!("{:x}", interval_hash.finalize()),
         }))
     }
+}
+
+/// Minimum in-flight index backlog (`1 MiB`, ~24 batches at ~42 KiB/batch)
+/// required before three strictly increasing checkpoint-boundary samples are
+/// reported as sustained backlog growth rather than normal 1-3 batch pipeline jitter.
+pub(crate) const GROWING_INDEX_BACKLOG_MIN_BYTES: u64 = 1_048_576;
+
+pub(crate) fn growing_index_backlog(cycle_backlogs: &[u64]) -> Option<[u64; 3]> {
+    if let &[.., first, second, third] = cycle_backlogs
+        && first < second
+        && second < third
+        && third > GROWING_INDEX_BACKLOG_MIN_BYTES
+    {
+        return Some([first, second, third]);
+    }
+    None
 }

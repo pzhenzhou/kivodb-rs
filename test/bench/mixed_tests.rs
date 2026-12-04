@@ -1013,3 +1013,24 @@ fn proc_task_stat_parser_and_thread_group_deltas_handle_linux_comm_truncation() 
     assert!((delta["checkpoint"] - 2.25).abs() < 1e-9);
     assert!((delta["driver"] - 1.0).abs() < 1e-9);
 }
+
+#[test]
+fn growing_index_backlog_ignores_normal_pipeline_jitter_and_catches_real_growth() {
+    assert_eq!(round::growing_index_backlog(&[0, 42_590, 127_799]), None);
+    assert_eq!(
+        round::growing_index_backlog(&[0, 500_000, round::GROWING_INDEX_BACKLOG_MIN_BYTES]),
+        None
+    );
+    assert_eq!(
+        round::growing_index_backlog(&[
+            200_000,
+            700_000,
+            round::GROWING_INDEX_BACKLOG_MIN_BYTES + 1
+        ]),
+        Some([200_000, 700_000, round::GROWING_INDEX_BACKLOG_MIN_BYTES + 1])
+    );
+    assert_eq!(
+        round::growing_index_backlog(&[2_000_000, 3_000_000, 2_500_000]),
+        None
+    );
+}
