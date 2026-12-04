@@ -10,7 +10,7 @@ KivoDB is well suited to applications that continuously update records and analy
 
 In this workload, query cost usually drifts. Updates and deletes leave old versions that a query must resolve. This backlog grows with the write rate and shrinks only when background work catches up. The background work also competes with queries for the same CPU and memory. Query latency then depends on how far background work has progressed, not on the query.
 
-KivoDB takes a different approach: **while writes continue, query latency stays bounded and predictable within a fixed resource budget.** KivoDB isolates foreground queries from background maintenance, caches hot uncheckpointed data in columnar form, and bounds write admission against host memory and disk limits. As a result, query cost tracks the query, the target data, and the configuration instead of drifting unboundedly with background backlog. This goal is the base of the KivoDB design.
+KivoDB takes a different approach: **while writes continue, query latency stays bounded and predictable within a fixed resource budget.** KivoDB isolates foreground queries from background maintenance, caches hot uncheckpointed data in columnar form, and bounds write admission against host memory and disk limits. As a result, query cost tracks the query, the target data, and the configuration instead of drifting unboundedly with background backlog. Peak static-scan throughput is not KivoDB's main focus. Its core strength is keeping mixed read/write analytics and S3 persistence stable over time with predictable tail latency under strict resource limits.
 
 ### Data model
 
