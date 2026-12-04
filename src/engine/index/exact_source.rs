@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use futures_util::future::BoxFuture;
+use futures_util::stream::{self, TryStreamExt};
 use tokio::sync::Semaphore;
 use tokio::time::{self, Instant};
 
@@ -245,30 +246,42 @@ impl PkSnapshot for ExactPkSource {
                     reason: error.to_string(),
                 })??;
             let partial = partial_locations(&results, remaining)?;
-            for group in partial.chunk_by(|a, b| page_key(a) == page_key(b)) {
-                let first = group[0];
-                let deleted = time::timeout_at(
-                    deadline,
-                    self.deletions.page(DeletionRequest {
-                        snapshot: snapshot.clone(),
-                        file: first.state.clone(),
-                        number: page_key(first).1,
-                        output_bytes,
-                        deadline,
-                        lease: lease.clone(),
-                    }),
-                )
-                .await
-                .map_err(|_| expired())??;
-                for location in group {
-                    if deleted
-                        .contains(location.ordinal)
-                        .map_err(|_| corrupt("PK deletion domain"))?
-                    {
-                        return Err(corrupt("exact PK references deleted row"));
+            const MAX_CONCURRENT_DELETION_CHECKS: usize = 8;
+            let groups: Vec<&[&BaseLocation]> = partial
+                .chunk_by(|a, b| page_key(a) == page_key(b))
+                .collect();
+            stream::iter(groups.into_iter().map(Ok::<_, EngineError>))
+                .try_for_each_concurrent(MAX_CONCURRENT_DELETION_CHECKS, |group| {
+                    let snapshot = snapshot.clone();
+                    let lease = lease.clone();
+                    let deletions = self.deletions.clone();
+                    async move {
+                        let first = group[0];
+                        let deleted = time::timeout_at(
+                            deadline,
+                            deletions.page(DeletionRequest {
+                                snapshot,
+                                file: first.state.clone(),
+                                number: page_key(first).1,
+                                output_bytes,
+                                deadline,
+                                lease,
+                            }),
+                        )
+                        .await
+                        .map_err(|_| expired())??;
+                        for location in group {
+                            if deleted
+                                .contains(location.ordinal)
+                                .map_err(|_| corrupt("PK deletion domain"))?
+                            {
+                                return Err(corrupt("exact PK references deleted row"));
+                            }
+                        }
+                        Ok(())
                     }
-                }
-            }
+                })
+                .await?;
             if Instant::now() >= deadline {
                 return Err(expired());
             }

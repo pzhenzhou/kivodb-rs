@@ -73,6 +73,7 @@ async fn operation_lookup_checks_subtree_interval_before_returning_absence() {
         objects: store.clone(),
         schema: table.inner.definition.clone(),
         format: table.inner.history_format.clone().unwrap(),
+        selection_cache: None,
     };
     let caps = reader.format.limits().directory_page;
     let binding = |level| PageSchema {
@@ -324,6 +325,7 @@ async fn page_source_load_deduplicates_pack_footer_reads() {
         objects: counting.clone(),
         schema: table.inner.definition.clone(),
         format: table.inner.history_format.clone().unwrap(),
+        selection_cache: None,
     };
     let loaded = reader
         .load(PageRequest {

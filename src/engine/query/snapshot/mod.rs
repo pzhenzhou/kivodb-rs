@@ -1,4 +1,5 @@
 //! The pinned relation of one query.
+mod cache;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,6 +11,7 @@ use vortex::buffer::Buffer;
 use vortex::scan::selection::Selection;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 
+pub(crate) use self::cache::IncrementCache;
 use super::cache::{FileDeletions, selection_pages_bytes};
 use crate::common::config::WriteConfig;
 use crate::common::schema::TableDef;
@@ -19,7 +21,9 @@ use crate::domain::failure;
 use crate::format::page::FileKey;
 use crate::format::row_selection::{Domain, DomainKind, Membership, RowSelection, SelectionPage};
 use crate::format::{self, SelectionPayload};
-use crate::index::snapshot::{self, FileOverlay};
+#[cfg(test)]
+use crate::index::snapshot;
+use crate::index::snapshot::FileOverlay;
 use crate::index::{EncodedKey, IndexSnapshot, KeyCodec, LivePage, MemPageId};
 use crate::object_store::ObjectError;
 use crate::storage::analytics::{FileState, SELECTION_PAGE_ROWS, SelectionMode};
@@ -46,7 +50,10 @@ struct Parts {
 enum Delta {
     None,
     Pinned(Increment),
-    Resolved { coverage: BaseCoverage },
+    Resolved {
+        coverage: BaseCoverage,
+        _cached: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    },
 }
 
 /// How a resolved `(Q, I]` increment identifies superseded base rows.
@@ -55,6 +62,77 @@ enum BaseCoverage {
     Empty,
     Exact(Arc<BTreeMap<FileKey, Arc<[u64]>>>),
     Scan(Hidden),
+}
+
+impl BaseCoverage {
+    pub(super) fn retained_bytes(&self) -> u64 {
+        match self {
+            Self::Empty | Self::Scan(_) => 0,
+            Self::Exact(by_file) => by_file.values().fold(0_u64, |total, ordinals| {
+                total
+                    .saturating_add(size_of::<FileKey>() as u64 + 64)
+                    .saturating_add((ordinals.len() as u64).saturating_mul(size_of::<u64>() as u64))
+            }),
+        }
+    }
+}
+
+fn merge_base_coverage(previous: &BaseCoverage, delta: BaseCoverage) -> BaseCoverage {
+    match (previous, delta) {
+        (BaseCoverage::Empty, other) => other,
+        (existing, BaseCoverage::Empty) => existing.clone(),
+        (_, scan @ BaseCoverage::Scan(_)) => scan,
+        (BaseCoverage::Scan(_), other) => other,
+        (BaseCoverage::Exact(prev_map), BaseCoverage::Exact(delta_map)) => {
+            let mut merged = (**prev_map).clone();
+            for (file, incoming) in delta_map.iter() {
+                match merged.get(file) {
+                    None => {
+                        merged.insert(file.clone(), incoming.clone());
+                    }
+                    Some(existing) => {
+                        let mut combined = Vec::with_capacity(existing.len() + incoming.len());
+                        let (mut left, mut right) = (0, 0);
+                        while left < existing.len() && right < incoming.len() {
+                            let next = match existing[left].cmp(&incoming[right]) {
+                                std::cmp::Ordering::Less => {
+                                    let value = existing[left];
+                                    left += 1;
+                                    value
+                                }
+                                std::cmp::Ordering::Greater => {
+                                    let value = incoming[right];
+                                    right += 1;
+                                    value
+                                }
+                                std::cmp::Ordering::Equal => {
+                                    let value = existing[left];
+                                    left += 1;
+                                    right += 1;
+                                    value
+                                }
+                            };
+                            combined.push(next);
+                        }
+                        combined.extend_from_slice(&existing[left..]);
+                        combined.extend_from_slice(&incoming[right..]);
+                        merged.insert(file.clone(), Arc::from(combined));
+                    }
+                }
+            }
+            BaseCoverage::Exact(Arc::new(merged))
+        }
+    }
+}
+
+fn shrink_grant(grant: &mut Option<MemoryReservation>, retained_bytes: u64) {
+    let Some(reservation) = grant.as_mut() else {
+        return;
+    };
+    let target = usize::try_from(retained_bytes).unwrap_or(usize::MAX);
+    if reservation.size() > target {
+        reservation.shrink(reservation.size() - target);
+    }
 }
 
 /// Per-file base coverage attached to `FileVisibility`.
@@ -107,6 +185,7 @@ impl QuerySnapshot {
 
     /// Resolve the complete captured increment on the read blocking pool.
     /// The query owner retains its admission grant until this job completes.
+    #[cfg(test)]
     pub(crate) async fn resolve(
         self,
         read: &Handle,
@@ -118,6 +197,7 @@ impl QuerySnapshot {
 
     /// Resolve the captured increment and record blocking-pool queue delay when
     /// a query registration is attached.
+    #[cfg(test)]
     pub(crate) async fn resolve_measured(
         mut self,
         read: &Handle,
@@ -168,13 +248,21 @@ impl QuerySnapshot {
                 workspace,
                 &cancelled,
             )?;
+            let retained_bytes = built
+                .retained_bytes
+                .saturating_add(coverage.retained_bytes());
+            let mut grant = parts.grant;
+            shrink_grant(&mut grant, retained_bytes);
             view.roots = roots;
             view.tail = tail;
             view.queryable = through;
             self.parts = Some(Parts {
                 view: Arc::new(view),
-                delta: Delta::Resolved { coverage },
-                grant: parts.grant,
+                delta: Delta::Resolved {
+                    coverage,
+                    _cached: None,
+                },
+                grant,
             });
             Ok(self)
         })
@@ -194,9 +282,12 @@ impl QuerySnapshot {
 
 impl Drop for QuerySnapshot {
     fn drop(&mut self) {
-        let Some(parts) = self.parts.take() else {
+        let Some(mut parts) = self.parts.take() else {
             return;
         };
+        // Release the M_query memory reservation synchronously so waiting queries
+        // and mutations wake immediately without waiting on the blocking pool.
+        drop(parts.grant.take());
         match Handle::try_current() {
             // The runtime joins started blocking jobs before it shuts down.
             Ok(handle) => {
@@ -428,7 +519,7 @@ impl VisibleRows<'_> {
         let key = FileKey::from_file(file.data());
         let overlay = self.parts.view.roots.base_overlay().get(&key).cloned();
         let delta = match &self.parts.delta {
-            Delta::Resolved { coverage } => match coverage {
+            Delta::Resolved { coverage, .. } => match coverage {
                 BaseCoverage::Empty => DeltaCoverage::None,
                 BaseCoverage::Exact(by_file) => match by_file.get(&key) {
                     Some(ordinals) => DeltaCoverage::Ordinals(ordinals.clone()),

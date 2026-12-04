@@ -382,6 +382,7 @@ pub(crate) struct Built {
     pub cpu: Duration,
     pub overrun: bool,
     pub shrinks: Vec<(Arc<crate::resources::Lease>, u64)>,
+    pub retained_bytes: u64,
     pub overlay_bytes: u64,
     /// Keys absent from `previous.primary()` inserted during this build.
     /// `None` means the snapshot was rebased and all keys in `roots.primary()`
@@ -401,6 +402,7 @@ impl Built {
             cpu: Duration::ZERO,
             overrun: false,
             shrinks: Vec::new(),
+            retained_bytes: 0,
             overlay_bytes: 0,
             new_keys: None,
         }
@@ -449,6 +451,7 @@ fn build_mode(
     let mut bytes: u64 = 0;
     let mut reserved_workspace = 0_u64;
     let mut shrinks = Vec::new();
+    let mut retained_bytes = 0_u64;
     let mut new_keys = Vec::new();
     for raw in pin.records() {
         builder.revision_live_bytes = 0;
@@ -603,12 +606,13 @@ fn build_mode(
                 }
             }
         }
+        let ordmap_nodes = rev_rows.saturating_mul(96).saturating_add(4096);
+        let actual = rev_entry_cost
+            .saturating_add(builder.revision_live_bytes)
+            .saturating_add(ordmap_nodes)
+            .saturating_add(1024);
+        retained_bytes = retained_bytes.saturating_add(actual);
         if let Some(lease) = &raw.q_lease {
-            let ordmap_nodes = rev_rows.saturating_mul(96).saturating_add(4096);
-            let actual = rev_entry_cost
-                .saturating_add(builder.revision_live_bytes)
-                .saturating_add(ordmap_nodes)
-                .saturating_add(1024);
             shrinks.push((lease.clone(), actual));
             builder
                 .roots
@@ -632,6 +636,7 @@ fn build_mode(
         cpu,
         overrun: bytes > config.index_max_input_bytes || cpu > config.index_cpu_budget,
         shrinks,
+        retained_bytes,
         overlay_bytes: 0,
         new_keys: Some(new_keys),
     })

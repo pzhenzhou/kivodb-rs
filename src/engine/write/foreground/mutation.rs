@@ -190,18 +190,19 @@ async fn prefetch(
     let distinct = keys.iter().cloned().collect::<BTreeSet<_>>();
     drop(permit);
     let lookup_started = Instant::now();
-    let (view, delta) = pin_active_write(table, Visibility::RealTime)?;
-    let observed = delta
-        .as_ref()
-        .map_or(view.queryable(), |pin| pin.interval().1);
-    let snapshot = QuerySnapshot::new(view, delta.map(Increment::new));
+    let capture_table = table.clone();
     let found = lookup_mutation_rows(
         &table.service,
-        snapshot,
+        table.definition.identity().clone(),
+        move || {
+            let (view, delta) = pin_active_write(&capture_table, Visibility::RealTime)?;
+            Ok(QuerySnapshot::new(view, delta.map(Increment::new)))
+        },
         distinct.iter().cloned().collect(),
         kind == Kind::Update,
     )
     .await?;
+    let observed = found.observed;
     let lookup_elapsed = lookup_started.elapsed();
     Ok(PrefetchedMutation {
         accepted,
@@ -269,11 +270,14 @@ pub(super) async fn finish(prefetched: PrefetchedMutation) -> Result<Prepared, E
     let mut relookups = 0_u64;
     if has_conflict(table, observed, &distinct) {
         drop(found);
-        let (view, delta) = pin_active_write(table, Visibility::RealTime)?;
-        let snapshot = QuerySnapshot::new(view, delta.map(Increment::new));
+        let capture_table = table.clone();
         found = lookup_mutation_rows(
             &table.service,
-            snapshot,
+            table.definition.identity().clone(),
+            move || {
+                let (view, delta) = pin_active_write(&capture_table, Visibility::RealTime)?;
+                Ok(QuerySnapshot::new(view, delta.map(Increment::new)))
+            },
             distinct.into_iter().collect(),
             kind == Kind::Update,
         )

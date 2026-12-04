@@ -23,12 +23,14 @@ pub(super) struct ObjectReader<S> {
     pub(super) objects: Arc<S>,
     pub(super) schema: Arc<TableDef>,
     pub(super) format: Arc<HistoryFormat>,
+    pub(super) selection_cache: Option<Arc<crate::query::ReadCache>>,
 }
 
 pub(crate) struct Reader<S> {
     pub objects: Arc<S>,
     pub schema: Arc<TableDef>,
     pub format: Arc<HistoryFormat>,
+    pub selection_cache: Option<Arc<crate::query::ReadCache>>,
 }
 
 impl<S> Reader<S> {
@@ -37,6 +39,7 @@ impl<S> Reader<S> {
             objects: self.objects.clone(),
             schema: self.schema.clone(),
             format: self.format.clone(),
+            selection_cache: self.selection_cache.clone(),
         })
     }
 }
@@ -169,16 +172,20 @@ impl WriteTable {
             .history_format
             .clone()
             .ok_or_else(|| corrupt("missing analytics format"))?;
-        let reader = |objects: Arc<S>| {
+        let reader = |objects: Arc<S>, selection_cache: Option<Arc<crate::query::ReadCache>>| {
             Arc::new(Reader {
                 objects,
                 schema: self.inner.definition.clone(),
                 format: format.clone(),
+                selection_cache,
             })
         };
-        let checkpoint = reader(objects.checkpoint.clone());
-        let index = reader(objects.index.clone());
-        let write = reader(objects.write.clone());
+        let checkpoint = reader(objects.checkpoint.clone(), None);
+        let index = reader(
+            objects.index.clone(),
+            Some(self.inner.service.queries.read_cache()),
+        );
+        let write = reader(objects.write.clone(), None);
         self.bind_analytics_checkpoint(
             objects,
             checkpoint.clone(),
@@ -187,7 +194,7 @@ impl WriteTable {
             Arc::new(InitialPrimary),
             write.clone(),
         )?;
-        let maintenance = reader(objects.maintenance.clone());
+        let maintenance = reader(objects.maintenance.clone(), None);
         let work = super::table_core::compaction_work(&self.inner)?;
         work.lock().map_err(|_| super::failed())?.bind_readers(
             crate::checkpoint::compaction::Readers {

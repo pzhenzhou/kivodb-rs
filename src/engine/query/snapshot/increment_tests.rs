@@ -246,3 +246,96 @@ async fn resolution_preserves_error_categories_and_rejects_missing_reservations(
         }
     ));
 }
+
+#[tokio::test]
+async fn increment_cache_coalesces_exact_and_extends_prefix_incrementally() {
+    let definition = definition();
+    let full = pin(&definition);
+    let prefix = full.subinterval(0, 16).unwrap();
+    let config = WriteConfig::default();
+    let cache = super::IncrementCache::default();
+
+    // Build shared base ReadView so Arc::ptr_eq identifies the same (epoch, Q, roots).
+    let base_view = Arc::new(ReadView {
+        reader: None,
+        schema: definition.clone(),
+        history_format: None,
+        base: None,
+        protection: None,
+        directories: None,
+        epoch: 1,
+        queryable: 0,
+        roots: Arc::new(IndexSnapshot::empty(&definition)),
+        tail: full.subinterval(0, 0).unwrap(),
+    });
+
+    // 1) First resolution builds revisions 1..=16 (16 revisions).
+    let first = cache
+        .resolve(
+            QuerySnapshot::new(base_view.clone(), Some(Increment::new(prefix.clone()))),
+            &Handle::current(),
+            &config,
+            None,
+            || false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.view().queryable(), 16);
+    assert_eq!(cache.built_revisions(), 16);
+
+    // 2) Second resolution at identical (Q, 16] reuses active CachedIncrement (0 new builds).
+    let exact_hit = cache
+        .resolve(
+            QuerySnapshot::new(base_view.clone(), Some(Increment::new(prefix))),
+            &Handle::current(),
+            &config,
+            None,
+            || false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(exact_hit.view().queryable(), 16);
+    assert_eq!(cache.built_revisions(), 16);
+
+    // 3) Third resolution at (Q, 32] incrementally extends 16..=32 (+16 revisions, total 32).
+    let extended = cache
+        .resolve(
+            QuerySnapshot::new(base_view.clone(), Some(Increment::new(full.clone()))),
+            &Handle::current(),
+            &config,
+            None,
+            || false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(extended.view().queryable(), 32);
+    assert_eq!(cache.built_revisions(), 32);
+
+    // 4) Parity check against an independent full build from scratch.
+    let reference = QuerySnapshot::new(base_view, Some(Increment::new(full)))
+        .resolve(&Handle::current(), &config, || false)
+        .await
+        .unwrap();
+    assert_eq!(
+        extended.view().roots().primary().len(),
+        reference.view().roots().primary().len()
+    );
+    for (key, expected) in reference.view().roots().primary() {
+        let actual = extended.view().roots().primary().get(key).unwrap();
+        assert_eq!(actual.stamp, expected.stamp);
+        assert_eq!(actual.kind, expected.kind);
+        assert_eq!(actual.location, expected.location);
+    }
+    let live = |roots: &IndexSnapshot| {
+        roots
+            .live()
+            .iter()
+            .map(|(id, page)| (*id, page.offsets().collect::<Vec<_>>()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        live(extended.view().roots()),
+        live(reference.view().roots())
+    );
+    drop((first, exact_hit, extended, reference));
+}

@@ -148,7 +148,6 @@ impl RunPin {
         self.records.get((revision - self.after - 1) as usize)
     }
 
-    #[cfg(test)]
     pub(crate) fn subinterval(&self, after: u64, through: u64) -> Result<Self, EngineError> {
         if after < self.after || through > self.through || after > through {
             return Err(EngineError::InvalidInput {

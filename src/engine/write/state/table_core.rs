@@ -313,13 +313,14 @@ pub(in crate::write) fn stop_table_queries(
 
 pub(in crate::write) async fn lookup_mutation_rows(
     service: &ServiceCore,
-    snapshot: QuerySnapshot,
+    table: LogIdentity,
+    capture: impl FnMut() -> Result<QuerySnapshot, EngineError> + Send + 'static,
     keys: Vec<crate::index::EncodedKey>,
     fetch_rows: bool,
 ) -> Result<crate::query::MutationRows, EngineError> {
     service
         .queries
-        .mutation_rows(snapshot, keys, fetch_rows)
+        .mutation_rows(table, capture, keys, fetch_rows)
         .await
 }
 

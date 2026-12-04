@@ -10,10 +10,12 @@ use futures_util::TryStreamExt;
 
 use super::pk::{KeyHit, KeyLookup};
 use super::pk_fetch::RowFetch;
+use crate::common::identity::LogIdentity;
 use crate::domain::error::EngineError;
 use crate::index::EncodedKey;
 use crate::query::access::FileProjection;
 use crate::query::error::from_datafusion;
+use crate::query::memory::OperatorPool;
 use crate::query::registry::{Registering, Registry};
 use crate::query::request::QueryLimits;
 use crate::query::{QueryService, QuerySnapshot, Visibility};
@@ -21,15 +23,17 @@ use crate::query::{QueryService, QuerySnapshot, Visibility};
 pub(crate) struct MutationRows {
     pub present: BTreeSet<EncodedKey>,
     pub batches: Vec<RecordBatch>,
+    pub observed: u64,
     pub base_files: u64,
     pub base_rows: u64,
-    _charge: Arc<MemoryReservation>,
+    _charge: Option<MemoryReservation>,
 }
 
 impl QueryService {
     pub(crate) async fn mutation_rows(
         self: &Arc<Self>,
-        snapshot: QuerySnapshot,
+        table: LogIdentity,
+        capture: impl FnMut() -> Result<QuerySnapshot, EngineError> + Send + 'static,
         keys: Vec<EncodedKey>,
         fetch: bool,
     ) -> Result<MutationRows, EngineError> {
@@ -41,25 +45,35 @@ impl QueryService {
                 let registration = registry.register(
                     registry.next_id(),
                     Registering {
-                        table: snapshot.view().identity().clone(),
+                        table,
                         visibility: Visibility::RealTime,
                         metrics: Arc::default(),
                         memory: service.memory.view("mutation lookup".into(), budget),
                     },
                 )?;
-                let pool: Arc<dyn MemoryPool> = registration.memory().clone();
-                let delta = MemoryConsumer::new("mutation index delta").register(&pool);
-                if let Some(increment) = snapshot.increment() {
-                    delta
-                        .try_grow(usize::try_from(increment.grant_bytes()?).unwrap_or(usize::MAX))
-                        .map_err(from_datafusion)?;
-                }
+                let (snapshot, grant) = service
+                    .memory
+                    .admit(registration.memory(), &registration, 1, capture)
+                    .await?;
                 let snapshot = Arc::new(
-                    snapshot
-                        .with_grant(delta)
-                        .resolve(&service.read, &service.config.write, || false)
+                    service
+                        .increments
+                        .resolve(
+                            snapshot.with_grant(grant.delta),
+                            &service.read,
+                            &service.config.write,
+                            Some(registration.clone()),
+                            || false,
+                        )
                         .await?,
                 );
+                let observed = snapshot.view().queryable();
+                let operators = Arc::new(OperatorPool::new(
+                    registration.clone(),
+                    service.config.query.operator_min_bytes as usize,
+                ));
+                operators.install(grant.operators);
+                let pool: Arc<dyn MemoryPool> = operators.clone();
                 let charge = Arc::new(MemoryConsumer::new("mutation row lookup").register(&pool));
                 charge
                     .try_grow(
@@ -113,12 +127,33 @@ impl QueryService {
                         batches.push(batch);
                     }
                 }
+                let retained_bytes: usize =
+                    batches.iter().map(RecordBatch::get_array_memory_size).sum();
+                drop(charge);
+                drop(snapshot);
+                let retained = if retained_bytes == 0 {
+                    None
+                } else {
+                    let reservation =
+                        operators.split_retained(retained_bytes).unwrap_or_else(|| {
+                            let direct: Arc<dyn MemoryPool> = registration.memory().clone();
+                            MemoryConsumer::new("mutation retained rows").register(&direct)
+                        });
+                    if reservation.size() < retained_bytes {
+                        reservation
+                            .try_grow(retained_bytes - reservation.size())
+                            .map_err(from_datafusion)?;
+                    }
+                    Some(reservation)
+                };
+                drop(operators);
                 Ok(MutationRows {
                     present,
                     batches,
+                    observed,
                     base_files,
                     base_rows,
-                    _charge: charge,
+                    _charge: retained,
                 })
             })
             .await

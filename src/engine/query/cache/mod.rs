@@ -97,10 +97,11 @@ struct CachedRange<'a> {
 }
 
 /// One database owns the tiers, byte metrics and origin-read elections.
-pub(super) struct ReadCache {
+pub(crate) struct ReadCache {
     store: Store,
     flights: Flights<ByteBuffer>,
     footer_flights: Flights<CachedFooter>,
+    selection_flights: Flights<Arc<BTreeMap<u64, SelectionPage>>>,
     metrics: CacheMetrics,
 }
 
@@ -110,6 +111,7 @@ impl ReadCache {
             store: Store::new(config, read),
             flights: Flights::default(),
             footer_flights: Flights::default(),
+            selection_flights: Flights::default(),
             metrics: CacheMetrics::default(),
         }
     }
@@ -706,6 +708,132 @@ impl FileDeletions {
         self.reads.registration.record_scan_bytes(object.length());
         Ok(pages)
     }
+}
+
+/// Parameters for a cached persistent-deletion decode through `ReadCache`.
+pub(crate) struct SelectionLoad<'a> {
+    pub object: &'a Arc<ObjectRef>,
+    pub domain: &'a Domain,
+    pub page_limits: crate::common::config::ArtifactCaps,
+    pub caps: crate::common::config::ArtifactCaps,
+    pub deadline: Instant,
+}
+
+impl ReadCache {
+    /// Load decoded persistent deletion pages through Tier 0 (`SelectionPages`
+    /// and `Object`), Tier 1 (`Object`), or a coalesced origin miss on the
+    /// caller's object client.
+    pub(crate) async fn load_selection_pages<
+        F: Future<Output = Result<bytes::Bytes, EngineError>>,
+    >(
+        &self,
+        load: SelectionLoad<'_>,
+        expired: fn() -> EngineError,
+        fetch: impl FnOnce() -> F,
+    ) -> Result<Arc<BTreeMap<u64, SelectionPage>>, EngineError> {
+        let SelectionLoad {
+            object,
+            domain,
+            page_limits,
+            caps,
+            deadline,
+        } = load;
+        if Instant::now() >= deadline {
+            return Err(expired());
+        }
+        if let Some(pages) = self.selection_pages(object) {
+            if selection_pages_bytes(&pages) as u64 <= caps.decoded {
+                return Ok(pages);
+            }
+            return Err(EngineError::ResourceExhausted {
+                resource: "selection pages",
+            });
+        }
+        let object_key = CacheKey::Object { object }.stored();
+        if let Some(CacheValue::Bytes(raw)) = self.store.memory(&object_key) {
+            let pages = Arc::new(decode_selection(
+                raw.as_slice(),
+                object,
+                domain,
+                page_limits,
+                caps,
+            )?);
+            self.metrics.hit(0, raw.len() as u64);
+            self.put_selection_pages(object, pages.clone());
+            return Ok(pages);
+        }
+        self.metrics.miss(0, object.length());
+        let disk = tokio::time::timeout_at(deadline, self.store.disk(&object_key))
+            .await
+            .map_err(|_| expired())?;
+        if let Some(CacheValue::Bytes(raw)) = disk {
+            match decode_selection(raw.as_slice(), object, domain, page_limits, caps) {
+                Ok(decoded) => {
+                    let pages = Arc::new(decoded);
+                    self.metrics.hit(1, raw.len() as u64);
+                    self.store.admit(object_key, CacheValue::Bytes(raw));
+                    self.put_selection_pages(object, pages.clone());
+                    return Ok(pages);
+                }
+                Err(EngineError::Corruption { .. }) => {
+                    self.store.remove(&object_key);
+                    self.metrics.miss(1, object.length());
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            self.metrics.miss(1, object.length());
+        }
+        let selection_key = CacheKey::SelectionPages { object }.stored();
+        self.selection_flights
+            .read_until(selection_key, deadline, expired, || async {
+                if let Some(pages) = self.selection_pages(object) {
+                    if selection_pages_bytes(&pages) as u64 <= caps.decoded {
+                        return Ok(pages);
+                    }
+                    return Err(EngineError::ResourceExhausted {
+                        resource: "selection pages",
+                    });
+                }
+                let raw = fetch().await?;
+                let pages = Arc::new(decode_selection(
+                    raw.as_ref(),
+                    object,
+                    domain,
+                    page_limits,
+                    caps,
+                )?);
+                self.store
+                    .admit(object_key, CacheValue::Bytes(ByteBuffer::copy_from(&raw)));
+                self.put_selection_pages(object, pages.clone());
+                Ok(pages)
+            })
+            .await
+    }
+}
+
+fn decode_selection(
+    raw: &[u8],
+    object: &ObjectRef,
+    domain: &Domain,
+    page_limits: crate::common::config::ArtifactCaps,
+    caps: crate::common::config::ArtifactCaps,
+) -> Result<BTreeMap<u64, SelectionPage>, EngineError> {
+    selection::decode(
+        bytes::Bytes::copy_from_slice(raw),
+        object,
+        domain,
+        page_limits,
+        caps,
+    )
+    .map_err(|error| match error {
+        FormatError::ResourceExhausted(resource) => EngineError::ResourceExhausted { resource },
+        FormatError::Unsupported(operation) => EngineError::Unsupported { operation },
+        FormatError::Conflict(reason) => EngineError::Conflict {
+            reason: reason.into(),
+        },
+        FormatError::Corruption(reason) => failure::corrupt(reason),
+    })
 }
 
 /// Approximate heap bytes retained by decoded persistent deletion pages.

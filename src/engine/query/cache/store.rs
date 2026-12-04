@@ -324,7 +324,6 @@ impl Store {
         drop(cache.insert_with_properties(key, value, properties));
     }
 
-    #[cfg(test)]
     pub(super) fn remove(&self, key: &StoreKey) {
         if let Some(cache) = self.tiers() {
             cache.remove(key);

@@ -48,6 +48,17 @@ impl OperatorPool {
             .expect("execution has one admission grant");
     }
 
+    /// Atomically split `bytes` out of the pre-reserved grant after consumers
+    /// have released their temporary charges so unused operator headroom returns
+    /// to the shared pool when `OperatorPool` drops.
+    pub(in crate::query) fn split_retained(&self, bytes: usize) -> Option<MemoryReservation> {
+        let usage = self.usage.lock().expect("operator memory ledger");
+        let grant = self.grant.get()?;
+        let available = grant.size().saturating_sub(usage.covered);
+        let take = bytes.min(available);
+        (take > 0).then(|| grant.split(take))
+    }
+
     fn allocate(&self, reservation: &MemoryReservation, bytes: usize, checked: bool) -> Result<()> {
         let mut usage = self.usage.lock().expect("operator memory ledger");
         let available = self.grant.get().map_or(0, MemoryReservation::size) - usage.covered;

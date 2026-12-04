@@ -28,9 +28,9 @@ use futures_util::stream::BoxStream;
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
-use self::cache::ReadCache;
 #[cfg(test)]
 pub(crate) use self::cache::tests as cache_tests;
+pub(crate) use self::cache::{ReadCache, SelectionLoad};
 #[cfg(test)]
 pub(crate) use self::dynamic::probe as path_probe;
 pub use self::exec::QueryCursor;
@@ -52,7 +52,7 @@ use self::registry::{Registering, Registration, Registry};
 use self::request::QueryLimits;
 pub(crate) use self::sample::QueryMetrics;
 pub use self::sample::{CacheSample, QueryErrorCounts, ReadSample};
-pub(crate) use self::snapshot::{Increment, QuerySnapshot};
+pub(crate) use self::snapshot::{Increment, IncrementCache, QuerySnapshot};
 use self::source::BaseScan;
 #[cfg(test)]
 pub(crate) use self::source::{covered_calls, reset_covered_calls};
@@ -99,6 +99,7 @@ pub(crate) struct QueryService {
     retry: Arc<ReadRetry>,
     cache: Arc<ReadCache>,
     tail_cache: Arc<TailCache>,
+    increments: Arc<IncrementCache>,
     cpu_slots: Arc<QueryCpuSlots>,
     spill: OnceLock<Spill>,
     #[cfg(test)]
@@ -135,6 +136,7 @@ impl QueryService {
             )),
             cache: Arc::new(ReadCache::new(config, executors.read.clone())),
             tail_cache: Arc::new(TailCache::new(config.query.cache.memory_bytes)),
+            increments: Arc::new(IncrementCache::default()),
             cpu_slots: QueryCpuSlots::new(read_workers.saturating_mul(2).max(4)),
             #[cfg(test)]
             probe: executors.probe.clone(),
@@ -311,6 +313,7 @@ impl QueryService {
         table: &crate::common::identity::LogIdentity,
         reason: &EngineError,
     ) {
+        self.increments.remove_table(table);
         self.registry.stop_table(table, reason);
     }
 
@@ -327,6 +330,10 @@ impl QueryService {
         &self,
     ) -> Arc<dyn crate::storage::analytics::file_write::ObjectCacheWarm> {
         Arc::new(cache::CacheWarmer(self.cache.clone()))
+    }
+
+    pub(crate) fn read_cache(&self) -> Arc<ReadCache> {
+        self.cache.clone()
     }
 
     pub(crate) fn list(&self) -> Result<Vec<QueryInfo>, EngineError> {
@@ -486,9 +493,10 @@ impl QueryService {
         let cancellation = registration.clone();
         #[cfg(test)]
         let resolution = self.hooks.resolution_probe();
-        let snapshot = snapshot
-            .with_grant(grant.delta)
-            .resolve_measured(
+        let snapshot = self
+            .increments
+            .resolve(
+                snapshot.with_grant(grant.delta),
                 &self.read,
                 &self.config.write,
                 Some(registration.clone()),
