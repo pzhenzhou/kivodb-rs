@@ -67,6 +67,7 @@ struct Entry {
     spill: Mutex<BTreeMap<PathBuf, Weak<dyn SpillFile>>>,
     cancel: Cancel,
     progress: Mutex<Progress>,
+    attained_cpu_ns: AtomicU64,
 }
 
 /// The cancellation mark in two forms that `set` changes together: a watch
@@ -201,6 +202,7 @@ impl Registry {
                 state: QueryState::Queued,
                 error: None,
             }),
+            attained_cpu_ns: AtomicU64::new(0),
         });
         {
             let mut entries = self.entries.lock().map_err(|_| poisoned())?;
@@ -322,6 +324,14 @@ impl Registration {
 
     pub(crate) fn memory(&self) -> &Arc<dyn MemoryPool> {
         &self.entry.memory
+    }
+
+    pub(in crate::query) fn attained_cpu_ns(&self) -> u64 {
+        self.entry.attained_cpu_ns.load(Ordering::Relaxed)
+    }
+
+    pub(in crate::query) fn record_attained_cpu_ns(&self, ns: u64) {
+        self.entry.attained_cpu_ns.fetch_add(ns, Ordering::Relaxed);
     }
 
     pub(crate) fn record_admitted(&self, waited: Duration) {

@@ -36,6 +36,28 @@ pub(super) struct Shard {
     mapping: Arc<Mmap>,
     _file: OwnedFile,
 }
+
+/// Shared read-only handle over a synced immutable shard file and its disk lease.
+/// Implements `AsRef<[u8]>` so `Bytes::from_owner` can upload the mapped bytes
+/// without allocating a second copy or writing a temporary file.
+#[derive(Clone)]
+pub(crate) struct MappedShard(Arc<Shard>);
+
+impl MappedShard {
+    pub(super) fn new(shard: Arc<Shard>) -> Self {
+        Self(shard)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.bytes().len()
+    }
+}
+
+impl AsRef<[u8]> for MappedShard {
+    fn as_ref(&self) -> &[u8] {
+        self.0.bytes()
+    }
+}
 impl Shard {
     #[cfg(test)]
     pub(super) fn mapping_probe(&self) -> Weak<Mmap> {

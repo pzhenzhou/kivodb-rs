@@ -1,4 +1,5 @@
 //! Query execution operators, SQL session planning, PK lookup, and result cursor.
+pub(in crate::query) mod cpu_slots;
 pub(in crate::query) mod cursor;
 pub(in crate::query) mod executor;
 mod mutation_lookup;
@@ -13,6 +14,7 @@ pub(in crate::query) mod table;
 pub(in crate::query) mod tail;
 #[cfg(not(test))]
 mod tail;
+pub(in crate::query) mod tail_cache;
 pub(in crate::query) mod tail_filter;
 #[cfg(test)]
 pub(crate) mod tail_tests;

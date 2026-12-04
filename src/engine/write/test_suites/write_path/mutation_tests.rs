@@ -104,6 +104,7 @@ async fn native_mutations_survive_index_lag_checkpoint_and_restart() {
         .unwrap();
         if base {
             checkpoint(&w).await;
+            crate::query::cache_tests::clear(&w.inner.service.queries).await;
         } else {
             assert!(w.read_view().unwrap().queryable() < w.progress().unwrap().ingested().revision);
         }

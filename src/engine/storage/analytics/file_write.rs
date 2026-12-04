@@ -552,6 +552,18 @@ impl AsRef<[u8]> for UploadOwner {
         &self.bytes
     }
 }
+
+struct MappedUploadOwner<B> {
+    _protection: Option<Arc<Output>>,
+    payload: B,
+    _lease: Lease,
+    _active: Arc<Active>,
+}
+impl<B: AsRef<[u8]>> AsRef<[u8]> for MappedUploadOwner<B> {
+    fn as_ref(&self) -> &[u8] {
+        self.payload.as_ref()
+    }
+}
 /// Writes one local data file. Bytes up to `reserved` use the claim taken at
 /// admission; the sink claims further bytes in `growth` before it writes them.
 struct FileSink<'a> {

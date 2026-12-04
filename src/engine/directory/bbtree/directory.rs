@@ -597,8 +597,13 @@ impl BbtreeDirectory {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn shard_payload(&self, index: usize) -> &[u8] {
         self.shards[index].bytes()
+    }
+
+    pub(crate) fn shard_mapping(&self, index: usize) -> super::MappedShard {
+        super::MappedShard::new(self.shards[index].clone())
     }
 
     #[cfg(test)]

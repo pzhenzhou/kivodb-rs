@@ -10,7 +10,7 @@ use vortex::buffer::Buffer;
 use vortex::scan::selection::Selection;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 
-use super::cache::FileDeletions;
+use super::cache::{FileDeletions, selection_pages_bytes};
 use crate::common::config::WriteConfig;
 use crate::common::schema::TableDef;
 use crate::directory::{DirectorySnapshot, Generation};
@@ -472,11 +472,41 @@ impl VisibleRows<'_> {
 }
 
 /// What a base scan reads from one file.
+#[derive(Clone, Debug)]
 pub(crate) enum Visible {
     /// No row is visible. The scan skips the file.
     Nothing,
     /// The rows to read, in original file ordinals.
     Rows(Selection),
+}
+
+impl Visible {
+    pub(super) fn from_cached(cached: Option<Selection>) -> Self {
+        match cached {
+            Some(selection) => Self::Rows(selection),
+            None => Self::Nothing,
+        }
+    }
+
+    pub(super) fn as_cached(&self) -> Option<Selection> {
+        match self {
+            Self::Nothing => None,
+            Self::Rows(selection) => Some(selection.clone()),
+        }
+    }
+
+    /// Approximate heap bytes retained by this visible-row selection.
+    pub(crate) fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Nothing | Self::Rows(Selection::All) => size_of::<Self>(),
+            Self::Rows(Selection::IncludeByIndex(indices) | Selection::ExcludeByIndex(indices)) => {
+                size_of::<Self>() + indices.len() * size_of::<u64>()
+            }
+            Self::Rows(Selection::IncludeRoaring(bitmap) | Selection::ExcludeRoaring(bitmap)) => {
+                size_of::<Self>() + bitmap.serialized_size()
+            }
+        }
+    }
 }
 
 /// The inputs of one file's visible-row selection. It owns them, so a scan
@@ -493,6 +523,19 @@ pub(crate) struct FileVisibility {
 impl FileVisibility {
     pub(crate) fn file(&self) -> &FileState {
         &self.file
+    }
+
+    /// Persistent deletion object when no overlay or `(Q, I]` delta applies.
+    pub(super) fn persistent_flat_only(
+        &self,
+    ) -> Option<&Arc<crate::storage::analytics::ObjectRef>> {
+        if !matches!(self.delta, DeltaCoverage::None) || self.overlay.is_some() {
+            return None;
+        }
+        match self.file.deleted().mode() {
+            SelectionMode::Flat(object) => Some(object),
+            SelectionMode::None | SelectionMode::All => None,
+        }
     }
 
     /// Persistent pages and the overlay share the file's immutable row domain.
@@ -536,23 +579,23 @@ impl FileVisibility {
                 .directories
                 .as_ref()
                 .ok_or_else(|| failure::corrupt("a base file without a directory capture"))?;
-            deletions
-                .pages(&self.file, directories.format.limits())
-                .await?
+            Some(
+                deletions
+                    .pages(&self.file, directories.format.limits())
+                    .await?,
+            )
         } else {
-            BTreeMap::new()
+            None
         };
-        let decoded = pages
-            .values()
-            .map(|page| match page.payload() {
-                SelectionPayload::All => 0,
-                SelectionPayload::Ranges(values) => values.capacity() * size_of::<(u32, u32)>(),
-                SelectionPayload::Positions(values) => values.capacity() * size_of::<u16>(),
-                SelectionPayload::Bitmap(values) => values.capacity(),
-            })
-            .sum();
+        let empty = BTreeMap::new();
+        let pages_ref = pages.as_deref().unwrap_or(&empty);
+        let decoded = if pages.is_some() {
+            selection_pages_bytes(pages_ref)
+        } else {
+            0
+        };
         charge.try_grow(decoded).map_err(|_| memory_error())?;
-        let result = merge(rows, &pages, self.overlay.as_ref(), covered, charge);
+        let result = merge(rows, pages_ref, self.overlay.as_ref(), covered, charge);
         drop(pages);
         charge.shrink(decoded);
         result

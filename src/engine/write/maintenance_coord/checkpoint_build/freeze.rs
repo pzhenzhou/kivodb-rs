@@ -529,6 +529,8 @@ impl<S: DataObjects + 'static> Ready<S> {
         let mut operation_changes = Vec::new();
         let mut covered = self.view.checkpoint();
         let mut records = Vec::new();
+        let mut pending_result_bytes = 0_u64;
+        let result_flush_bytes = (format.limits().result_segment.decoded / 2).max(1);
         for raw in self.view.tail().records() {
             if covered.checked_add(1) != Some(raw.record.revision) {
                 return Err(corrupt("checkpoint result gap"));
@@ -560,6 +562,10 @@ impl<S: DataObjects + 'static> Ready<S> {
                     outcome: result.clone(),
                 },
             };
+            let estimated_bytes = match &body {
+                OriginalResult::Schema { .. } => 256,
+                OriginalResult::Data { operation_id, .. } => 128 + operation_id.len() as u64,
+            };
             records.push(
                 RevisionRecord::new(
                     raw.record.revision,
@@ -569,7 +575,8 @@ impl<S: DataObjects + 'static> Ready<S> {
                 )
                 .map_err(format_error)?,
             );
-            if records.len() == 128 {
+            pending_result_bytes = pending_result_bytes.saturating_add(estimated_bytes);
+            if pending_result_bytes >= result_flush_bytes || records.len() >= 4096 {
                 self.segment(
                     state,
                     &mut records,
@@ -578,6 +585,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                     &mut mutation_bytes,
                 )
                 .await?;
+                pending_result_bytes = 0;
             }
         }
         if covered != self.view.queryable() {

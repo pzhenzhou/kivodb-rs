@@ -33,6 +33,70 @@ pub(crate) struct TailBounds {
     pub columns: Vec<Option<ColumnBounds>>,
 }
 
+impl TailBounds {
+    /// Merge conservative per-column bounds across multiple immutable payloads.
+    pub(crate) fn merge<'a>(mut iter: impl Iterator<Item = &'a Self>) -> Option<Self> {
+        let first = iter.next()?;
+        let mut merged = first.columns.clone();
+        for next in iter {
+            if next.columns.len() != merged.len() {
+                return None;
+            }
+            for (acc, incoming) in merged.iter_mut().zip(&next.columns) {
+                *acc = match (*acc, *incoming) {
+                    (Some(left), Some(right)) => Some(ColumnBounds {
+                        min: merge_bound_opt(left.min, right.min, true),
+                        max: merge_bound_opt(left.max, right.max, false),
+                    }),
+                    _ => None,
+                };
+            }
+        }
+        Some(Self { columns: merged })
+    }
+}
+
+fn merge_bound_opt(
+    left: Option<BoundValue>,
+    right: Option<BoundValue>,
+    take_min: bool,
+) -> Option<BoundValue> {
+    match (left, right) {
+        (Some(a), Some(b)) => Some(merge_bound(a, b, take_min)?),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn merge_bound(left: BoundValue, right: BoundValue, take_min: bool) -> Option<BoundValue> {
+    match (left, right) {
+        (BoundValue::Int32(a), BoundValue::Int32(b)) => Some(BoundValue::Int32(if take_min {
+            a.min(b)
+        } else {
+            a.max(b)
+        })),
+        (BoundValue::Int64(a), BoundValue::Int64(b)) => Some(BoundValue::Int64(if take_min {
+            a.min(b)
+        } else {
+            a.max(b)
+        })),
+        (BoundValue::UInt64(a), BoundValue::UInt64(b)) => Some(BoundValue::UInt64(if take_min {
+            a.min(b)
+        } else {
+            a.max(b)
+        })),
+        (BoundValue::TimestampMicros(a), BoundValue::TimestampMicros(b)) => {
+            Some(BoundValue::TimestampMicros(if take_min {
+                a.min(b)
+            } else {
+                a.max(b)
+            }))
+        }
+        _ => None,
+    }
+}
+
 /// A complete raw logical record; row order is the mutation-vector order.
 #[derive(Debug)]
 pub struct RawRecord {

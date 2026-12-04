@@ -22,8 +22,10 @@ use datafusion::physical_plan::{
 };
 use futures_util::{StreamExt, TryStreamExt, stream};
 
+use super::cpu_slots::QueryCpuSlots;
 use super::executor::QueryExecutor;
 use super::tail;
+use super::tail_cache::TailCache;
 use super::tail_filter::TailFilter;
 use crate::domain::error::EngineError;
 use crate::query::access::FileProjection;
@@ -37,6 +39,8 @@ pub(in crate::query) struct ScanContext {
     /// The table schema of the query relation.
     pub schema: SchemaRef,
     pub base: BaseScan,
+    pub tail_cache: Arc<TailCache>,
+    pub cpu_slots: Arc<QueryCpuSlots>,
     /// Keeps the executor of `base.session` alive while a plan exists.
     pub _executor: Arc<QueryExecutor>,
     /// Maximum number of scan partitions for this query.
@@ -175,7 +179,8 @@ async fn run(
     match task {
         ScanTask::Base { file, rows } => {
             let stored = conform::file_schema(context.snapshot.view().schema(), &context.schema);
-            context
+            let registration = context.base.reads.registration.clone();
+            let stream = context
                 .base
                 .range(
                     &file,
@@ -189,11 +194,14 @@ async fn run(
                     },
                     task_context,
                 )
-                .await
+                .await?;
+            Ok(context.cpu_slots.gate_stream(stream, registration))
         }
         ScanTask::Tail(pages) => Ok(tail::scan(
             context.snapshot.clone(),
             context.base.reads.registration.clone(),
+            context.tail_cache.clone(),
+            context.cpu_slots.clone(),
             pages,
             projection,
             output,

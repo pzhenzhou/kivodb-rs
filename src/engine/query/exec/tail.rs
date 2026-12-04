@@ -14,6 +14,8 @@ use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures_util::{TryStreamExt, stream};
 
+use super::cpu_slots::QueryCpuSlots;
+use super::tail_cache::{SealedTailBlock, TailBlockKey, TailCache};
 use super::tail_filter::{RowSelectionOutcome, TailFilter};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
@@ -92,9 +94,11 @@ pub(super) fn prune_pages(
     kept
 }
 
-/// Group whole pages in MemPageId order. The row bound is the selection
-/// page's domain size, not a separate tuning parameter.
-pub(super) fn groups(pages: Vec<TailPage>) -> Vec<Arc<[TailPage]>> {
+/// Group whole pages in `(revision, page)` order so contiguous 64-revision sealed
+/// blocks stay together in one partition. The row bound is the selection page's
+/// domain size, not a separate tuning parameter.
+pub(super) fn groups(mut pages: Vec<TailPage>) -> Vec<Arc<[TailPage]>> {
+    pages.sort_unstable_by_key(|page| (page.id.revision, page.id.page, page.id.run));
     let mut groups = Vec::new();
     let mut group = Vec::new();
     let mut rows = 0;
@@ -113,9 +117,12 @@ pub(super) fn groups(pages: Vec<TailPage>) -> Vec<Arc<[TailPage]>> {
     groups
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn scan(
     snapshot: Arc<QuerySnapshot>,
     registration: Arc<Registration>,
+    tail_cache: Arc<TailCache>,
+    cpu_slots: Arc<QueryCpuSlots>,
     pages: Arc<[TailPage]>,
     projection: FileProjection,
     output: SchemaRef,
@@ -125,6 +132,8 @@ pub(super) fn scan(
     let state = Scan {
         snapshot,
         registration,
+        tail_cache,
+        cpu_slots,
         pages,
         projection,
         output: output.clone(),
@@ -153,7 +162,9 @@ pub(super) fn scan(
             if state.registration.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
-            let Some(chunk) = next_chunk(&mut state)? else {
+            let _turn = state.cpu_slots.acquire(&state.registration).await?;
+            let Some(work) = next_work(&mut state)? else {
+                drop(_turn);
                 state
                     .coalescer
                     .finish_buffered_batch()
@@ -164,20 +175,34 @@ pub(super) fn scan(
                     .map(|batch| (batch, state)));
             };
             let chunk_started = Instant::now();
-            if let Some(batch) = eval_chunk(
-                &state.snapshot,
-                &state.registration,
-                &chunk,
-                &state.projection,
-                &state.output,
-                &state.filter,
-            )? && batch.num_rows() > 0
+            let produced = match work {
+                TailWork::Sealed(sealed) => eval_sealed(
+                    &state.snapshot,
+                    &state.registration,
+                    &state.tail_cache,
+                    &sealed,
+                    &state.projection,
+                    &state.output,
+                    &state.filter,
+                )?,
+                TailWork::Pages(chunk) => eval_chunk(
+                    &state.snapshot,
+                    &state.registration,
+                    &chunk,
+                    &state.projection,
+                    &state.output,
+                    &state.filter,
+                )?,
+            };
+            if let Some(batch) = produced
+                && batch.num_rows() > 0
             {
                 state.pending = Some(batch);
             }
             state.registration.record_tail_poll_us(
                 u64::try_from(chunk_started.elapsed().as_micros()).unwrap_or(u64::MAX),
             );
+            drop(_turn);
             if state.registration.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
@@ -196,6 +221,8 @@ pub(super) fn scan(
 struct Scan {
     snapshot: Arc<QuerySnapshot>,
     registration: Arc<Registration>,
+    tail_cache: Arc<TailCache>,
+    cpu_slots: Arc<QueryCpuSlots>,
     pages: Arc<[TailPage]>,
     projection: FileProjection,
     output: SchemaRef,
@@ -204,6 +231,20 @@ struct Scan {
     pending: Option<RecordBatch>,
     coalescer: BatchCoalescer,
     batch_size: usize,
+}
+
+enum TailWork {
+    Sealed(SealedWork),
+    Pages(Chunk),
+}
+
+struct SealedWork {
+    block: Arc<SealedTailBlock>,
+    /// `None` means all rows `0..block.num_rows()` are live in order.
+    live_rows: Option<Vec<u64>>,
+    live_count: usize,
+    #[cfg(test)]
+    page_count: usize,
 }
 
 struct ChunkPage {
@@ -233,10 +274,132 @@ fn lookup_raw<'a>(
         .ok_or_else(|| failure::corrupt("Tail page without its raw record"))
 }
 
+fn next_work(state: &mut Scan) -> Result<Option<TailWork>, EngineError> {
+    while let Some(first) = state.pages.get(state.next_page) {
+        if first.live.cardinality() == 0 {
+            state.next_page += 1;
+            continue;
+        }
+        if let Some(block) = state
+            .tail_cache
+            .get_or_build(&state.snapshot, first.id.revision)?
+        {
+            if let Some(sealed) = collect_sealed_work(state, block)? {
+                return Ok(Some(TailWork::Sealed(sealed)));
+            }
+            continue;
+        }
+        return Ok(next_chunk(state)?.map(TailWork::Pages));
+    }
+    Ok(None)
+}
+
+fn collect_sealed_work(
+    state: &mut Scan,
+    block: Arc<SealedTailBlock>,
+) -> Result<Option<SealedWork>, EngineError> {
+    let first_rev = state.pages[state.next_page].id.revision;
+    let Some(block_index) = TailBlockKey::block_for_revision(first_rev) else {
+        return Ok(None);
+    };
+    let Some((start_rev, end_rev)) = TailBlockKey::revision_range(block_index) else {
+        return Ok(None);
+    };
+    let block_rows = block.num_rows() as u64;
+    let mut live_rows: Option<Vec<u64>> = None;
+    let mut expected_next = 0_u64;
+    #[cfg(test)]
+    let mut page_count = 0usize;
+
+    while let Some(page) = state.pages.get(state.next_page) {
+        if page.id.revision < start_rev || page.id.revision > end_rev {
+            break;
+        }
+        let raw = lookup_raw(&state.snapshot, page)?;
+        let RecordBody::Data {
+            payload: Some(payload),
+            ..
+        } = &raw.record.body
+        else {
+            return Err(failure::corrupt("Tail page without its payload"));
+        };
+        let (start, end) = format::selection_span(payload.num_rows() as u64, page.id.page)
+            .map_err(failure::corrupt)?;
+        if u64::from(page.live.span()) != end - start {
+            return Err(failure::corrupt("Tail page span differs from its payload"));
+        }
+        let Some(span) = block
+            .span_for(page.id.revision)
+            .filter(|span| span.run == page.id.run)
+        else {
+            return Err(failure::corrupt("Tail page missing from sealed block"));
+        };
+        let page_base = u64::from(span.start_row) + start;
+        let row_count = page.live.cardinality();
+        state.next_page += 1;
+        #[cfg(test)]
+        {
+            page_count += 1;
+        }
+        if row_count == 0 {
+            continue;
+        }
+        let full_live = row_count == end - start;
+        if live_rows.is_none() && full_live && page_base == expected_next {
+            expected_next += row_count;
+        } else {
+            let rows = live_rows.get_or_insert_with(|| (0..expected_next).collect());
+            if full_live {
+                rows.extend(page_base..(page_base + row_count));
+            } else {
+                rows.extend(
+                    page.live
+                        .offsets()
+                        .map(|offset| page_base + u64::from(offset)),
+                );
+            }
+        }
+    }
+
+    let (live_rows, live_count) = match live_rows {
+        None => {
+            if expected_next == 0 {
+                return Ok(None);
+            }
+            if expected_next == block_rows {
+                (None, block_rows as usize)
+            } else {
+                let rows: Vec<u64> = (0..expected_next).collect();
+                let count = rows.len();
+                (Some(rows), count)
+            }
+        }
+        Some(rows) if rows.is_empty() => return Ok(None),
+        Some(rows) => {
+            let count = rows.len();
+            (Some(rows), count)
+        }
+    };
+    Ok(Some(SealedWork {
+        block,
+        live_rows,
+        live_count,
+        #[cfg(test)]
+        page_count,
+    }))
+}
+
 fn next_chunk(state: &mut Scan) -> Result<Option<Chunk>, EngineError> {
     let mut pages = Vec::new();
     let mut total_rows = 0usize;
     while let Some(page) = state.pages.get(state.next_page) {
+        if !pages.is_empty()
+            && state
+                .tail_cache
+                .is_sealed_revision(&state.snapshot, page.id.revision)
+        {
+            break;
+        }
         let raw = lookup_raw(&state.snapshot, page)?;
         let RecordBody::Data {
             payload: Some(payload),
@@ -618,6 +781,174 @@ fn gather_plan_column(
 fn take_indices(array: &ArrayRef, rows: &[u64]) -> Result<ArrayRef, EngineError> {
     let indices = UInt64Array::from_iter_values(rows.iter().copied());
     take::take(array.as_ref(), &indices, None).map_err(failure::corrupt)
+}
+
+fn select_optional(array: &ArrayRef, rows: Option<&[u64]>) -> Result<ArrayRef, EngineError> {
+    match rows {
+        Some(rows) => take_indices(array, rows),
+        None => Ok(array.clone()),
+    }
+}
+
+fn compose_rows(outer: Option<&[u64]>, inner: Option<Vec<u64>>) -> Option<Vec<u64>> {
+    match (outer, inner) {
+        (None, None) => None,
+        (None, Some(rows)) => Some(rows),
+        (Some(outer), None) => Some(outer.to_vec()),
+        (Some(outer), Some(rows)) => {
+            Some(rows.into_iter().map(|idx| outer[idx as usize]).collect())
+        }
+    }
+}
+
+fn eval_sealed(
+    #[cfg_attr(not(test), allow(unused_variables))] snapshot: &QuerySnapshot,
+    registration: &Registration,
+    tail_cache: &TailCache,
+    sealed: &SealedWork,
+    projection: &FileProjection,
+    output: &SchemaRef,
+    filter: &TailFilter,
+) -> Result<Option<RecordBatch>, EngineError> {
+    if !sealed.block.may_match(filter) {
+        #[cfg(test)]
+        {
+            let mut map = counters_map().lock().unwrap();
+            let entry = map.entry(snapshot.view().identity().clone()).or_default();
+            entry.pruned_pages += sealed.page_count as u64;
+        }
+        return Ok(None);
+    }
+    registration.record_tail_chunk();
+    let num_real = sealed.block.num_columns();
+    if output.fields().is_empty() && !filter.has_row_filter() {
+        let options = RecordBatchOptions::new().with_row_count(Some(sealed.live_count));
+        return RecordBatch::try_new_with_options(output.clone(), Vec::new(), &options)
+            .map(Some)
+            .map_err(failure::corrupt);
+    }
+
+    let mut cached_full_real: HashMap<usize, ArrayRef> = HashMap::new();
+    let stage1_local: Option<Vec<u64>> =
+        match filter.eval_real_stage(sealed.live_count, |col_idx| {
+            let array = sealed
+                .block
+                .select_column(col_idx, sealed.live_rows.as_deref())?;
+            cached_full_real.insert(col_idx, array.clone());
+            Ok(array)
+        })? {
+            RowSelectionOutcome::Empty => return Ok(None),
+            RowSelectionOutcome::All => None,
+            RowSelectionOutcome::Selected(rows) => Some(rows),
+        };
+    let stage1_count = stage1_local
+        .as_ref()
+        .map_or(sealed.live_count, |rows| rows.len());
+    registration.record_tail_stage1_survivors(stage1_count as u64);
+    let stage1_block_rows = compose_rows(sealed.live_rows.as_deref(), stage1_local.clone());
+
+    let stage1_local_ref = stage1_local.clone();
+    let stage2 = filter.eval_virtual_stage(
+        stage1_local,
+        sealed.live_count,
+        |col_idx| {
+            if let Some(full) = cached_full_real.get(&col_idx) {
+                return select_optional(full, stage1_local_ref.as_deref());
+            }
+            sealed
+                .block
+                .select_column(col_idx, stage1_block_rows.as_deref())
+        },
+        |spec| {
+            extract_sealed_virtual(
+                &sealed.block,
+                tail_cache,
+                snapshot,
+                registration,
+                stage1_block_rows.as_deref(),
+                stage1_count,
+                spec,
+            )
+        },
+    )?;
+
+    let final_local = match stage2.final_rows {
+        RowSelectionOutcome::Empty => return Ok(None),
+        RowSelectionOutcome::All => None,
+        RowSelectionOutcome::Selected(rows) => Some(rows),
+    };
+    let surviving_count = final_local
+        .as_ref()
+        .map_or(sealed.live_count, |rows| rows.len());
+    if surviving_count == 0 {
+        return Ok(None);
+    }
+    if output.fields().is_empty() {
+        let options = RecordBatchOptions::new().with_row_count(Some(surviving_count));
+        return RecordBatch::try_new_with_options(output.clone(), Vec::new(), &options)
+            .map(Some)
+            .map_err(failure::corrupt);
+    }
+
+    let final_block_rows = compose_rows(sealed.live_rows.as_deref(), final_local.clone());
+    let slots = projection.slots_or_all(num_real);
+    let mut columns = Vec::with_capacity(slots.len());
+    for slot in &slots {
+        match slot {
+            ProjectionSlot::Real(col_idx) => {
+                if let Some(full) = cached_full_real.get(col_idx) {
+                    columns.push(select_optional(full, final_local.as_deref())?);
+                } else {
+                    columns.push(
+                        sealed
+                            .block
+                            .select_column(*col_idx, final_block_rows.as_deref())?,
+                    );
+                }
+            }
+            ProjectionSlot::Virtual(spec) => {
+                if let Some(already) = stage2.extracted.get(&spec.name) {
+                    columns.push(select_optional(already, stage2.stage2_relative.as_deref())?);
+                } else {
+                    columns.push(extract_sealed_virtual(
+                        &sealed.block,
+                        tail_cache,
+                        snapshot,
+                        registration,
+                        final_block_rows.as_deref(),
+                        surviving_count,
+                        spec,
+                    )?);
+                }
+            }
+        }
+    }
+    let out = conform::conform(columns, output)?;
+    Ok(Some(out))
+}
+
+fn extract_sealed_virtual(
+    block: &SealedTailBlock,
+    tail_cache: &TailCache,
+    #[cfg_attr(not(test), allow(unused_variables))] snapshot: &QuerySnapshot,
+    registration: &Registration,
+    block_rows: Option<&[u64]>,
+    needed_rows: usize,
+    spec: &crate::query::dynamic::extract::VirtualDynamicColumn,
+) -> Result<ArrayRef, EngineError> {
+    let (array, extracted_rows) =
+        block.virtual_column(tail_cache, spec, block_rows, needed_rows)?;
+    if extracted_rows > 0 {
+        registration.record_tail_dynamic_extract(extracted_rows);
+        #[cfg(test)]
+        {
+            let mut map = counters_map().lock().unwrap();
+            let entry = map.entry(snapshot.view().identity().clone()).or_default();
+            entry.extract_calls += 1;
+            entry.extract_rows += extracted_rows;
+        }
+    }
+    Ok(array)
 }
 
 fn concat_arrays(mut parts: Vec<ArrayRef>) -> Result<ArrayRef, EngineError> {

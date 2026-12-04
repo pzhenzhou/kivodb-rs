@@ -188,7 +188,7 @@ impl S3Store {
             prefix,
             scope,
             slots: Arc::new(Semaphore::new(limits.concurrent_requests)),
-            data_slots: Arc::new(Semaphore::new(1)),
+            data_slots: Arc::new(Semaphore::new(limits.concurrent_requests)),
             bytes: Arc::new(Semaphore::new(limits.io_bytes as usize)),
             limits,
             shared: Arc::new(Shared {

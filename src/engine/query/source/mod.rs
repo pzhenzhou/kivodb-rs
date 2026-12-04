@@ -23,7 +23,7 @@ use vortex::array::stats::StatsSet;
 use vortex::buffer::Buffer;
 use vortex::dtype::{DType, FieldPath, Nullability};
 use vortex::error::VortexResult;
-use vortex::file::{Footer, OpenOptionsSessionExt, VortexFile};
+use vortex::file::{OpenOptionsSessionExt, VortexFile};
 use vortex::io::session::RuntimeSessionExt;
 use vortex::scan::selection::Selection;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
@@ -41,7 +41,7 @@ mod pushdown;
 pub(super) use pushdown::Pushdown;
 
 use super::access::{FileProjection, ProjectionSlot};
-use super::cache::{FileDeletions, FileSegments, ReadCache};
+use super::cache::{CachedFooter, FileDeletions, FileSegments, ReadCache};
 use super::dynamic::extract::{self as dynamic_extract, ColumnExtraction, VirtualDynamicColumn};
 use super::error::{from_datafusion, from_vortex, to_datafusion};
 use super::objects::{FileReader, QueryReads};
@@ -77,12 +77,12 @@ pub(super) struct ScanOptions<'a> {
 pub(super) struct FileScan {
     pub(super) visibility: FileVisibility,
     visible: Arc<OnceCell<Arc<VisibleSelection>>>,
-    footer: Arc<OnceCell<Arc<FileFooter>>>,
+    footer: Arc<OnceCell<Arc<CachedFooter>>>,
 }
 
 #[must_use]
 struct VisibleSelection {
-    selection: Visible,
+    selection: Arc<Visible>,
     _charge: MemoryReservation,
 }
 
@@ -91,11 +91,6 @@ struct PreparedRows {
     selection: Selection,
     rows: Range<u64>,
     charge: Arc<MemoryReservation>,
-}
-
-struct FileFooter {
-    footer: Footer,
-    checksums: Arc<[u32]>,
 }
 
 impl FileScan {
@@ -122,7 +117,7 @@ impl BaseScan {
             return Ok(empty(output));
         }
         let visible = self.visible(file).await?;
-        let selection = match &visible.selection {
+        let selection = match visible.selection.as_ref() {
             Visible::Nothing => return Ok(empty(output)),
             Visible::Rows(selection) if selection.row_count_in_range(&rows) == 0 => {
                 return Ok(empty(output));
@@ -151,6 +146,15 @@ impl BaseScan {
             .get_or_try_init(|| async {
                 let pool: Arc<dyn MemoryPool> = self.reads.registration.memory().clone();
                 let charge = MemoryConsumer::new("file visibility").register(&pool);
+                if let Some(object) = file.visibility.persistent_flat_only()
+                    && let Some(cached) = self.cache.visible(object)
+                {
+                    self.reads.registration.record_scan_bytes(object.length());
+                    return Ok::<_, EngineError>(Arc::new(VisibleSelection {
+                        selection: Arc::new(Visible::from_cached(cached)),
+                        _charge: charge,
+                    }));
+                }
                 let deletions = FileDeletions::new(self.cache.clone(), self.reads.clone());
                 let selection = match &file.visibility.delta {
                     DeltaCoverage::None => {
@@ -193,6 +197,11 @@ impl BaseScan {
                         selection
                     }
                 };
+                let selection = Arc::new(selection);
+                if let Some(object) = file.visibility.persistent_flat_only() {
+                    self.cache
+                        .put_visible(object, selection.as_cached(), selection.approx_bytes());
+                }
                 Ok::<_, EngineError>(Arc::new(VisibleSelection {
                     selection,
                     _charge: charge,
@@ -247,10 +256,13 @@ impl BaseScan {
             futures_util::try_join!(async { visible.await.map_err(task_error)? }, async {
                 opened.await.map_err(task_error)?
             },)?;
-        if ordinals.iter().any(|&row| match &visible.selection {
-            Visible::Nothing => true,
-            Visible::Rows(selection) => selection.row_count_in_range(&(row..row + 1)) != 1,
-        }) {
+        if ordinals
+            .iter()
+            .any(|&row| match visible.selection.as_ref() {
+                Visible::Nothing => true,
+                Visible::Rows(selection) => selection.row_count_in_range(&(row..row + 1)) != 1,
+            })
+        {
             return Err(failure::corrupt("exact PK references an invisible row"));
         }
         let pushdown = Pushdown::default();
@@ -512,7 +524,7 @@ impl BaseScan {
         let footer = file
             .footer
             .get_or_try_init(|| async {
-                let footer = self
+                let cached = self
                     .cache
                     .open_footer(object, &self.reads.registration, || async {
                         let opened = self
@@ -522,28 +534,17 @@ impl BaseScan {
                             .open_read(FileReader::new(object.clone(), self.reads.clone()))
                             .await
                             .map_err(from_vortex)?;
-                        segment_checksum::checksums(&opened).map_err(|error| {
+                        let checksums = segment_checksum::checksums(&opened).map_err(|error| {
                             failure::corrupt(format!("data object {}: {error}", object.key()))
                         })?;
-                        Ok(opened.footer().clone())
+                        Ok(CachedFooter {
+                            footer: opened.footer().clone(),
+                            checksums,
+                        })
                     })
                     .await?;
-                let opened = self
-                    .session
-                    .open_options()
-                    .with_file_size(object.length())
-                    .with_footer(footer)
-                    .open_read(FileReader::new(object.clone(), self.reads.clone()))
-                    .await
-                    .map_err(from_vortex)?;
-                let checksums = segment_checksum::checksums(&opened).map_err(|error| {
-                    failure::corrupt(format!("data object {}: {error}", object.key()))
-                })?;
                 self.reads.registration.record_scan_file();
-                Ok::<_, EngineError>(Arc::new(FileFooter {
-                    footer: opened.footer().clone(),
-                    checksums,
-                }))
+                Ok::<_, EngineError>(Arc::new(cached))
             })
             .await?;
         let direct = FileReader::segment(object.clone(), self.reads.clone());

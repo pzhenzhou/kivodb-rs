@@ -13,6 +13,7 @@ mod tests;
 mod value;
 pub use budget::ExactResources;
 pub use directory::{BbtreeDirectory, LocalRewrite};
+pub(crate) use shard::MappedShard;
 
 mod rewrite;
 #[cfg(test)]

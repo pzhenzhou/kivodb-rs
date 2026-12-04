@@ -721,3 +721,246 @@ async fn t_tail_pruning_and_two_phase_dynamic_extraction() {
 
     db.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sealed_tail_block_caches_virtual_dynamic_columns_and_respects_updates_deletes() {
+    use arrow_array::{BinaryArray, BooleanArray};
+    use arrow_schema::Fields;
+
+    use crate::ddl::parse_create_table;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(&dir).await;
+    let ddl = r#"CREATE TABLE sealed_events (
+        event_id BIGINT PRIMARY KEY,
+        "timestamp" TIMESTAMP NOT NULL,
+        is_fault BOOLEAN NOT NULL,
+        value DYNAMIC NULL,
+        KEY by_time ("timestamp")
+    ) WITH (model = 'hybrid') CLUSTER BY ("timestamp", event_id)"#;
+    let spec = parse_create_table(ddl).unwrap().spec;
+    let created = db
+        .catalog()
+        .create_table(
+            spec,
+            CreateOptions {
+                operation_id: "create-sealed-events".into(),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap();
+    let table = db.writer(&created.identity).unwrap();
+
+    let variant_fields: Fields = ["metadata", "value"]
+        .into_iter()
+        .map(|name| Field::new(name, DataType::Binary, false))
+        .collect();
+    let variant_field = Field::new("value", DataType::Struct(variant_fields.clone()), true)
+        .with_metadata(
+            [
+                (
+                    "ARROW:extension:name".into(),
+                    "arrow.parquet.variant".into(),
+                ),
+                ("ARROW:extension:metadata".into(), String::new()),
+                ("kivodb.variant_encoding".into(), "parquet.variant/1".into()),
+            ]
+            .into(),
+        );
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("event_id", DataType::Int64, false),
+        Field::new(
+            "timestamp",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+        Field::new("is_fault", DataType::Boolean, false),
+        variant_field,
+    ]));
+
+    let encode_variant = |jsons: Vec<Option<String>>| -> ArrayRef {
+        let json_arr = StringArray::from(jsons);
+        let encoded =
+            parquet_variant_compute::json_to_variant(&(Arc::new(json_arr) as ArrayRef)).unwrap();
+        let children: Vec<ArrayRef> = [encoded.metadata_column(), encoded.value_column()]
+            .into_iter()
+            .map(|child| {
+                let cast = arrow_cast::cast(child, &DataType::Binary).unwrap();
+                let binary = cast.as_any().downcast_ref::<BinaryArray>().unwrap();
+                Arc::new(BinaryArray::new(
+                    binary.offsets().clone(),
+                    binary.values().clone(),
+                    None,
+                )) as ArrayRef
+            })
+            .collect();
+        Arc::new(StructArray::new(
+            variant_fields.clone(),
+            children,
+            encoded.nulls().cloned(),
+        )) as ArrayRef
+    };
+
+    let base_us: i64 = 1_735_689_600_000_000;
+    // Insert 140 microbatches of 10 rows each: revisions 1..=128 form 2 sealed 64-revision
+    // blocks (1,280 rows), while revisions 129..=140 remain unsealed (120 rows).
+    for batch_idx in 0..140_i64 {
+        let mut event_ids = Vec::with_capacity(10);
+        let mut timestamps = Vec::with_capacity(10);
+        let mut faults = Vec::with_capacity(10);
+        let mut jsons = Vec::with_capacity(10);
+        for offset in 0..10_i64 {
+            let id = batch_idx * 10 + offset;
+            event_ids.push(id);
+            timestamps.push(base_us + batch_idx * 1_000_000 + offset);
+            faults.push(offset % 2 == 0);
+            jsons.push(Some(format!(
+                r#"{{"lat_ms":{},"tag":"t{}"}}"#,
+                id + 1,
+                id % 4
+            )));
+        }
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(event_ids)),
+                Arc::new(TimestampMicrosecondArray::from(timestamps).with_timezone("UTC")),
+                Arc::new(BooleanArray::from(faults)),
+                encode_variant(jsons),
+            ],
+        )
+        .unwrap();
+        table
+            .put(Put {
+                records: batch,
+                timeout: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Mutate rows inside sealed block 0 (event_id 5 updated to lat_ms=10000, event_id 7 deleted)
+    // to verify snapshot live bitmaps apply accurately on top of cached sealed blocks.
+    let update_batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![5_i64])),
+            Arc::new(TimestampMicrosecondArray::from(vec![base_us]).with_timezone("UTC")),
+            Arc::new(BooleanArray::from(vec![true])),
+            encode_variant(vec![Some(r#"{"lat_ms":10000,"tag":"upd"}"#.into())]),
+        ],
+    )
+    .unwrap();
+    table
+        .put(Put {
+            records: update_batch,
+            timeout: None,
+        })
+        .await
+        .unwrap();
+    let delete_keys = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![schema.field(0).clone()])),
+        vec![Arc::new(Int64Array::from(vec![7_i64]))],
+    )
+    .unwrap();
+    let delete_token = table
+        .delete(crate::api::Delete {
+            keys: delete_keys,
+            timeout: None,
+        })
+        .await
+        .unwrap()
+        .revision();
+    table.await_queryable(delete_token).await.unwrap();
+
+    let sql = "SELECT count(*), sum(try_variant_get(value, '$.lat_ms', 'BIGINT')) \
+               FROM sealed_events";
+    // Original sum(1..=1400) = 1400 * 1401 / 2 = 980_700.
+    // event_id=5 changed from 6 -> 10_000 (+9_994); event_id=7 (lat_ms=8) deleted (-8).
+    let expected_count = 1_399_i64;
+    let expected_sum = 980_700_i64 + 9_994 - 8;
+
+    let identity = table.identity().clone();
+    // Query 1 populates both sealed 64-revision blocks and caches $.lat_ms.
+    crate::query::reset_tail_counters(&identity);
+    let first = read(&table, indexed(sql)).await;
+    assert_eq!(
+        first[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        expected_count
+    );
+    assert_eq!(
+        first[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        expected_sum
+    );
+    let (_, _, first_rows) = crate::query::tail_counters(&identity);
+    assert!(
+        first_rows >= 1_280,
+        "first query must populate sealed blocks: {first_rows}"
+    );
+
+    // Query 2 (Indexed) and Query 3 (RealTime) must reuse cached sealed blocks with 0 sealed extracts.
+    crate::query::reset_tail_counters(&identity);
+    let second = read(&table, indexed(sql)).await;
+    assert_eq!(
+        second[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        expected_count
+    );
+    assert_eq!(
+        second[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        expected_sum
+    );
+    let (_, _, second_rows) = crate::query::tail_counters(&identity);
+    assert!(
+        second_rows <= 150,
+        "second query must reuse sealed virtual cache (only unsealed tip <= 150 rows), got {second_rows}"
+    );
+
+    crate::query::reset_tail_counters(&identity);
+    let realtime = read(&table, QueryRequest::new(sql)).await;
+    assert_eq!(
+        realtime[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        expected_count
+    );
+    assert_eq!(
+        realtime[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        expected_sum
+    );
+    let (_, _, realtime_rows) = crate::query::tail_counters(&identity);
+    assert!(
+        realtime_rows <= 150,
+        "realtime query must reuse sealed virtual cache, got {realtime_rows}"
+    );
+
+    db.close().await.unwrap();
+}

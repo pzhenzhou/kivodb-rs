@@ -233,14 +233,20 @@ impl ExecutionPlan for PkLookupExec {
                 MemoryLimit::Finite(bytes) => bytes as u64,
                 MemoryLimit::Infinite | MemoryLimit::Unknown => u64::MAX,
             };
-            let hits = KeyLookup::new(
-                &context.snapshot,
-                output_bytes,
-                context.base.reads.registration.clone(),
-                charge.clone(),
-            )
-            .lookup(&keys.keys)
-            .await?;
+            let hits = {
+                let _turn = context
+                    .cpu_slots
+                    .acquire(&context.base.reads.registration)
+                    .await?;
+                KeyLookup::new(
+                    &context.snapshot,
+                    output_bytes,
+                    context.base.reads.registration.clone(),
+                    charge.clone(),
+                )
+                .lookup(&keys.keys)
+                .await?
+            };
             let stream = RowFetch {
                 context: &context,
                 projection: &projection,
@@ -248,6 +254,9 @@ impl ExecutionPlan for PkLookupExec {
             }
             .fetch(hits, task_context)
             .await?;
+            let stream = context
+                .cpu_slots
+                .gate_stream(stream, context.base.reads.registration.clone());
             let stream = stream.map(move |batch| {
                 let _owners = (&charge, &context, &keys);
                 batch

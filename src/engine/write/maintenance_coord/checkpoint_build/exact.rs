@@ -16,7 +16,7 @@ use crate::directory::checkpoint::base_snapshot;
 use crate::directory::{DirectorySnapshot, ExactLocation, Generation};
 use crate::domain::error::EngineError;
 use crate::index::EncodedKey;
-use crate::storage::analytics::file_write::{ArtifactBytes, DataObjects, EncodedFile};
+use crate::storage::analytics::file_write::{DataObjects, EncodedFile};
 use crate::storage::analytics::{ObjectKind, ObjectRef, references};
 
 impl<S: DataObjects + 'static> Ready<S> {
@@ -222,7 +222,7 @@ async fn upload_exact_shards_inner<S: DataObjects + 'static>(
         .map_err(checkpoint::corrupt)
     };
     let mut objects: Vec<Option<Arc<ObjectRef>>> = Vec::new();
-    let mut pending: Vec<(usize, String, Option<Arc<EncodedFile>>)> = Vec::new();
+    let mut pending: Vec<(usize, String)> = Vec::new();
     for (index, reused) in directory.shard_objects() {
         if let Some(object) = reused {
             objects.push(Some(object));
@@ -233,14 +233,13 @@ async fn upload_exact_shards_inner<S: DataObjects + 'static>(
             objects.push(Some(object.clone()));
             continue;
         }
-        let cached = artifacts.get(&name).cloned();
         objects.push(None);
-        pending.push((index, name, cached));
+        pending.push((index, name));
     }
     let mut shard_total_bytes = 0_u64;
     let mut shard_max_bytes = 0_u64;
-    for (index, _, _) in &pending {
-        let len = candidate.shard_payload(*index).len() as u64;
+    for (index, _) in &pending {
+        let len = candidate.shard_mapping(*index).len() as u64;
         shard_total_bytes = shard_total_bytes.saturating_add(len);
         shard_max_bytes = shard_max_bytes.max(len);
     }
@@ -262,10 +261,9 @@ async fn upload_exact_shards_inner<S: DataObjects + 'static>(
     let mut inflight = FuturesUnordered::new();
     let mut failure: Option<EngineError> = None;
 
-    // Encode each missing PK shard serially on this EncodingRound (honoring the
-    // single-waiter-per-round invariant), then eagerly start its service-owned
-    // upload so S3 PUTs overlap under bounded concurrency.
-    for (index, name, cached) in pending {
+    // Upload already-synced immutable PK shard mappings directly under bounded
+    // concurrency without copying into a second local temporary file or hashing twice.
+    for (index, name) in pending {
         while inflight.len() >= limit {
             if let Some(result) = inflight.next().await {
                 record_shard_completion(
@@ -281,32 +279,6 @@ async fn upload_exact_shards_inner<S: DataObjects + 'static>(
         if failure.is_some() {
             break;
         }
-        let encoded = if let Some(encoded) = cached {
-            encoded
-        } else {
-            let bound = candidate.shard_payload(index).len() as u64;
-            let payload_owner = candidate.clone();
-            let encoded = match writer.encode_artifact(bound, 4096, move || {
-                Ok(ArtifactBytes {
-                    bytes: payload_owner.shard_payload(index).to_vec(),
-                    metadata: (),
-                })
-            }) {
-                Ok(ticket) => match ticket.wait().await {
-                    Ok(encoded) => encoded.file,
-                    Err(error) => {
-                        failure.get_or_insert(error);
-                        break;
-                    }
-                },
-                Err(error) => {
-                    failure.get_or_insert(error);
-                    break;
-                }
-            };
-            artifacts.insert(name.clone(), encoded.clone());
-            encoded
-        };
         let key = match key_for(&name) {
             Ok(key) => key,
             Err(error) => {
@@ -314,8 +286,8 @@ async fn upload_exact_shards_inner<S: DataObjects + 'static>(
                 break;
             }
         };
-        let ticket = match writer.upload_object_owned(
-            encoded,
+        let ticket = match writer.upload_mapped_object(
+            candidate.shard_mapping(index),
             key,
             ObjectKind::PkShard,
             deadline,
@@ -656,11 +628,9 @@ mod tests {
         .await;
         assert!(matches!(first, Err(EngineError::Object(_))));
         assert!(
-            artifacts.contains_key("pk-shard-1"),
-            "failed shard must keep its cached encoded artifact for idempotent resume"
+            artifacts.is_empty(),
+            "zero-copy mapped shard upload must not create redundant temporary artifacts"
         );
-        let shard1_path = artifacts["pk-shard-1"].path().to_path_buf();
-        assert!(shard1_path.exists());
         let confirmed_before = objects_cache.len();
         assert!(confirmed_before >= 1);
 

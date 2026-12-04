@@ -38,12 +38,13 @@ impl QueryExecutor {
     }
 
     /// A Vortex session whose tasks run on this executor. The caller keeps
-    /// the executor while it uses the session.
+    /// the executor while it uses the session. Every data file opened with this
+    /// session attaches `FileSegments` to verify origin and disk-tier segments.
     pub(in crate::query) fn session(self: &Arc<Self>) -> VortexSession {
         let executor: Arc<dyn Executor> = self.clone();
-        segment_checksum::vortex_session(vortex::io::runtime::Handle::new(Arc::downgrade(
-            &executor,
-        )))
+        segment_checksum::vortex_session_preverified(vortex::io::runtime::Handle::new(
+            Arc::downgrade(&executor),
+        ))
     }
 
     /// What a spawned task holds until it ends.

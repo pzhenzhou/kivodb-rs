@@ -10,8 +10,8 @@ use tokio::time::Instant;
 
 use super::super::ANALYTICS_PREFIX;
 use super::{
-    DataObjects, EncodedFile, FileTicket, FileWriter, UploadOwner, UploadedArtifact, UploadedFile,
-    VerifiedUpload, invalid, join_error, local, object_ref,
+    DataObjects, EncodedFile, FileTicket, FileWriter, MappedUploadOwner, UploadOwner,
+    UploadedArtifact, UploadedFile, VerifiedUpload, invalid, join_error, local, object_ref,
 };
 use crate::common::config::ANALYTICS_DATA_MAX_BYTES;
 use crate::domain::error::EngineError;
@@ -99,6 +99,111 @@ impl<S: DataObjects> FileWriter<S> {
         Ok(self
             .upload_as(file, key, kind, deadline, protection)?
             .map(|a| Ok(a.object)))
+    }
+
+    /// Upload an immutable, already-persisted mapped payload (such as a synced
+    /// `BbtreeDirectory` PK shard) directly without copying into a second local
+    /// temporary file or hashing twice.
+    pub(crate) fn upload_mapped_object<B: AsRef<[u8]> + Send + Sync + 'static>(
+        self: &Arc<Self>,
+        payload: B,
+        key: ObjectKey,
+        kind: ObjectKind,
+        deadline: Option<Instant>,
+        protection: Option<Arc<Output>>,
+    ) -> Result<FileTicket<Arc<ObjectRef>>, EngineError> {
+        if kind != ObjectKind::PkShard {
+            return Err(invalid("unsupported mapped artifact kind"));
+        }
+        if let Some(protection) = &protection {
+            protection.check_key(&key)?;
+        }
+        let length = payload.as_ref().len() as u64;
+        {
+            let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            stats.objects += 1;
+            stats.bytes = stats.bytes.saturating_add(length);
+            stats.read_bytes = stats.read_bytes.saturating_add(length);
+            stats.last_key = key.as_str().into();
+        }
+        if !key.as_str().starts_with(ANALYTICS_PREFIX) {
+            return Err(invalid("analytics object prefix"));
+        }
+        let active = self.registry.enter()?;
+        let admission = upload_admission::admit(
+            &self.ledger,
+            deadline,
+            vec![
+                Claim::global(upload_admission::BYTES, length, self.config.upload_bytes),
+                Claim::global(
+                    upload_admission::METADATA,
+                    1 << 20,
+                    self.ledger.upload_metadata_bytes(),
+                ),
+            ],
+            "data upload",
+        )?;
+        let owner = self.clone();
+        let (reply, result) = oneshot::channel();
+        tokio::spawn(async move {
+            let wait_started = std::time::Instant::now();
+            let lease = match admission.acquire().await {
+                Ok(lease) => {
+                    let wait_us =
+                        u64::try_from(wait_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    if wait_us > 0 {
+                        let mut stats = owner.stats.lock().unwrap_or_else(|e| e.into_inner());
+                        stats.admission_wait_us = stats.admission_wait_us.saturating_add(wait_us);
+                    }
+                    lease
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                    drop(active);
+                    return;
+                }
+            };
+            let recording = protection.clone();
+            let held = active.clone();
+            let hashed = task::spawn_blocking(move || {
+                let body = Bytes::from_owner(MappedUploadOwner {
+                    _protection: protection,
+                    payload,
+                    _lease: lease,
+                    _active: held,
+                });
+                let body = ObjectBytes::from_bytes(body, ANALYTICS_DATA_MAX_BYTES as usize)
+                    .map_err(EngineError::from)?;
+                Ok::<_, EngineError>(VerifiedBytes::hash(body))
+            })
+            .await
+            .map_err(join_error)
+            .and_then(|res| res);
+            let result = match hashed {
+                Ok(verified) => {
+                    let digest = verified.sha256();
+                    match owner
+                        .upload_verified_inner(length, digest, 0, key, verified, kind, deadline)
+                        .await
+                    {
+                        Ok(artifact) => {
+                            let recorded = if let Some(output) = recording {
+                                references::identity(&artifact.object)
+                                    .and_then(|identity| output.confirmed(identity, Vec::new()))
+                            } else {
+                                Ok(())
+                            };
+                            recorded.map(|()| artifact.object)
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            let _ = reply.send(result);
+            drop(active);
+        });
+        Ok(FileTicket { result })
     }
 
     /// Upload a frozen immutable GC snapshot under the existing I/O owner.
@@ -283,6 +388,29 @@ impl<S: DataObjects> FileWriter<S> {
         kind: ObjectKind,
         absolute: Option<Instant>,
     ) -> Result<UploadedArtifact, EngineError> {
+        self.upload_verified_inner(
+            file.length(),
+            file.digest(),
+            file.rows,
+            key,
+            bytes,
+            kind,
+            absolute,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_verified_inner(
+        &self,
+        expected_length: u64,
+        expected_digest: [u8; 32],
+        rows: u64,
+        key: ObjectKey,
+        bytes: VerifiedBytes,
+        kind: ObjectKind,
+        absolute: Option<Instant>,
+    ) -> Result<UploadedArtifact, EngineError> {
         let local = Instant::now() + self.config.retry_timeout;
         let deadline = absolute.map_or(local, |d| d.min(local));
         let mut last = ObjectError::OutcomeUnknown("data upload deadline".into());
@@ -312,7 +440,7 @@ impl<S: DataObjects> FileWriter<S> {
                     }
                     match self
                         .objects
-                        .verify_data(key.clone(), file.length(), file.digest())
+                        .verify_data(key.clone(), expected_length, expected_digest)
                         .await
                     {
                         Ok(identity) => {
@@ -328,20 +456,17 @@ impl<S: DataObjects> FileWriter<S> {
         }
         let identity = confirmed.ok_or_else(|| EngineError::Object(last.clone()))?;
         if identity.key != key
-            || identity.length != file.length()
-            || identity.sha256 != file.digest()
+            || identity.length != expected_length
+            || identity.sha256 != expected_digest
         {
             return Err(invalid("data upload receipt mismatch"));
         }
         let object = object_ref(identity, kind)?;
         // Directory and selection artifacts report zero rows.
-        if kind == ObjectKind::Data && file.rows == 0 {
+        if kind == ObjectKind::Data && rows == 0 {
             return Err(invalid("artifact uploaded as a data file"));
         }
-        Ok(UploadedArtifact {
-            object,
-            rows: file.rows,
-        })
+        Ok(UploadedArtifact { object, rows })
     }
 }
 

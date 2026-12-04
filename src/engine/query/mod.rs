@@ -35,10 +35,12 @@ pub(crate) use self::cache::tests as cache_tests;
 pub(crate) use self::dynamic::probe as path_probe;
 pub use self::exec::QueryCursor;
 pub(crate) use self::exec::RESULT_QUEUE;
+use self::exec::cpu_slots::QueryCpuSlots;
 #[cfg(test)]
 pub(crate) use self::exec::tail::{
     reset_test_counters as reset_tail_counters, test_counters as tail_counters,
 };
+use self::exec::tail_cache::TailCache;
 use self::exec::{Message, QueryExecutor, ScanContext, cursor, session, table};
 #[cfg(test)]
 pub(crate) use self::exec::{pk_tests, tail_tests};
@@ -96,6 +98,8 @@ pub(crate) struct QueryService {
     source: Arc<dyn RangeSource>,
     retry: Arc<ReadRetry>,
     cache: Arc<ReadCache>,
+    tail_cache: Arc<TailCache>,
+    cpu_slots: Arc<QueryCpuSlots>,
     spill: OnceLock<Spill>,
     #[cfg(test)]
     pub(crate) probe: Arc<crate::runtime::probe::Probe>,
@@ -109,21 +113,18 @@ impl QueryService {
         executors: &Executors,
         objects: QueryObjects,
     ) -> Result<Self, EngineError> {
+        let read_workers = config
+            .threads
+            .groups()
+            .map_err(|e| EngineError::InvalidInput {
+                reason: e.to_string(),
+            })?
+            .read;
         Ok(Self {
             config: config.clone(),
             registry: Arc::default(),
             pending: Arc::new(Semaphore::new(config.query.queue_limit)),
-            planning: Semaphore::new(
-                config.query.queue_limit.min(
-                    config
-                        .threads
-                        .groups()
-                        .map_err(|e| EngineError::InvalidInput {
-                            reason: e.to_string(),
-                        })?
-                        .read,
-                ),
-            ),
+            planning: Semaphore::new(config.query.queue_limit.min(read_workers)),
             spill: OnceLock::new(),
             memory: QueryMemory::new(&config.query)?,
             read: executors.read.clone(),
@@ -133,6 +134,8 @@ impl QueryService {
                 objects.retry_quota,
             )),
             cache: Arc::new(ReadCache::new(config, executors.read.clone())),
+            tail_cache: Arc::new(TailCache::new(config.query.cache.memory_bytes)),
+            cpu_slots: QueryCpuSlots::new(read_workers.saturating_mul(2).max(4)),
             #[cfg(test)]
             probe: executors.probe.clone(),
             #[cfg(test)]
@@ -552,6 +555,10 @@ impl QueryService {
     ) -> Arc<ScanContext> {
         let executor =
             QueryExecutor::new(self.read.clone(), registration.clone(), snapshot.clone());
+        let view = snapshot.view();
+        let _ = self
+            .tail_cache
+            .evict_before(view.identity(), view.checkpoint());
         Arc::new(ScanContext {
             snapshot: snapshot.clone(),
             schema: relation::table_schema(snapshot.view().schema()),
@@ -565,6 +572,8 @@ impl QueryService {
                 cache: self.cache.clone(),
                 session: executor.session(),
             },
+            tail_cache: self.tail_cache.clone(),
+            cpu_slots: self.cpu_slots.clone(),
             _executor: executor,
             partitions: limits.threads.get(),
             #[cfg(test)]

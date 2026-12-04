@@ -113,8 +113,8 @@ impl PendingVersion {
         self.0.layer_counts() == (0, 0)
     }
 
-    pub(crate) fn shard_payload(&self, index: usize) -> &[u8] {
-        self.0.shard_payload(index)
+    pub(crate) fn shard_mapping(&self, index: usize) -> super::bbtree::MappedShard {
+        self.0.shard_mapping(index)
     }
 
     #[cfg(test)]
