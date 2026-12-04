@@ -1,8 +1,8 @@
 # KivoDB
 
-KivoDB is an embedded analytical database for mutable time-series and event data. It runs inside an application process and answers SQL queries over records that keep arriving and changing. Today, KivoDB uses local disk for the write-ahead log (WAL), primary-key directory, and read cache, and persists immutable columnar checkpoints to S3-compatible object storage. An optional local-only checkpoint storage backend is planned for standalone edge and smart-device deployments.
+KivoDB is an embedded analytical database for mutable time-series and event data. It runs inside an application process and answers SQL queries over records that keep arriving and changing. Today, KivoDB uses local disk for the write-ahead log (WAL), primary-key directory, and read cache, and persists immutable columnar checkpoints to S3-compatible object storage. **An optional local-only checkpoint storage backend is planned for standalone edge and smart-device deployments.**
 
-**KivoDB is under active development.**
+⚠️  **KivoDB is under active development.**
 
 ## Why KivoDB
 
@@ -83,11 +83,11 @@ WITH (
 
 - **Three watermarks.** Each table tracks three revisions, with **C ≤ Q ≤ I**.
 
-  | Watermark | Guarantee through this revision |
-  | --- | --- |
-  | Ingested (I) | Each batch is durable locally, visible in full to real-time queries and ready for acknowledgment. |
-  | Indexed (Q) | The published index covers every change. |
-  | Checkpointed (C) | KivoDB has confirmed the remote checkpoint and installed it locally. |
+  | Watermark        | Guarantee through this revision                                                                   |
+  | ---------------- | ------------------------------------------------------------------------------------------------- |
+  | Ingested (I)     | Each batch is durable locally, visible in full to real-time queries and ready for acknowledgment. |
+  | Indexed (Q)      | The published index covers every change.                                                          |
+  | Checkpointed (C) | KivoDB has confirmed the remote checkpoint and installed it locally.                              |
 
 - **Bounded resources and isolation.** KivoDB partitions host memory, local disk, and runtime thread pools across writes, reads, indexing, checkpoints, and maintenance. It bounds background concurrency and lowers background OS thread priority on Linux so foreground queries stay responsive. When ingestion outpaces indexing or checkpoints, KivoDB applies write backpressure to keep the backlog within the host's memory and disk budgets.
 - **Snapshot consistency.** Each query pins one revision per table. `RealTime` queries read through I. `Indexed` queries read through Q, and callers that need read-your-writes on indexed data await queryability for a committed revision before querying. Both modes see whole batches and at most one live row per primary key.
@@ -149,19 +149,20 @@ make e2e-clean
 
 ## Components
 
-| Component | Role in KivoDB |
-| --- | --- |
-| [Apache DataFusion](https://datafusion.apache.org/) | SQL planning and execution over the visible rows |
-| [Vortex](https://github.com/vortex-data/vortex) | Compressed columnar files in object storage; column projection and range skipping during scans |
-| [bbtree](https://github.com/XiangpengHao/bbtree) | Exact primary-key directory on local disk |
-| [Apache Arrow](https://arrow.apache.org/) | Typed batches in memory; Variant encoding of Dynamic values |
-| [raft-engine](https://github.com/tikv/raft-engine) | Local write-ahead log |
-| [foyer](https://github.com/foyer-rs/foyer) | Memory and local-disk cache for remote reads |
-| [object_store](https://github.com/apache/arrow-rs-object-store) | S3-compatible object storage client |
-| [Tokio](https://tokio.rs/) | Asynchronous runtime for KivoDB's own executors |
+| Component                                                       | Role in KivoDB                                                                                 |
+| --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| [Apache DataFusion](https://datafusion.apache.org/)             | SQL planning and execution over the visible rows                                               |
+| [Vortex](https://github.com/vortex-data/vortex)                 | Compressed columnar files in object storage; column projection and range skipping during scans |
+| [bbtree](https://github.com/XiangpengHao/bbtree)                | Exact primary-key directory on local disk                                                      |
+| [Apache Arrow](https://arrow.apache.org/)                       | Typed batches in memory; Variant encoding of Dynamic values                                    |
+| [raft-engine](https://github.com/tikv/raft-engine)              | Local write-ahead log                                                                          |
+| [foyer](https://github.com/foyer-rs/foyer)                      | Memory and local-disk cache for remote reads                                                   |
+| [object_store](https://github.com/apache/arrow-rs-object-store) | S3-compatible object storage client                                                            |
+| [Tokio](https://tokio.rs/)                                      | Asynchronous runtime for KivoDB's own executors                                                |
 
-## Design
+## Design and benchmarks
 
 - [Architecture and product scope](docs/architecture.md)
 - [Write path, WAL and checkpoints](docs/write-path.md)
 - [Read path, pruning and caching](docs/read-path.md)
+- [Benchmark results](docs/benchmark.md)
