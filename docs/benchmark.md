@@ -6,7 +6,7 @@ This page reports KivoDB's mixed analytical benchmark (`device-rich`) on a singl
 
 `kivodb-bench` (`device-rich`) models a device telemetry and event service running inside one application process (`4 vCPU`, `16 GiB RAM`, S3 `ap-southeast-2`). The service ingests continuous keyed mutations while running concurrent SQL aggregations, window scans, and batch primary-key lookups inside fixed memory and local disk limits.
 
-- **Scale and steps**: Preload loads `3.00M` rows (`120.7 s`, `24,862 rows/s`, `65,000 rows/event-hour`, `~46.2` event-hours) across `200,000` devices (`20%` hot skew, `32` models, `256` sites, `16` event types), followed by a `30.0 s` checkpoint and `60 s` read-only cache warmup (`1,440` queries). Three `240 s` rounds then step write load from `0 rows/s` (Round 1, `3.00M` active rows) to `6,000 rows/s` (Round 2, `4.20M` active rows) and `12,000 rows/s` (Round 3, `6.60M` active rows, `136` Vortex files after drain) at a steady `24 QPS` read rate.
+- **Scale and steps**: Preload loads `3.00M` rows (`125.2 s`, `23,962 rows/s`, `70,000 rows/event-hour`, `~42.9` event-hours) across `100,000` devices (`20%` hot skew, `200,000` active mutable keys, `32` models, `256` sites, `16` event types), followed by a `28.7 s` checkpoint and `60 s` read-only cache warmup (`1,440` queries). Three `240 s` rounds then step write load from `0 rows/s` (Round 1, `3.00M` rows) to `6,000 rows/s` (Round 2, `4.20M` rows) and `12,000 rows/s` (Round 3, `6.60M` rows, `136` Vortex files after drain) at a steady `24 QPS` read rate.
 - **Write mix (`100 rows/batch`, `16` writers)**: `85%` insert (`Put` upsert), `10%` partial update (`site_id`, `is_fault`, `fault_code`), `3%` dynamic correction, `2%` delete.
 - **Read mix (`24 QPS`, `12` readers)**: 7 SQL query families (see [Appendix B](#b-query-sql)) executed across 3 benchmark read modes: `indexed` (`Visibility::Indexed`), `real_time` (`Visibility::RealTime`), and `wait_indexed` (the client calls `await_queryable` on the latest committed write before running `Visibility::Indexed`).
 
@@ -66,15 +66,15 @@ All three rounds pass with `0` errors, `0` timeouts, and `100%` completion.
 | Write rate / read rate | `0 rows/s` / `24.0 QPS` | `6,000 rows/s` / `24.0 QPS` | `12,000 rows/s` / `24.0 QPS` |
 | Active rows (`start → end`) | `3.00M → 3.00M` | `3.00M → 4.20M` | `4.20M → 6.60M` |
 | Data files after drain (`shredded / total`) | `68 / 68` (`0` skips) | `91 / 91` (`0` skips) | `136 / 136` (`0` skips) |
-| **Query `indexed` / `real_time` p50** | **`8.7–38.4 ms`** | **`9.4–48.3 ms`** | **`12.4–67.0 ms`** |
-| **Query `indexed` / `real_time` p99** | **`13.7–51.9 ms`** | **`21.5–88.2 ms`** | **`44.6–312.8 ms`** |
-| **Query `wait_indexed` p50 / p99** | **`8.4–37.7` / `14.1–51.2 ms`** | **`9.7–47.4` / `20.2–100.2 ms`** | **`13.2–71.5` / `96.1–379.9 ms`** |
-| **Write `insert` p50 / p99** (`85%`) | — | **`7.3` / `19.1 ms`** | **`10.2` / `33.4 ms`** |
-| **Write `update` p50 / p99** (`10%`) | — | **`20.9` / `47.4 ms`** | **`27.7` / `97.7 ms`** |
-| **Write `correct` / `delete` p99** (`5%`) | — | **`20.2` / `15.8 ms`** | **`42.9` / `51.5 ms`** |
-| Host CPU (`avg / p95 / peak`) | `29.6% / 37.0% / 50.0%` | `45.7% / 66.3% / 86.4%` | `68.7% / 87.4% / 95.7%` |
-| Peak RSS / min free RAM | `1.08 GiB` / `13.75 GiB` | `1.78 GiB` / `13.08 GiB` | `2.22 GiB` / `12.51 GiB` |
-| Peak local disk | `589.8 MiB` | `805.0 MiB` | `1.18 GiB` |
+| **Query `indexed` / `real_time` p50** | **`9.4–46.5 ms`** | **`11.4–62.5 ms`** | **`15.5–94.3 ms`** |
+| **Query `indexed` / `real_time` p99** | **`15.4–58.9 ms`** | **`34.5–259.7 ms`** | **`102.0–470.8 ms`** |
+| **Query `wait_indexed` p50 / p99** | **`9.7–45.8` / `15.8–57.5 ms`** | **`11.0–62.3` / `35.6–214.3 ms`** | **`14.9–98.8` / `197.4–546.3 ms`** |
+| **Write `insert` p50 / p99** (`85%`) | — | **`8.6` / `23.1 ms`** | **`12.2` / `39.1 ms`** |
+| **Write `update` p50 / p99** (`10%`) | — | **`25.8` / `61.4 ms`** | **`33.6` / `125.2 ms`** |
+| **Write `correct` / `delete` p99** (`5%`) | — | **`20.8` / `18.9 ms`** | **`50.8` / `69.1 ms`** |
+| Host CPU (`avg / p95 / peak`) | `33.7% / 41.9% / 47.5%` | `54.9% / 75.4% / 98.8%` | `76.8% / 93.5% / 98.5%` |
+| Peak RSS / min free RAM | `1.03 GiB` / `13.60 GiB` | `1.81 GiB` / `12.76 GiB` | `2.29 GiB` / `12.45 GiB` |
+| Peak local disk | `591.5 MiB` | `797.5 MiB` | `1.19 GiB` |
 
 ## Allocator impact (`system` vs `mimalloc`)
 
@@ -89,7 +89,7 @@ Building with `--features mimalloc` cuts process RSS by more than half under mix
 | Round 3 query `indexed` / `real_time` p99 | `19.5–70.4 ms` | `18.6–91.7 ms` | Both `< 100 ms` |
 | Round 3 write `insert` / `update` p99 | `20.1` / `37.7 ms` | `21.5` / `41.1 ms` | Parity |
 
-With `mimalloc`, even the larger `6.60M`-row / `12,000 rows/s + 24 QPS` workload reported above uses only `2.22 GiB` peak RSS (`< 14%` of host RAM). We recommend enabling `--features mimalloc` for Linux production builds.
+With `mimalloc`, even the larger `6.60M`-row / `12,000 rows/s + 24 QPS` workload reported above uses only `2.29 GiB` peak RSS (`< 15%` of host RAM). We recommend enabling `--features mimalloc` for Linux production builds.
 
 ## Conclusions and CPU sizing
 
@@ -97,9 +97,9 @@ With `mimalloc`, even the larger `6.60M`-row / `12,000 rows/s + 24 QPS` workload
 
 On this `m5.xlarge` (`4 vCPU`, `16 GiB RAM`) instance, **CPU is the primary bottleneck; memory and local disk are not bottlenecks**:
 
-- **CPU saturates first**: Round 3 (`12,000 rows/s + 24 QPS`, `6.60M` rows) averages `68.7%` host CPU (`p95 = 87.4%`, `peak = 95.7%`). Across the `240 s` window (`960 CPU-s` total host capacity), engine `read` (`366.6 s`), `checkpoint` (`122.5 s`), `write` (`80.1 s`), `index` (`28.9 s`), `maintenance` (`4.2 s`), and the in-process benchmark driver (`49.4 s`) all share `4` cores. Scaling concurrent QPS or ingestion rate further hits CPU saturation before any memory or disk limit is approached.
-- **Memory is not a bottleneck**: Peak RSS reaches `2.22 GiB` out of `16 GiB` host RAM (`12.51 GiB` minimum free RAM; `12 GiB` configured `memory_limit`) while serving `119.91 GiB` of Tier-0 cache hits with zero query spills.
-- **Local disk is not a bottleneck**: Peak local disk usage across WAL segments, local PK directory shards, and cache/checkpoint files is `1.18 GiB` (`1,204.9 MiB`) out of `32 GiB` (`< 4%` of the disk limit).
+- **CPU saturates first**: Round 3 (`12,000 rows/s + 24 QPS`, `6.60M` rows) averages `76.8%` host CPU (`p95 = 93.5%`, `peak = 98.5%`). Across the `240 s` window (`960 CPU-s` total host capacity), engine `read` (`420.9 s`), `checkpoint` (`131.6 s`), `write` (`87.6 s`), `index` (`30.9 s`), `maintenance` (`4.3 s`), and the in-process benchmark driver (`54.6 s`) all share `4` cores. Scaling concurrent QPS or ingestion rate further hits CPU saturation before any memory or disk limit is approached.
+- **Memory is not a bottleneck**: Peak RSS reaches `2.29 GiB` out of `16 GiB` host RAM (`12.45 GiB` minimum free RAM; `12 GiB` configured `memory_limit`) while serving `119.83 GiB` of Tier-0 cache hits with zero query spills.
+- **Local disk is not a bottleneck**: Peak local disk usage across WAL segments, local PK directory shards, and cache/checkpoint files is `1.19 GiB` (`1,219.7 MiB`) out of `32 GiB` (`< 4%` of the disk limit).
 
 ### Recommended CPU sizing
 
@@ -107,7 +107,7 @@ The guidance below is derived from the measured per-group CPU shares in [Appendi
 
 | Target workload profile | Recommended CPU / RAM | Suggested `threads` config | Rationale |
 | --- | --- | --- | --- |
-| Moderate mixed load / staging (`<= 12k rows/s`, `<= 24 QPS`) | `4 vCPU`, `16 GiB RAM` (e.g. `m5.xlarge`, tested here) | `threads.total = 9`, `read_ratio = 0.67` (`read=4`, `write=2`, `index/ckpt/maint=1`) | Handles sustained 12k/s + 24 QPS on `6.6M` rows with `p99 <= 380 ms`, though checkpoint bursts reach `95.7%` host CPU. |
+| Moderate mixed load / staging (`<= 12k rows/s`, `<= 24 QPS`) | `4 vCPU`, `16 GiB RAM` (e.g. `m5.xlarge`, tested here) | `threads.total = 9`, `read_ratio = 0.67` (`read=4`, `write=2`, `index/ckpt/maint=1`) | Handles sustained 12k/s + 24 QPS on `6.6M` rows with `p99 <= 547 ms`, though checkpoint bursts reach `98.5%` host CPU. |
 | **Production mixed read + write baseline (recommended)** | **`8 vCPU`, `16–32 GiB RAM`** (e.g. `m5.2xlarge` / `c6i.2xlarge`) | `threads.total = 9`, `read_ratio = 0.67` (`read=4`, `write=2`, `index/ckpt/maint=1`) | Eliminates 4-core contention between foreground `read` (`4` workers) and concurrent `write`, `index`, `checkpoint`, and `maintenance` bursts, keeping tail latency flat during checkpoint encoding and shard rewrites. |
 | High-QPS analytical + continuous mutation workloads | `16 vCPU`, `32–64 GiB RAM` (e.g. `m5.4xlarge` / `c6i.4xlarge`) | `threads.total = 15`, `read_ratio = 0.70` (`read=8`, `write=4`, `index/ckpt/maint=1`) | Scales concurrent DataFusion/Vortex scans, wider aggregation windows, and higher ingestion throughput with read-core count while keeping headroom for host and application threads. |
 
@@ -125,31 +125,31 @@ These measurements reflect a single-node `m5.xlarge` deployment with a warm Tier
 
 | Operation | Policy / kind | Completed | p50 (ms) | p95 (ms) | p99 (ms) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `fault-distribution` | `indexed` | 371 | 13.0 | 31.7 | 83.4 |
-| `fault-distribution` | `real_time` | 397 | 12.4 | 36.7 | 107.5 |
-| `fault-distribution` | `wait_indexed` | 432 | 13.2 | 39.8 | 130.4 |
-| `pk-point-lookup` (16 keys) | `indexed` | 285 | 14.2 | 36.0 | 44.6 |
-| `pk-point-lookup` (16 keys) | `real_time` | 272 | 14.5 | 37.9 | 76.5 |
-| `pk-point-lookup` (16 keys) | `wait_indexed` | 289 | 15.2 | 43.5 | 116.4 |
-| `error-prefix-scan` | `indexed` | 212 | 24.7 | 65.0 | 91.1 |
-| `error-prefix-scan` | `real_time` | 211 | 23.8 | 58.7 | 154.6 |
-| `error-prefix-scan` | `wait_indexed` | 174 | 25.7 | 57.4 | 96.1 |
-| `experiment-version` | `indexed` | 290 | 26.6 | 63.0 | 122.6 |
-| `experiment-version` | `real_time` | 275 | 27.4 | 81.2 | 129.5 |
-| `experiment-version` | `wait_indexed` | 260 | 26.0 | 74.4 | 170.4 |
-| `wide-site-summary` | `indexed` | 173 | 41.1 | 106.8 | 225.8 |
-| `wide-site-summary` | `real_time` | 190 | 41.0 | 142.5 | 312.8 |
-| `wide-site-summary` | `wait_indexed` | 221 | 41.4 | 170.4 | 258.4 |
-| `device-timeline` | `indexed` | 296 | 50.4 | 157.8 | 298.0 |
-| `device-timeline` | `real_time` | 292 | 54.7 | 141.7 | 222.7 |
-| `device-timeline` | `wait_indexed` | 268 | 56.7 | 166.7 | 318.0 |
-| `distinct-devices` | `indexed` | 293 | 67.0 | 170.2 | 260.9 |
-| `distinct-devices` | `real_time` | 283 | 66.4 | 166.4 | 231.3 |
-| `distinct-devices` | `wait_indexed` | 276 | 71.5 | 177.4 | 379.9 |
-| `write/insert` (100 rows/batch) | write (85%) | 24,494 | 10.2 | 23.2 | 33.4 |
-| `write/delete` (100 rows/batch) | write (2%) | 573 | 7.6 | 24.5 | 51.5 |
-| `write/correct` (100 rows/batch) | write (3%) | 841 | 9.9 | 24.4 | 42.9 |
-| `write/update` (100 rows/batch) | write (10%) | 2,892 | 27.7 | 65.9 | 97.7 |
+| `fault-distribution` | `indexed` | 371 | 17.0 | 80.0 | 250.0 |
+| `fault-distribution` | `real_time` | 397 | 15.5 | 69.0 | 303.6 |
+| `fault-distribution` | `wait_indexed` | 432 | 14.9 | 82.9 | 233.7 |
+| `pk-point-lookup` (16 keys) | `indexed` | 285 | 18.0 | 48.3 | 102.0 |
+| `pk-point-lookup` (16 keys) | `real_time` | 272 | 16.9 | 60.6 | 167.7 |
+| `pk-point-lookup` (16 keys) | `wait_indexed` | 289 | 16.6 | 71.9 | 197.4 |
+| `error-prefix-scan` | `indexed` | 212 | 33.8 | 126.0 | 343.0 |
+| `error-prefix-scan` | `real_time` | 211 | 30.7 | 117.6 | 188.8 |
+| `error-prefix-scan` | `wait_indexed` | 174 | 32.3 | 128.1 | 279.3 |
+| `experiment-version` | `indexed` | 290 | 31.8 | 92.5 | 269.1 |
+| `experiment-version` | `real_time` | 275 | 35.0 | 157.2 | 315.9 |
+| `experiment-version` | `wait_indexed` | 260 | 32.5 | 166.4 | 323.6 |
+| `wide-site-summary` | `indexed` | 173 | 59.1 | 166.0 | 265.5 |
+| `wide-site-summary` | `real_time` | 190 | 59.0 | 224.8 | 313.6 |
+| `wide-site-summary` | `wait_indexed` | 221 | 57.3 | 208.8 | 443.1 |
+| `device-timeline` | `indexed` | 296 | 71.4 | 261.9 | 463.4 |
+| `device-timeline` | `real_time` | 292 | 72.1 | 241.4 | 343.8 |
+| `device-timeline` | `wait_indexed` | 268 | 79.4 | 294.7 | 491.3 |
+| `distinct-devices` | `indexed` | 293 | 94.3 | 258.9 | 470.8 |
+| `distinct-devices` | `real_time` | 283 | 92.5 | 234.2 | 367.9 |
+| `distinct-devices` | `wait_indexed` | 276 | 98.8 | 258.6 | 546.3 |
+| `write/insert` (100 rows/batch) | write (85%) | 24,494 | 12.2 | 26.7 | 39.1 |
+| `write/delete` (100 rows/batch) | write (2%) | 573 | 9.4 | 29.0 | 69.1 |
+| `write/correct` (100 rows/batch) | write (3%) | 841 | 12.4 | 28.0 | 50.8 |
+| `write/update` (100 rows/batch) | write (10%) | 2,892 | 33.6 | 78.9 | 125.2 |
 
 ### B. Query SQL
 
@@ -217,18 +217,18 @@ ORDER BY c DESC LIMIT 50;
 
 | Metric (load-window deltas unless noted) | Round 1 | Round 2 | Round 3 |
 | --- | ---: | ---: | ---: |
-| Checkpoints (`load + drain`) / drain time | `0` / `4 ms` | `11 + 1` / `4,223 ms` | `20 + 2` / `11,072 ms` |
-| `Q - C` avg / max (revisions) | `0 / 0` | `1,246 / 2,154` | `1,797 / 3,019` |
-| `I - Q` p95 / max (revisions) | `0 / 0` | `1 / 2` | `1 / 22` |
-| Max `index_backlog` / `retained_view` | `0 B` / `0 MiB` | `83.2 KiB` / `53.2 MiB` | `848.4 KiB` / `67.7 MiB` |
-| Engine thread CPU (`read / checkpoint / write / index`) | `274.9 / 0.0 / 0.0 / 0.0 s` | `311.6 / 51.2 / 34.7 / 13.5 s` | `366.6 / 122.5 / 80.1 / 28.9 s` |
-| Other thread CPU (`maintenance / driver / other`) | `0.9 / 1.1 / 1.7 s` | `2.6 / 21.5 / 2.9 s` | `4.2 / 49.4 / 4.2 s` |
-| Base files scanned / segment reads | `51,819 / 2,582,331` | `41,047 / 2,293,573` | `37,646 / 2,349,931` |
-| Memory cache hits / misses / boundary CRC32C verified | `87.51 GiB` / `0 B` / `176.9 MiB` | `105.03 GiB` / `0 B` / `598.3 MiB` | `119.91 GiB` / `0 B` / `736.4 MiB` |
-| Hot-tail rows scanned / dynamic rows extracted / max poll (cum.) | `0 / 0 / 0.00 ms` | `199.9M / 16.8M / 9.04 ms` | `265.8M / 21.3M / 36.55 ms` |
-| Read queue wait (`async / blocking`, total across round) | `108.3 / 11.9 ms` | `324.8 / 77.7 ms` | `1,128.6 / 435.5 ms` |
-| Checkpoint stages (`sort / encode / upload / freeze`) | `0 / 0 / 0 / 0 ms` | `1.4 / 27.8 / 1.7 / 29.4 s` | `3.6 / 71.5 / 3.9 / 64.5 s` |
-| PK directory shards uploaded (`count / total / slowest cum.`) | `0 / 0 ms / —` | `3 / 2,330.0 ms / 2,330.0 ms` | `4 / 3,346.2 ms / 3,346.1 ms` |
+| Checkpoints (`load + drain`) / drain time | `0` / `5 ms` | `11 + 1` / `5,244 ms` | `20 + 1` / `8,602 ms` |
+| `Q - C` avg / max (revisions) | `0 / 0` | `1,286 / 2,205` | `1,927 / 3,373` |
+| `I - Q` p95 / max (revisions) | `0 / 0` | `1 / 6` | `2 / 23` |
+| Max `index_backlog` / `retained_view` | `0 B` / `0 MiB` | `249.5 KiB` / `53.1 MiB` | `956.7 KiB` / `78.8 MiB` |
+| Engine thread CPU (`read / checkpoint / write / index`) | `316.6 / 0.0 / 0.0 / 0.0 s` | `377.7 / 58.4 / 40.7 / 15.4 s` | `420.9 / 131.6 / 87.6 / 30.9 s` |
+| Other thread CPU (`maintenance / driver / other`) | `0.9 / 1.2 / 1.9 s` | `3.0 / 25.7 / 3.3 s` | `4.3 / 54.6 / 4.6 s` |
+| Base files scanned / segment reads | `53,784 / 2,748,866` | `43,320 / 2,437,088` | `39,622 / 2,487,445` |
+| Memory cache hits / misses / boundary CRC32C verified | `92.76 GiB` / `0 B` / `175.9 MiB` | `108.63 GiB` / `0 B` / `570.6 MiB` | `119.83 GiB` / `0 B` / `681.7 MiB` |
+| Hot-tail rows scanned / dynamic rows extracted / max poll (cum.) | `0 / 0 / 0.00 ms` | `207.1M / 17.4M / 14.63 ms` | `281.4M / 22.0M / 41.73 ms` |
+| Read queue wait (`async / blocking`, total across round) | `277.2 / 19.1 ms` | `685.2 / 166.3 ms` | `1,650.1 / 677.9 ms` |
+| Checkpoint stages (`sort / encode / upload / freeze`) | `0 / 0 / 0 / 0 ms` | `1.6 / 31.5 / 1.9 / 31.4 s` | `3.9 / 83.9 / 4.1 / 64.7 s` |
+| PK directory shards uploaded (`count / total / slowest cum.`) | `0 / 0 ms / —` | `3 / 2,896.0 ms / 2,896.0 ms` | `4 / 4,136.4 ms / 4,136.4 ms` |
 
 ### D. Benchmark command line
 
@@ -252,7 +252,7 @@ Run the 3-round workload from the repository root:
   --local-root <local-root-dir> \
   --preload-rows 3000000 \
   --preload-batch-rows 1000 \
-  --rows-per-event-hour 65000 \
+  --rows-per-event-hour 70000 \
   --active-rows 200000 \
   --batch-rows 100 \
   --insert-weight 85 --update-weight 10 --correct-weight 3 --delete-weight 2 \
