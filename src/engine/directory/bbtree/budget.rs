@@ -92,11 +92,11 @@ impl ExactResources {
         Shard::build(directory, entries, &self.local_files)
     }
 
-    pub(super) fn build_shard_stream<'a>(
+    pub(super) fn build_shard_stream<K: AsRef<[u8]>>(
         &self,
         directory: &Path,
         layout: KeyLayout,
-        entries: impl Iterator<Item = (&'a [u8], Value)>,
+        entries: impl Iterator<Item = (K, Value)>,
     ) -> Result<Arc<Shard>, EngineError> {
         Shard::build_stream(directory, layout, entries, &self.local_files)
     }

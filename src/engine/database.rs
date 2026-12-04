@@ -8,7 +8,7 @@ use crate::catalog::{
     Catalog, CatalogCloseReport, CatalogError, CreateOptions, DdlReceipt, MetadataObjects,
     TableLifecycle,
 };
-use crate::common::config::{KivoConfig, SchemaLimits};
+use crate::common::config::{CapacityProfile, KivoConfig, SchemaLimits};
 use crate::common::identity::LogIdentity;
 use crate::lifecycle::{EngineLifecycle, Readers};
 pub use crate::query::CacheSample;
@@ -39,6 +39,7 @@ struct Inner<O: MetadataObjects> {
     catalog: Catalog,
     lifecycle: Arc<EngineLifecycle<O>>,
     objects: RuntimeObjects<O>,
+    capacity_profile: CapacityProfile,
     gc: Option<gc_startup::Owner>,
     // Taking the runtime owner seals Close exactly once.
     runtimes: Mutex<Option<RuntimeSet>>,
@@ -69,6 +70,11 @@ impl<O: MetadataObjects> Database<O> {
     /// These counters include all tables and do not reset when a query ends.
     pub fn cache_sample(&self) -> CacheSample {
         self.inner.lifecycle.query_cache_sample()
+    }
+
+    /// Return the effective 5-partition memory and disk capacity profile resolved at startup.
+    pub fn capacity_profile(&self) -> CapacityProfile {
+        self.inner.capacity_profile
     }
 
     /// Clients for injected analytics readers and writers. Reuse these across tables.
@@ -218,12 +224,15 @@ impl<O: MetadataObjects> Database<O> {
 
     async fn start(
         objects: RuntimeObjects<O>,
-        config: KivoConfig,
+        mut config: KivoConfig,
         database_id: String,
         startup: Startup,
         recovery: Readers<O>,
         gc_start: Option<gc_startup::Start<O>>,
     ) -> Result<Self, CatalogError> {
+        config
+            .resolve_resources()
+            .map_err(|e| CatalogError::InvalidInput(e.to_string()))?;
         config
             .validate()
             .map_err(|e| CatalogError::InvalidInput(e.to_string()))?;
@@ -371,6 +380,7 @@ impl<O: MetadataObjects> Database<O> {
                         catalog,
                         lifecycle,
                         objects,
+                        capacity_profile: config.capacity_profile(),
                         gc,
                         executors: runtimes.executors.clone(),
                         runtimes: Mutex::new(Some(runtimes)),

@@ -40,15 +40,16 @@ fn rows(ids: ArrayRef, values: Vec<&str>) -> Put {
             ("value", Arc::new(StringArray::from(values)) as ArrayRef),
         ])
         .unwrap(),
+        timeout: None,
     }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn update_reserves_selected_stored_values() {
     let d = tempfile::tempdir().unwrap();
     let mut c = configured(&d);
-    c.write.accepted_bytes = crate::common::config::KivoConfig::default()
-        .write
-        .accepted_bytes;
+    // Large enough for the mixed small/wide update, small enough that 512x 8 KiB
+    // materialized rows still fail accepted-bytes admission before gathering.
+    c.write.accepted_bytes = 16 << 20;
     let db = Database::initialize(Arc::new(Memory::default()), c, "db".into())
         .await
         .unwrap();
@@ -75,6 +76,7 @@ async fn update_reserves_selected_stored_values() {
             ),
         ])
         .unwrap(),
+        timeout: None,
     };
     let receipt = t.update(update).await.unwrap();
     assert_eq!(receipt.original.affected_rows, 47);
@@ -90,6 +92,7 @@ async fn update_reserves_selected_stored_values() {
             ("rank", Arc::new(Int64Array::from(vec![0; 512])) as ArrayRef),
         ])
         .unwrap(),
+        timeout: None,
     };
     let error = t.update(repeated_wide).await.unwrap_err();
     assert!(
@@ -152,7 +155,13 @@ async fn string_in_uses_exact_checkpoint_keys() {
             ),
         ])
         .unwrap();
-        let r = t.put(Put { records: input }).await.unwrap();
+        let r = t
+            .put(Put {
+                records: input,
+                timeout: None,
+            })
+            .await
+            .unwrap();
         t.await_queryable(r.revision()).await.unwrap();
         t.request_checkpoint().unwrap().wait().await.unwrap();
         t.publish_checkpoint().unwrap().wait().await.unwrap();
@@ -277,7 +286,7 @@ async fn dictionary_and_hot_put_fit_default_budgets_and_replay() {
     assert_eq!(ints(&t, sql).await, [1]);
     db.close().await.unwrap();
     for n in [1, 2048] {
-        let result = t.submit_put(rows(Arc::new(Int64Array::from(vec![1; n])), vec!["x"; n]));
+        let result = t.try_submit_put(rows(Arc::new(Int64Array::from(vec![1; n])), vec!["x"; n]));
         assert!(matches!(
             result,
             Err(crate::domain::error::EngineError::Closed)
@@ -312,6 +321,7 @@ async fn profile_put_to_queryable() {
         let commit = t
             .put(Put {
                 records: batch.records,
+                timeout: None,
             })
             .await
             .unwrap();
@@ -372,6 +382,7 @@ async fn indexed_put_shrinks_q_retained_and_real_time_tolerates_unindexed_lag() 
                 ],
             )
             .unwrap(),
+            timeout: None,
         }
     };
     // Verify all-null Dynamic input reservation stays tight and shrinks after indexing.
@@ -447,6 +458,7 @@ async fn indexed_put_shrinks_q_retained_and_real_time_tolerates_unindexed_lag() 
                 vec![Arc::new(Int64Array::from(vec![100_i64, 2500]))],
             )
             .unwrap(),
+            timeout: None,
         })
         .await
         .expect("delete must succeed across 25 unindexed batches");

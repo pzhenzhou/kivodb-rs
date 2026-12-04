@@ -13,12 +13,12 @@ impl RecoveryReader for HistoryRecoveryReader {
                 identity: self.identity.clone(),
             });
         }
-        let history = resources
-            .history
-            .as_mut()
-            .filter(|h| h.metadata.identity == self.identity)
-            .expect("reader owns an existing history");
-        if !history.state.owns_session(&self.session) {
+        if !resources
+            .history_for(&self.identity)
+            .expect("reader owns an existing history")
+            .state
+            .owns_session(&self.session)
+        {
             return Err(WalError::Conflict {
                 reason: "recovery session is no longer active".into(),
             });
@@ -37,14 +37,7 @@ impl RecoveryReader for HistoryRecoveryReader {
         }
         let revision = self.delivered + 1; // delivered < end, so this cannot overflow.
         let outcome = (|| {
-            let entry = resources
-                .reader
-                .read(history.group, revision)?
-                .ok_or_else(|| WalError::Corruption {
-                    identity: Some(self.identity.clone()),
-                    revision: Some(revision),
-                    reason: "missing revision in recovery range".into(),
-                })?;
+            let entry = resources.read_revision(&self.identity, revision)?;
             if entry.index != revision {
                 return Err(WalError::RevisionMismatch {
                     identity: self.identity.clone(),
@@ -67,9 +60,12 @@ impl RecoveryReader for HistoryRecoveryReader {
             }
             Err(error) => {
                 self.failed = true;
-                history.state = HistoryState::RecoveryFailed;
+                resources
+                    .history_for_mut(&self.identity)
+                    .expect("reader owns an existing history")
+                    .state = HistoryState::RecoveryFailed;
                 if matches!(error, WalError::Backend { .. } | WalError::Io { .. }) {
-                    resources.failed = true;
+                    resources.fail();
                 }
                 Err(error)
             }
@@ -87,11 +83,7 @@ impl Drop for HistoryRecoveryReader {
         }
         if let Some(shared) = self.shared.upgrade()
             && let Ok(mut operation) = shared.enter()
-            && let Some(history) = operation
-                .resources()
-                .history
-                .as_mut()
-                .filter(|h| h.metadata.identity == self.identity)
+            && let Some(history) = operation.resources().history_for_mut(&self.identity)
             && history.state.owns_session(&self.session)
         {
             history.state = HistoryState::NeedsRecovery;

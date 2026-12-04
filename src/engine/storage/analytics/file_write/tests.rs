@@ -390,3 +390,394 @@ async fn split_output_selects_paths_from_its_own_final_range() {
     drop(files);
     writer.close().await.unwrap();
 }
+
+/// Build a realistic Variant column with 11 high-frequency scalar paths and
+/// 128 sparse paths (one sparse key per row, well below `shred_min_percent`).
+fn large_variant_batch(rows: usize) -> RecordBatch {
+    use arrow_array::StructArray;
+    use arrow_schema::DataType;
+    use parquet_variant::VariantBuilderExt;
+    use parquet_variant_compute::VariantArrayBuilder;
+
+    let mut builder = VariantArrayBuilder::new(rows);
+    let sparse_keys: Vec<String> = (0..128).map(|i| format!("sparse_{i}")).collect();
+    for row in 0..rows {
+        let mut obj = builder.new_object();
+        obj.insert("p0", (row % 100) as i8);
+        obj.insert("p1", (row % 500) as i16);
+        obj.insert("p2", (row % 10_000) as i32);
+        obj.insert("p3", row as i64);
+        obj.insert("p4", (row % 1000) as f64 / 10.0);
+        obj.insert("p5", row % 2 == 0);
+        obj.insert("p6", "ok");
+        obj.insert("p7", "region-us-east-1");
+        obj.insert("p8", "v2.4.1");
+        obj.insert("p9", "device-sensor-alpha");
+        obj.insert("p10", (row % 64) as i64);
+        obj.insert(&sparse_keys[row % sparse_keys.len()], row as i64);
+        obj.finish();
+    }
+    let variant = builder.build();
+    let metadata = arrow_cast::cast(variant.metadata_column(), &DataType::Binary).unwrap();
+    let value = arrow_cast::cast(variant.value_column(), &DataType::Binary).unwrap();
+    let field = crate::storage::variant_field("f_2", true);
+    let DataType::Struct(children) = field.data_type() else {
+        panic!("variant field must be struct");
+    };
+    let column: ArrayRef =
+        Arc::new(StructArray::try_new(children.clone(), vec![metadata, value], None).unwrap());
+    RecordBatch::try_new(
+        Arc::new(arrow_schema::Schema::new(vec![field])),
+        vec![column],
+    )
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shredding_workspace_covers_large_variant_files() {
+    use arrow_schema::DataType;
+
+    let dir = tempfile::tempdir().unwrap();
+    let batch = large_variant_batch(50_000);
+    let config = FileWriteConfig {
+        shred_max_fields: 16,
+        ..Default::default()
+    };
+    let writer = writer(
+        dir.path().join("files"),
+        config,
+        Arc::new(Ledger::default()),
+    );
+    let files = writer.encode(batch).unwrap().wait().await.unwrap();
+    assert_eq!(files.len(), 1, "50k rows should fit in one data file");
+    let layout = files[0]
+        .dynamic_layout
+        .as_ref()
+        .expect("large Variant file must be shredded when within scratch_bytes");
+    let DataType::Struct(root) = layout else {
+        panic!("expected shredded root struct");
+    };
+    let DataType::Struct(children) = root.find("typed_value").unwrap().1.data_type() else {
+        panic!("expected shredded typed_value struct");
+    };
+    let names: std::collections::BTreeSet<&str> =
+        children.iter().map(|f| f.name().as_str()).collect();
+    for i in 0..11 {
+        let key = format!("p{i}");
+        assert!(
+            names.contains(key.as_str()),
+            "expected high-frequency path {key} in shredded layout, got {names:?}"
+        );
+    }
+    let stats = writer.upload_stats();
+    assert_eq!(stats.data_files, 1);
+    assert_eq!(stats.shredded_data_files, 1);
+    assert_eq!(stats.shred_workspace_skips, 0);
+    drop(files);
+    writer.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shredding_claim_matches_encoder_requirement() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = FileWriteConfig {
+        shred_max_fields: 16,
+        ..Default::default()
+    };
+    let writer = writer(
+        dir.path().join("files"),
+        config.clone(),
+        Arc::new(Ledger::default()),
+    );
+
+    // Non-Variant batches must not reserve shredding workspace.
+    let plain = batch(128, 64);
+    let plain_shape = DataInput::inspect(&plain).unwrap();
+    assert_eq!(
+        crate::storage::shredding::workspace_bytes(&plain, &config),
+        0
+    );
+    assert_eq!(
+        encode::scratch_claim(&plain_shape, &plain, &config),
+        plain_shape
+            .canonical_bytes()
+            .saturating_mul(2)
+            .saturating_add(4 << 20)
+            .min(config.scratch_bytes)
+    );
+
+    for rows in [1usize, 4_096, 50_000, 65_536] {
+        let input = large_variant_batch(rows);
+        let shape = DataInput::inspect(&input).unwrap();
+        let workspace = crate::storage::shredding::workspace_bytes(&input, &config);
+        let required = shape
+            .canonical_bytes()
+            .saturating_mul(2)
+            .saturating_add(workspace);
+        assert!(
+            required <= config.scratch_bytes,
+            "test batch ({rows} rows) should fit within default scratch_bytes"
+        );
+        let claim = encode::scratch_claim(&shape, &input, &config);
+        assert!(
+            claim >= required,
+            "rows={rows}: claim={claim} < required={required}"
+        );
+        writer.reset_upload_stats();
+        let files = writer.encode(input).unwrap().wait().await.unwrap();
+        let stats = writer.upload_stats();
+        assert_eq!(stats.data_files, files.len() as u64, "rows={rows}");
+        assert_eq!(
+            stats.shredded_data_files,
+            files.len() as u64,
+            "rows={rows}: every file must be shredded"
+        );
+        assert_eq!(
+            stats.shred_workspace_skips, 0,
+            "rows={rows}: must not skip shredding for workspace"
+        );
+        assert!(files.iter().all(|f| f.dynamic_layout.is_some()));
+        drop(files);
+    }
+    writer.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t2_shared_ledger_upload_admission_waits_for_metadata_and_bytes() {
+    use std::time::Duration;
+
+    use tokio::sync::Semaphore;
+
+    use crate::object_store::ObjectVersion;
+
+    struct HoldStore {
+        entered: Semaphore,
+        release: Semaphore,
+    }
+
+    impl MetadataObjects for HoldStore {
+        async fn read(&self, _: ReadTarget, _: usize) -> Result<Object, ObjectError> {
+            Err(ObjectError::Unsupported("hold".into()))
+        }
+
+        async fn put(
+            &self,
+            _: ObjectKey,
+            _: ObjectBytes,
+            _: WriteCondition,
+        ) -> Result<ObjectIdentity, ObjectError> {
+            Err(ObjectError::Unsupported("hold".into()))
+        }
+
+        async fn close(&self) {}
+    }
+
+    impl DataObjects for HoldStore {
+        async fn put_data(
+            &self,
+            key: ObjectKey,
+            bytes: VerifiedBytes,
+        ) -> Result<ObjectIdentity, ObjectError> {
+            self.entered.add_permits(1);
+            let permit = self.release.acquire().await.unwrap();
+            permit.forget();
+            Ok(ObjectIdentity {
+                key,
+                version: ObjectVersion("v1".into()),
+                length: bytes.bytes().len() as u64,
+                sha256: bytes.sha256(),
+            })
+        }
+
+        async fn verify_data(
+            &self,
+            _: ObjectKey,
+            _: u64,
+            _: [u8; 32],
+        ) -> Result<ObjectIdentity, ObjectError> {
+            Err(ObjectError::NotFound)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(Ledger::default());
+    let store = Arc::new(HoldStore {
+        entered: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    let mk_writer = |sub: &str| {
+        FileWriter::new(
+            store.clone(),
+            ledger.clone(),
+            FileWriteConfig::default(),
+            dir.path().join(sub),
+            LogIdentity {
+                table_id: "t".into(),
+                history_epoch: "h".into(),
+            },
+        )
+        .unwrap()
+    };
+    let compaction_writer = mk_writer("compaction");
+    let checkpoint_writer = mk_writer("checkpoint");
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    // Hold 4 uploads on compaction_writer (saturating default 4 MiB upload metadata).
+    let mut held_tickets = Vec::new();
+    for i in 0..4 {
+        let EncodedArtifact { file, .. } = compaction_writer
+            .encode_artifact(1024, 4096, move || {
+                Ok(ArtifactBytes {
+                    bytes: vec![i as u8; 128],
+                    metadata: (),
+                })
+            })
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        let ticket = compaction_writer
+            .upload_object_owned(
+                file,
+                ObjectKey::new(format!("rust-analytics-1/compaction-{i}")).unwrap(),
+                ObjectKind::PkShard,
+                Some(deadline),
+                None,
+            )
+            .unwrap();
+        held_tickets.push(ticket);
+    }
+    tokio::time::timeout(Duration::from_secs(5), store.entered.acquire_many(4))
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+
+    // A 5th upload with a deadline on checkpoint_writer must queue and succeed
+    // once an earlier lease drops, rather than failing immediately with ReservationRejected.
+    let EncodedArtifact { file: fifth, .. } = checkpoint_writer
+        .encode_artifact(1024, 4096, || {
+            Ok(ArtifactBytes {
+                bytes: vec![9; 128],
+                metadata: (),
+            })
+        })
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let fifth_ticket = checkpoint_writer
+        .upload_object_owned(
+            fifth.clone(),
+            ObjectKey::new("rust-analytics-1/checkpoint-fifth").unwrap(),
+            ObjectKind::PkShard,
+            Some(deadline),
+            None,
+        )
+        .expect("deadline-bearing upload must queue instead of failing immediately");
+
+    // A non-waiting (deadline = None) upload must still fail immediately while saturated.
+    assert!(matches!(
+        checkpoint_writer.upload_object(
+            fifth.clone(),
+            ObjectKey::new("rust-analytics-1/checkpoint-nowait").unwrap(),
+            ObjectKind::PkShard,
+        ),
+        Err(EngineError::ReservationRejected(_))
+    ));
+
+    // A short-deadline upload must fail with MaintenanceDeadline (Transient), not ReservationRejected.
+    let expired_ticket = checkpoint_writer
+        .upload_object_owned(
+            fifth,
+            ObjectKey::new("rust-analytics-1/checkpoint-expire").unwrap(),
+            ObjectKind::PkShard,
+            Some(Instant::now() + Duration::from_millis(20)),
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        expired_ticket.wait().await,
+        Err(EngineError::MaintenanceDeadline { .. })
+    ));
+
+    store.release.add_permits(5);
+    for ticket in held_tickets {
+        ticket.wait().await.unwrap();
+    }
+    fifth_ticket.wait().await.unwrap();
+    compaction_writer.close().await.unwrap();
+    checkpoint_writer.close().await.unwrap();
+    assert_eq!(ledger.used("file upload"), 0);
+    assert_eq!(ledger.used("file upload metadata"), 0);
+    assert_eq!(ledger.used("file temporary"), 0);
+}
+
+#[test]
+fn t3_encode_artifact_offloads_closure_off_async_worker_and_detects_tamper() {
+    use std::sync::{Barrier, mpsc};
+    use std::time::Duration;
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let ledger = Arc::new(Ledger::default());
+            let writer = writer(
+                dir.path().join("files"),
+                FileWriteConfig::default(),
+                ledger.clone(),
+            );
+            let barrier = Arc::new(Barrier::new(2));
+            let worker_barrier = barrier.clone();
+            let ticket = writer
+                .encode_artifact(1024, 4096, move || {
+                    // If this closure ran on the single-threaded Tokio worker, this wait
+                    // would deadlock because the sibling async task could never be polled.
+                    worker_barrier.wait();
+                    Ok(ArtifactBytes {
+                        bytes: vec![42_u8; 256],
+                        metadata: (),
+                    })
+                })
+                .unwrap();
+            let unblocker = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                barrier.wait();
+            });
+            let EncodedArtifact { file, .. } = ticket.wait().await.unwrap();
+            unblocker.await.unwrap();
+
+            // Tampering with the encoded temp file must still be rejected on reread SHA-256.
+            let mut source = OpenOptions::new().write(true).open(file.path()).unwrap();
+            source.write_all(b"tampered").unwrap();
+            drop(source);
+            assert!(matches!(
+                writer
+                    .upload_object(
+                        file.clone(),
+                        ObjectKey::new("rust-analytics-1/tampered").unwrap(),
+                        ObjectKind::PkShard,
+                    )
+                    .unwrap()
+                    .wait()
+                    .await,
+                Err(EngineError::Corruption { .. })
+            ));
+            drop(file);
+            writer.close().await.unwrap();
+            assert_eq!(ledger.used("file encoding jobs"), 0);
+            assert_eq!(ledger.used("file temporary"), 0);
+            assert_eq!(ledger.used("file upload"), 0);
+        });
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("encode_artifact closure blocked the single-threaded Tokio async worker");
+    handle.join().unwrap();
+}

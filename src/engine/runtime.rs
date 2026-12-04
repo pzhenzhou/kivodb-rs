@@ -4,9 +4,13 @@ pub use objects::RuntimeObjects;
 #[cfg(test)]
 pub(crate) mod probe;
 
-use std::sync::mpsc;
 #[cfg(test)]
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
+#[cfg(any(test, target_os = "linux"))]
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::{io, thread};
 
 use tokio::runtime::{Builder, Handle};
@@ -14,6 +18,52 @@ use tokio::runtime::{Builder, Handle};
 #[cfg(test)]
 use self::probe::Probe;
 use crate::common::config::KivoConfig;
+
+/// Linux nice value for checkpoint threads (CFS weight 655 vs 1024 at nice 0).
+/// Keeps foreground queries ahead under contention while guaranteeing >= 0.55 core
+/// on a 4-vCPU host so checkpoint progress does not diverge at 10k rows/s.
+const CHECKPOINT_NICE: i32 = 2;
+
+/// Linux nice value for background maintenance / compaction threads (CFS weight 110).
+const MAINTENANCE_NICE: i32 = 10;
+
+/// Bounded blocking-pool ceiling for index, checkpoint, and maintenance runtimes.
+const INDEX_BLOCKING_THREADS: usize = 4;
+const CHECKPOINT_BLOCKING_THREADS: usize = 2;
+const MAINTENANCE_BLOCKING_THREADS: usize = 4;
+
+fn lower_thread_priority(runtime_name: &'static str, nice: i32) {
+    #[cfg(target_os = "linux")]
+    {
+        // Linux `setpriority(PRIO_PROCESS, 0, nice)` applies to the calling thread (`current`),
+        // covering both Tokio async workers and `spawn_blocking` threads without CAP_SYS_NICE.
+        const PRIO_PROCESS: std::ffi::c_int = 0;
+        unsafe extern "C" {
+            fn setpriority(
+                which: std::ffi::c_int,
+                who: u32,
+                prio: std::ffi::c_int,
+            ) -> std::ffi::c_int;
+        }
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        // SAFETY: `setpriority` has no memory-safety preconditions and operates on the
+        // calling thread when `which == PRIO_PROCESS` and `who == 0` on Linux.
+        let rc = unsafe { setpriority(PRIO_PROCESS, 0, nice) };
+        if rc != 0 && !WARNED.swap(true, Ordering::Relaxed) {
+            log::warn!(
+                target: "kivodb::runtime",
+                runtime = runtime_name,
+                nice,
+                error:display = io::Error::last_os_error();
+                "unable to lower background runtime thread priority"
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (runtime_name, nice);
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Executors {
@@ -91,12 +141,27 @@ impl RuntimeSet {
             .spawn(move || {
                 let mut runtimes = Vec::with_capacity(5);
                 let result: Result<Executors, io::Error> = (|| {
-                    for (name, workers, blocking) in [
-                        ("kivodb-write", groups.write, Some(blocking)),
-                        ("kivodb-index", groups.index, None),
-                        ("kivodb-checkpoint", groups.checkpoint, None),
-                        ("kivodb-maintenance", groups.maintenance, None),
-                        ("kivodb-read", groups.read, Some(read_blocking)),
+                    for (name, workers, blocking, nice) in [
+                        ("kivodb-write", groups.write, Some(blocking), None),
+                        (
+                            "kivodb-index",
+                            groups.index,
+                            Some(INDEX_BLOCKING_THREADS),
+                            None,
+                        ),
+                        (
+                            "kivodb-checkpoint",
+                            groups.checkpoint,
+                            Some(CHECKPOINT_BLOCKING_THREADS),
+                            Some(CHECKPOINT_NICE),
+                        ),
+                        (
+                            "kivodb-maintenance",
+                            groups.maintenance,
+                            Some(MAINTENANCE_BLOCKING_THREADS),
+                            Some(MAINTENANCE_NICE),
+                        ),
+                        ("kivodb-read", groups.read, Some(read_blocking), None),
                     ] {
                         let mut builder = Builder::new_multi_thread();
                         builder
@@ -108,6 +173,11 @@ impl RuntimeSet {
                             let probe = probe.clone();
                             builder.on_thread_start(move || {
                                 probe.read_threads.fetch_add(1, Ordering::Relaxed);
+                            });
+                        }
+                        if let Some(nice_value) = nice {
+                            builder.on_thread_start(move || {
+                                lower_thread_priority(name, nice_value);
                             });
                         }
                         if let Some(limit) = blocking {

@@ -84,6 +84,63 @@ impl<T: Clone> Flights<T> {
             }
         }
     }
+
+    pub(super) async fn read_until<F: Future<Output = Outcome<T>>>(
+        &self,
+        key: StoreKey,
+        deadline: tokio::time::Instant,
+        expired: fn() -> EngineError,
+        fetch: impl FnOnce() -> F,
+    ) -> Outcome<T> {
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(expired());
+            }
+            let candidate = Arc::new(watch::channel(None).0);
+            let existing = {
+                let mut active = self.active.lock().map_err(|_| poisoned())?;
+                match active.entry(key) {
+                    Entry::Occupied(entry) => Some(entry.get().clone()),
+                    Entry::Vacant(entry) => {
+                        entry.insert(candidate.clone());
+                        None
+                    }
+                }
+            };
+            if let Some(existing) = existing {
+                let mut result = existing.subscribe();
+                #[cfg(test)]
+                self.waiter_entered.notify_one();
+                loop {
+                    let ready = result.borrow_and_update().clone();
+                    if let Some(ready) = ready {
+                        match ready {
+                            // A cancelled or shorter-deadline leader leaves the set so
+                            // surviving waiters re-elect under their own deadline.
+                            Err(
+                                EngineError::Cancelled | EngineError::MaintenanceDeadline { .. },
+                            ) => break,
+                            other => return other,
+                        }
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = tokio::time::sleep_until(deadline) => return Err(expired()),
+                        changed = result.changed() => changed.map_err(|_| poisoned())?,
+                    }
+                }
+            } else {
+                let leader = Leader {
+                    flights: self,
+                    key,
+                    result: candidate,
+                };
+                let outcome = fetch().await;
+                leader.result.send_replace(Some(outcome.clone()));
+                return outcome;
+            }
+        }
+    }
 }
 
 fn poisoned() -> EngineError {

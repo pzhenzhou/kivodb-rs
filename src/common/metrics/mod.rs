@@ -1,9 +1,34 @@
 //! Process-wide bounded diagnostics and typed metric primitives.
 //! No object identity is a label.
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 mod histogram;
 pub use histogram::{Histogram, HistogramSample};
+
+/// Adds elapsed microseconds to `counter` when dropped, including on early return.
+/// Diagnostics only; no protocol decision reads the counter.
+#[must_use]
+pub struct ElapsedMicros<'a> {
+    counter: &'a AtomicU64,
+    started: Instant,
+}
+
+impl<'a> ElapsedMicros<'a> {
+    pub fn start(counter: &'a AtomicU64) -> Self {
+        Self {
+            counter,
+            started: Instant::now(),
+        }
+    }
+}
+
+impl Drop for ElapsedMicros<'_> {
+    fn drop(&mut self) {
+        let elapsed = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.counter.fetch_add(elapsed, Ordering::Relaxed);
+    }
+}
 
 static ORPHAN_ROUNDS: AtomicU64 = AtomicU64::new(0);
 static POSSIBLE_BYTES: AtomicU64 = AtomicU64::new(0);

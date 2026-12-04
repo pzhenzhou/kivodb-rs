@@ -80,20 +80,26 @@ impl Layer {
 
     /// Input must be sorted and unique. The caller reserves `build_bound` first.
     /// Extend consumes bounded batches and never makes a full input Vec.
-    pub fn build<'a>(layout: KeyLayout, entries: impl Iterator<Item = (&'a [u8], Value)>) -> Self {
+    pub fn build<K: AsRef<[u8]>>(
+        layout: KeyLayout,
+        entries: impl Iterator<Item = (K, Value)>,
+    ) -> Self {
         let counted = Counted::default();
         let mut key_bytes = 0;
         let map = if layout == KeyLayout::Fixed16 {
             let map = dense(
-                entries.map(|(key, value)| (key.try_into().expect("checked fixed key"), value)),
+                entries.map(|(key, value)| {
+                    (key.as_ref().try_into().expect("checked fixed key"), value)
+                }),
                 || Fixed::new_in(counted.clone()),
             );
             Map::Fixed(map)
         } else {
             let map = dense(
                 entries.map(|(key, value)| {
-                    key_bytes += key.len() as u64;
-                    (key.to_vec(), value)
+                    let bytes = key.as_ref();
+                    key_bytes += bytes.len() as u64;
+                    (bytes.to_vec(), value)
                 }),
                 || Variable::with_strategy_in(WithInlineKey, counted.clone()),
             );

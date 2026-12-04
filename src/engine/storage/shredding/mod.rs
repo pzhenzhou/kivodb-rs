@@ -130,49 +130,110 @@ fn pack(
     node(columns, None, array.len())
 }
 
+/// Transient bytes per row and selected path for shredding builders, masks and offsets.
+const PATH_ROW_BYTES: u64 = 128;
+/// Path-survey allowance for one encoding attempt (unchanged from the old fixed 16 MiB).
+const SURVEY_BYTES: u64 = 16 << 20;
+
+fn is_variant_field(field: &Field) -> bool {
+    field
+        .metadata()
+        .get("ARROW:extension:name")
+        .is_some_and(|v| v == super::VARIANT_EXTENSION)
+}
+
+/// The only estimate of the transient bytes that `encode` uses for one Variant column.
+fn column_workspace(column: &ArrayRef, rows: usize, config: &FileWriteConfig) -> u64 {
+    (column.get_array_memory_size() as u64)
+        .saturating_mul(4)
+        .saturating_add(
+            (rows as u64)
+                .saturating_mul(config.shred_max_fields as u64)
+                .saturating_mul(PATH_ROW_BYTES),
+        )
+}
+
+/// Bytes that the caller reserves, besides two copies of the input, before `encode` runs.
+/// Zero when shredding is disabled or the batch has no Variant column.
+pub(crate) fn workspace_bytes(batch: &RecordBatch, config: &FileWriteConfig) -> u64 {
+    if config.shred_max_fields == 0 {
+        return 0;
+    }
+    let mut has_variant = false;
+    let mut total = 0_u64;
+    for (field, column) in batch.schema_ref().fields().iter().zip(batch.columns()) {
+        if !is_variant_field(field) {
+            continue;
+        }
+        has_variant = true;
+        total = total.saturating_add(column_workspace(column, batch.num_rows(), config));
+    }
+    if has_variant {
+        total.saturating_add(SURVEY_BYTES)
+    } else {
+        0
+    }
+}
+
+/// Why a file keeps or loses its typed Variant layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShredOutcome {
+    Shredded,
+    NoCandidatePaths,
+    WorkspaceExceeded,
+}
+
 pub(crate) fn encode(
     batch: &RecordBatch,
     config: &FileWriteConfig,
     workspace: u64,
-) -> Result<RecordBatch, Error> {
+) -> Result<(RecordBatch, ShredOutcome), Error> {
     if config.shred_max_fields == 0 {
-        return Ok(batch.clone());
+        return Ok((batch.clone(), ShredOutcome::NoCandidatePaths));
     }
     let mut fields = batch.schema_ref().fields().to_vec();
     let mut columns = batch.columns().to_vec();
+    let mut shredded_any = false;
+    let mut workspace_exceeded = false;
     for (f, column) in fields.iter_mut().zip(&mut columns) {
-        if f.metadata()
-            .get("ARROW:extension:name")
-            .is_none_or(|v| v != super::VARIANT_EXTENSION)
-        {
+        if !is_variant_field(f) {
             continue;
         }
-        // Include the upstream builder, physical copy, per-path row masks and offsets.
-        let work = (column.get_array_memory_size() as u64)
-            .saturating_mul(4)
-            .saturating_add(
-                (batch.num_rows() as u64)
-                    .saturating_mul(config.shred_max_fields as u64)
-                    .saturating_mul(128),
-            );
+        let work = column_workspace(column, batch.num_rows(), config);
         let Some(remaining) = workspace.checked_sub(work) else {
+            workspace_exceeded = true;
             continue;
         };
         let input = VariantArray::try_new(column.as_ref()).map_err(invalid)?;
-        if let Some(schema) = select::select(&input, config, remaining as usize)? {
-            let shredded = shred_variant(&input, &schema).map_err(invalid)?;
-            *column = pack(shredded.inner(), &input, &VariantPath::default())?;
-            *f = Arc::new(Field::new(f.name(), column.data_type().clone(), false));
+        match select::select(&input, config, remaining.min(usize::MAX as u64) as usize)? {
+            select::Selection::Schema(schema) => {
+                let shredded = shred_variant(&input, &schema).map_err(invalid)?;
+                *column = pack(shredded.inner(), &input, &VariantPath::default())?;
+                *f = Arc::new(Field::new(f.name(), column.data_type().clone(), false));
+                shredded_any = true;
+            }
+            select::Selection::BudgetExceeded => {
+                workspace_exceeded = true;
+            }
+            select::Selection::NoCandidatePaths => {}
         }
     }
-    RecordBatch::try_new(
+    let outcome = if shredded_any {
+        ShredOutcome::Shredded
+    } else if workspace_exceeded {
+        ShredOutcome::WorkspaceExceeded
+    } else {
+        ShredOutcome::NoCandidatePaths
+    };
+    let batch = RecordBatch::try_new(
         Arc::new(Schema::new_with_metadata(
             fields,
             batch.schema_ref().metadata().clone(),
         )),
         columns,
     )
-    .map_err(invalid)
+    .map_err(invalid)?;
+    Ok((batch, outcome))
 }
 
 fn unpack(array: &StructArray, root: bool) -> Result<ArrayRef, Error> {
@@ -255,7 +316,65 @@ pub(crate) fn decode(column: ArrayRef, target: &Field) -> Result<ArrayRef, Error
     ))
 }
 
-fn is_shredded(field: &Field, physical: &DataType) -> bool {
+/// Unshred one scalar leaf struct `{value, typed_value}` using the root Variant metadata
+/// without touching any sibling shredded fields.
+pub(crate) fn decode_leaf(metadata: &ArrayRef, leaf: &ArrayRef) -> Result<ArrayRef, Error> {
+    let leaf = structure(leaf)?;
+    let bytes = binary(metadata)?;
+    let meta = bytes
+        .as_any()
+        .downcast_ref::<BinaryArray>()
+        .ok_or_else(|| invalid("metadata type"))?;
+    if meta.null_count() != 0 {
+        return Err(invalid("null shredded metadata"));
+    }
+    let value = binary(part(leaf, "value")?)?;
+    let typed = part(leaf, "typed_value")?;
+    let valid =
+        NullBuffer::from_iter((0..leaf.len()).map(|row| {
+            !meta.value(row).is_empty() && (value.is_valid(row) || typed.is_valid(row))
+        }));
+    let validity = (valid.null_count() != 0).then_some(valid);
+    let typed = match typed.data_type() {
+        DataType::Decimal128(9, s) => {
+            arrow_cast::cast(typed, &DataType::Decimal32(9, *s)).map_err(invalid)?
+        }
+        DataType::Decimal128(18, s) => {
+            arrow_cast::cast(typed, &DataType::Decimal64(18, *s)).map_err(invalid)?
+        }
+        _ => typed.clone(),
+    };
+    let columns = vec![
+        field("metadata", bytes, false),
+        field("value", value, true),
+        field("typed_value", typed, true),
+    ];
+    let logical = node(columns, validity, leaf.len())?;
+    let logical = VariantArray::try_new(logical.as_ref()).map_err(invalid)?;
+    let result = unshred_variant(&logical).map_err(invalid)?;
+    let mut children = Vec::new();
+    for child in [result.metadata_column(), result.value_column()] {
+        let values = binary(child)?;
+        let values = values
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .ok_or_else(|| invalid("unshredded binary"))?;
+        children.push(Arc::new(BinaryArray::new(
+            values.offsets().clone(),
+            values.values().clone(),
+            None,
+        )) as ArrayRef);
+    }
+    let variant_fields = Fields::from(vec![
+        Field::new("metadata", DataType::Binary, false),
+        Field::new("value", DataType::Binary, false),
+    ]);
+    Ok(Arc::new(
+        StructArray::try_new(variant_fields, children, result.nulls().cloned()).map_err(invalid)?,
+    ))
+}
+
+pub(crate) fn is_shredded(field: &Field, physical: &DataType) -> bool {
     field.metadata().contains_key("kivodb.variant_encoding")
         && matches!(physical, DataType::Struct(children) if children.find("typed_value").is_some())
 }

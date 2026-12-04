@@ -167,13 +167,15 @@ impl WriteTable {
             .config
             .maintenance_limits()
             .map_err(input::invalid)?;
+        let warmer = self.inner.service.queries.cache_warmer();
         let compaction_writer = FileWriter::new(
             objects.maintenance.clone(),
             self.inner.service.resources.clone(),
             limits.compaction_writer,
             PathBuf::from(&self.inner.service.config.checkpoint.directory).join("compaction-files"),
             self.identity().clone(),
-        )?;
+        )?
+        .with_cache_warmer(warmer.clone());
         let pk_registry = Arc::new(Registry::default());
         let pk_files = Arc::new(PkFiles {
             objects: objects.index.clone(),
@@ -181,13 +183,14 @@ impl WriteTable {
             deletions: index_deletions.clone(),
             ledger: self.inner.service.resources.clone(),
             limits: self.inner.service.config.analytics_write.clone(),
-            work: self.inner.service.exact_work.clone(),
+            work: self.inner.service.exact_lookups.clone(),
             registry: pk_registry.clone(),
         });
         let primary = Arc::new(Binding {
             initial: primary,
-            exact: ExactPkSource::new(index_deletions, self.inner.service.exact_work.clone())
-                .with_uncovered(pk_files),
+            exact: ExactPkSource::new(index_deletions, self.inner.service.exact_lookups.clone())
+                .with_uncovered(pk_files)
+                .with_wait_counter(self.inner.exact_work_wait_us.clone()),
         });
         let writer = crate::storage::analytics::file_write::FileWriter::new(
             objects.checkpoint.clone(),
@@ -196,7 +199,8 @@ impl WriteTable {
             std::path::PathBuf::from(&self.inner.service.config.checkpoint.directory)
                 .join("analytics-files"),
             self.identity().clone(),
-        )?;
+        )?
+        .with_cache_warmer(warmer);
         let scheduler = crate::storage::analytics::tree::scheduler::Scheduler::new_shared(
             self.inner.service.resources.clone(),
             self.inner.service.config.analytics_tree.clone(),

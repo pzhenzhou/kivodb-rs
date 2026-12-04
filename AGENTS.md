@@ -14,6 +14,7 @@ that the task needs.
 | Need the product scope or a design decision | [Architecture](docs/architecture.md), [write path](docs/write-path.md), and [read path](docs/read-path.md) |
 | Write, review, refactor, or test Rust code, or fix a `deslop-please` finding | The [`kivodb-rust-style`](.agents/skills/kivodb-rust-style/SKILL.md) skill |
 | Design, review, or measure performance | The [`kivodb-performance-design`](.agents/skills/kivodb-performance-design/SKILL.md) skill |
+| Run multi-round `kivodb-bench` optimization loops from real benchmark runs | The [`kivodb-bench-iterate`](.agents/skills/kivodb-bench-iterate/SKILL.md) skill |
 
 - Current code and tests establish existing behavior. The latest applicable design and the task criteria establish the target contract. Report a conflict between them; do not combine incompatible assumptions.
 - A change to a contract is a design decision. Propose it with evidence before you implement it.
@@ -36,7 +37,7 @@ These are writing principles. Do not claim full STE compliance unless the comple
 - Answer in the language of the prose in the latest user message: Chinese prose gets a Chinese answer; other prose gets an English answer. Identifiers, error text, pastes, and bare commands carry no language signal.
 - Write every document in the repository in English: this file, `CLAUDE.md`, `README.md`, files under `.agents/`, `docs/`, and `tmp/`, and code comments. The conversation language does not change this rule.
 - Complete the requested outcome, including necessary fixes, checks, and documentation. Make routine decisions without asking. Ask only when a missing decision materially changes the result or an action needs authorization that you do not have.
-- Use the simplest sufficient solution. Add abstractions, dependencies, and tests only for concrete requirements. Do not expand the task.
+- Use the simplest sufficient solution. Add abstractions, dependencies, and tests only for concrete requirements. When two solutions match on correctness and measured metrics, keep the simpler one and discard complex hacks with marginal gains. Prefer small, verifiable steps over speculative rewrites, and do not expand the task.
 
 ## System mental model
 
@@ -61,11 +62,13 @@ These principles explain the binding wording in [.agents/engineering-contracts.m
 - Before you choose a solution, state the outcome: the user-visible result, the constraints, and the acceptance check, with a numeric target when the outcome is measurable.
 - Treat a proposed implementation as a hypothesis unless the user or a contract requires it. Propose a better path with its evidence. Do not change the outcome or widen the scope without agreement.
 - Start from primary evidence: code, a reproducible workload, profiles, counters, and failure logs. Summaries and earlier progress notes are claims to confirm.
-- Test a stated cause against the evidence, then remove the demonstrated cause, not a symptom.
+- Treat every root-cause analysis as a hypothesis until a probe or reproducer confirms it. Before you present a root cause as a confirmed conclusion or change production code, build and run a minimal probe or failing reproducer on the current code to verify the trigger condition and consequence. If the probe does not confirm the stated cause, revise the hypothesis instead of patching a symptom. If the required environment is not available, label the finding explicitly as an unverified hypothesis and name the probe needed to confirm it.
+- Remove the demonstrated cause, not a symptom.
 - If no executable check exists for the outcome, build one first. If a required environment is not available, report the check as not run.
 - Read the relevant code and design before you change behavior. Batch independent reads and checks; serialize edits and dependent operations.
-- For a complex task, record progress, completed checks, and remaining work in `tmp/<task-name>-progress.md`. `tmp/` is gitignored and is not durable design. Do not update a design document only because the implementation or its checks succeeded.
-- If the target is not reached, report the measured bottleneck, the attempts and their results, and the next experiment.
+- For a complex task, create a task directory `tmp/<task-name>/` and store all task records (such as `progress.md`, `session-summary.md`, logs, and scratch files) inside it instead of placing loose files directly under `tmp/`. `tmp/` is gitignored and is not durable design. Do not update a design document only because the implementation or its checks succeeded.
+- Redirect verbose test, build, and benchmark output to log files (under `tmp/<task-name>/` for complex tasks) instead of flooding the context. Extract only summary metrics or the tail of a failing log.
+- Do not repeat a failed command or approach without a new hypothesis or fix. Record failed attempts and dead ends in `tmp/<task-name>/` so later rounds or sessions do not repeat them. Stop and report when consecutive attempts make no progress, a retry limit is reached, or a blocker appears; report the measured bottleneck, the attempts and their results, and the next experiment.
 - After each task, remove its build outputs, test data, temporary fixtures, and other disposable files. Keep test code, progress reports, logs, deliverables, and pre-existing files. Record the cleanup in the progress report.
 
 ## Verification gates

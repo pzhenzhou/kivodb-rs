@@ -12,10 +12,10 @@ async fn queue_capacity_is_reserved_before_prepare_and_rejection_leaves_no_charg
     let (_, service, tables) = fixture(&c, &["coverage"]).await;
     let t = &tables[0];
     t.inner.hooks.prepare.lock().unwrap().0 = true;
-    let first = t.submit_put(batch(vec![-1])).unwrap();
+    let first = t.try_submit_put(batch(vec![-1])).unwrap();
     until(|| t.inner.hooks.prepare.lock().unwrap().1).await;
     let used = service.resources.used("accepted bytes");
-    let rejected = t.submit_put(batch(vec![2]));
+    let rejected = t.try_submit_put(batch(vec![2]));
     assert_eq!(service.resources.used("accepted bytes"), used);
     t.inner.hooks.release();
     assert!(
@@ -85,10 +85,10 @@ async fn default_small_dynamic_requests_exceed_three_and_raw_slice_keeps_lease()
     let (_, service, tables) = fixture(&c, &["small"]).await;
     let t = &tables[0];
     t.inner.hooks.pause_ingest.store(true, Ordering::Release);
-    let mut tickets = vec![t.submit_put(batch(vec![1])).unwrap()];
+    let mut tickets = vec![t.try_submit_put(batch(vec![1])).unwrap()];
     until(|| t.inner.hooks.ingest_entered.load(Ordering::Acquire)).await;
     for id in 2..=8 {
-        tickets.push(t.submit_put(batch(vec![id])).unwrap());
+        tickets.push(t.try_submit_put(batch(vec![id])).unwrap());
     }
     assert_eq!(t.inner.gate.lock().unwrap().accepted, 8);
     t.inner.hooks.release();
@@ -177,7 +177,13 @@ async fn default_small_structured_requests_exceed_three() {
             ("value", Arc::new(value) as arrow_array::ArrayRef),
         ])
         .unwrap();
-        tickets.push(t.submit_put(Put { records }).unwrap());
+        tickets.push(
+            t.try_submit_put(Put {
+                records,
+                timeout: None,
+            })
+            .unwrap(),
+        );
         if id == 1 {
             until(|| t.inner.hooks.ingest_entered.load(Ordering::Acquire)).await;
         }
@@ -194,14 +200,14 @@ async fn default_small_structured_requests_exceed_three() {
 async fn q_capacity_rejects_before_accepted_and_checkpoint_releases_generation() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = config(&dir);
-    c.write.index_retained_bytes = 2 << 20;
-    c.write.index_retained_global_bytes = 2 << 20;
+    c.write.index_retained_bytes = 512 << 10;
+    c.write.index_retained_global_bytes = 512 << 10;
     let (_, service, tables) = fixture(&c, &["bounded"]).await;
     let t = &tables[0];
     super::publication_tests::bind(t, &c).await;
     let mut last = None;
     for id in 1..100 {
-        match t.submit_put(batch(vec![id])) {
+        match t.try_submit_put(batch(vec![id])) {
             Ok(ticket) => {
                 let result = ticket.wait().await.unwrap();
                 t.await_queryable(result.revision()).await.unwrap();
@@ -218,7 +224,11 @@ async fn q_capacity_rejects_before_accepted_and_checkpoint_releases_generation()
     assert!(last.original.revision < 99);
     let keys = batch(vec![101]).records.project(&[0]).unwrap();
     assert!(matches!(
-        t.update(crate::api::Update { records: keys }).await,
+        t.update(crate::api::Update {
+            records: keys,
+            timeout: None
+        })
+        .await,
         Err(EngineError::InvalidInput { .. })
     ));
     assert_eq!(t.progress().unwrap().ingested(), last.revision());
@@ -227,7 +237,7 @@ async fn q_capacity_rejects_before_accepted_and_checkpoint_releases_generation()
     t.publish_checkpoint().unwrap().wait().await.unwrap();
     t.discard_local_checkpoint().await.unwrap();
     assert!(
-        t.submit_put(batch(vec![101])).is_err(),
+        t.try_submit_put(batch(vec![101])).is_err(),
         "old view keeps generation charge"
     );
     drop(old);
@@ -312,4 +322,111 @@ async fn node_admission_uses_history_ledger_and_minimum_unit_returns_on_drop() {
         t.reserve_index_nodes(&limits, 1),
         Err(EngineError::Closed)
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ten_thousand_row_narrow_batch_fits_default_workspace_and_tracks_live_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config(&dir);
+    let defaults = crate::common::config::WriteConfig::default();
+    c.write.accepted_bytes = defaults.accepted_bytes;
+    c.write.retained_bytes = defaults.retained_bytes;
+    c.write.index_workspace_bytes = defaults.index_workspace_bytes;
+    c.write.index_retained_bytes = defaults.index_retained_bytes;
+    c.write.index_retained_global_bytes = defaults.index_retained_global_bytes;
+    let (_, service, tables) = fixture(&c, &["narrow_10k"]).await;
+    let t = &tables[0];
+
+    let rows = 10_000_i64;
+    let committed = t.put(batch((0..rows).collect())).await.unwrap();
+    t.await_queryable(committed.revision()).await.unwrap();
+    until(|| service.resources.used("accepted bytes") == 0).await;
+
+    let raw_key = crate::resources::Key {
+        dimension: "raw retained",
+        history: Some(t.identity().clone()),
+    };
+    let q_retained = service.resources.used("Q retained");
+    let raw_retained = service.resources.lock().get(&raw_key).copied().unwrap_or(0);
+    // Post-index Q retained must stay tight (< 1 KiB/row, previously ~2.8 KiB/row)
+    // and raw retained must stay proportional to live batch + primary-key buffers.
+    assert!(
+        q_retained > 0 && q_retained < (rows as u64) * 1024,
+        "unexpected Q retained for {rows} narrow rows: {q_retained} bytes"
+    );
+    assert!(
+        raw_retained > 0 && raw_retained < (rows as u64) * 512,
+        "unexpected raw retained for {rows} narrow rows: {raw_retained} bytes"
+    );
+    close(&service, &tables).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn put_backpressure_waits_for_release_and_times_out_with_zero_side_effects() {
+    use crate::api::{Put, QueryRequest, Reader, RecordCursor, Visibility};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = config(&dir);
+    c.checkpoint.interval = std::time::Duration::ZERO;
+    c.checkpoint.trigger_bytes = u64::MAX;
+    c.write.index_retained_bytes = 256 << 10;
+    c.write.index_retained_global_bytes = 256 << 10;
+    c.write.retained_bytes = 256 << 10;
+    let (_, service, tables) = fixture(&c, &["bp"]).await;
+    service.open_query_storage().await.unwrap();
+    let t = &tables[0];
+
+    // Hold full Q retained so the table cannot admit new writes until released.
+    let held = t.hold_retained_for_test(c.write.index_retained_bytes);
+    let timed_out = t
+        .put(Put::with_timeout(
+            batch(vec![42]).records,
+            std::time::Duration::from_millis(50),
+        ))
+        .await;
+    assert!(
+        matches!(timed_out, Err(EngineError::AdmissionTimeout { .. })),
+        "expected AdmissionTimeout, got {timed_out:?}"
+    );
+    assert_eq!(t.progress().unwrap().ingested().revision, 0);
+    assert_eq!(
+        service
+            .resources
+            .write_credit_snapshot(t.identity())
+            .waiting_bytes,
+        0
+    );
+
+    // Spawn a put with 5s timeout, release the hold after 30ms, and confirm
+    // RealTime visibility immediately after put() returns Ok.
+    let waiter_table = t.clone();
+    let put_task = tokio::spawn(async move {
+        waiter_table
+            .put(Put::with_timeout(
+                batch(vec![7, 8, 9]).records,
+                std::time::Duration::from_secs(5),
+            ))
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    drop(held);
+    let committed = put_task.await.unwrap().unwrap();
+    assert_eq!(committed.original.affected_rows, 3);
+
+    let mut req = QueryRequest::new("SELECT count(*) FROM bp");
+    req.visibility = Visibility::RealTime;
+    let mut cursor = t.query(req).await.unwrap();
+    let mut rows = 0i64;
+    while let Some(b) = cursor.next().await.unwrap() {
+        let col = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .unwrap();
+        for i in 0..col.len() {
+            rows += col.value(i);
+        }
+    }
+    assert_eq!(rows, 3);
+    close(&service, &tables).await;
 }

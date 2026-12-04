@@ -34,7 +34,13 @@ async fn direct_and_typed_dynamic_fields_across_visibility_boundaries() {
             ("value", values),
         ])
         .unwrap();
-        table.put(Put { records }).await.unwrap();
+        table
+            .put(Put {
+                records,
+                timeout: None,
+            })
+            .await
+            .unwrap();
     }
     let token = put(&table, vec![6, 7], encoded_json(&[None, Some(Value::Null)])).await;
     for source in ["increment", "tail", "base"] {

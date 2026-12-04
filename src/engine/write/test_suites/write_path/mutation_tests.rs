@@ -98,23 +98,27 @@ async fn native_mutations_survive_index_lag_checkpoint_and_restart() {
                 Some(&[1, 2, 3]),
                 Some(&[Some("old"), Some("two"), Some("three")]),
             ),
+            timeout: None,
         })
         .await
         .unwrap();
         if base {
             checkpoint(&w).await;
+            crate::query::cache_tests::clear(&w.inner.service.queries).await;
         } else {
             assert!(w.read_view().unwrap().queryable() < w.progress().unwrap().ingested().revision);
         }
         objects.ranges.lock().unwrap().requests.clear();
         let left = w
-            .submit_update(Update {
+            .try_submit_update(Update {
                 records: cols(&[1, 99, 1], Some(&[6, 2, 7]), None),
+                timeout: None,
             })
             .unwrap();
         let right = w
-            .submit_update(Update {
+            .try_submit_update(Update {
                 records: cols(&[1], None, Some(&[Some("new")])),
+                timeout: None,
             })
             .unwrap();
         assert_eq!(left.wait().await.unwrap().original.affected_rows, 2);
@@ -130,20 +134,23 @@ async fn native_mutations_survive_index_lag_checkpoint_and_restart() {
         let null = w
             .update(Update {
                 records: cols(&[2], None, Some(&[None])),
+                timeout: None,
             })
             .await
             .unwrap();
         let before = w.progress().unwrap().ingested();
         assert!(
             w.delete(Delete {
-                keys: cols(&[2], Some(&[9]), None)
+                keys: cols(&[2], Some(&[9]), None),
+                timeout: None
             })
             .await
             .is_err()
         );
         assert!(
             w.update(Update {
-                records: cols(&[2], None, None)
+                records: cols(&[2], None, None),
+                timeout: None
             })
             .await
             .is_err()
@@ -158,11 +165,19 @@ async fn native_mutations_survive_index_lag_checkpoint_and_restart() {
             ),
         ])
         .unwrap();
-        assert!(w.update(Update { records: invalid }).await.is_err());
+        assert!(
+            w.update(Update {
+                records: invalid,
+                timeout: None
+            })
+            .await
+            .is_err()
+        );
         assert_eq!(w.progress().unwrap().ingested(), before);
         let deleted = w
             .delete(Delete {
                 keys: cols(&[3, 3, 99], None, None),
+                timeout: None,
             })
             .await
             .unwrap();
@@ -170,6 +185,7 @@ async fn native_mutations_survive_index_lag_checkpoint_and_restart() {
         let noop = w
             .update(Update {
                 records: cols(&[3], Some(&[6]), None),
+                timeout: None,
             })
             .await
             .unwrap();
@@ -177,6 +193,7 @@ async fn native_mutations_survive_index_lag_checkpoint_and_restart() {
         let noop_delete = w
             .delete(Delete {
                 keys: cols(&[99], None, None),
+                timeout: None,
             })
             .await
             .unwrap();
@@ -205,6 +222,7 @@ async fn native_mutations_survive_index_lag_checkpoint_and_restart() {
         }
         w.put(Put {
             records: cols(&[3], Some(&[7]), Some(&[Some("back")])),
+            timeout: None,
         })
         .await
         .unwrap();
@@ -214,13 +232,15 @@ async fn native_mutations_survive_index_lag_checkpoint_and_restart() {
         );
         // Either commit order is legal. The receipts specify the serial outcome.
         let erase = w
-            .submit_delete(Delete {
+            .try_submit_delete(Delete {
                 keys: cols(&[3], None, None),
+                timeout: None,
             })
             .unwrap();
         let patch = w
-            .submit_update(Update {
+            .try_submit_update(Update {
                 records: cols(&[3], Some(&[9]), None),
+                timeout: None,
             })
             .unwrap();
         let (erase, patch) = tokio::join!(erase.wait(), patch.wait());
@@ -287,6 +307,7 @@ async fn correctness_dictionary_keys_survive_wal_and_checkpoint() {
         let err = w
             .put(Put {
                 records: with_ids(&batch, bad),
+                timeout: None,
             })
             .await
             .unwrap_err();
@@ -299,6 +320,7 @@ async fn correctness_dictionary_keys_survive_wal_and_checkpoint() {
     let err = w
         .put(Put {
             records: with_ids(&batch, oversized),
+            timeout: None,
         })
         .await
         .unwrap_err();
@@ -323,7 +345,13 @@ async fn correctness_dictionary_keys_survive_wal_and_checkpoint() {
         ),
         batch,
     ] {
-        let result = w.put(Put { records }).await.unwrap();
+        let result = w
+            .put(Put {
+                records,
+                timeout: None,
+            })
+            .await
+            .unwrap();
         assert_eq!(result.original.affected_rows, 3);
         w.await_queryable(result.revision()).await.unwrap();
         assert_eq!(rows(&w, "").await, expected);
@@ -336,6 +364,7 @@ async fn correctness_dictionary_keys_survive_wal_and_checkpoint() {
                 &cols(&[1], Some(&[30]), Some(&[Some("c")])),
                 dict(vec![Some(1)], values.clone()),
             ),
+            timeout: None,
         })
         .await
         .unwrap();
@@ -358,6 +387,7 @@ async fn correctness_dictionary_keys_survive_wal_and_checkpoint() {
     let r = w
         .update(Update {
             records: with_ids(&cols(&[1], Some(&[42]), None), keys.clone()),
+            timeout: None,
         })
         .await
         .unwrap();
@@ -366,10 +396,131 @@ async fn correctness_dictionary_keys_survive_wal_and_checkpoint() {
     let r = w
         .delete(Delete {
             keys: with_ids(&cols(&[1], None, None), keys),
+            timeout: None,
         })
         .await
         .unwrap();
     assert_eq!(r.original.affected_rows, 1);
     assert_eq!(rows(&w, "").await, expected[1..]);
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_lookup_does_not_block_concurrent_put() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use tokio::time;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = configured(&dir);
+    let db = Database::initialize(Arc::new(Memory::default()), config, "db".into())
+        .await
+        .unwrap();
+    let id = events(&db).await;
+    let w = db.writer(&id).unwrap();
+    w.put(Put {
+        records: cols(&[1], Some(&[10]), Some(&[Some("init")])),
+        timeout: None,
+    })
+    .await
+    .unwrap();
+    w.inner
+        .hooks
+        .pause_mutation_lookup
+        .store(true, Ordering::Release);
+    let update = w
+        .try_submit_update(Update {
+            records: cols(&[1], Some(&[20]), None),
+            timeout: None,
+        })
+        .unwrap();
+    time::timeout(Duration::from_secs(5), async {
+        while !w
+            .inner
+            .hooks
+            .mutation_lookup_entered
+            .load(Ordering::Acquire)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("update must reach mutation lookup hook");
+    let put_result = time::timeout(
+        Duration::from_secs(2),
+        w.put(Put {
+            records: cols(&[2], Some(&[30]), Some(&[Some("two")])),
+            timeout: None,
+        }),
+    )
+    .await;
+    w.inner.hooks.mutation_lookup_resume.notify_waiters();
+    put_result
+        .expect("Put must commit while Update is paused outside commit loop")
+        .unwrap();
+    update.wait().await.unwrap();
+    assert_eq!(
+        rows(&w, "").await,
+        vec![(1, 20, Some("init".into())), (2, 30, Some("two".into()))]
+    );
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_conflicting_update_relooks_up_and_preserves_both_columns() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use tokio::time;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = configured(&dir);
+    let db = Database::initialize(Arc::new(Memory::default()), config, "db".into())
+        .await
+        .unwrap();
+    let id = events(&db).await;
+    let w = db.writer(&id).unwrap();
+    w.put(Put {
+        records: cols(&[1], Some(&[10]), Some(&[Some("init")])),
+        timeout: None,
+    })
+    .await
+    .unwrap();
+    // Pause M2 right after it prefetches key 1 at I0 (rank=10, value="init").
+    w.inner
+        .hooks
+        .pause_mutation_lookup
+        .store(true, Ordering::Release);
+    let m2 = w
+        .try_submit_update(Update {
+            records: cols(&[1], None, Some(&[Some("from-m2")])),
+            timeout: None,
+        })
+        .unwrap();
+    time::timeout(Duration::from_secs(5), async {
+        while !w
+            .inner
+            .hooks
+            .mutation_lookup_entered
+            .load(Ordering::Acquire)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("M2 must pause after prefetch");
+    // Commit M1 on the same key modifying a different column (rank=99).
+    w.update(Update {
+        records: cols(&[1], Some(&[99]), None),
+        timeout: None,
+    })
+    .await
+    .unwrap();
+    // Release M2: finish must detect the key conflict in (I0, I1] and relookup at I1.
+    w.inner.hooks.mutation_lookup_resume.notify_waiters();
+    m2.wait().await.unwrap();
+    assert_eq!(rows(&w, "").await, vec![(1, 99, Some("from-m2".into()))]);
+    assert_eq!(w.write_totals().mutation_relookups, 1);
     db.close().await.unwrap();
 }

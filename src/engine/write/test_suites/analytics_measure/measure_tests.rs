@@ -554,7 +554,7 @@ impl<S: DataObjects + 'static> Harness<S> {
         self.objects.set_phase(Phase::Compaction);
         let ready = match self.table.request_compaction().unwrap().wait().await {
             Ok(ready) => ready,
-            Err(EngineError::CompactionNoBenefit { .. }) => {
+            Err(EngineError::CompactionNoBenefit) => {
                 jobs.rejected += 1;
                 return true;
             }

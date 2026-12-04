@@ -2,7 +2,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, BinaryArray, BooleanArray, RecordBatch, StringArray, UInt64Array};
+use arrow_array::builder::{BinaryBuilder, BooleanBuilder, StringBuilder, UInt64Builder};
+use arrow_array::{ArrayRef, BinaryArray, RecordBatch, UInt64Array};
+#[cfg(test)]
+use arrow_array::{BooleanArray, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
 use super::shard::Shard;
@@ -74,6 +77,7 @@ fn encode_error(error: FormatError) -> EngineError {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn delta(
     identity: &LogIdentity,
     parent: Generation,
@@ -116,6 +120,79 @@ pub(crate) fn delta(
                 .iter()
                 .map(|entry| entry.value.as_ref().map(|value| value.ordinal)),
         )),
+    ];
+    let batch = RecordBatch::try_new(delta_schema(metadata), columns).map_err(failure::corrupt)?;
+    codec::encode(&batch, caps).map_err(encode_error)
+}
+
+/// Stream a strictly ordered, duplicate-free mutation iterator into one PK delta
+/// IPC object without materializing an intermediate `Vec<ExactMutation>`.
+pub(crate) fn delta_stream(
+    identity: &LogIdentity,
+    parent: Generation,
+    generation: Generation,
+    checkpoint: u64,
+    entries: impl Iterator<Item = Result<ExactMutation, EngineError>>,
+    caps: ArtifactCaps,
+) -> Result<Vec<u8>, EngineError> {
+    if parent.0.checked_add(1) != Some(generation.0) {
+        return Err(failure::corrupt("PK delta generation"));
+    }
+    let mut metadata = metadata(identity, "analytics-pk-delta/1", generation, checkpoint);
+    metadata.insert("kivodb.parent_generation".into(), parent.0.to_string());
+    let mut keys = BinaryBuilder::new();
+    let mut deleted = BooleanBuilder::new();
+    let mut revisions = UInt64Builder::new();
+    let mut ordinals = UInt64Builder::new();
+    let mut cluster_mins = BinaryBuilder::new();
+    let mut file_ids = StringBuilder::new();
+    let mut row_ordinals = UInt64Builder::new();
+    let mut previous_key: Option<Vec<u8>> = None;
+    let mut decoded_bytes = 0u64;
+    for entry in entries {
+        let entry = entry?;
+        let key_bytes = entry.key.as_bytes();
+        if let Some(prev) = &previous_key
+            && prev.as_slice() >= key_bytes
+        {
+            return Err(failure::corrupt("PK delta ordering"));
+        }
+        previous_key = Some(key_bytes.to_vec());
+        let row_bytes = (key_bytes.len() as u64).saturating_add(48).saturating_add(
+            entry.value.as_ref().map_or(0, |v| {
+                (v.file.cluster_min().len() + v.file.file_id().len()) as u64
+            }),
+        );
+        decoded_bytes = decoded_bytes.saturating_add(row_bytes);
+        failure::bound("PK delta decoded", decoded_bytes, caps.decoded)?;
+        keys.append_value(key_bytes);
+        match &entry.value {
+            None => {
+                deleted.append_value(true);
+                revisions.append_null();
+                ordinals.append_null();
+                cluster_mins.append_null();
+                file_ids.append_null();
+                row_ordinals.append_null();
+            }
+            Some(value) => {
+                deleted.append_value(false);
+                revisions.append_value(value.stamp.revision);
+                ordinals.append_value(value.stamp.mutation_ordinal);
+                cluster_mins.append_value(value.file.cluster_min());
+                file_ids.append_value(value.file.file_id());
+                row_ordinals.append_value(value.ordinal);
+            }
+        }
+    }
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(keys.finish()),
+        Arc::new(deleted.finish()),
+        Arc::new(revisions.finish()),
+        Arc::new(ordinals.finish()),
+        Arc::new(cluster_mins.finish()),
+        Arc::new(file_ids.finish()),
+        Arc::new(row_ordinals.finish()),
     ];
     let batch = RecordBatch::try_new(delta_schema(metadata), columns).map_err(failure::corrupt)?;
     codec::encode(&batch, caps).map_err(encode_error)

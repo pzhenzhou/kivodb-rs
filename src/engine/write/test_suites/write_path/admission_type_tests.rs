@@ -169,6 +169,7 @@ async fn w1_nested_noncanonical_types_reject_before_revision() {
         let result = table
             .put(Put {
                 records: records(&[(1, 123)], form),
+                timeout: None,
             })
             .await;
         let path = if matches!(
@@ -190,6 +191,7 @@ async fn w1_nested_noncanonical_types_reject_before_revision() {
     let accepted = table
         .put(Put {
             records: records(&[(1, 123)], Form::Canonical),
+            timeout: None,
         })
         .await
         .unwrap();
@@ -228,7 +230,16 @@ async fn w2_key_timezones_reject_at_typed_admission() {
             vec![at, Arc::new(StringArray::from(vec![Some("value")]))],
         )
         .unwrap();
-        invalid_type(table.put(Put { records }).await.unwrap_err(), "at");
+        invalid_type(
+            table
+                .put(Put {
+                    records,
+                    timeout: None,
+                })
+                .await
+                .unwrap_err(),
+            "at",
+        );
         assert_eq!(table.progress().unwrap().ingested(), revision);
     }
     db.close().await.unwrap();
@@ -333,12 +344,18 @@ async fn w3_stored_schemas_follow_declaration_and_rows_match_model() {
         for (before, after) in records.columns().iter().zip(prepared.columns()) {
             assert!(Arc::ptr_eq(before, after));
         }
-        let accepted = table.put(Put { records }).await.unwrap();
+        let accepted = table
+            .put(Put {
+                records,
+                timeout: None,
+            })
+            .await
+            .unwrap();
         table.await_queryable(accepted.revision()).await.unwrap();
         model.extend(rows);
     }
     let view = table.read_view().unwrap();
-    for raw in view.tail().root.values() {
+    for raw in view.tail().records() {
         let RecordBody::Data {
             payload: Some(payload),
             ..
@@ -379,7 +396,7 @@ async fn w3_stored_schemas_follow_declaration_and_rows_match_model() {
         RecordBatch::try_new(Arc::new(Schema::new(fields)), plain.columns().to_vec()).unwrap();
     let before = table.progress().unwrap().ingested();
     assert!(
-        matches!(table.put(Put{records:invalid}).await,Err(EngineError::InvalidInput{reason}) if reason.contains("field identity"))
+        matches!(table.put(Put{records:invalid, timeout: None }).await,Err(EngineError::InvalidInput{reason}) if reason.contains("field identity"))
     );
     assert_eq!(table.progress().unwrap().ingested(), before);
     db.close().await.unwrap();
@@ -439,6 +456,7 @@ async fn w4_timestamp_domain_rejects_before_revision_and_bounds_checkpoint() {
     let receipt = keyed
         .put(Put {
             records: key_batch(&[min, max]),
+            timeout: None,
         })
         .await
         .unwrap();
@@ -450,6 +468,7 @@ async fn w4_timestamp_domain_rejects_before_revision_and_bounds_checkpoint() {
             keyed
                 .put(Put {
                     records: key_batch(&[0, value]),
+                    timeout: None,
                 })
                 .await
                 .unwrap_err(),
@@ -473,13 +492,23 @@ async fn w4_timestamp_domain_rejects_before_revision_and_bounds_checkpoint() {
     let revision = table.progress().unwrap().ingested();
     for value in outside {
         let records = records(&[(99, 0), (100, value)], Form::Canonical);
-        out_of_range(table.put(Put { records }).await.unwrap_err(), value);
+        out_of_range(
+            table
+                .put(Put {
+                    records,
+                    timeout: None,
+                })
+                .await
+                .unwrap_err(),
+            value,
+        );
         assert_eq!(table.progress().unwrap().ingested(), revision);
     }
     let rows = [(1, min), (2, -1), (3, 0), (4, max)];
     let accepted = table
         .put(Put {
             records: records(&rows, Form::Canonical),
+            timeout: None,
         })
         .await
         .unwrap();
@@ -623,7 +652,13 @@ async fn w3_single_file_schema_ignores_input_annotations() {
         plain.columns().to_vec(),
     )
     .unwrap();
-    let accepted = table.put(Put { records: input }).await.unwrap();
+    let accepted = table
+        .put(Put {
+            records: input,
+            timeout: None,
+        })
+        .await
+        .unwrap();
     table.await_queryable(accepted.revision()).await.unwrap();
     checkpoint(&table).await;
     // This independent file assertion also runs when an old prepare retains
@@ -666,7 +701,12 @@ async fn textension_top_level_rejects_before_revision() {
     )
     .unwrap();
     let before = table.progress().unwrap().ingested();
-    let result = table.put(Put { records }).await;
+    let result = table
+        .put(Put {
+            records,
+            timeout: None,
+        })
+        .await;
     let after = table.progress().unwrap().ingested();
     db.close().await.unwrap();
     assert!(
@@ -716,7 +756,12 @@ async fn textension_nested_child_rejects_before_revision() {
     )
     .unwrap();
     let before = table.progress().unwrap().ingested();
-    let result = table.put(Put { records }).await;
+    let result = table
+        .put(Put {
+            records,
+            timeout: None,
+        })
+        .await;
     let after = table.progress().unwrap().ingested();
     db.close().await.unwrap();
     assert!(

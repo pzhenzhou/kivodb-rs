@@ -1,4 +1,5 @@
 //! Immutable shard/T/L0 views. Only the publication owner installs a candidate.
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::iter;
 use std::path::PathBuf;
@@ -7,7 +8,9 @@ use std::sync::Arc;
 use super::budget::{ExactResources, LayerKind, Reservation};
 use super::layer::Layer;
 use super::persist::{self, Remote, StoredShard};
-use super::rewrite::{Merge, RewriteCounts, rewrite_shards};
+#[cfg(test)]
+use super::rewrite::Merge;
+use super::rewrite::{RewriteCounts, rewrite_shards};
 use super::shard::{KeyLayout, Shard, Value};
 use super::value::Files;
 use crate::common::config::{ArtifactCaps, EXACT_L0_LAYERS, EXACT_SHARD_ENTRIES};
@@ -104,22 +107,28 @@ impl BbtreeDirectory {
         Ok(view)
     }
 
-    fn build_layer<'a, I: Iterator<Item = (&'a [u8], Value)>>(
+    fn build_layer<K, I>(
         &self,
         kind: LayerKind,
-        entries: impl Fn() -> I,
-    ) -> Result<Arc<ChargedLayer>, EngineError> {
+        entries: impl Fn() -> Result<I, EngineError>,
+    ) -> Result<Arc<ChargedLayer>, EngineError>
+    where
+        K: AsRef<[u8]>,
+        I: Iterator<Item = Result<(K, Value), EngineError>>,
+    {
         let mut count = 0u64;
         let mut key_bytes = 0u64;
         let mut fixed = true;
-        for (key, _) in entries() {
+        for entry in entries()? {
+            let (key, _) = entry?;
+            let bytes = key.as_ref();
             count = count
                 .checked_add(1)
                 .ok_or_else(|| corrupt("exact layer count overflow"))?;
             key_bytes = key_bytes
-                .checked_add(key.len() as u64)
+                .checked_add(bytes.len() as u64)
                 .ok_or_else(|| corrupt("exact key bytes overflow"))?;
-            fixed &= key.len() == 16;
+            fixed &= bytes.len() == 16;
         }
         let layout = if fixed {
             KeyLayout::Fixed16
@@ -128,7 +137,21 @@ impl BbtreeDirectory {
         };
         let bound = Layer::build_bound(layout, count, key_bytes)?;
         let reservation = self.resources.reserve(&self.identity, bound, kind)?;
-        let input = entries();
+        let mut stream_err: Option<EngineError> = None;
+        let mut iter = entries()?;
+        let input = iter::from_fn(|| {
+            if stream_err.is_some() {
+                return None;
+            }
+            match iter.next() {
+                Some(Ok(item)) => Some(item),
+                Some(Err(err)) => {
+                    stream_err = Some(err);
+                    None
+                }
+                None => None,
+            }
+        });
         #[cfg(test)]
         let input = input.inspect(|_| {
             if kind == LayerKind::Tier {
@@ -136,6 +159,9 @@ impl BbtreeDirectory {
             }
         });
         let map = Layer::build(layout, input);
+        if let Some(err) = stream_err {
+            return Err(err);
+        }
         if map.construction_peak() > bound {
             return Err(corrupt(
                 "exact construction allocation exceeded reservation",
@@ -273,12 +299,59 @@ impl BbtreeDirectory {
             );
         }
         let delta = self.build_layer(LayerKind::Delta, || {
-            winners.iter().map(|(key, value)| (*key, *value))
+            Ok(winners.iter().map(|(key, value)| Ok((*key, *value))))
         })?;
         let (tier, mut deltas) = if self.deltas.len() == EXACT_L0_LAYERS {
             // Merge only existing L0 into T; the incoming generation remains L0.
             (
-                Some(self.build_layer(LayerKind::Tier, || self.merged_layers())?),
+                Some(self.build_layer(LayerKind::Tier, || Ok(self.merged_layers().map(Ok)))?),
+                Vec::new(),
+            )
+        } else {
+            (self.tier.clone(), self.deltas.clone())
+        };
+        deltas.push(delta);
+        Ok(Self {
+            remote: self.remote.clone(),
+            identity: self.identity.clone(),
+            generation,
+            shards: self.shards.clone(),
+            tier,
+            deltas,
+            files,
+            resources: self.resources.clone(),
+            directory: self.directory.clone(),
+        })
+    }
+
+    /// Stream strictly ordered, duplicate-free mutations into a new L0 delta
+    /// without materializing all mutations in an intermediate map.
+    pub(crate) fn updated_stream(
+        &self,
+        generation: Generation,
+        mutations: &crate::directory::change_run::PkChangeRun,
+    ) -> Result<Self, EngineError> {
+        if self.generation.0.checked_add(1) != Some(generation.0) {
+            return Err(EngineError::Conflict {
+                reason: "exact successor generation".into(),
+            });
+        }
+        let mut files = self.files.clone();
+        for item in mutations.iter()? {
+            let mutation = item?;
+            let _ = files.encode(mutation.value.as_ref())?;
+        }
+        let delta = self.build_layer(LayerKind::Delta, || {
+            let mut encoder = files.clone();
+            Ok(mutations.iter()?.map(move |item| {
+                let mutation = item?;
+                let value = encoder.encode(mutation.value.as_ref())?;
+                Ok((mutation.key.as_bytes().to_vec(), value))
+            }))
+        })?;
+        let (tier, mut deltas) = if self.deltas.len() == EXACT_L0_LAYERS {
+            (
+                Some(self.build_layer(LayerKind::Tier, || Ok(self.merged_layers().map(Ok)))?),
                 Vec::new(),
             )
         } else {
@@ -342,7 +415,7 @@ impl BbtreeDirectory {
             &self.shards,
             &self.directory,
             &self.resources,
-            || self.merged_layers(),
+            || Ok(self.merged_layers().map(|(k, v)| Ok((Cow::Borrowed(k), v)))),
             before_write,
         )?;
         Ok(LocalRewrite {
@@ -363,6 +436,7 @@ impl BbtreeDirectory {
 
     /// The checkpoint already owns and budgets the ordered mutations. Merge
     /// them directly when another in-memory layer cannot be admitted.
+    #[cfg(test)]
     pub(crate) fn rewrite_updated(
         &self,
         generation: Generation,
@@ -390,8 +464,105 @@ impl BbtreeDirectory {
             &self.directory,
             &self.resources,
             || {
-                let mut merged = Merge::new(self.merged_layers(), entries.iter().copied());
-                iter::from_fn(move || merged.next_entry())
+                let mut merged = Merge::new(
+                    self.merged_layers().map(|(k, v)| (Cow::Borrowed(k), v)),
+                    entries.iter().map(|(k, v)| (Cow::Borrowed(*k), *v)),
+                );
+                Ok(iter::from_fn(move || merged.next_entry().map(Ok)))
+            },
+            |_| Ok(()),
+        )?;
+        Ok(LocalRewrite {
+            directory: Self {
+                remote: self.remote.clone(),
+                identity: self.identity.clone(),
+                generation,
+                shards,
+                tier: None,
+                deltas: Vec::new(),
+                files,
+                resources: self.resources.clone(),
+                directory: self.directory.clone(),
+            },
+            counts,
+        })
+    }
+
+    /// Stream strictly ordered mutations directly into shard rewrites without
+    /// materializing all keys in memory.
+    pub(crate) fn rewrite_updated_stream(
+        &self,
+        generation: Generation,
+        mutations: &crate::directory::change_run::PkChangeRun,
+    ) -> Result<LocalRewrite, EngineError> {
+        if self.generation.0.checked_add(1) != Some(generation.0) {
+            return Err(EngineError::Conflict {
+                reason: "exact rewrite successor".into(),
+            });
+        }
+        let mut files = self.files.clone();
+        for item in mutations.iter()? {
+            let mutation = item?;
+            let _ = files.encode(mutation.value.as_ref())?;
+        }
+        let (shards, counts) = rewrite_shards(
+            &self.shards,
+            &self.directory,
+            &self.resources,
+            || {
+                let mut encoder = files.clone();
+                let mut stream = mutations.iter()?;
+                let mut base = self
+                    .merged_layers()
+                    .map(|(k, v)| (Cow::Borrowed(k), v))
+                    .peekable();
+                let next_change = stream.next().transpose()?.map(|m| {
+                    let v = encoder.encode(m.value.as_ref());
+                    v.map(|v| (Cow::<[u8]>::Owned(m.key.as_bytes().to_vec()), v))
+                });
+                let mut next_change = next_change.transpose()?;
+                Ok(iter::from_fn(move || {
+                    match (base.peek(), next_change.as_ref()) {
+                        (Some((b, _)), Some((c, _))) if b.as_ref() < c.as_ref() => {
+                            base.next().map(Ok)
+                        }
+                        (Some((b, _)), Some((c, _))) => {
+                            if b.as_ref() == c.as_ref() {
+                                base.next();
+                            }
+                            let out = next_change.take();
+                            match stream.next() {
+                                Some(Ok(m)) => match encoder.encode(m.value.as_ref()) {
+                                    Ok(v) => {
+                                        next_change =
+                                            Some((Cow::Owned(m.key.as_bytes().to_vec()), v));
+                                    }
+                                    Err(e) => return Some(Err(e)),
+                                },
+                                Some(Err(e)) => return Some(Err(e)),
+                                None => {}
+                            }
+                            out.map(Ok)
+                        }
+                        (Some(_), None) => base.next().map(Ok),
+                        (None, Some(_)) => {
+                            let out = next_change.take();
+                            match stream.next() {
+                                Some(Ok(m)) => match encoder.encode(m.value.as_ref()) {
+                                    Ok(v) => {
+                                        next_change =
+                                            Some((Cow::Owned(m.key.as_bytes().to_vec()), v));
+                                    }
+                                    Err(e) => return Some(Err(e)),
+                                },
+                                Some(Err(e)) => return Some(Err(e)),
+                                None => {}
+                            }
+                            out.map(Ok)
+                        }
+                        (None, None) => None,
+                    }
+                }))
             },
             |_| Ok(()),
         )?;
@@ -426,8 +597,44 @@ impl BbtreeDirectory {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn shard_payload(&self, index: usize) -> &[u8] {
         self.shards[index].bytes()
+    }
+
+    pub(crate) fn shard_mapping(&self, index: usize) -> super::MappedShard {
+        super::MappedShard::new(self.shards[index].clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_multi_shard(path: &std::path::Path, shard_count: usize) -> Self {
+        let resources = ExactResources::new(crate::common::config::ExactConfig::default()).unwrap();
+        let identity = LogIdentity {
+            table_id: "t".into(),
+            history_epoch: "h".into(),
+        };
+        let mut dir = Self::empty(identity, Generation(1), path.into(), resources);
+        let mut ordinal = 0_u64;
+        for _ in 0..shard_count {
+            let mut entries = Vec::with_capacity(8);
+            for _ in 0..8 {
+                let mut key = vec![1_u8, 3_u8];
+                key.extend_from_slice(&ordinal.to_be_bytes());
+                let loc = ExactLocation {
+                    stamp: crate::common::identity::VersionStamp {
+                        revision: 1,
+                        mutation_ordinal: ordinal,
+                    },
+                    file: crate::format::page::FileKey::new(vec![0], "f0".into()).unwrap(),
+                    ordinal,
+                };
+                entries.push((key, dir.files.encode(Some(&loc)).unwrap()));
+                ordinal += 1;
+            }
+            dir.shards
+                .push(dir.resources.build_shard(path, &entries).unwrap());
+        }
+        dir
     }
 
     pub(crate) fn shard_objects(&self) -> impl Iterator<Item = (usize, Option<Arc<ObjectRef>>)> {

@@ -1,8 +1,12 @@
 //! Physical rows and admission share the same encoder shape and history limits.
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
+use arrow_select::concat::concat_batches;
+use arrow_select::interleave::interleave_record_batch;
+use arrow_select::take::take_record_batch;
 
 use crate::common::config::FileWriteConfig;
 use crate::common::schema::TableDef;
@@ -12,6 +16,12 @@ use crate::index::KeyCodec;
 use crate::storage::analytics::HistoryFormat;
 use crate::storage::analytics::file_write::{self, ArtifactBytes};
 use crate::storage::data_write::DataInput;
+
+/// Vectorized micro-batch size for checkpoint materialization, amortizing per-batch
+/// Arrow buffer overhead via a single interleave across interleaved tail revisions.
+const MATERIALIZE_MICROBATCH_ROWS: usize = 4_096;
+const ROW_SORT_OVERHEAD_BYTES: u64 = 128;
+const BATCH_MATERIALIZE_OVERHEAD_BYTES: u64 = 256;
 
 /// Keep user arrays and their extension metadata. FieldID determines the
 /// physical top-level name; nested container names and types remain unchanged.
@@ -95,25 +105,33 @@ pub(crate) fn admit_rows(
     ) {
         *bytes += row.key.as_bytes().len() as u64;
     }
+    let sort_limit = checkpoint.analytics_sort_chunk_bytes();
+    let materialize_limit = checkpoint.analytics_materialize_bytes();
+    let max_key_bytes = key_bytes.iter().copied().max().unwrap_or(0);
+    if max_key_bytes.saturating_add(ROW_SORT_OVERHEAD_BYTES) > sort_limit {
+        return Err(EngineError::ResourceExhausted {
+            resource: "analytics single-row representation",
+        });
+    }
     let complete = physical(
         definition,
         batch,
         UInt64Array::from(vec![u64::MAX; batch.num_rows()]),
         UInt64Array::from(vec![u64::MAX; batch.num_rows()]),
     )?;
+    let row_overhead = ROW_SORT_OVERHEAD_BYTES + BATCH_MATERIALIZE_OVERHEAD_BYTES;
     if fits(&complete, format, writer)?
-        && complete.get_array_memory_size() as u64
-            + 256
-            + key_bytes.iter().copied().max().unwrap_or(0)
-            <= checkpoint.analytics_sort_chunk_bytes()
+        && (complete.get_array_memory_size() as u64)
+            .saturating_add(row_overhead)
+            .saturating_add(max_key_bytes)
+            <= materialize_limit
     {
         return Ok(());
     }
     drop(complete);
-    for (row, key_bytes) in key_bytes.iter().enumerate() {
-        let selected =
-            arrow_select::take::take_record_batch(batch, &UInt64Array::from(vec![row as u64]))
-                .map_err(super::super::corrupt)?;
+    for (row, key_len) in key_bytes.iter().enumerate() {
+        let selected = take_record_batch(batch, &UInt64Array::from(vec![row as u64]))
+            .map_err(super::super::corrupt)?;
         let physical = physical(
             definition,
             &selected,
@@ -121,8 +139,10 @@ pub(crate) fn admit_rows(
             UInt64Array::from(vec![u64::MAX]),
         )?;
         if !fits(&physical, format, writer)?
-            || physical.get_array_memory_size() as u64 + 256 + key_bytes
-                > checkpoint.analytics_sort_chunk_bytes()
+            || (physical.get_array_memory_size() as u64)
+                .saturating_add(row_overhead)
+                .saturating_add(*key_len)
+                > materialize_limit
         {
             return Err(EngineError::ResourceExhausted {
                 resource: "analytics single-row representation",
@@ -162,12 +182,17 @@ fn storage(error: crate::storage::StorageError) -> EngineError {
 #[derive(Clone)]
 pub(crate) struct LocalFile {
     pub id: String,
-    pub data: Arc<crate::storage::analytics::file_write::EncodedFile>,
+    pub rows: u64,
+    pub length: u64,
+    pub data: Option<Arc<crate::storage::analytics::file_write::EncodedFile>>,
     pub statistics: Arc<crate::storage::analytics::file_write::EncodedFile>,
     pub statistics_bytes: u64,
     pub statistics_block: std::ops::Range<usize>,
-    pub sparse: Arc<crate::storage::analytics::file_write::EncodedFile>,
-    pub blooms: Vec<(u64, Arc<crate::storage::analytics::file_write::EncodedFile>)>,
+    pub sparse: Option<Arc<crate::storage::analytics::file_write::EncodedFile>>,
+    pub blooms: Vec<(
+        u64,
+        Option<Arc<crate::storage::analytics::file_write::EncodedFile>>,
+    )>,
     pub cluster_min: Vec<u8>,
     pub cluster_max: Vec<u8>,
 }
@@ -178,72 +203,139 @@ pub(crate) struct LocalData {
 struct Materializer {
     reader: super::sort::Reader,
     view: Arc<crate::visibility::ReadView>,
-    pending: Option<(super::sort::Row, RecordBatch)>,
+    pending: VecDeque<super::sort::Row>,
 }
+
+fn row_metadata_bytes(rows: &[super::sort::Row]) -> u64 {
+    rows.iter()
+        .map(|row| (row.cluster.len() + row.primary.len()) as u64 + ROW_SORT_OVERHEAD_BYTES)
+        .sum()
+}
+
 impl Materializer {
+    fn take_microbatch(&self, rows: &[super::sort::Row]) -> Result<RecordBatch, EngineError> {
+        let mut source_map: HashMap<u64, usize> = HashMap::new();
+        let mut sources: Vec<&RecordBatch> = Vec::new();
+        let mut mutations_by_source: Vec<&[crate::domain::record::Mutation]> = Vec::new();
+        let mut indices: Vec<(usize, usize)> = Vec::with_capacity(rows.len());
+        for row in rows {
+            let source_idx = match source_map.get(&row.revision) {
+                Some(&idx) => idx,
+                None => {
+                    let raw =
+                        self.view.tail().record(row.revision).ok_or_else(|| {
+                            super::super::corrupt("missing captured winner revision")
+                        })?;
+                    let crate::domain::record::RecordBody::Data {
+                        payload: Some(payload),
+                        mutations,
+                        ..
+                    } = &raw.record.body
+                    else {
+                        return Err(super::super::corrupt("winner without payload"));
+                    };
+                    let idx = sources.len();
+                    source_map.insert(row.revision, idx);
+                    sources.push(payload);
+                    mutations_by_source.push(mutations.as_slice());
+                    idx
+                }
+            };
+            let payload = sources[source_idx];
+            let mutations = mutations_by_source[source_idx];
+            if row.payload_row >= payload.num_rows() as u64
+                || mutations
+                    .get(row.mutation as usize)
+                    .is_none_or(|mutation| mutation.payload_row != Some(row.payload_row))
+            {
+                return Err(super::super::corrupt("winner payload ordinal"));
+            }
+            indices.push((source_idx, row.payload_row as usize));
+        }
+        if sources.len() == 1 {
+            let source = sources[0];
+            let start = indices[0].1;
+            let contiguous = indices
+                .iter()
+                .enumerate()
+                .all(|(offset, &(_, row_idx))| row_idx == start + offset);
+            if start == 0 && indices.len() == source.num_rows() && contiguous {
+                return Ok(source.clone());
+            }
+            let take_ids = UInt64Array::from_iter_values(
+                indices.into_iter().map(|(_, row_idx)| row_idx as u64),
+            );
+            return take_record_batch(source, &take_ids).map_err(super::super::corrupt);
+        }
+        interleave_record_batch(&sources, &indices).map_err(super::super::corrupt)
+    }
+
+    async fn fill_stage(&mut self, limit: usize) -> Result<Vec<super::sort::Row>, EngineError> {
+        let mut stage = Vec::with_capacity(limit);
+        while stage.len() < limit {
+            if let Some(row) = self.pending.pop_front() {
+                stage.push(row);
+                continue;
+            }
+            let Some(row) = self.reader.next_async().await? else {
+                break;
+            };
+            stage.push(row);
+        }
+        Ok(stage)
+    }
+
+    fn push_pending_front(&mut self, stage: Vec<super::sort::Row>) {
+        for row in stage.into_iter().rev() {
+            self.pending.push_front(row);
+        }
+    }
+
     async fn next(
         &mut self,
-        bytes: u64,
-        count: usize,
+        max_bytes: u64,
+        max_rows: usize,
     ) -> Result<Option<(Vec<super::sort::Row>, RecordBatch)>, EngineError> {
         let mut rows = Vec::new();
         let mut batches = Vec::new();
         let mut used = 0_u64;
-        while rows.len() < count {
-            let next = match self.pending.take() {
-                Some(value) => Some(value),
-                None => self
-                    .reader
-                    .next_async()
-                    .await?
-                    .map(|row| {
-                        let raw = self.view.tail().record(row.revision).ok_or_else(|| {
-                            super::super::corrupt("missing captured winner revision")
-                        })?;
-                        let crate::domain::record::RecordBody::Data {
-                            payload: Some(payload),
-                            mutations,
-                            ..
-                        } = &raw.record.body
-                        else {
-                            return Err(super::super::corrupt("winner without payload"));
-                        };
-                        if row.payload_row >= payload.num_rows() as u64
-                            || mutations
-                                .get(row.mutation as usize)
-                                .is_none_or(|m| m.payload_row != Some(row.payload_row))
-                        {
-                            return Err(super::super::corrupt("winner payload ordinal"));
-                        }
-                        let compact = arrow_select::take::take_record_batch(
-                            payload,
-                            &UInt64Array::from(vec![row.payload_row]),
-                        )
-                        .map_err(super::super::corrupt)?;
-                        Ok((row, compact))
-                    })
-                    .transpose()?,
-            };
-            let Some((row, batch)) = next else { break };
-            let charge = batch.get_array_memory_size() as u64
-                + row.cluster.len() as u64
-                + row.primary.len() as u64
-                + 256;
-            super::super::bound("checkpoint single-row workspace", charge, bytes)?;
-            if !rows.is_empty() && used.saturating_add(charge) > bytes {
-                self.pending = Some((row, batch));
+        let mut target_chunk = MATERIALIZE_MICROBATCH_ROWS;
+        while rows.len() < max_rows {
+            let limit = (max_rows - rows.len()).min(target_chunk);
+            let stage = self.fill_stage(limit).await?;
+            if stage.is_empty() {
                 break;
             }
-            used += charge;
-            rows.push(row);
+            let batch = self.take_microbatch(&stage)?;
+            let charge = (batch.get_array_memory_size() as u64)
+                .saturating_add(row_metadata_bytes(&stage))
+                .saturating_add(BATCH_MATERIALIZE_OVERHEAD_BYTES);
+            if used.saturating_add(charge) > max_bytes {
+                if !rows.is_empty() {
+                    self.push_pending_front(stage);
+                    break;
+                }
+                if stage.len() == 1 {
+                    super::super::bound("checkpoint single-row workspace", charge, max_bytes)?;
+                }
+                let next_chunk = (stage.len() / 2).max(1);
+                self.push_pending_front(stage);
+                target_chunk = next_chunk;
+                continue;
+            }
+            used = used.saturating_add(charge);
+            rows.extend(stage);
             batches.push(batch);
         }
         if rows.is_empty() {
             return Ok(None);
         }
-        let schema = batches[0].schema();
-        let joined = arrow_select::concat::concat_batches(&schema, batches.iter())
-            .map_err(super::super::corrupt)?;
+        let joined = if batches.len() == 1 {
+            batches.pop().expect("single materialized batch")
+        } else {
+            let schema = batches[0].schema();
+            concat_batches(&schema, batches.iter()).map_err(super::super::corrupt)?
+        };
         Ok(Some((rows, joined)))
     }
 }
@@ -256,14 +348,18 @@ pub(crate) async fn encode<S: crate::storage::analytics::file_write::DataObjects
     writer: Arc<crate::storage::analytics::file_write::FileWriter<S>>,
     config: crate::common::config::CheckpointConfig,
 ) -> Result<LocalData, EngineError> {
-    let chunk = config.analytics_sort_chunk_bytes();
+    let sort_chunk = config.analytics_sort_chunk_bytes();
+    let materialize_limit = config.analytics_materialize_bytes();
     let mut materializer = Materializer {
-        reader: sorted.open_async(chunk).await?,
+        reader: sorted.open_async(sort_chunk).await?,
         view: view.clone(),
-        pending: None,
+        pending: VecDeque::new(),
     };
     let mut files = Vec::new();
-    while let Some((rows, batch)) = materializer.next(chunk, config.rows_per_file).await? {
+    while let Some((rows, batch)) = materializer
+        .next(materialize_limit, config.rows_per_file)
+        .await?
+    {
         let physical = physical(
             materializer.view.schema(),
             &batch,
@@ -352,33 +448,38 @@ pub(crate) async fn encode_block<
                     let bound = codec
                         .bind(&definition, &logical)
                         .map_err(super::super::key_error)?;
-                    let keys = (0..logical.num_rows()).map(|row| {
-                        bound
-                            .encode_row(row as u64)
-                            .map_err(super::super::key_error)?
-                            .named
-                            .into_iter()
-                            .find(|(id, _)| *id == key_id)
-                            .map(|(_, key)| key.as_bytes().to_vec())
-                            .ok_or_else(|| super::super::corrupt("missing declared Bloom key"))
-                    });
+                    let mut scratch = Vec::new();
+                    let bytes =
+                        bloom::encode_with(logical.num_rows() as u64, caps.encoded, |insert| {
+                            for row in 0..logical.num_rows() {
+                                bound
+                                    .encode_named_key_into(key_id, row, &mut scratch)
+                                    .map_err(super::super::key_error)?;
+                                insert(&scratch);
+                            }
+                            Ok(())
+                        })?;
                     Ok(ArtifactBytes {
-                        bytes: bloom::encode(logical.num_rows() as u64, keys, caps.encoded)?,
+                        bytes,
                         metadata: (),
                     })
                 })?
                 .wait()
                 .await?
                 .file;
-            blooms.push((key_id, bloom));
+            blooms.push((key_id, Some(bloom)));
         }
+        let rows_count = data.rows();
+        let data_length = data.length();
         files.push(LocalFile {
             id: crate::common::identity::fresh_id(),
-            data,
+            rows: rows_count,
+            length: data_length,
+            data: Some(data),
             statistics: statistics.file,
             statistics_block: statistics.metadata.0,
             statistics_bytes: statistics.metadata.1,
-            sparse,
+            sparse: Some(sparse),
             blooms,
             cluster_min: file_rows[0].cluster.clone(),
             cluster_max: file_rows[length - 1].cluster.clone(),
@@ -390,4 +491,141 @@ pub(crate) async fn encode_block<
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::OnceLock;
+
+    use arrow_array::BinaryArray;
+
+    use super::*;
+    use crate::common::config::CheckpointConfig;
+    use crate::domain::record::{
+        DecidedRecord, Mutation, MutationKind, OperationResult, OperationStatus, RecordBody,
+    };
+    use crate::storage::runs::{RawRecord, RunPin};
+    use crate::visibility::ReadView;
+
+    #[tokio::test]
+    async fn t4_materializer_single_row_fallback_does_not_overcharge_parent_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec: crate::catalog::TableSpec = serde_json::from_value(serde_json::json!({
+            "name": "mat_single_row",
+            "columns": {"id": {"type": "int64"}, "blob": {"type": "binary"}},
+            "keys": {"pk": ["id"]},
+            "primary_key": "pk"
+        }))
+        .unwrap();
+        let identity = crate::api::LogIdentity {
+            table_id: "t".into(),
+            history_epoch: "h".into(),
+        };
+        let definition = Arc::new(spec.compile(identity.clone(), &Default::default()).unwrap());
+        // 64 rows * 4 KiB = ~256 KiB total parent batch, ~4 KiB per single compact row.
+        let ids: Vec<i64> = (0..64).collect();
+        let blobs: Vec<Vec<u8>> = (0..64).map(|i| vec![i as u8; 4096]).collect();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("blob", DataType::Binary, false),
+        ]));
+        let payload = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(arrow_array::Int64Array::from(ids)),
+                Arc::new(BinaryArray::from_iter_values(
+                    blobs.iter().map(Vec::as_slice),
+                )),
+            ],
+        )
+        .unwrap();
+        let parent_bytes = payload.get_array_memory_size() as u64;
+        assert!(parent_bytes > 200_000);
+        let mutations: Vec<Mutation> = (0..64_u64)
+            .map(|row| Mutation {
+                primary_key: vec![1, 3, 0, 0, 0, 0, 0, 0, 0, row as u8],
+                kind: MutationKind::Put,
+                payload_row: Some(row),
+            })
+            .collect();
+        let raw = Arc::new(RawRecord {
+            record: DecidedRecord {
+                revision: 1,
+                schema_version: 1,
+                body: RecordBody::Data {
+                    operation_id: "op-1".into(),
+                    request_digest: [0; 32],
+                    effect_digest: None,
+                    result: OperationResult {
+                        status: OperationStatus::Succeeded,
+                        revision: 1,
+                        observed_checkpoint: 0,
+                        affected_rows: 64,
+                    },
+                    mutations,
+                    payload: Some(payload),
+                },
+            },
+            q_workspace: 0,
+            q_lease: None,
+            run: crate::common::identity::RunId::fresh(),
+            logical_bytes: parent_bytes,
+            cumulative_bytes: parent_bytes,
+            retention: Arc::new(crate::storage::Retention::new(None)),
+            ingested_at: std::time::Instant::now(),
+            tail_bounds: OnceLock::new(),
+        });
+        let tail = RunPin::from_records(identity, 0, vec![raw]);
+        let view = Arc::new(ReadView {
+            reader: None,
+            schema: definition,
+            history_format: None,
+            base: None,
+            protection: None,
+            directories: None,
+            epoch: 0,
+            queryable: 1,
+            roots: Arc::new(crate::index::IndexSnapshot::default()),
+            tail,
+        });
+
+        let rows: Vec<super::super::sort::Row> = (0..4_u64)
+            .map(|i| super::super::sort::Row {
+                cluster: vec![i as u8],
+                primary: vec![i as u8],
+                revision: 1,
+                mutation: i,
+                payload_row: i,
+            })
+            .collect();
+        let permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .unwrap();
+        let mut build_dir =
+            super::super::super::build::Directory::reserved(dir.path().join("runs"), permit);
+        std::fs::create_dir(&build_dir.path).unwrap();
+        let mut iter = rows.into_iter();
+        let run =
+            super::super::sort::emit(&mut build_dir, &CheckpointConfig::default(), 4096, || {
+                Ok(iter.next())
+            })
+            .unwrap();
+
+        let mut materializer = Materializer {
+            reader: run.open_async(4096).await.unwrap(),
+            view,
+            pending: VecDeque::new(),
+        };
+        // Budget fits compact single-row batches (~4 KiB) easily, but is far smaller than
+        // the ~256 KiB parent batch. A zero-copy slice(start, 1) overcharges parent_bytes.
+        let max_bytes = 32_768_u64;
+        let mut total = 0usize;
+        while let Some((got_rows, batch)) = materializer.next(max_bytes, 64).await.unwrap() {
+            assert_eq!(got_rows.len(), batch.num_rows());
+            assert!((batch.get_array_memory_size() as u64) <= max_bytes);
+            total += batch.num_rows();
+        }
+        assert_eq!(total, 4);
+        build_dir.cleanup().unwrap();
+    }
 }

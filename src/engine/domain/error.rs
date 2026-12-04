@@ -22,6 +22,16 @@ pub enum EngineError {
     /// Atomic resource admission failed before ownership was published.
     #[error("resource reservation rejected: {0:?}")]
     ReservationRejected(Arc<ResourceRejection>),
+    /// Write admission timed out waiting for memory credits before WAL or ID assignment.
+    #[error(
+        "write admission timed out for {identity:?} after {waited:?} (needed {needed_bytes} B, available {available_bytes} B)"
+    )]
+    AdmissionTimeout {
+        identity: LogIdentity,
+        waited: std::time::Duration,
+        needed_bytes: u64,
+        available_bytes: u64,
+    },
     #[error("maintenance round deadline before {phase}")]
     MaintenanceDeadline { phase: &'static str },
     /// Source and authority-side-effect evidence retained by the publication owner.
@@ -87,9 +97,7 @@ pub enum EngineError {
     ResourceExhausted { resource: &'static str },
     /// Actual output has no admissible progress under this exact plan.
     #[error("compaction output has no admissible progress")]
-    CompactionNoBenefit {
-        plan: Arc<super::plan::PlanIdentity>,
-    },
+    CompactionNoBenefit,
     /// Shutdown prevents new admission. Accepted operations retain their outcome.
     #[error("engine is closed")]
     Closed,
@@ -167,10 +175,11 @@ impl EngineError {
             Self::PublicationUnknown { .. } | Self::GcRetirementUnknown { .. } => {
                 R::PublicationUnknown
             }
-            Self::CompactionNoBenefit { .. }
+            Self::CompactionNoBenefit
             | Self::CheckpointCapacity { .. }
             | Self::ResourceExhausted { .. }
             | Self::ReservationRejected(_)
+            | Self::AdmissionTimeout { .. }
             | Self::Object(O::ResourceExhausted) => R::Capacity,
             Self::Closed | Self::Dropped | Self::DropPending { .. } | Self::Object(O::Closed) => {
                 R::Lifecycle

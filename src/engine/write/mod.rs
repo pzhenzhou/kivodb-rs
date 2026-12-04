@@ -47,6 +47,8 @@ mod mutation;
 pub(crate) mod operation_id;
 #[path = "foreground/progress.rs"]
 mod progress;
+#[path = "foreground/registry.rs"]
+mod registry;
 #[path = "foreground/runs.rs"]
 mod runs;
 #[path = "foreground/service.rs"]
@@ -105,7 +107,7 @@ use runs::RunStore;
 pub use runs::{RawRecord, RunPin};
 pub(crate) use service::WriteService;
 pub use table::WriteTable;
-pub use table_core::WriteSample;
+pub use table_core::{WriteSample, WriteTotals};
 use table_core::{check_available, failed};
 #[cfg(test)]
 use tokio::sync::Notify;

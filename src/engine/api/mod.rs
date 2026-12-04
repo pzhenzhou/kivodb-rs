@@ -9,6 +9,7 @@ mod tracking;
 
 use std::future::Future;
 use std::num::NonZeroUsize;
+use std::time::Duration;
 
 use arrow_array::{ArrayRef, RecordBatch};
 
@@ -65,6 +66,25 @@ impl QueryRequest {
 pub struct Put {
     /// The writer takes its own copy of the input buffers at admission.
     pub records: RecordBatch,
+    /// Maximum time to wait for write memory credits before returning
+    /// `EngineError::AdmissionTimeout`. `None` uses `write.admission_timeout`.
+    pub timeout: Option<Duration>,
+}
+
+impl Put {
+    pub fn new(records: RecordBatch) -> Self {
+        Self {
+            records,
+            timeout: None,
+        }
+    }
+
+    pub fn with_timeout(records: RecordBatch, timeout: Duration) -> Self {
+        Self {
+            records,
+            timeout: Some(timeout),
+        }
+    }
 }
 
 /// A batch of complete primary keys. Missing rows are skipped.
@@ -72,6 +92,25 @@ pub struct Put {
 pub struct Delete {
     /// Supply the declared top-level columns containing the primary key.
     pub keys: RecordBatch,
+    /// Maximum time to wait for write memory credits before returning
+    /// `EngineError::AdmissionTimeout`. `None` uses `write.admission_timeout`.
+    pub timeout: Option<Duration>,
+}
+
+impl Delete {
+    pub fn new(keys: RecordBatch) -> Self {
+        Self {
+            keys,
+            timeout: None,
+        }
+    }
+
+    pub fn with_timeout(keys: RecordBatch, timeout: Duration) -> Self {
+        Self {
+            keys,
+            timeout: Some(timeout),
+        }
+    }
 }
 
 /// Full primary keys and the top-level columns to replace on existing rows.
@@ -80,6 +119,25 @@ pub struct Update {
     /// Key columns identify the row. Omitted top-level columns keep their value.
     /// For a nested key, the containing struct serves as the locator.
     pub records: RecordBatch,
+    /// Maximum time to wait for write memory credits before returning
+    /// `EngineError::AdmissionTimeout`. `None` uses `write.admission_timeout`.
+    pub timeout: Option<Duration>,
+}
+
+impl Update {
+    pub fn new(records: RecordBatch) -> Self {
+        Self {
+            records,
+            timeout: None,
+        }
+    }
+
+    pub fn with_timeout(records: RecordBatch, timeout: Duration) -> Self {
+        Self {
+            records,
+            timeout: Some(timeout),
+        }
+    }
 }
 
 /// Completion observer shared by all native writes.
@@ -108,38 +166,56 @@ impl CommitResult {
 
 /// Static write capability. Constructors and task ownership belong to composition.
 pub trait Writer: Send + Sync {
-    /// Accept synchronously and return the ID without a cancellation point.
+    /// Accept synchronously without waiting for write credits.
     ///
-    /// Failure rejects this call. Success means acceptance only, not durability.
-    /// The service retains accepted buffers and work until actual completion.
-    fn submit_put(&self, input: Put) -> Result<PutTicket, EngineError>;
+    /// Failure rejects this call immediately. Success means acceptance only,
+    /// not durability. The service retains accepted buffers and work until actual completion.
+    fn try_submit_put(&self, input: Put) -> Result<PutTicket, EngineError>;
+
+    /// Wait up to `input.timeout` (or `write.admission_timeout`) for write memory
+    /// credits, then accept atomically and return a completion ticket.
+    ///
+    /// Timing out returns `EngineError::AdmissionTimeout` with zero WAL writes
+    /// and no assigned operation identity.
+    fn submit_put(&self, input: Put)
+    -> impl Future<Output = Result<PutTicket, EngineError>> + Send;
 
     /// Submit when first polled, then await durable WAL and publication at I.
     ///
     /// An unpolled future has not accepted work. After acceptance, dropping it
     /// stops observation only and can lose the caller's local operation ID.
-    /// Use submit_put and retain its ticket for cancelable or retryable calls.
+    /// Use `submit_put` and retain its ticket for cancelable or retryable calls.
     fn put(&self, input: Put) -> impl Future<Output = Result<CommitResult, EngineError>> + Send {
-        async move { self.submit_put(input)?.wait().await }
+        async move { self.submit_put(input).await?.wait().await }
     }
 
-    /// Accept one keyed delete. Repeated and absent keys count only when deleted.
-    fn submit_delete(&self, input: Delete) -> Result<WriteTicket, EngineError>;
+    /// Accept one keyed delete synchronously without waiting for write credits.
+    fn try_submit_delete(&self, input: Delete) -> Result<WriteTicket, EngineError>;
+    /// Wait for write memory credits, then accept one keyed delete.
+    fn submit_delete(
+        &self,
+        input: Delete,
+    ) -> impl Future<Output = Result<WriteTicket, EngineError>> + Send;
     /// Wait for the original result of this keyed delete.
     fn delete(
         &self,
         input: Delete,
     ) -> impl Future<Output = Result<CommitResult, EngineError>> + Send {
-        async move { self.submit_delete(input)?.wait().await }
+        async move { self.submit_delete(input).await?.wait().await }
     }
-    /// Accept one atomic batch of replacements. Each matched input row counts.
-    fn submit_update(&self, input: Update) -> Result<WriteTicket, EngineError>;
+    /// Accept one partial update synchronously without waiting for write credits.
+    fn try_submit_update(&self, input: Update) -> Result<WriteTicket, EngineError>;
+    /// Wait for write memory credits, then accept one atomic batch of replacements.
+    fn submit_update(
+        &self,
+        input: Update,
+    ) -> impl Future<Output = Result<WriteTicket, EngineError>> + Send;
     /// Wait for the original result of this partial update.
     fn update(
         &self,
         input: Update,
     ) -> impl Future<Output = Result<CommitResult, EngineError>> + Send {
-        async move { self.submit_update(input)?.wait().await }
+        async move { self.submit_update(input).await?.wait().await }
     }
 
     /// Reserved SQL write interface. Reject as Unsupported before admission.

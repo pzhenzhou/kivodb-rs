@@ -24,6 +24,32 @@ pub(crate) fn tag(kind: &DataType) -> Option<u8> {
     })
 }
 
+/// Kinds that prove complete typed coverage of one path in one file.
+/// A superset of `tag`; only `tag` kinds carry SQL pruning bounds.
+pub(crate) fn physical_tag(kind: &DataType) -> Option<u8> {
+    tag(kind).or(match kind {
+        DataType::Int8 => Some(8),
+        DataType::Int16 => Some(9),
+        DataType::Decimal128(9, _) => Some(10),
+        DataType::Decimal128(18, _) => Some(11),
+        DataType::Decimal128(38, _) => Some(12),
+        _ => None,
+    })
+}
+
+/// Exact inverse of `pack()`'s residual predicate for physical types whose
+/// packed Arrow representation widens `Decimal32`/`Decimal64` to `Decimal128`.
+fn matches_packed_physical(value: &Variant<'_, '_>, physical: &DataType) -> bool {
+    let Some(scalar) = super::select::scalar(value) else {
+        return false;
+    };
+    match (scalar, physical) {
+        (DataType::Decimal32(9, s), DataType::Decimal128(9, ps)) => s == *ps,
+        (DataType::Decimal64(18, s), DataType::Decimal128(18, ps)) => s == *ps,
+        (scalar, physical) => &scalar == physical,
+    }
+}
+
 /// Length prefixes distinguish a literal dot from a path separator.
 pub(crate) fn key<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<Vec<u8>> {
     let mut key = Vec::new();
@@ -99,9 +125,11 @@ fn visit(
         }
         return Ok(());
     }
-    let Some(kind) = tag(typed.data_type()) else {
+    let physical_type = typed.data_type();
+    let Some(kind) = physical_tag(physical_type) else {
         return Ok(());
     };
+    let record_bounds = tag(physical_type).is_some();
     let Some(key) = key(names.iter().map(String::as_str)) else {
         return Ok(());
     };
@@ -125,6 +153,13 @@ fn visit(
         };
         if matches!(value, Variant::Null) {
             nulls += 1;
+            continue;
+        }
+        if !record_bounds {
+            if !matches_packed_physical(&value, physical_type) {
+                complete = false;
+                break;
+            }
             continue;
         }
         let Some(value) = ordered(&value, kind) else {

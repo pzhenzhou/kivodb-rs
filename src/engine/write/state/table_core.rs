@@ -1,4 +1,5 @@
 //! Shared core table/service state and request ownership.
+use std::collections::BTreeSet;
 use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -67,6 +68,172 @@ pub struct WriteSample {
     pub encoded_bytes: u64,
 }
 
+/// Cumulative write-path stage counters for one table (microseconds for timings).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WriteTotals {
+    pub put_groups: u64,
+    pub put_requests: u64,
+    pub mutation_requests: u64,
+    pub put_prepare_queue_us: u64,
+    pub put_prepare_cpu_us: u64,
+    pub put_commit_queue_us: u64,
+    pub commit_decide_us: u64,
+    pub wal_append_us: u64,
+    pub wal_sync_us: u64,
+    pub wal_sync_calls: u64,
+    pub mutation_queue_us: u64,
+    pub mutation_prepare_us: u64,
+    pub mutation_lookup_us: u64,
+    pub mutation_merge_us: u64,
+    pub mutation_relookups: u64,
+    pub mutation_base_files: u64,
+    pub mutation_base_rows: u64,
+}
+
+#[derive(Default)]
+pub(in crate::write) struct WriteTotalsCounters {
+    put_groups: AtomicU64,
+    put_requests: AtomicU64,
+    mutation_requests: AtomicU64,
+    put_prepare_queue_us: AtomicU64,
+    put_prepare_cpu_us: AtomicU64,
+    put_commit_queue_us: AtomicU64,
+    commit_decide_us: AtomicU64,
+    wal_append_us: AtomicU64,
+    wal_sync_us: AtomicU64,
+    wal_sync_calls: AtomicU64,
+    mutation_queue_us: AtomicU64,
+    mutation_prepare_us: AtomicU64,
+    mutation_lookup_us: AtomicU64,
+    mutation_merge_us: AtomicU64,
+    mutation_relookups: AtomicU64,
+    mutation_base_files: AtomicU64,
+    mutation_base_rows: AtomicU64,
+}
+
+fn duration_us(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+}
+
+impl WriteTotalsCounters {
+    pub(in crate::write) fn record_commit(
+        &self,
+        isolated_mutation: bool,
+        sample: &WriteSample,
+        wal_append: Duration,
+    ) {
+        if !isolated_mutation {
+            self.put_groups.fetch_add(1, Ordering::Relaxed);
+            self.put_requests
+                .fetch_add(sample.requests as u64, Ordering::Relaxed);
+            self.put_prepare_queue_us
+                .fetch_add(duration_us(sample.preparation_queue), Ordering::Relaxed);
+            self.put_prepare_cpu_us.fetch_add(
+                duration_us(sample.validation_digest.saturating_add(sample.ipc)),
+                Ordering::Relaxed,
+            );
+            self.put_commit_queue_us
+                .fetch_add(duration_us(sample.group_wait), Ordering::Relaxed);
+        }
+        self.commit_decide_us.fetch_add(
+            duration_us(sample.finalize_queue.saturating_add(sample.finalization)),
+            Ordering::Relaxed,
+        );
+        self.wal_append_us
+            .fetch_add(duration_us(wal_append), Ordering::Relaxed);
+        self.wal_sync_us
+            .fetch_add(duration_us(sample.wal.sync), Ordering::Relaxed);
+        self.wal_sync_calls
+            .fetch_add(sample.wal.sync_calls, Ordering::Relaxed);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::write) fn record_mutation(
+        &self,
+        queue: Duration,
+        commit_loop: Duration,
+        lookup: Duration,
+        merge: Duration,
+        relookups: u64,
+        base_files: u64,
+        base_rows: u64,
+    ) {
+        self.mutation_requests.fetch_add(1, Ordering::Relaxed);
+        self.mutation_queue_us
+            .fetch_add(duration_us(queue), Ordering::Relaxed);
+        self.mutation_prepare_us
+            .fetch_add(duration_us(commit_loop), Ordering::Relaxed);
+        self.mutation_lookup_us
+            .fetch_add(duration_us(lookup), Ordering::Relaxed);
+        self.mutation_merge_us
+            .fetch_add(duration_us(merge), Ordering::Relaxed);
+        self.mutation_relookups
+            .fetch_add(relookups, Ordering::Relaxed);
+        self.mutation_base_files
+            .fetch_add(base_files, Ordering::Relaxed);
+        self.mutation_base_rows
+            .fetch_add(base_rows, Ordering::Relaxed);
+    }
+
+    pub(in crate::write) fn snapshot(&self) -> WriteTotals {
+        WriteTotals {
+            put_groups: self.put_groups.load(Ordering::Relaxed),
+            put_requests: self.put_requests.load(Ordering::Relaxed),
+            mutation_requests: self.mutation_requests.load(Ordering::Relaxed),
+            put_prepare_queue_us: self.put_prepare_queue_us.load(Ordering::Relaxed),
+            put_prepare_cpu_us: self.put_prepare_cpu_us.load(Ordering::Relaxed),
+            put_commit_queue_us: self.put_commit_queue_us.load(Ordering::Relaxed),
+            commit_decide_us: self.commit_decide_us.load(Ordering::Relaxed),
+            wal_append_us: self.wal_append_us.load(Ordering::Relaxed),
+            wal_sync_us: self.wal_sync_us.load(Ordering::Relaxed),
+            wal_sync_calls: self.wal_sync_calls.load(Ordering::Relaxed),
+            mutation_queue_us: self.mutation_queue_us.load(Ordering::Relaxed),
+            mutation_prepare_us: self.mutation_prepare_us.load(Ordering::Relaxed),
+            mutation_lookup_us: self.mutation_lookup_us.load(Ordering::Relaxed),
+            mutation_merge_us: self.mutation_merge_us.load(Ordering::Relaxed),
+            mutation_relookups: self.mutation_relookups.load(Ordering::Relaxed),
+            mutation_base_files: self.mutation_base_files.load(Ordering::Relaxed),
+            mutation_base_rows: self.mutation_base_rows.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(in crate::write) struct CheckpointTimings {
+    pub(in crate::write) sort_winners_us: AtomicU64,
+    pub(in crate::write) data_encode_us: AtomicU64,
+    pub(in crate::write) upload_files_us: AtomicU64,
+    pub(in crate::write) freeze_us: AtomicU64,
+    pub(in crate::write) overlay_rebase_us: AtomicU64,
+    pub(in crate::write) exact_prepare_us: AtomicU64,
+    pub(in crate::write) exact_shard_upload_us: AtomicU64,
+    pub(in crate::write) exact_install_us: AtomicU64,
+    pub(in crate::write) exact_shards_rewritten: AtomicU64,
+    pub(in crate::write) exact_shard_max_upload_us: AtomicU64,
+    pub(in crate::write) exact_shard_max_bytes: AtomicU64,
+    pub(in crate::write) exact_shard_total_bytes: AtomicU64,
+}
+
+impl CheckpointTimings {
+    pub(in crate::write) fn apply(&self, sample: &mut super::checkpoint_state::CheckpointSample) {
+        sample.sort_winners = Duration::from_micros(self.sort_winners_us.load(Ordering::Relaxed));
+        sample.data_encode = Duration::from_micros(self.data_encode_us.load(Ordering::Relaxed));
+        sample.upload_files = Duration::from_micros(self.upload_files_us.load(Ordering::Relaxed));
+        sample.freeze = Duration::from_micros(self.freeze_us.load(Ordering::Relaxed));
+        sample.overlay_rebase =
+            Duration::from_micros(self.overlay_rebase_us.load(Ordering::Relaxed));
+        sample.exact_prepare = Duration::from_micros(self.exact_prepare_us.load(Ordering::Relaxed));
+        sample.exact_shard_upload =
+            Duration::from_micros(self.exact_shard_upload_us.load(Ordering::Relaxed));
+        sample.exact_install = Duration::from_micros(self.exact_install_us.load(Ordering::Relaxed));
+        sample.exact_shards_rewritten = self.exact_shards_rewritten.load(Ordering::Relaxed);
+        sample.exact_shard_max_upload =
+            Duration::from_micros(self.exact_shard_max_upload_us.load(Ordering::Relaxed));
+        sample.exact_shard_max_bytes = self.exact_shard_max_bytes.load(Ordering::Relaxed);
+        sample.exact_shard_total_bytes = self.exact_shard_total_bytes.load(Ordering::Relaxed);
+    }
+}
+
 #[cfg(not(test))]
 pub(in crate::write) type WriteClock = clock::MonotonicClock;
 #[cfg(test)]
@@ -82,6 +249,10 @@ pub(crate) struct ServiceCore {
     pub(in crate::write) exact_maintenance: ExactCoordinator<Table>,
     pub(crate) exact_resources: Arc<crate::directory::bbtree::ExactResources>,
     pub(crate) exact_work: Arc<Semaphore>,
+    /// Bounds index-side exact and uncovered PK lookups. Lookups read pinned,
+    /// immutable directories and data files, so they do not wait for
+    /// `exact_work`, which serializes directory construction and installation.
+    pub(in crate::write) exact_lookups: Arc<Semaphore>,
     pub(in crate::write) operation_ids: Arc<dyn operation_id::OperationIds>,
     pub(in crate::write) config: KivoConfig,
     pub(in crate::write) admission: PutAdmission<WriteClock>,
@@ -142,19 +313,34 @@ pub(in crate::write) fn stop_table_queries(
 
 pub(in crate::write) async fn lookup_mutation_rows(
     service: &ServiceCore,
-    snapshot: QuerySnapshot,
+    table: LogIdentity,
+    capture: impl FnMut() -> Result<QuerySnapshot, EngineError> + Send + 'static,
     keys: Vec<crate::index::EncodedKey>,
     fetch_rows: bool,
 ) -> Result<crate::query::MutationRows, EngineError> {
     service
         .queries
-        .mutation_rows(snapshot, keys, fetch_rows)
+        .mutation_rows(table, capture, keys, fetch_rows)
         .await
 }
 
 pub(in crate::write) enum Work {
     Put(Box<Prepared>),
-    Mutation(Arc<Accepted>, MutationKind, RecordBatch, input::Columns),
+    Mutation(Box<PrefetchedMutation>),
+}
+
+/// Partial mutation rows read at `observed` = I0 outside the commit owner.
+pub(in crate::write) struct PrefetchedMutation {
+    pub(in crate::write) accepted: Arc<Accepted>,
+    pub(in crate::write) kind: MutationKind,
+    pub(in crate::write) patch: RecordBatch,
+    pub(in crate::write) keys: Vec<crate::index::EncodedKey>,
+    pub(in crate::write) distinct: BTreeSet<crate::index::EncodedKey>,
+    pub(in crate::write) digest: [u8; 32],
+    pub(in crate::write) found: crate::query::MutationRows,
+    pub(in crate::write) observed: u64,
+    pub(in crate::write) lookup_elapsed: Duration,
+    pub(in crate::write) ready: Instant,
 }
 
 pub(in crate::write) struct Prepared {
@@ -209,6 +395,10 @@ pub(crate) struct Table {
     pub(in crate::write) index_idle: watch::Sender<bool>,
     pub(in crate::write) index_changed: watch::Sender<u64>,
     pub(in crate::write) index_notifications: AtomicU64,
+    pub(in crate::write) index_base_lookup_us: AtomicU64,
+    pub(in crate::write) exact_work_wait_us: Arc<AtomicU64>,
+    pub(in crate::write) write_totals: WriteTotalsCounters,
+    pub(in crate::write) checkpoint_timings: CheckpointTimings,
     #[cfg(test)]
     pub(in crate::write) checkpoint_hooks: checkpoint_tests::Hooks,
     #[cfg(test)]

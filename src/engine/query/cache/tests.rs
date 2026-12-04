@@ -83,6 +83,14 @@ pub(crate) async fn corrupt_disk_object(
     memory: &Memory,
 ) {
     let key = CacheKey::Object { object }.stored();
+    service
+        .cache
+        .store
+        .remove(&CacheKey::SelectionPages { object }.stored());
+    service
+        .cache
+        .store
+        .remove(&CacheKey::Visible { object }.stored());
     let value = memory.objects.lock().unwrap()[&ObjectKey::new(object.key()).unwrap()]
         .bytes
         .as_slice()
@@ -94,10 +102,26 @@ pub(crate) fn inject_backend_error(service: &QueryService, object: &ObjectRef) {
     service
         .cache
         .store
+        .remove(&CacheKey::SelectionPages { object }.stored());
+    service
+        .cache
+        .store
+        .remove(&CacheKey::Visible { object }.stored());
+    service
+        .cache
+        .store
         .inject_error(CacheKey::Object { object }.stored());
 }
 
 pub(crate) fn remove_object(service: &QueryService, object: &ObjectRef) {
+    service
+        .cache
+        .store
+        .remove(&CacheKey::SelectionPages { object }.stored());
+    service
+        .cache
+        .store
+        .remove(&CacheKey::Visible { object }.stored());
     service
         .cache
         .store
@@ -545,8 +569,11 @@ pub(crate) async fn shared_footer(service: &QueryService, memory: Arc<Memory>, f
                 .open_read(FileReader::new(object.clone(), reads))
                 .await
                 .map_err(error::from_vortex)?;
-            segment_checksum::checksums(&opened).map_err(error::from_vortex)?;
-            Ok(opened.footer().clone())
+            let checksums = segment_checksum::checksums(&opened).map_err(error::from_vortex)?;
+            Ok(super::CachedFooter {
+                footer: opened.footer().clone(),
+                checksums,
+            })
         }
     };
     let owner = reads.registration.clone();
@@ -571,7 +598,11 @@ pub(crate) async fn shared_footer(service: &QueryService, memory: Arc<Memory>, f
     hold.release.add_permits(1);
     let first = first.await.unwrap();
     let second = second.await.unwrap();
-    assert!(Arc::ptr_eq(first.segment_map(), second.segment_map()));
+    assert!(Arc::ptr_eq(
+        first.footer.segment_map(),
+        second.footer.segment_map()
+    ));
+    assert!(Arc::ptr_eq(&first.checksums, &second.checksums));
     assert_eq!(memory.ranges.lock().unwrap().requests.len(), before);
 }
 
@@ -705,4 +736,79 @@ pub(crate) async fn checked_segment_admissions(
     }
     service.cache.store.stop_observing();
     batches
+}
+
+#[tokio::test]
+async fn warm_uploaded_respects_expired_deadline() {
+    use std::time::Duration;
+
+    use super::CacheWarmer;
+    use crate::object_store::ObjectBytes;
+    use crate::storage::analytics::ObjectKind;
+    use crate::storage::analytics::file_write::ObjectCacheWarm;
+
+    let SegmentFixture {
+        cache,
+        object,
+        model,
+        ..
+    } = segment_fixture().await;
+    let receiver = cache.store.observe_admissions();
+    let warmer = CacheWarmer(cache.clone());
+    let expired = tokio::time::Instant::now()
+        .checked_sub(Duration::from_millis(1))
+        .unwrap_or_else(tokio::time::Instant::now);
+    let len = model.len();
+    warmer
+        .warm(
+            object.clone(),
+            ObjectKind::Bloom,
+            ObjectBytes::new(model.clone(), len).unwrap(),
+            Some(expired),
+        )
+        .await;
+    assert_eq!(receiver.try_iter().count(), 0);
+
+    warmer
+        .warm(
+            object,
+            ObjectKind::Bloom,
+            ObjectBytes::new(model, len).unwrap(),
+            Some(tokio::time::Instant::now() + Duration::from_secs(5)),
+        )
+        .await;
+    assert_eq!(receiver.try_iter().count(), 1);
+    cache.store.stop_observing();
+    cache.close().await;
+}
+
+#[tokio::test]
+async fn memory_cache_segment_hit_skips_redundant_crc_while_origin_and_disk_verify() {
+    use crate::storage::segment_checksum;
+
+    let SegmentFixture {
+        cache,
+        memory,
+        object,
+        model,
+    } = segment_fixture().await;
+    let reader = segment_reader(&cache, &memory, &object, &model, None);
+    let before_origin = segment_checksum::crc_bytes();
+    let first = reader.request(0.into()).await.unwrap();
+    let after_origin = segment_checksum::crc_bytes();
+    assert_eq!(first.as_host_opt().unwrap().as_slice(), model.as_slice());
+    assert!(
+        after_origin >= before_origin + model.len() as u64,
+        "origin read must verify segment CRC32C"
+    );
+
+    let before_hit = segment_checksum::crc_bytes();
+    let second = reader.request(0.into()).await.unwrap();
+    let after_hit = segment_checksum::crc_bytes();
+    assert_eq!(second.as_host_opt().unwrap().as_slice(), model.as_slice());
+    assert_eq!(
+        after_hit, before_hit,
+        "tier-0 memory cache hit must not recompute CRC32C"
+    );
+    cache.close().await;
 }

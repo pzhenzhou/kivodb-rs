@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::table_core::Table;
+use crate::common::metrics::ElapsedMicros;
 use crate::domain::error::EngineError;
 use crate::resources::Retained;
 pub use crate::visibility::ReadView;
@@ -63,7 +64,6 @@ pub(super) async fn turn(table: &Arc<Table>) {
     let deadline = submitted + table.service.config.checkpoint.retry_round_timeout;
     let work_lease = workspace.clone();
     let result = tokio::spawn(async move {
-        let _workspace = work_lease;
         #[cfg(test)]
         owner.service.executors.probe.record("index");
         let dispatch = submitted.elapsed();
@@ -78,20 +78,28 @@ pub(super) async fn turn(table: &Arc<Table>) {
         if let Some(error) = owner.index_hooks.error.lock().unwrap().take() {
             return Err(error);
         }
-        let result = crate::index::snapshot::build(
-            &old.roots,
-            &old.schema,
-            &pin,
-            &owner.service.config.write,
-            || owner.index_stopped.load(Ordering::Acquire) || Instant::now() >= deadline,
-        );
-        let result = match result {
-            Err(EngineError::Closed) if !owner.index_stopped.load(Ordering::Acquire) => {
-                Err(EngineError::MaintenanceDeadline { phase: "Q build" })
+        let result = tokio::task::spawn_blocking(move || {
+            let _workspace = work_lease;
+            let result = crate::index::snapshot::build(
+                &old.roots,
+                &old.schema,
+                &pin,
+                &owner.service.config.write,
+                || owner.index_stopped.load(Ordering::Acquire) || Instant::now() >= deadline,
+            );
+            match result {
+                Err(EngineError::Closed) if !owner.index_stopped.load(Ordering::Acquire) => {
+                    Err(EngineError::MaintenanceDeadline { phase: "Q build" })
+                }
+                result => result,
             }
-            result => result,
-        };
-        result.map(|built| (built, dispatch))
+        })
+        .await
+        .map_err(|e| EngineError::ComponentFailed {
+            component: "index",
+            reason: e.to_string(),
+        })??;
+        Ok((result, dispatch))
     })
     .await;
     let (mut built, dispatch) = match result {
@@ -113,16 +121,19 @@ pub(super) async fn turn(table: &Arc<Table>) {
         }
     };
     if let Some(directories) = &previous.directories {
-        match resolve_base(
-            table,
-            &previous,
-            directories.clone(),
-            built,
-            workspace,
-            deadline,
-        )
-        .await
-        {
+        let resolved = {
+            let _timer = ElapsedMicros::start(&table.index_base_lookup_us);
+            resolve_base(
+                table,
+                &previous,
+                directories.clone(),
+                built,
+                workspace,
+                deadline,
+            )
+            .await
+        };
+        match resolved {
             Ok(resolved) => built = resolved,
             Err(EngineError::Closed) if table.index_stopped.load(Ordering::Acquire) => return,
             Err(error) => {
@@ -189,30 +200,50 @@ pub(super) async fn resolve_base(
     let prior = previous.roots.clone();
     let layout = snapshot.format.layout().clone();
     let lease = workspace.clone();
-    let requests = {
+    let new_keys = built.new_keys.take();
+    let roots_for_rebase = new_keys.is_none().then(|| built.roots.clone());
+    let requests = tokio::task::spawn_blocking(move || {
         let _lease = lease;
         let codec = crate::index::KeyCodec::new(schema.limits());
-        let mut requests = Vec::new();
+        let mut requests = Vec::with_capacity(new_keys.as_ref().map_or(0, Vec::len));
         let mut bytes = 0u64;
-        for (key, _) in built.roots.primary().iter() {
-            if !prior.primary().contains_key(key) {
-                bytes = bytes
-                    .checked_add(key.as_bytes().len() as u64 + 64)
-                    .filter(|n| *n <= limit)
-                    .ok_or(EngineError::ResourceExhausted {
-                        resource: "Q lookup requests",
-                    })?;
-                let physical = codec.physical_primary(&schema, &layout, key).map_err(|e| {
-                    EngineError::Corruption {
-                        reason: e.to_string(),
-                    }
+        let mut push_key = |key: &crate::index::EncodedKey| -> Result<(), EngineError> {
+            bytes = bytes
+                .checked_add(key.as_bytes().len() as u64 + 64)
+                .filter(|n| *n <= limit)
+                .ok_or(EngineError::ResourceExhausted {
+                    resource: "Q lookup requests",
                 })?;
-                requests.push(physical);
+            let physical = codec.physical_primary(&schema, &layout, key).map_err(|e| {
+                EngineError::Corruption {
+                    reason: e.to_string(),
+                }
+            })?;
+            requests.push(physical);
+            Ok(())
+        };
+        if let Some(keys) = &new_keys {
+            for key in keys {
+                push_key(key)?;
+            }
+        } else if let Some(roots) = &roots_for_rebase {
+            for (key, _) in roots.primary().iter() {
+                if !prior.primary().contains_key(key) {
+                    push_key(key)?;
+                }
             }
         }
         requests.sort();
-        requests
-    };
+        Ok::<_, EngineError>(requests)
+    })
+    .await
+    .map_err(|e| EngineError::ComponentFailed {
+        component: "Q lookup requests",
+        reason: e.to_string(),
+    })??;
+    if requests.is_empty() {
+        return Ok(built);
+    }
     for keys in requests.chunks(table.service.config.analytics_tree.keys_per_chunk) {
         if table.index_stopped.load(Ordering::Acquire) {
             return Err(EngineError::Closed);
@@ -332,6 +363,25 @@ fn publish(
         sample.last_microbatch = built.revisions;
         sample.soft_overruns += u64::from(built.overrun);
         p.index.queryable_raw_bytes = p.runs.prefix_bytes(view.queryable());
+        p.index.anchor_raw_bytes = p.index.anchor_raw_bytes.saturating_add(built.bytes);
+        p.index.anchor_rows = p.index.anchor_rows.saturating_add(built.rows);
+        let cp_cfg = &table.service.config.checkpoint;
+        if (p.index.anchor_raw_bytes >= cp_cfg.batch_bytes
+            || p.index.anchor_rows >= cp_cfg.batch_rows)
+            && p.index.anchors.len() < cp_cfg.max_anchors
+            && p.index
+                .anchors
+                .back()
+                .is_none_or(|last| last.queryable < view.queryable())
+        {
+            p.index.anchors.push_back(super::lanes::CheckpointAnchor {
+                queryable: view.queryable(),
+                overlay_checkpoint: view.checkpoint(),
+                roots: view.roots.clone(),
+            });
+            p.index.anchor_raw_bytes = 0;
+            p.index.anchor_rows = 0;
+        }
         let old = std::mem::replace(&mut p.index.view, view);
         p.index.sample.publication += publish_start.elapsed();
         old

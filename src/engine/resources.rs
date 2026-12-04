@@ -1,6 +1,9 @@
 //! One reservation ledger for service and history resource dimensions.
 //! A lease releases capacity only when its last actual owner releases it.
+pub(crate) mod arrow_memory;
 pub(crate) mod encoding;
+pub(crate) mod upload;
+pub(crate) mod write_credit;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -76,16 +79,31 @@ impl Claim {
         }
     }
 }
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub(crate) struct Ledger {
     state: Mutex<State>,
     encoding_wait_limit: usize,
+    upload_metadata_bytes: u64,
+    upload_wait_limit: usize,
+}
+
+impl Default for Ledger {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+            encoding_wait_limit: 0,
+            upload_metadata_bytes: (crate::common::config::COMPACTION_UPLOADS as u64) << 20,
+            upload_wait_limit: 16,
+        }
+    }
 }
 
 #[derive(Default, Debug)]
 struct State {
     charges: HashMap<Key, u64>,
     encoding: encoding::Queue,
+    upload: upload::Queue,
+    write_credit: write_credit::WriteCreditState,
 }
 /// A counter transaction. Callers can inspect usage and reserve atomically,
 /// but cannot insert, remove, or change counters directly.
@@ -103,6 +121,18 @@ impl Transaction<'_> {
 
     pub fn get(&self, key: &Key) -> Option<&u64> {
         self.state.charges.get(key)
+    }
+
+    pub(super) fn claims_fit(&self, claims: &[Claim]) -> bool {
+        claims
+            .iter()
+            .all(|claim| claim.amount <= self.available(claim))
+    }
+
+    pub(super) fn apply_claims(&mut self, claims: &[Claim]) {
+        for claim in claims {
+            *self.state.charges.entry(claim.key.clone()).or_default() += claim.amount;
+        }
     }
 
     fn expire_encoding(&mut self, now: tokio::time::Instant) {
@@ -133,13 +163,97 @@ impl Transaction<'_> {
     fn encoding_len(&self) -> usize {
         self.state.encoding.len()
     }
+
+    fn expire_upload(&mut self, now: tokio::time::Instant) {
+        self.state.upload.expire(now);
+    }
+
+    fn upload_empty(&self) -> bool {
+        self.state.upload.is_empty()
+    }
+
+    fn enqueue_upload(
+        &mut self,
+        waiter: Arc<upload::Waiter>,
+        limit: usize,
+    ) -> Result<(), EngineError> {
+        self.state.upload.enqueue(waiter, limit)
+    }
+
+    fn is_upload_front(&self, waiter: &Arc<upload::Waiter>) -> bool {
+        self.state.upload.is_front(waiter)
+    }
+
+    fn remove_upload(&mut self, waiter: &Arc<upload::Waiter>) {
+        self.state.upload.remove(waiter);
+    }
+
+    #[cfg(test)]
+    fn upload_len(&self) -> usize {
+        self.state.upload.len()
+    }
 }
 impl Ledger {
+    #[cfg(test)]
     pub(crate) fn with_encoding_wait_limit(limit: usize) -> Self {
         Self {
             encoding_wait_limit: limit,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn with_upload_limits(
+        mut self,
+        upload_metadata_bytes: u64,
+        upload_wait_limit: usize,
+    ) -> Self {
+        self.upload_metadata_bytes = upload_metadata_bytes;
+        self.upload_wait_limit = upload_wait_limit;
+        self
+    }
+
+    pub(crate) fn upload_metadata_bytes(&self) -> u64 {
+        self.upload_metadata_bytes
+    }
+
+    pub(crate) fn upload_wait_limit(&self) -> usize {
+        self.upload_wait_limit
+    }
+
+    pub(crate) fn with_write_credit(
+        encoding_wait_limit: usize,
+        credit: write_credit::WriteCreditConfig,
+    ) -> Self {
+        Self {
+            state: Mutex::new(State {
+                charges: HashMap::new(),
+                encoding: encoding::Queue::default(),
+                upload: upload::Queue::default(),
+                write_credit: write_credit::WriteCreditState::new(credit),
+            }),
+            encoding_wait_limit,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn register_write_table(&self, identity: LogIdentity) {
+        self.lock().state.write_credit.register_table(identity);
+    }
+
+    pub(crate) fn unregister_write_table(&self, identity: &LogIdentity, reason: EngineError) {
+        let mut tx = self.lock();
+        let state = &mut *tx.state;
+        state
+            .write_credit
+            .unregister_table(identity, reason, &mut state.charges);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_credit_snapshot(
+        &self,
+        identity: &LogIdentity,
+    ) -> write_credit::CreditSnapshot {
+        self.lock().state.write_credit.snapshot_for_test(identity)
     }
 
     /// Acquire before a history gate. The guard only checks or moves counters.
@@ -182,6 +296,25 @@ impl Ledger {
                 )));
             }
         }
+        if let Some((history, credit_bytes)) = write_credit::credit_bytes_for_claims(&claims)
+            && credit_bytes > 0
+            && let Err((available, limit)) =
+                transaction
+                    .state
+                    .write_credit
+                    .try_charge(&history, credit_bytes, true)
+        {
+            return Err(EngineError::ReservationRejected(Arc::new(
+                ResourceRejection {
+                    dimension: "write credit",
+                    history: Some(history),
+                    required: credit_bytes,
+                    available,
+                    limit,
+                    phase,
+                },
+            )));
+        }
         for claim in &claims {
             *transaction
                 .state
@@ -189,10 +322,7 @@ impl Ledger {
                 .entry(claim.key.clone())
                 .or_default() += claim.amount;
         }
-        Ok(Lease {
-            ledger: self.clone(),
-            claims: Mutex::new(claims),
-        })
+        Ok(Lease::from_reserved(self.clone(), claims))
     }
 
     #[cfg(test)]
@@ -242,6 +372,13 @@ impl Pool {
     }
 }
 impl Lease {
+    pub(super) fn from_reserved(ledger: Arc<Ledger>, claims: Vec<Claim>) -> Self {
+        Self {
+            ledger,
+            claims: Mutex::new(claims),
+        }
+    }
+
     /// Return a split lease to its original owner without releasing ledger capacity.
     pub(crate) fn merge(&mut self, other: Self) {
         assert!(Arc::ptr_eq(&self.ledger, &other.ledger));
@@ -312,17 +449,35 @@ impl Lease {
     pub fn shrink(&self, dimension: &'static str, max_amount: u64) {
         let mut mine = self.claims.lock().unwrap_or_else(|e| e.into_inner());
         let mut transaction = self.ledger.lock();
-        let state = &mut transaction.state.charges;
+        let state = &mut *transaction.state;
+        let mut released_table: Option<LogIdentity> = None;
+        let mut any_write_released = false;
         for claim in mine.iter_mut().filter(|c| c.key.dimension == dimension) {
             if max_amount < claim.amount {
                 let delta = claim.amount - max_amount;
-                let used = state.get_mut(&claim.key).expect("live reservation");
+                let used = state.charges.get_mut(&claim.key).expect("live reservation");
                 *used -= delta;
                 if *used == 0 {
-                    state.remove(&claim.key);
+                    state.charges.remove(&claim.key);
+                }
+                if write_credit::is_write_credit_key(&claim.key)
+                    && let Some(history) = &claim.key.history
+                {
+                    state.write_credit.release_bytes(history, delta);
+                    released_table = Some(history.clone());
+                    any_write_released = true;
+                } else if is_write_dimension(claim.key.dimension) {
+                    any_write_released = true;
                 }
                 claim.amount = max_amount;
             }
+        }
+        if any_write_released {
+            state.write_credit.wake_waiters(
+                &mut state.charges,
+                released_table.as_ref(),
+                tokio::time::Instant::now(),
+            );
         }
     }
 
@@ -334,9 +489,10 @@ impl Lease {
     ) -> Result<(), EngineError> {
         let mut mine = self.claims.lock().unwrap_or_else(|e| e.into_inner());
         let mut transaction = self.ledger.lock();
-        let state = &mut transaction.state.charges;
+        let state = &mut *transaction.state;
+        let mut credit_growth: Option<(LogIdentity, u64)> = None;
         for claim in mine.iter().filter(|c| c.key.dimension == dimension) {
-            let used = state.get(&claim.key).copied().unwrap_or(0);
+            let used = state.charges.get(&claim.key).copied().unwrap_or(0);
             let available = claim.limit.saturating_sub(used - claim.amount);
             if amount > available {
                 return Err(EngineError::ReservationRejected(Arc::new(
@@ -350,11 +506,66 @@ impl Lease {
                     },
                 )));
             }
+            if amount > claim.amount
+                && write_credit::is_write_credit_key(&claim.key)
+                && let Some(history) = &claim.key.history
+            {
+                let delta = amount - claim.amount;
+                credit_growth = Some((
+                    history.clone(),
+                    credit_growth.map_or(delta, |(_, prev)| prev.saturating_add(delta)),
+                ));
+            }
         }
+        if let Some((history, delta)) = credit_growth
+            && let Err((available, limit)) = state.write_credit.try_charge(&history, delta, true)
+        {
+            return Err(EngineError::ReservationRejected(Arc::new(
+                ResourceRejection {
+                    dimension: "write credit",
+                    history: Some(history),
+                    required: delta,
+                    available,
+                    limit,
+                    phase,
+                },
+            )));
+        }
+        let mut released_table: Option<LogIdentity> = None;
+        let mut any_write_released = false;
+        let mut any_upload_released = false;
         for claim in mine.iter_mut().filter(|c| c.key.dimension == dimension) {
-            let used = state.entry(claim.key.clone()).or_default();
-            *used = *used - claim.amount + amount;
+            let old = claim.amount;
+            let used = state.charges.entry(claim.key.clone()).or_default();
+            *used = *used - old + amount;
+            if *used == 0 {
+                state.charges.remove(&claim.key);
+            }
+            if amount < old {
+                let delta = old - amount;
+                if write_credit::is_write_credit_key(&claim.key)
+                    && let Some(history) = &claim.key.history
+                {
+                    state.write_credit.release_bytes(history, delta);
+                    released_table = Some(history.clone());
+                    any_write_released = true;
+                } else if is_write_dimension(claim.key.dimension) {
+                    any_write_released = true;
+                } else if matches!(claim.key.dimension, upload::BYTES | upload::METADATA) {
+                    any_upload_released = true;
+                }
+            }
             claim.amount = amount;
+        }
+        if any_upload_released {
+            state.upload.wake_front();
+        }
+        if any_write_released {
+            state.write_credit.wake_waiters(
+                &mut state.charges,
+                released_table.as_ref(),
+                tokio::time::Instant::now(),
+            );
         }
         Ok(())
     }
@@ -363,24 +574,57 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let mine = self.claims.get_mut().unwrap_or_else(|e| e.into_inner());
         let mut transaction = self.ledger.lock();
-        let state = &mut transaction.state.charges;
+        let state = &mut *transaction.state;
+        let mut released_table: Option<LogIdentity> = None;
+        let mut any_write_released = false;
         for claim in mine.iter() {
             if claim.amount == 0 {
                 continue;
             }
-            let used = state.get_mut(&claim.key).expect("live reservation");
+            let used = state.charges.get_mut(&claim.key).expect("live reservation");
             *used -= claim.amount;
             if *used == 0 {
-                state.remove(&claim.key);
+                state.charges.remove(&claim.key);
+            }
+            if write_credit::is_write_credit_key(&claim.key)
+                && let Some(history) = &claim.key.history
+            {
+                state.write_credit.release_bytes(history, claim.amount);
+                released_table = Some(history.clone());
+                any_write_released = true;
+            } else if is_write_dimension(claim.key.dimension) {
+                any_write_released = true;
             }
         }
         if mine
             .iter()
             .any(|claim| claim.key.dimension == encoding::JOBS && claim.amount > 0)
         {
-            transaction.state.encoding.wake_front();
+            state.encoding.wake_front();
+        }
+        if mine.iter().any(|claim| {
+            matches!(claim.key.dimension, upload::BYTES | upload::METADATA) && claim.amount > 0
+        }) {
+            state.upload.wake_front();
+        }
+        if any_write_released {
+            state.write_credit.wake_waiters(
+                &mut state.charges,
+                released_table.as_ref(),
+                tokio::time::Instant::now(),
+            );
         }
     }
+}
+
+fn is_write_dimension(dimension: &str) -> bool {
+    matches!(
+        dimension,
+        "accepted requests"
+            | "accepted bytes"
+            | write_credit::RAW_RETAINED
+            | write_credit::Q_RETAINED
+    )
 }
 
 /// A service completion reservation divided among actual workers. Its lease is

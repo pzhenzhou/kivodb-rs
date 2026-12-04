@@ -24,14 +24,11 @@ fn transaction(fixture: &Fixture, current: Recovered) -> Transaction<Store> {
         scan_bytes: 8 << 20,
         ..GcConfig::default()
     };
-    let lease = crate::protection::Registry::with_ledger(fixture.ledger.clone(), config.clone())
-        .reserve_workspace(config.scan_bytes)
-        .unwrap();
     Transaction::new(
         current,
         fixture.writer.clone(),
         fixture.store.clone(),
-        lease,
+        fixture.ledger.clone(),
         config,
     )
     .unwrap()
@@ -429,15 +426,11 @@ async fn graph_chunks_recover_across_pack_snapshot_and_current_faults() {
                 list_page: 1,
                 ..GcConfig::default()
             };
-            let lease =
-                crate::protection::Registry::with_ledger(fixture.ledger.clone(), config.clone())
-                    .reserve_workspace(config.scan_bytes)
-                    .unwrap();
             Transaction::new(
                 current,
                 fixture.writer.clone(),
                 fixture.store.clone(),
-                lease,
+                fixture.ledger.clone(),
                 config,
             )
             .unwrap()
@@ -507,6 +500,7 @@ async fn bootstrap_rejects_missing_covered_edges() {
             current,
             fixture.writer.clone(),
             fixture.store.clone(),
+            fixture.ledger.clone(),
             registry,
             Arc::new(crate::gc::Client::default()),
             GcConfig::default()

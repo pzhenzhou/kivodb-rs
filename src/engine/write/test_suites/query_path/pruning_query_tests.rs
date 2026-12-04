@@ -205,7 +205,14 @@ impl Fixture {
             relation::table_schema(&self.table.inner.definition)
         };
         let records = RecordBatch::try_new(schema, vec![ids, times, value]).unwrap();
-        let outcome = self.table.put(Put { records }).await.unwrap();
+        let outcome = self
+            .table
+            .put(Put {
+                records,
+                timeout: None,
+            })
+            .await
+            .unwrap();
         self.table
             .await_queryable(outcome.revision())
             .await

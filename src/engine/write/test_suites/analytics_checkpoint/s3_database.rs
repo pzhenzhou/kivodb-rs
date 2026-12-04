@@ -173,7 +173,13 @@ fn analytics_checkpoint_s3_catalog_commit_response_loss_receipts_fencing_and_res
             ],
         )
         .unwrap();
-        let committed = writer.put(Put { records: input }).await.unwrap();
+        let committed = writer
+            .put(Put {
+                records: input,
+                timeout: None,
+            })
+            .await
+            .unwrap();
         assert_eq!(committed.original.affected_rows, 3);
         assert_eq!(writer.progress().unwrap().ingested().revision, 1);
         writer.await_queryable(committed.revision()).await.unwrap();
@@ -371,7 +377,7 @@ fn analytics_checkpoint_s3_rust_checkpoint_response_loss_close_and_fenced_reopen
                 Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new("id", arrow_schema::DataType::Int64, false), arrow_schema::Field::new("value", arrow_schema::DataType::Utf8, false)])),
                 vec![Arc::new(arrow_array::Int64Array::from(vec![3, 3, 4])), Arc::new(arrow_array::StringArray::from(vec!["old", "winner", "other"]))],
             ).unwrap();
-            let put = writer.put(Put { records }).await.unwrap();
+            let put = writer.put(Put { records, timeout: None }).await.unwrap();
             writer.await_queryable(put.revision()).await.unwrap();
             let old = writer.read_view().unwrap();
             let local = writer.request_checkpoint().unwrap().wait().await.unwrap();
@@ -379,7 +385,7 @@ fn analytics_checkpoint_s3_rust_checkpoint_response_loss_close_and_fenced_reopen
                 Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new("id", arrow_schema::DataType::Int64, false), arrow_schema::Field::new("value", arrow_schema::DataType::Utf8, false)])),
                 vec![Arc::new(arrow_array::Int64Array::from(vec![7])), Arc::new(arrow_array::StringArray::from(vec!["later"]))],
             ).unwrap();
-            let later = writer.put(Put { records: later_records }).await.unwrap();
+            let later = writer.put(Put { records: later_records, timeout: None }).await.unwrap();
             writer.await_queryable(later.revision()).await.unwrap();
             proxy.arm_table(fault);
             let ticket = writer.publish_checkpoint().unwrap();
@@ -466,7 +472,7 @@ fn analytics_checkpoint_s3_maintenance_recovers_pre_cas_upload_windows() {
                 let created = db.catalog().create_table(spec("t"), options("create")).await.unwrap();
                 let writer = db.writer(&created.identity).unwrap();
                 let records = s2_records();
-                let put = writer.put(kivodb::api::Put { records }).await.unwrap();
+                let put = writer.put(kivodb::api::Put { records, timeout: None }).await.unwrap();
                 writer.await_queryable(put.revision()).await.unwrap();
                 let old = writer.read_view().unwrap();
                 let path = format!("/{}/{prefix}rust-analytics-1/", cfg.s3.bucket);
@@ -512,7 +518,7 @@ fn analytics_checkpoint_s3_maintenance_recovers_pre_cas_upload_windows() {
                     let envelope = inspect.read(ReadTarget::Pinned(old_manifest.clone()), cfg.checkpoint.max_manifest_bytes).await.unwrap();
                     let wire: serde_json::Value = serde_json::from_slice(envelope.bytes.as_slice()).unwrap();
                     assert_eq!(wire["format"], "kivodb.manifest/analytics-1");
-                    let next = writer.put(kivodb::api::Put { records: s2_records() }).await.unwrap();
+                    let next = writer.put(kivodb::api::Put { records: s2_records(), timeout: None }).await.unwrap();
                     writer.await_queryable(next.revision()).await.unwrap();
                     writer.request_maintenance().unwrap();
                     wait_for(|| writer.progress().unwrap().checkpoint().revision == 2).await;
@@ -547,7 +553,7 @@ fn analytics_checkpoint_s3_automatic_current_resolution_and_retained_fence_races
             let db = Database::initialize(s3.clone(), cfg.clone(), "current".into()).await.unwrap();
             let created = db.catalog().create_table(spec("t"), options("create")).await.unwrap();
             let writer = db.writer(&created.identity).unwrap();
-            let put = writer.put(kivodb::api::Put { records: s2_records() }).await.unwrap();
+            let put = writer.put(kivodb::api::Put { records: s2_records(), timeout: None }).await.unwrap();
             writer.await_queryable(put.revision()).await.unwrap();
             let old = writer.read_view().unwrap();
             let local = writer.request_checkpoint().unwrap().wait().await.unwrap();
@@ -564,7 +570,7 @@ fn analytics_checkpoint_s3_automatic_current_resolution_and_retained_fence_races
             }
             assert!(matches!(ticket.wait().await, Err(EngineError::PublicationUnknown { publication_id, .. }) if publication_id == original));
             assert_eq!(writer.progress().unwrap().checkpoint().revision, 0);
-            assert!(matches!(writer.put(kivodb::api::Put { records: s2_records() }).await, Err(EngineError::PublicationUnknown { .. })));
+            assert!(matches!(writer.put(kivodb::api::Put { records: s2_records(), timeout: None }).await, Err(EngineError::PublicationUnknown { .. })));
             assert!(matches!(writer.resolve_operation(put.operation.clone()).await.unwrap().state, OperationState::Committed(r) if r.result.original == put.original));
             if scenario == "original_wins_fence_race" {
                 proxy.arm_table(Fault::HoldBeforePut);
@@ -614,7 +620,7 @@ fn analytics_checkpoint_s3_automatic_current_resolution_and_retained_fence_races
                 assert_eq!(before.identity, after.identity, "late CAS must not replace fenced authority");
             }
             assert_eq!(old.tail().records().count(), 1);
-            writer.put(kivodb::api::Put { records: s2_records() }).await.unwrap();
+            writer.put(kivodb::api::Put { records: s2_records(), timeout: None }).await.unwrap();
             db.close().await.unwrap();
         }
     });

@@ -117,7 +117,13 @@ async fn put_result(
         vec![Arc::new(Int64Array::from(ids)), values],
     )
     .unwrap();
-    table.put(Put { records }).await.unwrap()
+    table
+        .put(Put {
+            records,
+            timeout: None,
+        })
+        .await
+        .unwrap()
 }
 
 async fn checkpoint(table: &WriteTable) {
@@ -449,7 +455,14 @@ async fn t21_filters_aggregates_having_and_time_range_match_model() {
         ],
     )
     .unwrap();
-    let token = table.put(Put { records }).await.unwrap().revision();
+    let token = table
+        .put(Put {
+            records,
+            timeout: None,
+        })
+        .await
+        .unwrap()
+        .revision();
     table.await_queryable(token).await.unwrap();
     checkpoint(&table).await;
     let selected: Vec<_> = model
@@ -956,7 +969,13 @@ async fn nullif_requires_typed_dynamic_operands() {
             ("value", value),
         ])
         .unwrap();
-        let result = table.put(Put { records }).await.unwrap();
+        let result = table
+            .put(Put {
+                records,
+                timeout: None,
+            })
+            .await
+            .unwrap();
         table.await_queryable(result.revision()).await.unwrap();
     }
     for sql in [
@@ -1007,7 +1026,13 @@ async fn correctness_dynamic_consumers_and_derived_fields() {
             ("value", value),
         ])
         .unwrap();
-        let result = table.put(Put { records }).await.unwrap();
+        let result = table
+            .put(Put {
+                records,
+                timeout: None,
+            })
+            .await
+            .unwrap();
         table.await_queryable(result.revision()).await.unwrap();
     }
     checkpoint(&table).await;
@@ -1089,3 +1114,6 @@ mod binding;
 
 #[path = "../write_path/decimal_tests.rs"]
 mod decimal_tests;
+
+#[path = "dynamic_extract_tests.rs"]
+mod extract_tests;

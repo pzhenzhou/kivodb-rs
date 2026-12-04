@@ -36,6 +36,8 @@ pub(super) async fn install_snapshot(
         return Ok(());
     };
     let install = crate::directory::checkpoint::installation(directory.as_ref())?;
+    let _timer =
+        crate::common::metrics::ElapsedMicros::start(&table.checkpoint_timings.exact_install_us);
     let permit = table
         .service
         .exact_work

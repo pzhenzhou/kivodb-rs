@@ -140,7 +140,7 @@ async fn analytics_checkpoint_s3_current_fence_races_recover_automatically() {
         );
         assert_eq!(table.progress().unwrap().checkpoint().revision, 0);
         assert!(matches!(
-            table.submit_put(batch(vec![3])),
+            table.try_submit_put(batch(vec![3])),
             Err(EngineError::PublicationUnknown { .. })
         ));
         assert!(

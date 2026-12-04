@@ -8,6 +8,7 @@ use tokio::task;
 
 use super::compaction_state::Queue as CompactionQueue;
 use super::lanes::{CheckpointLane, IndexLane, MaintenanceLane, ServiceHealth};
+use super::registry::TableRegistry;
 use super::table_core::{ServiceCore, WriteClock, mark_service_failed, wal_rejected};
 use super::{checkpointing, indexing, input, maintenance, operation_id};
 use crate::admission::PutAdmission;
@@ -26,6 +27,7 @@ use crate::wal::{WalExecutor, WalStore};
 /// never depend on orchestration handlers.
 pub(crate) struct WriteService {
     core: Arc<ServiceCore>,
+    tables: Arc<TableRegistry>,
 }
 
 impl Deref for WriteService {
@@ -39,6 +41,10 @@ impl Deref for WriteService {
 impl WriteService {
     pub(in crate::write) fn core(&self) -> Arc<ServiceCore> {
         self.core.clone()
+    }
+
+    pub(in crate::write) fn tables(&self) -> Arc<TableRegistry> {
+        self.tables.clone()
     }
 
     pub(crate) fn mark_failed(&self) {
@@ -195,9 +201,37 @@ impl WriteService {
                 "handoff pool must cover retained generations, roots and one install",
             ));
         }
-        let resources = Arc::new(Ledger::with_encoding_wait_limit(
-            config.checkpoint.workers + config.compaction.workers,
-        ));
+        let total_write_limit = config
+            .write
+            .retained_bytes
+            .saturating_add(config.write.index_retained_global_bytes);
+        let credit_config = crate::resources::write_credit::WriteCreditConfig::from_limits(
+            total_write_limit,
+            config.wal.max_open_logs,
+            config.write.wait_bytes_limit,
+        );
+        let upload_slots = config
+            .checkpoint
+            .workers
+            .saturating_mul(config.checkpoint.upload_concurrency)
+            .saturating_add(
+                config
+                    .compaction
+                    .workers
+                    .saturating_mul(crate::common::config::COMPACTION_UPLOADS),
+            )
+            .max(crate::common::config::COMPACTION_UPLOADS);
+        let upload_metadata_bytes = (upload_slots as u64) << 20;
+        let upload_wait_limit = upload_slots
+            .saturating_add(crate::common::config::COMPACTION_UPLOADS)
+            .max(16);
+        let resources = Arc::new(
+            Ledger::with_write_credit(
+                config.checkpoint.workers + config.compaction.workers,
+                credit_config,
+            )
+            .with_upload_limits(upload_metadata_bytes, upload_wait_limit),
+        );
         let q_workspace = config
             .write
             .index_workspace_bytes
@@ -257,6 +291,9 @@ impl WriteService {
             exact_maintenance: Default::default(),
             exact_resources: ExactResources::new(config.exact.clone())?,
             exact_work: Arc::new(Semaphore::new(1)),
+            exact_lookups: Arc::new(Semaphore::new(
+                config.write.index_workers + config.checkpoint.workers,
+            )),
             compaction_workspace: ReservedPool::new(
                 completion.take("compaction workspace"),
                 "compaction workspace",
@@ -307,6 +344,9 @@ impl WriteService {
             queries: Arc::new(QueryService::new(config, &executors, queries)?),
             executors,
         });
-        Ok(Arc::new(Self { core }))
+        Ok(Arc::new(Self {
+            core,
+            tables: Arc::new(TableRegistry::default()),
+        }))
     }
 }

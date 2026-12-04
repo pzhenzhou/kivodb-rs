@@ -3,6 +3,7 @@ use std::fs::File;
 use std::future::Future;
 use std::io::{Error, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::{fs, io, mem};
 
@@ -80,7 +81,7 @@ impl DataObjects for S3Store {
     }
 
     fn version_bytes(&self) -> usize {
-        S3Store::version_bytes(self)
+        self.version_token_bytes()
     }
 }
 
@@ -284,8 +285,24 @@ pub(crate) struct UploadStats {
     pub bytes: u64,
     pub read_bytes: u64,
     pub attempt_bytes: u64,
+    pub admission_wait_us: u64,
+    pub data_files: u64,
+    pub shredded_data_files: u64,
+    pub shred_workspace_skips: u64,
     pub last_key: String,
 }
+/// Best-effort read-cache warm-up hook called only after object storage
+/// confirms an immutable upload.
+pub(crate) trait ObjectCacheWarm: Send + Sync {
+    fn warm(
+        &self,
+        object: Arc<ObjectRef>,
+        kind: ObjectKind,
+        bytes: crate::object_store::ObjectBytes,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
 /// Encodes local analytics files for one history and uploads them create-only.
 /// The writer owns the temporary files, upload quota, retries and Close of
 /// every file it accepts.
@@ -299,6 +316,7 @@ pub struct FileWriter<S: DataObjects> {
     registry: Arc<Registry>,
     stats: Arc<Mutex<UploadStats>>,
     upload_work: Arc<Mutex<Option<Arc<WorkLimit>>>>,
+    cache_warmer: Option<Arc<dyn ObjectCacheWarm>>,
 }
 impl<S: DataObjects> FileWriter<S> {
     pub(crate) fn new(
@@ -319,7 +337,24 @@ impl<S: DataObjects> FileWriter<S> {
             registry: Arc::new(Registry::default()),
             stats: Arc::new(Mutex::new(UploadStats::default())),
             upload_work: Arc::new(Mutex::new(None)),
+            cache_warmer: None,
         }))
+    }
+
+    /// Attach a best-effort read-cache warmer invoked after confirmed uploads.
+    pub(crate) fn with_cache_warmer(&self, warmer: Arc<dyn ObjectCacheWarm>) -> Arc<Self> {
+        Arc::new(Self {
+            round: self.round.clone(),
+            objects: self.objects.clone(),
+            ledger: self.ledger.clone(),
+            config: self.config.clone(),
+            directory: self.directory.clone(),
+            identity: self.identity.clone(),
+            registry: self.registry.clone(),
+            stats: self.stats.clone(),
+            upload_work: self.upload_work.clone(),
+            cache_warmer: Some(warmer),
+        })
     }
 
     /// Switch the transport at a runtime handoff without duplicating resource,
@@ -350,6 +385,7 @@ impl<S: DataObjects> FileWriter<S> {
             registry: self.registry.clone(),
             stats: self.stats.clone(),
             upload_work: self.upload_work.clone(),
+            cache_warmer: self.cache_warmer.clone(),
         })
     }
 
@@ -514,6 +550,18 @@ struct UploadOwner {
 impl AsRef<[u8]> for UploadOwner {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
+    }
+}
+
+struct MappedUploadOwner<B> {
+    _protection: Option<Arc<Output>>,
+    payload: B,
+    _lease: Lease,
+    _active: Arc<Active>,
+}
+impl<B: AsRef<[u8]>> AsRef<[u8]> for MappedUploadOwner<B> {
+    fn as_ref(&self) -> &[u8] {
+        self.payload.as_ref()
     }
 }
 /// Writes one local data file. Bytes up to `reserved` use the claim taken at

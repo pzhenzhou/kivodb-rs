@@ -59,6 +59,8 @@ fn count(fixture: &Fixture, key: &str) -> usize {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn c1_repeat_scan_caches_segments_and_deletions() {
     let fixture = populated().await;
+    cache_tests::clear(&fixture.table.inner.service.queries).await;
+    fixture.reset_reads();
     fixture.check(&fixture.read("SELECT * FROM base_model").await);
     assert!(count(&fixture, deletion(&fixture).key()) > 0);
     fixture.reset_reads();
@@ -240,6 +242,7 @@ async fn c3_footer_opens_share_origin_work() {
     let mut fixture = Fixture::new().await;
     fixture.put((0..32).collect(), 0).await;
     fixture.checkpoint().await;
+    cache_tests::clear(&fixture.table.inner.service.queries).await;
     fixture.reset_reads();
     cache_tests::shared_footer(
         &fixture.table.inner.service.queries,
@@ -271,5 +274,36 @@ async fn c1_disk_hits_preserve_schema_alignment_and_metrics() {
         .map(|(after, before)| after - before)
         .sum();
     assert_eq!(hits, scanned.scan_bytes - scan.scan_bytes);
+    fixture.db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c5_checkpoint_warms_read_cache_for_first_query() {
+    let fixture = populated_with_cache(16 << 20, 0).await;
+    // Do NOT read or prime the cache before this check: checkpoint write-through
+    // warm-up must populate footer, segments, and deletion objects immediately
+    // after confirmed S3 upload.
+    fixture.reset_reads();
+    let cache_before = fixture.db.cache_sample();
+    let scan_before = fixture.table.read_sample();
+    fixture.check(&fixture.read("SELECT * FROM base_model").await);
+    let cache_after = fixture.db.cache_sample();
+    let scan_after = fixture.table.read_sample();
+    assert!(
+        fixture.memory.ranges.lock().unwrap().requests.is_empty(),
+        "first query after checkpoint should hit warmed cache with 0 origin range reads"
+    );
+    assert_eq!(
+        cache_after.miss_bytes[0], cache_before.miss_bytes[0],
+        "memory tier should record 0 miss bytes on warmed checkpoint objects"
+    );
+    assert!(
+        cache_after.hit_bytes[0] > cache_before.hit_bytes[0],
+        "memory tier should serve warmed bytes"
+    );
+    assert_eq!(
+        cache_after.hit_bytes[0] - cache_before.hit_bytes[0],
+        scan_after.scan_bytes - scan_before.scan_bytes
+    );
     fixture.db.close().await.unwrap();
 }

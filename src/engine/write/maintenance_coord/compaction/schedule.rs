@@ -38,9 +38,7 @@ pub(in crate::write) fn request(table: &Arc<Table>) -> Result<CheckpointTicket, 
             view.checkpoint(),
         )?;
         view.roots = Arc::new(IndexSnapshot::empty(&table.definition));
-        checkpoint::build::Input {
-            view: Arc::new(view),
-        }
+        checkpoint::build::Input::new(Arc::new(view))
     };
     let work = compaction_work(table)?;
     let ticket = match work

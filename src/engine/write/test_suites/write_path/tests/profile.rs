@@ -39,7 +39,10 @@ async fn profile_put_to_i() {
             )
             .unwrap();
         }
-        Put { records: b }
+        Put {
+            records: b,
+            timeout: None,
+        }
     }
     fn report(name: &str, times: &[(Duration, WriteSample)], seconds: f64) {
         let values: Vec<(&str, Vec<f64>)> = vec![
@@ -254,7 +257,7 @@ async fn profile_put_to_i() {
     let (_store, service, tables) = fixture(&c, &["batch"]).await;
     let t = &tables[0];
     let tickets = (0..16)
-        .map(|_| t.submit_put(workload(8, true, false)).unwrap())
+        .map(|_| t.try_submit_put(workload(8, true, false)).unwrap())
         .collect::<Vec<_>>();
     for ticket in tickets {
         ticket.wait().await.unwrap();

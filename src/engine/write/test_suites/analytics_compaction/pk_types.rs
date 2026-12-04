@@ -207,6 +207,7 @@ fn batch(values: ArrayRef) -> Put {
             ],
         )
         .unwrap(),
+        timeout: None,
     }
 }
 

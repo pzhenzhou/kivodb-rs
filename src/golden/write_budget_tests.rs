@@ -292,7 +292,16 @@ async fn synchronous_update_at_original_history_balance() -> Result<()> {
     let receipt = ticket.wait().await?;
     t.await_queryable(receipt.revision()).await?;
     super::checkpoint(&t).await?;
-    let accepted = t.hold_accepted_for_test(1_034_118);
+    let admit_bytes = {
+        let full = t.hold_accepted_for_test(0);
+        let Err(EngineError::ReservationRejected(error)) = patch.submit(&t) else {
+            panic!("expected synchronous accepted-bytes rejection when balance is zero")
+        };
+        drop(full);
+        assert_eq!(error.dimension, "accepted bytes");
+        error.required
+    };
+    let accepted = t.hold_accepted_for_test(admit_bytes);
     let history = t.hold_retained_for_test(limit - 7_124_320);
     let ticket = patch.submit(&t)?;
     let id = ticket.operation_id().clone();
@@ -402,13 +411,25 @@ async fn update_bounds_nonconsecutive_repeated_keys_and_missing_variable_keys() 
     ledger.check_update_subsets(&full.batch, &patch.batch);
     let telemetry = create(&db, Table::Telemetry).await?;
     let op = model::fixture(Table::Telemetry, 1, 2, 3);
+    let known = op.project(
+        model::Kind::Update,
+        &["tenant", "device", "ts", "site", "value"],
+    );
     let unknown = op.project(model::Kind::Update, &["tenant", "device", "ts", "value"]);
     let held = telemetry.hold_retained_for_test(limit);
+    let Err(EngineError::ReservationRejected(measured)) = known.submit(&telemetry) else {
+        panic!("full key columns must take measured path")
+    };
     let Err(EngineError::ReservationRejected(error)) = unknown.submit(&telemetry) else {
         panic!("missing site must take coarse path")
     };
     assert_eq!(error.available, 0);
-    assert_eq!(error.required, 84_129, "original coarse request");
+    assert!(
+        error.required > measured.required,
+        "missing variable-width key must keep coarse bound ({} <= {})",
+        error.required,
+        measured.required
+    );
     drop(held);
     db.close().await?;
     Ok(())

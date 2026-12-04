@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::Instant;
 use std::{fs, io};
@@ -14,6 +15,81 @@ struct PreviousSample {
 #[derive(Default)]
 pub struct Sampler {
     previous: Option<PreviousSample>,
+    last_task_ticks: HashMap<u64, u64>,
+    thread_group_cpu_s: BTreeMap<&'static str, f64>,
+}
+
+const THREAD_GROUPS: [&str; 7] = [
+    "read",
+    "write",
+    "index",
+    "checkpoint",
+    "maintenance",
+    "driver",
+    "other",
+];
+
+/// Map a Linux `/proc/self/task/<tid>/stat` `comm` name (truncated to 15 bytes
+/// by the kernel) onto a stable engine or benchmark runtime group.
+pub(crate) fn thread_group(comm: &str) -> &'static str {
+    if comm.starts_with("kivodb-read") {
+        "read"
+    } else if comm.starts_with("kivodb-write") {
+        "write"
+    } else if comm.starts_with("kivodb-index") {
+        "index"
+    } else if comm.starts_with("kivodb-check") {
+        "checkpoint"
+    } else if comm.starts_with("kivodb-maint") {
+        "maintenance"
+    } else if comm.starts_with("bench-driver") {
+        "driver"
+    } else {
+        "other"
+    }
+}
+
+/// Parse `(comm, utime + stime)` from a Linux `/proc/<pid>/task/<tid>/stat` line.
+pub(crate) fn parse_task_stat(text: &str) -> Option<(String, u64)> {
+    let open = text.find('(')?;
+    let close = text.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let comm = text[open + 1..close].to_owned();
+    let rest = text.get(close + 1..)?.trim_start();
+    let mut fields = rest.split_whitespace();
+    // Fields after ") " start at stat field 3 (state); utime is field 14 (index 11)
+    // and stime is field 15 (index 12).
+    let utime: u64 = fields.nth(11)?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    Some((comm, utime.saturating_add(stime)))
+}
+
+fn clock_ticks_per_second() -> Option<f64> {
+    // SAFETY: sysconf(_SC_CLK_TCK) is thread-safe and takes no pointer arguments.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    (hz > 0).then_some(hz as f64)
+}
+
+fn read_proc_task_ticks() -> Option<Vec<(u64, &'static str, u64)>> {
+    let entries = fs::read_dir("/proc/self/task").ok()?;
+    let mut tasks = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Ok(tid) = name.parse::<u64>() else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        if let Some((comm, ticks)) = parse_task_stat(&stat) {
+            tasks.push((tid, thread_group(&comm), ticks));
+        }
+    }
+    (!tasks.is_empty()).then_some(tasks)
 }
 
 fn parse_proc_kib(text: &str, key: &str) -> Option<u64> {
@@ -61,14 +137,47 @@ impl Sampler {
             process_user_s: proc_cpu.unwrap_or_default().0,
             process_system_s: proc_cpu.unwrap_or_default().1,
         });
-        let process_cores = prior
+        let elapsed_s = prior
             .as_ref()
-            .zip(proc_cpu)
-            .and_then(|(prev, (user, sys))| {
-                let elapsed = now.duration_since(prev.at).as_secs_f64();
-                (elapsed > 0.0)
-                    .then_some((user + sys - prev.process_user_s - prev.process_system_s) / elapsed)
-            });
+            .map(|prev| now.duration_since(prev.at).as_secs_f64())
+            .filter(|elapsed| *elapsed > 0.0);
+        let process_cores =
+            prior
+                .as_ref()
+                .zip(proc_cpu)
+                .zip(elapsed_s)
+                .map(|((prev, (user, sys)), elapsed)| {
+                    (user + sys - prev.process_user_s - prev.process_system_s) / elapsed
+                });
+        let (thread_cpu_s, thread_cpu_cores) =
+            match (read_proc_task_ticks(), clock_ticks_per_second()) {
+                (Some(tasks), Some(hz)) => {
+                    let mut current_tids = HashMap::with_capacity(tasks.len());
+                    let mut delta_s: BTreeMap<&'static str, f64> = THREAD_GROUPS
+                        .into_iter()
+                        .map(|group| (group, 0.0))
+                        .collect();
+                    for (tid, group, ticks) in tasks {
+                        let prev_ticks = self.last_task_ticks.get(&tid).copied().unwrap_or(0);
+                        let delta = ticks.saturating_sub(prev_ticks) as f64 / hz;
+                        *delta_s.entry(group).or_insert(0.0) += delta;
+                        *self.thread_group_cpu_s.entry(group).or_insert(0.0) += delta;
+                        current_tids.insert(tid, ticks);
+                    }
+                    self.last_task_ticks = current_tids;
+                    for group in THREAD_GROUPS {
+                        self.thread_group_cpu_s.entry(group).or_insert(0.0);
+                    }
+                    let cores = elapsed_s.map(|elapsed| {
+                        delta_s
+                            .iter()
+                            .map(|(&group, &seconds)| (group, seconds / elapsed))
+                            .collect::<BTreeMap<_, _>>()
+                    });
+                    (Some(self.thread_group_cpu_s.clone()), cores)
+                }
+                _ => (None, None),
+            };
         let host_cpu_fractions = prior.as_ref().zip(cpu_ticks).and_then(|(prev, current)| {
             let mut delta = [0u64; 8];
             for index in 0..8 {
@@ -96,6 +205,8 @@ impl Sampler {
             "process_cpu_cores": process_cores,
             "process_user_cpu_s": proc_cpu.map(|cpu| cpu.0),
             "process_system_cpu_s": proc_cpu.map(|cpu| cpu.1),
+            "thread_cpu_cores": thread_cpu_cores,
+            "thread_cpu_s": thread_cpu_s,
         })
     }
 }

@@ -2,8 +2,9 @@
 """Compare `KIND key=value ...` lines from two profile logs.
 
 Rows are joined on the key fields. Each numeric field prints as
-`before -> after (ratio)`, where ratio = before / after. A ratio above 1 means the
-candidate value decreased. Missing rows or fields print as `-`.
+`before -> after (ratio)`. By default `ratio = before / after`, so a ratio above
+1 means the candidate reduced cost. Pass `--higher-is-better` for throughput
+fields so `ratio = after / before`. Missing rows or fields print as `-`.
 
 Example:
   compare_logs.py --kind F3_BUILD --key distribution,delta \
@@ -32,7 +33,7 @@ def parse(path, kind):
     return rows
 
 
-def format_change(before, after):
+def format_change(before, after, higher_is_better=False):
     cell = f'{before if before is not None else "-"} -> {after if after is not None else "-"}'
     if before is None or after is None:
         return cell
@@ -40,7 +41,11 @@ def format_change(before, after):
         old, new = Decimal(before), Decimal(after)
     except InvalidOperation:
         return cell
-    if old.is_finite() and new.is_finite() and new:
+    if not (old.is_finite() and new.is_finite()):
+        return cell
+    if higher_is_better and old:
+        return f'{cell} ({new / old:.1f}x)'
+    if not higher_is_better and new:
         return f'{cell} ({old / new:.1f}x)'
     return cell
 
@@ -50,12 +55,14 @@ def main():
     parser.add_argument('--kind', required=True, help='line prefix, for example F3_BUILD')
     parser.add_argument('--key', required=True, help='comma-separated join fields')
     parser.add_argument('--fields', required=True, help='comma-separated numeric fields')
+    parser.add_argument('--higher-is-better', default='', help='comma-separated fields where larger values are better')
     parser.add_argument('--where', default='', help='filter, for example filter=none; rows without the field pass')
     parser.add_argument('before')
     parser.add_argument('after')
     args = parser.parse_args()
     keys = args.key.split(',')
     fields = args.fields.split(',')
+    higher_fields = {f for f in args.higher_is_better.split(',') if f}
     conditions = dict(c.split('=', 1) for c in args.where.split(',') if c)
 
     def keep(row):
@@ -87,7 +94,7 @@ def main():
         for field in fields:
             a = before.get(key, {}).get(field)
             b = after.get(key, {}).get(field)
-            cells.append(format_change(a, b))
+            cells.append(format_change(a, b, field in higher_fields))
         print('| ' + ' | '.join(cells) + ' |')
 
 

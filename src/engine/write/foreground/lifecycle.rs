@@ -205,14 +205,27 @@ impl WriteTable {
             },
         );
         self.inner.drop_started.send_replace(operation.clone());
-        gate.drop_pending = Some(operation);
+        gate.drop_pending = Some(operation.clone());
+        drop(gate);
+        self.inner
+            .service
+            .resources
+            .unregister_write_table(self.identity(), EngineError::DropPending { operation });
         Ok(())
     }
 
     pub(crate) fn abort_drop(&self, operation: &str) {
         let mut g = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
-        if !g.closed && !g.dropped && g.drop_pending.as_deref() == Some(operation) {
+        let restored = !g.closed && !g.dropped && g.drop_pending.as_deref() == Some(operation);
+        if restored {
             g.drop_pending = None;
+        }
+        drop(g);
+        if restored {
+            self.inner
+                .service
+                .resources
+                .register_write_table(self.identity().clone());
         }
     }
 
@@ -222,6 +235,10 @@ impl WriteTable {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .dropped = true;
+        self.inner
+            .service
+            .resources
+            .unregister_write_table(self.identity(), EngineError::Dropped);
         self.seal();
     }
 

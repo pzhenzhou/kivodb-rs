@@ -574,6 +574,9 @@ async fn checkpoint_spans_file_segments_and_keeps_one_revision_atomic() {
         if batch_rows == total_rows {
             config.checkpoint.rows_per_file = 2;
             // One revision crosses several file segments with the default max_rows.
+        } else {
+            // Keep the 8 MiB multi-batch payload spanning > max_files (4) byte-split segments.
+            config.checkpoint.memory_bytes = 4 << 20;
         }
         let store = Arc::new(Memory::default());
         let db = Database::initialize(store.clone(), config.clone(), "db".into())
@@ -722,7 +725,14 @@ async fn accepted_arrow_slices_release_external_owners() {
                 ("value", value),
             ])
             .unwrap();
-            tickets.push(writer.submit_put(crate::api::Put { records }).unwrap());
+            tickets.push(
+                writer
+                    .try_submit_put(crate::api::Put {
+                        records,
+                        timeout: None,
+                    })
+                    .unwrap(),
+            );
             owners.push(weak);
         }
         let live: usize = owners
@@ -876,7 +886,12 @@ async fn accepted_delete_finishes_through_close_and_resolves_after_replay() {
         .hooks
         .pause_ingest
         .store(true, Ordering::Release);
-    let ticket = writer.submit_delete(Delete { keys }).unwrap();
+    let ticket = writer
+        .try_submit_delete(Delete {
+            keys,
+            timeout: None,
+        })
+        .unwrap();
     let operation = ticket.operation_id().clone();
     crate::write::tests::until(|| writer.inner.hooks.ingest_entered.load(Ordering::Acquire)).await;
     drop(ticket);

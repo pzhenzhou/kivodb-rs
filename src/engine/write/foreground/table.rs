@@ -2,6 +2,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::sync::{Notify, mpsc, watch};
 
@@ -11,13 +12,15 @@ use super::checkpoint_state::{
 use super::compaction_state::State as CompactionState;
 use super::lanes::{GarbageState, IndexSample, IndexState};
 use super::maintenance_state::{MaintenanceSample, MaintenanceState};
+use super::registry::TableRegistry;
 use super::runs::{self, RunPin, RunStore};
 use super::service::WriteService;
 #[cfg(test)]
 use super::table_core::request_exact_rewrite;
 use super::table_core::{
-    Gate, PublicationState, Table, WriteSample, admission_sample, available, compaction_update,
-    mark_service_failed, pin_active_write, request_maintenance,
+    CheckpointTimings, Gate, PublicationState, Table, WriteSample, WriteTotals,
+    WriteTotalsCounters, admission_sample, available, compaction_update, mark_service_failed,
+    pin_active_write, request_maintenance,
 };
 use super::{
     backlog, checkpointing, compaction, garbage, indexing, input, maintenance, mutation,
@@ -42,6 +45,7 @@ use crate::wal::{DecidedRecord, RecordBody};
 #[derive(Clone)]
 pub struct WriteTable {
     pub(crate) inner: Arc<Table>,
+    pub(in crate::write) tables: Arc<TableRegistry>,
 }
 
 impl WriteTable {
@@ -100,6 +104,10 @@ impl WriteTable {
             index_idle: watch::channel(true).0,
             index_changed: watch::channel(0).0,
             index_notifications: AtomicU64::new(0),
+            index_base_lookup_us: AtomicU64::new(0),
+            exact_work_wait_us: Arc::new(AtomicU64::new(0)),
+            write_totals: WriteTotalsCounters::default(),
+            checkpoint_timings: CheckpointTimings::default(),
             #[cfg(test)]
             checkpoint_hooks: checkpoint_tests::Hooks::default(),
             #[cfg(test)]
@@ -115,6 +123,12 @@ impl WriteTable {
             #[cfg(test)]
             hooks: tests::Hooks::default(),
         });
+        let tables = service.tables();
+        tables.register(inner.definition.identity().clone(), &inner);
+        inner
+            .service
+            .resources
+            .register_write_table(inner.definition.identity().clone());
         let owner = inner.clone();
         owner.service.executors.write.clone().spawn(async move {
             let child = owner.clone();
@@ -123,7 +137,7 @@ impl WriteTable {
             }
             owner.worker_done.send_replace(true);
         });
-        Self { inner }
+        Self { inner, tables }
     }
 
     pub(crate) fn activate(&self) -> Result<(), EngineError> {
@@ -178,6 +192,11 @@ impl WriteTable {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .closed = true;
+        self.tables.unregister(self.identity());
+        self.inner
+            .service
+            .resources
+            .unregister_write_table(self.identity(), EngineError::Closed);
         for owner in self
             .inner
             .file_writers
@@ -282,6 +301,10 @@ impl WriteTable {
             )
         };
         sample.notifications = self.inner.index_notifications.load(Ordering::Relaxed);
+        sample.base_lookup =
+            Duration::from_micros(self.inner.index_base_lookup_us.load(Ordering::Relaxed));
+        sample.exact_work_wait =
+            Duration::from_micros(self.inner.exact_work_wait_us.load(Ordering::Relaxed));
         for raw in pin.records() {
             sample.backlog_bytes = sample.backlog_bytes.saturating_add(raw.logical_bytes());
             sample.oldest_unindexed_age =
@@ -311,6 +334,11 @@ impl WriteTable {
             .unwrap_or_else(|e| e.into_inner())
             .last_write
             .clone()
+    }
+
+    /// Cumulative write-path stage counters across committed groups and mutations.
+    pub fn write_totals(&self) -> WriteTotals {
+        self.inner.write_totals.snapshot()
     }
 
     pub(crate) fn recovered_reclaim(&self, through: u64) {
@@ -396,9 +424,14 @@ impl WriteTable {
                         &self.inner.definition,
                         batch,
                         config.write.index_retained_bytes,
+                        config.write.retained_bytes,
                     )?
                 } else {
-                    input::delete_index_cost(mutations, config.write.index_retained_bytes)
+                    input::delete_index_cost(
+                        mutations,
+                        config.write.index_retained_bytes,
+                        config.write.retained_bytes,
+                    )
                 };
                 (raw, state, scratch.saturating_add(raw))
             }

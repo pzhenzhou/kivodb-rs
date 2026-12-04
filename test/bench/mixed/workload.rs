@@ -16,6 +16,7 @@ use kivodb::common::config::ArtifactCaps;
 use kivodb::ddl::parse_create_table;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::Result;
 use crate::operation::Mutation;
@@ -29,6 +30,8 @@ const EVENT_SALT: u64 = 0x94d0_49bb_1331_11eb;
 const ATTR_SALT: u64 = 0xd6e8_feb8_6659_fd93;
 const PERSON_SALT: u64 = 0xa24b_aed4_963e_e407;
 const EXPERIMENT_SALT: u64 = 0x517c_c1b7_2722_0a95;
+const WINDOW_SALT: u64 = 0x7f4a_7c15_9e37_79b9;
+const PK_LOOKUP_SALT: u64 = 0x94d0_49bb_bf58_476d;
 
 /// SplitMix64 finalizer. Stream coordinates keep generation independent of completion order.
 pub fn mix(mut value: u64) -> u64 {
@@ -44,6 +47,10 @@ pub enum SchemaPhase {
     Evolved,
 }
 
+fn default_window_hours() -> u64 {
+    1
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Query {
@@ -53,6 +60,10 @@ pub struct Query {
     pub p99_ms: Option<u64>,
     #[serde(default)]
     pub params: Vec<Param>,
+    #[serde(default = "default_window_hours")]
+    pub window_hours: u64,
+    #[serde(default)]
+    pub lookback_hours: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -61,7 +72,9 @@ pub enum Param {
     Start,
     End,
     User,
+    Device,
     Experiment,
+    PrimaryKeys,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -109,6 +122,8 @@ pub struct Workload {
     pub late_percent: u32,
     #[serde(default = "default_experiments")]
     pub experiments: u64,
+    #[serde(default)]
+    pub update_columns: Vec<String>,
 }
 
 fn default_users() -> u64 {
@@ -158,6 +173,7 @@ pub struct Generator {
     named_attr_rows: Vec<AtomicU64>,
     seed: u64,
     rows_per_event_hour: u64,
+    pk_lookup_batch: usize,
 }
 
 fn time_array(values: Vec<i64>) -> ArrayRef {
@@ -170,16 +186,29 @@ impl Generator {
         workload_path: &Path,
         seed: u64,
         rows_per_event_hour: u64,
+        pk_lookup_batch: usize,
+        query_filter: &[String],
     ) -> Result<Self> {
         let source = std::fs::read_to_string(schema)?;
-        let workload: Workload = config::Config::builder()
+        let mut workload: Workload = config::Config::builder()
             .add_source(config::File::from(workload_path))
             .build()?
             .try_deserialize()?;
+        if !query_filter.is_empty() {
+            for wanted in query_filter {
+                if !workload.queries.iter().any(|q| q.id == *wanted) {
+                    return Err(format!("unknown query id {wanted:?} in --queries").into());
+                }
+            }
+            workload
+                .queries
+                .retain(|q| query_filter.iter().any(|wanted| wanted == &q.id));
+        }
         if workload.queries.is_empty()
             || workload.queries.iter().any(|query| {
                 query.weight == 0
                     || query.id.is_empty()
+                    || query.window_hours == 0
                     || query.p99_ms.is_some_and(|ms| ms > 86_400_000)
             })
             || workload.queries.iter().enumerate().any(|(index, query)| {
@@ -224,6 +253,11 @@ impl Generator {
                 return Err(format!("undeclared generator column {name}").into());
             }
         }
+        for name in &workload.update_columns {
+            if name != "value" && !spec.columns.contains_key(name) {
+                return Err(format!("undeclared update_columns entry {name}").into());
+            }
+        }
         for name in spec.columns.keys() {
             if !workload.columns.contains_key(name)
                 && !(wide
@@ -242,6 +276,8 @@ impl Generator {
             Field::new("event_sample", DataType::Int64, false),
             Field::new("attr_sample", DataType::Int64, false),
             Field::new("person", DataType::Int64, false),
+            Field::new("device_uid", DataType::Utf8, false),
+            Field::new("trace_hex", DataType::Utf8, false),
             Field::new(
                 "event_time",
                 DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
@@ -292,10 +328,16 @@ impl Generator {
             wide,
             seed,
             rows_per_event_hour,
+            pk_lookup_batch: pk_lookup_batch.max(1),
         };
         for index in 0..generator.workload.queries.len() {
+            let pk_offset = generator.workload.queries[index]
+                .params
+                .iter()
+                .position(|param| *param == Param::PrimaryKeys)
+                .unwrap_or(0);
             generator.workload.queries[index].sql =
-                generator.sql(&generator.workload.queries[index].sql);
+                generator.sql_with_pk_offset(&generator.workload.queries[index].sql, pk_offset);
         }
         Ok(generator)
     }
@@ -382,6 +424,25 @@ impl Generator {
         (mix(sample) % range) as i64
     }
 
+    /// Deterministic 32-character uppercase hex UID (iPhone-style UDID/UUID)
+    /// drawn from the configured device pool with hot-tail skew.
+    fn device_uid(&self, sample: u64) -> String {
+        let pool = self.workload.users.max(1);
+        let range = if sample % 100 < u64::from(self.workload.hot_percent) {
+            (pool / 5).max(1)
+        } else {
+            pool
+        };
+        let bucket = mix(sample) % range;
+        let digest = Sha256::digest(bucket.to_le_bytes());
+        let mut out = String::with_capacity(32);
+        for byte in &digest[..16] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{byte:02X}");
+        }
+        out
+    }
+
     fn experiment_value(&self, ordinal: u64) -> String {
         if self.workload.experiments <= 1 {
             "experiment-a".to_owned()
@@ -391,26 +452,80 @@ impl Generator {
         }
     }
 
-    pub fn request(&self, query: &Query, ordinal: u64, end: i64) -> QueryRequest {
-        let mut request = QueryRequest::new(query.sql.clone());
-        request.params = query
-            .params
-            .iter()
-            .map(|param| match param {
-                Param::Start => time_array(vec![end - HOUR_US]),
-                Param::End => time_array(vec![end]),
-                Param::User => Arc::new(Int64Array::from(vec![
-                    self.person(mix(self.seed ^ ordinal ^ PERSON_SALT)),
-                ])) as ArrayRef,
-                Param::Experiment => {
-                    Arc::new(StringArray::from(vec![self.experiment_value(ordinal)])) as ArrayRef
+    pub fn request(
+        &self,
+        query: &Query,
+        ordinal: u64,
+        end: i64,
+        row_clock: i64,
+        hot_window_percent: u32,
+        active_rows: usize,
+    ) -> QueryRequest {
+        let span = (query.window_hours.max(1) as i64).saturating_mul(HOUR_US);
+        let win_end = if query.lookback_hours == 0 {
+            end
+        } else {
+            let sample = mix(self.seed ^ ordinal ^ WINDOW_SALT);
+            if sample % 100 < u64::from(hot_window_percent) {
+                end
+            } else {
+                let max_shift = (query.lookback_hours as i64)
+                    .saturating_mul(HOUR_US)
+                    .min(end.saturating_sub(EPOCH_US + span))
+                    .max(0);
+                if max_shift == 0 {
+                    end
+                } else {
+                    let shift = (mix(sample) % (max_shift as u64 + 1)) as i64;
+                    end.saturating_sub(shift)
                 }
-            })
-            .collect();
+            }
+        };
+        let win_start = win_end.saturating_sub(span).max(EPOCH_US);
+
+        let mut request = QueryRequest::new(query.sql.clone());
+        let mut params = Vec::new();
+        for param in &query.params {
+            match param {
+                Param::Start => params.push(time_array(vec![win_start])),
+                Param::End => params.push(time_array(vec![win_end])),
+                Param::User => params.push(Arc::new(Int64Array::from(vec![
+                    self.person(mix(self.seed ^ ordinal ^ PERSON_SALT)),
+                ])) as ArrayRef),
+                Param::Device => params.push(Arc::new(StringArray::from(vec![
+                    self.device_uid(mix(self.seed ^ ordinal ^ DEVICE_SALT)),
+                ])) as ArrayRef),
+                Param::Experiment => {
+                    params.push(
+                        Arc::new(StringArray::from(vec![self.experiment_value(ordinal)]))
+                            as ArrayRef,
+                    )
+                }
+                Param::PrimaryKeys => {
+                    let upper = (row_clock.max(1)) as u64;
+                    let active_span = (active_rows as u64).min(upper).max(1);
+                    let active_lo = upper.saturating_sub(active_span);
+                    for idx in 0..self.pk_lookup_batch {
+                        let sample = mix(self.seed ^ ordinal ^ PK_LOOKUP_SALT ^ (idx as u64));
+                        let key = if sample.is_multiple_of(2) {
+                            active_lo + (mix(sample) % active_span)
+                        } else {
+                            mix(sample) % upper
+                        } as i64;
+                        params.push(Arc::new(Int64Array::from(vec![key])) as ArrayRef);
+                    }
+                }
+            }
+        }
+        request.params = params;
         request
     }
 
     pub fn sql(&self, source: &str) -> String {
+        self.sql_with_pk_offset(source, 0)
+    }
+
+    fn sql_with_pk_offset(&self, source: &str, pk_offset: usize) -> String {
         let mut sql = source.to_owned();
         for attribute in &self.workload.attributes {
             let expr = if self.wide {
@@ -447,12 +562,19 @@ impl Generator {
         } else {
             "variant_to_json(value)".into()
         };
+        let pk_list = (1..=self.pk_lookup_batch)
+            .map(|idx| format!("${}", pk_offset + idx))
+            .collect::<Vec<_>>()
+            .join(",");
         sql.replace("{{payload}}", &payload)
+            .replace("{{pk_list}}", &pk_list)
     }
 
     pub fn batch(&self, ids: &[i64], op: Mutation, phase: SchemaPhase) -> Result<RecordBatch> {
-        let corrected = matches!(op, Mutation::Correct);
+        let corrected = matches!(op, Mutation::Correct | Mutation::Update);
         let keys_only = matches!(op, Mutation::Delete);
+        let partial_update =
+            matches!(op, Mutation::Update) && !self.workload.update_columns.is_empty();
         let probe_extra_id = self.probe_extra_id();
         let samples: Vec<u64> = ids
             .iter()
@@ -477,6 +599,14 @@ impl Generator {
         let people: Vec<i64> = ids
             .iter()
             .map(|id| self.person(mix(*id as u64 ^ self.seed ^ PERSON_SALT)))
+            .collect();
+        let device_uids: Vec<String> = ids
+            .iter()
+            .map(|id| self.device_uid(mix(*id as u64 ^ self.seed ^ DEVICE_SALT)))
+            .collect();
+        let trace_hexes: Vec<String> = ids
+            .iter()
+            .map(|id| format!("{:016x}", mix(*id as u64 ^ self.seed ^ ATTR_SALT)))
             .collect();
         let times = ids
             .iter()
@@ -512,6 +642,8 @@ impl Generator {
                 )),
                 Arc::new(Int64Array::from(attr_samples)),
                 Arc::new(Int64Array::from(people)),
+                Arc::new(StringArray::from(device_uids)),
+                Arc::new(StringArray::from(trace_hexes)),
                 time_array(times),
                 Arc::new(BooleanArray::from(vec![corrected; ids.len()])),
                 Arc::new(BooleanArray::from_iter(ids.iter().map(|id| Some(*id < 0)))),
@@ -519,7 +651,14 @@ impl Generator {
         )?;
         let mut columns = Vec::new();
         for (name, expr) in &self.columns {
-            if !keys_only || self.keys.contains(name) {
+            let include = if keys_only {
+                self.keys.contains(name)
+            } else if partial_update {
+                self.keys.contains(name) || self.workload.update_columns.contains(name)
+            } else {
+                true
+            };
+            if include {
                 let evaluated = expr.evaluate(&frame)?.into_array(ids.len())?;
                 let array = if evaluated.data_type() == &DataType::Utf8View {
                     arrow_cast::cast(&evaluated, &DataType::Utf8)?
@@ -529,7 +668,10 @@ impl Generator {
                 columns.push((Field::new(name, array.data_type().clone(), true), array));
             }
         }
-        if !keys_only && !self.workload.columns.contains_key("value") {
+        let include_value = !keys_only
+            && (!partial_update || self.workload.update_columns.iter().any(|c| c == "value"))
+            && !self.workload.columns.contains_key("value");
+        if include_value {
             self.payload(&frame, &samples, &event_samples, phase, &mut columns)?;
         }
         let (fields, arrays): (Vec<_>, Vec<_>) = columns.into_iter().unzip();

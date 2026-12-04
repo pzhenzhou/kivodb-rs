@@ -50,7 +50,7 @@ pub struct FileOverlay {
 /// Immutable roots. All access paths describe the same complete revision prefix.
 #[derive(Clone, Default)]
 pub struct IndexSnapshot {
-    charges: imbl::Vector<Arc<crate::resources::Lease>>,
+    charges: imbl::Vector<(u64, Arc<crate::resources::Lease>)>,
     pub(crate) handoff: Option<Arc<crate::resources::Lease>>,
     pub(crate) primary: OrdMap<EncodedKey, Arc<TailVersion>>,
     live: OrdMap<MemPageId, Arc<LivePage>>,
@@ -62,15 +62,63 @@ impl IndexSnapshot {
         Self::default()
     }
 
-    pub(crate) fn adopt_handoff(
+    /// Filter this snapshot down to revisions strictly above `checkpoint`
+    /// without re-reading or re-encoding raw batches. Surviving revisions keep
+    /// their existing `Q retained` leases; revisions `<= checkpoint` are dropped
+    /// so their leases release as soon as the old view drops.
+    pub(crate) fn rebase_survivors(&self, checkpoint: u64) -> Self {
+        if self.primary.is_empty() && self.live.is_empty() && self.charges.is_empty() {
+            return Self::default();
+        }
+        let mut charges = imbl::Vector::new();
+        for (revision, lease) in &self.charges {
+            if *revision > checkpoint {
+                charges.push_back((*revision, lease.clone()));
+            }
+        }
+        let mut primary = OrdMap::new();
+        let mut estimated_bytes = 0_u64;
+        for (key, version) in &self.primary {
+            if version.stamp.revision > checkpoint {
+                estimated_bytes = estimated_bytes.saturating_add(version.cost);
+                primary.insert(key.clone(), version.clone());
+            }
+        }
+        let mut live = OrdMap::new();
+        for (id, page) in &self.live {
+            if id.revision > checkpoint {
+                estimated_bytes = estimated_bytes.saturating_add(page.bytes());
+                live.insert(*id, page.clone());
+            }
+        }
+        Self {
+            charges,
+            handoff: None,
+            primary,
+            live,
+            overlay: OrdMap::new(),
+            estimated_bytes,
+        }
+    }
+
+    /// Carry forward already-resolved base overlay pages for keys that were
+    /// pre-resolved against the same immutable target checkpoint snapshot.
+    pub(crate) fn inherit_overlay(&mut self, from: &Self) {
+        self.overlay = from.overlay.clone();
+    }
+
+    /// Charge only newly constructed base-overlay bitmaps to `index handoff`.
+    /// Surviving revisions retain their original `Q retained` leases.
+    pub(crate) fn adopt_overlay_handoff(
         &mut self,
         mut lease: crate::resources::Lease,
+        overlay_bytes: u64,
     ) -> Result<(), EngineError> {
-        let retained = self.charges.iter().fold(64_u64 << 10, |sum, charge| {
-            sum.saturating_add(charge.amount("Q retained"))
-        });
-        lease.resize("index handoff", retained, "prepared survivor roots")?;
-        self.charges.clear();
+        if overlay_bytes == 0 {
+            self.handoff = None;
+            return Ok(());
+        }
+        lease.resize("index handoff", overlay_bytes, "prepared survivor overlay")?;
         self.handoff = Some(Arc::new(lease));
         Ok(())
     }
@@ -334,7 +382,31 @@ pub(crate) struct Built {
     pub cpu: Duration,
     pub overrun: bool,
     pub shrinks: Vec<(Arc<crate::resources::Lease>, u64)>,
+    pub retained_bytes: u64,
     pub overlay_bytes: u64,
+    /// Keys absent from `previous.primary()` inserted during this build.
+    /// `None` means the snapshot was rebased and all keys in `roots.primary()`
+    /// must be resolved against the base directory.
+    pub new_keys: Option<Vec<EncodedKey>>,
+}
+impl Built {
+    pub(crate) fn from_rebased(roots: IndexSnapshot, through: u64) -> Self {
+        Self {
+            #[cfg(test)]
+            edits: 0,
+            roots,
+            through,
+            revisions: 0,
+            rows: 0,
+            bytes: 0,
+            cpu: Duration::ZERO,
+            overrun: false,
+            shrinks: Vec::new(),
+            retained_bytes: 0,
+            overlay_bytes: 0,
+            new_keys: None,
+        }
+    }
 }
 pub(crate) fn build(
     previous: &IndexSnapshot,
@@ -379,6 +451,8 @@ fn build_mode(
     let mut bytes: u64 = 0;
     let mut reserved_workspace = 0_u64;
     let mut shrinks = Vec::new();
+    let mut retained_bytes = 0_u64;
+    let mut new_keys = Vec::new();
     for raw in pin.records() {
         builder.revision_live_bytes = 0;
         let mut rev_rows = 0_u64;
@@ -456,7 +530,7 @@ fn build_mode(
                                 mutation
                                     .payload_row
                                     .ok_or_else(|| corrupt("missing payload ordinal"))?,
-                                usize::try_from(builder.limit.saturating_sub(builder.work) / 8)
+                                usize::try_from(builder.limit.saturating_sub(builder.work) / 2)
                                     .unwrap_or(usize::MAX),
                             )
                             .map_err(key_error)?;
@@ -481,16 +555,16 @@ fn build_mode(
                     {
                         continue;
                     }
-                    let cost = 512
-                        + mutation.primary_key.len() as u64 * 8
+                    let cost = 128
+                        + mutation.primary_key.len() as u64
                         + keys.as_ref().map_or(0, |k| {
                             k.named
                                 .iter()
-                                .map(|(_, k)| k.as_bytes().len() as u64 * 8 + 256)
+                                .map(|(_, k)| k.as_bytes().len() as u64 + 48)
                                 .sum::<u64>()
                                 + k.fields
                                     .iter()
-                                    .map(|(_, k)| k.as_bytes().len() as u64 * 8 + 256)
+                                    .map(|(_, k)| k.as_bytes().len() as u64 + 48)
                                     .sum::<u64>()
                         });
                     // Persistent path allocations consume the revision lease.
@@ -503,6 +577,9 @@ fn build_mode(
                         builder.memberships(&old, false)?;
                         builder.roots.estimated_bytes =
                             builder.roots.estimated_bytes.saturating_sub(old.cost);
+                    } else {
+                        builder.charge(size_of::<EncodedKey>() as u64)?;
+                        new_keys.push(primary.clone());
                     }
                     builder.roots.estimated_bytes =
                         builder.roots.estimated_bytes.saturating_add(cost);
@@ -529,17 +606,18 @@ fn build_mode(
                 }
             }
         }
+        let ordmap_nodes = rev_rows.saturating_mul(96).saturating_add(4096);
+        let actual = rev_entry_cost
+            .saturating_add(builder.revision_live_bytes)
+            .saturating_add(ordmap_nodes)
+            .saturating_add(1024);
+        retained_bytes = retained_bytes.saturating_add(actual);
         if let Some(lease) = &raw.q_lease {
-            let ordmap_nodes = rev_rows
-                .saturating_mul(2)
-                .saturating_add(16)
-                .saturating_mul(1024);
-            let actual = rev_entry_cost
-                .saturating_add(builder.revision_live_bytes)
-                .saturating_add(ordmap_nodes)
-                .saturating_add(4096);
             shrinks.push((lease.clone(), actual));
-            builder.roots.charges.push_back(lease.clone());
+            builder
+                .roots
+                .charges
+                .push_back((record.revision, lease.clone()));
         }
         through = record.revision;
         revisions += 1;
@@ -558,7 +636,9 @@ fn build_mode(
         cpu,
         overrun: bytes > config.index_max_input_bytes || cpu > config.index_cpu_budget,
         shrinks,
+        retained_bytes,
         overlay_bytes: 0,
+        new_keys: Some(new_keys),
     })
 }
 fn corrupt(reason: &str) -> EngineError {

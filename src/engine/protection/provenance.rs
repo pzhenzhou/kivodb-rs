@@ -26,112 +26,49 @@ struct Evidence {
     borrowed: BTreeMap<BorrowedPage, Arc<EdgeProof>>,
     outputs: BTreeMap<String, Arc<EdgeProof>>,
 }
+enum EvidenceState {
+    Open(Evidence),
+    Sealed,
+}
+impl EvidenceState {
+    fn open_mut(&mut self) -> Result<&mut Evidence, EngineError> {
+        match self {
+            Self::Open(evidence) => Ok(evidence),
+            Self::Sealed => Err(failure::corrupt("construction already sealed")),
+        }
+    }
 
-/// One producer's namespace. Only this owner can allocate its pack keys.
-/// Clones share protection; callers cannot recreate it from a saved string.
-#[must_use]
-pub(crate) struct Output {
+    fn take(&mut self) -> Result<Evidence, EngineError> {
+        match std::mem::replace(self, Self::Sealed) {
+            Self::Open(evidence) => Ok(evidence),
+            Self::Sealed => Err(failure::corrupt("construction already sealed")),
+        }
+    }
+}
+
+/// Long-lived upload namespace capability shared by transport buffers and
+/// sealed constructions, independent of build-time provenance evidence.
+struct OutputScope {
     publication: String,
     registry: Arc<Registry>,
-    evidence: Mutex<Option<Evidence>>,
     _prefix_pin: Arc<Pin>,
     // No registry lock is held with this lock. Pins are acquired first, then
     // inserted. The temporary pin protects the key during that handoff.
     packs: Mutex<BTreeMap<String, Arc<Pin>>>,
 }
-
-struct ProtectedBytes {
-    bytes: ObjectBytes,
-    _output: Arc<Output>,
-}
-impl AsRef<[u8]> for ProtectedBytes {
-    fn as_ref(&self) -> &[u8] {
-        self.bytes.as_slice()
-    }
-}
-
-impl std::fmt::Debug for Output {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Output")
-            .field("publication", &self.publication)
-            .finish_non_exhaustive()
-    }
-}
-
-/// A verified complete manifest construction. It retains both input and output
-/// capabilities until the new root is installed; identity alone cannot adopt it.
-#[must_use]
-pub(crate) struct Construction {
-    output: Arc<Output>,
-    _inputs: Vec<Arc<Root>>,
-    children: Vec<ObjectIdentity>,
-    digest: [u8; 32],
-    length: u64,
-}
-impl Construction {
-    pub(crate) fn adopt(&self, manifest: ObjectIdentity) -> Result<Arc<Root>, EngineError> {
-        self.output.check_key(&manifest.key)?;
-        if manifest.sha256 != self.digest || manifest.length != self.length {
-            return Err(failure::corrupt("constructed manifest receipt"));
-        }
-        self.output
-            .registry
-            .constructed(manifest, self.children.clone())
-    }
-}
-
-impl Output {
-    pub(crate) fn open(registry: &Arc<Registry>) -> Result<Arc<Self>, EngineError> {
-        let publication = identity::fresh_id();
-        let prefix = format!("rust-analytics-1/checkpoint/{publication}/");
-        let pin = registry.protect(Protection::Prefix(prefix))?;
-        Ok(Arc::new(Self {
-            publication,
-            registry: registry.clone(),
-            evidence: Mutex::new(Some(Evidence::default())),
-            _prefix_pin: pin,
-            packs: Mutex::new(BTreeMap::new()),
-        }))
-    }
-
-    /// Transport clones retain protection even after the publication observer
-    /// ends. The wrapper shares the original bytes without copying or hashing.
-    pub(crate) fn hold_bytes(
-        self: &Arc<Self>,
-        bytes: ObjectBytes,
-    ) -> Result<ObjectBytes, EngineError> {
+impl OutputScope {
+    fn hold_bytes(self: &Arc<Self>, bytes: ObjectBytes) -> Result<ObjectBytes, EngineError> {
         let length = bytes.len();
         Ok(ObjectBytes::from_bytes(
             bytes::Bytes::from_owner(ProtectedBytes {
                 bytes,
-                _output: self.clone(),
+                _scope: self.clone(),
             }),
             length,
         )?)
     }
 
-    pub(crate) fn publication(&self) -> &str {
-        &self.publication
-    }
-
-    /// Allocate and protect before admitting encoding or upload. Retry owners
-    /// retain the returned key; they do not allocate another key on retry.
-    pub(crate) fn new_pack(&self) -> Result<ObjectKey, EngineError> {
-        let key = ObjectKey::new(format!("{PACK_KEY_PREFIX}{}", identity::fresh_id()))?;
-        let pin = self
-            .registry
-            .protect(Protection::Key(key.as_str().into()))?;
-        self.packs
-            .lock()
-            .map_err(poisoned)?
-            .insert(key.as_str().into(), pin);
-        Ok(key)
-    }
-
-    /// A saved key alone is insufficient upload authority. This check requires
-    /// the original live producer and rejects keys owned by another producer.
-    pub(crate) fn check_key(&self, key: &ObjectKey) -> Result<(), EngineError> {
+    fn check_key(&self, key: &ObjectKey) -> Result<(), EngineError> {
         self.registry.check_healthy()?;
         let own_prefix = key
             .as_str()
@@ -152,6 +89,112 @@ impl Output {
             })
         }
     }
+}
+
+/// One producer's namespace and build-time provenance collector. Only this
+/// owner can allocate its pack keys. Clones share protection; callers cannot
+/// recreate it from a saved string.
+#[must_use]
+pub(crate) struct Output {
+    scope: Arc<OutputScope>,
+    evidence: Mutex<EvidenceState>,
+}
+
+struct ProtectedBytes {
+    bytes: ObjectBytes,
+    _scope: Arc<OutputScope>,
+}
+impl AsRef<[u8]> for ProtectedBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+}
+
+impl std::fmt::Debug for Output {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Output")
+            .field("publication", &self.scope.publication)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A verified complete manifest construction. It retains both input and output
+/// capabilities until the new root is installed; identity alone cannot adopt it.
+#[must_use]
+pub(crate) struct Construction {
+    scope: Arc<OutputScope>,
+    _inputs: Vec<Arc<Root>>,
+    children: Vec<ObjectIdentity>,
+    digest: [u8; 32],
+    length: u64,
+}
+impl Construction {
+    pub(crate) fn adopt(&self, manifest: ObjectIdentity) -> Result<Arc<Root>, EngineError> {
+        self.scope.check_key(&manifest.key)?;
+        if manifest.sha256 != self.digest || manifest.length != self.length {
+            return Err(failure::corrupt("constructed manifest receipt"));
+        }
+        self.scope
+            .registry
+            .constructed(manifest, self.children.clone())
+    }
+}
+
+/// Sealed manifest proof together with transport-protected manifest bytes.
+#[must_use]
+pub(crate) struct SealedConstruction {
+    pub(crate) construction: Arc<Construction>,
+    pub(crate) bytes: ObjectBytes,
+}
+
+impl Output {
+    pub(crate) fn open(registry: &Arc<Registry>) -> Result<Arc<Self>, EngineError> {
+        let publication = identity::fresh_id();
+        let prefix = format!("rust-analytics-1/checkpoint/{publication}/");
+        let pin = registry.protect(Protection::Prefix(prefix))?;
+        let scope = Arc::new(OutputScope {
+            publication,
+            registry: registry.clone(),
+            _prefix_pin: pin,
+            packs: Mutex::new(BTreeMap::new()),
+        });
+        Ok(Arc::new(Self {
+            scope,
+            evidence: Mutex::new(EvidenceState::Open(Evidence::default())),
+        }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_bytes(&self, bytes: ObjectBytes) -> Result<ObjectBytes, EngineError> {
+        self.scope.hold_bytes(bytes)
+    }
+
+    pub(crate) fn publication(&self) -> &str {
+        &self.scope.publication
+    }
+
+    /// Allocate and protect before admitting encoding or upload. Retry owners
+    /// retain the returned key; they do not allocate another key on retry.
+    pub(crate) fn new_pack(&self) -> Result<ObjectKey, EngineError> {
+        let key = ObjectKey::new(format!("{PACK_KEY_PREFIX}{}", identity::fresh_id()))?;
+        let pin = self
+            .scope
+            .registry
+            .protect(Protection::Key(key.as_str().into()))?;
+        self.scope
+            .packs
+            .lock()
+            .map_err(poisoned)?
+            .insert(key.as_str().into(), pin);
+        Ok(key)
+    }
+
+    /// A saved key alone is insufficient upload authority. This check requires
+    /// the original live producer and rejects keys owned by another producer.
+    pub(crate) fn check_key(&self, key: &ObjectKey) -> Result<(), EngineError> {
+        self.scope.check_key(key)
+    }
 
     fn proof(
         &self,
@@ -164,6 +207,7 @@ impl Output {
             .sum::<u64>()
             .saturating_add(256);
         let lease = self
+            .scope
             .registry
             .reserve_proof(bytes, "construction reference proof")?;
         Ok(Arc::new(EdgeProof {
@@ -187,10 +231,7 @@ impl Output {
         )?;
         let old = {
             let mut evidence = self.evidence.lock().map_err(poisoned)?;
-            let evidence = evidence
-                .as_mut()
-                .ok_or_else(|| failure::corrupt("construction already sealed"))?;
-            evidence.borrowed.insert(key, proof)
+            evidence.open_mut()?.borrowed.insert(key, proof)
         };
         drop(old);
         Ok(())
@@ -215,11 +256,7 @@ impl Output {
         let proof = self.proof(object, children)?;
         let old = {
             let mut evidence = self.evidence.lock().map_err(poisoned)?;
-            evidence
-                .as_mut()
-                .ok_or_else(|| failure::corrupt("construction already sealed"))?
-                .borrowed
-                .insert(key, proof)
+            evidence.open_mut()?.borrowed.insert(key, proof)
         };
         drop(old);
         Ok(())
@@ -237,9 +274,7 @@ impl Output {
         let proof = self.proof(object, edges::unique(children)?)?;
         let old = {
             let mut evidence = self.evidence.lock().map_err(poisoned)?;
-            let evidence = evidence
-                .as_mut()
-                .ok_or_else(|| failure::corrupt("construction already sealed"))?;
+            let evidence = evidence.open_mut()?;
             if let Some(old) = evidence.outputs.get(&key)
                 && (old.object != proof.object || old.children != proof.children)
             {
@@ -251,22 +286,22 @@ impl Output {
         Ok(())
     }
 
+    /// Seal provenance and attach output-namespace protection to `bytes` so
+    /// transport clones retain pins without copying or re-hashing.
     pub(crate) fn seal(
-        self: &Arc<Self>,
-        bytes: &ObjectBytes,
+        &self,
+        bytes: ObjectBytes,
         inputs: Vec<Arc<Root>>,
-    ) -> Result<Arc<Construction>, EngineError> {
-        if inputs.iter().any(|input| !input.belongs_to(&self.registry)) {
+    ) -> Result<SealedConstruction, EngineError> {
+        if inputs
+            .iter()
+            .any(|input| !input.belongs_to(&self.scope.registry))
+        {
             return Err(failure::corrupt(
                 "root capability belongs to another registry",
             ));
         }
-        let evidence = self
-            .evidence
-            .lock()
-            .map_err(poisoned)?
-            .take()
-            .ok_or_else(|| failure::corrupt("construction already sealed"))?;
+        let evidence = self.evidence.lock().map_err(poisoned)?.take()?;
         // The proof objects remain live while traversal maps hold copied keys
         // and identities. Reserve those two transient representations as well.
         let scratch = evidence
@@ -278,6 +313,7 @@ impl Output {
             .saturating_mul(2)
             .saturating_add(64 << 10);
         let _scratch = self
+            .scope
             .registry
             .reserve_proof(scratch, "construction traversal")?;
         let mut known = BTreeMap::new();
@@ -373,13 +409,19 @@ impl Output {
         if complete != evidence.outputs.len() {
             return Err(failure::corrupt("cyclic constructed graph"));
         }
-        Ok(Arc::new(Construction {
-            output: self.clone(),
-            _inputs: inputs,
-            children,
-            digest: object_store::digest(bytes.as_slice()),
-            length: bytes.len() as u64,
-        }))
+        let digest = object_store::digest(bytes.as_slice());
+        let length = bytes.len() as u64;
+        let bytes = self.scope.hold_bytes(bytes)?;
+        Ok(SealedConstruction {
+            construction: Arc::new(Construction {
+                scope: self.scope.clone(),
+                _inputs: inputs,
+                children,
+                digest,
+                length,
+            }),
+            bytes,
+        })
     }
 }
 

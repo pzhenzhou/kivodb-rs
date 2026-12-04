@@ -36,7 +36,7 @@ async fn durable_drop_detaches_name_before_accepted_work_and_retires_after_reade
     let original_base = view.directories().unwrap().exact.as_ref().unwrap().clone();
     let escaped = original_base.clone();
     *t.inner.hooks.prepare.lock().unwrap() = (true, false, false);
-    let accepted = t.submit_put(batch(vec![-1])).unwrap();
+    let accepted = t.try_submit_put(batch(vec![-1])).unwrap();
     until(|| t.inner.hooks.prepare.lock().unwrap().1).await;
     let receipt = tokio::time::timeout(
         Duration::from_secs(3),
@@ -47,7 +47,7 @@ async fn durable_drop_detaches_name_before_accepted_work_and_retires_after_reade
     .unwrap();
     assert_eq!(receipt.identity.as_ref(), Some(t.identity()));
     assert!(matches!(
-        t.submit_put(batch(vec![3])),
+        t.try_submit_put(batch(vec![3])),
         Err(EngineError::Dropped)
     ));
     assert!(matches!(t.read_view(), Err(EngineError::Dropped)));
@@ -148,7 +148,7 @@ async fn unknown_drop_keeps_barrier_and_exact_receipt_through_restart() {
         Err(CatalogError::OutcomeUnknown { .. })
     ));
     assert!(matches!(
-        t.submit_put(batch(vec![2])),
+        t.try_submit_put(batch(vec![2])),
         Err(EngineError::DropPending { .. })
     ));
     objects.mode.store(0, Ordering::Release);
@@ -215,7 +215,7 @@ async fn backlog_hysteresis_preserves_results_and_rechecks_recovered_tail() {
     let db = Database::open(objects, c, "db".into()).await.unwrap();
     let t = db.writer(t.identity()).unwrap();
     assert!(matches!(
-        t.submit_put(batch(vec![2])),
+        t.try_submit_put(batch(vec![2])),
         Err(EngineError::Backlog { .. })
     ));
     assert!(t.backlog_sample().paused);
@@ -245,7 +245,7 @@ async fn backlog_resumes_after_retained_view_release_past_legacy_result_limit() 
     let view = t.read_view().unwrap();
     checkpoint(&t).await;
     assert!(matches!(
-        t.submit_put(batch(vec![2])),
+        t.try_submit_put(batch(vec![2])),
         Err(EngineError::Backlog {
             reason: "retained view high watermark"
         })
@@ -308,6 +308,7 @@ fn profile_batch(
             ],
         )
         .unwrap(),
+        timeout: None,
     }
 }
 
@@ -400,7 +401,7 @@ async fn profile_integrated_delivery() {
                 );
                 input_bytes += input::input_bytes(&input.records);
                 let begin = Instant::now();
-                tickets.push((t, begin, t.submit_put(input).unwrap()));
+                tickets.push((t, begin, t.try_submit_put(input).unwrap()));
             }
             let completed = futures_util::future::join_all(tickets.into_iter().map(
                 |(t, begin, ticket)| async move {
@@ -495,7 +496,7 @@ async fn definite_drop_rejection_reopens_only_a_live_handle() {
     t.close().await.unwrap();
     t.abort_drop("reject");
     assert!(matches!(
-        t.submit_put(batch(vec![1])),
+        t.try_submit_put(batch(vec![1])),
         Err(EngineError::Closed)
     ));
     objects.mode.store(0, Ordering::Release);
@@ -551,10 +552,10 @@ async fn backlog_reserves_pending_completion_before_assigning_another_id() {
         .unwrap();
     let t = create(&db, "headroom").await;
     *t.inner.hooks.prepare.lock().unwrap() = (true, false, false);
-    let first = t.submit_put(batch(vec![-1])).unwrap();
+    let first = t.try_submit_put(batch(vec![-1])).unwrap();
     until(|| t.inner.hooks.prepare.lock().unwrap().1).await;
     assert!(matches!(
-        t.submit_put(batch(vec![-1])),
+        t.try_submit_put(batch(vec![-1])),
         Err(EngineError::Backlog {
             reason: "accepted completion headroom"
         })
@@ -618,6 +619,7 @@ async fn wal_watermarks_pause_only_the_growing_history_and_refresh_after_restart
                 ],
             )
             .unwrap(),
+            timeout: None,
         };
         match a.put(input).await {
             Ok(_) => (),
@@ -632,7 +634,7 @@ async fn wal_watermarks_pause_only_the_growing_history_and_refresh_after_restart
     })
     .await;
     assert!(matches!(
-        a.submit_put(batch(vec![2])),
+        a.try_submit_put(batch(vec![2])),
         Err(EngineError::Backlog { .. })
     ));
     assert!(b.backlog_sample().wal_bytes.unwrap() < c.backlog.wal_high_bytes);
@@ -693,7 +695,7 @@ async fn profile_automatic_backlog_delivery() {
         loop {
             assert!(started.elapsed() < Duration::from_secs(60));
             let start = Instant::now();
-            match t.submit_put(batch(vec![1, 1])) {
+            match t.try_submit_put(batch(vec![1, 1])) {
                 Ok(ticket) => {
                     originals.push(ticket.wait().await.unwrap());
                     latencies.push(start.elapsed().as_micros());
@@ -837,7 +839,7 @@ async fn blocked_reclaim_keeps_other_observations_fresh_and_close_drains() {
     b.inner.backlog.lock().unwrap().fail_observation = true;
     until(|| b.backlog_sample().wal_bytes.is_none()).await;
     assert!(matches!(
-        b.submit_put(batch(vec![3])),
+        b.try_submit_put(batch(vec![3])),
         Err(EngineError::Backlog {
             reason: "WAL observation unavailable or stale"
         })

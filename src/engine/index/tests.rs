@@ -341,12 +341,13 @@ fn multi_key_put_reservation_bounds_snapshot_roots_without_secondary_maps() {
                 .sum::<u64>()
     };
     let retained = 1_u64 << 30;
+    let raw_retained = 512_u64 << 20;
     let single_key_bytes = key_bytes_for(&single_definition, &single_batch);
     let eight_key_bytes = key_bytes_for(&eight_definition, &eight_batch);
     let (single_state, single_scratch) =
-        config::index_revision_cost(1, single_key_bytes, 1, 1, 1, retained);
+        config::index_revision_cost(1, single_key_bytes, 1, 1, 1, retained, raw_retained);
     let (eight_state, eight_scratch) =
-        config::index_revision_cost(1, eight_key_bytes, 8, 8, 1, retained);
+        config::index_revision_cost(1, eight_key_bytes, 8, 8, 1, retained, raw_retained);
 
     assert!(eight_state > single_state);
     assert!(eight_scratch > single_scratch);
@@ -394,16 +395,9 @@ fn multi_key_put_reservation_bounds_snapshot_roots_without_secondary_maps() {
         cumulative_bytes: raw_bytes,
         retention: Arc::new(Retention::new(None)),
         ingested_at: Instant::now(),
+        tail_bounds: std::sync::OnceLock::new(),
     });
-    let mut root = imbl::OrdMap::new();
-    root.insert(1, record);
-    let pin = RunPin {
-        reader: None,
-        identity: eight_definition.identity().clone(),
-        after: 0,
-        through: 1,
-        root,
-    };
+    let pin = RunPin::from_records(eight_definition.identity().clone(), 0, [record]);
     let write_config = WriteConfig {
         index_workspace_bytes: eight_scratch + raw_bytes,
         ..Default::default()

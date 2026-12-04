@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use datafusion::common::ScalarValue;
 use kivodb::api::{
-    Delete, EngineError, Put, QueryRequest, QueryableTracker, Reader, RecordCursor, Visibility,
-    Writer,
+    Delete, EngineError, Put, QueryRequest, QueryableTracker, Reader, RecordCursor, Update,
+    Visibility, Writer,
 };
 use kivodb::catalog::{AnalyticsSpec, CreateOptions, PhysicalLayoutSpec};
 use kivodb::common::config::{AnalyticsFormatLimits, KivoConfig, S3Config};
@@ -46,6 +46,7 @@ fn main() -> Result<()> {
     };
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
+        .thread_name("bench-driver")
         .enable_all()
         .build()?
         .block_on(run(settings))
@@ -126,6 +127,8 @@ async fn run(settings: Settings) -> Result<()> {
         &settings.workload,
         settings.seed,
         settings.effective_rows_per_event_hour(),
+        settings.pk_lookup_batch,
+        &settings.queries,
     )?);
     let (config, store) = build_engine(&settings, local.path(), &run_id)?;
     let intervals = File::create(report_dir.join("intervals.jsonl"))?;
@@ -199,6 +202,7 @@ async fn run(settings: Settings) -> Result<()> {
                 )
                 .await?;
             let table = db.writer(&receipt.identity)?;
+            let initial_rows = settings.effective_initial_rows() as u64;
             let mut run = Run {
                 cfg: &settings,
                 generator: generator.clone(),
@@ -206,7 +210,7 @@ async fn run(settings: Settings) -> Result<()> {
                 db: &db,
                 keys: schedule::Keys::new(&settings),
                 intervals,
-                live_rows: settings.preload_rows as u64,
+                live_rows: initial_rows,
                 origin: start,
                 id: &run_id,
                 local: local.path(),
@@ -249,14 +253,14 @@ async fn run(settings: Settings) -> Result<()> {
 }
 
 impl Run<'_> {
-    async fn preload(&self) -> Result<f64> {
+    async fn load_rows(&self, start_id: i64, count: usize, phase: SchemaPhase) -> Result<f64> {
         let settings = self.cfg;
         let generator = self.generator.clone();
         let batch_rows = settings.effective_preload_batch_rows();
         let max_in_flight = settings.write_concurrency.max(1);
         let load_start = Instant::now();
         let mut in_flight: JoinSet<Result<()>> = JoinSet::new();
-        for start_row in (0..settings.preload_rows).step_by(batch_rows) {
+        for offset in (0..count).step_by(batch_rows) {
             while in_flight.len() >= max_in_flight {
                 let completed = in_flight
                     .join_next()
@@ -264,14 +268,16 @@ impl Run<'_> {
                     .ok_or("preload task disappeared")?;
                 completed??;
             }
-            let end_row = (start_row + batch_rows).min(settings.preload_rows);
-            let ids: Vec<i64> = (start_row..end_row).map(|row| row as i64).collect();
+            let end_offset = (offset + batch_rows).min(count);
+            let ids: Vec<i64> = (offset..end_offset)
+                .map(|row| start_id + row as i64)
+                .collect();
             let table = self.table.clone();
             let task_generator = generator.clone();
             let deadline_seconds = settings.deadline_seconds;
             in_flight.spawn(async move {
                 let batch = tokio::task::spawn_blocking(move || {
-                    task_generator.batch(&ids, Mutation::Insert, SchemaPhase::Initial)
+                    task_generator.batch(&ids, Mutation::Insert, phase)
                 })
                 .await
                 .map_err(|err| format!("preload builder failed: {err}"))??;
@@ -279,14 +285,21 @@ impl Run<'_> {
                     Instant::now() + Duration::from_secs(deadline_seconds.max(30));
                 let mut backoff = Duration::from_millis(10);
                 let ticket = loop {
-                    match table.submit_put(Put {
-                        records: batch.clone(),
-                    }) {
+                    let remaining = submit_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err("preload submission deadline expired".into());
+                    }
+                    match table
+                        .submit_put(Put::with_timeout(batch.clone(), remaining))
+                        .await
+                    {
                         Ok(ticket) => break ticket,
                         Err(err)
                             if matches!(
                                 err,
-                                EngineError::Backlog { .. } | EngineError::ReservationRejected(_)
+                                EngineError::Backlog { .. }
+                                    | EngineError::ReservationRejected(_)
+                                    | EngineError::AdmissionTimeout { .. }
                             ) && Instant::now() < submit_deadline =>
                         {
                             tokio::time::sleep(backoff).await;
@@ -315,7 +328,10 @@ impl Run<'_> {
     ) -> Result<()> {
         let settings = self.cfg;
         let generator = self.generator.clone();
-        let load_seconds = self.preload().await?;
+        let initial_rows = settings.effective_initial_rows();
+        let load_seconds = self
+            .load_rows(0, initial_rows, SchemaPhase::Initial)
+            .await?;
         let drain_start = Instant::now();
         round::drain(&self.table, Duration::from_secs(settings.drain_seconds)).await?;
         report["preload"] = json!({
@@ -323,16 +339,62 @@ impl Run<'_> {
             "initialize_s": initialized.as_secs_f64(),
             "ack_seconds": load_seconds,
             "generated_attributes": generator.path_sample(),
-            "confirmed_rows": settings.preload_rows,
-            "confirmed_rows_per_s": settings.preload_rows as f64 / load_seconds,
+            "confirmed_rows": initial_rows,
+            "confirmed_rows_per_s": initial_rows as f64 / load_seconds,
             "drain_s": drain_start.elapsed().as_secs_f64(),
             "end": round::boundary(&self.table, self.db)?,
         });
         let plans = schedule::round_plans(settings);
+        if settings.warmup_seconds > 0 && settings.read_qps > 0.0 {
+            let warmup_rate = plans
+                .first()
+                .map(|plan| plan.read_rate)
+                .filter(|&rate| rate > 0.0)
+                .unwrap_or(settings.read_qps);
+            let warmup = self
+                .warmup(warmup_rate, Duration::from_secs(settings.warmup_seconds))
+                .await?;
+            report["warmup"] = warmup;
+            report["cache_state"] = json!(format!(
+                "warmed for {}s read-only after preload and checkpoint",
+                settings.warmup_seconds
+            ));
+            metrics::persist(dir, report)?;
+        }
         let has_checks =
             !generator.workload.checks.is_empty() || generator.workload.history_check.is_some();
         for plan in plans {
             report["first_failing_round"] = json!(plan.round_id);
+            let mut topup_info = Value::Null;
+            if let Some(target) = plan.target_rows
+                && (target as u64) > self.live_rows
+            {
+                let delta = (target as u64 - self.live_rows) as usize;
+                let from = self.keys.next;
+                let phase = if plan.mixed_index.is_some_and(|index| index > 0) {
+                    SchemaPhase::Evolved
+                } else {
+                    SchemaPhase::Initial
+                };
+                let ack_s = self.load_rows(from, delta, phase).await?;
+                self.keys.append_preloaded(from, from + delta as i64);
+                self.live_rows += delta as u64;
+                let topup_drain = Instant::now();
+                round::drain(&self.table, Duration::from_secs(settings.drain_seconds)).await?;
+                let topup_warmup = if settings.warmup_seconds > 0 && plan.read_rate > 0.0 {
+                    self.warmup(plan.read_rate, Duration::from_secs(settings.warmup_seconds))
+                        .await?
+                } else {
+                    Value::Null
+                };
+                topup_info = json!({
+                    "target_rows": target,
+                    "added_rows": delta,
+                    "ack_seconds": ack_s,
+                    "drain_s": topup_drain.elapsed().as_secs_f64(),
+                    "warmup": topup_warmup,
+                });
+            }
             let activates_paths = plan.mixed_index == Some(0);
             let already_evolved = plan.mixed_index.is_some_and(|index| index > 0);
             let mut measured = self
@@ -343,8 +405,12 @@ impl Run<'_> {
                     plan.duration,
                     activates_paths,
                     already_evolved,
+                    plan.target_rows,
                 )
                 .await?;
+            if !topup_info.is_null() {
+                measured["topup"] = topup_info;
+            }
             // Run correctness probes after the first mixed round drains so probe traffic
             // cannot race with the round barrier or contaminate timed scan/cache counters.
             if activates_paths && has_checks {
@@ -411,16 +477,30 @@ async fn verify(table: &WriteTable, generator: &Generator, policies: &[Policy]) 
     table
         .put(Put {
             records: generator.batch(&initial_ids, Mutation::Insert, SchemaPhase::Evolved)?,
+            timeout: None,
         })
         .await?;
-    table
-        .put(Put {
-            records: generator.batch(&[-1, -2, -3], Mutation::Correct, SchemaPhase::Evolved)?,
-        })
-        .await?;
+    if !generator.workload.update_columns.is_empty() {
+        table
+            .update(Update::new(generator.batch(
+                &[-1, -2, -3],
+                Mutation::Update,
+                SchemaPhase::Evolved,
+            )?))
+            .await?;
+    } else {
+        table
+            .put(Put::new(generator.batch(
+                &[-1, -2, -3],
+                Mutation::Correct,
+                SchemaPhase::Evolved,
+            )?))
+            .await?;
+    }
     let last = table
         .delete(Delete {
             keys: generator.batch(&[-3], Mutation::Delete, SchemaPhase::Evolved)?,
+            timeout: None,
         })
         .await?;
     let mut modes = policies.to_vec();

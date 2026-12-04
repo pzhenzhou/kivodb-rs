@@ -1,4 +1,5 @@
 //! Foyer values and the instance's two cache tiers.
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,9 +15,11 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use vortex::buffer::ByteBuffer;
 use vortex::file::Footer;
+use vortex::scan::selection::Selection;
 
 use crate::common::config::KivoConfig;
 use crate::domain::error::EngineError;
+use crate::format::row_selection::SelectionPage;
 use crate::storage::analytics::ObjectRef;
 
 type Tiers = HybridCache<StoreKey, CacheValue>;
@@ -68,14 +71,28 @@ impl Code for StoreKey {
 #[derive(Clone, Debug)]
 pub(super) enum CacheValue {
     Bytes(ByteBuffer),
-    Footer(Footer),
+    Footer {
+        footer: Footer,
+        checksums: Arc<[u32]>,
+    },
+    SelectionPages {
+        pages: Arc<BTreeMap<u64, SelectionPage>>,
+        bytes: usize,
+    },
+    Visible {
+        selection: Option<Selection>,
+        bytes: usize,
+    },
 }
 
 impl CacheValue {
     pub(super) fn weight(&self) -> usize {
         match self {
             Self::Bytes(bytes) => bytes.len(),
-            Self::Footer(footer) => footer.approx_byte_size().unwrap_or(usize::MAX),
+            Self::Footer { footer, checksums } => footer
+                .approx_byte_size()
+                .map_or(usize::MAX, |size| size.saturating_add(checksums.len() * 4)),
+            Self::SelectionPages { bytes, .. } | Self::Visible { bytes, .. } => *bytes,
         }
     }
 }
@@ -84,7 +101,9 @@ impl Code for CacheValue {
     fn encode(&self, writer: &mut impl Write) -> foyer::Result<()> {
         match self {
             Self::Bytes(bytes) => writer.write_all(bytes.as_slice()).map_err(Error::io_error),
-            Self::Footer(_) => Err(Error::new(ErrorKind::Unsupported, "footer is memory-only")),
+            Self::Footer { .. } | Self::SelectionPages { .. } | Self::Visible { .. } => {
+                Err(Error::new(ErrorKind::Unsupported, "value is memory-only"))
+            }
         }
     }
 
@@ -228,6 +247,11 @@ impl Store {
         self.cache.get()?.as_ref()
     }
 
+    pub(super) fn is_warmable(&self) -> bool {
+        self.tiers()
+            .is_some_and(|cache| cache.memory().capacity() > 0)
+    }
+
     #[cfg(test)]
     pub(super) async fn flush_bytes(&self) -> usize {
         let cache = self.tiers().unwrap();
@@ -292,15 +316,14 @@ impl Store {
         }
         #[cfg(test)]
         self.hooks.admitted(key, &value);
-        let properties = if matches!(value, CacheValue::Footer(_)) {
-            HybridCacheProperties::default().with_location(Location::InMem)
-        } else {
+        let properties = if matches!(value, CacheValue::Bytes(_)) {
             HybridCacheProperties::default()
+        } else {
+            HybridCacheProperties::default().with_location(Location::InMem)
         };
         drop(cache.insert_with_properties(key, value, properties));
     }
 
-    #[cfg(test)]
     pub(super) fn remove(&self, key: &StoreKey) {
         if let Some(cache) = self.tiers() {
             cache.remove(key);

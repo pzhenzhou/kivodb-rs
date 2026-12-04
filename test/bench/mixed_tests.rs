@@ -19,14 +19,16 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use arrow_array::{Array, BooleanArray, Int32Array, Int64Array, StringArray};
+use arrow_array::{
+    Array, BooleanArray, Int32Array, Int64Array, StringArray, TimestampMicrosecondArray,
+};
 use kivodb::ddl::parse_create_table;
 use serde_json::json;
 
 use crate::operation::{Job, Mutation};
 use crate::round::{Lane, Peaks, QueuedJob};
-use crate::schedule::Clock;
-use crate::settings::{Arrival, Settings};
+use crate::schedule::{Clock, Keys};
+use crate::settings::{Arrival, Policy, Settings};
 use crate::workload::{Generator, SchemaPhase};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -38,6 +40,8 @@ fn fault_workload_has_independent_dimensions_and_consistent_corrections() {
         Path::new("test/bench/workloads/fault.toml"),
         47,
         100_000,
+        16,
+        &[],
     )
     .unwrap();
     let ids: Vec<i64> = (0..20_000).collect();
@@ -172,6 +176,8 @@ fn behavior_workload_has_independent_groups_multi_attributes_and_non_constant_va
         Path::new("test/bench/workloads/behavior.toml"),
         47,
         100_000,
+        16,
+        &[],
     )
     .unwrap();
     let wide_gen = Generator::load(
@@ -179,6 +185,8 @@ fn behavior_workload_has_independent_groups_multi_attributes_and_non_constant_va
         Path::new("test/bench/workloads/behavior.toml"),
         47,
         100_000,
+        16,
+        &[],
     )
     .unwrap();
     assert_eq!(dynamic_gen.physical_columns, 10);
@@ -575,4 +583,454 @@ fn duration_flag_splits_total_measurement_time_and_enforces_mutual_exclusion() {
     .unwrap();
     assert_eq!(cli_round.duration, None);
     assert_eq!(cli_round.round_seconds, 5);
+}
+
+#[test]
+fn device_rich_workload_generates_uid_event_names_and_tiered_dynamic_payloads() {
+    let generator = Generator::load(
+        Path::new("test/bench/workloads/device-rich.sql"),
+        Path::new("test/bench/workloads/device-rich.toml"),
+        47,
+        50_000,
+        16,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(generator.workload.queries.len(), 7);
+    let weight_sum: u32 = generator.workload.queries.iter().map(|q| q.weight).sum();
+    assert_eq!(weight_sum, 100, "device-rich query weights must sum to 100");
+    assert_eq!(generator.workload.checks.len(), 4);
+    assert_eq!(
+        generator.workload.update_columns,
+        vec!["site_id", "is_fault", "fault_code"]
+    );
+
+    let ids: Vec<i64> = (0..1_000).collect();
+    let batch = generator
+        .batch(&ids, Mutation::Insert, SchemaPhase::Evolved)
+        .unwrap();
+
+    let device_ids = batch
+        .column_by_name("device_id")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let event_names = batch
+        .column_by_name("event_name")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let value_col = batch.column_by_name("value").unwrap();
+    assert_eq!(
+        value_col.null_count(),
+        0,
+        "device-rich dynamic value column must be populated on every row"
+    );
+
+    let mut distinct_devices = HashSet::new();
+    let mut distinct_events = HashSet::new();
+    for row in 0..ids.len() {
+        let uid = device_ids.value(row);
+        assert_eq!(uid.len(), 32, "device_id must be a 32-char hex UID: {uid}");
+        assert!(
+            uid.bytes().all(|b| b.is_ascii_hexdigit()),
+            "device_id must be hex: {uid}"
+        );
+        distinct_devices.insert(uid.to_owned());
+
+        let event = event_names.value(row);
+        assert!(
+            (6..=8).contains(&event.len()),
+            "event_name must be 6..=8 chars: {event}"
+        );
+        distinct_events.insert(event.to_owned());
+    }
+    assert!(
+        distinct_devices.len() > 800,
+        "expected high device_id cardinality, got {}",
+        distinct_devices.len()
+    );
+    assert_eq!(
+        distinct_events.len(),
+        16,
+        "expected all 16 configured 6-8 char event names, got {:?}",
+        distinct_events
+    );
+
+    let sample = generator.path_sample();
+    let hist = sample["generated_rows_by_field_count"].as_array().unwrap();
+    let total_fields: u64 = hist
+        .iter()
+        .enumerate()
+        .map(|(fields, count)| fields as u64 * count.as_u64().unwrap())
+        .sum();
+    let avg_fields = total_fields as f64 / ids.len() as f64;
+    assert!(
+        avg_fields >= 7.0,
+        "device-rich rows should average >= 7 dynamic keys, got {avg_fields:.2}"
+    );
+    assert!(
+        sample["distinct_generated_paths"].as_u64().unwrap() >= 80,
+        "expected >= 80 distinct dynamic paths, got {}",
+        sample["distinct_generated_paths"]
+    );
+
+    // Partial update batch must carry only primary key + update_columns.
+    let partial = generator
+        .batch(&[0, 1, 2, 3], Mutation::Update, SchemaPhase::Evolved)
+        .unwrap();
+    let partial_schema = partial.schema();
+    let partial_cols: HashSet<&str> = partial_schema
+        .fields()
+        .iter()
+        .map(|field| field.name().as_str())
+        .collect();
+    assert_eq!(
+        partial_cols,
+        HashSet::from(["event_id", "site_id", "is_fault", "fault_code"]),
+        "partial Mutation::Update must project only PK + update_columns"
+    );
+
+    // Verify Param::Device produces a 32-char uppercase hex UID for device-timeline queries.
+    let timeline = generator
+        .workload
+        .queries
+        .iter()
+        .find(|q| q.id == "device-timeline")
+        .unwrap();
+    let req = generator.request(
+        timeline,
+        1,
+        workload::EPOCH_US + workload::HOUR_US,
+        50_000,
+        70,
+        20_000,
+    );
+    assert_eq!(req.params.len(), 3);
+    let param_uid = req.params[0]
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap()
+        .value(0);
+    assert_eq!(param_uid.len(), 32);
+    assert!(param_uid.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    // Verify pk-point-lookup expands {{pk_list}} to $1..$16 and binds 16 valid keys in [0, row_clock).
+    let pk_query = generator
+        .workload
+        .queries
+        .iter()
+        .find(|q| q.id == "pk-point-lookup")
+        .unwrap();
+    assert!(
+        pk_query.sql.contains("$1,$2") && pk_query.sql.contains("$16"),
+        "pk-point-lookup must expand {{pk_list}} to 16 placeholders: {}",
+        pk_query.sql
+    );
+    let pk_req = generator.request(
+        pk_query,
+        7,
+        workload::EPOCH_US + workload::HOUR_US,
+        50_000,
+        70,
+        10_000,
+    );
+    assert_eq!(pk_req.params.len(), 16);
+    for param in &pk_req.params {
+        let key = param
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0);
+        assert!(
+            (0..50_000).contains(&key),
+            "pk-point-lookup key {key} out of live range [0, 50_000)"
+        );
+    }
+}
+
+#[test]
+fn queries_filter_lookback_windows_and_independent_policy_ordinals_work() {
+    let filter = vec!["distinct-devices".to_owned(), "pk-point-lookup".to_owned()];
+    let filtered = Generator::load(
+        Path::new("test/bench/workloads/device-rich.sql"),
+        Path::new("test/bench/workloads/device-rich.toml"),
+        47,
+        50_000,
+        8,
+        &filter,
+    )
+    .unwrap();
+    let ids: Vec<&str> = filtered
+        .workload
+        .queries
+        .iter()
+        .map(|q| q.id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["distinct-devices", "pk-point-lookup"]);
+
+    assert!(
+        Generator::load(
+            Path::new("test/bench/workloads/device-rich.sql"),
+            Path::new("test/bench/workloads/device-rich.toml"),
+            47,
+            50_000,
+            8,
+            &["does-not-exist".to_owned()],
+        )
+        .is_err(),
+        "unknown query id in --queries must fail load"
+    );
+
+    // Hot vs cold lookback windows on distinct-devices (window=4h, lookback=24h).
+    let query = &filtered.workload.queries[0];
+    let end = workload::EPOCH_US + 30 * workload::HOUR_US;
+    for ordinal in 0..32u64 {
+        let hot = filtered.request(query, ordinal, end, 1_500_000, 100, 100_000);
+        let hot_end = hot.params[1]
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .unwrap()
+            .value(0);
+        assert_eq!(
+            hot_end, end,
+            "hot_window_percent=100 must pin window to end"
+        );
+    }
+    let mut shifted = 0usize;
+    for ordinal in 0..32u64 {
+        let cold = filtered.request(query, ordinal, end, 1_500_000, 0, 100_000);
+        let cold_start = cold.params[0]
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .unwrap()
+            .value(0);
+        let cold_end = cold.params[1]
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .unwrap()
+            .value(0);
+        assert_eq!(cold_end - cold_start, 4 * workload::HOUR_US);
+        assert!(cold_end <= end && cold_end >= end - 24 * workload::HOUR_US);
+        if cold_end < end {
+            shifted += 1;
+        }
+    }
+    assert!(
+        shifted >= 28,
+        "hot_window_percent=0 should shift lookback windows earlier, got {shifted}/32"
+    );
+
+    // Consecutive reads across different policies must carry distinct independent ordinals.
+    let settings = Settings {
+        policies: vec![Policy::RealTime, Policy::WaitIndexed, Policy::Indexed],
+        ..Settings::default()
+    };
+    let mut ordinals = HashSet::new();
+    for step in 0..9u64 {
+        let Job::Read { ordinal, .. } = schedule::read(&settings, &filtered, 1, step, 50_000)
+        else {
+            panic!("expected read job");
+        };
+        ordinals.insert(ordinal);
+    }
+    assert_eq!(
+        ordinals.len(),
+        9,
+        "every scheduled read across policies must get an independent ordinal"
+    );
+}
+
+#[test]
+fn row_steps_flag_generates_scale_plans_and_validates_strictly() {
+    let defaults = Settings::default();
+    assert_eq!(
+        defaults.schema,
+        Path::new("test/bench/workloads/device-rich.sql")
+    );
+    assert_eq!(
+        defaults.workload,
+        Path::new("test/bench/workloads/device-rich.toml")
+    );
+    assert_eq!(
+        (
+            defaults.insert_weight,
+            defaults.update_weight,
+            defaults.correct_weight,
+            defaults.delete_weight,
+        ),
+        (85, 10, 3, 2)
+    );
+
+    let stepped = Settings::load_from(lexopt::Parser::from_args([
+        "--row-steps",
+        "1000000,2000000,3000000",
+        "--steps",
+        "1",
+        "--round-seconds",
+        "60",
+    ]))
+    .unwrap()
+    .unwrap();
+    assert_eq!(stepped.effective_initial_rows(), 1_000_000);
+    let plans = schedule::round_plans(&stepped);
+    assert_eq!(plans.len(), 3);
+    let targets: Vec<Option<usize>> = plans.iter().map(|p| p.target_rows).collect();
+    assert_eq!(
+        targets,
+        vec![Some(1_000_000), Some(2_000_000), Some(3_000_000)]
+    );
+
+    // Multiple write steps per row-step scale: target_rows triggers topup on step 0 of each scale.
+    let multi = Settings::load_from(lexopt::Parser::from_args([
+        "--row-steps",
+        "500,1000",
+        "--steps",
+        "0.5,1",
+        "--batch-rows",
+        "10",
+        "--active-rows",
+        "100",
+    ]))
+    .unwrap()
+    .unwrap();
+    let multi_plans = schedule::round_plans(&multi);
+    assert_eq!(multi_plans.len(), 4);
+    assert_eq!(
+        multi_plans
+            .iter()
+            .map(|p| p.target_rows)
+            .collect::<Vec<_>>(),
+        vec![Some(500), None, Some(1000), None]
+    );
+
+    // Invalid row_steps combinations are rejected.
+    for bad in [
+        vec!["--row-steps", "2000,1000"],
+        vec!["--row-steps", "1000,1000"],
+        vec!["--row-steps", "0,1000"],
+        vec!["--row-steps", "1000,2000", "--preload-rows", "500"],
+    ] {
+        assert!(
+            Settings::load_from(lexopt::Parser::from_args(bad.clone())).is_err(),
+            "expected invalid CLI args {bad:?} to fail"
+        );
+    }
+
+    // Default 4-write weights exercise all four Mutation variants in Keys::job.
+    let mut keys = Keys::new(&defaults);
+    let mut seen = HashSet::new();
+    for step in 0..500u64 {
+        let Job::Write { op, .. } = keys
+            .job(&defaults, workload::mix(step ^ 47), SchemaPhase::Initial)
+            .unwrap()
+        else {
+            panic!("expected write job");
+        };
+        seen.insert(op.name());
+    }
+    assert_eq!(
+        seen,
+        HashSet::from(["insert", "update", "correct", "delete"]),
+        "default weights must generate all four write mutation types"
+    );
+}
+
+#[test]
+fn warmup_seconds_flag_parses_defaults_and_validates() {
+    let defaults = Settings::default();
+    assert_eq!(defaults.warmup_seconds, 0);
+
+    let parsed = Settings::load_from(lexopt::Parser::from_args([
+        "--warmup-seconds",
+        "30",
+        "--duration",
+        "20s",
+        "--steps",
+        "1",
+    ]))
+    .unwrap()
+    .unwrap();
+    assert_eq!(parsed.warmup_seconds, 30);
+    let plans = schedule::round_plans(&parsed);
+    assert_eq!(plans.len(), 2);
+    assert_eq!(plans[0].duration.as_secs(), 10);
+    assert_eq!(plans[1].duration.as_secs(), 10);
+
+    let disabled = Settings::load_from(lexopt::Parser::from_args(["--warmup-seconds", "0"]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(disabled.warmup_seconds, 0);
+
+    assert!(
+        Settings::load_from(lexopt::Parser::from_args(["--warmup-seconds", "86401"])).is_err(),
+        "warmup exceeding 24h must fail validation"
+    );
+}
+
+#[test]
+fn proc_task_stat_parser_and_thread_group_deltas_handle_linux_comm_truncation() {
+    // Linux truncates /proc/<pid>/task/<tid>/stat comm to 15 bytes and may include spaces/parens.
+    assert_eq!(resources::thread_group("kivodb-read"), "read");
+    assert_eq!(resources::thread_group("kivodb-write"), "write");
+    assert_eq!(resources::thread_group("kivodb-index"), "index");
+    assert_eq!(resources::thread_group("kivodb-checkpoi"), "checkpoint");
+    assert_eq!(resources::thread_group("kivodb-maintena"), "maintenance");
+    assert_eq!(resources::thread_group("bench-driver"), "driver");
+    assert_eq!(resources::thread_group("kivodb-shutdown"), "other");
+
+    let stat_line =
+        "12345 (kivodb-checkpoi) R 1 123 123 0 -1 4194304 100 0 0 0 420 35 0 0 20 0 12 0 999";
+    assert_eq!(
+        resources::parse_task_stat(stat_line),
+        Some(("kivodb-checkpoi".to_owned(), 455))
+    );
+    let weird_comm = "77 (worker (io) 1) S 1 1 1 0 -1 0 0 0 0 0 10 5 0 0";
+    assert_eq!(
+        resources::parse_task_stat(weird_comm),
+        Some(("worker (io) 1".to_owned(), 15))
+    );
+    assert_eq!(resources::parse_task_stat("malformed line"), None);
+
+    let mut peaks = Peaks::default();
+    peaks.observe(
+        &json!({
+            "thread_cpu_s": {"read": 10.0, "write": 2.5, "checkpoint": 1.0, "driver": 0.5}
+        }),
+        0,
+    );
+    peaks.observe(
+        &json!({
+            "thread_cpu_s": {"read": 14.5, "write": 5.0, "checkpoint": 3.25, "driver": 1.5}
+        }),
+        0,
+    );
+    let delta = peaks.thread_cpu_seconds().expect("thread cpu delta");
+    assert!((delta["read"] - 4.5).abs() < 1e-9);
+    assert!((delta["write"] - 2.5).abs() < 1e-9);
+    assert!((delta["checkpoint"] - 2.25).abs() < 1e-9);
+    assert!((delta["driver"] - 1.0).abs() < 1e-9);
+}
+
+#[test]
+fn growing_index_backlog_ignores_normal_pipeline_jitter_and_catches_real_growth() {
+    assert_eq!(round::growing_index_backlog(&[0, 42_590, 127_799]), None);
+    assert_eq!(
+        round::growing_index_backlog(&[0, 500_000, round::GROWING_INDEX_BACKLOG_MIN_BYTES]),
+        None
+    );
+    assert_eq!(
+        round::growing_index_backlog(&[
+            200_000,
+            700_000,
+            round::GROWING_INDEX_BACKLOG_MIN_BYTES + 1
+        ]),
+        Some([200_000, 700_000, round::GROWING_INDEX_BACKLOG_MIN_BYTES + 1])
+    );
+    assert_eq!(
+        round::growing_index_backlog(&[2_000_000, 3_000_000, 2_500_000]),
+        None
+    );
 }

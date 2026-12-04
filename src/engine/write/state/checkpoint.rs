@@ -214,9 +214,25 @@ pub struct CheckpointSample {
     pub local_read_bytes: u64,
     pub cleaned_bytes: u64,
     pub upload_attempt_bytes: u64,
+    pub data_files: u64,
+    pub shredded_data_files: u64,
+    pub shred_workspace_skips: u64,
     pub build_queue: Duration,
     pub upload_cpu_queue: Duration,
+    pub upload_admission_wait: Duration,
     pub prepare_install_cpu_queue: Duration,
+    pub sort_winners: Duration,
+    pub data_encode: Duration,
+    pub upload_files: Duration,
+    pub freeze: Duration,
+    pub overlay_rebase: Duration,
+    pub exact_prepare: Duration,
+    pub exact_shard_upload: Duration,
+    pub exact_install: Duration,
+    pub exact_shards_rewritten: u64,
+    pub exact_shard_max_upload: Duration,
+    pub exact_shard_max_bytes: u64,
+    pub exact_shard_total_bytes: u64,
     pub publication_id: Option<String>,
     pub publication_age: Option<Duration>,
     pub attempts: u64,
@@ -268,8 +284,12 @@ struct Stats {
     local_read_bytes: u64,
     cleaned_bytes: u64,
     upload_attempt_bytes: u64,
+    data_files: u64,
+    shredded_data_files: u64,
+    shred_workspace_skips: u64,
     build_queue: Duration,
     upload_cpu_queue: Duration,
+    upload_admission_wait: Duration,
     prepare_install_cpu_queue: Duration,
     orphan_rounds: u64,
     possible_orphan_bytes: u64,
@@ -709,10 +729,26 @@ impl CheckpointState {
             local_read_bytes: self.stats.local_read_bytes,
             cleaned_bytes: self.stats.cleaned_bytes,
             upload_attempt_bytes: self.stats.upload_attempt_bytes,
+            data_files: self.stats.data_files,
+            shredded_data_files: self.stats.shredded_data_files,
+            shred_workspace_skips: self.stats.shred_workspace_skips,
             phase: self.phase(),
             build_queue: self.stats.build_queue,
             upload_cpu_queue: self.stats.upload_cpu_queue,
+            upload_admission_wait: self.stats.upload_admission_wait,
             prepare_install_cpu_queue: self.stats.prepare_install_cpu_queue,
+            sort_winners: Duration::ZERO,
+            data_encode: Duration::ZERO,
+            upload_files: Duration::ZERO,
+            freeze: Duration::ZERO,
+            overlay_rebase: Duration::ZERO,
+            exact_prepare: Duration::ZERO,
+            exact_shard_upload: Duration::ZERO,
+            exact_install: Duration::ZERO,
+            exact_shards_rewritten: 0,
+            exact_shard_max_upload: Duration::ZERO,
+            exact_shard_max_bytes: 0,
+            exact_shard_total_bytes: 0,
             publication_id: self
                 .round
                 .bundle()
@@ -1154,6 +1190,10 @@ impl CheckpointState {
     ) {
         self.stats.local_read_bytes += stats.read_bytes;
         self.stats.upload_attempt_bytes += stats.attempt_bytes;
+        self.stats.upload_admission_wait += Duration::from_micros(stats.admission_wait_us);
+        self.stats.data_files += stats.data_files;
+        self.stats.shredded_data_files += stats.shredded_data_files;
+        self.stats.shred_workspace_skips += stats.shred_workspace_skips;
         self.upload_diagnostic = Some(OrphanDiagnostic {
             identity: history.clone(),
             publication_id: id.into(),

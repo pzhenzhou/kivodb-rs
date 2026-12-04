@@ -15,9 +15,7 @@ use raft_engine::Error;
 use raft_engine::{Command, LogBatch};
 use serde::{Deserialize, Serialize};
 
-#[cfg(test)]
-use super::backend::KivoWalEntry;
-use super::backend::{self, Backend};
+use super::backend::{self, Backend, KivoWalEntry};
 use super::codec::{self, corrupt, invalid};
 use super::error::{AppendError, WalError};
 #[cfg(test)]
@@ -84,16 +82,167 @@ struct Resources {
 }
 
 impl Resources {
-    fn write(&mut self, batch: &mut LogBatch) -> Result<(), WalError> {
-        backend::write(&self.backend, batch)?;
-        #[cfg(test)]
-        if mem::take(&mut self.fail_after_write) {
-            return Err(backend::error(
-                "write completion",
-                Error::Io(io::Error::other("injected unknown write completion")),
-            ));
+    fn is_failed(&self) -> bool {
+        self.failed
+    }
+
+    fn fail(&mut self) {
+        self.failed = true;
+    }
+
+    #[cfg(test)]
+    fn arm_fail_after_write(&mut self) {
+        self.fail_after_write = true;
+    }
+
+    fn history_for(&self, identity: &LogIdentity) -> Option<&History> {
+        self.history
+            .as_ref()
+            .filter(|h| h.metadata.identity == *identity)
+    }
+
+    fn history_for_mut(&mut self, identity: &LogIdentity) -> Option<&mut History> {
+        self.history
+            .as_mut()
+            .filter(|h| h.metadata.identity == *identity)
+    }
+
+    fn create_history(
+        &mut self,
+        identity: LogIdentity,
+        initial_schema: SchemaDefinition,
+        config: &WalConfig,
+    ) -> Result<(), WalError> {
+        if let Some(history) = self.history_for(&identity) {
+            if history.metadata.retired {
+                return Err(WalError::Conflict {
+                    reason: "history identity is retired forever".into(),
+                });
+            }
+            if history.metadata.initial_schema != initial_schema {
+                return Err(WalError::Conflict {
+                    reason: "different initial schema".into(),
+                });
+            }
+            return Ok(());
         }
+        if self.history.is_some() {
+            return Err(invalid("backend already belongs to another history"));
+        }
+        let group = 1;
+        let history_metadata = HistoryMetadata {
+            format_version: 1,
+            identity,
+            initial_schema: initial_schema.clone(),
+            last_revision: 0,
+            reclaimed_through: 0,
+            retired: false,
+        };
+        let mut batch = LogBatch::default();
+        put(&mut batch, group, HISTORY, &history_metadata, config)?;
+        self.write(&mut batch)?;
+        self.history = Some(History {
+            group,
+            metadata: history_metadata,
+            state: HistoryState::Ready,
+            schemas: HashMap::from([(1, initial_schema)]),
+        });
         Ok(())
+    }
+
+    fn history_summaries(&self) -> Vec<WalHistory> {
+        self.history
+            .iter()
+            .map(|h| WalHistory {
+                identity: h.metadata.identity.clone(),
+                initial_schema: h.metadata.initial_schema.clone(),
+                last_revision: h.metadata.last_revision,
+                reclaimed_through: h.metadata.reclaimed_through,
+                retired: h.metadata.retired,
+            })
+            .collect()
+    }
+
+    fn check_indexes(&self, identity: &LogIdentity) -> Result<(), WalError> {
+        let history = self
+            .history_for(identity)
+            .ok_or_else(|| WalError::HistoryNotFound {
+                identity: identity.clone(),
+            })?;
+        check_indexes(&self.backend, history)
+    }
+
+    fn read_revision(
+        &self,
+        identity: &LogIdentity,
+        revision: u64,
+    ) -> Result<KivoWalEntry, WalError> {
+        let group = self
+            .history_for(identity)
+            .expect("reader owns an existing history")
+            .group;
+        self.reader
+            .read(group, revision)?
+            .ok_or_else(|| WalError::Corruption {
+                identity: Some(identity.clone()),
+                revision: Some(revision),
+                reason: "missing revision in recovery range".into(),
+            })
+    }
+
+    /// Write a batch durably. Any error poisons the resources so no caller can
+    /// retry with stale in-memory state after an unknown backend outcome.
+    fn write(&mut self, batch: &mut LogBatch) -> Result<(), WalError> {
+        let result = (|| {
+            backend::write(&self.backend, batch)?;
+            #[cfg(test)]
+            if mem::take(&mut self.fail_after_write) {
+                return Err(backend::error(
+                    "write completion",
+                    Error::Io(io::Error::other("injected unknown write completion")),
+                ));
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn purge(&mut self) -> Result<PurgeReport, WalError> {
+        let before = self.backend.get_used_size() as u64;
+        // Backend rewrites live entries and control metadata across ALL groups.
+        // Suggested compaction group IDs are not caller authorization.
+        if let Err(error) = self.reader.purge() {
+            self.failed = true;
+            return Err(error);
+        }
+        Ok(PurgeReport {
+            observed_bytes_before: before,
+            observed_bytes_after: self.backend.get_used_size() as u64,
+        })
+    }
+
+    fn shutdown(self, directory: &Path) -> Option<Arc<io::Error>> {
+        let Resources {
+            backend,
+            reader,
+            directory_lock,
+            history,
+            ..
+        } = self;
+        drop(reader);
+        debug_assert_eq!(
+            Arc::strong_count(&backend),
+            1,
+            "WAL close must hold the sole strong reference to the backend"
+        );
+        drop(backend);
+        drop(history);
+        release_directory_locks(directory, directory_lock, BackendLock::Opened)
+            .err()
+            .map(Arc::new)
     }
 }
 
@@ -184,7 +333,7 @@ impl EnteredAppend {
                 return Err(WalError::Failed);
             }
             if let Some(resources) = &gate.resources {
-                if resources.failed {
+                if resources.is_failed() {
                     return Err(WalError::Failed);
                 }
                 return Ok(Operation {
@@ -223,10 +372,10 @@ impl Drop for Operation<'_> {
             // Never admit another operation if an outer caller catches an
             // upstream panic. Recovery requires a new process/store instance.
             if let Some(resources) = &mut self.resources {
-                resources.failed = true;
+                resources.fail();
             }
         }
-        gate.failed |= self.resources.as_ref().is_some_and(|r| r.failed);
+        gate.failed |= self.resources.as_ref().is_some_and(Resources::is_failed);
         gate.resources = self.resources.take();
         self.shared.changed.notify_all();
     }
@@ -237,7 +386,7 @@ impl Shared {
         if gate.state != State::Open {
             return Err(WalError::Closed);
         }
-        if gate.failed || gate.resources.as_ref().is_some_and(|r| r.failed) {
+        if gate.failed || gate.resources.as_ref().is_some_and(Resources::is_failed) {
             return Err(WalError::Failed);
         }
         gate.active_appends = gate
@@ -259,7 +408,7 @@ impl Shared {
                 return Err(WalError::Failed);
             }
             if let Some(resources) = &gate.resources {
-                if resources.failed {
+                if resources.is_failed() {
                     return Err(WalError::Failed);
                 }
                 return Ok(Operation {
@@ -277,18 +426,7 @@ impl HistoryLog {
     /// startup uses this only after the backend has validated local metadata.
     pub(crate) fn histories(&self) -> Result<Vec<WalHistory>, WalError> {
         let mut operation = self.shared.enter()?;
-        Ok(operation
-            .resources()
-            .history
-            .iter()
-            .map(|h| WalHistory {
-                identity: h.metadata.identity.clone(),
-                initial_schema: h.metadata.initial_schema.clone(),
-                last_revision: h.metadata.last_revision,
-                reclaimed_through: h.metadata.reclaimed_through,
-                retired: h.metadata.retired,
-            })
-            .collect())
+        Ok(operation.resources().history_summaries())
     }
 }
 
@@ -309,52 +447,11 @@ impl WalStorage for HistoryLog {
         initial_schema: SchemaDefinition,
     ) -> Result<(), WalError> {
         let mut operation = self.shared.enter()?;
-        let resources = operation.resources();
         codec::identity(&identity)?;
         codec::schema(&initial_schema)?;
-        if let Some(history) = resources
-            .history
-            .as_ref()
-            .filter(|h| h.metadata.identity == identity)
-        {
-            if history.metadata.retired {
-                return Err(WalError::Conflict {
-                    reason: "history identity is retired forever".into(),
-                });
-            }
-            if history.metadata.initial_schema != initial_schema {
-                return Err(WalError::Conflict {
-                    reason: "different initial schema".into(),
-                });
-            }
-            return Ok(());
-        }
-        let config = &self.shared.config;
-        if resources.history.is_some() {
-            return Err(invalid("backend already belongs to another history"));
-        }
-        let group = 1;
-        let history_metadata = HistoryMetadata {
-            format_version: 1,
-            identity: identity.clone(),
-            initial_schema: initial_schema.clone(),
-            last_revision: 0,
-            reclaimed_through: 0,
-            retired: false,
-        };
-        let mut batch = LogBatch::default();
-        put(&mut batch, group, HISTORY, &history_metadata, config)?;
-        if let Err(error) = resources.write(&mut batch) {
-            resources.failed = true;
-            return Err(error);
-        }
-        resources.history = Some(History {
-            group,
-            metadata: history_metadata,
-            state: HistoryState::Ready,
-            schemas: HashMap::from([(1, initial_schema)]),
-        });
-        Ok(())
+        operation
+            .resources()
+            .create_history(identity, initial_schema, &self.shared.config)
     }
 
     fn append_group(&self, group: AppendGroup) -> Result<DurableReceipt, AppendError> {
@@ -371,31 +468,37 @@ impl WalStorage for HistoryLog {
         let resources = operation.resources();
         let id = baseline.checkpoint.identity;
         codec::identity(&id)?;
-        let history = resources
-            .history
-            .as_mut()
-            .filter(|h| h.metadata.identity == id)
-            .ok_or_else(|| WalError::HistoryNotFound {
-                identity: id.clone(),
-            })?;
-        if history.metadata.retired {
-            return Err(WalError::Conflict {
-                reason: "retired history".into(),
-            });
-        }
-        match history.state {
-            HistoryState::NeedsRecovery => {}
-            HistoryState::RecoveryFailed => return Err(WalError::RecoveryFailed { identity: id }),
-            _ => {
+        let (end, reclaimed_through, initial_schema) = {
+            let history = resources
+                .history_for(&id)
+                .ok_or_else(|| WalError::HistoryNotFound {
+                    identity: id.clone(),
+                })?;
+            if history.metadata.retired {
                 return Err(WalError::Conflict {
-                    reason: "history is ready or has an active recovery reader".into(),
+                    reason: "retired history".into(),
                 });
             }
-        }
-        check_indexes(&resources.backend, history)?;
-        let end = history.metadata.last_revision;
+            match history.state {
+                HistoryState::NeedsRecovery => {}
+                HistoryState::RecoveryFailed => {
+                    return Err(WalError::RecoveryFailed { identity: id });
+                }
+                _ => {
+                    return Err(WalError::Conflict {
+                        reason: "history is ready or has an active recovery reader".into(),
+                    });
+                }
+            }
+            (
+                history.metadata.last_revision,
+                history.metadata.reclaimed_through,
+                history.metadata.initial_schema.clone(),
+            )
+        };
+        resources.check_indexes(&id)?;
         let checkpoint = baseline.checkpoint.revision;
-        if checkpoint < history.metadata.reclaimed_through {
+        if checkpoint < reclaimed_through {
             return Err(corrupt("checkpoint does not cover reclaimed WAL"));
         }
         if checkpoint > end {
@@ -407,7 +510,7 @@ impl WalStorage for HistoryLog {
         }
         let mut schemas = HashMap::new();
         if checkpoint == 0 {
-            schemas.insert(1, history.metadata.initial_schema.clone());
+            schemas.insert(1, initial_schema.clone());
         }
         if checkpoint != 0 && baseline.schemas.is_empty() {
             return Err(invalid("nonzero checkpoint requires schema snapshots"));
@@ -417,7 +520,7 @@ impl WalStorage for HistoryLog {
                 return Err(invalid("zero baseline schema version"));
             }
             codec::schema(&snapshot.definition)?;
-            if snapshot.version == 1 && snapshot.definition != history.metadata.initial_schema {
+            if snapshot.version == 1 && snapshot.definition != initial_schema {
                 return Err(invalid("baseline conflicts with initial schema"));
             }
             codec::json(&snapshot.definition, self.shared.config.max_record_bytes)?;
@@ -428,7 +531,10 @@ impl WalStorage for HistoryLog {
             }
         }
         let session = Arc::new(());
-        history.state = HistoryState::Recovering(session.clone());
+        resources
+            .history_for_mut(&id)
+            .expect("validated history under exclusive operation")
+            .state = HistoryState::Recovering(session.clone());
         Ok(HistoryRecoveryReader {
             shared: Arc::downgrade(&self.shared),
             identity: id,
@@ -454,9 +560,7 @@ impl WalStorage for HistoryLog {
         let mut operation = self.shared.enter()?;
         let history = operation
             .resources()
-            .history
-            .as_mut()
-            .filter(|h| h.metadata.identity == reader.identity)
+            .history_for_mut(&reader.identity)
             .ok_or_else(|| WalError::HistoryNotFound {
                 identity: reader.identity.clone(),
             })?;
@@ -485,13 +589,12 @@ impl WalStorage for HistoryLog {
         let mut operation = self.shared.enter()?;
         let resources = operation.resources();
         let token = boundary.safe_through;
-        let history = resources
-            .history
-            .as_ref()
-            .filter(|h| h.metadata.identity == token.identity)
-            .ok_or_else(|| WalError::HistoryNotFound {
-                identity: token.identity.clone(),
-            })?;
+        let history =
+            resources
+                .history_for(&token.identity)
+                .ok_or_else(|| WalError::HistoryNotFound {
+                    identity: token.identity.clone(),
+                })?;
         if !matches!(history.state, HistoryState::Ready) {
             return Err(WalError::Conflict {
                 reason: "reclaim requires finished recovery".into(),
@@ -525,18 +628,12 @@ impl WalStorage for HistoryLog {
         )?;
         #[cfg(test)]
         crate::common::test_support::recovery_crashpoint("before_reclaim");
-        if let Err(e) = resources.write(&mut batch) {
-            // A returned write error can follow application. Reopen validates the
-            // atomic command/metadata pair; never retry with stale in-memory state.
-            resources.failed = true;
-            return Err(e);
-        }
+        // A returned write error poisons `resources`; never retry with stale state.
+        resources.write(&mut batch)?;
         #[cfg(test)]
         crate::common::test_support::recovery_crashpoint("after_reclaim");
         resources
-            .history
-            .as_mut()
-            .filter(|h| h.metadata.identity == token.identity)
+            .history_for_mut(&token.identity)
             .expect("leased history")
             .metadata = metadata;
         Ok(ReclaimReport {
@@ -547,13 +644,12 @@ impl WalStorage for HistoryLog {
     fn retire_history(&self, identity: LogIdentity) -> Result<(), WalError> {
         let mut operation = self.shared.enter()?;
         let resources = operation.resources();
-        let history = resources
-            .history
-            .as_ref()
-            .filter(|h| h.metadata.identity == identity)
-            .ok_or_else(|| WalError::HistoryNotFound {
-                identity: identity.clone(),
-            })?;
+        let history =
+            resources
+                .history_for(&identity)
+                .ok_or_else(|| WalError::HistoryNotFound {
+                    identity: identity.clone(),
+                })?;
         if history.metadata.retired {
             return Ok(());
         }
@@ -584,14 +680,9 @@ impl WalStorage for HistoryLog {
             &metadata,
             &self.shared.config,
         )?;
-        if let Err(e) = resources.write(&mut batch) {
-            resources.failed = true;
-            return Err(e);
-        }
+        resources.write(&mut batch)?;
         resources
-            .history
-            .as_mut()
-            .filter(|h| h.metadata.identity == identity)
+            .history_for_mut(&identity)
             .expect("leased history")
             .metadata = metadata;
         Ok(())
@@ -599,18 +690,7 @@ impl WalStorage for HistoryLog {
 
     fn purge(&self, _identity: &LogIdentity) -> Result<PurgeReport, WalError> {
         let mut operation = self.shared.enter()?;
-        let resources = operation.resources();
-        let before = resources.backend.get_used_size() as u64;
-        // Backend rewrites live entries and control metadata across ALL groups.
-        // Suggested compaction group IDs are not caller authorization.
-        if let Err(error) = resources.reader.purge() {
-            resources.failed = true;
-            return Err(error);
-        }
-        Ok(PurgeReport {
-            observed_bytes_before: before,
-            observed_bytes_after: resources.backend.get_used_size() as u64,
-        })
+        operation.resources().purge()
     }
 
     fn close(&self) -> Result<(), WalError> {
@@ -641,28 +721,7 @@ impl WalStorage for HistoryLog {
         }
         let resources = gate.resources.take().expect("close owns idle resources");
         drop(gate);
-        let Resources {
-            backend,
-            reader,
-            directory_lock,
-            history,
-            ..
-        } = resources;
-        drop(reader);
-        debug_assert_eq!(
-            Arc::strong_count(&backend),
-            1,
-            "WAL close must hold the sole strong reference to the backend"
-        );
-        drop(backend);
-        drop(history);
-        let error = release_directory_locks(
-            Path::new(&self.shared.config.dir),
-            directory_lock,
-            BackendLock::Opened,
-        )
-        .err()
-        .map(Arc::new);
+        let error = resources.shutdown(Path::new(&self.shared.config.dir));
         let mut gate = self.shared.gate.lock().unwrap_or_else(|p| p.into_inner());
         gate.close_error = error;
         gate.state = State::Closed;

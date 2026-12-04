@@ -1,17 +1,22 @@
 //! PK artifacts use the same output identity, receipt cache and CAS as data.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use tokio::task;
 
 use super::{FreezeState, Ready, RetirementCandidates};
 use crate::checkpoint;
 use crate::common::config::ArtifactCaps;
+use crate::common::metrics::ElapsedMicros;
 use crate::directory::checkpoint::base_snapshot;
 use crate::directory::{DirectorySnapshot, ExactLocation, Generation};
 use crate::domain::error::EngineError;
 use crate::index::EncodedKey;
-use crate::storage::analytics::file_write::{ArtifactBytes, DataObjects};
+use crate::storage::analytics::file_write::{DataObjects, EncodedFile};
 use crate::storage::analytics::{ObjectKind, ObjectRef, references};
 
 impl<S: DataObjects + 'static> Ready<S> {
@@ -58,10 +63,10 @@ impl<S: DataObjects + 'static> Ready<S> {
         state: &mut FreezeState,
         previous: &DirectorySnapshot,
         checkpoint: u64,
-        changes: &BTreeMap<Vec<u8>, Option<ExactLocation>>,
+        changes: crate::directory::change_run::PkChangeRun,
         retired: &mut RetirementCandidates,
     ) -> Result<crate::directory::checkpoint::Completed, EngineError> {
-        let build = crate::directory::checkpoint::Build::capture(
+        let build = crate::directory::checkpoint::Build::capture_run(
             previous,
             changes,
             self.exact_directory.clone(),
@@ -75,6 +80,10 @@ impl<S: DataObjects + 'static> Ready<S> {
             encoded: object_bytes,
             decoded: object_bytes.saturating_mul(3),
         };
+        let table_ref = self.table().ok();
+        let prepare_timer = table_ref
+            .as_ref()
+            .map(|table| ElapsedMicros::start(&table.checkpoint_timings.exact_prepare_us));
         let permit = self
             .exact_work
             .clone()
@@ -89,6 +98,7 @@ impl<S: DataObjects + 'static> Ready<S> {
         })
         .await
         .map_err(checkpoint::worker_error)?;
+        drop(prepare_timer);
         let prepared = match prepared {
             Err(EngineError::ReservationRejected(rejection))
                 if rejection.dimension == "exact memory layers" =>
@@ -133,15 +143,14 @@ impl<S: DataObjects + 'static> Ready<S> {
                     .await?;
                 self.output.borrowed_metadata(identity, &bytes, caps)?;
             }
-            let mut objects = Vec::new();
-            for (index, reused) in directory.shard_objects() {
-                let object = if let Some(object) = reused {
-                    object
-                } else {
-                    self.exact_shard(state, index, candidate.clone()).await?
-                };
-                objects.push(object);
-            }
+            let objects = {
+                let table_ref = self.table().ok();
+                let _timer = table_ref.as_ref().map(|table| {
+                    ElapsedMicros::start(&table.checkpoint_timings.exact_shard_upload_us)
+                });
+                self.upload_exact_shards(state, &directory, &candidate, table_ref.as_deref())
+                    .await?
+            };
             directory.bind_shards(objects)?;
             let snapshot = directory.clone();
             let permit = self
@@ -171,47 +180,179 @@ impl<S: DataObjects + 'static> Ready<S> {
         directory.finish(previous, |object| retired.push(&self.writer, object))
     }
 
-    async fn exact_shard(
+    async fn upload_exact_shards(
         &self,
         state: &mut FreezeState,
-        index: usize,
-        directory: Arc<crate::directory::checkpoint::PendingVersion>,
-    ) -> Result<Arc<ObjectRef>, EngineError> {
-        let name = format!("pk-shard-{index}");
-        if let Some(object) = state.objects.get(&name) {
-            return Ok(object.clone());
+        directory: &crate::directory::checkpoint::PendingVersion,
+        candidate: &Arc<crate::directory::checkpoint::PendingVersion>,
+        table: Option<&crate::write::table_core::Table>,
+    ) -> Result<Vec<Arc<ObjectRef>>, EngineError> {
+        upload_exact_shards_inner(
+            &self.writer,
+            &self.output,
+            self.config.upload_concurrency,
+            &mut state.artifacts,
+            &mut state.objects,
+            state.deadline,
+            directory,
+            candidate,
+            table,
+        )
+        .await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_exact_shards_inner<S: DataObjects + 'static>(
+    writer: &Arc<crate::storage::analytics::file_write::FileWriter<S>>,
+    output: &Arc<crate::protection::Output>,
+    upload_concurrency: usize,
+    artifacts: &mut BTreeMap<String, Arc<EncodedFile>>,
+    objects_cache: &mut BTreeMap<String, Arc<ObjectRef>>,
+    deadline: Option<tokio::time::Instant>,
+    directory: &crate::directory::checkpoint::PendingVersion,
+    candidate: &Arc<crate::directory::checkpoint::PendingVersion>,
+    table: Option<&crate::write::table_core::Table>,
+) -> Result<Vec<Arc<ObjectRef>>, EngineError> {
+    let key_for = |name: &str| {
+        crate::object_store::ObjectKey::new(format!(
+            "rust-analytics-1/checkpoint/{}/{name}",
+            output.publication()
+        ))
+        .map_err(checkpoint::corrupt)
+    };
+    let mut objects: Vec<Option<Arc<ObjectRef>>> = Vec::new();
+    let mut pending: Vec<(usize, String)> = Vec::new();
+    for (index, reused) in directory.shard_objects() {
+        if let Some(object) = reused {
+            objects.push(Some(object));
+            continue;
         }
-        let encoded = if let Some(encoded) = state.artifacts.get(&name) {
-            encoded.clone()
-        } else {
-            let bound = directory.shard_payload(index).len() as u64;
-            let encoded = self
-                .writer
-                .encode_artifact(bound, 4096, move || {
-                    Ok(ArtifactBytes {
-                        bytes: directory.shard_payload(index).to_vec(),
-                        metadata: (),
-                    })
-                })?
-                .wait()
-                .await?
-                .file;
-            state.artifacts.insert(name.clone(), encoded.clone());
-            encoded
+        let name = format!("pk-shard-{index}");
+        if let Some(object) = objects_cache.get(&name) {
+            objects.push(Some(object.clone()));
+            continue;
+        }
+        objects.push(None);
+        pending.push((index, name));
+    }
+    let mut shard_total_bytes = 0_u64;
+    let mut shard_max_bytes = 0_u64;
+    for (index, _) in &pending {
+        let len = candidate.shard_mapping(*index).len() as u64;
+        shard_total_bytes = shard_total_bytes.saturating_add(len);
+        shard_max_bytes = shard_max_bytes.max(len);
+    }
+    if let Some(table) = table {
+        table
+            .checkpoint_timings
+            .exact_shards_rewritten
+            .fetch_add(pending.len() as u64, Ordering::Relaxed);
+        table
+            .checkpoint_timings
+            .exact_shard_total_bytes
+            .fetch_add(shard_total_bytes, Ordering::Relaxed);
+        table
+            .checkpoint_timings
+            .exact_shard_max_bytes
+            .fetch_max(shard_max_bytes, Ordering::Relaxed);
+    }
+    let limit = upload_concurrency.max(1);
+    let mut inflight = FuturesUnordered::new();
+    let mut failure: Option<EngineError> = None;
+
+    // Upload already-synced immutable PK shard mappings directly under bounded
+    // concurrency without copying into a second local temporary file or hashing twice.
+    for (index, name) in pending {
+        while inflight.len() >= limit {
+            if let Some(result) = inflight.next().await {
+                record_shard_completion(
+                    result,
+                    objects_cache,
+                    artifacts,
+                    &mut objects,
+                    table,
+                    &mut failure,
+                );
+            }
+        }
+        if failure.is_some() {
+            break;
+        }
+        let key = match key_for(&name) {
+            Ok(key) => key,
+            Err(error) => {
+                failure.get_or_insert(error);
+                break;
+            }
         };
-        let object = self
-            .writer
-            .upload_object_owned(
-                encoded,
-                self.key(&name)?,
-                ObjectKind::PkShard,
-                state.deadline,
-                Some(self.output.clone()),
-            )?
-            .wait()
-            .await?;
-        state.objects.insert(name, object.clone());
-        Ok(object)
+        let ticket = match writer.upload_mapped_object(
+            candidate.shard_mapping(index),
+            key,
+            ObjectKind::PkShard,
+            deadline,
+            Some(output.clone()),
+        ) {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                failure.get_or_insert(error);
+                break;
+            }
+        };
+        let started = Instant::now();
+        inflight.push(async move {
+            let result = ticket.wait().await;
+            let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            result.map(|object| (index, name, object, elapsed_us))
+        });
+    }
+
+    // Drain every accepted upload before returning so confirmed objects enter
+    // `objects_cache` and failed uploads retain their cached `artifacts`.
+    while let Some(result) = inflight.next().await {
+        record_shard_completion(
+            result,
+            objects_cache,
+            artifacts,
+            &mut objects,
+            table,
+            &mut failure,
+        );
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    objects
+        .into_iter()
+        .map(|object| object.ok_or_else(|| checkpoint::corrupt("missing uploaded PK shard")))
+        .collect()
+}
+
+fn record_shard_completion(
+    result: Result<(usize, String, Arc<ObjectRef>, u64), EngineError>,
+    objects_cache: &mut BTreeMap<String, Arc<ObjectRef>>,
+    artifacts: &mut BTreeMap<String, Arc<EncodedFile>>,
+    objects: &mut [Option<Arc<ObjectRef>>],
+    table: Option<&crate::write::table_core::Table>,
+    failure: &mut Option<EngineError>,
+) {
+    match result {
+        Ok((index, name, object, elapsed_us)) => {
+            objects_cache.insert(name.clone(), object.clone());
+            artifacts.remove(&name);
+            if let Some(slot) = objects.get_mut(index) {
+                *slot = Some(object);
+            }
+            if let Some(table) = table {
+                table
+                    .checkpoint_timings
+                    .exact_shard_max_upload_us
+                    .fetch_max(elapsed_us, Ordering::Relaxed);
+            }
+        }
+        Err(error) => {
+            failure.get_or_insert(error);
+        }
     }
 }
 
@@ -221,5 +362,315 @@ fn encoded_caps(bytes: usize) -> ArtifactCaps {
     ArtifactCaps {
         encoded: bytes as u64,
         decoded: 4096,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    use tokio::sync::Semaphore;
+
+    use super::*;
+    use crate::common::config::FileWriteConfig;
+    use crate::common::identity::LogIdentity;
+    use crate::directory::checkpoint::PendingVersion;
+    use crate::object_store::{
+        MetadataObjects, Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey,
+        ObjectVersion, ReadTarget, VerifiedBytes, WriteCondition,
+    };
+    use crate::protection::{Output, Registry};
+    use crate::resources::Ledger;
+    use crate::resources::encoding::EncodingRound;
+    use crate::storage::analytics::file_write::FileWriter;
+
+    struct HoldingStore {
+        entered: Semaphore,
+        release: Semaphore,
+        active: AtomicUsize,
+        peak: AtomicUsize,
+    }
+
+    impl HoldingStore {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                entered: Semaphore::new(0),
+                release: Semaphore::new(0),
+                active: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl MetadataObjects for HoldingStore {
+        async fn read(&self, _: ReadTarget, _: usize) -> Result<Object, ObjectError> {
+            Err(ObjectError::Unsupported("holding store".into()))
+        }
+
+        async fn put(
+            &self,
+            _: ObjectKey,
+            _: ObjectBytes,
+            _: WriteCondition,
+        ) -> Result<ObjectIdentity, ObjectError> {
+            Err(ObjectError::Unsupported("holding store".into()))
+        }
+
+        async fn close(&self) {}
+    }
+
+    impl DataObjects for HoldingStore {
+        async fn put_data(
+            &self,
+            key: ObjectKey,
+            bytes: VerifiedBytes,
+        ) -> Result<ObjectIdentity, ObjectError> {
+            let now = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+            self.peak.fetch_max(now, Ordering::AcqRel);
+            self.entered.add_permits(1);
+            let permit = self.release.acquire().await.unwrap();
+            permit.forget();
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            Ok(ObjectIdentity {
+                key,
+                version: ObjectVersion("v1".into()),
+                length: bytes.bytes().len() as u64,
+                sha256: bytes.sha256(),
+            })
+        }
+
+        async fn verify_data(
+            &self,
+            _: ObjectKey,
+            _: u64,
+            _: [u8; 32],
+        ) -> Result<ObjectIdentity, ObjectError> {
+            Err(ObjectError::NotFound)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn t1_upload_exact_shards_four_shards_single_encoder_overlaps_puts() {
+        let dir = tempfile::tempdir().unwrap();
+        let candidate = PendingVersion::test_multi_shard(dir.path(), 4);
+        let directory = (*candidate).clone();
+        let ledger = Arc::new(Ledger::with_encoding_wait_limit(2));
+        let registry = Arc::new(Registry::with_ledger(ledger.clone(), Default::default()));
+        let output = Output::open(&registry).unwrap();
+        let store = HoldingStore::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let round = EncodingRound::new(deadline);
+        let writer = FileWriter::new(
+            store.clone(),
+            ledger.clone(),
+            FileWriteConfig {
+                jobs: 1,
+                ..Default::default()
+            },
+            dir.path().join("files"),
+            LogIdentity {
+                table_id: "t".into(),
+                history_epoch: "h".into(),
+            },
+        )
+        .unwrap()
+        .for_round(round);
+        let mut artifacts = BTreeMap::new();
+        let mut objects_cache = BTreeMap::new();
+        let releaser = store.clone();
+        let release_task = tokio::spawn(async move {
+            // Wait for at least 2 concurrent shard PUTs to prove overlapping uploads.
+            tokio::time::timeout(Duration::from_secs(5), releaser.entered.acquire_many(2))
+                .await
+                .expect("at least two PK shard uploads must overlap")
+                .unwrap()
+                .forget();
+            releaser.release.add_permits(4);
+        });
+        let uploaded = upload_exact_shards_inner(
+            &writer,
+            &output,
+            4,
+            &mut artifacts,
+            &mut objects_cache,
+            Some(deadline),
+            &directory,
+            &candidate,
+            None,
+        )
+        .await
+        .expect("four PK shards must encode serially and upload concurrently without encoding waiters exhaustion");
+        release_task.await.unwrap();
+        assert_eq!(uploaded.len(), 4);
+        for (index, obj) in uploaded.iter().enumerate() {
+            assert!(
+                obj.key().ends_with(&format!("/pk-shard-{index}")),
+                "unexpected shard order: {}",
+                obj.key()
+            );
+        }
+        assert!(store.peak.load(Ordering::Acquire) >= 2);
+        assert!(artifacts.is_empty());
+        writer.close().await.unwrap();
+        assert_eq!(ledger.used("file encoding jobs"), 0);
+        assert_eq!(ledger.used("file upload"), 0);
+        assert_eq!(ledger.used("file upload metadata"), 0);
+        assert_eq!(ledger.used("file temporary"), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn t5_upload_exact_shards_partial_failure_drains_and_resumes_idempotently() {
+        use std::sync::Mutex;
+
+        struct FailOnceStore {
+            fail_key: String,
+            failed: std::sync::atomic::AtomicBool,
+            put_counts: Mutex<BTreeMap<String, usize>>,
+        }
+
+        impl MetadataObjects for FailOnceStore {
+            async fn read(&self, _: ReadTarget, _: usize) -> Result<Object, ObjectError> {
+                Err(ObjectError::Unsupported("fail-once".into()))
+            }
+
+            async fn put(
+                &self,
+                _: ObjectKey,
+                _: ObjectBytes,
+                _: WriteCondition,
+            ) -> Result<ObjectIdentity, ObjectError> {
+                Err(ObjectError::Unsupported("fail-once".into()))
+            }
+
+            async fn close(&self) {}
+        }
+
+        impl DataObjects for FailOnceStore {
+            async fn put_data(
+                &self,
+                key: ObjectKey,
+                bytes: VerifiedBytes,
+            ) -> Result<ObjectIdentity, ObjectError> {
+                *self
+                    .put_counts
+                    .lock()
+                    .unwrap()
+                    .entry(key.as_str().to_owned())
+                    .or_default() += 1;
+                if key.as_str().ends_with(&self.fail_key)
+                    && !self.failed.swap(true, Ordering::AcqRel)
+                {
+                    return Err(ObjectError::Transient("injected shard failure".into()));
+                }
+                Ok(ObjectIdentity {
+                    key,
+                    version: ObjectVersion("v1".into()),
+                    length: bytes.bytes().len() as u64,
+                    sha256: bytes.sha256(),
+                })
+            }
+
+            async fn verify_data(
+                &self,
+                _: ObjectKey,
+                _: u64,
+                _: [u8; 32],
+            ) -> Result<ObjectIdentity, ObjectError> {
+                Err(ObjectError::NotFound)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let candidate = PendingVersion::test_multi_shard(dir.path(), 4);
+        let directory = (*candidate).clone();
+        let ledger = Arc::new(Ledger::with_encoding_wait_limit(2));
+        let registry = Arc::new(Registry::with_ledger(ledger.clone(), Default::default()));
+        let output = Output::open(&registry).unwrap();
+        let store = Arc::new(FailOnceStore {
+            fail_key: "/pk-shard-1".into(),
+            failed: std::sync::atomic::AtomicBool::new(false),
+            put_counts: Mutex::new(BTreeMap::new()),
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let round = EncodingRound::new(deadline);
+        let writer = FileWriter::new(
+            store.clone(),
+            ledger.clone(),
+            FileWriteConfig {
+                jobs: 1,
+                retry_attempts: 1,
+                ..Default::default()
+            },
+            dir.path().join("files"),
+            LogIdentity {
+                table_id: "t".into(),
+                history_epoch: "h".into(),
+            },
+        )
+        .unwrap()
+        .for_round(round);
+        let mut artifacts = BTreeMap::new();
+        let mut objects_cache = BTreeMap::new();
+
+        // First attempt fails on pk-shard-1 while draining other accepted uploads.
+        let first = upload_exact_shards_inner(
+            &writer,
+            &output,
+            4,
+            &mut artifacts,
+            &mut objects_cache,
+            Some(deadline),
+            &directory,
+            &candidate,
+            None,
+        )
+        .await;
+        assert!(matches!(first, Err(EngineError::Object(_))));
+        assert!(
+            artifacts.is_empty(),
+            "zero-copy mapped shard upload must not create redundant temporary artifacts"
+        );
+        let confirmed_before = objects_cache.len();
+        assert!(confirmed_before >= 1);
+
+        // Resume on the same publication: previously confirmed shards must not be re-uploaded,
+        // and pk-shard-1 reuses its cached artifact without re-encoding.
+        let resumed = upload_exact_shards_inner(
+            &writer,
+            &output,
+            4,
+            &mut artifacts,
+            &mut objects_cache,
+            Some(deadline),
+            &directory,
+            &candidate,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resumed.len(), 4);
+        for (index, obj) in resumed.iter().enumerate() {
+            assert!(obj.key().ends_with(&format!("/pk-shard-{index}")));
+        }
+        assert!(artifacts.is_empty());
+        {
+            let counts = store.put_counts.lock().unwrap();
+            for index in 0..4 {
+                let suffix = format!("/pk-shard-{index}");
+                let count = counts
+                    .iter()
+                    .find(|(k, _)| k.ends_with(&suffix))
+                    .map(|(_, &c)| c)
+                    .unwrap_or(0);
+                let expected = if index == 1 { 2 } else { 1 };
+                assert_eq!(count, expected, "shard {index} put count");
+            }
+        }
+        writer.close().await.unwrap();
+        assert_eq!(ledger.used("file encoding jobs"), 0);
+        assert_eq!(ledger.used("file upload"), 0);
+        assert_eq!(ledger.used("file upload metadata"), 0);
+        assert_eq!(ledger.used("file temporary"), 0);
     }
 }

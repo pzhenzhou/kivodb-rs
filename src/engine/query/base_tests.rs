@@ -12,11 +12,10 @@ use vortex::buffer::ByteBuffer;
 use vortex::file::{OpenOptionsSessionExt, SegmentSpec};
 use vortex::io::runtime::tokio::TokioRuntime;
 
+use super::exec::{KivoTable, session};
 use super::request::QueryLimits;
 use super::snapshot::QuerySnapshot;
-use super::source::BASE_TASK_ROWS;
-use super::table::KivoTable;
-use super::{BatchStream, QueryService, session, tests};
+use super::{BatchStream, QueryService, tests};
 use crate::domain::error::EngineError;
 use crate::object_store::{ObjectError, ObjectKey};
 use crate::storage::analytics::FileState;
@@ -27,7 +26,7 @@ use crate::storage::segment_checksum;
 use crate::write::publication_tests::Memory;
 
 pub(crate) async fn assert_range_tasks(service: &QueryService, snapshot: QuerySnapshot) {
-    let count: u64 = snapshot
+    let files = snapshot
         .view()
         .directories()
         .unwrap()
@@ -35,11 +34,15 @@ pub(crate) async fn assert_range_tasks(service: &QueryService, snapshot: QuerySn
         .as_ref()
         .unwrap()
         .files()
-        .unwrap()
+        .unwrap();
+    let count = files
         .iter()
-        .map(|file| file.data().row_count().div_ceil(BASE_TASK_ROWS))
-        .sum();
-    assert!(count > 2);
+        .filter(|file| file.data().row_count() > 0)
+        .count();
+    assert!(
+        files.iter().any(|file| file.data().row_count() > 16_384),
+        "expected a file larger than one 16,384-row split"
+    );
     let context = service.context(
         &tests::registration(),
         &Arc::new(snapshot),

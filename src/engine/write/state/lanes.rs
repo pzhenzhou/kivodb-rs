@@ -79,6 +79,8 @@ pub struct IndexSample {
     pub input_bytes: u64,
     pub cpu: Duration,
     pub dispatch: Duration,
+    pub base_lookup: Duration,
+    pub exact_work_wait: Duration,
     pub publication: Duration,
     pub max_microbatch: usize,
     pub last_microbatch: usize,
@@ -87,10 +89,20 @@ pub struct IndexSample {
     pub oldest_unindexed_age: Duration,
 }
 
+/// Zero-copy incremental checkpoint boundary captured at `batch_bytes` / `batch_rows`.
+pub(in crate::write) struct CheckpointAnchor {
+    pub queryable: u64,
+    pub overlay_checkpoint: u64,
+    pub roots: Arc<IndexSnapshot>,
+}
+
 pub(in crate::write) struct IndexState {
     pub queryable_raw_bytes: u64,
     pub checkpoint_raw_bytes: u64,
     pub view: Arc<ReadView>,
+    pub anchors: VecDeque<CheckpointAnchor>,
+    pub anchor_raw_bytes: u64,
+    pub anchor_rows: u64,
     pub pause: Option<String>,
     pub failure: Option<EngineError>,
     pub retry: Retry,
@@ -132,6 +144,9 @@ impl IndexState {
                 roots,
                 tail,
             }),
+            anchors: VecDeque::new(),
+            anchor_raw_bytes: 0,
+            anchor_rows: 0,
             pause: None,
             failure: None,
             retry: Retry::default(),

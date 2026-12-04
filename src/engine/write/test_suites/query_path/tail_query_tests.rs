@@ -94,7 +94,14 @@ async fn a1_tail_sql_matches_last_put_model() {
             ],
         )
         .unwrap();
-        put(&table, Put { records }).await;
+        put(
+            &table,
+            Put {
+                records,
+                timeout: None,
+            },
+        )
+        .await;
     }
     let expected: Vec<_> = model.iter().map(|(&key, &score)| (key, score)).collect();
     for threads in [1, 2] {
@@ -308,6 +315,7 @@ fn nested(key: i64, time: i64, label: ArrayRef) -> Put {
             vec![Arc::new(Int64Array::from(vec![key])), Arc::new(value)],
         )
         .unwrap(),
+        timeout: None,
     }
 }
 
@@ -320,12 +328,11 @@ async fn a4_tail_corruption_is_sticky_error_and_cancellation_stops_between_pages
     put(&table, batch(vec![2])).await;
     for missing in [true, false] {
         let mut view = table.read_view().unwrap().as_ref().clone();
-        let revisions: Vec<_> = view.tail.root.keys().copied().collect();
         if missing {
-            view.tail.root.remove(&revisions[0]);
+            view.tail.records.clear();
         } else {
-            let other = view.tail.root[&revisions[1]].clone();
-            view.tail.root.insert(revisions[0], other);
+            let other = view.tail.records[1].clone();
+            view.tail.records[0] = other;
         }
         let view = Arc::new(view);
         let mut cursor = table
@@ -353,5 +360,607 @@ async fn a4_tail_corruption_is_sticky_error_and_cancellation_stops_between_pages
         table.capture(Visibility::Indexed).unwrap(),
     )
     .await;
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_tail_pruning_and_two_phase_dynamic_extraction() {
+    use arrow_array::{BinaryArray, BooleanArray};
+    use arrow_schema::Fields;
+
+    use crate::ddl::parse_create_table;
+
+    const HOUR_US: i64 = 3_600_000_000;
+    const EPOCH_US: i64 = 1_735_689_600_000_000;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(&dir).await;
+    let ddl = r#"CREATE TABLE tail_events (
+        event_id BIGINT PRIMARY KEY,
+        "timestamp" TIMESTAMP NOT NULL,
+        is_fault BOOLEAN NOT NULL,
+        value DYNAMIC NULL,
+        KEY by_time ("timestamp")
+    ) WITH (model = 'hybrid') CLUSTER BY ("timestamp", event_id)"#;
+    let spec = parse_create_table(ddl).unwrap().spec;
+    let created = db
+        .catalog()
+        .create_table(
+            spec,
+            CreateOptions {
+                operation_id: "create-tail-events".into(),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap();
+    let table = db.writer(&created.identity).unwrap();
+
+    // Insert 20 small uncheckpointed Tail batches (200 rows across hours 0..20).
+    // 10% have is_fault=true, 10% have ab_group='exp-a', some have null/missing fields.
+    let variant_fields: Fields = ["metadata", "value"]
+        .into_iter()
+        .map(|name| Field::new(name, DataType::Binary, false))
+        .collect();
+    let variant_field = Field::new("value", DataType::Struct(variant_fields.clone()), true)
+        .with_metadata(
+            [
+                (
+                    "ARROW:extension:name".into(),
+                    "arrow.parquet.variant".into(),
+                ),
+                ("ARROW:extension:metadata".into(), String::new()),
+                ("kivodb.variant_encoding".into(), "parquet.variant/1".into()),
+            ]
+            .into(),
+        );
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("event_id", DataType::Int64, false),
+        Field::new(
+            "timestamp",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+        Field::new("is_fault", DataType::Boolean, false),
+        variant_field,
+    ]));
+
+    for hour in 0..20_i64 {
+        let mut ids_vec = Vec::with_capacity(10);
+        let mut ts_vec = Vec::with_capacity(10);
+        let mut fault_vec = Vec::with_capacity(10);
+        let mut jsons: Vec<Option<String>> = Vec::with_capacity(10);
+        for offset in 0..10_i64 {
+            let id = hour * 10 + offset;
+            ids_vec.push(id);
+            ts_vec.push(EPOCH_US + hour * HOUR_US + offset * 1_000);
+            fault_vec.push(offset == 0);
+            if offset == 9 {
+                // SQL NULL Dynamic value.
+                jsons.push(None);
+            } else if offset == 8 {
+                // Explicit JSON null and non-integer battery for strict variant_get check.
+                jsons.push(Some(
+                    r#"{"ab_group":null,"os_ver":"ios","battery":"bad"}"#.into(),
+                ));
+            } else if offset == 0 {
+                jsons.push(Some(format!(
+                    r#"{{"ab_group":"exp-a","os_ver":"ios-{hour}","app_ver":"4.1.0","battery":{},"lat_ms":12.5}}"#,
+                    50 + hour
+                )));
+            } else {
+                jsons.push(Some(format!(
+                    r#"{{"ab_group":"exp-b","os_ver":"and-{hour}","app_ver":"4.2.0","battery":{},"lat_ms":20.0}}"#,
+                    60 + offset
+                )));
+            }
+        }
+        let json_arr = StringArray::from(jsons);
+        let encoded =
+            parquet_variant_compute::json_to_variant(&(Arc::new(json_arr) as ArrayRef)).unwrap();
+        let children: Vec<ArrayRef> = [encoded.metadata_column(), encoded.value_column()]
+            .into_iter()
+            .map(|child| {
+                let cast = arrow_cast::cast(child, &DataType::Binary).unwrap();
+                let binary = cast.as_any().downcast_ref::<BinaryArray>().unwrap();
+                Arc::new(BinaryArray::new(
+                    binary.offsets().clone(),
+                    binary.values().clone(),
+                    None,
+                )) as ArrayRef
+            })
+            .collect();
+        let value_col: ArrayRef = Arc::new(StructArray::new(
+            variant_fields.clone(),
+            children,
+            encoded.nulls().cloned(),
+        ));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(ids_vec)),
+                Arc::new(TimestampMicrosecondArray::from(ts_vec).with_timezone("UTC")),
+                Arc::new(BooleanArray::from(fault_vec)),
+                value_col,
+            ],
+        )
+        .unwrap();
+        put(
+            &table,
+            Put {
+                records: batch,
+                timeout: None,
+            },
+        )
+        .await;
+    }
+
+    let identity = table.identity().clone();
+
+    // 1. Cold window outside [0..20h): all 20 Tail pages pruned, 0 Variant extractions.
+    crate::query::reset_tail_counters(&identity);
+    let cold = read(
+        &table,
+        indexed(
+            "SELECT count(*), avg(try_variant_get(value, '$.lat_ms', 'DOUBLE')) \
+             FROM tail_events \
+             WHERE \"timestamp\" >= TIMESTAMP '2025-01-02 01:00:00' \
+               AND \"timestamp\" < TIMESTAMP '2025-01-02 02:00:00'",
+        ),
+    )
+    .await;
+    assert_eq!(ids(&cold), vec![0]);
+    let (pruned, calls, rows) = crate::query::tail_counters(&identity);
+    assert_eq!(pruned, 20, "cold window must prune all 20 Tail pages");
+    assert_eq!(calls, 0);
+    assert_eq!(rows, 0);
+
+    // 2. Selective real-column filter (is_fault matches 20/200 rows):
+    //    extract_from_unshredded must run on only the 20 surviving rows.
+    crate::query::reset_tail_counters(&identity);
+    let fault = read(
+        &table,
+        indexed(
+            "SELECT count(*), avg(try_variant_get(value, '$.lat_ms', 'DOUBLE')) \
+             FROM tail_events \
+             WHERE \"timestamp\" >= TIMESTAMP '2025-01-01 00:00:00' \
+               AND \"timestamp\" < TIMESTAMP '2025-01-02 00:00:00' \
+               AND is_fault",
+        ),
+    )
+    .await;
+    assert_eq!(ids(&fault), vec![20]);
+    let (_, calls, rows) = crate::query::tail_counters(&identity);
+    assert_eq!(calls, 1, "coalesced Tail chunk should extract in 1 call");
+    assert_eq!(
+        rows, 20,
+        "only the 20 is_fault=true rows should decode Variant"
+    );
+
+    // 3. Hot-window two-phase dynamic filter (experiment-version pattern):
+    //    Stage 2 extracts $.ab_group (200 rows), filters to 20 rows, then Stage 3
+    //    extracts $.os_ver, $.app_ver, $.battery on only those 20 rows (200 + 3*20 = 260, not 800).
+    crate::query::reset_tail_counters(&identity);
+    let exp = read(
+        &table,
+        indexed(
+            "SELECT count(*), avg(try_variant_get(value, '$.battery', 'BIGINT')), \
+                    min(try_variant_get(value, '$.os_ver', 'VARCHAR')), \
+                    max(try_variant_get(value, '$.app_ver', 'VARCHAR')) \
+             FROM tail_events \
+             WHERE \"timestamp\" >= TIMESTAMP '2025-01-01 00:00:00' \
+               AND \"timestamp\" < TIMESTAMP '2025-01-02 00:00:00' \
+               AND try_variant_get(value, '$.ab_group', 'VARCHAR') = 'exp-a'",
+        ),
+    )
+    .await;
+    assert_eq!(ids(&exp), vec![20]);
+    let (_, calls, rows) = crate::query::tail_counters(&identity);
+    assert_eq!(calls, 4);
+    assert_eq!(
+        rows, 260,
+        "two-phase extraction must decode filter path (200) + 3 output paths on 20 survivors (60)"
+    );
+
+    // 4. Strict variant_get must still surface type cast errors (no unsafe pushdown).
+    let mut strict_cursor = table
+        .query(indexed(
+            "SELECT count(*) FROM tail_events WHERE variant_get(value, '$.battery', 'BIGINT') > 0",
+        ))
+        .await
+        .unwrap();
+    let mut saw_error = false;
+    while let Some(item) = strict_cursor.next().await.transpose() {
+        if item.is_err() {
+            saw_error = true;
+            break;
+        }
+    }
+    assert!(saw_error, "strict variant_get error must be preserved");
+
+    // 5. Partial-live pages (updates + deletes) preserve 3-state Dynamic semantics
+    //    (SQL NULL, explicit JSON null, missing path) across per-page slice extraction.
+    let before_sample = table.read_sample();
+    let update_json = StringArray::from(vec![Some(
+        r#"{"ab_group":"exp-a","os_ver":"ios-updated","app_ver":"4.9.0","battery":99}"#,
+    )]);
+    let update_encoded =
+        parquet_variant_compute::json_to_variant(&(Arc::new(update_json) as ArrayRef)).unwrap();
+    let update_children: Vec<ArrayRef> = [
+        update_encoded.metadata_column(),
+        update_encoded.value_column(),
+    ]
+    .into_iter()
+    .map(|child| {
+        let cast = arrow_cast::cast(child, &DataType::Binary).unwrap();
+        let binary = cast.as_any().downcast_ref::<BinaryArray>().unwrap();
+        Arc::new(BinaryArray::new(
+            binary.offsets().clone(),
+            binary.values().clone(),
+            None,
+        )) as ArrayRef
+    })
+    .collect();
+    let update_batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![0_i64])),
+            Arc::new(TimestampMicrosecondArray::from(vec![EPOCH_US]).with_timezone("UTC")),
+            Arc::new(BooleanArray::from(vec![true])),
+            Arc::new(StructArray::new(
+                variant_fields.clone(),
+                update_children,
+                update_encoded.nulls().cloned(),
+            )) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    put(
+        &table,
+        Put {
+            records: update_batch,
+            timeout: None,
+        },
+    )
+    .await;
+    let del_batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            "event_id",
+            DataType::Int64,
+            false,
+        )])),
+        vec![Arc::new(Int64Array::from(vec![10_i64]))],
+    )
+    .unwrap();
+    let del_commit = table
+        .delete(crate::api::Delete {
+            keys: del_batch,
+            timeout: None,
+        })
+        .await
+        .unwrap();
+    table.await_queryable(del_commit.revision()).await.unwrap();
+
+    // 19 exp-a rows remain (id=10 deleted); 18 have $.lat_ms (id=0 updated without $.lat_ms).
+    let partial = read(
+        &table,
+        indexed(
+            "SELECT count(*), count(try_variant_get(value, '$.lat_ms', 'DOUBLE')), \
+                    count(try_variant_get(value, '$.ab_group', 'VARCHAR')) \
+             FROM tail_events \
+             WHERE \"timestamp\" >= TIMESTAMP '2025-01-01 00:00:00' \
+               AND \"timestamp\" < TIMESTAMP '2025-01-02 00:00:00' \
+               AND is_fault",
+        ),
+    )
+    .await;
+    assert_eq!(partial.len(), 1);
+    assert_eq!(
+        partial[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        19
+    );
+    assert_eq!(
+        partial[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        18
+    );
+    assert_eq!(
+        partial[0]
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        19
+    );
+
+    // Non-fault rows contain SQL NULL (offset 9) and explicit JSON null (offset 8) in $.ab_group.
+    let null_check = read(
+        &table,
+        indexed(
+            "SELECT count(*), count(try_variant_get(value, '$.ab_group', 'VARCHAR')) \
+             FROM tail_events \
+             WHERE \"timestamp\" >= TIMESTAMP '2025-01-01 00:00:00' \
+               AND \"timestamp\" < TIMESTAMP '2025-01-02 00:00:00' \
+               AND NOT is_fault",
+        ),
+    )
+    .await;
+    // 180 non-fault rows total (9 per hour * 20 hours); 40 have SQL NULL or JSON null ab_group -> 140 non-null.
+    assert_eq!(
+        null_check[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        180
+    );
+    assert_eq!(
+        null_check[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        140
+    );
+    let after_sample = table.read_sample();
+    assert!(after_sample.tail_chunks > before_sample.tail_chunks);
+    assert!(after_sample.tail_stage1_survivor_rows > before_sample.tail_stage1_survivor_rows);
+    assert!(after_sample.tail_dynamic_extract_rows > before_sample.tail_dynamic_extract_rows);
+
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sealed_tail_block_caches_virtual_dynamic_columns_and_respects_updates_deletes() {
+    use arrow_array::{BinaryArray, BooleanArray};
+    use arrow_schema::Fields;
+
+    use crate::ddl::parse_create_table;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(&dir).await;
+    let ddl = r#"CREATE TABLE sealed_events (
+        event_id BIGINT PRIMARY KEY,
+        "timestamp" TIMESTAMP NOT NULL,
+        is_fault BOOLEAN NOT NULL,
+        value DYNAMIC NULL,
+        KEY by_time ("timestamp")
+    ) WITH (model = 'hybrid') CLUSTER BY ("timestamp", event_id)"#;
+    let spec = parse_create_table(ddl).unwrap().spec;
+    let created = db
+        .catalog()
+        .create_table(
+            spec,
+            CreateOptions {
+                operation_id: "create-sealed-events".into(),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap();
+    let table = db.writer(&created.identity).unwrap();
+
+    let variant_fields: Fields = ["metadata", "value"]
+        .into_iter()
+        .map(|name| Field::new(name, DataType::Binary, false))
+        .collect();
+    let variant_field = Field::new("value", DataType::Struct(variant_fields.clone()), true)
+        .with_metadata(
+            [
+                (
+                    "ARROW:extension:name".into(),
+                    "arrow.parquet.variant".into(),
+                ),
+                ("ARROW:extension:metadata".into(), String::new()),
+                ("kivodb.variant_encoding".into(), "parquet.variant/1".into()),
+            ]
+            .into(),
+        );
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("event_id", DataType::Int64, false),
+        Field::new(
+            "timestamp",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+        Field::new("is_fault", DataType::Boolean, false),
+        variant_field,
+    ]));
+
+    let encode_variant = |jsons: Vec<Option<String>>| -> ArrayRef {
+        let json_arr = StringArray::from(jsons);
+        let encoded =
+            parquet_variant_compute::json_to_variant(&(Arc::new(json_arr) as ArrayRef)).unwrap();
+        let children: Vec<ArrayRef> = [encoded.metadata_column(), encoded.value_column()]
+            .into_iter()
+            .map(|child| {
+                let cast = arrow_cast::cast(child, &DataType::Binary).unwrap();
+                let binary = cast.as_any().downcast_ref::<BinaryArray>().unwrap();
+                Arc::new(BinaryArray::new(
+                    binary.offsets().clone(),
+                    binary.values().clone(),
+                    None,
+                )) as ArrayRef
+            })
+            .collect();
+        Arc::new(StructArray::new(
+            variant_fields.clone(),
+            children,
+            encoded.nulls().cloned(),
+        )) as ArrayRef
+    };
+
+    let base_us: i64 = 1_735_689_600_000_000;
+    // Insert 140 microbatches of 10 rows each: revisions 1..=128 form 2 sealed 64-revision
+    // blocks (1,280 rows), while revisions 129..=140 remain unsealed (120 rows).
+    for batch_idx in 0..140_i64 {
+        let mut event_ids = Vec::with_capacity(10);
+        let mut timestamps = Vec::with_capacity(10);
+        let mut faults = Vec::with_capacity(10);
+        let mut jsons = Vec::with_capacity(10);
+        for offset in 0..10_i64 {
+            let id = batch_idx * 10 + offset;
+            event_ids.push(id);
+            timestamps.push(base_us + batch_idx * 1_000_000 + offset);
+            faults.push(offset % 2 == 0);
+            jsons.push(Some(format!(
+                r#"{{"lat_ms":{},"tag":"t{}"}}"#,
+                id + 1,
+                id % 4
+            )));
+        }
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(event_ids)),
+                Arc::new(TimestampMicrosecondArray::from(timestamps).with_timezone("UTC")),
+                Arc::new(BooleanArray::from(faults)),
+                encode_variant(jsons),
+            ],
+        )
+        .unwrap();
+        table
+            .put(Put {
+                records: batch,
+                timeout: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Mutate rows inside sealed block 0 (event_id 5 updated to lat_ms=10000, event_id 7 deleted)
+    // to verify snapshot live bitmaps apply accurately on top of cached sealed blocks.
+    let update_batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![5_i64])),
+            Arc::new(TimestampMicrosecondArray::from(vec![base_us]).with_timezone("UTC")),
+            Arc::new(BooleanArray::from(vec![true])),
+            encode_variant(vec![Some(r#"{"lat_ms":10000,"tag":"upd"}"#.into())]),
+        ],
+    )
+    .unwrap();
+    table
+        .put(Put {
+            records: update_batch,
+            timeout: None,
+        })
+        .await
+        .unwrap();
+    let delete_keys = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![schema.field(0).clone()])),
+        vec![Arc::new(Int64Array::from(vec![7_i64]))],
+    )
+    .unwrap();
+    let delete_token = table
+        .delete(crate::api::Delete {
+            keys: delete_keys,
+            timeout: None,
+        })
+        .await
+        .unwrap()
+        .revision();
+    table.await_queryable(delete_token).await.unwrap();
+
+    let sql = "SELECT count(*), sum(try_variant_get(value, '$.lat_ms', 'BIGINT')) \
+               FROM sealed_events";
+    // Original sum(1..=1400) = 1400 * 1401 / 2 = 980_700.
+    // event_id=5 changed from 6 -> 10_000 (+9_994); event_id=7 (lat_ms=8) deleted (-8).
+    let expected_count = 1_399_i64;
+    let expected_sum = 980_700_i64 + 9_994 - 8;
+
+    let identity = table.identity().clone();
+    // Query 1 populates both sealed 64-revision blocks and caches $.lat_ms.
+    crate::query::reset_tail_counters(&identity);
+    let first = read(&table, indexed(sql)).await;
+    assert_eq!(
+        first[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        expected_count
+    );
+    assert_eq!(
+        first[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        expected_sum
+    );
+    let (_, _, first_rows) = crate::query::tail_counters(&identity);
+    assert!(
+        first_rows >= 1_280,
+        "first query must populate sealed blocks: {first_rows}"
+    );
+
+    // Query 2 (Indexed) and Query 3 (RealTime) must reuse cached sealed blocks with 0 sealed extracts.
+    crate::query::reset_tail_counters(&identity);
+    let second = read(&table, indexed(sql)).await;
+    assert_eq!(
+        second[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        expected_count
+    );
+    assert_eq!(
+        second[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        expected_sum
+    );
+    let (_, _, second_rows) = crate::query::tail_counters(&identity);
+    assert!(
+        second_rows <= 150,
+        "second query must reuse sealed virtual cache (only unsealed tip <= 150 rows), got {second_rows}"
+    );
+
+    crate::query::reset_tail_counters(&identity);
+    let realtime = read(&table, QueryRequest::new(sql)).await;
+    assert_eq!(
+        realtime[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        expected_count
+    );
+    assert_eq!(
+        realtime[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        expected_sum
+    );
+    let (_, _, realtime_rows) = crate::query::tail_counters(&identity);
+    assert!(
+        realtime_rows <= 150,
+        "realtime query must reuse sealed virtual cache, got {realtime_rows}"
+    );
+
     db.close().await.unwrap();
 }

@@ -6,6 +6,14 @@
 # Byte sizes are integers; durations use strings such as "200us", "30s", "1m".
 format_version = 1
 
+# Primary resource sizing controls. Setting memory_limit and local_disk_space
+# automatically derives the five static memory partitions (M_maint, M_write,
+# W_wait, M_query, M_cache) and local disk partitions. Fine-grained byte
+# settings below act as optional advanced overrides.
+[resources]
+# memory_limit = 4294967296       # 4 GiB (minimum 512 MiB)
+# local_disk_space = 34359738368  # 32 GiB (minimum 2 GiB)
+
 [threads]
 # total defaults to max(available CPU parallelism, 5). Includes reserved read workers.
 # total = 10
@@ -51,6 +59,11 @@ max_artifacts = 1024
 max_object_bytes = 8388608
 max_manifest_bytes = 4194304
 max_result_bytes = 8388608
+# Bounded incremental checkpoint round limits and upload concurrency.
+batch_bytes = 67108864
+batch_rows = 131072
+max_anchors = 8
+upload_concurrency = 2
 
 [wal]
 dir = "./data/wal"
@@ -87,6 +100,9 @@ wait_for_batch_on_idle = false
 accepted_bytes = 268435456
 retained_bytes = 536870912
 group_delay = "200us"
+# Default write admission credit-wait timeout and total waiter raw-byte cap (W_wait).
+admission_timeout = "10s"
+wait_bytes_limit = 67108864
 
 # Logical backlog hysteresis is independent of max_rps. Size it for the workload.
 # This is not an RSS limit or a hard WAL disk quota.

@@ -44,6 +44,14 @@ pub(crate) struct QueryMetrics {
     queries: AtomicU64,
     scan_files: AtomicU64,
     scan_bytes: AtomicU64,
+    scan_opens: AtomicU64,
+    scan_segment_requests: AtomicU64,
+    tail_chunks: AtomicU64,
+    tail_stage1_survivor_rows: AtomicU64,
+    tail_dynamic_extract_rows: AtomicU64,
+    tail_poll_max_us: AtomicU64,
+    read_async_spawn_to_poll_us: AtomicU64,
+    read_blocking_queue_us: AtomicU64,
     errors: [AtomicU64; ErrorClass::COUNT],
     duration: Histogram,
     admission_wait: Histogram,
@@ -56,6 +64,42 @@ impl QueryMetrics {
 
     pub(crate) fn scan_bytes(&self, bytes: u64) {
         self.scan_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn scan_open(&self) {
+        self.scan_opens.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn scan_segment_request(&self) {
+        self.scan_segment_requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn tail_chunk(&self) {
+        self.tail_chunks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn tail_stage1_survivors(&self, rows: u64) {
+        self.tail_stage1_survivor_rows
+            .fetch_add(rows, Ordering::Relaxed);
+    }
+
+    pub(crate) fn tail_dynamic_extract(&self, rows: u64) {
+        self.tail_dynamic_extract_rows
+            .fetch_add(rows, Ordering::Relaxed);
+    }
+
+    pub(crate) fn tail_poll_us(&self, micros: u64) {
+        self.tail_poll_max_us.fetch_max(micros, Ordering::Relaxed);
+    }
+
+    pub(crate) fn read_async_spawn_to_poll_us(&self, micros: u64) {
+        self.read_async_spawn_to_poll_us
+            .fetch_add(micros, Ordering::Relaxed);
+    }
+
+    pub(crate) fn read_blocking_queue_us(&self, micros: u64) {
+        self.read_blocking_queue_us
+            .fetch_add(micros, Ordering::Relaxed);
     }
 
     pub(crate) fn admitted(&self, wait: Duration) {
@@ -76,6 +120,15 @@ impl QueryMetrics {
         ReadSample {
             scan_files: self.scan_files.load(Ordering::Relaxed),
             scan_bytes: self.scan_bytes.load(Ordering::Relaxed),
+            scan_opens: self.scan_opens.load(Ordering::Relaxed),
+            scan_segment_requests: self.scan_segment_requests.load(Ordering::Relaxed),
+            scan_crc_bytes: crate::storage::segment_checksum::crc_bytes(),
+            tail_chunks: self.tail_chunks.load(Ordering::Relaxed),
+            tail_stage1_survivor_rows: self.tail_stage1_survivor_rows.load(Ordering::Relaxed),
+            tail_dynamic_extract_rows: self.tail_dynamic_extract_rows.load(Ordering::Relaxed),
+            tail_poll_max_us: self.tail_poll_max_us.load(Ordering::Relaxed),
+            read_async_spawn_to_poll_us: self.read_async_spawn_to_poll_us.load(Ordering::Relaxed),
+            read_blocking_queue_us: self.read_blocking_queue_us.load(Ordering::Relaxed),
             queries_total: self.queries.load(Ordering::Relaxed),
             query_errors: QueryErrorCounts {
                 cancelled: errors[ErrorClass::Cancelled as usize],
@@ -98,6 +151,24 @@ pub struct ReadSample {
     /// Verified segment and whole-object bytes returned to scans, from cache
     /// or origin. Whole objects count once per file per query; footers do not count.
     pub scan_bytes: u64,
+    /// Number of `BaseScan::open` calls across all scan tasks.
+    pub scan_opens: u64,
+    /// Number of segment requests processed by `FileSegments::request`.
+    pub scan_segment_requests: u64,
+    /// Process-wide segment bytes verified by `VerifyingSource` CRC32C checks.
+    pub scan_crc_bytes: u64,
+    /// Number of tail row chunks evaluated in `tail::eval_chunk`.
+    pub tail_chunks: u64,
+    /// Total rows surviving stage-1 filter in `tail::eval_chunk`.
+    pub tail_stage1_survivor_rows: u64,
+    /// Total rows processed by virtual `Dynamic` extraction in `tail::eval_chunk`.
+    pub tail_dynamic_extract_rows: u64,
+    /// Maximum single-chunk evaluation latency in microseconds in `tail::scan`.
+    pub tail_poll_max_us: u64,
+    /// Cumulative dispatch delay from `read.spawn` to first poll in microseconds.
+    pub read_async_spawn_to_poll_us: u64,
+    /// Cumulative queue delay from `spawn_blocking` submission to entry in microseconds.
+    pub read_blocking_queue_us: u64,
     /// `kivodb_queries_total`: registered queries that ended, successful or not.
     pub queries_total: u64,
     /// `kivodb_query_errors_total{error}`.
@@ -129,21 +200,21 @@ pub struct CacheSample {
 }
 
 #[derive(Default)]
-pub(super) struct CacheMetrics {
+pub(in crate::query) struct CacheMetrics {
     hit: [AtomicU64; 2],
     miss: [AtomicU64; 2],
 }
 
 impl CacheMetrics {
-    pub(super) fn hit(&self, tier: usize, bytes: u64) {
+    pub(in crate::query) fn hit(&self, tier: usize, bytes: u64) {
         self.hit[tier].fetch_add(bytes, Ordering::Relaxed);
     }
 
-    pub(super) fn miss(&self, tier: usize, bytes: u64) {
+    pub(in crate::query) fn miss(&self, tier: usize, bytes: u64) {
         self.miss[tier].fetch_add(bytes, Ordering::Relaxed);
     }
 
-    pub(super) fn sample(&self) -> CacheSample {
+    pub(in crate::query) fn sample(&self) -> CacheSample {
         CacheSample {
             hit_bytes: array::from_fn(|tier| self.hit[tier].load(Ordering::Relaxed)),
             miss_bytes: array::from_fn(|tier| self.miss[tier].load(Ordering::Relaxed)),

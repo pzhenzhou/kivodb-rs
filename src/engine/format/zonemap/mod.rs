@@ -164,7 +164,7 @@ impl Shard {
 
     /// Actual Arrow backing allocation retained by this shard.
     pub fn memory_bytes(&self) -> usize {
-        crate::common::arrow_memory::retained_bytes(self.batch.columns())
+        crate::resources::arrow_memory::retained_bytes(self.batch.columns())
     }
 
     pub fn batch(&self) -> &RecordBatch {

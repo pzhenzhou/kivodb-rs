@@ -1,7 +1,9 @@
 //! Same-manifest validation between an exact directory and Q's PK lookup contract.
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use futures_util::future::BoxFuture;
+use futures_util::stream::{self, TryStreamExt};
 use tokio::sync::Semaphore;
 use tokio::time::{self, Instant};
 
@@ -12,6 +14,7 @@ use super::base::{
 use super::exact::{ExactLocation, Generation};
 #[cfg(test)]
 use super::exact_tests;
+use crate::common::metrics::ElapsedMicros;
 use crate::domain::error::EngineError;
 use crate::storage::analytics::{DataFileRef, ObjectRef, SELECTION_PAGE_ROWS, SelectionMode};
 
@@ -21,6 +24,7 @@ pub struct ExactPkSource {
     deletions: Arc<dyn DeletionSource>,
     work: Arc<Semaphore>,
     uncovered: Option<Arc<dyn PkSnapshot>>,
+    wait_us: Option<Arc<AtomicU64>>,
 }
 impl ExactPkSource {
     pub fn new(deletions: Arc<dyn DeletionSource>, work: Arc<Semaphore>) -> Self {
@@ -28,12 +32,18 @@ impl ExactPkSource {
             deletions,
             work,
             uncovered: None,
+            wait_us: None,
         }
     }
 }
 impl ExactPkSource {
     pub(crate) fn with_uncovered(mut self, source: Arc<dyn PkSnapshot>) -> Self {
         self.uncovered = Some(source);
+        self
+    }
+
+    pub(crate) fn with_wait_counter(mut self, counter: Arc<AtomicU64>) -> Self {
+        self.wait_us = Some(counter);
         self
     }
 }
@@ -83,27 +93,26 @@ impl PkSnapshot for ExactPkSource {
             } else {
                 None
             };
+            let wait_timer = self.wait_us.as_deref().map(ElapsedMicros::start);
             let permit = time::timeout_at(deadline, self.work.clone().acquire_owned())
                 .await
                 .map_err(|_| expired())?
                 .map_err(|_| EngineError::Closed)?;
+            drop(wait_timer);
             let snapshot = request.snapshot.clone();
             let output_bytes = request.output_bytes;
             let lease = request.lease.clone();
             let results = tokio::spawn(async move {
-                let _permit = permit;
-                let _lease = &request.lease;
                 if Instant::now() >= deadline {
                     return Err(expired());
                 }
-                let directory =
-                    request
-                        .snapshot
-                        .exact
-                        .as_ref()
-                        .ok_or(EngineError::Unsupported {
-                            operation: "exact PK version unavailable",
-                        })?;
+                let directory = request
+                    .snapshot
+                    .exact
+                    .clone()
+                    .ok_or(EngineError::Unsupported {
+                        operation: "exact PK version unavailable",
+                    })?;
                 if directory.identity() != &request.snapshot.identity
                     || directory.generation() != Generation(request.snapshot.generation)
                 {
@@ -124,97 +133,110 @@ impl PkSnapshot for ExactPkSource {
                 })?;
                 #[cfg(test)]
                 exact_tests::before_lookup(directory.as_ref()).await;
-                let values = directory.lookup_batch(&request.keys, request.output_bytes)?;
-                if values.len() != request.keys.len() {
-                    return Err(corrupt("exact PK result association"));
-                }
-                let mut results = Vec::with_capacity(values.len());
-                let mut bytes = bytes;
-                for (index, (key, value)) in request.keys.into_iter().zip(values).enumerate() {
-                    let scanned = fallback.as_ref().and_then(|values| values[index].1.clone());
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let _lease = &request.lease;
                     if Instant::now() >= deadline {
                         return Err(expired());
                     }
-                    let location = if let Some(value) = value {
-                        bytes = bytes
-                            .checked_add(
-                                value.file.cluster_min().len() as u64
-                                    + value.file.file_id().len() as u64,
-                            )
-                            .filter(|bytes| *bytes <= request.output_bytes)
-                            .ok_or(EngineError::ResourceExhausted {
-                                resource: "exact PK results",
-                            })?;
-                        let state = request
-                            .snapshot
-                            .files
-                            .as_ref()
-                            .ok_or_else(|| corrupt("exact PK files missing"))?
-                            .file(&value.file)
-                            .map_err(|_| corrupt("exact PK file identity"))?;
-                        let Some(state) = state else {
-                            let scanned = scanned
-                                .ok_or_else(|| corrupt("exact PK file missing from manifest"))?;
-                            if scanned.stamp < value.stamp {
-                                return Err(corrupt("uncovered PK lost newer stamp"));
-                            }
-                            results.push((key, Some(scanned)));
-                            continue;
-                        };
-                        let file = state.data();
-                        let descriptor_bytes = size_of::<DataFileRef>()
-                            + 2 * size_of::<usize>()
-                            + file.file_id().len()
-                            + file.cluster_bounds().0.len()
-                            + file.cluster_bounds().1.len()
-                            + [file.data(), file.metadata()]
-                                .iter()
-                                .map(|object| {
-                                    size_of::<ObjectRef>()
-                                        + 2 * size_of::<usize>()
-                                        + object.key().len()
-                                        + object.version().len()
-                                })
-                                .sum::<usize>();
-                        bytes = bytes
-                            .checked_add(descriptor_bytes as u64)
-                            .filter(|bytes| *bytes <= request.output_bytes)
-                            .ok_or(EngineError::ResourceExhausted {
-                                resource: "exact PK results",
-                            })?;
-                        if value.ordinal >= state.data().row_count()
-                            || value.stamp.revision > request.snapshot.checkpoint
-                        {
-                            return Err(corrupt("exact PK row domain"));
+                    let values = directory.lookup_batch(&request.keys, request.output_bytes)?;
+                    if values.len() != request.keys.len() {
+                        return Err(corrupt("exact PK result association"));
+                    }
+                    let mut results = Vec::with_capacity(values.len());
+                    let mut bytes = bytes;
+                    for (index, (key, value)) in request.keys.into_iter().zip(values).enumerate() {
+                        let scanned = fallback.as_ref().and_then(|values| values[index].1.clone());
+                        if Instant::now() >= deadline {
+                            return Err(expired());
                         }
-                        Some(BaseLocation {
-                            stamp: value.stamp,
-                            file_key: value.file,
-                            state,
-                            ordinal: value.ordinal,
-                        })
-                    } else {
-                        None
-                    };
-                    let location = match (location, scanned) {
-                        (Some(local), Some(scanned)) => {
-                            if local.stamp == scanned.stamp
-                                && (local.file_key != scanned.file_key
-                                    || local.ordinal != scanned.ordinal)
+                        let location = if let Some(value) = value {
+                            bytes = bytes
+                                .checked_add(
+                                    value.file.cluster_min().len() as u64
+                                        + value.file.file_id().len() as u64,
+                                )
+                                .filter(|bytes| *bytes <= request.output_bytes)
+                                .ok_or(EngineError::ResourceExhausted {
+                                    resource: "exact PK results",
+                                })?;
+                            let state = request
+                                .snapshot
+                                .files
+                                .as_ref()
+                                .ok_or_else(|| corrupt("exact PK files missing"))?
+                                .file(&value.file)
+                                .map_err(|_| corrupt("exact PK file identity"))?;
+                            let Some(state) = state else {
+                                let scanned = scanned.ok_or_else(|| {
+                                    corrupt("exact PK file missing from manifest")
+                                })?;
+                                if scanned.stamp < value.stamp {
+                                    return Err(corrupt("uncovered PK lost newer stamp"));
+                                }
+                                results.push((key, Some(scanned)));
+                                continue;
+                            };
+                            let file = state.data();
+                            let descriptor_bytes = size_of::<DataFileRef>()
+                                + 2 * size_of::<usize>()
+                                + file.file_id().len()
+                                + file.cluster_bounds().0.len()
+                                + file.cluster_bounds().1.len()
+                                + [file.data(), file.metadata()]
+                                    .iter()
+                                    .map(|object| {
+                                        size_of::<ObjectRef>()
+                                            + 2 * size_of::<usize>()
+                                            + object.key().len()
+                                            + object.version().len()
+                                    })
+                                    .sum::<usize>();
+                            bytes = bytes
+                                .checked_add(descriptor_bytes as u64)
+                                .filter(|bytes| *bytes <= request.output_bytes)
+                                .ok_or(EngineError::ResourceExhausted {
+                                    resource: "exact PK results",
+                                })?;
+                            if value.ordinal >= state.data().row_count()
+                                || value.stamp.revision > request.snapshot.checkpoint
                             {
-                                return Err(corrupt("conflicting exact/uncovered PK stamp"));
+                                return Err(corrupt("exact PK row domain"));
                             }
-                            Some(if scanned.stamp > local.stamp {
-                                scanned
-                            } else {
-                                local
+                            Some(BaseLocation {
+                                stamp: value.stamp,
+                                file_key: value.file,
+                                state,
+                                ordinal: value.ordinal,
                             })
-                        }
-                        (local, scanned) => local.or(scanned),
-                    };
-                    results.push((key, location));
-                }
-                Ok::<_, EngineError>((results, request.output_bytes - bytes))
+                        } else {
+                            None
+                        };
+                        let location = match (location, scanned) {
+                            (Some(local), Some(scanned)) => {
+                                if local.stamp == scanned.stamp
+                                    && (local.file_key != scanned.file_key
+                                        || local.ordinal != scanned.ordinal)
+                                {
+                                    return Err(corrupt("conflicting exact/uncovered PK stamp"));
+                                }
+                                Some(if scanned.stamp > local.stamp {
+                                    scanned
+                                } else {
+                                    local
+                                })
+                            }
+                            (local, scanned) => local.or(scanned),
+                        };
+                        results.push((key, location));
+                    }
+                    Ok::<_, EngineError>((results, request.output_bytes - bytes))
+                })
+                .await
+                .map_err(|error| EngineError::ComponentFailed {
+                    component: "exact PK lookup",
+                    reason: error.to_string(),
+                })?
             });
             let (results, remaining) = time::timeout_at(deadline, results)
                 .await
@@ -224,30 +246,42 @@ impl PkSnapshot for ExactPkSource {
                     reason: error.to_string(),
                 })??;
             let partial = partial_locations(&results, remaining)?;
-            for group in partial.chunk_by(|a, b| page_key(a) == page_key(b)) {
-                let first = group[0];
-                let deleted = time::timeout_at(
-                    deadline,
-                    self.deletions.page(DeletionRequest {
-                        snapshot: snapshot.clone(),
-                        file: first.state.clone(),
-                        number: page_key(first).1,
-                        output_bytes,
-                        deadline,
-                        lease: lease.clone(),
-                    }),
-                )
-                .await
-                .map_err(|_| expired())??;
-                for location in group {
-                    if deleted
-                        .contains(location.ordinal)
-                        .map_err(|_| corrupt("PK deletion domain"))?
-                    {
-                        return Err(corrupt("exact PK references deleted row"));
+            const MAX_CONCURRENT_DELETION_CHECKS: usize = 8;
+            let groups: Vec<&[&BaseLocation]> = partial
+                .chunk_by(|a, b| page_key(a) == page_key(b))
+                .collect();
+            stream::iter(groups.into_iter().map(Ok::<_, EngineError>))
+                .try_for_each_concurrent(MAX_CONCURRENT_DELETION_CHECKS, |group| {
+                    let snapshot = snapshot.clone();
+                    let lease = lease.clone();
+                    let deletions = self.deletions.clone();
+                    async move {
+                        let first = group[0];
+                        let deleted = time::timeout_at(
+                            deadline,
+                            deletions.page(DeletionRequest {
+                                snapshot,
+                                file: first.state.clone(),
+                                number: page_key(first).1,
+                                output_bytes,
+                                deadline,
+                                lease,
+                            }),
+                        )
+                        .await
+                        .map_err(|_| expired())??;
+                        for location in group {
+                            if deleted
+                                .contains(location.ordinal)
+                                .map_err(|_| corrupt("PK deletion domain"))?
+                            {
+                                return Err(corrupt("exact PK references deleted row"));
+                            }
+                        }
+                        Ok(())
                     }
-                }
-            }
+                })
+                .await?;
             if Instant::now() >= deadline {
                 return Err(expired());
             }

@@ -4,7 +4,9 @@ The [architecture](architecture.md) defines the ingested (I), indexed (Q) and ch
 
 ## One decision per batch
 
-The writer validates every input row against the table schema, including rows that a later mutation will replace. It reserves space for preparation, the write-ahead log (WAL) and the retained batch. Independent batches can prepare concurrently. One commit owner decides their order within a history. An update or delete that needs the previous state uses the committed prefix through I, including writes above Q.
+The writer validates every input row against the table schema, including rows that a later mutation will replace. It reserves space for preparation, the write-ahead log (WAL) and the retained batch. Independent batches can prepare concurrently. One commit owner decides their order within a history. For an `Update` or `Delete` that needs existing rows, the engine prefetches matching rows concurrently outside the serial commit loop through the committed prefix up to I, waiting in FIFO order on query memory (`M_query`) when memory is momentarily tight. When the prepared mutation reaches the commit owner, it revalidates only the concurrent interval committed since prefetch and re-runs the lookup only if an overlapping primary key changed.
+
+Write requests (`Put`, `Update` and `Delete`) carry an optional `timeout` that defaults to `write.admission_timeout`. Asynchronous submission (`submit_*`) waits in the bounded write-credit queue when the process-wide write buffer is full. While waiting, the engine requests an urgent checkpoint on the table holding the largest floating credit share and wakes waiting tables in round-robin order as checkpoints release memory. If the deadline expires or the wait queue is full, submission returns `EngineError::AdmissionTimeout` or a resource exhaustion error before appending to the WAL or assigning a revision. Non-blocking callers can use `try_submit_*` to reject immediately instead of waiting.
 
 An upsert replaces the entire row with the same primary key. A partial update preserves omitted columns and replaces each supplied non-key column, including an explicit SQL NULL. A delete removes the matching row. Updates and deletes skip absent keys. Within one batch, later occurrences of a key take precedence. A successful request that matches no keys still has a revision and an original result.
 
@@ -16,17 +18,21 @@ Admission transfers completion responsibility to the engine. A caller that stops
 
 ## Publish an indexed prefix
 
-The indexer takes a consecutive interval above Q. For each typed primary key it selects the last mutation by revision and then by position within the batch. It removes superseded in-memory rows from the live selection. For keys that replace a checkpointed row, it resolves the old file and row position in batches and records that position as hidden. A delete can hide an old row without supplying a new one.
+The indexer takes a consecutive interval above Q. For each typed primary key it selects the last mutation by revision and then by position within the batch. It removes superseded in-memory rows from the live selection. For keys that replace a checkpointed row, it resolves the old file and row position in batches against the exact primary-key directory and records that position as hidden. Deletion-page verification during this lookup reuses the shared read cache and runs cold origin misses with bounded concurrency on the index object client so remote I/O does not stall Q. A delete can hide an old row without supplying a new one.
 
 The indexer publishes the new keys, live rows and hidden positions together. Publishing the replacement before hiding its predecessor would let a scan count both. Publishing only the deletion would temporarily lose the record. Readers keep their previous complete view while the indexer builds the next one.
 
 ## Build a checkpoint
 
-1. Pin the installed manifest and select a whole target revision T with C < T ≤ Q. Later writes cannot change this input.
+The indexer records bounded incremental checkpoint anchors whenever accumulated indexed bytes or rows cross `checkpoint.batch_bytes` or `checkpoint.batch_rows`. A single checkpoint round freezes one bounded anchor prefix so checkpoint memory, sort space and temporary disk stay independent of total uncheckpointed write backlog.
+
+1. Pin the installed manifest and select the oldest bounded anchor target revision T with C < T ≤ Q. Later writes cannot change this input.
 2. Resolve primary-key winners through T before sorting the surviving new rows by the declared clustering order. Sorting first could change the winner for a repeated key.
 3. Write the new columnar files. Assign row positions in their final file order. Carry forward untouched files and record deletions against their original file identities.
-4. Build the matching exact primary-key directory, pruning statistics and original operation-result coverage. Even a revision with no surviving rows needs its result after WAL reclamation.
-5. Freeze one manifest with the complete set of references and one publication identity. Reserve encoding memory, temporary disk and upload capacity before producing the corresponding output. A build that exceeds its budget leaves the installed generation intact.
+4. Stream primary-key directory changes through a bounded external sorted run to update the exact primary-key directory, pruning statistics and original operation-result coverage. Even a revision with no surviving rows needs its result after WAL reclamation.
+5. Upload encoded files with bounded concurrency (`checkpoint.upload_concurrency`), streaming immutable memory-mapped primary-key shards directly without a second temporary copy or double hashing. Delete each local temporary file as soon as object storage confirms it, and freeze one manifest with the complete set of references and one publication identity. Reserve encoding memory, temporary disk and upload capacity before producing the corresponding output. A build that exceeds its budget leaves the installed generation intact.
+
+Before replacing the current manifest pointer, the engine prepares the surviving indexed tail above T by filtering and rebasing only the entries with revision greater than T instead of rebuilding from raw batches. If uncheckpointed revisions remain after local installation, the maintenance lane schedules the next incremental round immediately.
 
 An incremental checkpoint reuses unaffected data files. Compaction handles larger rewrites independently. Compaction can publish a new generation at the same C because it changes physical positions while preserving the logical rows. It publishes relocated key entries and deletion information with the replacement files. A row position has meaning only in its own file.
 

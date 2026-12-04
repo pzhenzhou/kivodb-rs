@@ -1,11 +1,102 @@
 //! Immutable ingested records and interval ownership, independent of writers.
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use imbl::OrdMap;
+use arrow_array::{
+    Array, Int32Array, Int64Array, RecordBatch, TimestampMicrosecondArray, UInt64Array,
+};
+use arrow_schema::{DataType, TimeUnit};
+use imbl::Vector;
 
 use crate::common::identity::LogIdentity;
 use crate::domain::error::EngineError;
-use crate::domain::record::DecidedRecord;
+use crate::domain::record::{DecidedRecord, RecordBody};
+
+/// Typed scalar bound value used for lazy Tail page pruning without depending on DataFusion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BoundValue {
+    Int32(i32),
+    Int64(i64),
+    UInt64(u64),
+    TimestampMicros(i64),
+}
+
+/// Conservative per-column bounds covering all rows of one immutable `RawRecord` payload.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ColumnBounds {
+    pub min: Option<BoundValue>,
+    pub max: Option<BoundValue>,
+}
+
+/// Cached per-column scalar bounds for one `RawRecord` payload.
+#[derive(Clone, Debug)]
+pub(crate) struct TailBounds {
+    pub columns: Vec<Option<ColumnBounds>>,
+}
+
+impl TailBounds {
+    /// Merge conservative per-column bounds across multiple immutable payloads.
+    pub(crate) fn merge<'a>(mut iter: impl Iterator<Item = &'a Self>) -> Option<Self> {
+        let first = iter.next()?;
+        let mut merged = first.columns.clone();
+        for next in iter {
+            if next.columns.len() != merged.len() {
+                return None;
+            }
+            for (acc, incoming) in merged.iter_mut().zip(&next.columns) {
+                *acc = match (*acc, *incoming) {
+                    (Some(left), Some(right)) => Some(ColumnBounds {
+                        min: merge_bound_opt(left.min, right.min, true),
+                        max: merge_bound_opt(left.max, right.max, false),
+                    }),
+                    _ => None,
+                };
+            }
+        }
+        Some(Self { columns: merged })
+    }
+}
+
+fn merge_bound_opt(
+    left: Option<BoundValue>,
+    right: Option<BoundValue>,
+    take_min: bool,
+) -> Option<BoundValue> {
+    match (left, right) {
+        (Some(a), Some(b)) => Some(merge_bound(a, b, take_min)?),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn merge_bound(left: BoundValue, right: BoundValue, take_min: bool) -> Option<BoundValue> {
+    match (left, right) {
+        (BoundValue::Int32(a), BoundValue::Int32(b)) => Some(BoundValue::Int32(if take_min {
+            a.min(b)
+        } else {
+            a.max(b)
+        })),
+        (BoundValue::Int64(a), BoundValue::Int64(b)) => Some(BoundValue::Int64(if take_min {
+            a.min(b)
+        } else {
+            a.max(b)
+        })),
+        (BoundValue::UInt64(a), BoundValue::UInt64(b)) => Some(BoundValue::UInt64(if take_min {
+            a.min(b)
+        } else {
+            a.max(b)
+        })),
+        (BoundValue::TimestampMicros(a), BoundValue::TimestampMicros(b)) => {
+            Some(BoundValue::TimestampMicros(if take_min {
+                a.min(b)
+            } else {
+                a.max(b)
+            }))
+        }
+        _ => None,
+    }
+}
+
 /// A complete raw logical record; row order is the mutation-vector order.
 #[derive(Debug)]
 pub struct RawRecord {
@@ -18,6 +109,7 @@ pub struct RawRecord {
     pub(crate) cumulative_bytes: u64,
     pub(crate) retention: Arc<crate::storage::Retention>,
     pub(crate) ingested_at: std::time::Instant,
+    pub(crate) tail_bounds: OnceLock<TailBounds>,
 }
 /// A fixed, fully ingested interval (after, through] in one history.
 /// This is an ingestion consumer interface, not a query ReadView at Q.
@@ -27,7 +119,8 @@ pub struct RunPin {
     pub(crate) identity: LogIdentity,
     pub(crate) after: u64,
     pub(crate) through: u64,
-    pub(crate) root: OrdMap<u64, Arc<RawRecord>>,
+    /// Dense records for revisions `after + 1 ..= through`; index = `revision - after - 1`.
+    pub(crate) records: Vector<Arc<RawRecord>>,
 }
 impl RunPin {
     /// Join adjacent intervals from the same history without copying records.
@@ -37,12 +130,14 @@ impl RunPin {
                 reason: "non-adjacent run pins".into(),
             });
         }
+        let mut records = self.records.clone();
+        records.append(next.records.clone());
         Ok(Self {
             reader: self.reader.clone(),
             identity: self.identity.clone(),
             after: self.after,
             through: next.through,
-            root: self.root.clone().union(next.root.clone()),
+            records,
         })
     }
 
@@ -50,7 +145,7 @@ impl RunPin {
         if revision <= self.after || revision > self.through {
             return None;
         }
-        self.root.get(&revision)
+        self.records.get((revision - self.after - 1) as usize)
     }
 
     pub(crate) fn subinterval(&self, after: u64, through: u64) -> Result<Self, EngineError> {
@@ -64,8 +159,25 @@ impl RunPin {
             identity: self.identity.clone(),
             after,
             through,
-            root: interval(&self.root, after, through),
+            records: slice_records(&self.records, self.after, after, through),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_records(
+        identity: LogIdentity,
+        after: u64,
+        records: impl IntoIterator<Item = Arc<RawRecord>>,
+    ) -> Self {
+        let records: Vector<_> = records.into_iter().collect();
+        let through = after + records.len() as u64;
+        Self {
+            reader: None,
+            identity,
+            after,
+            through,
+            records,
+        }
     }
 
     /// History whose complete ingestion prefix owns this pin.
@@ -80,31 +192,108 @@ impl RunPin {
 
     /// Enumerate complete raw records without holding a publication lock.
     pub fn records(&self) -> impl Iterator<Item = &Arc<RawRecord>> {
-        self.root
-            .range((
-                std::ops::Bound::Excluded(self.after),
-                std::ops::Bound::Included(self.through),
-            ))
-            .map(|(_, r)| r)
+        self.records.iter()
     }
 }
 impl RawRecord {
     pub(crate) fn logical_bytes(&self) -> u64 {
         self.logical_bytes
     }
+
+    /// Lazily compute and cache conservative scalar column bounds for this payload.
+    pub(crate) fn tail_bounds(&self) -> Option<&TailBounds> {
+        let RecordBody::Data {
+            payload: Some(payload),
+            ..
+        } = &self.record.body
+        else {
+            return None;
+        };
+        Some(
+            self.tail_bounds
+                .get_or_init(|| compute_tail_bounds(payload)),
+        )
+    }
 }
 
-pub(crate) fn interval(
-    root: &OrdMap<u64, Arc<RawRecord>>,
+fn compute_tail_bounds(batch: &RecordBatch) -> TailBounds {
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| compute_column_bounds(column.as_ref()))
+        .collect();
+    TailBounds { columns }
+}
+
+fn compute_column_bounds(array: &dyn Array) -> Option<ColumnBounds> {
+    match array.data_type() {
+        DataType::Int32 => {
+            let values = array.as_any().downcast_ref::<Int32Array>()?;
+            let (min, max) = min_max_ord(values.iter().flatten());
+            Some(ColumnBounds {
+                min: min.map(BoundValue::Int32),
+                max: max.map(BoundValue::Int32),
+            })
+        }
+        DataType::Int64 => {
+            let values = array.as_any().downcast_ref::<Int64Array>()?;
+            let (min, max) = min_max_ord(values.iter().flatten());
+            Some(ColumnBounds {
+                min: min.map(BoundValue::Int64),
+                max: max.map(BoundValue::Int64),
+            })
+        }
+        DataType::UInt64 => {
+            let values = array.as_any().downcast_ref::<UInt64Array>()?;
+            let (min, max) = min_max_ord(values.iter().flatten());
+            Some(ColumnBounds {
+                min: min.map(BoundValue::UInt64),
+                max: max.map(BoundValue::UInt64),
+            })
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, Some(zone)) if zone.as_ref() == "UTC" => {
+            let values = array.as_any().downcast_ref::<TimestampMicrosecondArray>()?;
+            let (min, max) = min_max_ord(values.iter().flatten());
+            Some(ColumnBounds {
+                min: min.map(BoundValue::TimestampMicros),
+                max: max.map(BoundValue::TimestampMicros),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn min_max_ord<T: Ord + Copy>(mut iter: impl Iterator<Item = T>) -> (Option<T>, Option<T>) {
+    let Some(first) = iter.next() else {
+        return (None, None);
+    };
+    let mut min = first;
+    let mut max = first;
+    for value in iter {
+        if value < min {
+            min = value;
+        }
+        if value > max {
+            max = value;
+        }
+    }
+    (Some(min), Some(max))
+}
+
+/// Slice revisions `(after, through]` from a dense vector starting at `base + 1` in `O(log n)`.
+pub(crate) fn slice_records(
+    records: &Vector<Arc<RawRecord>>,
+    base: u64,
     after: u64,
     through: u64,
-) -> OrdMap<u64, Arc<RawRecord>> {
-    let (_, _, tail) = root.split_lookup(&after);
-    let (mut selected, last, _) = tail.split_lookup(&through);
-    if let Some(last) = last {
-        selected.insert(through, last);
+) -> Vector<Arc<RawRecord>> {
+    let len = (through - after) as usize;
+    if len == 0 {
+        return Vector::new();
     }
-    selected
+    let offset = (after - base) as usize;
+    let mut selected = records.clone();
+    selected.slice(offset..(offset + len))
 }
 
 pub(crate) struct ReaderLease(Arc<std::sync::atomic::AtomicUsize>);

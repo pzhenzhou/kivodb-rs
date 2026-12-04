@@ -25,17 +25,38 @@ impl<S: MetadataObjects> DeletionSource for ObjectReader<S> {
                 SelectionMode::Flat(object) => {
                     let mut caps = self.format.limits().zonemap;
                     caps.decoded = caps.decoded.min(r.output_bytes);
-                    let bytes = self
-                        .object(object, caps.encoded.min(r.output_bytes), r.deadline)
-                        .await?;
-                    let pages = selection::decode(
-                        bytes,
-                        object,
-                        &domain,
-                        self.format.limits().selection_page,
-                        caps,
-                    )
-                    .map_err(format_error)?;
+                    let encoded_cap = caps.encoded.min(r.output_bytes);
+                    bound("analytics object", object.length(), encoded_cap)?;
+                    let pages = match &self.selection_cache {
+                        Some(cache) => {
+                            cache
+                                .load_selection_pages(
+                                    crate::query::SelectionLoad {
+                                        object,
+                                        domain: &domain,
+                                        page_limits: self.format.limits().selection_page,
+                                        caps,
+                                        deadline: r.deadline,
+                                    },
+                                    expired,
+                                    || self.object(object, encoded_cap, r.deadline),
+                                )
+                                .await?
+                        }
+                        None => {
+                            let bytes = self.object(object, encoded_cap, r.deadline).await?;
+                            Arc::new(
+                                selection::decode(
+                                    bytes,
+                                    object,
+                                    &domain,
+                                    self.format.limits().selection_page,
+                                    caps,
+                                )
+                                .map_err(format_error)?,
+                            )
+                        }
+                    };
                     if pages.values().map(|p| p.cardinality()).sum::<u64>()
                         != r.file.deleted().cardinality()
                     {

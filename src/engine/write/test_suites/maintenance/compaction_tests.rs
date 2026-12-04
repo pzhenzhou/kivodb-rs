@@ -54,13 +54,7 @@ async fn no_benefit_capacity_pauses_and_layout_changes_release_records() {
     };
     state.admit(&first, &config, None).unwrap();
     state
-        .finish(
-            &first,
-            Some(&EngineError::CompactionNoBenefit {
-                plan: first.identity.clone(),
-            }),
-            &config,
-        )
+        .finish(&first, Some(&EngineError::CompactionNoBenefit), &config)
         .unwrap();
     assert!(state.records[0].no_benefit);
     let mut second = first.clone();
@@ -181,13 +175,7 @@ async fn resume_and_reset_preserve_history_boundaries_and_valid_records() {
     for state in [&mut first, &mut other] {
         state.admit(&plan, &config, None).unwrap();
         state
-            .finish(
-                &plan,
-                Some(&EngineError::CompactionNoBenefit {
-                    plan: plan.identity.clone(),
-                }),
-                &config,
-            )
+            .finish(&plan, Some(&EngineError::CompactionNoBenefit), &config)
             .unwrap();
         assert_eq!(state.pause, Some(PauseReason::NoBenefitCapacity));
     }
@@ -317,7 +305,7 @@ async fn competing_histories_use_the_highest_score_after_slot_release() {
         let view = tables[index].read_view().unwrap();
         Queued {
             table: tables[index].inner.clone(),
-            input: checkpoint::build::Input { view },
+            input: checkpoint::build::Input::new(view),
             score,
         }
     };

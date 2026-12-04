@@ -505,3 +505,39 @@ async fn descriptor_fixture_retains_capture_and_batch_lease_and_skeleton_fails()
     table.close().await.unwrap();
     service.wal.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_resolve_base_looks_up_only_new_keys_and_rebased_resolves_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = config(&dir);
+    let (service, table, source) = fixture(&c).await;
+    // Populate 50 existing keys in Q.
+    let initial: Vec<i64> = (1..=50).collect();
+    let first = table.put(batch(initial)).await.unwrap();
+    table.await_queryable(first.revision()).await.unwrap();
+    let first_count: usize = source.requests.lock().unwrap().iter().map(Vec::len).sum();
+    assert_eq!(first_count, 50);
+
+    // Clear recorded lookups, then write 5 brand-new keys + 3 updates to keys already in Q.
+    source.requests.lock().unwrap().clear();
+    let next = table
+        .put(batch(vec![1, 2, 3, 51, 52, 53, 54, 55]))
+        .await
+        .unwrap();
+    table.await_queryable(next.revision()).await.unwrap();
+    let looked_up: usize = source.requests.lock().unwrap().iter().map(Vec::len).sum();
+    assert_eq!(
+        looked_up, 5,
+        "resolve_base must look up only the 5 keys absent from previous.primary()"
+    );
+
+    // Verify Built::from_rebased sets new_keys = None so anchor overlay rebuilds resolve all keys.
+    let view = table.read_view().unwrap();
+    let rebased =
+        crate::index::snapshot::Built::from_rebased((*view.roots).clone(), view.queryable());
+    assert!(rebased.new_keys.is_none());
+    assert_eq!(rebased.roots.primary().len(), 55);
+
+    table.close().await.unwrap();
+    service.wal.close().await.unwrap();
+}

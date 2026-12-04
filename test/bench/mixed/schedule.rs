@@ -76,12 +76,19 @@ pub struct Keys {
 
 impl Keys {
     pub fn new(settings: &Settings) -> Self {
-        let next = settings.preload_rows as i64;
+        let next = settings.effective_initial_rows() as i64;
         Self {
             next,
-            live: ((next - settings.active_rows.min(settings.preload_rows) as i64)..next).collect(),
+            live: ((next - settings.active_rows.min(next as usize) as i64)..next).collect(),
             limit: settings.active_rows,
         }
+    }
+
+    pub fn append_preloaded(&mut self, from: i64, to: i64) {
+        self.next = self.next.max(to);
+        self.live.extend(from..to);
+        self.live
+            .drain(..self.live.len().saturating_sub(self.limit));
     }
 
     pub fn len(&self) -> usize {
@@ -94,13 +101,16 @@ impl Keys {
         random: u64,
         phase: SchemaPhase,
     ) -> crate::Result<Job> {
-        let choice = random
-            % (u64::from(settings.insert_weight)
-                + u64::from(settings.correct_weight)
-                + u64::from(settings.delete_weight));
-        let op = if choice < u64::from(settings.insert_weight) {
+        let insert_w = u64::from(settings.insert_weight);
+        let update_w = u64::from(settings.update_weight);
+        let correct_w = u64::from(settings.correct_weight);
+        let delete_w = u64::from(settings.delete_weight);
+        let choice = random % (insert_w + update_w + correct_w + delete_w);
+        let op = if choice < insert_w {
             Mutation::Insert
-        } else if choice < u64::from(settings.insert_weight) + u64::from(settings.correct_weight) {
+        } else if choice < insert_w + update_w {
+            Mutation::Update
+        } else if choice < insert_w + update_w + correct_w {
             Mutation::Correct
         } else {
             Mutation::Delete
@@ -116,7 +126,7 @@ impl Keys {
                     self.next += 1;
                     id
                 }
-                Mutation::Correct | Mutation::Delete => {
+                Mutation::Update | Mutation::Correct | Mutation::Delete => {
                     let sample = mix(random.wrapping_add(index as u64));
                     let len = self.live.len();
                     // The hot range contains the most recently active one percent of keys.
@@ -142,9 +152,17 @@ impl Keys {
     }
 }
 
-pub fn read(settings: &Settings, generator: &Generator, ordinal: u64, row_clock: i64) -> Job {
-    let policy_count = settings.policies.len() as u64;
-    let random = mix(settings.seed ^ (ordinal / policy_count));
+pub fn read(
+    settings: &Settings,
+    generator: &Generator,
+    round_id: usize,
+    ordinal: u64,
+    row_clock: i64,
+) -> Job {
+    // Give every read request an independent ordinal so policies do not repeat
+    // identical parameters back-to-back and artificially pre-warm the cache.
+    let independent = ((round_id as u64) << 40) ^ ordinal;
+    let random = mix(settings.seed ^ independent);
     let weight_sum: u64 = generator
         .workload
         .queries
@@ -153,7 +171,7 @@ pub fn read(settings: &Settings, generator: &Generator, ordinal: u64, row_clock:
         .sum();
     let mut weight = random % weight_sum;
     let query_index = if settings.run_kind == RunKind::Smoke {
-        ordinal as usize / settings.policies.len() % generator.workload.queries.len()
+        (ordinal as usize / settings.policies.len()) % generator.workload.queries.len()
     } else {
         generator
             .workload
@@ -172,8 +190,9 @@ pub fn read(settings: &Settings, generator: &Generator, ordinal: u64, row_clock:
     Job::Read {
         query: query_index,
         policy: settings.policies[ordinal as usize % settings.policies.len()],
-        ordinal: ordinal / policy_count,
+        ordinal: independent,
         end: generator.clock(row_clock as u64),
+        row_clock,
     }
 }
 
@@ -184,6 +203,7 @@ pub struct RoundPlan {
     pub duration: Duration,
     pub is_mixed: bool,
     pub mixed_index: Option<usize>,
+    pub target_rows: Option<usize>,
 }
 
 pub fn round_plans(settings: &Settings) -> Vec<RoundPlan> {
@@ -200,6 +220,27 @@ pub fn round_plans(settings: &Settings) -> Vec<RoundPlan> {
     };
     let mut plans = Vec::with_capacity(total_rounds);
     let mut next_round_id = 1;
+    if !settings.row_steps.is_empty() {
+        let mut mixed_idx = 0usize;
+        for &target in &settings.row_steps {
+            for (step_index, step) in settings.steps.iter().enumerate() {
+                let index = plans.len();
+                let read_scale = settings.read_steps.get(step_index).copied().unwrap_or(1.0);
+                plans.push(RoundPlan {
+                    round_id: next_round_id,
+                    read_rate: settings.read_qps * read_scale,
+                    write_rate: step * settings.write_batches_per_sec,
+                    duration: round_duration(index),
+                    is_mixed: true,
+                    mixed_index: Some(mixed_idx),
+                    target_rows: if step_index == 0 { Some(target) } else { None },
+                });
+                next_round_id += 1;
+                mixed_idx += 1;
+            }
+        }
+        return plans;
+    }
     if settings.read_qps > 0.0 {
         let index = plans.len();
         plans.push(RoundPlan {
@@ -209,6 +250,7 @@ pub fn round_plans(settings: &Settings) -> Vec<RoundPlan> {
             duration: round_duration(index),
             is_mixed: false,
             mixed_index: None,
+            target_rows: Some(settings.preload_rows),
         });
         next_round_id += 1;
     }
@@ -222,6 +264,7 @@ pub fn round_plans(settings: &Settings) -> Vec<RoundPlan> {
             duration: round_duration(index),
             is_mixed: true,
             mixed_index: Some(step_index),
+            target_rows: None,
         });
         next_round_id += 1;
     }

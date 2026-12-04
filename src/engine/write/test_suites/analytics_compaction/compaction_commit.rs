@@ -136,7 +136,7 @@ async fn analytics_compaction_latest_head_preserves_unrelated_flush_and_maps_new
         let result = table.publish_checkpoint().unwrap().wait().await;
         if values == vec![5] || values == vec![1, 2] {
             assert!(
-                matches!(result, Err(EngineError::CompactionNoBenefit { .. })),
+                matches!(result, Err(EngineError::CompactionNoBenefit)),
                 "new head file protects the crossed gap: {result:?}"
             );
             assert_eq!(

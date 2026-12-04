@@ -35,6 +35,12 @@ impl EncodedKey {
     }
 }
 
+impl std::borrow::Borrow<[u8]> for EncodedKey {
+    fn borrow(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// A complete input row's primary key. Duplicate keys keep distinct ordinals.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrimaryRow {
@@ -101,7 +107,7 @@ impl KeyCodec {
                 ));
             }
             Scalar::bind(value.as_ref(), &definition.resolve(path)?.0.logical_type)?
-                .encode(0, &mut output)?;
+                .encode(0, &mut output.buf())?;
         }
         Ok(EncodedKey(output.bytes.into()))
     }
@@ -143,7 +149,7 @@ impl KeyCodec {
                 max: self.max_bytes,
             };
             for leaf in &ordered {
-                leaf.encode(row, &mut tuple)?;
+                leaf.encode(row, &mut tuple.buf())?;
             }
             visit(EncodedKey(tuple.bytes.into()));
         }
@@ -163,7 +169,7 @@ impl KeyCodec {
             max: self.max_bytes,
         };
         output.write(&[1])?;
-        Scalar::bind(array, logical)?.encode(row, &mut output)?;
+        Scalar::bind(array, logical)?.encode(row, &mut output.buf())?;
         Ok(EncodedKey(output.bytes.into()))
     }
 
@@ -671,6 +677,34 @@ impl BoundKeys<'_> {
         })
     }
 
+    /// Encode one declared named key for `row` into a caller-owned buffer.
+    /// Produces the exact same bytes as `encode_row(row as u64)?.named` for
+    /// `key_id` without encoding unrelated keys or allocating per row.
+    pub(crate) fn encode_named_key_into(
+        &self,
+        key_id: KeyId,
+        row: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), KeyError> {
+        if row >= self.rows {
+            return Err(KeyError::InvalidInput("row ordinal out of bounds"));
+        }
+        let slots = self
+            .keys
+            .get(&key_id)
+            .ok_or(KeyError::InvalidInput("missing declared named key"))?;
+        out.clear();
+        let mut sink = KeyBuf {
+            bytes: out,
+            max: self.max_bytes,
+        };
+        sink.write(&[1])?;
+        for slot in slots {
+            self.bindings[*slot].1.encode(row, &mut sink)?;
+        }
+        Ok(())
+    }
+
     fn tuple(&self, slots: &[usize], row: usize) -> Result<EncodedKey, KeyError> {
         self.tuple_limited(slots, row, self.max_bytes)
     }
@@ -685,9 +719,10 @@ impl BoundKeys<'_> {
             bytes: Vec::new(),
             max,
         };
-        out.write(&[1])?;
+        let mut sink = out.buf();
+        sink.write(&[1])?;
         for slot in slots {
-            self.bindings[*slot].1.encode(row, &mut out)?;
+            self.bindings[*slot].1.encode(row, &mut sink)?;
         }
         Ok(EncodedKey(out.bytes.into()))
     }
@@ -772,7 +807,7 @@ impl<'a> BoundValue<'a> {
         })
     }
 
-    fn encode(&self, row: usize, out: &mut KeyBytes) -> Result<(), KeyError> {
+    fn encode(&self, row: usize, out: &mut KeyBuf<'_>) -> Result<(), KeyError> {
         let row = match self.dictionary_keys {
             Some(keys) => dictionary_index(keys, row)?,
             None => row,
@@ -870,7 +905,7 @@ impl<'a> Scalar<'a> {
         })
     }
 
-    fn encode(&self, row: usize, out: &mut KeyBytes) -> Result<(), KeyError> {
+    fn encode(&self, row: usize, out: &mut KeyBuf<'_>) -> Result<(), KeyError> {
         macro_rules! value {
             ($array:expr) => {{
                 let array = $array;
@@ -923,28 +958,68 @@ impl<'a> Scalar<'a> {
     }
 }
 
+/// Pre-bound scalar encoder for repeated zero-allocation row encoding.
+pub(crate) struct ScalarEncoder<'a>(Scalar<'a>);
+
+impl<'a> ScalarEncoder<'a> {
+    pub(crate) fn bind(array: &'a dyn Array, logical: &LogicalType) -> Result<Self, KeyError> {
+        Scalar::bind(array, logical).map(Self)
+    }
+
+    pub(crate) fn encode_into(
+        &self,
+        row: usize,
+        max_bytes: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), KeyError> {
+        out.clear();
+        let mut sink = KeyBuf {
+            bytes: out,
+            max: max_bytes,
+        };
+        self.0.encode(row, &mut sink)
+    }
+}
+
 struct KeyBytes {
     bytes: Vec<u8>,
+    max: usize,
+}
+
+struct KeyBuf<'a> {
+    bytes: &'a mut Vec<u8>,
     max: usize,
 }
 
 /// Encode one non-null scalar with the same typed ordering as index tuples.
 /// Pruning callers retain NULL counts separately and must treat unsupported
 /// or oversized extrema as unavailable, never as an empty value.
+#[cfg(test)]
 pub(crate) fn scalar_value(
     array: &dyn Array,
     logical: &LogicalType,
     row: usize,
     max_bytes: usize,
 ) -> Result<Vec<u8>, KeyError> {
-    let mut output = KeyBytes {
-        bytes: Vec::new(),
-        max: max_bytes,
-    };
-    Scalar::bind(array, logical)?.encode(row, &mut output)?;
-    Ok(output.bytes)
+    let mut bytes = Vec::new();
+    ScalarEncoder::bind(array, logical)?.encode_into(row, max_bytes, &mut bytes)?;
+    Ok(bytes)
 }
+
 impl KeyBytes {
+    fn buf(&mut self) -> KeyBuf<'_> {
+        KeyBuf {
+            bytes: &mut self.bytes,
+            max: self.max,
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<(), KeyError> {
+        self.buf().write(bytes)
+    }
+}
+
+impl KeyBuf<'_> {
     fn check(&self, additional: usize) -> Result<(), KeyError> {
         if self
             .bytes

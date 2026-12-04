@@ -12,17 +12,56 @@ use super::table_core::{
 use crate::checkpoint;
 use crate::domain::error::EngineError;
 
+fn capture_build_input(table: &Table) -> Result<checkpoint::build::Input, EngineError> {
+    let publication = table.publication.lock().map_err(|_| failed())?;
+    let view = &publication.index.view;
+    let c = view.checkpoint();
+    let q = view.queryable();
+    let cp_cfg = &table.service.config.checkpoint;
+    let uncheckpointed_bytes = publication
+        .index
+        .queryable_raw_bytes
+        .saturating_sub(publication.index.checkpoint_raw_bytes);
+    let uncheckpointed_rows = view.roots.primary().len() as u64;
+    let exceeds_single_batch =
+        uncheckpointed_bytes > cp_cfg.batch_bytes || uncheckpointed_rows > cp_cfg.batch_rows;
+    if exceeds_single_batch
+        && let Some(anchor) = publication.index.anchors.front()
+        && anchor.queryable > c
+        && anchor.queryable < q
+    {
+        let tail =
+            publication
+                .runs
+                .pin(table.definition.identity().clone(), c, anchor.queryable)?;
+        let bounded = Arc::new(crate::visibility::ReadView {
+            protection: view.protection.clone(),
+            reader: None,
+            schema: view.schema.clone(),
+            history_format: view.history_format.clone(),
+            base: view.base.clone(),
+            directories: view.directories.clone(),
+            epoch: view.epoch,
+            queryable: anchor.queryable,
+            roots: anchor.roots.clone(),
+            tail,
+        });
+        let needs_overlay = anchor.overlay_checkpoint != c && view.directories.is_some();
+        return Ok(checkpoint::build::Input {
+            view: bounded,
+            needs_overlay,
+        });
+    }
+    Ok(checkpoint::build::Input::new(view.clone()))
+}
+
 pub(super) fn request_build(
     table: &Arc<Table>,
     ordinary: bool,
 ) -> Result<CheckpointTicket, EngineError> {
     let gate = table.gate.lock().map_err(|_| failed())?;
     check_available(table, &gate)?;
-    let input = {
-        let publication = table.publication.lock().map_err(|_| failed())?;
-        let view = publication.index.view.clone();
-        checkpoint::build::Input { view }
-    };
+    let input = capture_build_input(table)?;
     let metadata_requested = index_metadata_requested(table, &input.view)?;
     let mut state = table.checkpoint.lock().map_err(|_| failed())?;
     let ticket = match state.enqueue_build(
@@ -46,11 +85,13 @@ pub(super) fn request_build(
 }
 
 pub(super) fn sample(table: &Table) -> CheckpointSample {
-    table
+    let mut sample = table
         .checkpoint
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .sample()
+        .sample();
+    table.checkpoint_timings.apply(&mut sample);
+    sample
 }
 
 /// Discard only a completed local proposal. A failed cleanup keeps its
@@ -107,7 +148,7 @@ pub(super) async fn discard_local(table: &Arc<Table>) -> Result<(), EngineError>
 
 pub(super) async fn turn(
     table: &Arc<Table>,
-    input: checkpoint::build::Input,
+    mut input: checkpoint::build::Input,
     permit: OwnedSemaphorePermit,
 ) {
     #[cfg(test)]
@@ -125,7 +166,7 @@ pub(super) async fn turn(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .record_build_started();
-    let directory = checkpoint::build::Directory::reserved(
+    let mut directory = checkpoint::build::Directory::reserved(
         std::path::PathBuf::from(&config.directory).join(crate::common::identity::fresh_id()),
         permit,
     );
@@ -137,6 +178,79 @@ pub(super) async fn turn(
             .expect("checkpoint test hook");
     }
     drop(cpu);
+    if input.needs_overlay
+        && let Some(directories) = input.view.directories().cloned()
+    {
+        let resolved = {
+            let _timer = crate::common::metrics::ElapsedMicros::start(
+                &table.checkpoint_timings.overlay_rebase_us,
+            );
+            async {
+                let workspace = Arc::new(
+                    tokio::time::timeout_at(
+                        deadline,
+                        table
+                            .service
+                            .handoff_workspace
+                            .borrow(table.service.config.write.index_workspace_bytes),
+                    )
+                    .await
+                    .map_err(|_| EngineError::MaintenanceDeadline {
+                        phase: "checkpoint anchor overlay",
+                    })??,
+                );
+                let prior = crate::visibility::ReadView {
+                    protection: input.view.protection.clone(),
+                    reader: None,
+                    schema: input.view.schema.clone(),
+                    history_format: input.view.history_format.clone(),
+                    base: input.view.base.clone(),
+                    directories: Some(directories.clone()),
+                    epoch: input.view.epoch,
+                    queryable: input.view.checkpoint(),
+                    roots: Arc::new(crate::index::IndexSnapshot::empty(&table.definition)),
+                    tail: input.view.tail.clone(),
+                };
+                let built = crate::index::snapshot::Built::from_rebased(
+                    (*input.view.roots).clone(),
+                    input.view.queryable(),
+                );
+                super::indexing::resolve_base(
+                    table,
+                    &prior,
+                    directories,
+                    built,
+                    workspace,
+                    deadline.into_std(),
+                )
+                .await
+            }
+            .await
+        };
+        match resolved {
+            Ok(resolved) => {
+                let mut view = (*input.view).clone();
+                view.roots = Arc::new(resolved.roots);
+                input.view = Arc::new(view);
+                input.needs_overlay = false;
+            }
+            Err(error) => {
+                let cleanup_failure = directory.blocking(|d| d.cleanup()).await.err();
+                let failure = checkpoint::build::Failure {
+                    error,
+                    debt: cleanup_failure.as_ref().map(|_| directory),
+                    cleanup_failure,
+                    utilization: checkpoint::Utilization::default(),
+                };
+                table
+                    .checkpoint
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .complete_build(&table.checkpoint_idle, Err(failure));
+                return;
+            }
+        }
+    }
     let built = backend.build(input, directory, config, deadline).await;
     table
         .checkpoint
@@ -184,9 +298,7 @@ pub(super) async fn finish_cleanup(
         .map_err(|_| failed())?
         .has_deferred();
     let recaptured = if compacting || recapture {
-        let publication = table.publication.lock().map_err(|_| failed())?;
-        let view = publication.index.view.clone();
-        Some(checkpoint::build::Input { view })
+        Some(capture_build_input(table)?)
     } else {
         None
     };
@@ -226,6 +338,14 @@ pub(super) async fn finish_cleanup(
     }
     if enqueue {
         table.service.checkpoint_lane.request(table);
+    } else if outcome.is_ok() && !table.index_stopped.load(Ordering::Acquire) {
+        let has_remaining = {
+            let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
+            p.index.view.checkpoint() < p.index.view.queryable()
+        };
+        if has_remaining {
+            table.service.maintenance_lane.request(table);
+        }
     }
     table.service.checkpoint_lane.kick();
     outcome

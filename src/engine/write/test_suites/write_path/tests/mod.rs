@@ -26,7 +26,7 @@ async fn put_i_order_duplicates_pending_and_retention() {
     let (_store, service, tables) = fixture(&c, &["one"]).await;
     let t = &tables[0];
     *t.inner.hooks.prepare.lock().unwrap() = (true, false, false);
-    let a = t.submit_put(batch(vec![-1, -1])).unwrap();
+    let a = t.try_submit_put(batch(vec![-1, -1])).unwrap();
     until(|| t.inner.hooks.prepare.lock().unwrap().1).await;
     assert!(matches!(
         a.wait_until(Instant::now()).await,
@@ -35,7 +35,7 @@ async fn put_i_order_duplicates_pending_and_retention() {
             ..
         })
     ));
-    let b = t.submit_put(batch(vec![-1, -1, -1])).unwrap();
+    let b = t.try_submit_put(batch(vec![-1, -1, -1])).unwrap();
     assert!(a.operation_id().as_str() < b.operation_id().as_str());
     let b_result = b.wait().await.unwrap();
     assert_eq!(b_result.original.revision, 1);
@@ -92,7 +92,7 @@ async fn put_i_order_duplicates_pending_and_retention() {
     assert_eq!(pin.records().count(), 2);
     assert_eq!(a.wait().await.unwrap(), a_result);
     assert!(matches!(
-        t.submit_put(batch(vec![4])),
+        t.try_submit_put(batch(vec![4])),
         Err(EngineError::Closed)
     ));
 }
@@ -103,7 +103,7 @@ async fn returned_unknown_replays_original_and_fatal_sync_seals_service() {
     let c = config(&dir);
     let (store, service, tables) = fixture(&c, &["one"]).await;
     store.fail_next_write(tables[0].identity());
-    let ticket = tables[0].submit_put(batch(vec![4, 4])).unwrap();
+    let ticket = tables[0].try_submit_put(batch(vec![4, 4])).unwrap();
     let id = ticket.operation_id().clone();
     assert!(matches!(
         ticket.wait().await,
@@ -129,7 +129,7 @@ async fn returned_unknown_replays_original_and_fatal_sync_seals_service() {
     let service = WriteService::new(store.clone(), &c).unwrap();
     let t = WriteTable::prepared(definition("one"), service.clone());
     assert!(matches!(
-        t.submit_put(batch(vec![1])),
+        t.try_submit_put(batch(vec![1])),
         Err(EngineError::NotFound)
     ));
     let owner = t.clone();
@@ -160,7 +160,7 @@ async fn returned_unknown_replays_original_and_fatal_sync_seals_service() {
     assert_eq!(original.result.original.observed_checkpoint, 0);
     let fault = store.sync_fault(t.identity());
     fault.arm(true);
-    let ticket = t.submit_put(batch(vec![5])).unwrap();
+    let ticket = t.try_submit_put(batch(vec![5])).unwrap();
     let f = fault.clone();
     task::spawn_blocking(move || f.wait()).await.unwrap();
     fault.release();
@@ -169,7 +169,7 @@ async fn returned_unknown_replays_original_and_fatal_sync_seals_service() {
         Err(EngineError::OutcomeUnknown { .. })
     ));
     assert!(matches!(
-        t.submit_put(batch(vec![6])),
+        t.try_submit_put(batch(vec![6])),
         Err(EngineError::ComponentFailed { .. })
     ));
     assert!(matches!(
@@ -191,10 +191,10 @@ async fn admission_invalid_rows_and_exact_group_suffix() {
     let mut c = config(&dir);
     c.write.max_rps = 2;
     let (_store, service, tables) = fixture(&c, &["one", "two"]).await;
-    let a = tables[0].submit_put(batch(vec![1])).unwrap();
-    let b = tables[1].submit_put(batch(vec![2])).unwrap();
+    let a = tables[0].try_submit_put(batch(vec![1])).unwrap();
+    let b = tables[1].try_submit_put(batch(vec![2])).unwrap();
     assert!(matches!(
-        tables[0].submit_put(batch(vec![3])),
+        tables[0].try_submit_put(batch(vec![3])),
         Err(EngineError::RateLimited)
     ));
     a.wait().await.unwrap();
@@ -202,13 +202,14 @@ async fn admission_invalid_rows_and_exact_group_suffix() {
     service.clock.advance(Duration::from_millis(500));
     let wrong = Put {
         records: batch(vec![1]).records.project(&[0]).unwrap(),
+        timeout: None,
     };
     assert!(matches!(
         tables[0].put(wrong).await,
         Err(EngineError::InvalidInput { .. })
     ));
     assert!(matches!(
-        tables[1].submit_put(batch(vec![4])),
+        tables[1].try_submit_put(batch(vec![4])),
         Err(EngineError::RateLimited)
     ));
     service.clock.advance(Duration::from_millis(500));
@@ -241,19 +242,20 @@ async fn admission_invalid_rows_and_exact_group_suffix() {
             ],
         )
         .unwrap(),
+        timeout: None,
     };
     assert!(matches!(
-        t.submit_put(bad).unwrap().wait().await,
+        t.try_submit_put(bad).unwrap().wait().await,
         Err(EngineError::InvalidInput { .. })
     ));
-    let a = t.submit_put(batch(vec![1])).unwrap();
-    let b = t.submit_put(batch(vec![1])).unwrap();
+    let a = t.try_submit_put(batch(vec![1])).unwrap();
+    let b = t.try_submit_put(batch(vec![1])).unwrap();
     let a = a.wait().await.unwrap();
     let b = b.wait().await.unwrap();
     assert_ne!(a.original.revision, b.original.revision);
     assert_eq!(t.progress().unwrap().ingested().revision, 2);
     assert_eq!(t.last_write_sample().requests, 1);
-    let huge = t.submit_put(batch((0..1000).collect())).unwrap();
+    let huge = t.try_submit_put(batch((0..1000).collect())).unwrap();
     assert!(matches!(
         huge.wait().await,
         Err(EngineError::ResourceExhausted { .. })
@@ -271,13 +273,13 @@ async fn fixed_oldest_deadline_and_immediate_default() {
     let (_store, service, tables) = fixture(&c, &["one"]).await;
     let t = &tables[0];
     let oldest = time::Instant::now();
-    let a = t.submit_put(batch(vec![1])).unwrap();
+    let a = t.try_submit_put(batch(vec![1])).unwrap();
     while t.inner.hooks.prepared.load(Ordering::Acquire) < 1 {
         task::yield_now().await;
     }
     task::yield_now().await;
     time::advance(Duration::from_millis(500)).await;
-    let b = t.submit_put(batch(vec![2])).unwrap();
+    let b = t.try_submit_put(batch(vec![2])).unwrap();
     while t.inner.hooks.prepared.load(Ordering::Acquire) < 2 {
         task::yield_now().await;
     }
@@ -297,7 +299,7 @@ async fn fixed_oldest_deadline_and_immediate_default() {
     let (_store, service, tables) = fixture(&c, &["one"]).await;
     let t = &tables[0];
     let now = time::Instant::now();
-    let ticket = t.submit_put(batch(vec![1])).unwrap();
+    let ticket = t.try_submit_put(batch(vec![1])).unwrap();
     while t.progress().unwrap().ingested().revision == 0 {
         task::yield_now().await;
     }
@@ -312,8 +314,8 @@ async fn fixed_oldest_deadline_and_immediate_default() {
     let (_store, service, tables) = fixture(&c, &["one"]).await;
     let t = &tables[0];
     let now = time::Instant::now();
-    let a = t.submit_put(batch(vec![1])).unwrap();
-    let b = t.submit_put(batch(vec![2])).unwrap();
+    let a = t.try_submit_put(batch(vec![1])).unwrap();
+    let b = t.try_submit_put(batch(vec![2])).unwrap();
     let guard = Instant::now();
     while t.progress().unwrap().ingested().revision < 2 {
         assert!(guard.elapsed() < Duration::from_secs(10));
@@ -332,7 +334,7 @@ async fn fixed_oldest_deadline_and_immediate_default() {
     let (_store, service, tables) = fixture(&c, &["one"]).await;
     let t = &tables[0];
     let now = time::Instant::now();
-    let oversized = t.submit_put(batch((0..8).collect())).unwrap();
+    let oversized = t.try_submit_put(batch((0..8).collect())).unwrap();
     let guard = Instant::now();
     while oversized.completion.borrow().is_none() {
         assert!(guard.elapsed() < Duration::from_secs(10));
@@ -439,6 +441,7 @@ async fn compiled_key_limit_rejects_before_durable_revision() {
             ],
         )
         .unwrap(),
+        timeout: None,
     };
     // Zero bytes expand during tuple escaping: raw input length is insufficient.
     assert!(matches!(
@@ -493,7 +496,7 @@ async fn operation_id_failure_completes_accepted_without_leaking_admission() {
     let (_store, service, tables) = fixture_with_ids(&c, &["one"], ids).await;
     let table = &tables[0];
     assert!(matches!(
-        table.submit_put(batch(vec![1])),
+        table.try_submit_put(batch(vec![1])),
         Err(EngineError::ResourceExhausted {
             resource: "injected ID sequence"
         })

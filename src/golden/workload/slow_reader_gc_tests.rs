@@ -255,7 +255,7 @@ async fn run_compaction_round(table: &WriteTable) -> GoldenResult<bool> {
             }
             ready.compaction.is_some()
         }
-        Err(EngineError::CompactionNoBenefit { .. }) => false,
+        Err(EngineError::CompactionNoBenefit) => false,
         Err(error) => {
             let _ = table.set_compaction_enabled(false);
             return Err(error.into());

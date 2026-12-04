@@ -78,7 +78,27 @@ pub(crate) struct ReferenceRange {
     pub weight: f64,
     pub open: bool,
 }
-pub use crate::domain::plan::PlanIdentity;
+/// Exact input, split and neighborhood identity of one attempt. The policy
+/// configuration is fixed for the process, so it is not part of the identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlanIdentity {
+    pub inputs: Vec<FileKey>,
+    pub cuts: Vec<Vec<u8>>,
+    pub(crate) layout: Vec<Arc<Entry>>,
+}
+impl PlanIdentity {
+    pub(crate) fn bytes(&self) -> u64 {
+        // Layout entries retain their existing catalog leases. Charge only
+        // the plan-owned keys, pointers and record/map storage here.
+        (256 + self
+            .inputs
+            .iter()
+            .map(|key| key.encoded().len() + 64)
+            .sum::<usize>()
+            + self.cuts.iter().map(|key| key.len() + 24).sum::<usize>()
+            + self.layout.len() * std::mem::size_of::<Arc<Entry>>()) as u64
+    }
+}
 
 pub(crate) fn matches_layout(identity: &PlanIdentity, files: &[Arc<Entry>]) -> bool {
     let inputs: Vec<_> = files
@@ -270,9 +290,7 @@ impl Candidate {
         overlap: Option<LiveWitness>,
         config: &CompactionConfig,
     ) -> Result<Evidence, EngineError> {
-        let reject = || EngineError::CompactionNoBenefit {
-            plan: self.identity.clone(),
-        };
+        let reject = || EngineError::CompactionNoBenefit;
         if outputs.len() > self.inputs.len() || moved.len() != self.inputs.len() {
             return Err(reject());
         }

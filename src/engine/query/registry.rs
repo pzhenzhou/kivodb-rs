@@ -67,6 +67,7 @@ struct Entry {
     spill: Mutex<BTreeMap<PathBuf, Weak<dyn SpillFile>>>,
     cancel: Cancel,
     progress: Mutex<Progress>,
+    attained_cpu_ns: AtomicU64,
 }
 
 /// The cancellation mark in two forms that `set` changes together: a watch
@@ -201,6 +202,7 @@ impl Registry {
                 state: QueryState::Queued,
                 error: None,
             }),
+            attained_cpu_ns: AtomicU64::new(0),
         });
         {
             let mut entries = self.entries.lock().map_err(|_| poisoned())?;
@@ -324,6 +326,14 @@ impl Registration {
         &self.entry.memory
     }
 
+    pub(in crate::query) fn attained_cpu_ns(&self) -> u64 {
+        self.entry.attained_cpu_ns.load(Ordering::Relaxed)
+    }
+
+    pub(in crate::query) fn record_attained_cpu_ns(&self, ns: u64) {
+        self.entry.attained_cpu_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+
     pub(crate) fn record_admitted(&self, waited: Duration) {
         self.metrics.admitted(waited);
     }
@@ -334,6 +344,40 @@ impl Registration {
 
     pub(crate) fn record_scan_bytes(&self, bytes: u64) {
         self.metrics.scan_bytes(bytes);
+    }
+
+    pub(crate) fn record_scan_open(&self) {
+        self.metrics.scan_open();
+    }
+
+    pub(crate) fn record_scan_segment_request(&self) {
+        self.metrics.scan_segment_request();
+    }
+
+    pub(crate) fn record_tail_chunk(&self) {
+        self.metrics.tail_chunk();
+    }
+
+    pub(crate) fn record_tail_stage1_survivors(&self, rows: u64) {
+        self.metrics.tail_stage1_survivors(rows);
+    }
+
+    pub(crate) fn record_tail_dynamic_extract(&self, rows: u64) {
+        self.metrics.tail_dynamic_extract(rows);
+    }
+
+    pub(crate) fn record_tail_poll_us(&self, micros: u64) {
+        self.metrics.tail_poll_us(micros);
+    }
+
+    pub(crate) fn record_read_async_spawn_to_poll(&self, elapsed: Duration) {
+        self.metrics
+            .read_async_spawn_to_poll_us(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
+    }
+
+    pub(crate) fn record_read_blocking_queue(&self, elapsed: Duration) {
+        self.metrics
+            .read_blocking_queue_us(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
     }
 
     #[cfg(test)]

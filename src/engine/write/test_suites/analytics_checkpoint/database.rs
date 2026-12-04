@@ -318,6 +318,7 @@ mod routing_tests {
                 let put = table
                     .put(Put {
                         records: crate::write::tests::batch(values).records,
+                        timeout: None,
                     })
                     .await
                     .unwrap();
@@ -406,5 +407,116 @@ mod routing_tests {
         }
         // This test runs no query, so no other component may use the read client.
         assert_eq!(calls[4].load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exact_pk_deletions_hit_read_cache_and_repopulate_on_cold_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let objects = Arc::new(Memory::default());
+        let mut config = crate::write::publication_tests::configured(&dir);
+        config.compaction.enabled = false;
+        let db = crate::database::Database::initialize(
+            objects.clone(),
+            config,
+            "exact-selection-cache".into(),
+        )
+        .await
+        .unwrap();
+        let spec: TableSpec = serde_json::from_value(serde_json::json!({
+            "name": "cached_deletions",
+            "columns": {"id": {"type": "int64"}},
+            "keys": {"pk": ["id"]},
+            "primary_key": "pk"
+        }))
+        .unwrap();
+        let receipt = db
+            .catalog()
+            .create_table(
+                spec,
+                CreateOptions {
+                    operation_id: "create-cached-deletions".into(),
+                    if_not_exists: false,
+                },
+            )
+            .await
+            .unwrap();
+        let table = db.writer(&receipt.identity).unwrap();
+        crate::query::cache_tests::ready(&table.inner.service.queries).await;
+        // Checkpoint 1 writes file 1 with keys [1, 2, 3]; checkpoint 2 overwrites
+        // key 2 so file 1 gets a persistent SelectionMode::Flat deletion object
+        // warmed into ReadCache.
+        for values in [vec![1, 2, 3], vec![2]] {
+            let put = table
+                .put(Put {
+                    records: crate::write::tests::batch(values).records,
+                    timeout: None,
+                })
+                .await
+                .unwrap();
+            table.await_queryable(put.revision()).await.unwrap();
+            table.request_checkpoint().unwrap().wait().await.unwrap();
+            table.publish_checkpoint().unwrap().wait().await.unwrap();
+        }
+        let view = table.read_view().unwrap();
+        let snapshot = view.directories().unwrap().clone();
+        let codec = crate::index::KeyCodec::new(table.inner.definition.limits());
+        let key_one = codec
+            .bind(
+                &table.inner.definition,
+                &crate::write::tests::batch(vec![1]).records,
+            )
+            .unwrap()
+            .primary_at(0)
+            .unwrap();
+        let source = table.inner.pk_source.lock().unwrap().clone();
+        let lookup = || {
+            let source = source.clone();
+            let snapshot = snapshot.clone();
+            let key = key_one.clone();
+            async move {
+                let found = source
+                    .lookup_batch(crate::index::base::PkRequest {
+                        snapshot,
+                        keys: vec![key],
+                        output_bytes: 1 << 20,
+                        deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+                        lease: crate::resources::Retained::new(()),
+                    })
+                    .await
+                    .unwrap();
+                let location = found[0].1.as_ref().expect("key 1 must exist in base");
+                assert!(matches!(
+                    location.state.deleted().mode(),
+                    crate::storage::analytics::SelectionMode::Flat(_)
+                ));
+            }
+        };
+
+        // Warmed Selection object hits ReadCache with zero remote object reads.
+        objects.reads.lock().unwrap().clear();
+        lookup().await;
+        let warm_reads = objects.reads.lock().unwrap().clone();
+        assert!(
+            warm_reads.is_empty(),
+            "warmed Selection object must hit ReadCache without origin reads: reads={warm_reads:?}, cache={:?}",
+            table.inner.service.queries.cache_sample()
+        );
+
+        // Cold miss fetches origin once on objects.index and repopulates ReadCache.
+        crate::query::cache_tests::clear(&table.inner.service.queries).await;
+        objects.reads.lock().unwrap().clear();
+        lookup().await;
+        assert_eq!(
+            objects.reads.lock().unwrap().len(),
+            1,
+            "cold Selection miss must fetch origin exactly once"
+        );
+        lookup().await;
+        assert_eq!(
+            objects.reads.lock().unwrap().len(),
+            1,
+            "repopulated SelectionPages must serve subsequent lookups with zero origin reads"
+        );
+        db.close().await.unwrap();
     }
 }

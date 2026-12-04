@@ -900,3 +900,80 @@ async fn abandoned_query_after_snapshot_stops_before_scan() {
     assert_eq!(table.inner.service.queries.memory().reserved(), 0);
     db.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mutation_lookup_waits_and_resolved_delta_shrinks_under_tight_query_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = publication_tests::configured(&dir);
+    config.query.operator_min_bytes = 2 << 20;
+    config.query.memory_bytes = 32 << 20;
+    config.query.max_query_memory_bytes = 32 << 20;
+    let db = crate::database::Database::initialize(
+        Arc::new(Memory::default()),
+        config,
+        "tight-mutation-memory".into(),
+    )
+    .await
+    .unwrap();
+    let table = availability::create(&db, "tight_mut").await;
+    // Pause Q so 16 revisions accumulate in (Q, I] (~16 MiB unshrunk delta grant).
+    table.inner.publication.lock().unwrap().index.pause = Some("tight-memory".into());
+    for batch_idx in 0..16_i64 {
+        let base = batch_idx * 50;
+        let ids: Vec<i64> = (base..base + 50).collect();
+        table.put(tests::batch(ids)).await.unwrap();
+    }
+    let probe = table.capture(Visibility::RealTime).unwrap();
+    let unshrunk = probe.increment().unwrap().grant_bytes().unwrap();
+    drop(probe);
+    assert!(
+        unshrunk * 6 > (32 << 20),
+        "test setup must exceed pool if 6 concurrent callers hold unshrunk grants: {unshrunk}"
+    );
+
+    // Concurrently execute 4 Delete mutations + 2 RealTime queries while Q is paused.
+    let mut tasks = Vec::new();
+    for target in 0..4_i64 {
+        let table = table.clone();
+        tasks.push(tokio::spawn(async move {
+            let keys = arrow_array::RecordBatch::try_new(
+                Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                    "id",
+                    arrow_schema::DataType::Int64,
+                    false,
+                )])),
+                vec![Arc::new(Int64Array::from(vec![target]))],
+            )
+            .unwrap();
+            table
+                .delete(crate::api::Delete {
+                    keys,
+                    timeout: None,
+                })
+                .await
+                .map(|_| ())
+        }));
+    }
+    for _ in 0..2 {
+        let table = table.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut cursor = table
+                .query(crate::api::QueryRequest::new(
+                    "SELECT count(*) FROM tight_mut",
+                ))
+                .await?;
+            while cursor.next().await?.is_some() {}
+            Ok(())
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap().expect(
+            "waiting admission and delta grant shrink must prevent query memory exhaustion",
+        );
+    }
+    tests::until(|| db.queries().unwrap().is_empty()).await;
+    released_readers(&table, 0).await;
+    assert_eq!(table.inner.service.queries.memory().reserved(), 0);
+    table.inner.publication.lock().unwrap().index.pause = None;
+    db.close().await.unwrap();
+}

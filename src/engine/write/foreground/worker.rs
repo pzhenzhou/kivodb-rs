@@ -82,22 +82,15 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
                 .map_err(wal_rejected)?;
                 let size_hint = payload.size_hint().map_err(wal_rejected)?;
                 let cost = input::input_bytes(&batch)
-                    .saturating_mul(2)
                     .saturating_add(payload.retained_bytes())
-                    .saturating_add(
-                        mutations
-                            .iter()
-                            .map(|m| m.primary_key.capacity() as u64 + 128)
-                            .sum::<u64>(),
-                    )
-                    .saturating_add(size_hint.saturating_add(20).saturating_mul(3))
+                    .saturating_add(size_hint.saturating_add(20).saturating_mul(2))
                     .saturating_add(4096);
                 owner.tighten(cost)?;
                 let raw_cost = input::input_bytes(&batch)
                     .saturating_add(
                         mutations
                             .iter()
-                            .map(|m| m.primary_key.capacity() as u64 + 128)
+                            .map(|m| m.primary_key.capacity() as u64 + 64)
                             .sum::<u64>(),
                     )
                     .saturating_add(2048);
@@ -105,6 +98,7 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
                     &owner.table.definition,
                     &batch,
                     owner.table.service.config.write.index_retained_bytes,
+                    owner.table.service.config.write.retained_bytes,
                 )?;
                 let scratch = scratch.saturating_add(raw_cost);
                 let mut lease = owner.lease.lock().unwrap_or_else(|e| e.into_inner());
@@ -340,18 +334,19 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
             };
             match work {
                 Work::Put(p) => pending.push_back(*p),
-                Work::Mutation(accepted, kind, input, columns) => {
+                Work::Mutation(prefetched) => {
+                    let accepted = prefetched.accepted.clone();
                     if table.service.health.is_failed() {
                         accepted.fail("worker::run", failed());
                         continue;
                     }
-                    match super::mutation::prepare(accepted.clone(), kind, input, columns).await {
+                    match super::mutation::finish(*prefetched).await {
                         Ok(p) => {
                             isolated = true;
                             pending.push_back(p);
                         }
                         Err(e) => {
-                            accepted.fail("worker::run -> mutation::prepare", e);
+                            accepted.fail("worker::run -> mutation::finish", e);
                             continue;
                         }
                     }
@@ -455,6 +450,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
             .iter()
             .map(|p| p.accepted.wal_started.clone())
             .collect();
+        let wal_started = Instant::now();
         let outcome = match table
             .service
             .wal
@@ -466,6 +462,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
                 source: Box::new(e),
             })),
         };
+        let wal_elapsed = wal_started.elapsed();
         match outcome {
             Ok(receipt)
                 if receipt.receipt.identity == *table.definition.identity()
@@ -477,6 +474,9 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
                 #[cfg(test)]
                 table.hooks.before_ingest().await;
                 decision.sample.wal = receipt.timings;
+                table
+                    .write_totals
+                    .record_commit(isolated, &decision.sample, wal_elapsed);
                 let now = Instant::now();
                 let old = {
                     let mut publication =

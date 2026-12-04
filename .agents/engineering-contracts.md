@@ -21,6 +21,11 @@ Use the [architecture](../docs/architecture.md), [write path](../docs/write-path
 
 Keep the single-crate source layout below. Do not introduce a multi-crate workspace to match historical designs.
 
+## Design priorities
+
+- Every change must satisfy correctness first. After a design satisfies correctness, prioritize performance and maintainability. When two options require a trade-off, choose the simpler option.
+- Do not write excessive defensive code. Validate untrusted data at system boundaries (user input, remote objects, local storage I/O, and recovery). Inside internal paths, rely on established types and invariants instead of adding redundant checks or speculative fallbacks.
+
 ## Source layout and module boundaries
 
 `src/` contains directories only: no source files directly under `src/`. Keep these five top-level directories:

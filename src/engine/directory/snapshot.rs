@@ -29,18 +29,18 @@ impl DirectorySnapshot {
         let files = self
             .files
             .as_ref()
-            .ok_or_else(|| crate::checkpoint::corrupt("missing file directory"))?;
+            .ok_or_else(|| crate::domain::failure::corrupt("missing file directory"))?;
         let exact = self
             .exact
             .as_ref()
-            .ok_or_else(|| crate::checkpoint::corrupt("missing exact PK directory"))?;
+            .ok_or_else(|| crate::domain::failure::corrupt("missing exact PK directory"))?;
         if exact.identity() != &self.identity
             || exact.generation().0 != self.generation
             || files
                 .has_uncovered_files()
-                .map_err(crate::checkpoint::corrupt)?
+                .map_err(crate::domain::failure::corrupt)?
         {
-            return Err(crate::checkpoint::corrupt(
+            return Err(crate::domain::failure::corrupt(
                 "incomplete exact PK directory coverage",
             ));
         }

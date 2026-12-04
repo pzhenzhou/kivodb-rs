@@ -5,38 +5,17 @@
 //! outcome. All query work runs on kivodb's read runtime.
 mod access;
 mod cache;
-mod conform;
-#[cfg(test)]
-mod conform_tests;
-mod covered;
-mod cursor;
 mod dynamic;
 mod error;
-mod executor;
+mod exec;
 mod memory;
 mod objects;
 mod ordering;
-mod path_filter;
-#[cfg(test)]
-pub(crate) mod path_probe;
-mod path_projection;
-mod path_statistics;
-mod pk;
-mod pk_fetch;
-#[cfg(test)]
-pub(crate) mod pk_tests;
 mod registry;
 mod request;
 mod sample;
-mod scan;
-mod session;
 mod snapshot;
 mod source;
-mod spill;
-mod table;
-mod tail;
-#[cfg(test)]
-pub(crate) mod tail_tests;
 
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -49,24 +28,34 @@ use futures_util::stream::BoxStream;
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
-use self::cache::ReadCache;
 #[cfg(test)]
 pub(crate) use self::cache::tests as cache_tests;
-use self::cursor::Message;
-pub use self::cursor::QueryCursor;
-pub(crate) use self::cursor::RESULT_QUEUE;
-use self::executor::QueryExecutor;
+pub(crate) use self::cache::{ReadCache, SelectionLoad};
+#[cfg(test)]
+pub(crate) use self::dynamic::probe as path_probe;
+pub use self::exec::QueryCursor;
+pub(crate) use self::exec::RESULT_QUEUE;
+use self::exec::cpu_slots::QueryCpuSlots;
+#[cfg(test)]
+pub(crate) use self::exec::tail::{
+    reset_test_counters as reset_tail_counters, test_counters as tail_counters,
+};
+use self::exec::tail_cache::TailCache;
+use self::exec::{Message, QueryExecutor, ScanContext, cursor, session, table};
+#[cfg(test)]
+pub(crate) use self::exec::{pk_tests, tail_tests};
 use self::memory::QueryMemory;
+use self::memory::spill::Spill;
 use self::objects::{QueryReads, ReadRetry};
 pub use self::registry::{QueryId, QueryInfo, QueryState};
 use self::registry::{Registering, Registration, Registry};
 use self::request::QueryLimits;
 pub(crate) use self::sample::QueryMetrics;
 pub use self::sample::{CacheSample, QueryErrorCounts, ReadSample};
-use self::scan::ScanContext;
-pub(crate) use self::snapshot::{Increment, QuerySnapshot};
+pub(crate) use self::snapshot::{Increment, IncrementCache, QuerySnapshot};
 use self::source::BaseScan;
-use self::spill::Spill;
+#[cfg(test)]
+pub(crate) use self::source::{covered_calls, reset_covered_calls};
 pub use crate::api::{QueryRequest, Visibility};
 use crate::common::config::KivoConfig;
 use crate::common::schema::TableDef;
@@ -109,6 +98,9 @@ pub(crate) struct QueryService {
     source: Arc<dyn RangeSource>,
     retry: Arc<ReadRetry>,
     cache: Arc<ReadCache>,
+    tail_cache: Arc<TailCache>,
+    increments: Arc<IncrementCache>,
+    cpu_slots: Arc<QueryCpuSlots>,
     spill: OnceLock<Spill>,
     #[cfg(test)]
     pub(crate) probe: Arc<crate::runtime::probe::Probe>,
@@ -122,21 +114,18 @@ impl QueryService {
         executors: &Executors,
         objects: QueryObjects,
     ) -> Result<Self, EngineError> {
+        let read_workers = config
+            .threads
+            .groups()
+            .map_err(|e| EngineError::InvalidInput {
+                reason: e.to_string(),
+            })?
+            .read;
         Ok(Self {
             config: config.clone(),
             registry: Arc::default(),
             pending: Arc::new(Semaphore::new(config.query.queue_limit)),
-            planning: Semaphore::new(
-                config.query.queue_limit.min(
-                    config
-                        .threads
-                        .groups()
-                        .map_err(|e| EngineError::InvalidInput {
-                            reason: e.to_string(),
-                        })?
-                        .read,
-                ),
-            ),
+            planning: Semaphore::new(config.query.queue_limit.min(read_workers)),
             spill: OnceLock::new(),
             memory: QueryMemory::new(&config.query)?,
             read: executors.read.clone(),
@@ -146,6 +135,9 @@ impl QueryService {
                 objects.retry_quota,
             )),
             cache: Arc::new(ReadCache::new(config, executors.read.clone())),
+            tail_cache: Arc::new(TailCache::new(config.query.cache.memory_bytes)),
+            increments: Arc::new(IncrementCache::default()),
+            cpu_slots: QueryCpuSlots::new(read_workers.saturating_mul(2).max(4)),
             #[cfg(test)]
             probe: executors.probe.clone(),
             #[cfg(test)]
@@ -183,7 +175,9 @@ impl QueryService {
         let (planned, outcome) = oneshot::channel();
         let service = self.clone();
         let owner = registration.clone();
+        let spawned_at = Instant::now();
         self.read.spawn(async move {
+            owner.record_read_async_spawn_to_poll(spawned_at.elapsed());
             let binding = service
                 .plan_request(&owner, &table, request, limits, &mut drop_started, pending)
                 .await;
@@ -292,7 +286,7 @@ impl QueryService {
         ));
         let frame = session::bind(
             provider.clone(),
-            table.name(),
+            table,
             &request.sql,
             &request.params,
             memory.clone(),
@@ -319,6 +313,7 @@ impl QueryService {
         table: &crate::common::identity::LogIdentity,
         reason: &EngineError,
     ) {
+        self.increments.remove_table(table);
         self.registry.stop_table(table, reason);
     }
 
@@ -329,6 +324,16 @@ impl QueryService {
 
     pub(crate) fn cache_sample(&self) -> CacheSample {
         self.cache.sample()
+    }
+
+    pub(crate) fn cache_warmer(
+        &self,
+    ) -> Arc<dyn crate::storage::analytics::file_write::ObjectCacheWarm> {
+        Arc::new(cache::CacheWarmer(self.cache.clone()))
+    }
+
+    pub(crate) fn read_cache(&self) -> Arc<ReadCache> {
+        self.cache.clone()
     }
 
     pub(crate) fn list(&self) -> Result<Vec<QueryInfo>, EngineError> {
@@ -488,13 +493,19 @@ impl QueryService {
         let cancellation = registration.clone();
         #[cfg(test)]
         let resolution = self.hooks.resolution_probe();
-        let snapshot = snapshot
-            .with_grant(grant.delta)
-            .resolve(&self.read, &self.config.write, move || {
-                #[cfg(test)]
-                resolution.check();
-                cancellation.is_cancelled()
-            })
+        let snapshot = self
+            .increments
+            .resolve(
+                snapshot.with_grant(grant.delta),
+                &self.read,
+                &self.config.write,
+                Some(registration.clone()),
+                move || {
+                    #[cfg(test)]
+                    resolution.check();
+                    cancellation.is_cancelled()
+                },
+            )
             .await?;
         // Report the pinned revision here. A later read of the table's live
         // watermarks could describe a different snapshot.
@@ -552,6 +563,10 @@ impl QueryService {
     ) -> Arc<ScanContext> {
         let executor =
             QueryExecutor::new(self.read.clone(), registration.clone(), snapshot.clone());
+        let view = snapshot.view();
+        let _ = self
+            .tail_cache
+            .evict_before(view.identity(), view.checkpoint());
         Arc::new(ScanContext {
             snapshot: snapshot.clone(),
             schema: relation::table_schema(snapshot.view().schema()),
@@ -565,6 +580,8 @@ impl QueryService {
                 cache: self.cache.clone(),
                 session: executor.session(),
             },
+            tail_cache: self.tail_cache.clone(),
+            cpu_slots: self.cpu_slots.clone(),
             _executor: executor,
             partitions: limits.threads.get(),
             #[cfg(test)]
@@ -590,11 +607,11 @@ impl QueryService {
         };
         let context = self.context(&registration, &Arc::new(snapshot), limits);
         let schema = context.schema.clone();
-        let plan = pk::PkLookupExec::new(
+        let plan = exec::pk::PkLookupExec::new(
             context,
             access::PkKeys { keys },
             schema,
-            access::FileProjection::new(None),
+            access::FileProjection::from_indices(None, None),
         );
         plan.execute(0, Arc::new(TaskContext::default()))
             .map_err(error::from_datafusion)?
@@ -636,9 +653,9 @@ pub(crate) mod tests {
     use tokio::runtime::{Handle, Id as RuntimeId};
     use tokio::sync::oneshot;
 
+    use super::Visibility;
     pub(crate) use super::memory::QueryMemory;
     pub(crate) use super::registry::{Registering, Registration, Registry};
-    use super::request::Visibility;
     use crate::common::config::QueryConfig;
     use crate::common::identity::LogIdentity;
 
@@ -753,8 +770,7 @@ pub(crate) mod tests {
 #[cfg(test)]
 pub(crate) mod base_tests;
 
-mod mutation_lookup;
-pub(crate) use mutation_lookup::MutationRows;
+pub(crate) use self::exec::MutationRows;
 
 #[cfg(test)]
 pub(crate) fn sql_functions() -> [datafusion::logical_expr::ScalarUDF; 3] {

@@ -53,12 +53,20 @@ static DECLARATION: EditionDeclaration = EditionDeclaration {
 };
 
 /// Return a session that can read and write checksummed data files. Every
-/// session that opens a data file comes from here.
+/// standalone session that opens a data file without `FileSegments` comes from here.
 pub(crate) fn vortex_session(runtime: Handle) -> VortexSession {
+    build_session(runtime, &Checksummed as &dyn LayoutEncoding)
+}
+
+/// Return a session for query readers whose `FileSegments` source already
+/// verifies CRC32C on origin and disk-tier reads before entering memory cache.
+pub(crate) fn vortex_session_preverified(runtime: Handle) -> VortexSession {
+    build_session(runtime, &PreverifiedChecksummed as &dyn LayoutEncoding)
+}
+
+fn build_session(runtime: Handle, layout: &'static dyn LayoutEncoding) -> VortexSession {
     let session = VortexSession::default().with_handle(runtime);
-    session
-        .layouts()
-        .register(&Checksummed as &dyn LayoutEncoding);
+    session.layouts().register(layout);
     session
         .editions()
         .declare_family(&FAMILY)
@@ -80,12 +88,19 @@ pub(crate) fn require_checksums(file: &VortexFile) -> VortexResult<()> {
 /// knows how the checksum layout represents its metadata.
 pub(crate) fn checksums(file: &VortexFile) -> VortexResult<Arc<[u32]>> {
     require_checksums(file)?;
-    let layout = file
-        .footer()
-        .layout()
-        .as_opt::<Checksummed>()
-        .ok_or_else(|| vortex_err!("data file checksum layout type"))?;
-    Ok(layout.checksums.clone())
+    if let Some(layout) = file.footer().layout().as_opt::<Checksummed>() {
+        return Ok(layout.checksums.clone());
+    }
+    if let Some(layout) = file.footer().layout().as_opt::<PreverifiedChecksummed>() {
+        return Ok(layout.checksums.clone());
+    }
+    Err(vortex_err!("data file checksum layout type"))
+}
+
+/// Verify one segment slice against its expected CRC32C and record verified bytes.
+pub(crate) fn verify_segment(slice: &[u8], expected: u32) -> bool {
+    CRC_BYTES.fetch_add(slice.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    crc32c::crc32c(slice) == expected
 }
 
 /// Write strategy that records the CRC32C of every segment written by `child`.
@@ -195,10 +210,46 @@ impl SegmentSink for ChecksumSink {
 #[derive(Clone, Debug)]
 pub(crate) struct Checksummed;
 
+/// Query-only reader variant of `kivodb.crc32c` for callers whose segment
+/// source (`FileSegments`) already verifies CRC32C at the storage boundary.
+#[derive(Clone, Debug)]
+struct PreverifiedChecksummed;
+
 /// CRC32C of every segment in the file, indexed by segment ID.
 #[derive(Clone, Debug)]
 pub(crate) struct ChecksumData {
     checksums: Arc<[u32]>,
+}
+
+fn layout_id() -> LayoutId {
+    static ID: CachedId = CachedId::new(LAYOUT_ID);
+    *ID
+}
+
+fn serialize_checksums(checksums: &[u32]) -> RawMetadata {
+    RawMetadata(
+        checksums
+            .iter()
+            .flat_map(|checksum| checksum.to_le_bytes())
+            .collect(),
+    )
+}
+
+fn deserialize_checksums(
+    args: &LayoutDeserializeArgs<'_>,
+    metadata: &[u8],
+) -> VortexResult<ChecksumData> {
+    if !args.segment_ids.is_empty() || args.children.nchildren() != 1 {
+        vortex_bail!("checksum layout must have one child and no segments");
+    }
+    if !metadata.len().is_multiple_of(CHECKSUM_BYTES) {
+        vortex_bail!("checksum layout metadata length");
+    }
+    let checksums = metadata
+        .chunks_exact(CHECKSUM_BYTES)
+        .map(|bytes| u32::from_le_bytes(bytes.try_into().expect("exact chunk")))
+        .collect();
+    Ok(ChecksumData { checksums })
 }
 
 impl VTable for Checksummed {
@@ -206,18 +257,11 @@ impl VTable for Checksummed {
     type Metadata = RawMetadata;
 
     fn id(&self) -> LayoutId {
-        static ID: CachedId = CachedId::new(LAYOUT_ID);
-        *ID
+        layout_id()
     }
 
     fn metadata(layout: &Layout<Self>) -> Self::Metadata {
-        RawMetadata(
-            layout
-                .checksums
-                .iter()
-                .flat_map(|checksum| checksum.to_le_bytes())
-                .collect(),
-        )
+        serialize_checksums(&layout.checksums)
     }
 
     fn deserialize(
@@ -225,17 +269,7 @@ impl VTable for Checksummed {
         args: &LayoutDeserializeArgs<'_>,
         metadata: &Vec<u8>,
     ) -> VortexResult<Self::LayoutData> {
-        if !args.segment_ids.is_empty() || args.children.nchildren() != 1 {
-            vortex_bail!("checksum layout must have one child and no segments");
-        }
-        if !metadata.len().is_multiple_of(CHECKSUM_BYTES) {
-            vortex_bail!("checksum layout metadata length");
-        }
-        let checksums = metadata
-            .chunks_exact(CHECKSUM_BYTES)
-            .map(|bytes| u32::from_le_bytes(bytes.try_into().expect("exact chunk")))
-            .collect();
-        Ok(ChecksumData { checksums })
+        deserialize_checksums(args, metadata)
     }
 
     fn child_dtype(layout: &Layout<Self>, slot: usize) -> VortexResult<DType> {
@@ -267,10 +301,62 @@ impl VTable for Checksummed {
     }
 }
 
+impl VTable for PreverifiedChecksummed {
+    type LayoutData = ChecksumData;
+    type Metadata = RawMetadata;
+
+    fn id(&self) -> LayoutId {
+        layout_id()
+    }
+
+    fn metadata(layout: &Layout<Self>) -> Self::Metadata {
+        serialize_checksums(&layout.checksums)
+    }
+
+    fn deserialize(
+        &self,
+        args: &LayoutDeserializeArgs<'_>,
+        metadata: &Vec<u8>,
+    ) -> VortexResult<Self::LayoutData> {
+        deserialize_checksums(args, metadata)
+    }
+
+    fn child_dtype(layout: &Layout<Self>, slot: usize) -> VortexResult<DType> {
+        if slot != 0 {
+            vortex_bail!("checksum layout has no child {slot}");
+        }
+        Ok(layout.dtype().clone())
+    }
+
+    fn child_type(_layout: &Layout<Self>, _slot: usize) -> LayoutChildType {
+        LayoutChildType::Transparent("data".into())
+    }
+
+    fn new_reader(
+        layout: &Layout<Self>,
+        name: Arc<str>,
+        segment_source: Arc<dyn SegmentSource>,
+        session: &VortexSession,
+        ctx: &LayoutReaderContext,
+    ) -> VortexResult<LayoutReaderRef> {
+        let child = layout
+            .slot(0)?
+            .ok_or_else(|| vortex_err!("checksum layout has no child"))?;
+        child.new_reader(name, segment_source, session, ctx)
+    }
+}
+
 /// Verifies the CRC32C of each requested segment before returning it.
 struct VerifyingSource {
     inner: Arc<dyn SegmentSource>,
     checksums: Arc<[u32]>,
+}
+
+static CRC_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Cumulative segment bytes verified by `segment_checksum` across this process.
+pub(crate) fn crc_bytes() -> u64 {
+    CRC_BYTES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 impl SegmentSource for VerifyingSource {
@@ -283,7 +369,7 @@ impl SegmentSource for VerifyingSource {
             let bytes = handle
                 .as_host_opt()
                 .ok_or_else(|| vortex_err!("segment {id} is not in host memory"))?;
-            if crc32c::crc32c(bytes.as_slice()) != expected {
+            if !verify_segment(bytes.as_slice(), expected) {
                 vortex_bail!("segment {id} checksum mismatch");
             }
             Ok(handle)

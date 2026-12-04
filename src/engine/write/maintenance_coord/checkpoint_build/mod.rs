@@ -184,65 +184,92 @@ impl<S: DataObjects + 'static> Ready<S> {
         })
     }
 
-    async fn upload_build(&self, writer: &Arc<FileWriter<S>>) -> Result<(), EngineError> {
-        let deadline = Instant::now() + self.config.retry_round_timeout;
-        let mut checkout = self.checkout()?;
-        let state = checkout.state.as_mut().expect("checked out freeze state");
+    pub(super) async fn upload_files(
+        &self,
+        state: &mut FreezeState,
+        writer: &Arc<FileWriter<S>>,
+        deadline: Instant,
+        concurrency: usize,
+        check_compaction: bool,
+    ) -> Result<(), EngineError> {
+        #[derive(Clone, Copy)]
+        enum Target {
+            Data(usize),
+            Sparse(usize),
+            Bloom(usize, usize),
+        }
         let mut jobs = Vec::new();
-        for file in &state.data.files {
-            jobs.push((
-                format!("data-{}", file.id),
-                ObjectKind::Data,
-                file.data.clone(),
-            ));
-            jobs.push((
-                format!("sparse-{}", file.id),
-                ObjectKind::Sparse,
-                file.sparse.clone(),
-            ));
-            for (key, artifact) in &file.blooms {
+        for (file_idx, file) in state.data.files.iter().enumerate() {
+            let data_name = format!("data-{}", file.id);
+            if !state.objects.contains_key(&data_name)
+                && let Some(encoded) = file.data.clone()
+            {
+                jobs.push((Target::Data(file_idx), data_name, ObjectKind::Data, encoded));
+            }
+            let sparse_name = format!("sparse-{}", file.id);
+            if !state.objects.contains_key(&sparse_name)
+                && let Some(encoded) = file.sparse.clone()
+            {
                 jobs.push((
-                    format!("bloom-{}-{key}", file.id),
-                    ObjectKind::Bloom,
-                    artifact.clone(),
+                    Target::Sparse(file_idx),
+                    sparse_name,
+                    ObjectKind::Sparse,
+                    encoded,
                 ));
             }
+            for (bloom_idx, (key, artifact)) in file.blooms.iter().enumerate() {
+                let bloom_name = format!("bloom-{}-{key}", file.id);
+                if !state.objects.contains_key(&bloom_name)
+                    && let Some(encoded) = artifact.clone()
+                {
+                    jobs.push((
+                        Target::Bloom(file_idx, bloom_idx),
+                        bloom_name,
+                        ObjectKind::Bloom,
+                        encoded,
+                    ));
+                }
+            }
         }
+        let table_ref = self.table.upgrade();
+        let _upload_timer = table_ref.as_ref().map(|table| {
+            crate::common::metrics::ElapsedMicros::start(&table.checkpoint_timings.upload_files_us)
+        });
         let mut jobs = jobs.into_iter();
+        let limit = concurrency.max(1);
         loop {
-            check_compaction_enabled(self.table()?.as_ref())?;
+            if check_compaction {
+                check_compaction_enabled(self.table()?.as_ref())?;
+            }
             let mut uploads = FuturesUnordered::new();
-            for (name, kind, file) in jobs.by_ref().take(COMPACTION_UPLOADS) {
+            for (target, name, kind, file) in jobs.by_ref().take(limit) {
                 // Each future waits for the service-owned upload ticket. Errors
                 // are collected only after every accepted upload in this group ends.
                 uploads.push(async move {
-                    async {
-                        if kind == ObjectKind::Data {
-                            let uploaded = writer
-                                .upload_before(
-                                    file,
-                                    self.key(&name)?,
-                                    deadline,
-                                    Some(self.output.clone()),
-                                )?
-                                .wait()
-                                .await?;
-                            Ok(vec![(name, uploaded.data)])
-                        } else {
-                            let object = writer
-                                .upload_object_owned(
-                                    file,
-                                    self.key(&name)?,
-                                    kind,
-                                    Some(deadline),
-                                    Some(self.output.clone()),
-                                )?
-                                .wait()
-                                .await?;
-                            Ok::<_, EngineError>(vec![(name, object)])
-                        }
-                    }
-                    .await
+                    let object = if kind == ObjectKind::Data {
+                        writer
+                            .upload_before(
+                                file,
+                                self.key(&name)?,
+                                deadline,
+                                Some(self.output.clone()),
+                            )?
+                            .wait()
+                            .await?
+                            .data
+                    } else {
+                        writer
+                            .upload_object_owned(
+                                file,
+                                self.key(&name)?,
+                                kind,
+                                Some(deadline),
+                                Some(self.output.clone()),
+                            )?
+                            .wait()
+                            .await?
+                    };
+                    Ok::<_, EngineError>((target, name, object))
                 });
             }
             if uploads.is_empty() {
@@ -251,7 +278,21 @@ impl<S: DataObjects + 'static> Ready<S> {
             let mut failure = None;
             while let Some(result) = uploads.next().await {
                 match result {
-                    Ok(objects) => state.objects.extend(objects),
+                    Ok((target, name, object)) => {
+                        state.objects.insert(name, object);
+                        // Immediately release the local temporary file once S3 confirms it.
+                        match target {
+                            Target::Data(i) => {
+                                state.data.files[i].data.take();
+                            }
+                            Target::Sparse(i) => {
+                                state.data.files[i].sparse.take();
+                            }
+                            Target::Bloom(i, j) => {
+                                state.data.files[i].blooms[j].1.take();
+                            }
+                        }
+                    }
                     Err(error) => {
                         failure.get_or_insert(error);
                     }
@@ -262,6 +303,14 @@ impl<S: DataObjects + 'static> Ready<S> {
             }
         }
         Ok(())
+    }
+
+    async fn upload_build(&self, writer: &Arc<FileWriter<S>>) -> Result<(), EngineError> {
+        let deadline = Instant::now() + self.config.retry_round_timeout;
+        let mut checkout = self.checkout()?;
+        let state = checkout.state.as_mut().expect("checked out freeze state");
+        self.upload_files(state, writer, deadline, COMPACTION_UPLOADS, true)
+            .await
     }
 
     fn table(&self) -> Result<Arc<Table>, EngineError> {
@@ -332,6 +381,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             .wait()
             .await?;
         state.objects.insert(name.into(), object.clone());
+        state.artifacts.remove(name);
         Ok(object)
     }
 }
@@ -380,6 +430,10 @@ impl<S: DataObjects + 'static> Proposal for Ready<S> {
                 self.writer.limit_upload_work(uploads.clone())?;
                 state.upload_work = Some(uploads);
             }
+            let table_ref = self.table.upgrade();
+            let _freeze_timer = table_ref.as_ref().map(|table| {
+                crate::common::metrics::ElapsedMicros::start(&table.checkpoint_timings.freeze_us)
+            });
             let frozen = self.freeze_inner(state, head).await?;
             state.frozen = Some(frozen.clone());
             Ok(frozen)

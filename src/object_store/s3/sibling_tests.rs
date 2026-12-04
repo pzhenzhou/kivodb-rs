@@ -45,7 +45,12 @@ async fn siblings_have_separate_clients_and_global_budgets() {
         .acquire_many(clients.index.limits.io_bytes)
         .await
         .unwrap();
-    let data = clients.checkpoint.data_slots.acquire().await.unwrap();
+    let data = clients
+        .checkpoint
+        .data_slots
+        .acquire_many(clients.checkpoint.limits.concurrent_requests as u32)
+        .await
+        .unwrap();
     for (position, store) in stores.iter().enumerate() {
         for previous in &stores[..position] {
             assert!(
@@ -58,7 +63,10 @@ async fn siblings_have_separate_clients_and_global_budgets() {
         assert!(store.data_slots.try_acquire().is_err());
         assert_eq!(store.scope, clients.write.scope);
         assert_eq!(store.bucket_url, clients.write.bucket_url);
-        assert_eq!(store.version_bytes(), clients.write.version_bytes());
+        assert_eq!(
+            store.version_token_bytes(),
+            clients.write.version_token_bytes()
+        );
         let token = clients.write.token(Some("etag".into()), None).unwrap();
         assert!(store.decode_token(&token).is_ok());
     }
@@ -72,7 +80,10 @@ async fn siblings_have_separate_clients_and_global_budgets() {
             store.bytes.available_permits(),
             store.limits.io_bytes as usize
         );
-        assert_eq!(store.data_slots.available_permits(), 1);
+        assert_eq!(
+            store.data_slots.available_permits(),
+            store.limits.concurrent_requests
+        );
     }
 }
 

@@ -153,6 +153,18 @@ fn reject(error: WalError) -> ExecutionError {
     }
     .into()
 }
+/// Encoded Engine groups already own their envelope allocation. Reserve five
+/// further copies for backend framing, LogBatch encoding and write buffers.
+/// Per-entry and identity metadata have separate bounds. This preserves the
+/// former six-copy model while charging actual group length rather than a cap.
+fn encoded_wal_bytes(bytes: u64, records: usize, identity_bytes: u64) -> u64 {
+    bytes
+        .saturating_mul(5)
+        .saturating_add((records as u64).saturating_mul(256))
+        .saturating_add(identity_bytes.saturating_mul(4))
+        .saturating_add(4096)
+}
+
 fn capacity(resource: &'static str, requested: u64, limit: u64) -> WalError {
     WalError::ResourceExhausted {
         resource,
@@ -260,7 +272,7 @@ impl WalExecutor {
     ) -> Result<AppendTicket, WalError> {
         let encoded = super::prepared::group(records, &self.config)?;
         let identity = encoded.identity.clone();
-        let bytes = crate::common::config::encoded_wal_bytes(
+        let bytes = encoded_wal_bytes(
             encoded.encoded_bytes,
             encoded.entries.len(),
             (identity.table_id.len() + identity.history_epoch.len()) as u64,

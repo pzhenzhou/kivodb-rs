@@ -183,6 +183,17 @@ pub(super) async fn start_analytics(
         )],
         "before analytics Q pause",
     )?;
+    let snapshot = Arc::new(frozen.snapshot);
+    let pre_resolved = if frozen.relocation.is_none() {
+        pre_resolve_survivors(table, &head, &snapshot, &manifest, &workspace, deadline).await?
+    } else {
+        None
+    };
+    if tokio::time::Instant::now() >= deadline {
+        return Err(EngineError::MaintenanceDeadline {
+            phase: "analytics prepare",
+        });
+    }
     let pause = common::identity::fresh_id();
     let (previous, old) = {
         let mut publication = table.publication.lock().unwrap_or_else(|e| e.into_inner());
@@ -208,13 +219,14 @@ pub(super) async fn start_analytics(
     let prepared = match prepare_analytics(
         table,
         previous,
-        Arc::new(frozen.snapshot),
+        snapshot,
         manifest.clone(),
         &pause,
         handoff,
         workspace,
         deadline,
         frozen.relocation,
+        pre_resolved,
     )
     .await
     {
@@ -265,6 +277,76 @@ pub(super) async fn start_analytics(
     super::super::recovery_crashpoint("before_cas");
     resolve(table, remote, pending, false, deadline, remaining).await
 }
+pub(super) struct PreResolvedSurvivors {
+    queryable: u64,
+    source_roots: Arc<IndexSnapshot>,
+    resolved: IndexSnapshot,
+    overlay_bytes: u64,
+}
+
+/// Phase 1 of survivor rebase: resolve all currently-indexed survivors above
+/// `snapshot.checkpoint` against the immutable new base BEFORE setting
+/// `publication.index.pause`, so `Q` continues advancing uninterrupted.
+async fn pre_resolve_survivors(
+    table: &Arc<Table>,
+    head: &Head,
+    snapshot: &Arc<DirectorySnapshot>,
+    manifest: &ObjectIdentity,
+    workspace: &Arc<Loan>,
+    deadline: tokio::time::Instant,
+) -> Result<Option<PreResolvedSurvivors>, EngineError> {
+    let (pre_view, pre_pin) = {
+        let publication = table.publication.lock().unwrap_or_else(|e| e.into_inner());
+        if publication.index.pause.is_some()
+            || publication.index.view.base.as_ref() != Some(&head.current.manifest)
+        {
+            return Err(checkpoint::corrupt("stale analytics parent"));
+        }
+        let view = publication.index.view.clone();
+        if view.queryable <= snapshot.checkpoint {
+            return Ok(None);
+        }
+        let pin = publication.runs.pin(
+            table.definition.identity().clone(),
+            snapshot.checkpoint,
+            view.queryable,
+        )?;
+        (view, pin)
+    };
+    let rebased = pre_view.roots.rebase_survivors(snapshot.checkpoint);
+    if rebased.primary().is_empty() {
+        return Ok(None);
+    }
+    let prior = ReadView {
+        protection: pre_view.protection.clone(),
+        reader: None,
+        schema: pre_view.schema.clone(),
+        history_format: pre_view.history_format.clone(),
+        base: Some(manifest.clone()),
+        directories: Some(snapshot.clone()),
+        epoch: pre_view.epoch,
+        queryable: snapshot.checkpoint,
+        roots: Arc::new(IndexSnapshot::empty(&table.definition)),
+        tail: pre_pin,
+    };
+    let built = crate::index::snapshot::Built::from_rebased(rebased, pre_view.queryable);
+    let resolved = indexing::resolve_base(
+        table,
+        &prior,
+        snapshot.clone(),
+        built,
+        workspace.clone(),
+        deadline.into_std(),
+    )
+    .await?;
+    Ok(Some(PreResolvedSurvivors {
+        queryable: pre_view.queryable,
+        source_roots: pre_view.roots.clone(),
+        resolved: resolved.roots,
+        overlay_bytes: resolved.overlay_bytes,
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare_analytics(
     table: &Arc<Table>,
@@ -276,6 +358,7 @@ pub(super) async fn prepare_analytics(
     workspace: Arc<Loan>,
     deadline: tokio::time::Instant,
     relocation: Option<Relocation>,
+    pre_resolved: Option<PreResolvedSurvivors>,
 ) -> Result<Arc<ReadView>, EngineError> {
     let mut idle = table.index_idle.subscribe();
     while !*idle.borrow_and_update() {
@@ -365,49 +448,83 @@ pub(super) async fn prepare_analytics(
     }
     #[cfg(test)]
     table.analytics_full_rebases.fetch_add(1, Ordering::Relaxed);
-    let mut roots = IndexSnapshot::empty(&table.definition);
-    let mut through = pin.interval().0;
-    while through < pin.interval().1 {
-        let next = pin.subinterval(through, pin.interval().1)?;
-        let old_roots = Arc::new(roots);
-        let input = old_roots.clone();
-        let definition = table.definition.clone();
-        let config = table.service.config.write.clone();
-        let lease = workspace.clone();
-        let permit = cpu(table).await?;
-        let built = {
-            let _cpu = permit;
-            let _lease = lease;
-            crate::index::snapshot::build(&input, &definition, &next, &config, || false)?
-        };
-        if built.through <= through {
-            return Err(checkpoint::corrupt("analytics survivor progress"));
+    let (mut roots, overlay_bytes) = match pre_resolved {
+        Some(pre)
+            if previous.queryable == pre.queryable
+                && Arc::ptr_eq(&previous.roots, &pre.source_roots) =>
+        {
+            (pre.resolved, pre.overlay_bytes)
         }
-        let prior = ReadView {
-            protection: previous.protection.clone(),
-            reader: None,
-            schema: previous.schema.clone(),
-            history_format: previous.history_format.clone(),
-            base: Some(manifest.clone()),
-            directories: Some(snapshot.clone()),
-            epoch: previous.epoch,
-            queryable: through,
-            roots: old_roots,
-            tail: pin.clone(),
-        };
-        let built = indexing::resolve_base(
-            table,
-            &prior,
-            snapshot.clone(),
-            built,
-            workspace.clone(),
-            deadline.into_std(),
-        )
-        .await?;
-        through = built.through;
-        roots = built.roots;
-    }
-    roots.adopt_handoff(handoff)?;
+        Some(pre) => {
+            let mut rebased = previous.roots.rebase_survivors(snapshot.checkpoint);
+            if rebased.primary().is_empty() {
+                (rebased, 0)
+            } else {
+                // Phase 2 under `index.pause`: inherit Phase 1's immutable overlay
+                // and resolve only keys newly indexed in `(pre.queryable, previous.queryable]`.
+                rebased.inherit_overlay(&pre.resolved);
+                let prior = ReadView {
+                    protection: previous.protection.clone(),
+                    reader: None,
+                    schema: previous.schema.clone(),
+                    history_format: previous.history_format.clone(),
+                    base: Some(manifest.clone()),
+                    directories: Some(snapshot.clone()),
+                    epoch: previous.epoch,
+                    queryable: pre.queryable,
+                    roots: Arc::new(pre.resolved),
+                    tail: pin.clone(),
+                };
+                let built =
+                    crate::index::snapshot::Built::from_rebased(rebased, previous.queryable);
+                let resolved = indexing::resolve_base(
+                    table,
+                    &prior,
+                    snapshot.clone(),
+                    built,
+                    workspace.clone(),
+                    deadline.into_std(),
+                )
+                .await?;
+                (
+                    resolved.roots,
+                    pre.overlay_bytes.saturating_add(resolved.overlay_bytes),
+                )
+            }
+        }
+        None => {
+            let rebased = previous.roots.rebase_survivors(snapshot.checkpoint);
+            if rebased.primary().is_empty() {
+                (rebased, 0)
+            } else {
+                let prior = ReadView {
+                    protection: previous.protection.clone(),
+                    reader: None,
+                    schema: previous.schema.clone(),
+                    history_format: previous.history_format.clone(),
+                    base: Some(manifest.clone()),
+                    directories: Some(snapshot.clone()),
+                    epoch: previous.epoch,
+                    queryable: snapshot.checkpoint,
+                    roots: Arc::new(IndexSnapshot::empty(&table.definition)),
+                    tail: pin.clone(),
+                };
+                let built =
+                    crate::index::snapshot::Built::from_rebased(rebased, previous.queryable);
+                let resolved = indexing::resolve_base(
+                    table,
+                    &prior,
+                    snapshot.clone(),
+                    built,
+                    workspace.clone(),
+                    deadline.into_std(),
+                )
+                .await?;
+                (resolved.roots, resolved.overlay_bytes)
+            }
+        }
+    };
+    roots.adopt_overlay_handoff(handoff, overlay_bytes)?;
     if tokio::time::Instant::now() >= deadline {
         return Err(EngineError::MaintenanceDeadline {
             phase: "analytics survivor rebase",

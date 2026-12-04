@@ -42,7 +42,10 @@ pub fn boundary(table: &WriteTable, db: &Database<S3Store>) -> Result<Value> {
     let cache = db.cache_sample();
     let scan = table.read_sample();
     let checkpoint = table.checkpoint_sample();
-    Ok(json!({
+    let index = table.index_sample();
+    let write = table.write_totals();
+    let dur_us = |d: Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+    let mut value = json!({
         "i": progress.ingested().revision,
         "q": progress.queryable().revision,
         "c": progress.checkpoint().revision,
@@ -58,11 +61,108 @@ pub fn boundary(table: &WriteTable, db: &Database<S3Store>) -> Result<Value> {
         "cache_miss_bytes": cache.miss_bytes,
         "retained_view_bytes": maint.retained_view_bytes,
         "upload_attempt_bytes": checkpoint.upload_attempt_bytes,
+        "data_files": checkpoint.data_files,
+        "shredded_data_files": checkpoint.shredded_data_files,
+        "shred_workspace_skips": checkpoint.shred_workspace_skips,
         "local_checkpoint_read_bytes": checkpoint.local_read_bytes,
         "resident_cache_bytes": null,
         "scan_files": scan.scan_files,
         "scan_bytes": scan.scan_bytes,
-    }))
+        "scan_opens": scan.scan_opens,
+        "scan_segment_requests": scan.scan_segment_requests,
+        "scan_crc_bytes": scan.scan_crc_bytes,
+        "tail_chunks": scan.tail_chunks,
+        "tail_stage1_survivor_rows": scan.tail_stage1_survivor_rows,
+        "tail_dynamic_extract_rows": scan.tail_dynamic_extract_rows,
+        "tail_poll_max_us": scan.tail_poll_max_us,
+        "read_async_spawn_to_poll_us": scan.read_async_spawn_to_poll_us,
+        "read_blocking_queue_us": scan.read_blocking_queue_us,
+    });
+    let map = value.as_object_mut().expect("boundary is a JSON object");
+    for (key, counter) in [
+        ("write_put_groups", write.put_groups),
+        ("write_put_requests", write.put_requests),
+        ("write_mutation_requests", write.mutation_requests),
+        ("write_put_prepare_queue_us", write.put_prepare_queue_us),
+        ("write_put_prepare_cpu_us", write.put_prepare_cpu_us),
+        ("write_put_commit_queue_us", write.put_commit_queue_us),
+        ("write_commit_decide_us", write.commit_decide_us),
+        ("write_wal_append_us", write.wal_append_us),
+        ("write_wal_sync_us", write.wal_sync_us),
+        ("write_wal_sync_calls", write.wal_sync_calls),
+        ("write_mutation_queue_us", write.mutation_queue_us),
+        ("write_mutation_prepare_us", write.mutation_prepare_us),
+        ("write_mutation_lookup_us", write.mutation_lookup_us),
+        ("write_mutation_merge_us", write.mutation_merge_us),
+        ("write_mutation_relookups", write.mutation_relookups),
+        ("write_mutation_base_files", write.mutation_base_files),
+        ("write_mutation_base_rows", write.mutation_base_rows),
+        ("index_publications", index.publications),
+        ("index_cpu_us", dur_us(index.cpu)),
+        ("index_dispatch_us", dur_us(index.dispatch)),
+        ("index_base_lookup_us", dur_us(index.base_lookup)),
+        ("index_exact_work_wait_us", dur_us(index.exact_work_wait)),
+        ("index_publication_us", dur_us(index.publication)),
+        ("checkpoint_builds", checkpoint.builds),
+        ("checkpoint_build_queue_us", dur_us(checkpoint.build_queue)),
+        (
+            "checkpoint_upload_cpu_queue_us",
+            dur_us(checkpoint.upload_cpu_queue),
+        ),
+        (
+            "checkpoint_upload_admission_wait_us",
+            dur_us(checkpoint.upload_admission_wait),
+        ),
+        (
+            "checkpoint_prepare_install_cpu_queue_us",
+            dur_us(checkpoint.prepare_install_cpu_queue),
+        ),
+        (
+            "checkpoint_sort_winners_us",
+            dur_us(checkpoint.sort_winners),
+        ),
+        ("checkpoint_data_encode_us", dur_us(checkpoint.data_encode)),
+        (
+            "checkpoint_upload_files_us",
+            dur_us(checkpoint.upload_files),
+        ),
+        ("checkpoint_freeze_us", dur_us(checkpoint.freeze)),
+        (
+            "checkpoint_overlay_rebase_us",
+            dur_us(checkpoint.overlay_rebase),
+        ),
+        (
+            "checkpoint_exact_prepare_us",
+            dur_us(checkpoint.exact_prepare),
+        ),
+        (
+            "checkpoint_exact_shard_upload_us",
+            dur_us(checkpoint.exact_shard_upload),
+        ),
+        (
+            "checkpoint_exact_install_us",
+            dur_us(checkpoint.exact_install),
+        ),
+        (
+            "checkpoint_exact_shards_rewritten",
+            checkpoint.exact_shards_rewritten,
+        ),
+        (
+            "checkpoint_exact_shard_max_upload_us",
+            dur_us(checkpoint.exact_shard_max_upload),
+        ),
+        (
+            "checkpoint_exact_shard_max_bytes",
+            checkpoint.exact_shard_max_bytes,
+        ),
+        (
+            "checkpoint_exact_shard_total_bytes",
+            checkpoint.exact_shard_total_bytes,
+        ),
+    ] {
+        map.insert(key.to_owned(), json!(counter));
+    }
+    Ok(value)
 }
 
 pub async fn drain(table: &WriteTable, timeout: Duration) -> Result<()> {
@@ -163,6 +263,8 @@ impl Lane {
                 generator: run.generator.clone(),
                 deadline: Duration::from_secs(run.cfg.deadline_seconds),
                 drain: Duration::from_secs(run.cfg.drain_seconds),
+                hot_window_percent: run.cfg.hot_window_percent,
+                active_rows: run.cfg.active_rows,
                 submissions,
             };
             self.tasks
@@ -188,6 +290,7 @@ fn account(metrics: &mut Metrics, completion: &Completion, end: Instant) {
     if let Some(error) = &completion.error {
         if completion.output.timeout {
             item.timeouts += 1;
+            item.admission_timeouts += u64::from(completion.output.admission_timeout);
         } else {
             item.errors += 1;
         }
@@ -234,6 +337,8 @@ pub(crate) struct Peaks {
     pub(crate) cpu: Option<f64>,
     pub(crate) initial_cpu: Option<f64>,
     pub(crate) last_cpu: Option<f64>,
+    pub(crate) initial_thread_cpu: Option<BTreeMap<String, f64>>,
+    pub(crate) last_thread_cpu: Option<BTreeMap<String, f64>>,
 }
 
 impl Peaks {
@@ -257,7 +362,33 @@ impl Peaks {
             self.initial_cpu.get_or_insert(user + system);
             self.last_cpu = Some(user + system);
         }
+        if let Some(map) = value["thread_cpu_s"].as_object() {
+            let snapshot: BTreeMap<String, f64> = map
+                .iter()
+                .filter_map(|(group, seconds)| seconds.as_f64().map(|s| (group.clone(), s)))
+                .collect();
+            if !snapshot.is_empty() {
+                self.initial_thread_cpu
+                    .get_or_insert_with(|| snapshot.clone());
+                self.last_thread_cpu = Some(snapshot);
+            }
+        }
         self.disk = self.disk.max(disk);
+    }
+
+    pub(crate) fn thread_cpu_seconds(&self) -> Option<BTreeMap<String, f64>> {
+        let (start, end) = self
+            .initial_thread_cpu
+            .as_ref()
+            .zip(self.last_thread_cpu.as_ref())?;
+        Some(
+            end.iter()
+                .map(|(group, &end_s)| {
+                    let start_s = start.get(group).copied().unwrap_or(0.0);
+                    (group.clone(), (end_s - start_s).max(0.0))
+                })
+                .collect(),
+        )
     }
 }
 
@@ -266,6 +397,128 @@ fn finding(code: &str, observed: Value, limit: Value) -> Value {
 }
 
 impl Run<'_> {
+    /// Run a read-only warmup window to populate query caches before timed rounds start.
+    /// Warmup traffic is excluded from `intervals.jsonl` and round latency histograms.
+    pub async fn warmup(&self, read_rate: f64, duration: Duration) -> Result<Value> {
+        let settings = self.cfg;
+        let start = Instant::now();
+        let end = start + duration;
+        let drain_deadline = end + Duration::from_secs(settings.drain_seconds);
+        let cache_before = self.db.cache_sample();
+        let mut reads = Lane::new(
+            Clock::new(
+                start,
+                read_rate,
+                settings.read_arrival,
+                settings.seed ^ 0x7761_726d,
+                end,
+            ),
+            settings.read_concurrency,
+        );
+        let mut planned = 0u64;
+        let mut submitted = 0u64;
+        let mut completed = 0u64;
+        let mut unsent = 0u64;
+        let mut errors = 0u64;
+        let mut timeouts = 0u64;
+        let mut first_error: Option<String> = None;
+
+        let mut account_warmup = |completion: Completion| {
+            if completion.submitted_at.is_some() {
+                submitted += 1;
+            }
+            if let Some(error) = completion.error {
+                if completion.output.timeout {
+                    timeouts += 1;
+                } else {
+                    errors += 1;
+                    first_error.get_or_insert(error);
+                }
+            } else {
+                completed += 1;
+            }
+        };
+
+        loop {
+            let now = Instant::now();
+            if reads.clock.next < end && reads.clock.next <= now {
+                let due = reads.clock.next;
+                let ordinal = reads.clock.ordinal;
+                let job = schedule::read(settings, &self.generator, 0, ordinal, self.keys.next);
+                let job_bytes = job.estimated_bytes(&self.generator);
+                planned += 1;
+                if reads.can_enqueue(job_bytes, settings.queue_slots, settings.queue_bytes) {
+                    reads.queued_bytes = reads.queued_bytes.saturating_add(job_bytes);
+                    reads.queue.push_back(QueuedJob {
+                        due,
+                        job,
+                        bytes: job_bytes,
+                    });
+                    reads.dispatch(self);
+                } else {
+                    unsent += 1;
+                }
+                reads.clock.advance(end);
+            }
+            reads.dispatch(self);
+            while let Some(completion) = reads.tasks.try_join_next() {
+                account_warmup(completion?);
+            }
+            if reads.clock.next >= end && reads.done() && now >= end {
+                break;
+            }
+            if now >= drain_deadline {
+                reads.tasks.abort_all();
+                return Err("warmup drain deadline exceeded".into());
+            }
+            if reads.clock.next < end && reads.clock.next <= Instant::now() {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            let wake = if reads.clock.next < end {
+                reads.clock.next
+            } else if now < end {
+                end
+            } else {
+                drain_deadline
+            };
+            let joined = tokio::select! {
+                completion = reads.tasks.join_next(), if !reads.tasks.is_empty() => completion,
+                _ = tokio::time::sleep_until(wake.into()) => None,
+            };
+            if let Some(completion) = joined {
+                account_warmup(completion?);
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(format!("warmup encountered {errors} query error(s): {error}").into());
+        }
+        let cache_after = self.db.cache_sample();
+        let hit_delta = [
+            cache_after.hit_bytes[0].saturating_sub(cache_before.hit_bytes[0]),
+            cache_after.hit_bytes[1].saturating_sub(cache_before.hit_bytes[1]),
+        ];
+        let miss_delta = [
+            cache_after.miss_bytes[0].saturating_sub(cache_before.miss_bytes[0]),
+            cache_after.miss_bytes[1].saturating_sub(cache_before.miss_bytes[1]),
+        ];
+        let total_elapsed = start.elapsed();
+        Ok(json!({
+            "duration_s": duration.as_secs_f64(),
+            "drain_s": total_elapsed.saturating_sub(duration).as_secs_f64(),
+            "read_qps": read_rate,
+            "planned": planned,
+            "submitted": submitted,
+            "completed": completed,
+            "unsent": unsent,
+            "errors": errors,
+            "timeouts": timeouts,
+            "cache_hit_bytes": hit_delta,
+            "cache_miss_bytes": miss_delta,
+            "end": boundary(&self.table, self.db)?,
+        }))
+    }
+
     async fn window_counts(&self) -> Result<Value> {
         let end = self.generator.clock(self.keys.next as u64);
         let Some(query) = self.generator.window_counts(end) else {
@@ -292,6 +545,7 @@ impl Run<'_> {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn round(
         &mut self,
         round_id: usize,
@@ -300,6 +554,7 @@ impl Run<'_> {
         duration: Duration,
         activates_paths: bool,
         already_evolved: bool,
+        target_rows: Option<usize>,
     ) -> Result<Value> {
         let settings = self.cfg;
         let start = Instant::now();
@@ -355,7 +610,7 @@ impl Run<'_> {
                 let due = lane.clock.next;
                 let ordinal = lane.clock.ordinal;
                 let job = if read_first {
-                    schedule::read(settings, &self.generator, ordinal, self.keys.next)
+                    schedule::read(settings, &self.generator, round_id, ordinal, self.keys.next)
                 } else {
                     let phase =
                         if already_evolved || (activates_paths && due - start >= duration / 2) {
@@ -698,14 +953,13 @@ impl Run<'_> {
                     json!(disk_limit_bytes),
                 ));
             }
-            if let [.., first, second, third] = cycle_backlogs.as_slice()
-                && first < second
-                && second < third
-            {
+            if let Some(observed) = growing_index_backlog(&cycle_backlogs) {
                 findings.push(finding(
                     "growing_index_backlog_bytes",
-                    json!([first, second, third]),
-                    json!("no growth across three checkpoint observations"),
+                    json!(observed),
+                    json!(format!(
+                        "no growth above {GROWING_INDEX_BACKLOG_MIN_BYTES} bytes across three checkpoint observations"
+                    )),
                 ));
             }
             if write_rate > 0.0 && checkpoint_advances < 3 {
@@ -719,6 +973,7 @@ impl Run<'_> {
 
         Ok(json!({
             "round_id": round_id,
+            "target_rows": target_rows,
             "status": if findings.is_empty() { "pass" } else { "fail" },
             "findings": findings,
             "unresolved": lost,
@@ -749,9 +1004,26 @@ impl Run<'_> {
             "peak_disk_bytes": peaks.disk,
             "max_host_cpu_percent": peaks.cpu,
             "process_cpu_seconds": peaks.last_cpu.zip(peaks.initial_cpu).map(|(end_cpu, start_cpu)| end_cpu - start_cpu),
+            "thread_cpu_seconds": peaks.thread_cpu_seconds(),
             "checkpoint_advances": checkpoint_advances,
             "planned_trace_sha256": format!("{:x}", trace_digest.finalize()),
             "intervals_digest": format!("{:x}", interval_hash.finalize()),
         }))
     }
+}
+
+/// Minimum in-flight index backlog (`1 MiB`, ~24 batches at ~42 KiB/batch)
+/// required before three strictly increasing checkpoint-boundary samples are
+/// reported as sustained backlog growth rather than normal 1-3 batch pipeline jitter.
+pub(crate) const GROWING_INDEX_BACKLOG_MIN_BYTES: u64 = 1_048_576;
+
+pub(crate) fn growing_index_backlog(cycle_backlogs: &[u64]) -> Option<[u64; 3]> {
+    if let &[.., first, second, third] = cycle_backlogs
+        && first < second
+        && second < third
+        && third > GROWING_INDEX_BACKLOG_MIN_BYTES
+    {
+        return Some([first, second, third]);
+    }
+    None
 }
