@@ -6,11 +6,16 @@ KivoDB is an embedded analytical database for mutable time-series and event data
 
 ## Why KivoDB
 
-KivoDB is well suited to applications that continuously update records and analyze them with SQL at the same time. The writes are not append-only: records arrive as inserts, upserts, partial updates, and deletes by primary key. Queries filter by time range and key, group by static or dynamic attributes, and look up specific records by primary key. Typical workloads include device telemetry aggregation and diagnostics, user behavior and experiment analytics, and operational event streams with late corrections. The host gives KivoDB a fixed budget of threads, memory, and local disk.
+KivoDB is an **in-process analytical store for live, mutable data**. Your application embeds it as a library, updates records by primary key, and runs SQL analytics on the same data without operating a separate database cluster.
 
-In this workload, query cost usually drifts. Updates and deletes leave old versions that a query must resolve. This backlog grows with the write rate and shrinks only when background work catches up. The background work also competes with queries for the same CPU and memory. Query latency then depends on how far background work has progressed, not on the query.
+- **Embeddable and resource-bounded.** KivoDB runs inside the application process within a fixed memory, disk, and thread budget. Tail latency stays steady and predictable under mixed read/write load, even when CPU, memory, and disk are tight.
+- **Mutable writes and SQL analytics in one store.** Applications submit atomic primary-key upserts, partial updates, and deletes instead of append-only logs. SQL queries read consistent results directly, without a separate OLTP-to-OLAP pipeline.
+- **Schema evolution without migrations.** Typed keys and static columns keep filters and lookups fast. A `Dynamic` column accepts new attributes at any time and shreds frequent paths into typed columns during checkpoints.
 
-KivoDB takes a different approach: **while writes continue, query latency stays bounded and predictable within a fixed resource budget.** KivoDB isolates foreground queries from background maintenance, caches hot uncheckpointed data in columnar form, and bounds write admission against host memory and disk limits. As a result, query cost tracks the query, the target data, and the configuration instead of drifting unboundedly with background backlog. Peak static-scan throughput is not KivoDB's main focus. Its core strength is keeping mixed read/write analytics and S3 persistence stable over time with predictable tail latency under strict resource limits.
+### Best-fit scenarios
+
+- **Embedded component in smart devices and edge gateways.** Embed KivoDB inside a device or gateway process to manage mutable state, telemetry, and diagnostics within strict CPU, memory, and flash limits. Today it syncs immutable checkpoints to S3-compatible storage, with a local-only checkpoint backend planned for offline devices.
+- **User behavior and product analytics.** Ingest event streams, session updates, experiment attributes, and late corrections as schemas evolve. Run concurrent SQL aggregations and primary-key lookups over fresh data with steady tail latency.
 
 ### Data model
 
