@@ -2,6 +2,7 @@
 //! The round owns the stop sender. Ending the round also cancels a pending start.
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -127,56 +128,61 @@ impl Capture {
         let log = self.log()?;
         let launch = Instant::now();
         let remaining = length.min((start + load).saturating_duration_since(launch));
-        let deadline = launch + remaining;
         if remaining.is_zero() {
             return Err(io::Error::other("capture window already elapsed"));
         }
         let mut child = command
-            .args([
-                "-F",
-                "99",
-                "-g",
-                "--call-graph",
-                "dwarf,8192",
-                "--control=fd:0",
-                "-p",
-            ])
+            .args(["-F", "99", "-g", "--call-graph", "dwarf,8192", "-p"])
             .arg(std::process::id().to_string())
             .arg("-o")
             .arg(&self.data)
             .args(["--", "sleep"])
             .arg(remaining.as_secs_f64().to_string())
-            .stdin(Stdio::piped())
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log)
             .spawn()?;
-        // Perf startup and sudo consume part of the load window. Disable sampling
-        // at the absolute deadline even if the child sleep started late.
-        loop {
-            if let Some(status) = child.try_wait()? {
-                success(status)?;
-                break;
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if !left.is_zero()
-                && stopped.recv_timeout(left.min(Duration::from_secs(1)))
-                    == Err(RecvTimeoutError::Timeout)
-            {
+        let mut interrupted = false;
+        while child.try_wait()?.is_none() {
+            if stopped.recv_timeout(Duration::from_secs(1)) == Err(RecvTimeoutError::Timeout) {
                 continue;
             }
-            let control: &[u8] = if Instant::now() >= deadline {
-                b"disable\n"
-            } else {
-                b"stop\n"
-            };
-            if let Some(input) = child.stdin.as_mut() {
-                // A natural exit can close the pipe before the deadline.
-                let _ = input.write_all(control);
+            // At a normal load boundary, let perf finish its sleep and flush.
+            if Instant::now() < start + load {
+                match self.interrupt(child.id()) {
+                    Ok(()) => interrupted = true,
+                    Err(error) => warn(&self.data.with_extension("log"), "interrupt perf", &error),
+                }
             }
-            success(child.wait()?)?;
             break;
         }
+        let status = child.wait()?;
+        let sigint =
+            status.signal() == Some(libc::SIGINT) || status.code() == Some(128 + libc::SIGINT);
+        if !(interrupted && sigint) {
+            success(status)?;
+        }
+        if interrupted && fs::metadata(&self.data)?.len() == 0 {
+            return Err(io::Error::other("interrupted perf produced empty data"));
+        }
         Ok(true)
+    }
+
+    fn interrupt(&self, pid: u32) -> io::Result<()> {
+        if self.use_sudo {
+            let status = Command::new("sudo")
+                .args(["-n", "kill", "-INT"])
+                .arg(pid.to_string())
+                .stdin(Stdio::null())
+                .stderr(self.log()?)
+                .status()?;
+            return success(status);
+        }
+        // SAFETY: pid identifies our unreaped child and SIGINT is a valid signal.
+        if unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     fn log(&self) -> io::Result<File> {
@@ -331,30 +337,51 @@ fn ending_a_round_cancels_a_pending_capture_without_starting_perf() {
 }
 
 #[test]
-fn capture_deadline_disables_events_even_if_the_workload_has_not_exited() {
+fn early_round_stop_interrupts_the_recorder_and_keeps_its_flushed_data() {
     let dir = tempfile::tempdir().unwrap();
     let capture = Capture {
         use_sudo: false,
         data: dir.path().join("perf-round-1.data"),
     };
-    let (_stop, stopped) = mpsc::channel();
-    let mut consumer = Command::new("sh");
-    consumer.args(["-c", r#"read -r control && echo "$control" >&2"#]);
-    assert!(
-        capture
-            .record(
-                consumer,
-                Instant::now(),
-                Duration::from_secs(1),
-                Some(60),
-                stopped
-            )
-            .unwrap()
-    );
-    assert_eq!(
-        fs::read_to_string(capture.data.with_extension("log")).unwrap(),
-        "disable\n"
-    );
+    let ready = dir.path().join("ready");
+    let mut recorder = Command::new("python3");
+    recorder
+        .args([
+            "-c",
+            r#"
+import os, signal, sys
+from pathlib import Path
+
+def flush(signum, frame):
+    Path(sys.argv[2]).write_bytes(b"flushed")
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
+
+signal.signal(signal.SIGINT, flush)
+signal.alarm(10)
+Path(sys.argv[1]).touch()
+signal.pause()
+"#,
+        ])
+        .arg(&ready)
+        .arg(&capture.data);
+    let (stop, stopped) = mpsc::channel();
+    let start = Instant::now() - Duration::from_secs(30);
+    thread::scope(|scope| {
+        let worker = scope
+            .spawn(|| capture.record(recorder, start, Duration::from_secs(240), None, stopped));
+        let timeout = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() {
+            assert!(
+                Instant::now() < timeout,
+                "recorder did not install its handler"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(stop);
+        assert!(worker.join().unwrap().unwrap());
+    });
+    assert_eq!(fs::read(capture.data).unwrap(), b"flushed");
 }
 
 #[test]
@@ -376,7 +403,8 @@ fn recording_and_deferred_reports_use_distinct_commands_and_artifacts() {
     let (_stop, stopped) = mpsc::channel();
     let command = script(
         "record",
-        r#"printf '%s\n' "$@" >&2
+        r#"test /dev/fd/0 -ef /dev/null || exit 3
+        printf '%s\n' "$@" >&2
         while [ "$1" != "-o" ]; do shift; done
         test ! -e "$2" || exit 2
         printf fixture > "$2""#,
@@ -391,7 +419,7 @@ fn recording_and_deferred_reports_use_distinct_commands_and_artifacts() {
     let args = fs::read_to_string(capture.data.with_extension("log")).unwrap();
     let args: Vec<_> = args.lines().collect();
     assert_eq!(
-        &args[..8],
+        &args[..7],
         [
             "record",
             "-F",
@@ -399,15 +427,14 @@ fn recording_and_deferred_reports_use_distinct_commands_and_artifacts() {
             "-g",
             "--call-graph",
             "dwarf,8192",
-            "--control=fd:0",
             "-p"
         ]
     );
-    assert_eq!(args[8], std::process::id().to_string());
-    assert_eq!(args[9], "-o");
-    assert_eq!(Path::new(args[10]), capture.data);
-    assert_eq!(&args[11..13], ["--", "sleep"]);
-    assert!((0.0..=10.0).contains(&args[13].parse().unwrap()));
+    assert_eq!(args[7], std::process::id().to_string());
+    assert_eq!(args[8], "-o");
+    assert_eq!(Path::new(args[9]), capture.data);
+    assert_eq!(&args[10..args.len() - 1], ["--", "sleep"]);
+    assert!((0.0..=10.0).contains(&args[12].parse().unwrap()));
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     for (suffix, comms, children, limit) in REPORTS {
         let output = capture
