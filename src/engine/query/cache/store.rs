@@ -152,7 +152,7 @@ impl Store {
             published: watch::channel(false).0,
             opened: AtomicBool::new(false),
             recovery: Mutex::new(None),
-            memory_bytes: config.query.cache.memory_bytes as usize,
+            memory_bytes: config.query.cache.budgets().raw,
             disk_bytes: config.query.cache.disk_bytes as usize,
             directory: PathBuf::from(&config.wal.dir).join(&config.query.cache.disk_dir),
             read,

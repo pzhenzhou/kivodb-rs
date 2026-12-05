@@ -165,7 +165,7 @@ async fn t7_pushdown_reads_fewer_payload_segments() {
             FileProjection::from_indices(Some(&(0..context.schema.fields().len()).collect()), None),
             context.schema.clone(),
             pushdown,
-            Arc::new(crate::query::exec::tail_filter::TailFilter::default()),
+            Arc::new(crate::query::source::filter::ScanFilter::default()),
             None,
             None,
         ));
@@ -272,5 +272,137 @@ async fn t8_limit_stops_base_admission_after_visible_tail() {
     );
     context.base.cache.close().await;
     drop(context);
+    fixture.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn repeated_eligible_scan_reuses_physical_columns_after_an_indexed_delete() {
+    use arrow_schema::{Field, Schema};
+
+    use crate::api::{Delete, QueryableTracker, Writer};
+    let mut fixture = Fixture::new(8192).await;
+    fixture.append(1024, true).await;
+    let request = "SELECT id, v FROM scan_model WHERE v = 1";
+    let capacity = fixture.config.query.cache.memory_bytes;
+    fixture.config.query.cache.memory_bytes = 1 << 20;
+    let ordinary = fixture.context(1).await;
+    for _ in 0..3 {
+        let before = fixture.reads(&ordinary).1;
+        sql(ordinary.clone(), request).await;
+        assert!(fixture.reads(&ordinary).1 > before);
+    }
+    fixture.config.query.cache.memory_bytes = capacity;
+    let first = fixture.context(1).await;
+    let expected: Vec<_> = (1..1024).step_by(2).collect();
+    for _ in 0..3 {
+        assert_eq!(ids(&sql(first.clone(), request).await), expected);
+    }
+    let before = first
+        .base
+        .reads
+        .registration
+        .metrics_sample()
+        .scan_segment_requests;
+    assert_eq!(ids(&sql(first.clone(), request).await), expected);
+    assert_eq!(
+        first
+            .base
+            .reads
+            .registration
+            .metrics_sample()
+            .scan_segment_requests,
+        before
+    );
+    let keys = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            "id",
+            arrow_schema::DataType::UInt64,
+            false,
+        )])),
+        vec![Arc::new(UInt64Array::from(vec![1, 511]))],
+    )
+    .unwrap();
+    let deleted = fixture.table.delete(Delete::new(keys)).await.unwrap();
+    fixture
+        .table
+        .await_queryable(deleted.revision())
+        .await
+        .unwrap();
+    let mut changed = fixture.context(1).await;
+    Arc::get_mut(&mut changed).unwrap().base.cache = first.base.cache.clone();
+    let expected: Vec<_> = expected
+        .into_iter()
+        .filter(|&id| id != 1 && id != 511)
+        .collect();
+    assert_eq!(ids(&sql(changed.clone(), request).await), expected);
+    assert_eq!(
+        changed
+            .base
+            .reads
+            .registration
+            .metrics_sample()
+            .scan_segment_requests,
+        0
+    );
+    fixture.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn selective_like_and_in_list_keep_pushed_reads_with_a_warm_projection() {
+    let mut fixture = Fixture::new(8192).await;
+    fixture.append(1024, true).await;
+    let context = fixture.context(1).await;
+    for _ in 0..4 {
+        sql(context.clone(), "SELECT id, v FROM scan_model").await;
+    }
+    for request in [
+        "SELECT id,v FROM scan_model WHERE CAST(v AS VARCHAR) LIKE '%1%'",
+        "SELECT id,v FROM scan_model WHERE v IN (0,2,4,6,8,10,12,14,16)",
+    ] {
+        let before = fixture.reads(&context).1;
+        let rows = ids(&sql(context.clone(), request).await);
+        assert_eq!(rows.len(), 512);
+        assert!(fixture.reads(&context).1 > before, "{request}");
+    }
+    fixture.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn escaped_column_slice_keeps_its_charge_after_cursor_and_cache_close() {
+    use crate::api::RecordCursor;
+    use crate::query::exec::{Message, QueryCursor};
+
+    let mut fixture = Fixture::new(8192).await;
+    fixture.append(1024, true).await;
+    let context = fixture.context(1).await;
+    let request = "SELECT id FROM scan_model";
+    for _ in 0..3 {
+        sql(context.clone(), request).await;
+    }
+    let before = fixture.reads(&context).1;
+    let mut batches = sql(context.clone(), request).await;
+    assert_eq!(fixture.reads(&context).1, before);
+    let registration = context.base.reads.registration.clone();
+    let pool = registration.memory().clone();
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    tx.send(Message::Batch(batches.remove(0))).await.unwrap();
+    tx.send(Message::Finished).await.unwrap();
+    let mut cursor = QueryCursor::new(rx, registration);
+    let first_row = cursor.next().await.unwrap().unwrap().column(0).slice(0, 1);
+    assert!(cursor.next().await.unwrap().is_none());
+    drop((cursor, batches));
+    context.base.cache.close().await;
+    drop(context);
+    assert!(pool.reserved() >= 1024 * size_of::<u64>());
+    assert_eq!(
+        first_row
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap()
+            .value(0),
+        0
+    );
+    drop(first_row);
+    assert_eq!(pool.reserved(), 0);
     fixture.db.close().await.unwrap();
 }

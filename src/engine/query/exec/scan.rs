@@ -26,11 +26,11 @@ use super::cpu_slots::QueryCpuSlots;
 use super::executor::QueryExecutor;
 use super::tail;
 use super::tail_cache::TailCache;
-use super::tail_filter::TailFilter;
 use crate::domain::error::EngineError;
 use crate::query::access::FileProjection;
 use crate::query::error::{self, to_datafusion};
 use crate::query::snapshot::{QuerySnapshot, TailPage, VisibleCount};
+use crate::query::source::filter::ScanFilter;
 use crate::query::source::{BaseScan, FileScan, Pushdown, ScanOptions, conform};
 
 /// What every operator of one query shares.
@@ -124,7 +124,7 @@ pub(in crate::query) struct ScanExec {
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
     pushdown: Arc<Pushdown>,
-    tail_filter: Arc<TailFilter>,
+    tail_filter: Arc<ScanFilter>,
     limit: Option<usize>,
     rows: Option<VisibleCount>,
 }
@@ -138,7 +138,7 @@ impl ScanExec {
         projection: FileProjection,
         schema: SchemaRef,
         pushdown: Pushdown,
-        tail_filter: Arc<TailFilter>,
+        tail_filter: Arc<ScanFilter>,
         limit: Option<usize>,
         rows: Option<VisibleCount>,
     ) -> Self {
@@ -171,7 +171,7 @@ async fn run(
     task: ScanTask,
     task_context: Arc<TaskContext>,
     pushdown: Arc<Pushdown>,
-    tail_filter: Arc<TailFilter>,
+    tail_filter: Arc<ScanFilter>,
     fetch: Option<usize>,
 ) -> Result<SendableRecordBatchStream, EngineError> {
     #[cfg(test)]
@@ -192,6 +192,7 @@ async fn run(
                         pushdown: &pushdown,
                         fetch,
                     },
+                    &tail_filter,
                     task_context,
                 )
                 .await?;

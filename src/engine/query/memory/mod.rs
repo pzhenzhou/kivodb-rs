@@ -1,4 +1,5 @@
 //! Query-class memory: one shared ledger and one view per query.
+pub(in crate::query) mod pins;
 pub(super) mod spill;
 use std::fmt;
 use std::sync::Arc;
@@ -13,7 +14,6 @@ use datafusion::execution::memory_pool::{
 use tokio::sync::{Notify, Semaphore};
 
 use super::registry::Registration;
-use super::snapshot::QuerySnapshot;
 #[cfg(test)]
 use super::tests::Hold;
 use crate::common::config::QueryConfig;
@@ -22,6 +22,7 @@ use crate::domain::error::EngineError;
 /// The only ledger for query-class memory. All queries of a database share it.
 pub(crate) struct QueryMemory {
     pool: Arc<dyn MemoryPool>,
+    decoded: Arc<MemoryReservation>,
     operator_min_bytes: u64,
     admission: Admission,
 }
@@ -31,8 +32,11 @@ impl QueryMemory {
         let size = usize::try_from(config.memory_bytes).map_err(|_| EngineError::InvalidInput {
             reason: "query.memory_bytes exceeds usize".into(),
         })?;
+        let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(size));
+        let decoded = Arc::new(MemoryConsumer::new("decoded column pins").register(&pool));
         Ok(Self {
-            pool: Arc::new(FairSpillPool::new(size)),
+            pool,
+            decoded,
             operator_min_bytes: config.operator_min_bytes,
             admission: Admission {
                 turn: Arc::new(Semaphore::new(1)),
@@ -47,9 +51,10 @@ impl QueryMemory {
     pub(crate) fn view(&self, name: String, limit_bytes: u64) -> Arc<dyn MemoryPool> {
         Arc::new(QueryMemoryView {
             name,
+            decoded: self.decoded.clone(),
             pool: self.pool.clone(),
             limit: usize::try_from(limit_bytes).unwrap_or(usize::MAX),
-            used: AtomicUsize::new(0),
+            used: Arc::default(),
             released: self.admission.released.clone(),
         })
     }
@@ -58,13 +63,13 @@ impl QueryMemory {
     /// A failed reservation drops the snapshot before waiting for memory.
     ///
     /// The schema-bound plan supplies the number of operator instances.
-    pub(crate) async fn admit(
+    pub(crate) async fn reserve_snapshot<T>(
         &self,
         view: &Arc<dyn MemoryPool>,
         registration: &Registration,
         instances: u64,
-        mut capture: impl FnMut() -> Result<QuerySnapshot, EngineError>,
-    ) -> Result<(QuerySnapshot, MemoryGrant), EngineError> {
+        mut capture: impl FnMut() -> Result<(T, u64), EngineError>,
+    ) -> Result<(T, MemoryGrant), EngineError> {
         let minimum = self.operator_min_bytes.saturating_mul(instances);
         if matches!(view.memory_limit(), MemoryLimit::Finite(limit) if minimum > limit as u64)
             || matches!(self.pool.memory_limit(), MemoryLimit::Finite(size) if minimum > size as u64)
@@ -95,11 +100,8 @@ impl QueryMemory {
                 MemoryLimit::Infinite | MemoryLimit::Unknown => true,
             };
             if can_reserve {
-                let snapshot = capture()?;
-                let grant = snapshot
-                    .increment()
-                    .map_or(Ok(0), |increment| increment.grant_bytes())?
-                    .saturating_add(minimum);
+                let (snapshot, delta_bytes) = capture()?;
+                let grant = delta_bytes.saturating_add(minimum);
                 let grant = usize::try_from(grant).unwrap_or(usize::MAX);
                 // Never satisfiable within this query's bound: reject without waiting.
                 if matches!(view.memory_limit(), MemoryLimit::Finite(limit) if grant > limit)
@@ -172,11 +174,29 @@ pub(crate) struct MemoryGrant {
 /// then forwards to the shared pool, and counts this query's bytes.
 #[derive(Debug)]
 pub(crate) struct QueryMemoryView {
+    decoded: Arc<MemoryReservation>,
     name: String,
     pool: Arc<dyn MemoryPool>,
     limit: usize,
-    used: AtomicUsize,
+    used: Arc<AtomicUsize>,
     released: Arc<Notify>,
+}
+
+impl QueryMemoryView {
+    fn claim(&self, additional: usize) -> datafusion::common::Result<()> {
+        self.used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(additional)
+                    .filter(|total| *total <= self.limit)
+            })
+            .map_err(|used| {
+                DataFusionError::ResourcesExhausted(format!(
+                    "{}: {additional} bytes requested, {used} of {} used",
+                    self.name, self.limit
+                ))
+            })
+            .map(|_| ())
+    }
 }
 
 impl fmt::Display for QueryMemoryView {
@@ -214,17 +234,7 @@ impl MemoryPool for QueryMemoryView {
         reservation: &MemoryReservation,
         additional: usize,
     ) -> datafusion::common::Result<()> {
-        self.used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(additional)
-                    .filter(|total| *total <= self.limit)
-            })
-            .map_err(|used| {
-                DataFusionError::ResourcesExhausted(format!(
-                    "{}: {additional} bytes requested, {used} of {} used",
-                    self.name, self.limit
-                ))
-            })?;
+        self.claim(additional)?;
         self.pool
             .try_grow(reservation, additional)
             .inspect_err(|_| {

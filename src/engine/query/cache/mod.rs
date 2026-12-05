@@ -8,6 +8,7 @@
 //! Origin bytes enter the cache only after verification. Foyer owns cache
 //! integrity; format decoders validate bytes before publishing decoded values. `FileSegments`
 //! bypasses Vortex's shared source to retry a checksum failure against the pinned object.
+pub(in crate::query) mod columns;
 mod flight;
 mod store;
 #[cfg(test)]
@@ -103,6 +104,7 @@ struct CachedRange<'a> {
 
 /// One database owns the tiers, byte metrics and origin-read elections.
 pub(crate) struct ReadCache {
+    columns: Arc<columns::ColumnCache>,
     store: Store,
     flights: Flights<ByteBuffer>,
     footer_flights: Flights<CachedFooter>,
@@ -115,6 +117,7 @@ pub(crate) struct ReadCache {
 impl ReadCache {
     pub(super) fn new(config: &KivoConfig, read: Handle) -> Self {
         Self {
+            columns: columns::ColumnCache::new(config.query.cache.budgets().decoded),
             store: Store::new(config, read),
             flights: Flights::default(),
             footer_flights: Flights::default(),
@@ -123,6 +126,35 @@ impl ReadCache {
             #[cfg(test)]
             bloom_decodes: AtomicUsize::new(0),
         }
+    }
+
+    /// Determine whether a full physical projection can use the decoded tier.
+    pub(in crate::query) fn decoded_for(
+        &self,
+        output: &arrow_schema::Schema,
+        rows: u64,
+    ) -> Option<&Arc<columns::ColumnCache>> {
+        let limit = self.columns.entry_limit;
+        if limit == 0 || output.fields().is_empty() {
+            return None;
+        }
+        output
+            .fields()
+            .iter()
+            .all(|field| {
+                use arrow_schema::DataType;
+                let bytes = match field.data_type() {
+                    DataType::Boolean => rows.div_ceil(8),
+                    DataType::Utf8 | DataType::Int32 => rows.saturating_mul(4),
+                    DataType::Int64
+                    | DataType::UInt64
+                    | DataType::Float64
+                    | DataType::Timestamp(..) => rows.saturating_mul(8),
+                    _ => return false,
+                };
+                bytes <= limit as u64
+            })
+            .then_some(&self.columns)
     }
 
     /// Create the cache structure and start disk-tier recovery.

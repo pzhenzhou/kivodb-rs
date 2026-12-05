@@ -75,36 +75,61 @@ fn buffer<T: Send + Sync + std::panic::RefUnwindSafe + 'static>(
     // pointer itself. Arrow propagates this owner through slices and children.
     Ok(unsafe { Buffer::from_custom_allocation(pointer, value.len(), owner) })
 }
-fn data<T: Send + Sync + std::panic::RefUnwindSafe + 'static>(
+/// Attach separate owners to the backings of one validated Arrow array. The
+/// callback can only supply a lease. It cannot replace or shorten a buffer.
+pub(crate) fn pin_data<T: Send + Sync + std::panic::RefUnwindSafe + 'static>(
     value: ArrayData,
-    reservation: &Arc<T>,
+    pin: &mut impl FnMut(&Buffer) -> Result<Arc<T>, ArrowError>,
+) -> Result<ArrayData, ArrowError> {
+    remap(value, &mut |value| buffer(value, &pin(value)?))
+}
+
+/// Copy an array into allocations with known capacities. Admission accounts
+/// for the buffers before the copy. Notify the caller of each actual capacity.
+pub(crate) fn copy_data(
+    value: ArrayData,
+    mut copied: impl FnMut(usize),
+) -> Result<ArrayData, ArrowError> {
+    remap(value, &mut |buf| {
+        let owned = Buffer::from_slice_ref(buf.as_slice());
+        copied(owned.capacity());
+        Ok(owned)
+    })
+}
+
+// Both callers preserve bytes, alignment and logical length of each buffer.
+fn remap(
+    value: ArrayData,
+    wrap: &mut impl FnMut(&Buffer) -> Result<Buffer, ArrowError>,
 ) -> Result<ArrayData, ArrowError> {
     let buffers = value
         .buffers()
         .iter()
-        .map(|b| buffer(b, reservation))
+        .map(&mut *wrap)
         .collect::<Result<Vec<_>, _>>()?;
     let children = value
         .child_data()
         .iter()
-        .map(|d| data(d.clone(), reservation))
+        .map(|d| remap(d.clone(), wrap))
         .collect::<Result<Vec<_>, _>>()?;
     let nulls = value
         .nulls()
         .map(|n| {
             Ok::<_, ArrowError>(NullBuffer::new(BooleanBuffer::new(
-                buffer(n.inner().inner(), reservation)?,
+                wrap(n.inner().inner())?,
                 n.offset(),
                 n.len(),
             )))
         })
         .transpose()?;
-    value
+    let builder = value
         .into_builder()
         .buffers(buffers)
         .child_data(children)
-        .nulls(nulls)
-        .build()
+        .nulls(nulls);
+    // SAFETY: Both private transformations keep all bytes and their alignment.
+    // The existing Arrow array supplies the validated offsets, lengths and types.
+    Ok(unsafe { builder.build_unchecked() })
 }
 pub(crate) fn retain_reservation<T: Send + Sync + std::panic::RefUnwindSafe + 'static>(
     batch: RecordBatch,
@@ -113,7 +138,7 @@ pub(crate) fn retain_reservation<T: Send + Sync + std::panic::RefUnwindSafe + 's
     let arrays = batch
         .columns()
         .iter()
-        .map(|a| data(a.to_data(), &reservation).map(make_array))
+        .map(|a| pin_data(a.to_data(), &mut |_| Ok(reservation.clone())).map(make_array))
         .collect::<Result<Vec<_>, _>>()?;
     RecordBatch::try_new(batch.schema(), arrays)
 }

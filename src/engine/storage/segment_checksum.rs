@@ -97,8 +97,15 @@ pub(crate) fn checksums(file: &VortexFile) -> VortexResult<Arc<[u32]>> {
     Err(vortex_err!("data file checksum layout type"))
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static VERIFIED_BYTES: std::cell::Cell<u64>;
+}
+
 /// Verify one segment slice against its expected CRC32C and record verified bytes.
 pub(crate) fn verify_segment(slice: &[u8], expected: u32) -> bool {
+    #[cfg(test)]
+    let _ = VERIFIED_BYTES.try_with(|count| count.set(count.get() + slice.len() as u64));
     CRC_BYTES.fetch_add(slice.len() as u64, std::sync::atomic::Ordering::Relaxed);
     crc32c::crc32c(slice) == expected
 }

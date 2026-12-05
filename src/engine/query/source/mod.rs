@@ -37,6 +37,8 @@ mod conform_tests;
 #[cfg(test)]
 pub(crate) use covered::{reset_test_calls as reset_covered_calls, test_calls as covered_calls};
 mod covered;
+mod decoded;
+pub(in crate::query) mod filter;
 mod pushdown;
 pub(super) use pushdown::Pushdown;
 
@@ -110,6 +112,7 @@ impl BaseScan {
         file: &FileScan,
         rows: Range<u64>,
         options: ScanOptions<'_>,
+        filter: &Arc<filter::ScanFilter>,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream, EngineError> {
         let output = options.output;
@@ -124,8 +127,19 @@ impl BaseScan {
             }
             Visible::Rows(selection) => selection.clone(),
         };
-        let pool: Arc<dyn MemoryPool> = self.reads.registration.memory().clone();
-        let charge = Arc::new(MemoryConsumer::new("scan segments").register(&pool));
+        if options.fetch.is_none()
+            && !filter.prefer_pushed
+            && let Some(cache) = self
+                .cache
+                .decoded_for(output, file.visibility.file().data().row_count())
+            && let Some(stream) = self
+                .decoded(cache, file, &rows, &selection, &options, filter)
+                .await?
+        {
+            return Ok(stream);
+        }
+        let pool = self.reads.registration.memory();
+        let charge = Arc::new(MemoryConsumer::new("scan segments").register(pool));
         let opened = self.open(file, charge.clone()).await?;
         self.project(
             file,

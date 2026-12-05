@@ -844,3 +844,23 @@ mod tests;
 
 #[cfg(test)]
 mod increment_tests;
+
+impl crate::query::memory::QueryMemory {
+    /// Reserve the captured increment together with all executing operator minima.
+    pub(crate) async fn admit(
+        &self,
+        view: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+        registration: &crate::query::registry::Registration,
+        instances: u64,
+        mut capture: impl FnMut() -> Result<QuerySnapshot, EngineError>,
+    ) -> Result<(QuerySnapshot, crate::query::memory::MemoryGrant), EngineError> {
+        self.reserve_snapshot(view, registration, instances, || {
+            let snapshot = capture()?;
+            let bytes = snapshot
+                .increment()
+                .map_or(Ok(0), |increment| increment.grant_bytes())?;
+            Ok((snapshot, bytes))
+        })
+        .await
+    }
+}

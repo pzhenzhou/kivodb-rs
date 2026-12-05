@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch};
+use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -36,20 +37,21 @@ enum BoundOp {
 }
 
 /// Outcome of running a filter stage over a chunk.
-pub(super) enum RowSelectionOutcome {
+pub(in crate::query) enum RowSelectionOutcome {
     Empty,
     All,
     Selected(Vec<u64>),
 }
 
 /// Outcome of Stage 2 (virtual Dynamic filter), carrying extracted filter columns for Stage 3 reuse.
-pub(super) struct VirtualStageOutcome {
+pub(in crate::query) struct VirtualStageOutcome {
     pub final_rows: RowSelectionOutcome,
     pub stage2_relative: Option<Vec<u64>>,
     pub extracted: HashMap<String, ArrayRef>,
 }
 
 /// One compiled filter stage bound to a compact schema of only its required columns.
+#[derive(Clone)]
 struct FilterStage {
     schema: SchemaRef,
     real_cols: Vec<usize>,
@@ -60,33 +62,10 @@ struct FilterStage {
 impl FilterStage {
     /// Evaluate the stage predicate and return surviving row offsets (`NULL` is false).
     fn surviving_rows(&self, batch: &RecordBatch) -> Result<Vec<u64>, EngineError> {
-        let rows = batch.num_rows();
-        if rows == 0 {
-            return Ok(Vec::new());
-        }
-        let evaluated = self
-            .expr
-            .evaluate(batch)
-            .map_err(|error| EngineError::ComponentFailed {
-                component: "Tail filter",
-                reason: error.to_string(),
-            })?
-            .into_array(rows)
-            .map_err(|error| EngineError::ComponentFailed {
-                component: "Tail filter",
-                reason: error.to_string(),
-            })?;
-        let mask = evaluated
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .ok_or_else(|| failure::corrupt("Tail filter did not return BooleanArray"))?;
-        let mut surviving = Vec::new();
-        for row in 0..rows {
-            if mask.is_valid(row) && mask.value(row) {
-                surviving.push(row as u64);
-            }
-        }
-        Ok(surviving)
+        Ok(predicate_mask(&self.expr, batch)?
+            .set_indices()
+            .map(|i| i as u64)
+            .collect())
     }
 }
 
@@ -94,15 +73,16 @@ impl FilterStage {
 ///
 /// DataFusion retains the full residual filter above `ScanExec` (`Inexact`), so
 /// ignoring any unsupported or fallible expression preserves exact SQL semantics.
-#[derive(Default)]
-pub(in crate::query) struct TailFilter {
+#[derive(Clone, Default)]
+pub(in crate::query) struct ScanFilter {
     bounds: Vec<BoundCheck>,
+    pub(in crate::query) prefer_pushed: bool,
     real_stage: Option<FilterStage>,
     virtual_stage: Option<FilterStage>,
 }
 
-impl TailFilter {
-    pub(super) fn new(
+impl ScanFilter {
+    pub(in crate::query) fn new(
         predicate: Option<&Arc<dyn PhysicalExpr>>,
         effective: &SchemaRef,
         real_column_count: usize,
@@ -112,17 +92,30 @@ impl TailFilter {
             return Self::default();
         };
         if has_strict_variant_get(predicate) {
-            return Self::default();
+            return Self {
+                prefer_pushed: true,
+                ..Self::default()
+            };
         }
         let mut real_conjuncts = Vec::new();
         let mut virtual_conjuncts = Vec::new();
         let mut bounds = Vec::new();
+        let mut prefer_pushed = false;
+        let _ = predicate.apply(|node| {
+            if node.downcast_ref::<LikeExpr>().is_some()
+                || node.downcast_ref::<InListExpr>().is_some()
+            {
+                prefer_pushed = true;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
 
         for conjunct in utils::split_conjunction(predicate) {
             if conjunct.data_type(effective).ok() != Some(DataType::Boolean) {
                 continue;
             }
             if !is_safe_tail_expr(conjunct, effective) {
+                prefer_pushed = true;
                 continue;
             }
             let refs = referenced_columns(conjunct);
@@ -157,21 +150,51 @@ impl TailFilter {
         );
         Self {
             bounds,
+            prefer_pushed,
             real_stage,
             virtual_stage,
         }
     }
 
-    pub(super) fn has_bound_checks(&self) -> bool {
+    pub(in crate::query) fn base_mask(
+        &self,
+        mut keep: BooleanBuffer,
+        mut real: impl FnMut(usize) -> Option<ArrayRef>,
+        mut virtual_column: impl FnMut(&VirtualDynamicColumn) -> Option<ArrayRef>,
+    ) -> Result<BooleanBuffer, EngineError> {
+        for stage in [&self.real_stage, &self.virtual_stage]
+            .into_iter()
+            .flatten()
+        {
+            if keep.count_set_bits() == 0 {
+                break;
+            }
+            let columns = stage
+                .real_cols
+                .iter()
+                .copied()
+                .map(&mut real)
+                .chain(stage.virtual_specs.iter().map(&mut virtual_column))
+                .collect::<Option<Vec<_>>>();
+            if let Some(columns) = columns {
+                let batch = RecordBatch::try_new(stage.schema.clone(), columns)
+                    .map_err(failure::corrupt)?;
+                keep = &keep & &predicate_mask(&stage.expr, &batch)?;
+            }
+        }
+        Ok(keep)
+    }
+
+    pub(in crate::query) fn has_bound_checks(&self) -> bool {
         !self.bounds.is_empty()
     }
 
-    pub(super) fn has_row_filter(&self) -> bool {
+    pub(in crate::query) fn has_row_filter(&self) -> bool {
         self.real_stage.is_some() || self.virtual_stage.is_some()
     }
 
     /// Return `false` only when cached `RawRecord` bounds prove no row can match.
-    pub(super) fn may_match_bounds(&self, bounds: &TailBounds) -> bool {
+    pub(in crate::query) fn may_match_bounds(&self, bounds: &TailBounds) -> bool {
         for check in &self.bounds {
             let Some(Some(column)) = bounds.columns.get(check.column) else {
                 continue;
@@ -184,7 +207,7 @@ impl TailFilter {
     }
 
     /// Stage 1: evaluate real-column predicates before touching Dynamic `value`.
-    pub(super) fn eval_real_stage(
+    pub(in crate::query) fn eval_real_stage(
         &self,
         total_rows: usize,
         mut load_column: impl FnMut(usize) -> Result<ArrayRef, EngineError>,
@@ -208,7 +231,7 @@ impl TailFilter {
     }
 
     /// Stage 2: evaluate filter-referenced virtual Dynamic columns on Stage-1 survivors only.
-    pub(super) fn eval_virtual_stage(
+    pub(in crate::query) fn eval_virtual_stage(
         &self,
         stage1: Option<Vec<u64>>,
         total_rows: usize,
@@ -519,4 +542,22 @@ fn range_may_match<T: Ord>(min: T, max: T, op: BoundOp, target: T) -> bool {
         BoundOp::Gt => max > target,
         BoundOp::GtEq => max >= target,
     }
+}
+
+fn predicate_mask(
+    expr: &Arc<dyn PhysicalExpr>,
+    batch: &RecordBatch,
+) -> Result<BooleanBuffer, EngineError> {
+    let value = expr
+        .evaluate(batch)
+        .and_then(|value| value.into_array(batch.num_rows()))
+        .map_err(crate::query::error::from_datafusion)?;
+    let array = value
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .ok_or_else(|| failure::corrupt("expected Boolean predicate"))?;
+    Ok(match array.nulls() {
+        Some(nulls) => array.values() & nulls.inner(),
+        None => array.values().clone(),
+    })
 }

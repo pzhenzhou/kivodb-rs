@@ -20,7 +20,7 @@ pub use vortex_file::VortexCodec;
 mod tests;
 
 mod ownership;
-pub(crate) use ownership::{Retention, retain_reservation};
+pub(crate) use ownership::{Retention, copy_data, pin_data, retain_reservation};
 
 pub(crate) mod data_write;
 

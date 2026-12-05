@@ -874,22 +874,19 @@ async fn memory_cache_segment_hit_skips_redundant_crc_while_origin_and_disk_veri
         model,
     } = segment_fixture().await;
     let reader = segment_reader(&cache, &memory, &object, &model, None);
-    let before_origin = segment_checksum::crc_bytes();
-    let first = reader.request(0.into()).await.unwrap();
-    let after_origin = segment_checksum::crc_bytes();
-    assert_eq!(first.as_host_opt().unwrap().as_slice(), model.as_slice());
-    assert!(
-        after_origin >= before_origin + model.len() as u64,
-        "origin read must verify segment CRC32C"
-    );
-
-    let before_hit = segment_checksum::crc_bytes();
-    let second = reader.request(0.into()).await.unwrap();
-    let after_hit = segment_checksum::crc_bytes();
-    assert_eq!(second.as_host_opt().unwrap().as_slice(), model.as_slice());
-    assert_eq!(
-        after_hit, before_hit,
-        "tier-0 memory cache hit must not recompute CRC32C"
-    );
+    segment_checksum::VERIFIED_BYTES
+        .scope(std::cell::Cell::new(0), async {
+            let first = reader.request(0.into()).await.unwrap();
+            assert_eq!(first.as_host_opt().unwrap().as_slice(), model.as_slice());
+            let verified = segment_checksum::VERIFIED_BYTES.with(std::cell::Cell::get);
+            assert_eq!(verified, model.len() as u64);
+            let second = reader.request(0.into()).await.unwrap();
+            assert_eq!(second.as_host_opt().unwrap().as_slice(), model.as_slice());
+            assert_eq!(
+                segment_checksum::VERIFIED_BYTES.with(std::cell::Cell::get),
+                verified
+            );
+        })
+        .await;
     cache.close().await;
 }

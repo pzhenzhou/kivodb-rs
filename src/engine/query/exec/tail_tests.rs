@@ -5,7 +5,6 @@ use std::sync::Arc;
 use futures_util::StreamExt;
 
 use super::tail;
-use super::tail_filter::TailFilter;
 use crate::common::identity::RunId;
 use crate::domain::error::EngineError;
 use crate::format::SELECTION_PAGE_ROWS;
@@ -13,6 +12,7 @@ use crate::index::{LivePage, MemPageId};
 use crate::query::access::FileProjection;
 use crate::query::request::QueryLimits;
 use crate::query::snapshot::{QuerySnapshot, TailPage};
+use crate::query::source::filter::ScanFilter;
 use crate::query::{QueryService, error, tests};
 
 pub(crate) async fn cancellation_between_pages(service: &QueryService, snapshot: QuerySnapshot) {
@@ -35,7 +35,7 @@ pub(crate) async fn cancellation_between_pages(service: &QueryService, snapshot:
         pages.into(),
         FileProjection::from_indices(None, None),
         context.schema.clone(),
-        Arc::new(TailFilter::default()),
+        Arc::new(ScanFilter::default()),
         1,
     );
     assert_eq!(stream.next().await.unwrap().unwrap().num_rows(), 1);

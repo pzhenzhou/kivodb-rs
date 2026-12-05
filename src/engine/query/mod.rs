@@ -135,7 +135,7 @@ impl QueryService {
                 objects.retry_quota,
             )),
             cache: Arc::new(ReadCache::new(config, executors.read.clone())),
-            tail_cache: Arc::new(TailCache::new(config.query.cache.memory_bytes)),
+            tail_cache: Arc::new(TailCache::new(config.query.cache.budgets().tail)),
             increments: Arc::new(IncrementCache::default()),
             cpu_slots: QueryCpuSlots::new(read_workers.saturating_mul(2).max(4)),
             #[cfg(test)]
