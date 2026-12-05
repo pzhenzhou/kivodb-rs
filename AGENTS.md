@@ -14,7 +14,7 @@ that the task needs.
 | Need the product scope or a design decision | [Architecture](docs/architecture.md), [write path](docs/write-path.md), and [read path](docs/read-path.md) |
 | Write, review, refactor, or test Rust code, or fix a `deslop-please` finding | The [`kivodb-rust-style`](.agents/skills/kivodb-rust-style/SKILL.md) skill |
 | Design, review, or measure performance | The [`kivodb-performance-design`](.agents/skills/kivodb-performance-design/SKILL.md) skill |
-| Run multi-round `kivodb-bench` optimization loops from real benchmark runs | The [`kivodb-bench-iterate`](.agents/skills/kivodb-bench-iterate/SKILL.md) skill |
+| Run multi-round performance optimization loops (expected vs actual cost, gap attribution, two-tier gating, ledger, and handoff) | The [`kivodb-perf-iterate`](.agents/skills/kivodb-perf-iterate/SKILL.md) skill |
 
 - Current code and tests establish existing behavior. The latest applicable design and the task criteria establish the target contract. Report a conflict between them; do not combine incompatible assumptions.
 - A change to a contract is a design decision. Propose it with evidence before you implement it.
