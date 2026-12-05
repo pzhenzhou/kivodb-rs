@@ -77,20 +77,23 @@ pub(crate) async fn clear(service: &QueryService) {
     service.cache.store.clear().await;
 }
 
+fn remove_decoded_objects(service: &QueryService, object: &ObjectRef) {
+    for key in [
+        CacheKey::SelectionPages { object },
+        CacheKey::Visible { object },
+        CacheKey::Bloom { object },
+    ] {
+        service.cache.store.remove(&key.stored());
+    }
+}
+
 pub(crate) async fn corrupt_disk_object(
     service: &QueryService,
     object: &ObjectRef,
     memory: &Memory,
 ) {
     let key = CacheKey::Object { object }.stored();
-    service
-        .cache
-        .store
-        .remove(&CacheKey::SelectionPages { object }.stored());
-    service
-        .cache
-        .store
-        .remove(&CacheKey::Visible { object }.stored());
+    remove_decoded_objects(service, object);
     let value = memory.objects.lock().unwrap()[&ObjectKey::new(object.key()).unwrap()]
         .bytes
         .as_slice()
@@ -99,14 +102,7 @@ pub(crate) async fn corrupt_disk_object(
 }
 
 pub(crate) fn inject_backend_error(service: &QueryService, object: &ObjectRef) {
-    service
-        .cache
-        .store
-        .remove(&CacheKey::SelectionPages { object }.stored());
-    service
-        .cache
-        .store
-        .remove(&CacheKey::Visible { object }.stored());
+    remove_decoded_objects(service, object);
     service
         .cache
         .store
@@ -114,14 +110,7 @@ pub(crate) fn inject_backend_error(service: &QueryService, object: &ObjectRef) {
 }
 
 pub(crate) fn remove_object(service: &QueryService, object: &ObjectRef) {
-    service
-        .cache
-        .store
-        .remove(&CacheKey::SelectionPages { object }.stored());
-    service
-        .cache
-        .store
-        .remove(&CacheKey::Visible { object }.stored());
+    remove_decoded_objects(service, object);
     service
         .cache
         .store
@@ -412,6 +401,98 @@ async fn c5_capacity_measures_retained_bytes_not_entry_count() {
         "retained={retained}"
     );
     assert_eq!(retained, cache.store.usage());
+    cache.close().await;
+}
+
+#[tokio::test]
+async fn bloom_cache_rejects_corrupt_bytes_and_wrong_object_kind() {
+    use crate::format::zonemap::bloom;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = KivoConfig::default();
+    config.wal.dir = dir.path().to_str().unwrap().into();
+    config.query.cache.memory_bytes = 1 << 20;
+    config.query.cache.disk_bytes = 256 << 20;
+    let cache = ReadCache::new(&config, Handle::current());
+    cache.open().await.unwrap();
+    cache.ready().await;
+
+    let memory = Arc::new(Memory::default());
+    let mut bytes = bloom::encode(1, [Ok(vec![42])], 4096).unwrap();
+    let data = object(&bytes);
+    let pin = memory
+        .put(
+            ObjectKey::new("rust-analytics-1/checkpoint/cache/bloom-0").unwrap(),
+            ObjectBytes::new(bytes.clone(), bytes.len()).unwrap(),
+            WriteCondition::IfAbsent,
+        )
+        .await
+        .unwrap();
+    let object = Arc::new(
+        ObjectRef::new(
+            pin.key.as_str().into(),
+            pin.version.0,
+            pin.length,
+            pin.sha256,
+            ObjectKind::Bloom,
+        )
+        .unwrap(),
+    );
+    let reads = QueryReads {
+        source: Arc::new(ObjectRangeSource::new(memory.clone())),
+        ..reads()
+    };
+    let pool: Arc<dyn MemoryPool> = reads.registration.memory().clone();
+    let charge = || MemoryConsumer::new("test Bloom").register(&pool);
+    let decoded = CacheKey::Bloom { object: &object }.stored();
+    let raw = CacheKey::Object { object: &object }.stored();
+
+    // Store a valid Foyer entry whose contents differ from the pinned digest.
+    bytes[0] ^= 1;
+    cache
+        .store
+        .admit(raw, CacheValue::Bytes(ByteBuffer::from(bytes)));
+    assert!(cache.store.flush_bytes().await > 0);
+    assert!(cache.store.memory(&raw).is_none());
+    assert!(matches!(
+        cache.bloom(&object, &reads, &charge()).await,
+        Err(EngineError::Corruption { .. })
+    ));
+    assert!(memory.ranges.lock().unwrap().requests.is_empty());
+    assert!(cache.store.memory(&decoded).is_none());
+    cache.store.clear().await;
+
+    memory.ranges.lock().unwrap().flip_next = 2;
+    assert!(matches!(
+        cache.bloom(&object, &reads, &charge()).await,
+        Err(EngineError::Corruption { .. })
+    ));
+    assert_eq!(memory.ranges.lock().unwrap().requests.len(), 2);
+    assert!(cache.store.memory(&decoded).is_none());
+    assert!(cache.store.memory(&raw).is_none());
+
+    let held = charge();
+    let valid = cache.bloom(&object, &reads, &held).await.unwrap();
+    assert!(valid.may_contain(&[42]));
+    let sample = cache.sample();
+    assert!(matches!(
+        cache.bloom(&data, &reads, &charge()).await,
+        Err(EngineError::Corruption { .. })
+    ));
+    assert_eq!(cache.sample(), sample);
+    assert_eq!(memory.ranges.lock().unwrap().requests.len(), 3);
+
+    cache.store.remove(&decoded);
+    assert!(valid.may_contain(&[42]));
+    assert_eq!(held.size(), valid.memory_bytes());
+    let before = cache.bloom_decodes();
+    let replacement = cache.bloom(&object, &reads, &charge()).await.unwrap();
+    assert_eq!(cache.bloom_decodes(), before + 1);
+    assert!(!Arc::ptr_eq(&valid, &replacement));
+    assert_eq!(
+        cache.sample().hit_bytes[0] - sample.hit_bytes[0],
+        object.length()
+    );
     cache.close().await;
 }
 

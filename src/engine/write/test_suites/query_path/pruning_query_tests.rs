@@ -739,6 +739,8 @@ async fn t4_bloom_equality_in_and_cache_follow_model() {
         candidates,
         "only min/max survivors read Bloom"
     );
+    let cache = fixture.table.inner.service.queries.read_cache();
+    assert_eq!(cache.bloom_decodes(), candidates);
     check_bloom(
         &fixture,
         "T4 warm",
@@ -748,6 +750,11 @@ async fn t4_bloom_equality_in_and_cache_follow_model() {
         1,
     )
     .await;
+    assert_eq!(
+        cache.bloom_decodes(),
+        candidates,
+        "warm query decoded a Bloom"
+    );
     check_bloom(
         &fixture,
         "T4 IN",

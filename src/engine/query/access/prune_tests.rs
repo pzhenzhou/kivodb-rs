@@ -194,6 +194,8 @@ fn statistics_follow_files_across_shards_and_validate_types() {
 fn bloom_codec_checks_identity_layout_and_membership() {
     use crate::format::zonemap::bloom::{self, Bloom};
     use crate::object_store;
+    // The format uses the first eight SHA-256 bytes in little-endian order.
+    assert_eq!(Bloom::hash_key(b""), 0x141c_fc98_42c4_b0e3);
     let keys = [vec![], vec![0], vec![1, 0, 255], vec![255; 32]];
     let bytes = bloom::encode(keys.len() as u64, keys.iter().cloned().map(Ok), 4096).unwrap();
     let pin = |bytes: &[u8]| {
@@ -209,6 +211,10 @@ fn bloom_codec_checks_identity_layout_and_membership() {
     let object = pin(&bytes);
     let filter = Bloom::decode(&bytes, &object).unwrap();
     for key in &keys {
+        assert_eq!(
+            filter.may_contain_hash(Bloom::hash_key(key)),
+            filter.may_contain(key)
+        );
         assert!(filter.may_contain(key), "inserted key cannot be absent");
     }
     assert_eq!(filter.memory_bytes(), bytes.len() - 20);
@@ -233,6 +239,10 @@ fn bloom_codec_checks_identity_layout_and_membership() {
     let empty = bloom::encode(0, std::iter::empty(), 4096).unwrap();
     let filter = Bloom::decode(&empty, &pin(&empty)).unwrap();
     for key in &keys {
+        assert_eq!(
+            filter.may_contain_hash(Bloom::hash_key(key)),
+            filter.may_contain(key)
+        );
         assert!(!filter.may_contain(key));
     }
 }
@@ -281,7 +291,7 @@ fn bloom_contained_is_false_or_unknown_and_requires_exact_types() {
             ObjectKind::Bloom,
         )
         .unwrap();
-        Bloom::decode(&bytes, &object).unwrap()
+        Arc::new(Bloom::decode(&bytes, &object).unwrap())
     };
     let snapshot = snapshot();
     let files = snapshot.rows().unwrap();
@@ -423,10 +433,40 @@ async fn bloom_reader_charges_live_buffers_and_releases_on_failure() {
     ));
     assert_eq!(memory.ranges.lock().unwrap().requests.len(), 1);
     assert_eq!(pool.reserved(), held.size());
-    drop(held);
+    held.free();
     let loaded = reader.read(&object).await.unwrap();
-    assert_eq!(pool.reserved(), loaded.bloom.memory_bytes());
+    let decoded_bytes = loaded.bloom.memory_bytes();
+    assert_eq!(pool.reserved(), decoded_bytes);
     drop(loaded);
+    assert_eq!(pool.reserved(), 0);
+    let decodes = cache.bloom_decodes();
+    assert_eq!(decodes, 1);
+    let before = cache.sample();
+    held.try_grow((1 << 20) - decoded_bytes + 1).unwrap();
+    assert!(matches!(
+        reader.read(&object).await,
+        Err(EngineError::ResourceExhausted {
+            resource: "query memory"
+        })
+    ));
+    assert_eq!(pool.reserved(), held.size());
+    held.shrink(1);
+    let warm = reader.read(&object).await.unwrap();
+    assert_eq!(pool.reserved(), held.size() + warm.bloom.memory_bytes());
+    assert_eq!(
+        cache.sample().hit_bytes[0] - before.hit_bytes[0],
+        object.length()
+    );
+    assert_eq!(cache.sample().miss_bytes, before.miss_bytes);
+    assert_eq!(
+        cache.bloom_decodes(),
+        decodes,
+        "resident Bloom must skip decode"
+    );
+    assert!(warm.bloom.may_contain(&[1, 2]));
+    drop(warm);
+    assert_eq!(pool.reserved(), held.size());
+    drop(held);
     assert_eq!(pool.reserved(), 0);
     cache.close().await;
 }

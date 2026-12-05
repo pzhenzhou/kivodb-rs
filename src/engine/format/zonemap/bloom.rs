@@ -43,10 +43,7 @@ pub(crate) fn encode_with(
         .seed(&0)
         .hashes(ANALYTICS_BLOOM_HASHES);
     let mut insert = |key: &[u8]| {
-        let digest = object_store::digest(key);
-        let mut prefix = [0; 8];
-        prefix.copy_from_slice(&digest[..8]);
-        filter.insert_hash(u64::from_le_bytes(prefix));
+        filter.insert_hash(Bloom::hash_key(key));
     };
     feed(&mut insert)?;
     let mut bytes = b"KIVOBL01".to_vec();
@@ -60,6 +57,7 @@ pub(crate) fn encode_with(
 }
 
 /// A validated KIVOBL01 filter. A hit proves only possible membership.
+#[derive(Debug)]
 pub(crate) struct Bloom(fastbloom::BloomFilter);
 
 impl Bloom {
@@ -95,11 +93,20 @@ impl Bloom {
         ))
     }
 
-    pub(crate) fn may_contain(&self, key: &[u8]) -> bool {
+    pub(crate) fn hash_key(key: &[u8]) -> u64 {
         let digest = object_store::digest(key);
         let mut prefix = [0; 8];
         prefix.copy_from_slice(&digest[..8]);
-        self.0.contains_hash(u64::from_le_bytes(prefix))
+        u64::from_le_bytes(prefix)
+    }
+
+    pub(crate) fn may_contain_hash(&self, hash: u64) -> bool {
+        self.0.contains_hash(hash)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn may_contain(&self, key: &[u8]) -> bool {
+        self.may_contain_hash(Self::hash_key(key))
     }
 
     pub(crate) fn memory_bytes(&self) -> usize {

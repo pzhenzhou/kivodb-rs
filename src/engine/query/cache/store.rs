@@ -20,6 +20,7 @@ use vortex::scan::selection::Selection;
 use crate::common::config::KivoConfig;
 use crate::domain::error::EngineError;
 use crate::format::row_selection::SelectionPage;
+use crate::format::zonemap::bloom::Bloom;
 use crate::storage::analytics::ObjectRef;
 
 type Tiers = HybridCache<StoreKey, CacheValue>;
@@ -75,6 +76,10 @@ pub(super) enum CacheValue {
         footer: Footer,
         checksums: Arc<[u32]>,
     },
+    Bloom {
+        bloom: Arc<Bloom>,
+        bytes: usize,
+    },
     SelectionPages {
         pages: Arc<BTreeMap<u64, SelectionPage>>,
         bytes: usize,
@@ -92,7 +97,9 @@ impl CacheValue {
             Self::Footer { footer, checksums } => footer
                 .approx_byte_size()
                 .map_or(usize::MAX, |size| size.saturating_add(checksums.len() * 4)),
-            Self::SelectionPages { bytes, .. } | Self::Visible { bytes, .. } => *bytes,
+            Self::Bloom { bytes, .. }
+            | Self::SelectionPages { bytes, .. }
+            | Self::Visible { bytes, .. } => *bytes,
         }
     }
 }
@@ -101,7 +108,10 @@ impl Code for CacheValue {
     fn encode(&self, writer: &mut impl Write) -> foyer::Result<()> {
         match self {
             Self::Bytes(bytes) => writer.write_all(bytes.as_slice()).map_err(Error::io_error),
-            Self::Footer { .. } | Self::SelectionPages { .. } | Self::Visible { .. } => {
+            Self::Footer { .. }
+            | Self::Bloom { .. }
+            | Self::SelectionPages { .. }
+            | Self::Visible { .. } => {
                 Err(Error::new(ErrorKind::Unsupported, "value is memory-only"))
             }
         }

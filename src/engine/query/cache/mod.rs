@@ -6,7 +6,7 @@
 //! need no invalidation, because an `ObjectRef` pins immutable content.
 //!
 //! Origin bytes enter the cache only after verification. Foyer owns cache
-//! integrity; format decoders still validate every read. `FileSegments`
+//! integrity; format decoders validate bytes before publishing decoded values. `FileSegments`
 //! bypasses Vortex's shared source to retry a checksum failure against the pinned object.
 mod flight;
 mod store;
@@ -30,7 +30,7 @@ use vortex::scan::selection::Selection;
 
 use self::flight::Flights;
 use self::store::{CacheValue, Store, StoreKey};
-use super::error::{from_vortex, to_vortex};
+use super::error::{from_datafusion, from_vortex, to_vortex};
 use super::objects::{FileReader, QueryReads, range_error};
 use super::registry::Registration;
 use super::sample::{CacheMetrics, CacheSample};
@@ -38,6 +38,7 @@ use crate::common::config::{AnalyticsFormatLimits, KivoConfig};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::format::row_selection::{Domain, DomainKind, SelectionPage};
+use crate::format::zonemap::bloom::Bloom;
 use crate::format::zonemap::selection;
 use crate::format::{FormatError, SelectionPayload};
 use crate::storage::analytics::{ByteRange, FileState, ObjectRef, SelectionMode};
@@ -65,6 +66,9 @@ enum CacheKey<'a> {
     SelectionPages {
         object: &'a ObjectRef,
     },
+    Bloom {
+        object: &'a ObjectRef,
+    },
     Visible {
         object: &'a ObjectRef,
     },
@@ -78,6 +82,7 @@ impl CacheKey<'_> {
             Self::Object { object } => StoreKey::new(object, 3, 0),
             Self::SelectionPages { object } => StoreKey::new(object, 4, 0),
             Self::Visible { object } => StoreKey::new(object, 5, 0),
+            Self::Bloom { object } => StoreKey::new(object, 6, 0),
         }
     }
 }
@@ -103,6 +108,8 @@ pub(crate) struct ReadCache {
     footer_flights: Flights<CachedFooter>,
     selection_flights: Flights<Arc<BTreeMap<u64, SelectionPage>>>,
     metrics: CacheMetrics,
+    #[cfg(test)]
+    bloom_decodes: AtomicUsize,
 }
 
 impl ReadCache {
@@ -113,6 +120,8 @@ impl ReadCache {
             footer_flights: Flights::default(),
             selection_flights: Flights::default(),
             metrics: CacheMetrics::default(),
+            #[cfg(test)]
+            bloom_decodes: AtomicUsize::new(0),
         }
     }
 
@@ -230,6 +239,71 @@ impl ReadCache {
                 },
             )
             .await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bloom_decodes(&self) -> usize {
+        self.bloom_decodes.load(Ordering::Relaxed)
+    }
+
+    /// Pin a verified filter against the query reservation, including on a decoded cache hit.
+    pub(super) async fn bloom(
+        &self,
+        object: &Arc<ObjectRef>,
+        reads: &QueryReads,
+        charge: &MemoryReservation,
+    ) -> Result<Arc<Bloom>, EngineError> {
+        if object.kind() != crate::format::ObjectKind::Bloom {
+            return Err(failure::corrupt("file Bloom"));
+        }
+        let key = CacheKey::Bloom { object }.stored();
+        if let Some(CacheValue::Bloom { bloom, .. }) = self.store.memory(&key) {
+            charge
+                .try_grow(bloom.memory_bytes())
+                .map_err(from_datafusion)?;
+            self.metrics.hit(0, object.length());
+            return Ok(bloom);
+        }
+        let length =
+            usize::try_from(object.length()).map_err(|_| EngineError::ResourceExhausted {
+                resource: "query memory",
+            })?;
+        charge.try_grow(length).map_err(from_datafusion)?;
+        let range =
+            ByteRange::new(0, object.length(), object.length()).map_err(failure::corrupt)?;
+        let bloom = self
+            .object(
+                object,
+                reads,
+                |deadline| async move {
+                    reads
+                        .once(object, range, deadline)
+                        .await
+                        .map(ByteBuffer::from)
+                },
+                |bytes| {
+                    // Raw bytes coexist with the decoded words. A verification retry
+                    // reuses this reservation.
+                    if charge.size() == length {
+                        charge.try_grow(length).map_err(from_datafusion)?;
+                    }
+                    #[cfg(test)]
+                    self.bloom_decodes.fetch_add(1, Ordering::Relaxed);
+                    Bloom::decode(bytes.as_slice(), object).map_err(failure::corrupt)
+                },
+            )
+            .await?;
+        charge.shrink(charge.size() - bloom.memory_bytes());
+        let bloom = Arc::new(bloom);
+        let bytes = size_of::<Bloom>() + bloom.memory_bytes();
+        self.store.admit(
+            key,
+            CacheValue::Bloom {
+                bloom: bloom.clone(),
+                bytes,
+            },
+        );
+        Ok(bloom)
     }
 
     /// Only the supplied decoder authenticates whole-object bytes.
