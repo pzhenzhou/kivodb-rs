@@ -460,7 +460,7 @@ impl Generator {
         row_clock: i64,
         hot_window_percent: u32,
         active_rows: usize,
-    ) -> QueryRequest {
+    ) -> (QueryRequest, bool) {
         let span = (query.window_hours.max(1) as i64).saturating_mul(HOUR_US);
         let win_end = if query.lookback_hours == 0 {
             end
@@ -518,7 +518,7 @@ impl Generator {
             }
         }
         request.params = params;
-        request
+        (request, win_end == end)
     }
 
     pub fn sql(&self, source: &str) -> String {

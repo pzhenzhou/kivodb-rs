@@ -1,6 +1,7 @@
 //! In-process, open-loop KivoDB benchmark. See BENCHMARK.md.
 mod metrics;
 mod operation;
+mod profile;
 mod resources;
 mod round;
 mod schedule;
@@ -179,6 +180,8 @@ async fn run(settings: Settings) -> Result<()> {
     println!("Report directory: {}", report_dir.display());
     metrics::persist(&report_dir, &report)?;
     let start = Instant::now();
+    let slow_queries = metrics::SlowQueries::new(&report_dir, start)?;
+    let mut profile = profile::Profile::new(&report_dir);
     let outcome = async {
         let db = Database::initialize(store, config, run_id.clone()).await?;
         let initialized = start.elapsed();
@@ -210,6 +213,8 @@ async fn run(settings: Settings) -> Result<()> {
                 db: &db,
                 keys: schedule::Keys::new(&settings),
                 intervals,
+                slow_queries,
+                profile: &mut profile,
                 live_rows: initial_rows,
                 origin: start,
                 id: &run_id,
@@ -249,6 +254,7 @@ async fn run(settings: Settings) -> Result<()> {
         report["failure"] = json!(error.to_string());
     }
     metrics::persist(&report_dir, &report)?;
+    profile.finish();
     outcome
 }
 

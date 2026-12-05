@@ -4,6 +4,8 @@
 mod metrics;
 #[path = "mixed/operation.rs"]
 mod operation;
+#[path = "mixed/profile.rs"]
+mod profile;
 #[path = "mixed/resources.rs"]
 mod resources;
 #[path = "mixed/round.rs"]
@@ -700,7 +702,7 @@ fn device_rich_workload_generates_uid_event_names_and_tiered_dynamic_payloads() 
         .iter()
         .find(|q| q.id == "device-timeline")
         .unwrap();
-    let req = generator.request(
+    let (req, _) = generator.request(
         timeline,
         1,
         workload::EPOCH_US + workload::HOUR_US,
@@ -729,7 +731,7 @@ fn device_rich_workload_generates_uid_event_names_and_tiered_dynamic_payloads() 
         "pk-point-lookup must expand {{pk_list}} to 16 placeholders: {}",
         pk_query.sql
     );
-    let pk_req = generator.request(
+    let (pk_req, _) = generator.request(
         pk_query,
         7,
         workload::EPOCH_US + workload::HOUR_US,
@@ -788,7 +790,8 @@ fn queries_filter_lookback_windows_and_independent_policy_ordinals_work() {
     let query = &filtered.workload.queries[0];
     let end = workload::EPOCH_US + 30 * workload::HOUR_US;
     for ordinal in 0..32u64 {
-        let hot = filtered.request(query, ordinal, end, 1_500_000, 100, 100_000);
+        let (hot, window_hot) = filtered.request(query, ordinal, end, 1_500_000, 100, 100_000);
+        assert!(window_hot);
         let hot_end = hot.params[1]
             .as_any()
             .downcast_ref::<TimestampMicrosecondArray>()
@@ -801,7 +804,7 @@ fn queries_filter_lookback_windows_and_independent_policy_ordinals_work() {
     }
     let mut shifted = 0usize;
     for ordinal in 0..32u64 {
-        let cold = filtered.request(query, ordinal, end, 1_500_000, 0, 100_000);
+        let (cold, window_hot) = filtered.request(query, ordinal, end, 1_500_000, 0, 100_000);
         let cold_start = cold.params[0]
             .as_any()
             .downcast_ref::<TimestampMicrosecondArray>()
@@ -812,6 +815,7 @@ fn queries_filter_lookback_windows_and_independent_policy_ordinals_work() {
             .downcast_ref::<TimestampMicrosecondArray>()
             .unwrap()
             .value(0);
+        assert_eq!(window_hot, cold_end == end);
         assert_eq!(cold_end - cold_start, 4 * workload::HOUR_US);
         assert!(cold_end <= end && cold_end >= end - 24 * workload::HOUR_US);
         if cold_end < end {
@@ -1033,4 +1037,255 @@ fn growing_index_backlog_ignores_normal_pipeline_jitter_and_catches_real_growth(
         round::growing_index_backlog(&[2_000_000, 3_000_000, 2_500_000]),
         None
     );
+}
+
+#[test]
+fn analytical_query_threads_only_overrides_the_six_scan_templates() {
+    for args in [vec![], vec!["--analytical-query-threads", "2"]] {
+        let explicit = !args.is_empty();
+        let settings = Settings::load_from(lexopt::Parser::from_args(args))
+            .unwrap()
+            .unwrap();
+        for name in [
+            "distinct-devices",
+            "device-timeline",
+            "wide-site-summary",
+            "error-prefix-scan",
+            "experiment-version",
+            "fault-distribution",
+            "pk-point-lookup",
+        ] {
+            let mut request = kivodb::api::QueryRequest::new("SELECT 1");
+            operation::apply_analytical_threads(
+                &mut request,
+                name,
+                settings.analytical_query_threads,
+            );
+            assert_eq!(
+                request.threads.map(|n| n.get()),
+                (explicit && name != "pk-point-lookup").then_some(2)
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(settings)
+                .unwrap()
+                .get("analytical_query_threads")
+                .is_some(),
+            explicit
+        );
+    }
+}
+
+#[test]
+fn slow_queries_retains_the_threshold_and_bounded_ordinary_sample() {
+    use std::fs;
+
+    use operation::{Completion, Output, RequestTrace};
+    use serde_json::Value;
+
+    let dir = tempfile::tempdir().unwrap();
+    let origin = Instant::now();
+    let planned = origin + Duration::from_micros(42);
+    let mut samples = metrics::SlowQueries::new(dir.path(), origin).unwrap();
+    let mut completed = Completion {
+        name: "query/distinct-devices/wait_indexed".into(),
+        planned,
+        submitted_at: Some(planned + Duration::from_micros(1)),
+        finished: planned + Duration::from_micros(249_999),
+        keys: Vec::new(),
+        output: Output {
+            query: Some(RequestTrace {
+                id: "q2".into(),
+                window_hot: false,
+                progress_us: 3,
+                query_open_us: 100,
+                first_batch_exec_us: Some(249_881),
+                stream_drain_us: Some(10),
+                cursor_to_eof_us: 249_891,
+            }),
+            rows: 16,
+            bytes: 700,
+            index_wait: Some(Duration::from_micros(4)),
+            lag: Some(1),
+            ..Output::default()
+        },
+        error: None,
+    };
+    // Exhaust ordinary capacity before the first slow completion.
+    for ordinal in 1..=20 * 1025 {
+        samples.record(1, "run", &completed, ordinal).unwrap();
+    }
+    completed.finished = planned + Duration::from_millis(250);
+    for ordinal in 1..=4097 {
+        samples.record(2, "run", &completed, ordinal).unwrap();
+    }
+    samples.flush().unwrap();
+    assert_eq!(samples.dropped_slow, 1);
+    assert_eq!(samples.dropped_ordinary, 1);
+    let file = fs::read_to_string(dir.path().join("slow_queries.jsonl")).unwrap();
+    let mut lines = file.lines();
+    let sample: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    for (field, expected) in [
+        ("progress_us", 3),
+        ("scheduling_us", 1),
+        ("index_wait_us", 4),
+        ("query_open_us", 100),
+        ("first_batch_exec_us", 249_881),
+        ("stream_drain_us", 10),
+        ("planned_offset_us", 42),
+        ("finished_offset_us", 250_041),
+        ("returned_bytes", 700),
+        ("rows", 16),
+        ("lag", 1),
+    ] {
+        assert_eq!(sample[field], expected, "{field}");
+    }
+    assert_eq!(sample["name"], completed.name);
+    assert_eq!(sample["query_id"], "q2");
+    assert_eq!(sample["window_hot"], false);
+    assert_eq!(sample["slow"], false);
+    assert_eq!(sample["round_id"], 1);
+    assert_eq!(lines.by_ref().take(1023).count(), 1023);
+    let first_slow: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    assert_eq!(first_slow["slow"], true);
+    assert_eq!(first_slow["latency_us"], 250_000);
+    assert_eq!(first_slow["round_id"], 2);
+    assert_eq!(lines.count(), 4095);
+}
+
+#[test]
+fn default_job_plans_match_all_three_locked_round_traces() {
+    use sha2::{Digest, Sha256};
+
+    // Contract and planned digests from performance run 6155f920. Replay
+    // arrivals without creating a database or dispatching requests.
+    let settings = Settings {
+        run_kind: settings::RunKind::Performance,
+        preload_rows: 3_000_000,
+        active_rows: 200_000,
+        batch_rows: 100,
+        rows_per_event_hour: Some(70_000),
+        read_qps: 24.0,
+        write_batches_per_sec: 120.0,
+        steps: vec![0.5, 1.0],
+        round_seconds: 240,
+        ..Settings::default()
+    };
+    let generator = Generator::load(
+        &settings.schema,
+        &settings.workload,
+        settings.seed,
+        settings.effective_rows_per_event_hour(),
+        settings.pk_lookup_batch,
+        &[],
+    )
+    .unwrap();
+    let mut keys = Keys::new(&settings);
+    let mut digests = Vec::new();
+    for plan in schedule::round_plans(&settings) {
+        let start = Instant::now();
+        let end = start + plan.duration;
+        let mut reads = Clock::new(
+            start,
+            plan.read_rate,
+            settings.read_arrival,
+            settings.seed ^ 1,
+            end,
+        );
+        let mut writes = Clock::new(
+            start,
+            plan.write_rate,
+            settings.write_arrival,
+            settings.seed ^ 2,
+            end,
+        );
+        let mut digest = Sha256::new();
+        while reads.next.min(writes.next) < end {
+            let (job, clock) = if reads.next <= writes.next {
+                (
+                    schedule::read(
+                        &settings,
+                        &generator,
+                        plan.round_id,
+                        reads.ordinal,
+                        keys.next,
+                    ),
+                    &mut reads,
+                )
+            } else {
+                let phase =
+                    if plan.mixed_index == Some(0) && writes.next - start < plan.duration / 2 {
+                        SchemaPhase::Initial
+                    } else {
+                        SchemaPhase::Evolved
+                    };
+                let random =
+                    workload::mix(settings.seed ^ ((plan.round_id as u64) << 48) ^ writes.ordinal);
+                (keys.job(&settings, random, phase).unwrap(), &mut writes)
+            };
+            schedule::digest(&mut digest, &job, clock.next - start);
+            clock.advance(end);
+        }
+        digests.push(format!("{:x}", digest.finalize()));
+    }
+    assert_eq!(
+        digests,
+        [
+            "da0c44b3de807cb3a64bae6096f6c0b5538f8b200916f51a88a8486a2a373cc5",
+            "b8320b019a52680200c4040d7ca71ef8487cdd2cae9ada36d6eb32754e85de03",
+            "6ccd1426ba74cb08da898fc57f450b9e1c4b1ac0081f91e0aeb98263f1b57e67",
+        ]
+    );
+}
+
+#[test]
+fn runnable_delay_round_uses_load_boundaries_and_preserves_missing_data() {
+    let start = json!({"thread_run_delay_s": {"read": 0.5}});
+    let end = json!({"thread_run_delay_s": {"read": 1.75, "index": 0.25}});
+    let delta = resources::run_delay_since(&start, &end).unwrap();
+    assert_eq!(delta["read"], 1.25);
+    assert_eq!(delta["index"], 0.25);
+    assert!(resources::run_delay_since(&start, &json!({"thread_run_delay_s":null})).is_none());
+    #[cfg(not(target_os = "linux"))]
+    {
+        let sample = resources::Sampler::default().sample();
+        assert!(sample["thread_run_delay_s"].is_null());
+        assert!(sample["thread_run_delay_delta_s"].is_null());
+    }
+}
+
+#[test]
+fn optional_perf_settings_validate_and_preserve_default_json() {
+    let parse = |args: Vec<&str>| Settings::load_from(lexopt::Parser::from_args(args));
+    let defaults = serde_json::to_value(parse(vec![]).unwrap().unwrap()).unwrap();
+    assert!(defaults.get("perf_round").is_none());
+    assert!(defaults.get("perf_seconds").is_none());
+    let settings = parse(vec!["--perf-round", "3"]).unwrap().unwrap();
+    assert_eq!(
+        (settings.perf_round, settings.perf_seconds),
+        (Some(3), None)
+    );
+    let settings = parse(vec!["--perf-seconds", "9", "--perf-round", "3"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (settings.perf_round, settings.perf_seconds),
+        (Some(3), Some(9))
+    );
+    assert!(parse(vec!["--perf-round", "0"]).is_err());
+    assert!(parse(vec!["--perf-seconds", "0"]).is_err());
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn selected_profile_is_skipped_without_artifacts_off_linux() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut profile = profile::Profile::new(dir.path());
+    assert!(
+        profile
+            .start(3, Instant::now(), Duration::from_secs(240), None)
+            .is_none()
+    );
+    profile.finish();
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
 }

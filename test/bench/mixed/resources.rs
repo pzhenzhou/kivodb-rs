@@ -15,7 +15,8 @@ struct PreviousSample {
 #[derive(Default)]
 pub struct Sampler {
     previous: Option<PreviousSample>,
-    last_task_ticks: HashMap<u64, u64>,
+    last_tasks: HashMap<u64, TaskCounters>,
+    thread_run_delay_s: BTreeMap<&'static str, f64>,
     thread_group_cpu_s: BTreeMap<&'static str, f64>,
 }
 
@@ -72,7 +73,22 @@ fn clock_ticks_per_second() -> Option<f64> {
     (hz > 0).then_some(hz as f64)
 }
 
-fn read_proc_task_ticks() -> Option<Vec<(u64, &'static str, u64)>> {
+/// The second field is cumulative nanoseconds waiting on the kernel run queue.
+pub(crate) fn parse_task_schedstat(text: &str) -> Option<u64> {
+    let mut fields = text.split_whitespace();
+    fields.next()?.parse::<u64>().ok()?;
+    let delay = fields.next()?.parse().ok()?;
+    fields.next()?.parse::<u64>().ok()?;
+    Some(delay)
+}
+
+#[derive(Default)]
+struct TaskCounters {
+    ticks: u64,
+    delay_ns: Option<u64>,
+}
+
+fn read_proc_task_ticks() -> Option<Vec<(u64, &'static str, TaskCounters)>> {
     let entries = fs::read_dir("/proc/self/task").ok()?;
     let mut tasks = Vec::new();
     for entry in entries.flatten() {
@@ -86,7 +102,10 @@ fn read_proc_task_ticks() -> Option<Vec<(u64, &'static str, u64)>> {
             continue;
         };
         if let Some((comm, ticks)) = parse_task_stat(&stat) {
-            tasks.push((tid, thread_group(&comm), ticks));
+            let delay_ns = fs::read_to_string(entry.path().join("schedstat"))
+                .ok()
+                .and_then(|text| parse_task_schedstat(&text));
+            tasks.push((tid, thread_group(&comm), TaskCounters { ticks, delay_ns }));
         }
     }
     (!tasks.is_empty()).then_some(tasks)
@@ -149,6 +168,7 @@ impl Sampler {
                 .map(|((prev, (user, sys)), elapsed)| {
                     (user + sys - prev.process_user_s - prev.process_system_s) / elapsed
                 });
+        let mut delay_delta = BTreeMap::new();
         let (thread_cpu_s, thread_cpu_cores) =
             match (read_proc_task_ticks(), clock_ticks_per_second()) {
                 (Some(tasks), Some(hz)) => {
@@ -157,16 +177,29 @@ impl Sampler {
                         .into_iter()
                         .map(|group| (group, 0.0))
                         .collect();
-                    for (tid, group, ticks) in tasks {
-                        let prev_ticks = self.last_task_ticks.get(&tid).copied().unwrap_or(0);
-                        let delta = ticks.saturating_sub(prev_ticks) as f64 / hz;
+                    for (tid, group, mut counters) in tasks {
+                        let prev = self.last_tasks.get(&tid);
+                        let prev_ticks = prev.map_or(0, |task| task.ticks);
+                        if let Some(delay) = counters.delay_ns {
+                            let previous_delay = prev.and_then(|task| task.delay_ns).unwrap_or(0);
+                            let seconds = delay.saturating_sub(previous_delay) as f64 / 1e9;
+                            *delay_delta.entry(group).or_insert(0.0) += seconds;
+                            *self.thread_run_delay_s.entry(group).or_default() += seconds;
+                        } else {
+                            counters.delay_ns = prev.and_then(|task| task.delay_ns);
+                        }
+                        let delta = counters.ticks.saturating_sub(prev_ticks) as f64 / hz;
                         *delta_s.entry(group).or_insert(0.0) += delta;
                         *self.thread_group_cpu_s.entry(group).or_insert(0.0) += delta;
-                        current_tids.insert(tid, ticks);
+                        current_tids.insert(tid, counters);
                     }
-                    self.last_task_ticks = current_tids;
+                    self.last_tasks = current_tids;
                     for group in THREAD_GROUPS {
                         self.thread_group_cpu_s.entry(group).or_insert(0.0);
+                        if !delay_delta.is_empty() {
+                            self.thread_run_delay_s.entry(group).or_default();
+                            delay_delta.entry(group).or_default();
+                        }
                     }
                     let cores = elapsed_s.map(|elapsed| {
                         delta_s
@@ -205,10 +238,30 @@ impl Sampler {
             "process_cpu_cores": process_cores,
             "process_user_cpu_s": proc_cpu.map(|cpu| cpu.0),
             "process_system_cpu_s": proc_cpu.map(|cpu| cpu.1),
+            "thread_run_delay_s": (!delay_delta.is_empty()).then_some(&self.thread_run_delay_s),
+            "thread_run_delay_delta_s": (!delay_delta.is_empty() && prior.is_some()).then_some(delay_delta),
             "thread_cpu_cores": thread_cpu_cores,
             "thread_cpu_s": thread_cpu_s,
         })
     }
+}
+
+/// Cumulative sampler counters retain the contribution from workers that exit.
+pub(crate) fn run_delay_since(start: &Value, end: &Value) -> Option<BTreeMap<String, f64>> {
+    let baseline = start["thread_run_delay_s"].as_object()?;
+    let observed = end["thread_run_delay_s"].as_object()?;
+    Some(
+        observed
+            .iter()
+            .filter_map(|(group, value)| {
+                let before = baseline
+                    .get(group)
+                    .and_then(Value::as_f64)
+                    .unwrap_or_default();
+                Some((group.clone(), (value.as_f64()? - before).max(0.0)))
+            })
+            .collect(),
+    )
 }
 
 pub fn disk_usage(root: &Path) -> io::Result<u64> {
@@ -232,4 +285,13 @@ pub fn disk_usage(root: &Path) -> io::Result<u64> {
         }
     }
     Ok(size)
+}
+
+#[test]
+fn parse_task_schedstat_reads_run_delay_in_nanoseconds() {
+    assert_eq!(parse_task_schedstat(" 111  222 333\n"), Some(222));
+    assert_eq!(parse_task_schedstat("0 0 0"), Some(0));
+    for bad in ["", "1 2", "3 x 4"] {
+        assert_eq!(parse_task_schedstat(bad), None);
+    }
 }
