@@ -64,7 +64,7 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let mut config = configured(&dir);
         config.compaction.enabled = false;
-        config.query.cache.disk_bytes = 0;
+        config.query.cache.disk_bytes = if bloom_keys.is_empty() { 0 } else { 128 << 20 };
         config.query.read_retry.attempts = 1;
         let memory = Arc::new(Memory::default());
         let faults = Arc::new(Faults::default());
@@ -644,6 +644,9 @@ async fn check_bloom(
 ) -> Reads {
     if matches!(cache, CacheState::Cold) {
         cache_tests::clear(&fixture.table.inner.service.queries).await;
+    }
+    if matches!(cache, CacheState::Warm) {
+        cache_tests::flush_bytes(&fixture.table.inner.service.queries).await;
     }
     fixture.memory.ranges.lock().unwrap().requests.clear();
     fixture.memory.reads.lock().unwrap().clear();

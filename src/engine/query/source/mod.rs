@@ -47,7 +47,7 @@ use super::cache::{CachedFooter, FileDeletions, FileSegments, ReadCache};
 use super::dynamic::extract::{self as dynamic_extract, ColumnExtraction, VirtualDynamicColumn};
 use super::error::{from_datafusion, from_vortex, to_datafusion};
 use super::objects::{FileReader, QueryReads};
-use super::snapshot::{DeltaCoverage, FileVisibility, Visible};
+use super::snapshot::{BlockVisibility, DeltaCoverage, FileVisibility, Visible, VisibleSelection};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::storage::segment_checksum;
@@ -79,13 +79,8 @@ pub(super) struct ScanOptions<'a> {
 pub(super) struct FileScan {
     pub(super) visibility: FileVisibility,
     visible: Arc<OnceCell<Arc<VisibleSelection>>>,
+    blocks: Arc<OnceCell<Arc<BlockVisibility>>>,
     footer: Arc<OnceCell<Arc<CachedFooter>>>,
-}
-
-#[must_use]
-struct VisibleSelection {
-    selection: Arc<Visible>,
-    _charge: MemoryReservation,
 }
 
 struct PreparedRows {
@@ -100,6 +95,7 @@ impl FileScan {
         Self {
             visibility,
             visible: Arc::new(OnceCell::new()),
+            blocks: Arc::default(),
             footer: Arc::new(OnceCell::new()),
         }
     }
@@ -119,25 +115,21 @@ impl BaseScan {
         if options.fetch == Some(0) {
             return Ok(empty(output));
         }
+        if let Some(cache) = self.cache.decoded_for(output)
+            && let Some(stream) = self
+                .decoded(cache, file, &rows, &options, filter, None)
+                .await?
+        {
+            return Ok(stream);
+        }
         let visible = self.visible(file).await?;
-        let selection = match visible.selection.as_ref() {
+        let selection = match visible.as_ref().as_ref() {
             Visible::Nothing => return Ok(empty(output)),
             Visible::Rows(selection) if selection.row_count_in_range(&rows) == 0 => {
                 return Ok(empty(output));
             }
             Visible::Rows(selection) => selection.clone(),
         };
-        if options.fetch.is_none()
-            && !filter.prefer_pushed
-            && let Some(cache) = self
-                .cache
-                .decoded_for(output, file.visibility.file().data().row_count())
-            && let Some(stream) = self
-                .decoded(cache, file, &rows, &selection, &options, filter)
-                .await?
-        {
-            return Ok(stream);
-        }
         let pool = self.reads.registration.memory();
         let charge = Arc::new(MemoryConsumer::new("scan segments").register(pool));
         let opened = self.open(file, charge.clone()).await?;
@@ -155,44 +147,18 @@ impl BaseScan {
         .await
     }
 
-    async fn visible(&self, file: &FileScan) -> Result<Arc<VisibleSelection>, EngineError> {
-        file.visible
+    async fn block_visibility(&self, file: &FileScan) -> Result<Arc<BlockVisibility>, EngineError> {
+        file.blocks
             .get_or_try_init(|| async {
-                let pool: Arc<dyn MemoryPool> = self.reads.registration.memory().clone();
-                let charge = MemoryConsumer::new("file visibility").register(&pool);
-                if let Some(object) = file.visibility.persistent_flat_only()
-                    && let Some(cached) = self.cache.visible(object)
-                {
-                    self.reads.registration.record_scan_bytes(object.length());
-                    return Ok::<_, EngineError>(Arc::new(VisibleSelection {
-                        selection: Arc::new(Visible::from_cached(cached)),
-                        _charge: charge,
-                    }));
-                }
-                let deletions = FileDeletions::new(self.cache.clone(), self.reads.clone());
-                let selection = match &file.visibility.delta {
-                    DeltaCoverage::None => {
-                        file.visibility
-                            .selection(&deletions, &[], &charge, self.reads.deadline())
-                            .await?
-                    }
-                    DeltaCoverage::Ordinals(ordinals) => {
-                        file.visibility
-                            .selection(
-                                &deletions,
-                                ordinals.as_ref(),
-                                &charge,
-                                self.reads.deadline(),
-                            )
-                            .await?
-                    }
+                let pool = self.reads.registration.memory();
+                let charge = MemoryConsumer::new("captured visibility").register(pool);
+                let covered = match &file.visibility.delta {
+                    DeltaCoverage::None => Arc::default(),
+                    DeltaCoverage::Ordinals(rows) => rows.clone(),
                     DeltaCoverage::Scan(hidden) => {
-                        if self.reads.registration.is_cancelled() {
-                            return Err(EngineError::Cancelled);
-                        }
-                        let segments = Arc::new(MemoryConsumer::new("PK segments").register(&pool));
+                        let segments = Arc::new(MemoryConsumer::new("PK segments").register(pool));
                         let opened = self.open(file, segments).await?;
-                        let covered = self::covered::ordinals(
+                        covered::ordinals(
                             &opened,
                             &self.session,
                             &file.visibility,
@@ -200,26 +166,31 @@ impl BaseScan {
                             &self.reads.registration,
                             &charge,
                         )
-                        .await?;
-                        let selection = file
-                            .visibility
-                            .selection(&deletions, &covered, &charge, self.reads.deadline())
-                            .await?;
-                        let covered_bytes = covered.capacity() * size_of::<u64>();
-                        drop(covered);
-                        charge.shrink(covered_bytes);
-                        selection
+                        .await?
+                        .into()
                     }
                 };
-                let selection = Arc::new(selection);
-                if let Some(object) = file.visibility.persistent_flat_only() {
-                    self.cache
-                        .put_visible(object, selection.as_cached(), selection.approx_bytes());
-                }
-                Ok::<_, EngineError>(Arc::new(VisibleSelection {
-                    selection,
-                    _charge: charge,
-                }))
+                let deletions = FileDeletions::new(self.cache.clone(), self.reads.clone());
+                file.visibility
+                    .block_visibility(&deletions, covered, charge, self.reads.deadline())
+                    .await
+                    .map(Arc::new)
+            })
+            .await
+            .cloned()
+    }
+
+    async fn visible(&self, file: &FileScan) -> Result<Arc<VisibleSelection>, EngineError> {
+        file.visible
+            .get_or_try_init(|| async {
+                file.visibility
+                    .ordinary_selection(
+                        &self.cache,
+                        &self.reads.registration,
+                        self.block_visibility(file),
+                    )
+                    .await
+                    .map(Arc::new)
             })
             .await
             .cloned()
@@ -240,6 +211,9 @@ impl BaseScan {
             .last()
             .and_then(|row| row.checked_add(1))
             .ok_or_else(|| failure::corrupt("exact PK ordinal overflow"))?;
+        if end > file.visibility.file().data().row_count() {
+            return Err(failure::corrupt("exact PK ordinal outside file"));
+        }
         let pool: Arc<dyn MemoryPool> = self.reads.registration.memory().clone();
         let charge = Arc::new(MemoryConsumer::new("PK file rows").register(&pool));
         charge
@@ -249,6 +223,22 @@ impl BaseScan {
             StrictSortedBuffer::try_new(Buffer::from(ordinals.to_vec()))
                 .map_err(failure::corrupt)?,
         );
+        if let Some(cache) = self.cache.decoded_for(options.output) {
+            let filter = Arc::new(filter::ScanFilter::default());
+            if let Some(stream) = self
+                .decoded(
+                    cache,
+                    file,
+                    &(first..end),
+                    &options,
+                    &filter,
+                    Some(ordinals),
+                )
+                .await?
+            {
+                return Ok(stream);
+            }
+        }
         // Each accepted preparation owns the registration and pinned file until
         // it completes, even if try_join returns the other preparation's error.
         let visible = {
@@ -270,13 +260,10 @@ impl BaseScan {
             futures_util::try_join!(async { visible.await.map_err(task_error)? }, async {
                 opened.await.map_err(task_error)?
             },)?;
-        if ordinals
-            .iter()
-            .any(|&row| match visible.selection.as_ref() {
-                Visible::Nothing => true,
-                Visible::Rows(selection) => selection.row_count_in_range(&(row..row + 1)) != 1,
-            })
-        {
+        if ordinals.iter().any(|&row| match visible.as_ref().as_ref() {
+            Visible::Nothing => true,
+            Visible::Rows(selection) => selection.row_count_in_range(&(row..row + 1)) != 1,
+        }) {
             return Err(failure::corrupt("exact PK references an invisible row"));
         }
         let pushdown = Pushdown::default();
@@ -552,6 +539,7 @@ impl BaseScan {
                             failure::corrupt(format!("data object {}: {error}", object.key()))
                         })?;
                         Ok(CachedFooter {
+                            credit: None,
                             footer: opened.footer().clone(),
                             checksums,
                         })
@@ -570,13 +558,12 @@ impl BaseScan {
             .open_read(direct.clone())
             .await
             .map_err(from_vortex)?;
-        let segments = FileSegments::new(
+        let segments = FileSegments::for_footer(
             self.cache.file(object.clone()),
             opened.segment_source(),
             direct,
             self.reads.clone(),
-            footer.footer.segment_map().clone(),
-            footer.checksums.clone(),
+            footer.clone(),
             charge.clone(),
         );
         Ok(opened.with_segment_source(Arc::new(segments)))
@@ -720,13 +707,8 @@ fn build_virtual_vortex_plan(
                 match dynamic_extract::classify_for_file(spec, dyn_inferred, visibility) {
                     ColumnExtraction::CompleteShredded { physical } => {
                         let v_idx = pack_fields.len();
-                        pack_fields.push((
-                            spec.name.clone(),
-                            dynamic_extract::vortex_typed_expr(
-                                dyn_stored.name(),
-                                &spec.field_names,
-                            ),
-                        ));
+                        pack_fields
+                            .push((spec.name.clone(), spec.typed_projection(dyn_stored.name())));
                         appended_arrow_overrides.push((
                             v_idx,
                             Arc::new(Field::new(&spec.name, physical.clone(), true)),

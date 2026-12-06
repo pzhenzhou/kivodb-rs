@@ -53,7 +53,8 @@ impl<S: MetadataObjects> DeletionSource for ObjectReader<S> {
                                     self.format.limits().selection_page,
                                     caps,
                                 )
-                                .map_err(format_error)?,
+                                .map_err(format_error)?
+                                .into(),
                             )
                         }
                     };

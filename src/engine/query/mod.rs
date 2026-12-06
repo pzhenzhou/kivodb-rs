@@ -30,7 +30,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 #[cfg(test)]
 pub(crate) use self::cache::tests as cache_tests;
-pub(crate) use self::cache::{ReadCache, SelectionLoad};
+pub(crate) use self::cache::{Metadata, ReadCache, SelectionLoad};
 #[cfg(test)]
 pub(crate) use self::dynamic::probe as path_probe;
 pub use self::exec::QueryCursor;
@@ -121,6 +121,7 @@ impl QueryService {
                 reason: e.to_string(),
             })?
             .read;
+        let cache = Arc::new(ReadCache::new(config, executors.read.clone()));
         Ok(Self {
             config: config.clone(),
             registry: Arc::default(),
@@ -134,8 +135,8 @@ impl QueryService {
                 config.query.read_retry.clone(),
                 objects.retry_quota,
             )),
-            cache: Arc::new(ReadCache::new(config, executors.read.clone())),
-            tail_cache: Arc::new(TailCache::new(config.query.cache.budgets().tail)),
+            tail_cache: Arc::new(TailCache::shared(cache.resident.clone())),
+            cache,
             increments: Arc::new(IncrementCache::default()),
             cpu_slots: QueryCpuSlots::new(read_workers.saturating_mul(2).max(4)),
             #[cfg(test)]
@@ -543,7 +544,7 @@ struct BoundQuery {
     limits: QueryLimits,
     provider: Arc<table::KivoTable>,
     memory: Arc<memory::OperatorPool>,
-    frame: datafusion::dataframe::DataFrame,
+    frame: session::BoundFrame,
     instances: u64,
 }
 

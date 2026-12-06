@@ -7,6 +7,7 @@ use std::sync::Arc;
 use super::Fixture;
 use crate::api::{QueryRequest, Reader, RecordCursor};
 use crate::catalog::CatalogError;
+use crate::common::config::FLOOR_CACHE_BYTES;
 use crate::domain::error::EngineError;
 use crate::query::{QuerySnapshot, cache_tests};
 use crate::storage::analytics::{ObjectRef, SelectionMode};
@@ -58,11 +59,12 @@ fn count(fixture: &Fixture, key: &str) -> usize {
 // Real read/checkpoint runtimes exercise instance cache ownership and Close.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn c1_repeat_scan_caches_segments_and_deletions() {
-    let fixture = populated().await;
+    let fixture = populated_with_cache(FLOOR_CACHE_BYTES, 256 << 20).await;
     cache_tests::clear(&fixture.table.inner.service.queries).await;
     fixture.reset_reads();
     fixture.check(&fixture.read("SELECT * FROM base_model").await);
     assert!(count(&fixture, deletion(&fixture).key()) > 0);
+    cache_tests::flush_bytes(&fixture.table.inner.service.queries).await;
     fixture.reset_reads();
     let cache = fixture.db.cache_sample();
     let scan = fixture.table.read_sample();
@@ -83,7 +85,7 @@ async fn c1_repeat_scan_caches_segments_and_deletions() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn c2a_foyer_disk_corruption_becomes_miss() {
-    let fixture = populated_with_cache(1 << 20, 256 << 20).await;
+    let fixture = populated_with_cache(FLOOR_CACHE_BYTES, 256 << 20).await;
     fixture.check(&fixture.read("SELECT * FROM base_model").await);
     let object = deletion(&fixture);
     assert!(cache_tests::flush_bytes(&fixture.table.inner.service.queries).await > 0);
@@ -101,7 +103,7 @@ async fn c2a_foyer_disk_corruption_becomes_miss() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn c2b_backend_error_becomes_miss() {
-    let fixture = populated_with_cache(1 << 20, 256 << 20).await;
+    let fixture = populated_with_cache(FLOOR_CACHE_BYTES, 256 << 20).await;
     fixture.check(&fixture.read("SELECT * FROM base_model").await);
     let object = deletion(&fixture);
     assert!(cache_tests::flush_bytes(&fixture.table.inner.service.queries).await > 0);
@@ -111,16 +113,16 @@ async fn c2b_backend_error_becomes_miss() {
     fixture.check(&fixture.read("SELECT * FROM base_model").await);
     assert_eq!(count(&fixture, object.key()), 1);
     let after = fixture.db.cache_sample();
-    assert!(after.miss_bytes[0] - before.miss_bytes[0] >= object.length());
     assert_eq!(after.miss_bytes[1] - before.miss_bytes[1], object.length());
     fixture.db.close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn c2d_origin_segment_is_verified_before_admission() {
-    let mut fixture = Fixture::new().await;
+    let mut fixture = Fixture::with_cache(FLOOR_CACHE_BYTES, 256 << 20).await;
     fixture.put((0..256).collect(), 0).await;
     fixture.checkpoint().await;
+    cache_tests::clear(&fixture.table.inner.service.queries).await;
     let batches = cache_tests::checked_segment_admissions(
         &fixture.table.inner.service.queries,
         QuerySnapshot::new(fixture.table.read_view().unwrap(), None),
@@ -168,12 +170,14 @@ async fn c2c_origin_deletion_corruption_is_terminal_after_two_reads() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn c5_scan_beyond_memory_capacity_keeps_results() {
-    let mut fixture = Fixture::with_cache(4096, 0).await;
+async fn c5_scan_with_pinned_cache_pressure_keeps_results() {
+    let mut fixture = Fixture::with_cache(FLOOR_CACHE_BYTES, 0).await;
     fixture.put((0..2048).collect(), 0).await;
     fixture.checkpoint().await;
+    cache_tests::clear(&fixture.table.inner.service.queries).await;
+    let _held = cache_tests::hold_capacity(&fixture.table.inner.service.queries, 4096);
     fixture.check(&fixture.read("SELECT * FROM base_model").await);
-    assert!(fixture.table.read_sample().scan_bytes > fixture.config.query.cache.memory_bytes);
+    assert!(fixture.table.read_sample().scan_bytes > 4096);
     assert!(
         cache_tests::usage(&fixture.table.inner.service.queries)
             <= fixture.config.query.cache.memory_bytes as usize
@@ -184,7 +188,7 @@ async fn c5_scan_beyond_memory_capacity_keeps_results() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn c6_missing_disk_directory_restarts_from_origin() {
-    let mut fixture = Fixture::with_cache(1 << 20, 128 << 20).await;
+    let mut fixture = Fixture::with_cache(FLOOR_CACHE_BYTES, 128 << 20).await;
     let directory =
         PathBuf::from(&fixture.config.wal.dir).join(&fixture.config.query.cache.disk_dir);
     fs::create_dir_all(&directory).unwrap();
@@ -212,7 +216,7 @@ async fn c6_missing_disk_directory_restarts_from_origin() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn open_fails_when_disk_cache_directory_is_unusable() {
-    let fixture = Fixture::with_cache(1 << 20, 128 << 20).await;
+    let fixture = Fixture::with_cache(FLOOR_CACHE_BYTES, 128 << 20).await;
     let directory =
         PathBuf::from(&fixture.config.wal.dir).join(&fixture.config.query.cache.disk_dir);
     fixture.db.close().await.unwrap();
@@ -256,7 +260,7 @@ async fn c3_footer_opens_share_origin_work() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn c1_disk_hits_preserve_schema_alignment_and_metrics() {
-    let fixture = populated_with_cache(1 << 20, 256 << 20).await;
+    let fixture = populated_with_cache(FLOOR_CACHE_BYTES, 256 << 20).await;
     fixture.check(&fixture.read("SELECT * FROM base_model").await);
     assert!(cache_tests::flush_bytes(&fixture.table.inner.service.queries).await > 0);
     fixture.reset_reads();
@@ -279,10 +283,11 @@ async fn c1_disk_hits_preserve_schema_alignment_and_metrics() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn c5_checkpoint_warms_read_cache_for_first_query() {
-    let fixture = populated_with_cache(16 << 20, 0).await;
+    let fixture = populated_with_cache(FLOOR_CACHE_BYTES, 256 << 20).await;
     // Do NOT read or prime the cache before this check: checkpoint write-through
     // warm-up must populate footer, segments, and deletion objects immediately
     // after confirmed S3 upload.
+    cache_tests::flush_bytes(&fixture.table.inner.service.queries).await;
     fixture.reset_reads();
     let cache_before = fixture.db.cache_sample();
     let scan_before = fixture.table.read_sample();
@@ -293,17 +298,14 @@ async fn c5_checkpoint_warms_read_cache_for_first_query() {
         fixture.memory.ranges.lock().unwrap().requests.is_empty(),
         "first query after checkpoint should hit warmed cache with 0 origin range reads"
     );
-    assert_eq!(
-        cache_after.miss_bytes[0], cache_before.miss_bytes[0],
-        "memory tier should record 0 miss bytes on warmed checkpoint objects"
-    );
-    assert!(
-        cache_after.hit_bytes[0] > cache_before.hit_bytes[0],
-        "memory tier should serve warmed bytes"
-    );
-    assert_eq!(
-        cache_after.hit_bytes[0] - cache_before.hit_bytes[0],
-        scan_after.scan_bytes - scan_before.scan_bytes
-    );
+    assert_eq!(cache_after.miss_bytes[1], cache_before.miss_bytes[1]);
+    assert!(cache_after.hit_bytes[1] > cache_before.hit_bytes[1]);
+    let hits: u64 = cache_after
+        .hit_bytes
+        .iter()
+        .zip(cache_before.hit_bytes)
+        .map(|(a, b)| a - b)
+        .sum();
+    assert_eq!(hits, scan_after.scan_bytes - scan_before.scan_bytes);
     fixture.db.close().await.unwrap();
 }

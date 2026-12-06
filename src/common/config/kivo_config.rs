@@ -133,6 +133,9 @@ impl KivoConfig {
     /// Derive fine-grained memory and disk budgets from `resources.memory_limit`
     /// and `resources.local_disk_space` if they have not already been applied.
     pub fn resolve_resources(&mut self) -> Result<super::CapacityProfile, ConfigError> {
+        // Directly constructed configurations have no explicit-key provenance.
+        // Reject an invalid cache before managed defaults can replace it.
+        self.query.cache.validate()?;
         if self.resources.applied {
             return Ok(self.capacity_profile());
         }
@@ -331,7 +334,21 @@ impl KivoConfig {
 
         // 5. M_cache: in-memory read cache.
         if !has("query.cache.memory_bytes") {
-            self.query.cache.memory_bytes = b.m_cache;
+            self.query.cache.memory_bytes = [
+                self.write.maintenance_bytes,
+                self.write.retained_bytes,
+                self.write.index_retained_global_bytes,
+                self.exact.memory_bytes,
+                self.write.wait_bytes_limit,
+                self.query.memory_bytes,
+            ]
+            .into_iter()
+            .try_fold(b.memory_limit, |remaining, owner| {
+                remaining.checked_sub(owner)
+            })
+            .ok_or_else(|| {
+                ConfigError::Message("effective memory owners exceed resources.memory_limit".into())
+            })?;
         }
 
         // Verify that explicit overrides + derived partitions do not exceed memory_limit.
@@ -355,7 +372,7 @@ impl KivoConfig {
                 b.memory_limit
             )));
         }
-        Ok(())
+        self.query.cache.validate()
     }
 
     fn apply_disk_budgets(
@@ -878,7 +895,7 @@ memory_bytes = 402653184
     }
 
     #[test]
-    fn maintenance_memory_scales_smoothly_up_to_256_mib_cap() {
+    fn maintenance_memory_scales_until_the_partition_cap() {
         let mut derived = Vec::new();
         for mem in [512 << 20, 4 << 30, 12 << 30, 64 << 30] {
             let mut cfg = KivoConfig::default();
@@ -900,6 +917,9 @@ memory_bytes = 402653184
         assert!(derived[0] < derived[1]);
         assert!(derived[1] < derived[2]);
         assert!(derived[2] > 128 << 20, "12 GiB host should derive >128 MiB");
-        assert_eq!(derived[3], 256 << 20);
+        assert_eq!(
+            derived[3], derived[2],
+            "maintenance stops growing at its 1 GiB cap"
+        );
     }
 }

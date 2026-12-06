@@ -291,7 +291,7 @@ fn bloom_contained_is_false_or_unknown_and_requires_exact_types() {
             ObjectKind::Bloom,
         )
         .unwrap();
-        Arc::new(Bloom::decode(&bytes, &object).unwrap())
+        Arc::new(Bloom::decode(&bytes, &object).unwrap().into())
     };
     let snapshot = snapshot();
     let files = snapshot.rows().unwrap();

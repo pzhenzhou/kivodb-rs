@@ -50,7 +50,7 @@ fn cells(batches: &[RecordBatch], column: usize) -> Vec<ScalarValue> {
         .collect()
 }
 
-fn encoded_json(model: &[Option<Value>]) -> ArrayRef {
+pub(super) fn encoded_json(model: &[Option<Value>]) -> ArrayRef {
     let strings: Vec<_> = model
         .iter()
         .map(|v| v.as_ref().map(Value::to_string))
@@ -126,7 +126,7 @@ async fn put_result(
         .unwrap()
 }
 
-async fn checkpoint(table: &WriteTable) {
+pub(super) async fn checkpoint(table: &WriteTable) {
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     table.discard_local_checkpoint().await.unwrap();

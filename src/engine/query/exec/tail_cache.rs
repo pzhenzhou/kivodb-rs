@@ -6,18 +6,22 @@
 //! into a contiguous `RecordBatch` and caching extracted `VirtualDynamicColumn` arrays
 //! eliminates repeated per-query micro-batch concatenation and binary Variant decoding
 //! without retaining any `RawRecord` or `q_lease` references.
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array};
-use arrow_schema::{DataType, SchemaRef};
+use arrow_array::{Array, ArrayRef, UInt64Array};
+use arrow_schema::SchemaRef;
 use arrow_select::{concat, take};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
 
-use crate::common::identity::{LogIdentity, RunId};
+use crate::common::identity::LogIdentity;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::domain::record::RecordBody;
+use crate::query::cache::columns::PhysicalColumn;
+use crate::query::cache::resident::{Key, ResidentCache, Value};
+use crate::query::cache::tail_block::{RevisionSpan, TailField};
+pub(in crate::query) use crate::query::cache::tail_block::{SealedTailBlock, TailBlockKey};
 use crate::query::dynamic::extract::{self as dynamic_extract, VirtualDynamicColumn};
 use crate::query::snapshot::QuerySnapshot;
 use crate::query::source::filter::ScanFilter;
@@ -27,19 +31,10 @@ use crate::storage::runs::TailBounds;
 pub(in crate::query) const BLOCK_REVISIONS: u64 = 64;
 
 /// Maximum rows coalesced into a single sealed block to keep memory and take vectors bounded.
-const MAX_BLOCK_ROWS: usize = 16_384;
+const MAX_BLOCK_ROWS: usize = 8192;
 
 /// Minimum surviving rows (or 25% of block) to amortize full-block virtual Dynamic caching.
 const CACHE_FILL_MIN_ROWS: usize = 256;
-
-/// Identity of one sealed 64-revision Tail window in one memory domain.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(in crate::query) struct TailBlockKey {
-    pub identity: LogIdentity,
-    /// `RunId` of `start_rev`, distinguishing memory incarnations after WAL recovery.
-    pub anchor_run: RunId,
-    pub block_index: u64,
-}
 
 impl TailBlockKey {
     pub(in crate::query) fn revision_range(block_index: u64) -> Option<(u64, u64)> {
@@ -55,48 +50,13 @@ impl TailBlockKey {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct VirtualColumnKey {
-    source_index: usize,
-    path_text: String,
-    target_type: DataType,
-}
-
-impl VirtualColumnKey {
-    fn from_spec(spec: &VirtualDynamicColumn) -> Self {
-        Self {
-            source_index: spec.source_index,
-            path_text: spec.path_text.clone(),
-            target_type: spec.target_type.clone(),
-        }
-    }
-}
-
-/// Contiguous row range of one `RawRecord` inside a `SealedTailBlock`.
-#[derive(Clone, Copy, Debug)]
-pub(in crate::query) struct RevisionSpan {
-    pub revision: u64,
-    pub run: RunId,
-    pub start_row: u32,
-}
-
-/// Immutable coalesced batch of one sealed 64-revision window plus lazily extracted virtual columns.
-pub(in crate::query) struct SealedTailBlock {
-    key: TailBlockKey,
-    batch: RecordBatch,
-    bounds: TailBounds,
-    spans: Box<[RevisionSpan]>,
-    virtuals: Mutex<HashMap<VirtualColumnKey, ArrayRef>>,
-    base_bytes: usize,
-}
-
 impl SealedTailBlock {
     pub(in crate::query) fn num_rows(&self) -> usize {
-        self.batch.num_rows()
+        self.rows
     }
 
     pub(in crate::query) fn num_columns(&self) -> usize {
-        self.batch.num_columns()
+        self.columns
     }
 
     pub(in crate::query) fn may_match(&self, filter: &ScanFilter) -> bool {
@@ -109,70 +69,112 @@ impl SealedTailBlock {
             .ok()
             .map(|idx| self.spans[idx])
     }
+}
 
-    /// Gather one real column for either the full block (`rows == None`) or selected row offsets.
-    pub(in crate::query) fn select_column(
+pub(super) struct SealedRead<'a> {
+    pub block: &'a SealedTailBlock,
+    pub cache: &'a TailCache,
+    pub snapshot: &'a QuerySnapshot,
+    pub pool: &'a Arc<dyn MemoryPool>,
+}
+
+impl SealedRead<'_> {
+    fn slot(&self, index: usize, path: Vec<String>, target: arrow_schema::DataType) -> Key {
+        let source = self.snapshot.view().schema().fields()[index].id;
+        Key::TailPath(
+            self.block.key.clone(),
+            TailField {
+                source,
+                path,
+                target,
+            },
+        )
+    }
+
+    pub(super) fn select_column(
         &self,
-        col_idx: usize,
+        index: usize,
         rows: Option<&[u64]>,
     ) -> Result<ArrayRef, EngineError> {
-        let column = self
-            .batch
-            .columns()
-            .get(col_idx)
-            .ok_or_else(|| failure::corrupt("Tail column outside sealed block"))?;
-        select_rows(column, rows)
+        let tail = self.snapshot.view().tail();
+        let array = |span: &RevisionSpan| {
+            let raw = tail
+                .record(span.revision)
+                .filter(|raw| raw.run == span.run)
+                .ok_or_else(|| failure::corrupt("missing sealed Tail record"))?;
+            let RecordBody::Data {
+                payload: Some(batch),
+                ..
+            } = &raw.record.body
+            else {
+                return Err(failure::corrupt("missing sealed Tail payload"));
+            };
+            batch
+                .columns()
+                .get(index)
+                .map(|a| a.slice(span.source_start as usize, span.len as usize))
+                .ok_or_else(|| failure::corrupt("sealed Tail projection"))
+        };
+        let first = self
+            .block
+            .spans
+            .first()
+            .ok_or_else(|| failure::corrupt("empty sealed Tail"))?;
+        let target = array(first)?.data_type().clone();
+        let slot = self.slot(index, Vec::new(), target);
+        let full = self.cache.field(slot, self.pool, || {
+            let parts = self
+                .block
+                .spans
+                .iter()
+                .map(array)
+                .collect::<Result<Vec<_>, _>>()?;
+            let staging = MemoryConsumer::new("Tail concatenation").register(self.pool);
+            let bytes = parts
+                .iter()
+                .map(|a| a.get_array_memory_size())
+                .fold(256usize, usize::saturating_add);
+            staging
+                .try_grow(bytes)
+                .map_err(crate::query::error::from_datafusion)?;
+            let refs = parts.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
+            let combined = concat::concat(&refs).map_err(failure::corrupt)?;
+            let owner = Arc::new(std::panic::AssertUnwindSafe(staging));
+            let data = crate::storage::pin_data(combined.to_data(), &mut |_| Ok(owner.clone()))
+                .map_err(failure::corrupt)?;
+            Ok(arrow_array::make_array(data))
+        })?;
+        select_rows(&full, rows)
     }
 
-    /// Return a virtual Dynamic column for `rows` (`None` = full block), reusing cached
-    /// whole-block extractions when available and caching cold paths when amortized.
-    /// Returns `(array, newly_extracted_rows)` where `newly_extracted_rows > 0` means
-    /// binary Variant decoding ran during this call.
-    pub(in crate::query) fn virtual_column(
+    pub(super) fn virtual_column(
         &self,
-        cache: &TailCache,
         spec: &VirtualDynamicColumn,
         rows: Option<&[u64]>,
-        needed_rows: usize,
+        needed: usize,
     ) -> Result<(ArrayRef, u64), EngineError> {
-        let key = VirtualColumnKey::from_spec(spec);
-        {
-            let map = self.virtuals.lock().map_err(|_| poisoned())?;
-            if let Some(cached) = map.get(&key) {
-                return Ok((select_rows(cached, rows)?, 0));
-            }
+        let slot = self.slot(
+            spec.source_index,
+            spec.field_names.clone(),
+            spec.target_type.clone(),
+        );
+        if let Some(hit) = self.cache.hit(&slot, self.pool)? {
+            return Ok((select_rows(&hit, rows)?, 0));
         }
-        let total = self.batch.num_rows();
-        let amortize = total > 0
-            && (needed_rows >= CACHE_FILL_MIN_ROWS || needed_rows.saturating_mul(4) >= total);
-        if amortize {
-            let source = self
-                .batch
-                .columns()
-                .get(spec.source_index)
-                .ok_or_else(|| failure::corrupt("Tail virtual Dynamic source outside block"))?;
-            let extracted = dynamic_extract::extract_from_unshredded(source, spec)?;
-            let added_bytes = extracted.get_array_memory_size();
-            let full = cache.admit_virtual(self, key, extracted, added_bytes)?;
-            let decoded_rows = total as u64;
-            return Ok((select_rows(&full, rows)?, decoded_rows));
+        if needed < CACHE_FILL_MIN_ROWS && needed.saturating_mul(4) < self.block.rows {
+            let input = self.select_column(spec.source_index, rows)?;
+            return Ok((
+                dynamic_extract::extract_from_unshredded(&input, spec)?,
+                needed as u64,
+            ));
         }
-        let sliced = self.select_column(spec.source_index, rows)?;
-        let extracted = dynamic_extract::extract_from_unshredded(&sliced, spec)?;
-        Ok((extracted, needed_rows as u64))
-    }
-
-    fn total_bytes(&self) -> usize {
-        let virtual_bytes = self
-            .virtuals
-            .lock()
-            .map(|map| {
-                map.values()
-                    .map(|array| array.get_array_memory_size())
-                    .sum::<usize>()
-            })
-            .unwrap_or(0);
-        self.base_bytes.saturating_add(virtual_bytes)
+        let mut decoded = 0;
+        let full = self.cache.field(slot, self.pool, || {
+            let input = self.select_column(spec.source_index, None)?;
+            decoded = self.block.rows as u64;
+            dynamic_extract::extract_from_unshredded(&input, spec)
+        })?;
+        Ok((select_rows(&full, rows)?, decoded))
     }
 }
 
@@ -186,36 +188,31 @@ fn select_rows(array: &ArrayRef, rows: Option<&[u64]>) -> Result<ArrayRef, Engin
     }
 }
 
-struct CacheState {
-    entries: HashMap<TailBlockKey, Arc<SealedTailBlock>>,
-    order: VecDeque<TailBlockKey>,
-    last_evicted: HashMap<LogIdentity, u64>,
-    bytes: usize,
-}
+// Only a physically leased block can be shared across query pools.
+type TailFlight = Arc<OnceLock<Result<Option<Arc<PhysicalColumn>>, EngineError>>>;
 
-/// Byte-bounded database-wide cache of immutable sealed Tail micro-blocks.
 pub(in crate::query) struct TailCache {
-    capacity_bytes: usize,
-    state: Mutex<CacheState>,
-    entry_count: AtomicUsize,
+    resident: Arc<ResidentCache>,
+    flights: Mutex<HashMap<Key, TailFlight>>,
+    last_evicted: Mutex<HashMap<LogIdentity, u64>>,
 }
 
 impl TailCache {
-    pub(in crate::query) fn new(capacity_bytes: usize) -> Self {
+    #[cfg(test)]
+    pub(in crate::query) fn new(capacity: usize) -> Self {
+        Self::shared(ResidentCache::new(capacity))
+    }
+
+    pub(in crate::query) fn shared(resident: Arc<ResidentCache>) -> Self {
         Self {
-            capacity_bytes,
-            state: Mutex::new(CacheState {
-                entries: HashMap::new(),
-                order: VecDeque::new(),
-                last_evicted: HashMap::new(),
-                bytes: 0,
-            }),
-            entry_count: AtomicUsize::new(0),
+            resident,
+            flights: Mutex::default(),
+            last_evicted: Mutex::default(),
         }
     }
 
     pub(in crate::query) fn is_enabled(&self) -> bool {
-        self.capacity_bytes > 0
+        self.resident.capacity > 0
     }
 
     /// Return whether `revision` lies inside a sealed 64-revision window of `snapshot`.
@@ -243,39 +240,25 @@ impl TailCache {
         identity: &LogIdentity,
         checkpoint: u64,
     ) -> Result<(), EngineError> {
-        if !self.is_enabled() || checkpoint == 0 || self.entry_count.load(Ordering::Relaxed) == 0 {
+        if checkpoint == 0 {
             return Ok(());
         }
-        let mut dropped = Vec::new();
         {
-            let mut state = self.state.lock().map_err(|_| poisoned())?;
-            if state
-                .last_evicted
-                .get(identity)
-                .is_some_and(|&prev| checkpoint <= prev)
-            {
+            let mut seen = self.last_evicted.lock().map_err(|_| poisoned())?;
+            let prior = seen.entry(identity.clone()).or_default();
+            if *prior >= checkpoint {
                 return Ok(());
             }
-            state.last_evicted.insert(identity.clone(), checkpoint);
-            let mut remaining = VecDeque::with_capacity(state.order.len());
-            while let Some(key) = state.order.pop_front() {
-                let stale = &key.identity == identity
-                    && TailBlockKey::revision_range(key.block_index)
-                        .is_some_and(|(_, end)| end <= checkpoint);
-                if stale {
-                    if let Some(block) = state.entries.remove(&key) {
-                        state.bytes = state.bytes.saturating_sub(block.total_bytes());
-                        dropped.push(block);
-                    }
-                } else {
-                    remaining.push_back(key);
-                }
-            }
-            state.order = remaining;
-            self.entry_count
-                .store(state.entries.len(), Ordering::Relaxed);
+            *prior = checkpoint;
         }
-        drop(dropped);
+        self.resident.retire(|key| match key {
+            Key::Tail(k) | Key::TailPath(k, _) => {
+                k.identity == *identity
+                    && TailBlockKey::revision_range(k.block_index)
+                        .is_some_and(|(_, end)| end <= checkpoint)
+            }
+            _ => false,
+        });
         Ok(())
     }
 
@@ -285,6 +268,7 @@ impl TailCache {
         &self,
         snapshot: &QuerySnapshot,
         revision: u64,
+        ordinal: u64,
     ) -> Result<Option<Arc<SealedTailBlock>>, EngineError> {
         if !self.is_enabled() {
             return Ok(None);
@@ -302,99 +286,130 @@ impl TailCache {
         let Some(anchor) = view.tail().record(start_rev) else {
             return Ok(None);
         };
+        let mut position = ordinal;
+        for prev in start_rev..revision {
+            let Some(raw) = view.tail().record(prev) else {
+                return Ok(None);
+            };
+            if let RecordBody::Data {
+                payload: Some(payload),
+                ..
+            } = &raw.record.body
+            {
+                position = position
+                    .checked_add(payload.num_rows() as u64)
+                    .ok_or_else(|| failure::corrupt("sealed Tail row count"))?;
+            }
+        }
         let key = TailBlockKey {
             identity: view.identity().clone(),
             anchor_run: anchor.run,
             block_index,
+            row_block: position / MAX_BLOCK_ROWS as u64,
         };
-        {
-            let state = self.state.lock().map_err(|_| poisoned())?;
-            if let Some(existing) = state.entries.get(&key) {
-                return Ok(Some(existing.clone()));
-            }
+        if let Some(Value::Tail(existing)) = self.resident.get(&Key::Tail(key.clone())) {
+            return Ok(Some(existing));
         }
         let Some(built) = build_block(snapshot, key.clone(), start_rev, end_rev)? else {
             return Ok(None);
         };
-        self.admit_block(built).map(Some)
-    }
-
-    fn admit_block(
-        &self,
-        built: Arc<SealedTailBlock>,
-    ) -> Result<Arc<SealedTailBlock>, EngineError> {
-        let key = built.key.clone();
-        let block_bytes = built.base_bytes;
-        if block_bytes > self.capacity_bytes {
-            return Ok(built);
-        }
-        let mut evicted = Vec::new();
-        let chosen = {
-            let mut state = self.state.lock().map_err(|_| poisoned())?;
-            if let Some(existing) = state.entries.get(&key) {
-                existing.clone()
-            } else {
-                state.bytes = state.bytes.saturating_add(block_bytes);
-                state.entries.insert(key.clone(), built.clone());
-                state.order.push_back(key);
-                evict_over_capacity(&mut state, self.capacity_bytes, &mut evicted);
-                self.entry_count
-                    .store(state.entries.len(), Ordering::Relaxed);
-                built
-            }
+        let weight =
+            built.spans.len() * size_of::<RevisionSpan>() + size_of::<SealedTailBlock>() + 512;
+        let Some(permit) = self.resident.claim(weight) else {
+            return Ok(None);
         };
-        drop(evicted);
-        Ok(chosen)
+        let block = Arc::new(SealedTailBlock {
+            _credit: Some(Arc::new(permit)),
+            ..built
+        });
+        self.resident
+            .insert(Key::Tail(key), Value::Tail(block.clone()), weight, None);
+        Ok(Some(block))
     }
 
-    /// The state lock serializes publication and eviction. A virtual map is always
-    /// locked second. An evicted block can still serve its existing query.
-    fn admit_virtual(
-        &self,
-        block: &SealedTailBlock,
-        key: VirtualColumnKey,
-        column: ArrayRef,
-        bytes: usize,
-    ) -> Result<ArrayRef, EngineError> {
-        let mut evicted = Vec::new();
-        {
-            let mut state = self.state.lock().map_err(|_| poisoned())?;
-            if !state
-                .entries
-                .get(&block.key)
-                .is_some_and(|resident| std::ptr::eq(resident.as_ref(), block))
-                || block.total_bytes().saturating_add(bytes) > self.capacity_bytes
-            {
-                return Ok(column);
-            }
-            let mut virtuals = block.virtuals.lock().map_err(|_| poisoned())?;
-            if let Some(existing) = virtuals.get(&key) {
-                return Ok(existing.clone());
-            }
-            virtuals.insert(key, column.clone());
-            drop(virtuals);
-            state.bytes += bytes;
-            evict_over_capacity(&mut state, self.capacity_bytes, &mut evicted);
-            self.entry_count
-                .store(state.entries.len(), Ordering::Relaxed);
+    fn hit(&self, key: &Key, pool: &Arc<dyn MemoryPool>) -> Result<Option<ArrayRef>, EngineError> {
+        if let Some(Value::Column(column)) = self.resident.get(key) {
+            return column
+                .pin_part(0, pool)
+                .map(Some)
+                .ok_or(EngineError::ResourceExhausted {
+                    resource: "Tail column pin",
+                });
         }
-        Ok(column)
+        Ok(None)
     }
-}
 
-fn evict_over_capacity(
-    state: &mut CacheState,
-    capacity_bytes: usize,
-    evicted: &mut Vec<Arc<SealedTailBlock>>,
-) {
-    while state.bytes > capacity_bytes {
-        let oldest = state
-            .order
-            .pop_front()
-            .expect("resident bytes have an eviction key");
-        if let Some(block) = state.entries.remove(&oldest) {
-            state.bytes -= block.total_bytes();
-            evicted.push(block);
+    #[cfg(test)]
+    fn has_field_waiter(&self, key: &Key) -> bool {
+        // The map and the producer each hold one reference.
+        self.flights
+            .lock()
+            .unwrap()
+            .get(key)
+            .is_some_and(|flight| Arc::strong_count(flight) > 2)
+    }
+
+    fn field(
+        &self,
+        key: Key,
+        pool: &Arc<dyn MemoryPool>,
+        mut build: impl FnMut() -> Result<ArrayRef, EngineError>,
+    ) -> Result<ArrayRef, EngineError> {
+        if let Some(array) = self.hit(&key, pool)? {
+            return Ok(array);
+        }
+        // All fills run synchronously on the current CPU slot and never wait on
+        // I/O or quotas. Virtual fills only depend on declared slots.
+        let flight = {
+            let mut pending = self.flights.lock().map_err(|_| poisoned())?;
+            pending.entry(key.clone()).or_default().clone()
+        };
+
+        let mut direct = None;
+        let result = flight
+            .get_or_init(|| {
+                if let Some(Value::Column(block)) = self.resident.get(&key) {
+                    return Ok(Some(block));
+                }
+                let input = crate::query::cache::strings::private_strings(build()?)?;
+                let mut column = PhysicalColumn::default();
+                let staging = MemoryConsumer::new("sealed Tail field").register(pool);
+                match column.append(
+                    &input,
+                    self.resident.block_limit(),
+                    |n| self.resident.claim(n),
+                    &staging,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) | Err(EngineError::ResourceExhausted { .. }) => {
+                        direct = Some(input);
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
+                }
+                let weight = column.weight();
+                let column = Arc::new(column);
+                self.resident
+                    .insert(key.clone(), Value::Column(column.clone()), weight, None);
+                Ok(Some(column))
+            })
+            .clone();
+        let mut pending = self.flights.lock().map_err(|_| poisoned())?;
+        if pending
+            .get(&key)
+            .is_some_and(|current| Arc::ptr_eq(current, &flight))
+        {
+            pending.remove(&key);
+        }
+        drop(pending);
+        match result? {
+            Some(col) => col.pin_part(0, pool).ok_or(EngineError::ResourceExhausted {
+                resource: "Tail column pin",
+            }),
+            None => match direct {
+                Some(owned) => Ok(owned),
+                None => crate::query::cache::strings::private_strings(build()?),
+            },
         }
     }
 }
@@ -404,12 +419,15 @@ fn build_block(
     key: TailBlockKey,
     start_rev: u64,
     end_rev: u64,
-) -> Result<Option<Arc<SealedTailBlock>>, EngineError> {
+) -> Result<Option<SealedTailBlock>, EngineError> {
     let tail = snapshot.view().tail();
-    let mut batches: Vec<&RecordBatch> = Vec::with_capacity(BLOCK_REVISIONS as usize);
+
     let mut bounds_list: Vec<&TailBounds> = Vec::with_capacity(BLOCK_REVISIONS as usize);
     let mut spans = Vec::with_capacity(BLOCK_REVISIONS as usize);
     let mut total_rows = 0usize;
+    let block_start = key.row_block * MAX_BLOCK_ROWS as u64;
+    let block_end = block_start.saturating_add(MAX_BLOCK_ROWS as u64);
+    let mut offset = 0u64;
     let mut schema: Option<SchemaRef> = None;
 
     for revision in start_rev..=end_rev {
@@ -427,10 +445,15 @@ fn build_block(
         if rows == 0 {
             continue;
         }
-        let next_total = total_rows.saturating_add(rows);
-        if next_total > MAX_BLOCK_ROWS {
-            return Ok(None);
+        let source_start = block_start.saturating_sub(offset).min(rows as u64);
+        let source_end = block_end.saturating_sub(offset).min(rows as u64);
+        offset = offset
+            .checked_add(rows as u64)
+            .ok_or_else(|| failure::corrupt("sealed Tail row count"))?;
+        if source_end <= source_start {
+            continue;
         }
+        let len = (source_end - source_start) as usize;
         if let Some(expected_schema) = &schema {
             if payload.schema().as_ref() != expected_schema.as_ref() {
                 return Ok(None);
@@ -444,12 +467,17 @@ fn build_block(
         spans.push(RevisionSpan {
             revision,
             run: raw.run,
+            source_start,
+            len: len as u32,
             start_row: u32::try_from(total_rows)
                 .map_err(|_| failure::corrupt("Tail block rows"))?,
         });
-        batches.push(payload);
+
         bounds_list.push(bounds);
-        total_rows = next_total;
+        total_rows += len;
+        if offset >= block_end {
+            break;
+        }
     }
 
     let Some(schema) = schema else {
@@ -458,20 +486,14 @@ fn build_block(
     let Some(bounds) = TailBounds::merge(bounds_list.into_iter()) else {
         return Ok(None);
     };
-    let batch = concat::concat_batches(&schema, batches).map_err(failure::corrupt)?;
-    let base_bytes = batch
-        .get_array_memory_size()
-        .saturating_add(spans.len() * size_of::<RevisionSpan>())
-        .saturating_add(256);
-
-    Ok(Some(Arc::new(SealedTailBlock {
+    Ok(Some(SealedTailBlock {
         key,
-        batch,
+        rows: total_rows,
+        columns: schema.fields().len(),
         bounds,
         spans: spans.into_boxed_slice(),
-        virtuals: Mutex::new(HashMap::new()),
-        base_bytes,
-    })))
+        _credit: None,
+    }))
 }
 
 fn poisoned() -> EngineError {
@@ -485,37 +507,61 @@ fn poisoned() -> EngineError {
 #[test]
 fn oversized_virtual_result_stays_outside_resident_tail_budget() {
     use arrow_array::Int32Array;
-    use arrow_schema::Schema;
+
+    use crate::query::memory::QueryMemory;
+    let resident = ResidentCache::new(128);
+    let cache = TailCache::shared(resident.clone());
+    let pool = QueryMemory::new(&Default::default())
+        .unwrap()
+        .view("small".into(), 4096);
     let key = TailBlockKey {
         identity: LogIdentity {
             table_id: "t".into(),
             history_epoch: "h".into(),
         },
-        anchor_run: RunId::fresh(),
+        anchor_run: crate::common::identity::RunId::fresh(),
         block_index: 0,
+        row_block: 0,
     };
-    let cache = TailCache::new(128);
-    let block = Arc::new(SealedTailBlock {
-        key: key.clone(),
-        batch: RecordBatch::new_empty(Arc::new(Schema::empty())),
-        bounds: TailBounds {
-            columns: Vec::new(),
-        },
-        spans: Box::default(),
-        virtuals: Mutex::default(),
-        base_bytes: 96,
-    });
-    cache.admit_block(block.clone()).unwrap();
     let column: ArrayRef = Arc::new(Int32Array::from_iter_values(0..128));
-    let key = VirtualColumnKey {
-        source_index: 0,
-        path_text: "$.x".into(),
-        target_type: DataType::Int32,
-    };
+    let key = Key::TailPath(
+        key,
+        TailField {
+            source: 1,
+            path: vec!["x".into()],
+            target: arrow_schema::DataType::Int32,
+        },
+    );
     let result = cache
-        .admit_virtual(&block, key, column.clone(), column.get_array_memory_size())
+        .field(key.clone(), &pool, || Ok(column.clone()))
         .unwrap();
     assert!(Arc::ptr_eq(&result, &column));
-    assert!(block.virtuals.lock().unwrap().is_empty());
-    assert_eq!(block.total_bytes(), 96);
+    // A refused fill belongs to its query. A waiter must own its own scratch.
+    let other = QueryMemory::new(&Default::default())
+        .unwrap()
+        .view("other".into(), 4096);
+    let second: ArrayRef = Arc::new(Int32Array::from_iter_values(0..128));
+    let (started, wait) = std::sync::mpsc::sync_channel(0);
+    std::thread::scope(|threads| {
+        let leader = threads.spawn(|| {
+            cache
+                .field(key.clone(), &pool, || {
+                    started.send(()).unwrap();
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while !cache.has_field_waiter(&key) {
+                        assert!(std::time::Instant::now() < deadline);
+                        std::thread::yield_now();
+                    }
+                    Ok(column.clone())
+                })
+                .unwrap()
+        });
+        wait.recv().unwrap();
+        let waiter = cache
+            .field(key.clone(), &other, || Ok(second.clone()))
+            .unwrap();
+        assert!(Arc::ptr_eq(&leader.join().unwrap(), &column));
+        assert!(Arc::ptr_eq(&waiter, &second));
+    });
+    assert_eq!(resident.usage(), 0);
 }

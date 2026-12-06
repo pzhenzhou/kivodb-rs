@@ -1,173 +1,25 @@
 //! Database-wide immutable physical columns. The state lock elects all missing
 //! columns of a projection at once. Leaders publish before joining other flights.
-use std::collections::{HashMap, VecDeque};
-use std::hash::{BuildHasher, Hash, Hasher, RandomState};
+use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, Mutex};
 
-use arrow_array::{Array, ArrayRef, make_array};
+#[cfg(test)]
+use arrow_array::ArrayRef;
+#[cfg(test)]
 use arrow_schema::DataType;
-use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, watch};
 
+pub(in crate::query) use super::block::{ColumnKey, PhysicalColumn};
+use super::resident::{Key, ResidentCache, Value};
 use crate::domain::error::EngineError;
-use crate::domain::failure;
-use crate::query::memory::pins::BufferPins;
 use crate::query::registry::Registration;
-use crate::storage;
-use crate::storage::analytics::ObjectRef;
-
-#[derive(Clone, Eq, PartialEq)]
-pub(in crate::query) struct ColumnKey {
-    pub object: Arc<ObjectRef>,
-    pub field: String,
-    pub path: Vec<String>,
-    pub physical: DataType,
-    pub target: DataType,
-}
-
-impl ColumnKey {
-    fn resident_bytes(&self) -> usize {
-        // Both the FIFO and hash table retain a key. Include their buckets,
-        // owned strings, object identity and conversion descriptors.
-        let names = self.field.capacity()
-            + self.path.capacity() * size_of::<String>()
-            + self.path.iter().map(String::capacity).sum::<usize>();
-        2 * (size_of::<ColumnKey>() + names + 64)
-            + self.object.key().len()
-            + self.object.version().len()
-            + self.physical.size()
-            + self.target.size()
-            + size_of::<PhysicalColumn>()
-    }
-}
-impl Hash for ColumnKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.object.digest().hash(state);
-        self.field.hash(state);
-        self.path.hash(state);
-        self.physical.hash(state);
-        self.target.hash(state);
-    }
-}
-
-struct Part {
-    start: usize,
-    array: ArrayRef,
-    pins: Vec<BufferPins>,
-}
-
-#[derive(Default)]
-pub(in crate::query) struct PhysicalColumn {
-    _residency: Option<OwnedSemaphorePermit>,
-    parts: Vec<Part>,
-    rows: usize,
-    bytes: usize,
-}
-
-impl PhysicalColumn {
-    pub(in crate::query) fn for_key(key: &ColumnKey) -> Self {
-        Self {
-            bytes: key.resident_bytes(),
-            ..Self::default()
-        }
-    }
-
-    /// Own each backing separately. Vortex can return a small view of an
-    /// external allocation whose capacity Arrow cannot report.
-    pub(in crate::query) fn append(
-        &mut self,
-        array: &ArrayRef,
-        cache: &ColumnCache,
-        staging: &MemoryReservation,
-    ) -> Result<bool, EngineError> {
-        let mut pins = Vec::new();
-        let data = array.to_data();
-        // Scalar columns have only values, optional offsets and a validity bitmap.
-        // Arrow copies in 64-byte allocation units. Reject before allocating.
-        let buffers = data
-            .buffers()
-            .iter()
-            .chain(data.nulls().map(|nulls| nulls.inner().inner()));
-        let copy_bytes = buffers.fold(0usize, |sum, buf| {
-            sum.saturating_add(buf.len().next_multiple_of(64) + size_of::<BufferPins>())
-        });
-        let metadata = 2 * size_of::<Part>()
-            + array
-                .get_array_memory_size()
-                .saturating_sub(array.get_buffer_memory_size());
-        let charge = copy_bytes.saturating_add(metadata);
-        if self.bytes.saturating_add(charge) > cache.entry_limit {
-            return Ok(false);
-        }
-        staging
-            .try_grow(charge)
-            .map_err(crate::query::error::from_datafusion)?;
-        let Some(mut resident) = cache.claim(charge)? else {
-            return Err(EngineError::ResourceExhausted {
-                resource: "decoded residency",
-            });
-        };
-        let mut retained = metadata;
-        let data = storage::copy_data(data, |capacity| {
-            retained += capacity + size_of::<BufferPins>();
-            pins.push(BufferPins::default());
-        })
-        .map_err(failure::corrupt)?;
-        if retained > charge {
-            return Err(failure::corrupt("Arrow copy exceeded reserved capacity"));
-        }
-        drop(resident.split(charge - retained));
-        if let Some(permit) = &mut self._residency {
-            permit.merge(resident);
-        } else {
-            self._residency = Some(resident);
-        }
-        staging.shrink(charge - retained);
-        self.bytes += retained;
-        self.parts.push(Part {
-            start: self.rows,
-            array: make_array(data),
-            pins,
-        });
-        self.rows += array.len();
-        Ok(true)
-    }
-
-    pub(in crate::query) fn rows(&self) -> usize {
-        self.rows
-    }
-
-    pub(in crate::query) fn pin_part(
-        &self,
-        index: usize,
-        pool: &Arc<dyn MemoryPool>,
-    ) -> Option<ArrayRef> {
-        let part = &self.parts[index];
-        let mut pins = part.pins.iter();
-        storage::pin_data(part.array.to_data(), &mut |buffer| {
-            pins.next()
-                .expect("one pin per backing")
-                .acquire(buffer, pool)
-        })
-        .ok()
-        .map(make_array)
-    }
-
-    pub(in crate::query) fn locate(&self, pos: usize) -> (usize, usize, usize) {
-        let index = self.parts.partition_point(|part| part.start <= pos) - 1;
-        let part = &self.parts[index];
-        (index, pos - part.start, part.start + part.array.len())
-    }
-}
 
 type Flight = watch::Sender<Option<Arc<PhysicalColumn>>>;
 
 #[derive(Default)]
 struct State {
-    resident: HashMap<ColumnKey, Arc<PhysicalColumn>>,
-    order: VecDeque<ColumnKey>,
     pending: HashMap<ColumnKey, Flight>,
-    bytes: usize,
     hints: Box<[u64]>,
 }
 
@@ -186,7 +38,8 @@ impl State {
 }
 
 pub(in crate::query) struct ColumnCache {
-    budget: Arc<Semaphore>,
+    resident: Arc<ResidentCache>,
+    _hint_space: Option<OwnedSemaphorePermit>,
     pub entry_limit: usize,
     hash: RandomState,
     state: Mutex<State>,
@@ -207,11 +60,21 @@ pub(in crate::query) struct ColumnFill {
 }
 
 impl ColumnCache {
+    #[cfg(test)]
     pub(in crate::query) fn new(capacity: usize) -> Arc<Self> {
-        let hints = vec![0; (capacity / 1024).min(8192)].into_boxed_slice();
+        Self::shared(ResidentCache::new(capacity))
+    }
+
+    pub(super) fn shared(resident: Arc<ResidentCache>) -> Arc<Self> {
+        let capacity = resident.capacity;
+        let entry_limit = resident.block_limit();
+        let count = (capacity / 1024).min(8192);
+        let hint_space = resident.claim(count * size_of::<u64>());
+        let hints = vec![0; count].into_boxed_slice();
         Arc::new(Self {
-            budget: Arc::new(Semaphore::new(capacity - size_of_val(hints.as_ref()))),
-            entry_limit: (capacity / 8).min(16 << 20),
+            resident,
+            _hint_space: hint_space,
+            entry_limit,
             hash: RandomState::new(),
             state: Mutex::new(State {
                 hints,
@@ -220,11 +83,25 @@ impl ColumnCache {
         })
     }
 
+    pub(in crate::query) fn append(
+        &self,
+        column: &mut PhysicalColumn,
+        array: &arrow_array::ArrayRef,
+        staging: &datafusion::execution::memory_pool::MemoryReservation,
+    ) -> Result<bool, EngineError> {
+        column.append(array, self.entry_limit, |n| self.resident.claim(n), staging)
+    }
+
     pub(in crate::query) fn elect(
         self: &Arc<Self>,
         keys: &[ColumnKey],
     ) -> Result<Option<Vec<ColumnRead>>, EngineError> {
-        if self.entry_limit == 0 {
+        if self.entry_limit == 0
+            || self
+                ._hint_space
+                .as_ref()
+                .is_none_or(|p| p.num_permits() == 0)
+        {
             return Ok(None);
         }
         let hashes: Vec<_> = keys
@@ -232,10 +109,11 @@ impl ColumnCache {
             .map(|key| (self.hash.hash_one(key) & !BYPASS).max(1))
             .collect();
         let mut state = self.state.lock().map_err(|_| unavailable())?;
+        let cached: Vec<_> = keys.iter().map(|key| self.lookup(key)).collect();
         let mut first = false;
         let mut missing = 0;
-        for (key, hash) in keys.iter().zip(hashes) {
-            if !state.resident.contains_key(key) && !state.pending.contains_key(key) {
+        for ((key, hit), hash) in keys.iter().zip(&cached).zip(hashes) {
+            if hit.is_none() && !state.pending.contains_key(key) {
                 let hint = state.hint(hash);
                 if *hint == (hash | BYPASS) {
                     return Ok(None);
@@ -250,9 +128,9 @@ impl ColumnCache {
         }
         let mut result = Vec::with_capacity(keys.len());
         // Clone hits before eviction. No reader waits until it publishes all of its own keys.
-        for key in keys {
-            if let Some(column) = state.resident.get(key) {
-                result.push(ColumnRead::Ready(column.clone()));
+        for (key, hit) in keys.iter().zip(cached) {
+            if let Some(column) = hit {
+                result.push(ColumnRead::Ready(column));
             } else if let Some(flight) = state.pending.get(key) {
                 result.push(ColumnRead::Wait(flight.subscribe()));
             } else {
@@ -291,31 +169,14 @@ impl ColumnCache {
     /// Evict only the space needed by this chunk. Active readers can still
     /// own evicted columns. An unfunded fill immediately takes the ordinary path.
     fn claim(&self, bytes: usize) -> Result<Option<OwnedSemaphorePermit>, EngineError> {
-        let claim = || {
-            self.budget
-                .clone()
-                .try_acquire_many_owned(bytes as u32)
-                .ok()
-        };
-        if let Some(permit) = claim() {
-            return Ok(Some(permit));
+        Ok(self.resident.claim(bytes))
+    }
+
+    pub(in crate::query) fn lookup(&self, key: &ColumnKey) -> Option<Arc<PhysicalColumn>> {
+        match self.resident.get(&Key::Column(Arc::new(key.clone())))? {
+            Value::Column(column) => Some(column),
+            _ => None,
         }
-        let mut evicted = Vec::new();
-        {
-            let mut state = self.state.lock().map_err(|_| unavailable())?;
-            let mut needed = bytes.saturating_sub(self.budget.available_permits());
-            while needed != 0 {
-                let Some(key) = state.order.pop_front() else {
-                    break;
-                };
-                let column = state.resident.remove(&key).expect("resident eviction key");
-                state.bytes -= column.bytes;
-                needed = needed.saturating_sub(column.bytes);
-                evicted.push(column);
-            }
-        }
-        drop(evicted);
-        Ok(claim())
     }
 }
 
@@ -324,19 +185,18 @@ impl ColumnFill {
         mut self,
         mut column: PhysicalColumn,
     ) -> Result<Arc<PhysicalColumn>, EngineError> {
-        let header = self.reservation.take().expect("elected fill owns its key");
-        if let Some(permit) = &mut column._residency {
-            permit.merge(header);
-        } else {
-            column._residency = Some(header);
-        }
+        let header = self.reservation.take().ok_or_else(unavailable)?;
+        column.hold_key(header);
         let column = Arc::new(column);
         let flight = {
             let mut state = self.cache.state.lock().map_err(|_| unavailable())?;
             self.published = true;
-            state.bytes += column.bytes;
-            state.order.push_back(self.key.clone());
-            state.resident.insert(self.key.clone(), column.clone());
+            self.cache.resident.insert(
+                Key::Column(Arc::new(self.key.clone())),
+                Value::Column(column.clone()),
+                column.weight(),
+                None,
+            );
             state.pending.remove(&self.key)
         };
         if let Some(flight) = flight {
@@ -382,22 +242,15 @@ mod tests {
     use tokio::sync::Barrier;
 
     use super::*;
-    use crate::storage::analytics::ObjectKind;
     fn key(field: &str) -> ColumnKey {
         ColumnKey {
-            object: Arc::new(
-                ObjectRef::new(
-                    "rust-analytics-1/checkpoint/cache/columns".into(),
-                    "version".into(),
-                    1,
-                    [2; 32],
-                    ObjectKind::Data,
-                )
-                .unwrap(),
-            ),
-            field: field.into(),
+            digest: [2; 32],
+            length: 1,
+            schema: [1; 32],
+            block: 0,
+            field: u64::from(field.as_bytes()[0]),
+            nested: Vec::new(),
             path: Vec::new(),
-            physical: DataType::Int32,
             target: DataType::Int32,
         }
     }
@@ -407,7 +260,7 @@ mod tests {
         let registration = crate::query::tests::registration();
         let charge = datafusion::execution::memory_pool::MemoryConsumer::new("test fill")
             .register(registration.memory());
-        assert!(column.append(&values, cache, &charge).unwrap());
+        assert!(cache.append(&mut column, &values, &charge).unwrap());
         column
     }
 
@@ -491,24 +344,18 @@ fn over_limit_column_never_allocates_or_repeats_its_fill() {
         .register(registration.memory());
     let usable = (8 << 20) - 8192 * size_of::<u64>();
     let key = ColumnKey {
-        object: Arc::new(
-            ObjectRef::new(
-                "rust-analytics-1/checkpoint/cache/oversized".into(),
-                "v1".into(),
-                1,
-                [0; 32],
-                crate::storage::analytics::ObjectKind::Data,
-            )
-            .unwrap(),
-        ),
-        field: "a".into(),
+        digest: [0; 32],
+        length: 1,
+        schema: [1; 32],
+        block: 0,
+        field: 1,
+        nested: Vec::new(),
         path: Vec::new(),
-        physical: DataType::Utf8,
         target: DataType::Utf8,
     };
     let mut column = PhysicalColumn::for_key(&key);
     let array: ArrayRef = Arc::new(StringArray::from(vec!["x".repeat(cache.entry_limit)]));
-    assert!(!column.append(&array, &cache, &charge).unwrap());
+    assert!(!cache.append(&mut column, &array, &charge).unwrap());
     assert_eq!(charge.size(), 0);
     assert!(cache.claim(usable).unwrap().is_some());
     cache.exclude(&key).unwrap();

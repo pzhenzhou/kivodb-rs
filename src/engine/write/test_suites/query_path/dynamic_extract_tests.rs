@@ -656,3 +656,69 @@ async fn narrow_paths_with_residual_stay_partial() {
 
     db.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resident_variant_paths_and_point_reads_skip_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::write::publication_tests::configured(&dir);
+    config.query.cache.disk_bytes = 0;
+    config.compaction.enabled = false;
+    config.checkpoint.interval = std::time::Duration::ZERO;
+    let db = Database::initialize(Arc::new(Memory::default()), config, "resident_paths".into())
+        .await
+        .unwrap();
+    let table = maintenance_tests::create(&db, "telemetry").await;
+    let ids: Vec<i64> = (0..2048).collect();
+    let values = ids
+        .iter()
+        .map(|id| {
+            let mut value = json!({"tag":format!("tag{}",id%5),"mixed":17});
+            if id % 7 == 0 {
+                value["mixed"] = json!("no integer");
+            }
+            if id % 257 == 0 {
+                value["rare"] = json!("rare");
+            }
+            Some(value)
+        })
+        .collect::<Vec<_>>();
+    let revision = put(&table, ids, encoded_json(&values)).await;
+    table.await_queryable(revision).await.unwrap();
+    checkpoint(&table).await;
+    let trace = crate::query::path_probe::Trace::new(table.identity());
+    let point = "SELECT id,value FROM telemetry WHERE id IN (3,19) ORDER BY id";
+    for _ in 0..2 {
+        let before = table.read_sample();
+        assert_eq!(rows_matrix(&run(&table, point).await.unwrap()).len(), 2);
+        assert!(table.read_sample().scan_segment_requests > before.scan_segment_requests);
+    }
+    let sqls = [
+        "SELECT id FROM telemetry WHERE try_variant_get(value,'$.tag','VARCHAR') LIKE 'tag%' AND try_variant_get(value,'$.tag','VARCHAR') IN ('tag1','tag2') ORDER BY id",
+        "SELECT id,value FROM telemetry ORDER BY id",
+        "SELECT try_variant_get(value,'$.tag','VARCHAR') FROM telemetry ORDER BY id",
+        "SELECT try_variant_get(value,'$.mixed','INT') FROM telemetry ORDER BY id",
+        "SELECT try_variant_get(value,'$.rare','VARCHAR') FROM telemetry ORDER BY id",
+        "SELECT id FROM telemetry WHERE try_variant_get(value,'$.tag','VARCHAR') LIKE 'tag%' AND try_variant_get(value,'$.tag','VARCHAR') IN ('tag1','tag2') ORDER BY id",
+        point,
+    ];
+    for sql in sqls {
+        trace.reference(true);
+        let expected = rows_matrix(&run(&table, sql).await.unwrap());
+        trace.reference(false);
+        for _ in 0..2 {
+            run(&table, sql).await.unwrap();
+        }
+        trace.unshred_calls();
+        let before = table.read_sample();
+        let actual = rows_matrix(&run(&table, sql).await.unwrap());
+        let after = table.read_sample();
+        assert_eq!(actual, expected, "{sql}");
+        assert_eq!(
+            before.scan_segment_requests, after.scan_segment_requests,
+            "{sql}"
+        );
+        assert_eq!(before.scan_opens, after.scan_opens, "{sql}");
+        assert_eq!(trace.unshred_calls(), 0, "{sql}");
+    }
+    db.close().await.unwrap();
+}

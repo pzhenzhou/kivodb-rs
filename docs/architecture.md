@@ -47,7 +47,19 @@ Operators configure two primary capacity knobs: `resources.memory_limit` and `re
 - **Write buffer (`M_write`)**: Retained raw batches, indexed tail snapshots and in-memory primary-key directory layers.
 - **Wait queue (`W_wait`)**: Bounded memory for pending write batches waiting under backpressure.
 - **Query execution (`M_query`)**: Memory reserved for SQL planning, scanning, hashing and sorting.
-- **Read cache (`M_cache`)**: In-memory cache for immutable segments, footers and filters.
+- **Read cache (`M_cache`)**: One byte-bounded RAM cache for immutable compute-oriented Arrow columns, footers, decoded selections and filters. Compressed Vortex segments remain on the local disk tier and object storage. Bounded disk staging and index memory also count inside this partition.
+
+The managed default assigns the remaining memory to the read cache after bounding the other owners. Let L be `resources.memory_limit`. Let M0 be `max(L / 10, 128 MiB)`. The original write, waiting-write and query shares W0, J0 and Q0 divide L minus M0 in proportions 30/90, 5/90 and 35/90, with floors of 64, 16 and 64 MiB. The engine computes integer bytes and applies these caps:
+
+| Owner | Default capacity |
+| --- | --- |
+| Maintenance | `min(M0, 1 GiB)` |
+| Write | `min(W0, 1280 MiB, 64 MiB + L / 9)` |
+| Waiting writes | `min(J0, 128 MiB, 16 MiB + L / 128)` |
+| Query | `min(Q0, max(192 MiB, L / 4), 3 GiB)` |
+| Cache | L minus the effective capacities of the other owners |
+
+The default per-query maximum is half the effective query capacity, with a 16 MiB floor. A 12 GiB managed limit gives queries 3,072 MiB and the cache 6,800 MiB. A 64 GiB limit gives the cache 60,032 MiB. Explicit leaf overrides take precedence. The cache receives the remainder only when its capacity is not explicit. Startup rejects `query.cache.memory_bytes` below 32 MiB, including zero, in standalone and managed configurations with or without local disk caching. Validation never rounds an invalid explicit cache capacity up.
 
 Detailed subsystem settings remain optional overrides. Validation rejects overrides whose combined demand exceeds the configured memory or local disk limit. `Database::capacity_profile()` reports the derived partition sizes and effective concurrency bounds.
 

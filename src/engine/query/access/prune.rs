@@ -177,10 +177,13 @@ pub(in crate::query) struct BloomReader {
 /// Reservations follow decoded filters until the second pruning pass finishes.
 #[must_use]
 pub(super) struct LoadedBlooms {
-    by_column: HashMap<String, Vec<Option<Arc<Bloom>>>>,
+    by_column: HashMap<String, Vec<Option<Arc<crate::query::Metadata<Bloom>>>>>,
     definition: Arc<TableDef>,
     _metadata: MemoryReservation,
-    charges: Vec<MemoryReservation>,
+    charges: Vec<(
+        MemoryReservation,
+        Option<crate::query::memory::pins::LogicalPin>,
+    )>,
 }
 
 struct BloomRequest {
@@ -195,8 +198,9 @@ struct CompletedBloom {
 }
 
 struct ReadBloom {
-    bloom: Arc<Bloom>,
+    bloom: Arc<crate::query::Metadata<Bloom>>,
     charge: MemoryReservation,
+    pin: Option<crate::query::memory::pins::LogicalPin>,
 }
 
 impl BloomReader {
@@ -249,7 +253,7 @@ impl BloomReader {
                 })?;
         let bytes = count
             .checked_mul(
-                size_of::<Option<Arc<Bloom>>>()
+                size_of::<Option<Arc<crate::query::Metadata<Bloom>>>>()
                     + size_of::<Bloom>()
                     + size_of::<BloomRequest>()
                     + size_of::<MemoryReservation>(),
@@ -332,7 +336,7 @@ impl BloomReader {
                         .by_column
                         .get_mut(&wanted[request.column].0)
                         .expect("requested Bloom column")[request.file] = Some(value.bloom);
-                    loaded.charges.push(value.charge);
+                    loaded.charges.push((value.charge, value.pin));
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -354,11 +358,11 @@ impl BloomReader {
         }
         let pool: Arc<dyn MemoryPool> = self.reads.registration.memory().clone();
         let charge = MemoryConsumer::new("Bloom object").register(&pool);
-        let bloom = self.cache.bloom(object, &self.reads, &charge).await?;
+        let (bloom, pin) = self.cache.bloom(object, &self.reads, &charge).await?;
         if self.reads.registration.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
-        Ok(ReadBloom { bloom, charge })
+        Ok(ReadBloom { bloom, charge, pin })
     }
 }
 
@@ -385,6 +389,10 @@ pub(super) fn rewrite(
     let mut dynamic = HashMap::new();
     if let Some(plan) = dynamic_plan {
         for column in plan.columns() {
+            if let Some(path) = column.declared_field_path(table) {
+                paths.insert(column.name.clone(), (path, column.target_type.clone()));
+                continue;
+            }
             if let Some(path) =
                 crate::query::dynamic::extract::stats_path_for_column(plan, &column.name, table)
             {

@@ -160,6 +160,14 @@ fn t7_covered_deletion_and_overlay_union_matches_model() {
                 sets[0].insert(ordinal);
                 sets[2].insert(ordinal);
             }
+            if rows > 65_536 {
+                match seed {
+                    0 => sets[0].extend(0..65_536),
+                    1 => sets[0].extend(100..8_211),
+                    2 => sets[0].extend((0..65_536).step_by(2)),
+                    _ => (),
+                }
+            }
             let selection = RowSelection::new(
                 domain,
                 Membership::Positions(Arc::new(sets[0].iter().copied().collect())),
@@ -212,6 +220,7 @@ fn t7_covered_deletion_and_overlay_union_matches_model() {
                     .filter(|row| selection.row_count_in_range(&(*row..row + 1)) == 1)
                     .collect(),
             };
+            super::block::check_block_masks(rows, &pages, overlay, &covered, &expected, &charge);
             assert_eq!(actual, expected, "covered union: rows={rows}, seed={seed}");
             assert_eq!(
                 charge.size(),

@@ -28,6 +28,7 @@ use crate::query::source::{FileScan, Pushdown};
 #[derive(Debug)]
 pub(in crate::query) struct KivoTable {
     schema: SchemaRef,
+    views: OnceLock<()>,
     context: OnceLock<Arc<ScanContext>>,
     paths: OnceLock<Arc<path_projection::Paths>>,
     dynamic_plan: OnceLock<Arc<DynamicPlan>>,
@@ -38,6 +39,7 @@ impl KivoTable {
         Self {
             schema,
             paths: OnceLock::new(),
+            views: OnceLock::new(),
             context: OnceLock::new(),
             dynamic_plan: OnceLock::new(),
         }
@@ -56,10 +58,19 @@ impl KivoTable {
         Ok(plan)
     }
 
+    pub(super) fn use_views(&self) {
+        let _ = self.views.set(());
+    }
+
     fn effective_schema(&self) -> SchemaRef {
-        match self.dynamic_plan.get() {
+        let schema = match self.dynamic_plan.get() {
             Some(plan) => plan.augmented_schema(&self.schema),
             None => self.schema.clone(),
+        };
+        if self.views.get().is_some() {
+            super::views::schema(&schema)
+        } else {
+            schema
         }
     }
 
@@ -95,6 +106,7 @@ impl KivoTable {
         Self {
             schema: context.schema.clone(),
             paths: OnceLock::new(),
+            views: OnceLock::new(),
             context: OnceLock::from(context),
             dynamic_plan: OnceLock::new(),
         }

@@ -284,7 +284,7 @@ async fn repeated_eligible_scan_reuses_physical_columns_after_an_indexed_delete(
     fixture.append(1024, true).await;
     let request = "SELECT id, v FROM scan_model WHERE v = 1";
     let capacity = fixture.config.query.cache.memory_bytes;
-    fixture.config.query.cache.memory_bytes = 1 << 20;
+    fixture.config.query.cache.memory_bytes = 512;
     let ordinary = fixture.context(1).await;
     for _ in 0..3 {
         let before = fixture.reads(&ordinary).1;
@@ -348,7 +348,7 @@ async fn repeated_eligible_scan_reuses_physical_columns_after_an_indexed_delete(
 }
 
 #[tokio::test]
-async fn selective_like_and_in_list_keep_pushed_reads_with_a_warm_projection() {
+async fn selective_like_and_in_list_use_resident_projection() {
     let mut fixture = Fixture::new(8192).await;
     fixture.append(1024, true).await;
     let context = fixture.context(1).await;
@@ -362,7 +362,7 @@ async fn selective_like_and_in_list_keep_pushed_reads_with_a_warm_projection() {
         let before = fixture.reads(&context).1;
         let rows = ids(&sql(context.clone(), request).await);
         assert_eq!(rows.len(), 512);
-        assert!(fixture.reads(&context).1 > before, "{request}");
+        assert_eq!(fixture.reads(&context).1, before, "{request}");
     }
     fixture.db.close().await.unwrap();
 }

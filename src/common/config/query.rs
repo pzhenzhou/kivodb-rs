@@ -90,28 +90,19 @@ impl Default for CacheConfig {
     }
 }
 
-/// Non-overlapping resident capacities in bytes.
-pub(crate) struct CacheBudgets {
-    pub raw: usize,
-    pub decoded: usize,
-    pub tail: usize,
-}
-
 impl CacheConfig {
-    pub(crate) fn budgets(&self) -> CacheBudgets {
-        let total = self.memory_bytes as usize;
-        let eighth = (total >> 23) << 20;
-        let decoded = if eighth < 8 << 20 {
-            0
-        } else {
-            eighth.min(256 << 20)
-        };
-        let tail = eighth.min(128 << 20);
-        CacheBudgets {
-            raw: total - decoded - tail,
-            decoded,
-            tail,
+    /// Foyer pads each on-disk entry to 4 KiB. Bound the device using a
+    /// per-page allowance for its resident index and transient recovery maps.
+    pub(crate) fn disk_limits(&self) -> (usize, usize, usize) {
+        const PAGE: usize = 4096;
+        const INDEX_PER_PAGE: usize = 256;
+        let memory = self.memory_bytes as usize;
+        let buffers = (memory / 8).min(32 << 20);
+        if self.disk_bytes < PAGE as u64 || buffers < 128 << 10 {
+            return (0, 0, 0);
         }
+        let pages = (self.disk_bytes as usize / PAGE).min(memory / 8 / INDEX_PER_PAGE);
+        (pages * PAGE, pages * INDEX_PER_PAGE, buffers)
     }
 
     /// Effective blocking pool bound for a read runtime with `read_threads` workers.
@@ -119,7 +110,15 @@ impl CacheConfig {
         self.disk_io_threads.unwrap_or(read_threads)
     }
 
-    fn validate(&self) -> Result<(), ConfigError> {
+    pub(super) fn validate(&self) -> Result<(), ConfigError> {
+        if self.memory_bytes < super::resources::FLOOR_CACHE_BYTES {
+            return Err(ConfigError::Message(format!(
+                "query.cache.memory_bytes ({}) must be at least {} bytes",
+                self.memory_bytes,
+                super::resources::FLOOR_CACHE_BYTES
+            )));
+        }
+
         if self.memory_bytes == 0
             || usize::try_from(self.memory_bytes).is_err()
             || usize::try_from(self.disk_bytes).is_err()
@@ -310,25 +309,16 @@ mod tests {
 
 #[cfg(test)]
 #[test]
-fn cache_budgets_protect_raw_residency() {
-    let mib = 1 << 20;
-    for (total, decoded, tail) in [
-        (0, 0, 0),
-        (4096, 0, 0),
-        (mib, 0, 0),
-        (64 * mib, 8 * mib, 8 * mib),
-        (2_576_980_379, 256 * mib, 128 * mib),
-    ] {
-        let budgets = CacheConfig {
+fn disk_staging_uses_no_capacity_without_disk() {
+    for total in [4096, 1 << 20, 64 << 20, 2_576_980_379] {
+        let mut config = CacheConfig {
             memory_bytes: total,
             ..CacheConfig::default()
-        }
-        .budgets();
-        assert_eq!(
-            (budgets.decoded, budgets.tail),
-            (decoded as usize, tail as usize)
-        );
-        assert_eq!(budgets.raw + budgets.tail + budgets.decoded, total as usize);
-        assert!(budgets.raw * 4 >= total as usize * 3);
+        };
+        let (disk, index, buffers) = config.disk_limits();
+        assert!(index + buffers <= total as usize / 4);
+        assert!(disk <= config.disk_bytes as usize);
+        config.disk_bytes = 0;
+        assert_eq!(config.disk_limits(), (0, 0, 0));
     }
 }

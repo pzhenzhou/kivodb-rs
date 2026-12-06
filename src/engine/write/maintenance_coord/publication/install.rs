@@ -144,6 +144,13 @@ pub(super) async fn install(
     super::super::recovery_crashpoint("after_install");
     table.service.index_lane.request(table);
     table.index_changed.send_modify(|n| *n = n.wrapping_add(1));
+    if !pending.retired_data.is_empty() {
+        table
+            .service
+            .queries
+            .read_cache()
+            .retire_data(&pending.retired_data);
+    }
     // The service-owned publication joins reclamation before its ticket resolves.
     // The next Q can publish while retired trees release their nodes.
     super::release_roots(table, (old, retired)).await;

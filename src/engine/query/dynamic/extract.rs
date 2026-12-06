@@ -46,6 +46,7 @@ pub(in crate::query) struct VirtualDynamicColumn {
     pub target_type: DataType,
     /// Canonical path string as parsed from SQL (e.g. `$.os_ver`).
     pub path_text: String,
+    pub declared_path: bool,
     /// Precomputed ZoneMap statistics key, if representable.
     pub stats_key: Option<Vec<u8>>,
     /// Precomputed ZoneMap statistics type tag, if supported.
@@ -53,6 +54,37 @@ pub(in crate::query) struct VirtualDynamicColumn {
 }
 
 impl VirtualDynamicColumn {
+    pub(in crate::query) fn declared_field_path(
+        &self,
+        table: &TableDef,
+    ) -> Option<crate::common::schema::FieldPath> {
+        if !self.declared_path {
+            return None;
+        }
+        let mut field = table.fields().get(self.source_index)?;
+        let mut ids = vec![field.id];
+        for name in &self.field_names {
+            let crate::common::schema::LogicalType::Struct { fields } = &field.logical_type else {
+                return None;
+            };
+            field = fields.iter().find(|f| f.name == *name)?;
+            ids.push(field.id);
+        }
+        Some(crate::common::schema::FieldPath(ids))
+    }
+
+    pub(in crate::query) fn typed_projection(&self, name: &str) -> vortex::array::expr::Expression {
+        if self.declared_path {
+            self.field_names
+                .iter()
+                .fold(vortex::array::expr::col(name), |parent, child| {
+                    vortex::array::expr::get_item(child.as_str(), parent)
+                })
+        } else {
+            vortex_typed_expr(name, &self.field_names)
+        }
+    }
+
     pub(in crate::query) fn field(&self) -> Field {
         Field::new(&self.name, self.target_type.clone(), true)
     }
@@ -140,18 +172,8 @@ pub(in crate::query) fn rewrite_plan(
     plan: LogicalPlan,
     base_schema: &SchemaRef,
 ) -> DataFusionResult<(LogicalPlan, Option<Arc<DynamicPlan>>)> {
-    let dynamic_sources: Vec<(usize, String)> = base_schema
-        .fields()
-        .iter()
-        .enumerate()
-        .filter(|(_, field)| field.metadata().contains_key("kivodb.variant_encoding"))
-        .map(|(index, field)| (index, field.name().clone()))
-        .collect();
-    if dynamic_sources.is_empty() {
-        return Ok((plan, None));
-    }
-
-    let dynamic_plan = collect_plan_extractions(&plan, base_schema, &dynamic_sources)?;
+    let dynamic_sources = base_schema;
+    let dynamic_plan = collect_plan_extractions(&plan, base_schema, dynamic_sources)?;
     if dynamic_plan.is_empty() {
         return Ok((plan, None));
     }
@@ -164,7 +186,7 @@ pub(in crate::query) fn rewrite_plan(
 fn collect_plan_extractions(
     plan: &LogicalPlan,
     base_schema: &SchemaRef,
-    dynamic_sources: &[(usize, String)],
+    dynamic_sources: &SchemaRef,
 ) -> DataFusionResult<DynamicPlan> {
     let mut existing_names: HashSet<String> = base_schema
         .fields()
@@ -188,11 +210,20 @@ fn collect_plan_extractions(
                     if seen.insert(key) {
                         let name =
                             allocate_virtual_name(columns.len(), &field_names, &mut existing_names);
-                        let stats_key = statistics::key(field_names.iter().map(String::as_str));
+                        let declared_path = !base_schema
+                            .field(source_index)
+                            .metadata()
+                            .contains_key("kivodb.variant_encoding");
+                        let stats_key = if declared_path {
+                            None
+                        } else {
+                            statistics::key(field_names.iter().map(String::as_str))
+                        };
                         let stats_tag = statistics::tag(&target_type);
                         columns.push(VirtualDynamicColumn {
                             name,
                             source_column,
+                            declared_path,
                             source_index,
                             field_names,
                             target_type,
@@ -216,21 +247,54 @@ fn collect_plan_extractions(
 
 fn match_try_variant_get(
     expr: &Expr,
-    dynamic_sources: &[(usize, String)],
+    dynamic_sources: &SchemaRef,
 ) -> Option<(usize, String, Vec<String>, DataType, String)> {
     let Expr::ScalarFunction(function) = expr else {
         return None;
     };
-    if function.name() != "try_variant_get" || function.args.len() != 3 {
-        return None;
-    }
-    let Expr::Column(column) = &function.args[0] else {
+    let Expr::Column(column) = function.args.first()? else {
         return None;
     };
-    let (source_index, source_column) = dynamic_sources
-        .iter()
-        .find(|(_, name)| name == &column.name)
-        .cloned()?;
+    let source_index = dynamic_sources.index_of(&column.name).ok()?;
+    let declared = dynamic_sources.field(source_index);
+    let source_column = declared.name().clone();
+    if function.name() == "get_field"
+        && function.args.len() >= 2
+        && !declared.metadata().contains_key("kivodb.variant_encoding")
+    {
+        let mut parent = declared;
+        let mut names = Vec::new();
+        for expr in &function.args[1..] {
+            let Expr::Literal(literal, _) = expr else {
+                return None;
+            };
+            let name = literal.try_as_str().flatten()?;
+            // DataFusion 55 can expose child values at null parent rows. Vortex
+            // get_item propagates parent validity. Preserve the canonical
+            // expression when the two evaluations can differ.
+            if parent.is_nullable() {
+                return None;
+            }
+            let DataType::Struct(fields) = parent.data_type() else {
+                return None;
+            };
+            parent = fields.find(name)?.1;
+            names.push(name.to_owned());
+        }
+        return Some((
+            source_index,
+            source_column,
+            names,
+            parent.data_type().clone(),
+            String::new(),
+        ));
+    }
+    if !declared.metadata().contains_key("kivodb.variant_encoding")
+        || function.name() != "try_variant_get"
+        || function.args.len() != 3
+    {
+        return None;
+    }
     let Expr::Literal(path_literal, _) = &function.args[1] else {
         return None;
     };
@@ -294,13 +358,7 @@ fn rewrite_node(
     dynamic_plan: &DynamicPlan,
     base_schema: &SchemaRef,
 ) -> DataFusionResult<LogicalPlan> {
-    let dynamic_sources: Vec<(usize, String)> = base_schema
-        .fields()
-        .iter()
-        .enumerate()
-        .filter(|(_, field)| field.metadata().contains_key("kivodb.variant_encoding"))
-        .map(|(index, field)| (index, field.name().clone()))
-        .collect();
+    let dynamic_sources = base_schema;
 
     Ok(plan
         .transform_up_with_subqueries(|node| match node {
@@ -326,7 +384,7 @@ fn rewrite_node(
                     filter.predicate,
                     &input_schema,
                     dynamic_plan,
-                    &dynamic_sources,
+                    dynamic_sources,
                 )?;
                 let rebuilt = Filter::try_new(predicate, filter.input)?;
                 Ok(Transformed::yes(LogicalPlan::Filter(rebuilt)))
@@ -339,7 +397,7 @@ fn rewrite_node(
                         expr,
                         &input_schema,
                         dynamic_plan,
-                        &dynamic_sources,
+                        dynamic_sources,
                     )?);
                 }
                 let rebuilt = Projection::try_new(exprs, projection.input)?;
@@ -353,7 +411,7 @@ fn rewrite_node(
                         expr,
                         &input_schema,
                         dynamic_plan,
-                        &dynamic_sources,
+                        dynamic_sources,
                     )?);
                 }
                 let mut aggr_expr = Vec::with_capacity(aggregate.aggr_expr.len());
@@ -362,7 +420,7 @@ fn rewrite_node(
                         expr,
                         &input_schema,
                         dynamic_plan,
-                        &dynamic_sources,
+                        dynamic_sources,
                     )?);
                 }
                 let rebuilt = Aggregate::try_new(aggregate.input, group_expr, aggr_expr)?;
@@ -376,7 +434,7 @@ fn rewrite_node(
                         expr,
                         &input_schema,
                         dynamic_plan,
-                        &dynamic_sources,
+                        dynamic_sources,
                     )?);
                 }
                 let rebuilt = Window::try_new(window_expr, window.input)?;
@@ -389,7 +447,7 @@ fn rewrite_node(
                         item.expr.clone(),
                         &input_schema,
                         dynamic_plan,
-                        &dynamic_sources,
+                        dynamic_sources,
                     )?;
                 }
                 Ok(Transformed::yes(LogicalPlan::Sort(sort)))
@@ -403,7 +461,7 @@ fn rewrite_node(
                             predicate,
                             &schema,
                             dynamic_plan,
-                            &dynamic_sources,
+                            dynamic_sources,
                         )?);
                     }
                     Ok(Transformed::yes(LogicalPlan::Join(join)))
@@ -420,7 +478,7 @@ fn rewrite_named_expr(
     expr: Expr,
     input_schema: &DFSchema,
     dynamic_plan: &DynamicPlan,
-    dynamic_sources: &[(usize, String)],
+    dynamic_sources: &SchemaRef,
 ) -> DataFusionResult<Expr> {
     if matches!(expr, Expr::Alias(_)) {
         return rewrite_expr(expr, input_schema, dynamic_plan, dynamic_sources);
@@ -438,7 +496,7 @@ fn rewrite_expr(
     expr: Expr,
     input_schema: &DFSchema,
     dynamic_plan: &DynamicPlan,
-    dynamic_sources: &[(usize, String)],
+    dynamic_sources: &SchemaRef,
 ) -> DataFusionResult<Expr> {
     Ok(expr
         .transform_up(|node| {
@@ -476,6 +534,11 @@ pub(in crate::query) fn classify_for_file(
     physical_dynamic_field: &Field,
     visibility: &FileVisibility,
 ) -> ColumnExtraction {
+    if spec.declared_path {
+        return ColumnExtraction::CompleteShredded {
+            physical: spec.target_type.clone(),
+        };
+    }
     let Some(leaf_field) = resolve_shredded_leaf(physical_dynamic_field, &spec.field_names) else {
         return ColumnExtraction::Unshredded;
     };
@@ -543,6 +606,23 @@ pub(in crate::query) fn extract_from_unshredded(
     value: &ArrayRef,
     spec: &VirtualDynamicColumn,
 ) -> Result<ArrayRef, EngineError> {
+    if spec.declared_path {
+        let mut array = value.clone();
+        for name in &spec.field_names {
+            let parent = array
+                .as_any()
+                .downcast_ref::<arrow_array::StructArray>()
+                .ok_or_else(|| failure::corrupt("declared struct path"))?;
+            let i = parent
+                .fields()
+                .find(name)
+                .ok_or_else(|| failure::corrupt("missing declared child"))?
+                .0;
+            array = parent.flatten().1.swap_remove(i);
+        }
+        return Ok(array);
+    }
+
     extract_variant_path(value, spec.variant_path(), &spec.target_type, &spec.name)
 }
 

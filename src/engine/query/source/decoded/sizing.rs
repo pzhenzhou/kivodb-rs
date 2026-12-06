@@ -21,10 +21,21 @@ pub(super) fn payload(
     session: &VortexSession,
     ctx: &mut ExecutionCtx,
 ) -> Result<Option<usize>, EngineError> {
-    if target != &DataType::Utf8 {
-        return Ok(Some(array.len() * 8));
+    match target {
+        DataType::Utf8 | DataType::Utf8View => {
+            Ok(lengths(array, session, ctx)?.map(|(_, sum)| sum))
+        }
+        DataType::Struct(_)
+        | DataType::List(_)
+        | DataType::LargeList(_)
+        | DataType::Binary
+        | DataType::BinaryView => Ok(array.statistics().compute_uncompressed_size_in_bytes(ctx)),
+        _ => Ok(Some(
+            array
+                .len()
+                .saturating_mul(target.primitive_width().unwrap_or(1)),
+        )),
     }
-    Ok(lengths(array, session, ctx)?.map(|(_, sum)| sum))
 }
 
 fn lengths(
@@ -92,6 +103,19 @@ fn sizes(lengths: impl Iterator<Item = usize>) -> (usize, usize) {
 }
 
 pub(super) fn gather_bytes(array: &ArrayRef, indices: &UInt32Array) -> usize {
+    if array.data_type() == &DataType::Utf8View {
+        return indices.len() * 16 + indices.len().div_ceil(8) + 256;
+    }
+    if matches!(
+        array.data_type(),
+        DataType::Struct(_) | DataType::List(_) | DataType::Binary | DataType::LargeList(_)
+    ) {
+        // Indices are unique. A take can copy every child buffer at most once.
+        return array
+            .get_array_memory_size()
+            .saturating_mul(2)
+            .saturating_add(256);
+    }
     let strings = array
         .as_any()
         .downcast_ref::<StringArray>()

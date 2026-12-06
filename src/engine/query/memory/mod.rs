@@ -22,7 +22,6 @@ use crate::domain::error::EngineError;
 /// The only ledger for query-class memory. All queries of a database share it.
 pub(crate) struct QueryMemory {
     pool: Arc<dyn MemoryPool>,
-    decoded: Arc<MemoryReservation>,
     operator_min_bytes: u64,
     admission: Admission,
 }
@@ -33,10 +32,8 @@ impl QueryMemory {
             reason: "query.memory_bytes exceeds usize".into(),
         })?;
         let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(size));
-        let decoded = Arc::new(MemoryConsumer::new("decoded column pins").register(&pool));
         Ok(Self {
             pool,
-            decoded,
             operator_min_bytes: config.operator_min_bytes,
             admission: Admission {
                 turn: Arc::new(Semaphore::new(1)),
@@ -51,7 +48,6 @@ impl QueryMemory {
     pub(crate) fn view(&self, name: String, limit_bytes: u64) -> Arc<dyn MemoryPool> {
         Arc::new(QueryMemoryView {
             name,
-            decoded: self.decoded.clone(),
             pool: self.pool.clone(),
             limit: usize::try_from(limit_bytes).unwrap_or(usize::MAX),
             used: Arc::default(),
@@ -174,7 +170,6 @@ pub(crate) struct MemoryGrant {
 /// then forwards to the shared pool, and counts this query's bytes.
 #[derive(Debug)]
 pub(crate) struct QueryMemoryView {
-    decoded: Arc<MemoryReservation>,
     name: String,
     pool: Arc<dyn MemoryPool>,
     limit: usize,

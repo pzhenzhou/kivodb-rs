@@ -9,6 +9,7 @@ use crate::common::identity::LogIdentity;
 #[derive(Default)]
 struct State {
     reference: bool,
+    view_routes: Vec<bool>,
     scans: Vec<(String, Option<String>, bool)>,
     unshred_calls: u64,
 }
@@ -31,6 +32,10 @@ impl Trace {
 
     pub(crate) fn reference(&self, on: bool) {
         TRACES.lock().unwrap().get_mut(&self.0).unwrap().reference = on;
+    }
+
+    pub(crate) fn view_routes(&self) -> Vec<bool> {
+        std::mem::take(&mut TRACES.lock().unwrap().get_mut(&self.0).unwrap().view_routes)
     }
 
     pub(crate) fn scans(&self) -> Vec<(String, Option<String>, bool)> {
@@ -75,5 +80,11 @@ pub(in crate::query) fn record(
 pub(in crate::query) fn record_unshred(history: &LogIdentity) {
     if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_epoch) {
         state.unshred_calls += 1;
+    }
+}
+
+pub(in crate::query) fn record_views(history: &LogIdentity, views: bool) {
+    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_epoch) {
+        state.view_routes.push(views);
     }
 }
