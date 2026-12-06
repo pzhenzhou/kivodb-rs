@@ -456,6 +456,7 @@ mod routing_tests {
             table.await_queryable(put.revision()).await.unwrap();
             table.request_checkpoint().unwrap().wait().await.unwrap();
             table.publish_checkpoint().unwrap().wait().await.unwrap();
+            table.discard_local_checkpoint().await.unwrap();
         }
         let view = table.read_view().unwrap();
         let snapshot = view.directories().unwrap().clone();

@@ -336,3 +336,86 @@ async fn exact_lookup_completes_while_exact_work_held() {
         .unwrap();
     assert!(close.unresolved_operation.is_none());
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn iter4_guard_reuses_the_paused_versions_and_resolves_only_new_keys() {
+    use crate::api::{Delete, Update};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = configured(&dir);
+    config.checkpoint.interval = Duration::ZERO;
+    let db = Database::initialize(Arc::new(Memory::default()), config, "guard".into())
+        .await
+        .unwrap();
+    let table = create_table(&db, "handoff").await;
+    let base = table.put(batch(vec![1, 2, 3])).await.unwrap().revision();
+    table.await_queryable(base.clone()).await.unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    table.put(batch(vec![1, 4, 5])).await.unwrap();
+    let keys = |ids| Delete::new(batch(ids).records.project(&[0]).unwrap());
+    let pre = table.delete(keys(vec![2])).await.unwrap().revision();
+    table.await_queryable(pre.clone()).await.unwrap();
+    let pre_view = table.read_view().unwrap();
+    let prepared = pre_view.roots().rebase_survivors(base.revision);
+    let query = indexed("SELECT id, variant_to_json(value) FROM handoff ORDER BY id");
+    let pinned = table.query(query.clone()).await.unwrap();
+
+    table.put(batch(vec![2, 4, 4, 6])).await.unwrap();
+    table
+        .update(Update::new(batch(vec![1]).records))
+        .await
+        .unwrap();
+    table.delete(keys(vec![1, 4, 5])).await.unwrap();
+    table.put(batch(vec![3, 1, 7])).await.unwrap();
+    table.delete(keys(vec![7])).await.unwrap();
+    let end = table.delete(keys(vec![9999])).await.unwrap().revision();
+    table.await_queryable(end.clone()).await.unwrap();
+
+    let view = table.read_view().unwrap();
+    let pin = table.pin_ingested(pre.revision, end.revision).unwrap();
+    assert!(
+        prepared
+            .advance_survivors(view.roots(), &pin, 0)
+            .unwrap()
+            .is_none()
+    );
+    let built = prepared
+        .advance_survivors(view.roots(), &pin, u64::MAX)
+        .unwrap()
+        .unwrap();
+    let oracle = view.roots().rebase_survivors(base.revision);
+    let roots = &built.roots;
+    assert_eq!(roots.estimated_bytes, oracle.estimated_bytes);
+    assert_eq!(roots.primary().len(), oracle.primary().len());
+    for (key, expected) in oracle.primary() {
+        assert!(Arc::ptr_eq(roots.primary().get(key).unwrap(), expected));
+    }
+    assert_eq!(roots.live().len(), oracle.live().len());
+    for (id, expected) in oracle.live() {
+        assert!(Arc::ptr_eq(roots.live().get(id).unwrap(), expected));
+    }
+    let mut wanted = oracle
+        .primary()
+        .keys()
+        .filter(|key| !prepared.primary().contains_key(*key))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut found = built.new_keys.clone().unwrap();
+    found.sort();
+    wanted.sort();
+    assert_eq!(found, wanted);
+    assert_eq!(found.len(), 3);
+    drop((built, oracle, prepared, pin, view, pre_view));
+
+    assert_eq!(
+        table.publish_checkpoint().unwrap().wait().await.unwrap(),
+        base
+    );
+    let p = table.progress().unwrap();
+    assert_eq!(
+        (p.checkpoint(), p.queryable(), p.ingested()),
+        (base, end.clone(), end)
+    );
+    check_rows(pinned, &[1, 3, 4, 5]).await;
+    check_rows(table.query(query).await.unwrap(), &[1, 2, 3, 6]).await;
+    db.close().await.unwrap();
+}

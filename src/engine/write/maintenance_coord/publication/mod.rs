@@ -120,6 +120,7 @@ pub(super) fn resume(
                 &remote,
                 pending,
                 true,
+                &anchors::PreparedAnchors::default(),
                 tokio::time::Instant::now() + owner.service.config.checkpoint.retry_round_timeout,
                 owner.service.config.checkpoint.retry_attempts,
             )
@@ -248,6 +249,28 @@ fn finish(table: &Arc<Table>, result: Result<RevisionToken, EngineError>) {
     table.index_changed.send_modify(|n| *n = n.wrapping_add(1));
 }
 
+async fn release_roots<T: Send + 'static>(table: &Table, roots: T) {
+    let permit = table.service.checkpoint_cpu.clone().acquire_owned().await;
+    let _ = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        drop(roots);
+    })
+    .await;
+}
+
+async fn on_cpu<T: Send + 'static>(
+    table: &Table,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, EngineError> {
+    let permit = cpu(table).await?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(error)
+}
+
 async fn cpu(table: &Table) -> Result<OwnedSemaphorePermit, EngineError> {
     let queued = std::time::Instant::now();
     let permit = table
@@ -345,6 +368,7 @@ async fn upload(
 /// Freeze the analytics graph, then enter the same CURRENT/fence owner as the
 /// legacy writer. A new base is never authoritative before `install` succeeds.
 mod analytics;
+mod anchors;
 
 use analytics::start_analytics;
 use current::{fenced, resolve};

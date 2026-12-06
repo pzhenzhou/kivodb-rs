@@ -184,6 +184,21 @@ impl BaseScan {
                 Err(_) => return Ok(None),
             }
         }
+        #[cfg(test)]
+        {
+            let projection = pack(
+                fields
+                    .iter()
+                    .map(|read| (read.field.name().as_str(), read.expr.clone())),
+                Nullability::NonNullable,
+            );
+            crate::query::dynamic::probe::record(
+                file.visibility.schema.identity(),
+                data.file_id(),
+                Some(&projection),
+                options.pushdown.path_filter(&file.visibility).is_some(),
+            );
+        }
         Ok(Some(Box::pin(RecordBatchStreamAdapter::new(
             options.output.clone(),
             stream::iter(batches),
