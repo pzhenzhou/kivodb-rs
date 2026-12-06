@@ -90,7 +90,30 @@ impl Default for CacheConfig {
     }
 }
 
+/// Non-overlapping resident capacities in bytes.
+pub(crate) struct CacheBudgets {
+    pub raw: usize,
+    pub decoded: usize,
+    pub tail: usize,
+}
+
 impl CacheConfig {
+    pub(crate) fn budgets(&self) -> CacheBudgets {
+        let total = self.memory_bytes as usize;
+        let eighth = (total >> 23) << 20;
+        let decoded = if eighth < 8 << 20 {
+            0
+        } else {
+            eighth.min(256 << 20)
+        };
+        let tail = eighth.min(128 << 20);
+        CacheBudgets {
+            raw: total - decoded - tail,
+            decoded,
+            tail,
+        }
+    }
+
     /// Effective blocking pool bound for a read runtime with `read_threads` workers.
     pub fn disk_io_threads(&self, read_threads: usize) -> usize {
         self.disk_io_threads.unwrap_or(read_threads)
@@ -282,5 +305,30 @@ mod tests {
         assert_eq!(retry.backoff(1, 100_000_000), Duration::from_millis(100));
         assert_eq!(retry.backoff(2, 200_000_000), Duration::from_millis(200));
         assert!(retry.backoff(30, u64::MAX) <= retry.backoff_max);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cache_budgets_protect_raw_residency() {
+    let mib = 1 << 20;
+    for (total, decoded, tail) in [
+        (0, 0, 0),
+        (4096, 0, 0),
+        (mib, 0, 0),
+        (64 * mib, 8 * mib, 8 * mib),
+        (2_576_980_379, 256 * mib, 128 * mib),
+    ] {
+        let budgets = CacheConfig {
+            memory_bytes: total,
+            ..CacheConfig::default()
+        }
+        .budgets();
+        assert_eq!(
+            (budgets.decoded, budgets.tail),
+            (decoded as usize, tail as usize)
+        );
+        assert_eq!(budgets.raw + budgets.tail + budgets.decoded, total as usize);
+        assert!(budgets.raw * 4 >= total as usize * 3);
     }
 }

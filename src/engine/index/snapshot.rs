@@ -22,6 +22,16 @@ pub struct MemRef {
     pub revision: u64,
     pub row: u64,
 }
+impl MemRef {
+    fn page_id(self) -> MemPageId {
+        MemPageId {
+            run: self.run,
+            revision: self.revision,
+            page: self.row / 65536,
+        }
+    }
+}
+
 /// A page in a single raw revision's Arrow payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MemPageId {
@@ -62,6 +72,15 @@ impl IndexSnapshot {
         Self::default()
     }
 
+    /// Space for new map/vector nodes during speculative anchor preparation.
+    /// Keys, versions, bitmaps, and revision leases are shared. Allow for
+    /// partially occupied nodes and fixed root allocations on small trees.
+    pub(crate) fn rebase_workspace_bytes(&self) -> u64 {
+        let entries =
+            self.primary.len() as u64 + self.live.len() as u64 + self.charges.len() as u64;
+        entries.saturating_mul(192).saturating_add(16 << 10)
+    }
+
     /// Filter this snapshot down to revisions strictly above `checkpoint`
     /// without re-reading or re-encoding raw batches. Surviving revisions keep
     /// their existing `Q retained` leases; revisions `<= checkpoint` are dropped
@@ -98,6 +117,70 @@ impl IndexSnapshot {
             live,
             overlay: OrdMap::new(),
             estimated_bytes,
+        }
+    }
+
+    /// Advance roots already resolved against the new base through a bounded
+    /// indexed suffix. The paused view owns the final versions and live pages.
+    pub(crate) fn advance_survivors(
+        &self,
+        paused: &Self,
+        delta: &RunPin,
+        workspace_bytes: u64,
+    ) -> Result<Option<Built>, EngineError> {
+        let mut remaining = workspace_bytes;
+        for raw in delta.records() {
+            let Some(rest) = remaining.checked_sub(raw.q_workspace) else {
+                return Ok(None);
+            };
+            remaining = rest;
+        }
+
+        let mut roots = self.clone();
+        let mut new_keys = Vec::new();
+        for raw in delta.records() {
+            if let Some(lease) = &raw.q_lease {
+                roots
+                    .charges
+                    .push_back((raw.record.revision, lease.clone()));
+            }
+            let RecordBody::Data { mutations, .. } = &raw.record.body else {
+                continue;
+            };
+            for mutation in mutations {
+                let (key, final_version) = paused
+                    .primary
+                    .get_key_value(mutation.primary_key.as_slice())
+                    .ok_or_else(|| corrupt("indexed suffix key missing from paused roots"))?;
+                let old = roots.primary.get(key).cloned();
+                if old.as_ref().is_some_and(|v| Arc::ptr_eq(v, final_version)) {
+                    continue;
+                }
+                if let Some(old) = old {
+                    roots.estimated_bytes -= old.cost;
+                    roots.copy_live_page(old.location, paused);
+                } else {
+                    new_keys.push(key.clone());
+                }
+                roots.primary.insert(key.clone(), final_version.clone());
+                roots.estimated_bytes += final_version.cost;
+                roots.copy_live_page(final_version.location, paused);
+            }
+        }
+        let mut built = Built::from_rebased(roots, delta.interval().1);
+        built.new_keys = Some(new_keys);
+        Ok(Some(built))
+    }
+
+    fn copy_live_page(&mut self, location: Option<MemRef>, paused: &Self) {
+        let Some(location) = location else { return };
+        let id = location.page_id();
+        if let Some(old) = self.live.remove(&id) {
+            self.estimated_bytes -= old.bytes();
+        }
+        if let Some(page) = paused.live.get(&id) {
+            self.estimated_bytes += page.bytes();
+            self.live.insert(id, page.clone());
         }
     }
 
@@ -331,11 +414,7 @@ impl Builder {
         let Some(location) = version.location else {
             return Ok(());
         };
-        let id = MemPageId {
-            run: location.run,
-            revision: location.revision,
-            page: location.row / 65536,
-        };
+        let id = location.page_id();
         if !self.dirty.contains_key(&id) {
             let old = self.roots.live.get(&id).cloned();
             let page_bytes = LivePage::allocation_bytes(version.rows, id.page)? + 256;

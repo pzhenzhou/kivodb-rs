@@ -16,7 +16,6 @@ use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_optimizer::pruning::PruningPredicate;
 use datafusion::scalar::ScalarValue;
 use futures_util::{StreamExt, stream};
-use vortex::buffer::ByteBuffer;
 
 use crate::common::schema::{FieldPath, LogicalType, TableDef};
 use crate::domain::error::EngineError;
@@ -139,7 +138,7 @@ impl PruningStatistics for ZonemapStatistics<'_> {
         let (path, expected) = self.columns.paths.get(&column.name)?;
         let (field, _) = loaded.definition.resolve(path).ok()?;
         let codec = KeyCodec::new(loaded.definition.limits());
-        let keys: Option<Vec<_>> = values
+        let hashes: Option<Vec<_>> = values
             .iter()
             .map(|value| {
                 if value.data_type() != *expected {
@@ -149,16 +148,18 @@ impl PruningStatistics for ZonemapStatistics<'_> {
                 codec
                     .field_tuple(array.as_ref(), &field.logical_type, 0)
                     .ok()
+                    .map(|key| Bloom::hash_key(key.as_bytes()))
             })
             .collect();
-        let keys = keys?;
+        let hashes = hashes?;
         Some(BooleanArray::from(
             filters
                 .iter()
                 .map(|filter| {
                     let filter = filter.as_ref()?;
-                    keys.iter()
-                        .all(|key| !filter.may_contain(key.as_bytes()))
+                    hashes
+                        .iter()
+                        .all(|&hash| !filter.may_contain_hash(hash))
                         .then_some(false)
                 })
                 .collect::<Vec<_>>(),
@@ -176,7 +177,7 @@ pub(in crate::query) struct BloomReader {
 /// Reservations follow decoded filters until the second pruning pass finishes.
 #[must_use]
 pub(super) struct LoadedBlooms {
-    by_column: HashMap<String, Vec<Option<Bloom>>>,
+    by_column: HashMap<String, Vec<Option<Arc<Bloom>>>>,
     definition: Arc<TableDef>,
     _metadata: MemoryReservation,
     charges: Vec<MemoryReservation>,
@@ -194,7 +195,7 @@ struct CompletedBloom {
 }
 
 struct ReadBloom {
-    bloom: Bloom,
+    bloom: Arc<Bloom>,
     charge: MemoryReservation,
 }
 
@@ -248,7 +249,8 @@ impl BloomReader {
                 })?;
         let bytes = count
             .checked_mul(
-                size_of::<Option<Bloom>>()
+                size_of::<Option<Arc<Bloom>>>()
+                    + size_of::<Bloom>()
                     + size_of::<BloomRequest>()
                     + size_of::<MemoryReservation>(),
             )
@@ -350,37 +352,9 @@ impl BloomReader {
         if self.reads.registration.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
-        let length =
-            usize::try_from(object.length()).map_err(|_| EngineError::ResourceExhausted {
-                resource: "query memory",
-            })?;
         let pool: Arc<dyn MemoryPool> = self.reads.registration.memory().clone();
         let charge = MemoryConsumer::new("Bloom object").register(&pool);
-        charge.try_grow(length).map_err(error::from_datafusion)?;
-        let range = crate::storage::analytics::ByteRange::new(0, object.length(), object.length())
-            .map_err(failure::corrupt)?;
-        let bloom = self
-            .cache
-            .object(
-                object,
-                &self.reads,
-                |deadline| async move {
-                    self.reads
-                        .once(object, range, deadline)
-                        .await
-                        .map(ByteBuffer::from)
-                },
-                |bytes| {
-                    // Encoded and decoded buffers coexist during decoding. Cache hits
-                    // need the same decoded allocation; a corruption reread reuses it.
-                    if charge.size() == length {
-                        charge.try_grow(length).map_err(error::from_datafusion)?;
-                    }
-                    Bloom::decode(bytes.as_slice(), object).map_err(failure::corrupt)
-                },
-            )
-            .await?;
-        charge.shrink(charge.size() - bloom.memory_bytes());
+        let bloom = self.cache.bloom(object, &self.reads, &charge).await?;
         if self.reads.registration.is_cancelled() {
             return Err(EngineError::Cancelled);
         }

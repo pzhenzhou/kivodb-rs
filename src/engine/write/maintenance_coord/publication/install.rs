@@ -16,6 +16,7 @@ use crate::domain::error::EngineError;
 pub(super) async fn install(
     table: &Arc<Table>,
     pending: &Pending,
+    anchors: &super::anchors::PreparedAnchors,
     head: Head,
 ) -> Result<RevisionToken, EngineError> {
     #[cfg(test)]
@@ -33,6 +34,7 @@ pub(super) async fn install(
         directory.validate_pk_coverage()?;
     }
     super::super::exact::install_local(table, &pending.prepared).await?;
+    let mut retired = Vec::new();
     let old = {
         let mut publication = table.publication.lock().unwrap_or_else(|e| e.into_inner());
         if publication.index.pause.as_ref() != Some(&pending.pause)
@@ -73,10 +75,16 @@ pub(super) async fn install(
             .front()
             .is_some_and(|anchor| anchor.queryable <= new_checkpoint)
         {
-            publication.index.anchors.pop_front();
+            retired.extend(publication.index.anchors.pop_front().map(|a| a.roots));
         }
         for anchor in &mut publication.index.anchors {
-            anchor.roots = Arc::new(anchor.roots.rebase_survivors(new_checkpoint));
+            if let Some(ready) = anchors.get(anchor) {
+                retired.push(mem::replace(&mut anchor.roots, ready));
+            } else {
+                // Preserve the original one-at-a-time memory bound when the
+                // optional shadow reservation was unavailable.
+                anchor.roots = Arc::new(anchor.roots.rebase_survivors(new_checkpoint));
+            }
         }
         let cp_cfg = &table.service.config.checkpoint;
         while let Some(front) = publication.index.anchors.front() {
@@ -86,7 +94,7 @@ pub(super) async fn install(
                 .saturating_sub(publication.index.checkpoint_raw_bytes);
             let span_rows = front.roots.primary().len() as u64;
             if span_bytes < cp_cfg.batch_bytes && span_rows < cp_cfg.batch_rows {
-                publication.index.anchors.pop_front();
+                retired.extend(publication.index.anchors.pop_front().map(|a| a.roots));
             } else {
                 break;
             }
@@ -134,9 +142,11 @@ pub(super) async fn install(
     })?;
     #[cfg(test)]
     super::super::recovery_crashpoint("after_install");
-    drop(old);
     table.service.index_lane.request(table);
     table.index_changed.send_modify(|n| *n = n.wrapping_add(1));
+    // The service-owned publication joins reclamation before its ticket resolves.
+    // The next Q can publish while retired trees release their nodes.
+    super::release_roots(table, (old, retired)).await;
     Ok(RevisionToken {
         identity: pending.current.history.clone(),
         revision: pending.current.checkpoint,

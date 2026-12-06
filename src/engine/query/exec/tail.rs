@@ -16,7 +16,6 @@ use futures_util::{TryStreamExt, stream};
 
 use super::cpu_slots::QueryCpuSlots;
 use super::tail_cache::{SealedTailBlock, TailBlockKey, TailCache};
-use super::tail_filter::{RowSelectionOutcome, TailFilter};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::domain::record::RecordBody;
@@ -27,6 +26,7 @@ use crate::query::error;
 use crate::query::registry::Registration;
 use crate::query::snapshot::{QuerySnapshot, TailPage};
 use crate::query::source::conform;
+use crate::query::source::filter::{RowSelectionOutcome, ScanFilter};
 use crate::storage::runs::RawRecord;
 
 #[cfg(test)]
@@ -66,7 +66,7 @@ pub(crate) fn test_counters(identity: &crate::common::identity::LogIdentity) -> 
 pub(super) fn prune_pages(
     snapshot: &QuerySnapshot,
     pages: Vec<TailPage>,
-    filter: &TailFilter,
+    filter: &ScanFilter,
 ) -> Vec<TailPage> {
     if !filter.has_bound_checks() {
         return pages;
@@ -126,7 +126,7 @@ pub(super) fn scan(
     pages: Arc<[TailPage]>,
     projection: FileProjection,
     output: SchemaRef,
-    filter: Arc<TailFilter>,
+    filter: Arc<ScanFilter>,
     batch_size: usize,
 ) -> SendableRecordBatchStream {
     let state = Scan {
@@ -226,7 +226,7 @@ struct Scan {
     pages: Arc<[TailPage]>,
     projection: FileProjection,
     output: SchemaRef,
-    filter: Arc<TailFilter>,
+    filter: Arc<ScanFilter>,
     next_page: usize,
     pending: Option<RecordBatch>,
     coalescer: BatchCoalescer,
@@ -558,7 +558,7 @@ fn eval_chunk(
     chunk: &Chunk,
     projection: &FileProjection,
     output: &SchemaRef,
-    filter: &TailFilter,
+    filter: &ScanFilter,
 ) -> Result<Option<RecordBatch>, EngineError> {
     registration.record_tail_chunk();
     let num_real = chunk.pages[0].payload.num_columns();
@@ -808,7 +808,7 @@ fn eval_sealed(
     sealed: &SealedWork,
     projection: &FileProjection,
     output: &SchemaRef,
-    filter: &TailFilter,
+    filter: &ScanFilter,
 ) -> Result<Option<RecordBatch>, EngineError> {
     if !sealed.block.may_match(filter) {
         #[cfg(test)]

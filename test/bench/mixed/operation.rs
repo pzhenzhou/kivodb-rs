@@ -72,6 +72,7 @@ impl Job {
 
 #[derive(Default)]
 pub struct Output {
+    pub query: Option<RequestTrace>,
     pub rows: u64,
     pub bytes: u64,
     pub preparation: Option<Duration>,
@@ -83,6 +84,16 @@ pub struct Output {
     pub admission_timeout: bool,
     pub unresolved: bool,
     pub late_commit: bool,
+}
+
+pub struct RequestTrace {
+    pub id: String,
+    pub window_hot: bool,
+    pub progress_us: u64,
+    pub query_open_us: u64,
+    pub cursor_to_eof_us: u64,
+    pub first_batch_exec_us: Option<u64>,
+    pub stream_drain_us: Option<u64>,
 }
 
 pub struct Completion {
@@ -100,6 +111,7 @@ pub struct ExecutionContext {
     pub generator: Arc<Generator>,
     pub deadline: Duration,
     pub drain: Duration,
+    pub analytical_query_threads: Option<std::num::NonZeroUsize>,
     pub hot_window_percent: u32,
     pub active_rows: usize,
     pub submissions: Arc<AtomicU64>,
@@ -133,19 +145,23 @@ pub async fn execute(context: ExecutionContext, job: Job, planned: Instant) -> C
             end: clock,
             row_clock,
         } => {
-            let mut request = context.generator.request(
-                &context.generator.workload.queries[query],
+            let template = &context.generator.workload.queries[query];
+            let (mut request, window_hot) = context.generator.request(
+                template,
                 ordinal,
                 clock,
                 row_clock,
                 context.hot_window_percent,
                 context.active_rows,
             );
+            apply_analytical_threads(&mut request, &template.id, context.analytical_query_threads);
             let read_future = async {
                 let submitted = Instant::now();
                 submitted_at = Some(submitted);
                 context.submissions.fetch_add(1, Ordering::Relaxed);
+                let progress_start = Instant::now();
                 let progress = context.table.progress()?;
+                let progress_us = progress_start.elapsed().as_micros() as u64;
                 output.lag = Some(
                     progress
                         .ingested()
@@ -160,13 +176,26 @@ pub async fn execute(context: ExecutionContext, job: Job, planned: Instant) -> C
                     context.table.await_queryable(progress.ingested()).await?;
                     output.index_wait = Some(wait_start.elapsed());
                 }
+                let open_start = Instant::now();
                 let mut cursor = context.table.query(request).await?;
+                let opened = Instant::now();
                 while let Some(batch) = cursor.next().await? {
                     output.first.get_or_insert_with(|| planned.elapsed());
                     output.rows += batch.num_rows() as u64;
                     output.bytes += batch.get_array_memory_size() as u64;
                 }
-                output.engine_latency = Some(submitted.elapsed());
+                let exhausted = Instant::now();
+                let first = output.first.map(|elapsed| planned + elapsed);
+                output.engine_latency = Some(exhausted - submitted);
+                output.query = Some(RequestTrace {
+                    id: cursor.id().to_string(),
+                    window_hot,
+                    progress_us,
+                    query_open_us: (opened - open_start).as_micros() as u64,
+                    cursor_to_eof_us: (exhausted - opened).as_micros() as u64,
+                    first_batch_exec_us: first.map(|at| (at - opened).as_micros() as u64),
+                    stream_drain_us: first.map(|at| (exhausted - at).as_micros() as u64),
+                });
                 Ok(())
             };
             match timeout_at(end.into(), read_future).await {
@@ -186,6 +215,26 @@ pub async fn execute(context: ExecutionContext, job: Job, planned: Instant) -> C
         finished: Instant::now(),
         output,
         error: result.err().map(|err| err.to_string()),
+    }
+}
+
+pub(crate) fn apply_analytical_threads(
+    request: &mut kivodb::api::QueryRequest,
+    template: &str,
+    threads: Option<std::num::NonZeroUsize>,
+) {
+    if threads.is_some()
+        && matches!(
+            template,
+            "distinct-devices"
+                | "device-timeline"
+                | "wide-site-summary"
+                | "error-prefix-scan"
+                | "experiment-version"
+                | "fault-distribution"
+        )
+    {
+        request.threads = threads;
     }
 }
 

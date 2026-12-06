@@ -20,6 +20,7 @@ pub(super) async fn resolve(
     remote: &Remote,
     pending: Arc<Pending>,
     mut uncertain: bool,
+    anchors: &super::anchors::PreparedAnchors,
     deadline: Instant,
     attempts: usize,
 ) -> Result<RevisionToken, EngineError> {
@@ -59,6 +60,7 @@ pub(super) async fn resolve(
                 return install(
                     table,
                     &pending,
+                    anchors,
                     Head {
                         bootstrap: None,
                         current: pending.current.clone(),
@@ -115,6 +117,7 @@ pub(super) async fn resolve(
             return install(
                 table,
                 &pending,
+                anchors,
                 Head {
                     bootstrap: None,
                     current: pending.current.clone(),
@@ -188,6 +191,7 @@ pub(super) async fn fenced(
             return install(
                 table,
                 &pending,
+                &super::anchors::PreparedAnchors::default(),
                 Head {
                     bootstrap: None,
                     current,

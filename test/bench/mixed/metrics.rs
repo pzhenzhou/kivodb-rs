@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hdrhistogram::Histogram;
 use serde_json::{Value, json};
 
 use crate::Result;
+use crate::operation::Completion;
 
 #[derive(Default)]
 pub struct Distribution {
@@ -112,6 +113,18 @@ pub fn snapshot(metrics: &Metrics) -> Value {
     )
 }
 
+fn group_seconds(value: &Value) -> String {
+    value
+        .as_object()
+        .map(|map| {
+            map.iter()
+                .filter_map(|(group, v)| v.as_f64().map(|seconds| format!("{group}={seconds:.1}")))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_else(|| "n/a".into())
+}
+
 pub fn persist(dir: &Path, report: &Value) -> Result<()> {
     let temp_file = dir.join("report.json.tmp");
     serde_json::to_writer_pretty(File::create(&temp_file)?, report)?;
@@ -207,7 +220,7 @@ pub fn persist(dir: &Path, report: &Value) -> Result<()> {
     if rounds.clone().next().is_some() {
         writeln!(
             summary,
-            "\n### Stage & thread CPU probe (load window deltas)\n\n| Round | Thread CPU (s) | Put prepQ / commitQ (ms/req) | Mut prep / lookup / merge (ms) | Mut relookups | Mut base files / rows | WAL append / sync (ms) | Exact wait / prep / shardUp / install (ms) | Overlay rebase (ms) |\n|---|---|---:|---:|---:|---:|---:|---:|---:|"
+            "\n### Stage & thread CPU probe (load window deltas)\n\n| Round | Thread CPU (s) | Runnable delay by group (load s) | Put prepQ / commitQ (ms/req) | Mut prep / lookup / merge (ms) | Mut relookups | Mut base files / rows | WAL append / sync (ms) | Exact wait / prep / shardUp / install (ms) | Overlay rebase (ms) |\n|---|---|---|---:|---:|---:|---:|---:|---:|---:|"
         )?;
         for round in rounds {
             let delta = |key: &str| -> u64 {
@@ -215,15 +228,6 @@ pub fn persist(dir: &Path, report: &Value) -> Result<()> {
                 let start = round["start"][key].as_u64().unwrap_or(0);
                 end.saturating_sub(start)
             };
-            let thread_cpu = round["thread_cpu_seconds"]
-                .as_object()
-                .map(|map| {
-                    map.iter()
-                        .filter_map(|(group, val)| val.as_f64().map(|s| format!("{group}={s:.1}")))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-                .unwrap_or_else(|| "n/a".into());
             let put_reqs = delta("write_put_requests").max(1) as f64;
             let prep_q_ms = delta("write_put_prepare_queue_us") as f64 / 1000.0 / put_reqs;
             let commit_q_ms = delta("write_put_commit_queue_us") as f64 / 1000.0 / put_reqs;
@@ -242,9 +246,10 @@ pub fn persist(dir: &Path, report: &Value) -> Result<()> {
             let overlay_ms = delta("checkpoint_overlay_rebase_us") as f64 / 1000.0;
             writeln!(
                 summary,
-                "| {} | {} | {:.2} / {:.2} | {:.1} / {:.1} / {:.1} | {} | {} / {} | {:.1} / {:.1} | {:.1} / {:.1} / {:.1} / {:.1} | {:.1} |",
+                "| {} | {} | {} | {:.2} / {:.2} | {:.1} / {:.1} / {:.1} | {} | {} / {} | {:.1} / {:.1} | {:.1} / {:.1} / {:.1} / {:.1} | {:.1} |",
                 round["round_id"],
-                thread_cpu,
+                group_seconds(&round["thread_cpu_seconds"]),
+                group_seconds(&round["thread_run_delay_s"]),
                 prep_q_ms,
                 commit_q_ms,
                 mut_prep_ms,
@@ -318,4 +323,79 @@ pub fn persist(dir: &Path, report: &Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Completed driver reads. Round zero identifies warmup. Offsets use the same
+/// monotonic origin as intervals.jsonl, including completions during drain.
+pub struct SlowQueries {
+    writer: BufWriter<File>,
+    origin: Instant,
+    // Reserve independent capacity so ordinary samples cannot evict slow requests.
+    remaining_slow: usize,
+    remaining_ordinary: usize,
+    pub dropped_slow: u64,
+    pub dropped_ordinary: u64,
+}
+
+impl SlowQueries {
+    pub fn new(dir: &Path, origin: Instant) -> Result<Self> {
+        Ok(Self {
+            writer: BufWriter::new(File::create(dir.join("slow_queries.jsonl"))?),
+            origin,
+            remaining_slow: 4096,
+            remaining_ordinary: 1024,
+            dropped_slow: 0,
+            dropped_ordinary: 0,
+        })
+    }
+
+    pub fn record(
+        &mut self,
+        round: usize,
+        run: &str,
+        completion: &Completion,
+        ordinal: u64,
+    ) -> Result<()> {
+        let Some(request) = &completion.output.query else {
+            return Ok(());
+        };
+        let elapsed = completion.finished - completion.planned;
+        let slow = elapsed >= Duration::from_millis(250);
+        if !slow && !ordinal.is_multiple_of(20) {
+            return Ok(());
+        }
+        let (remaining, dropped) = if slow {
+            (&mut self.remaining_slow, &mut self.dropped_slow)
+        } else {
+            (&mut self.remaining_ordinary, &mut self.dropped_ordinary)
+        };
+        if *remaining == 0 {
+            *dropped += 1;
+            return Ok(());
+        }
+        *remaining -= 1;
+        let offset = |at: Instant| (at - self.origin).as_micros() as u64;
+        let micros = |d: Duration| d.as_micros() as u64;
+        let out = &completion.output;
+        let record = json!({
+            "run_id": run, "round_id": round, "name": completion.name,
+            "query_id": request.id, "window_hot": request.window_hot,
+            "slow": slow, "planned_offset_us": offset(completion.planned),
+            "submitted_offset_us": completion.submitted_at.map(offset), "finished_offset_us": offset(completion.finished),
+            "latency_us": micros(elapsed), "engine_latency_us": out.engine_latency.map(micros),
+            "scheduling_us": completion.submitted_at.map(|s| micros(s-completion.planned)),
+            "progress_us": request.progress_us, "index_wait_us": out.index_wait.map(micros),
+            "lag": out.lag, "first_batch_us": out.first.map(micros),
+            "rows": out.rows, "returned_bytes": out.bytes,
+            "query_open_us": request.query_open_us, "cursor_to_eof_us": request.cursor_to_eof_us,
+            "first_batch_exec_us": request.first_batch_exec_us, "stream_drain_us": request.stream_drain_us,
+        });
+        serde_json::to_writer(&mut self.writer, &record)?;
+        self.writer.write_all(b"\n")?;
+        Ok(())
+    }
+
+    pub fn flush(&mut self) -> Result<()> {
+        Ok(self.writer.flush()?)
+    }
 }

@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use tokio::task::JoinSet;
 
 use crate::Result;
-use crate::metrics::{Metrics, snapshot};
+use crate::metrics::{Metrics, SlowQueries, snapshot};
 use crate::operation::{self, Completion, ExecutionContext, Job};
 use crate::resources::{self, Sampler};
 use crate::schedule::{self, Clock, Keys};
@@ -30,6 +30,8 @@ pub struct Run<'a> {
     pub db: &'a Database<S3Store>,
     pub keys: Keys,
     pub intervals: File,
+    pub slow_queries: SlowQueries,
+    pub profile: &'a mut crate::profile::Profile,
     pub origin: Instant,
     pub id: &'a str,
     pub live_rows: u64,
@@ -263,6 +265,7 @@ impl Lane {
                 generator: run.generator.clone(),
                 deadline: Duration::from_secs(run.cfg.deadline_seconds),
                 drain: Duration::from_secs(run.cfg.drain_seconds),
+                analytical_query_threads: run.cfg.analytical_query_threads,
                 hot_window_percent: run.cfg.hot_window_percent,
                 active_rows: run.cfg.active_rows,
                 submissions,
@@ -277,7 +280,7 @@ impl Lane {
     }
 }
 
-fn account(metrics: &mut Metrics, completion: &Completion, end: Instant) {
+fn account(metrics: &mut Metrics, completion: &Completion, end: Instant) -> u64 {
     let item = metrics.entry(completion.name.clone()).or_default();
     if let Some(started) = completion.submitted_at {
         item.submitted += 1;
@@ -326,6 +329,7 @@ fn account(metrics: &mut Metrics, completion: &Completion, end: Instant) {
             item.index_wait.record(index_wait);
         }
     }
+    item.finished
 }
 
 #[derive(Default)]
@@ -399,7 +403,7 @@ fn finding(code: &str, observed: Value, limit: Value) -> Value {
 impl Run<'_> {
     /// Run a read-only warmup window to populate query caches before timed rounds start.
     /// Warmup traffic is excluded from `intervals.jsonl` and round latency histograms.
-    pub async fn warmup(&self, read_rate: f64, duration: Duration) -> Result<Value> {
+    pub async fn warmup(&mut self, read_rate: f64, duration: Duration) -> Result<Value> {
         let settings = self.cfg;
         let start = Instant::now();
         let end = start + duration;
@@ -423,21 +427,28 @@ impl Run<'_> {
         let mut timeouts = 0u64;
         let mut first_error: Option<String> = None;
 
-        let mut account_warmup = |completion: Completion| {
-            if completion.submitted_at.is_some() {
-                submitted += 1;
-            }
-            if let Some(error) = completion.error {
-                if completion.output.timeout {
-                    timeouts += 1;
-                } else {
-                    errors += 1;
-                    first_error.get_or_insert(error);
+        let run_id = self.id;
+        let mut counts = BTreeMap::<String, u64>::new();
+        let mut account_warmup =
+            |samples: &mut SlowQueries, completion: Completion| -> Result<()> {
+                if completion.submitted_at.is_some() {
+                    submitted += 1;
                 }
-            } else {
-                completed += 1;
-            }
-        };
+                if let Some(error) = completion.error {
+                    if completion.output.timeout {
+                        timeouts += 1;
+                    } else {
+                        errors += 1;
+                        first_error.get_or_insert(error);
+                    }
+                } else {
+                    completed += 1;
+                    let ordinal = counts.entry(completion.name.clone()).or_default();
+                    *ordinal += 1;
+                    samples.record(0, run_id, &completion, *ordinal)?;
+                }
+                Ok(())
+            };
 
         loop {
             let now = Instant::now();
@@ -462,7 +473,7 @@ impl Run<'_> {
             }
             reads.dispatch(self);
             while let Some(completion) = reads.tasks.try_join_next() {
-                account_warmup(completion?);
+                account_warmup(&mut self.slow_queries, completion?)?;
             }
             if reads.clock.next >= end && reads.done() && now >= end {
                 break;
@@ -487,9 +498,10 @@ impl Run<'_> {
                 _ = tokio::time::sleep_until(wake.into()) => None,
             };
             if let Some(completion) = joined {
-                account_warmup(completion?);
+                account_warmup(&mut self.slow_queries, completion?)?;
             }
         }
+        self.slow_queries.flush()?;
         if let Some(error) = first_error {
             return Err(format!("warmup encountered {errors} query error(s): {error}").into());
         }
@@ -559,6 +571,12 @@ impl Run<'_> {
         let settings = self.cfg;
         let start = Instant::now();
         let end = start + duration;
+        let mut capture = if settings.perf_round == Some(round_id) {
+            self.profile
+                .start(round_id, start, duration, settings.perf_seconds)
+        } else {
+            None
+        };
         let drain_deadline = end + Duration::from_secs(settings.drain_seconds);
         let mut reads = Lane::new(
             Clock::new(
@@ -588,6 +606,7 @@ impl Run<'_> {
         let mut next_tick = start + Duration::from_secs(1);
         let before = boundary(&self.table, self.db)?;
         let mut load_end = None;
+        let mut load_run_delay = None;
         let mut trace_digest = Sha256::new();
         let mut write_rows = 0u64;
         let mut completed_queries = 0u64;
@@ -676,7 +695,9 @@ impl Run<'_> {
                             completed_queries += 1;
                         }
                     }
-                    account(&mut metrics, &completion, end);
+                    let ordinal = account(&mut metrics, &completion, end);
+                    self.slow_queries
+                        .record(round_id, self.id, &completion, ordinal)?;
                     account(&mut interval, &completion, end);
                 }
             }
@@ -703,7 +724,9 @@ impl Run<'_> {
                 peaks.observe(&res, disk);
                 let phase = if load_end.is_some() { "drain" } else { "load" };
                 if now >= end && load_end.is_none() {
+                    drop(capture.take());
                     load_end = Some(engine_boundary.clone());
+                    load_run_delay = resources::run_delay_since(&first_resources, &res);
                 }
                 for lane in [&reads, &writes] {
                     for (name, submissions) in &lane.submissions {
@@ -769,7 +792,9 @@ impl Run<'_> {
                         completed_queries += 1;
                     }
                 }
-                account(&mut metrics, &completion, end);
+                let ordinal = account(&mut metrics, &completion, end);
+                self.slow_queries
+                    .record(round_id, self.id, &completion, ordinal)?;
                 account(&mut interval, &completion, end);
             }
         }
@@ -807,6 +832,7 @@ impl Run<'_> {
                 break outcome;
             }
         };
+        self.slow_queries.flush()?;
         let after = boundary(&self.table, self.db)?;
         let drain_ms = end.elapsed().as_millis() as u64;
         let mut findings = Vec::new();
@@ -1004,6 +1030,9 @@ impl Run<'_> {
             "peak_disk_bytes": peaks.disk,
             "max_host_cpu_percent": peaks.cpu,
             "process_cpu_seconds": peaks.last_cpu.zip(peaks.initial_cpu).map(|(end_cpu, start_cpu)| end_cpu - start_cpu),
+            "slow_queries_dropped_run_total": self.slow_queries.dropped_slow,
+            "ordinary_samples_dropped_run_total": self.slow_queries.dropped_ordinary,
+            "thread_run_delay_s": load_run_delay,
             "thread_cpu_seconds": peaks.thread_cpu_seconds(),
             "checkpoint_advances": checkpoint_advances,
             "planned_trace_sha256": format!("{:x}", trace_digest.finalize()),

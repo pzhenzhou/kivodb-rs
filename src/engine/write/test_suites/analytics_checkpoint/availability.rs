@@ -548,6 +548,8 @@ async fn exact_batch_reads_shared_selection_page_once() {
         writer.publish_checkpoint().unwrap().wait().await.unwrap();
         writer.discard_local_checkpoint().await.unwrap();
     }
+    // Start with a cold selection page even when publication warmed ReadCache.
+    crate::query::cache_tests::clear(&writer.inner.service.queries).await;
     store.reads.lock().unwrap().clear();
     let put = writer.put(batch((0..32).collect())).await.unwrap();
     writer.await_queryable(put.revision()).await.unwrap();

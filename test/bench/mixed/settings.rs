@@ -58,12 +58,18 @@ pub struct Settings {
     pub batch_rows: usize,
     pub read_qps: f64,
     pub write_batches_per_sec: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analytical_query_threads: Option<std::num::NonZeroUsize>,
     pub read_concurrency: usize,
     pub write_concurrency: usize,
     pub queue_slots: usize,
     pub queue_bytes: usize,
     pub warmup_seconds: u64,
     pub round_seconds: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub perf_round: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub perf_seconds: Option<u64>,
     #[serde(default, with = "humantime_serde")]
     pub duration: Option<Duration>,
     pub steps: Vec<f64>,
@@ -107,12 +113,15 @@ impl Default for Settings {
             batch_rows: 16,
             read_qps: 12.0,
             write_batches_per_sec: 12.0,
+            analytical_query_threads: None,
             read_concurrency: 4,
             write_concurrency: 2,
             queue_slots: 64,
             queue_bytes: 64 * 1024 * 1024,
             warmup_seconds: 0,
             round_seconds: 2,
+            perf_round: None,
+            perf_seconds: None,
             duration: None,
             steps: vec![1.0],
             read_steps: Vec::new(),
@@ -179,7 +188,7 @@ impl Settings {
                 lexopt::Arg::Long("bench") => {}
                 lexopt::Arg::Long("help") | lexopt::Arg::Short('h') => {
                     println!(
-                        "kivodb-bench [--config FILE] [--schema SQL] [--workload TOML] [--run-kind smoke|performance]\n  --read-qps N --write-batches-per-sec N | --target-ops N --read-write-ratio R:W\n  --warmup-seconds N --duration 20m|1h | --round-seconds N\n  --preload-rows N | --row-steps 1000000,2000000,3000000\n  --insert-weight 85 --update-weight 10 --correct-weight 3 --delete-weight 2\n  --queries id1,id2 --hot-window-percent 70 --pk-lookup-batch 16\n  --batch-rows N --preload-batch-rows N --rows-per-event-hour N --queue-bytes N\n  --read-concurrency N --write-concurrency N --steps 0.5,1,2\n  --policies real_time,indexed,wait_indexed --output DIR --engine-config FILE"
+                        "kivodb-bench [--config FILE] [--schema SQL] [--workload TOML] [--run-kind smoke|performance]\n  --read-qps N --write-batches-per-sec N | --target-ops N --read-write-ratio R:W\n  --perf-round N --perf-seconds S (Linux CPU profile; default 60s)\n  --warmup-seconds N --duration 20m|1h | --round-seconds N\n  --preload-rows N | --row-steps 1000000,2000000,3000000\n  --insert-weight 85 --update-weight 10 --correct-weight 3 --delete-weight 2\n  --queries id1,id2 --hot-window-percent 70 --pk-lookup-batch 16\n  --batch-rows N --preload-batch-rows N --rows-per-event-hour N --queue-bytes N\n  --analytical-query-threads N --read-concurrency N --write-concurrency N --steps 0.5,1,2\n  --policies real_time,indexed,wait_indexed --output DIR --engine-config FILE"
                     );
                     return Ok(None);
                 }
@@ -262,6 +271,12 @@ impl Settings {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.perf_round == Some(0) {
+            return Err("--perf-round must be at least 1".into());
+        }
+        if self.perf_seconds == Some(0) {
+            return Err("--perf-seconds must be at least 1".into());
+        }
         if self.steps.is_empty()
             || self.policies.is_empty()
             || self

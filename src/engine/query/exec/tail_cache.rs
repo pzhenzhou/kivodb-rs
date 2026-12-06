@@ -14,13 +14,13 @@ use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, SchemaRef};
 use arrow_select::{concat, take};
 
-use super::tail_filter::TailFilter;
 use crate::common::identity::{LogIdentity, RunId};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::domain::record::RecordBody;
 use crate::query::dynamic::extract::{self as dynamic_extract, VirtualDynamicColumn};
 use crate::query::snapshot::QuerySnapshot;
+use crate::query::source::filter::ScanFilter;
 use crate::storage::runs::TailBounds;
 
 /// Number of contiguous revisions coalesced into one sealed analytical Tail block.
@@ -99,7 +99,7 @@ impl SealedTailBlock {
         self.batch.num_columns()
     }
 
-    pub(in crate::query) fn may_match(&self, filter: &TailFilter) -> bool {
+    pub(in crate::query) fn may_match(&self, filter: &ScanFilter) -> bool {
         !filter.has_bound_checks() || filter.may_match_bounds(&self.bounds)
     }
 
@@ -153,19 +153,8 @@ impl SealedTailBlock {
                 .ok_or_else(|| failure::corrupt("Tail virtual Dynamic source outside block"))?;
             let extracted = dynamic_extract::extract_from_unshredded(source, spec)?;
             let added_bytes = extracted.get_array_memory_size();
-            let (full, inserted) = {
-                let mut map = self.virtuals.lock().map_err(|_| poisoned())?;
-                if let Some(existing) = map.get(&key) {
-                    (existing.clone(), false)
-                } else {
-                    map.insert(key, extracted.clone());
-                    (extracted, true)
-                }
-            };
-            if inserted {
-                cache.account_virtual_bytes(&self.key, added_bytes)?;
-            }
-            let decoded_rows = if inserted { total as u64 } else { 0 };
+            let full = cache.admit_virtual(self, key, extracted, added_bytes)?;
+            let decoded_rows = total as u64;
             return Ok((select_rows(&full, rows)?, decoded_rows));
         }
         let sliced = self.select_column(spec.source_index, rows)?;
@@ -212,13 +201,7 @@ pub(in crate::query) struct TailCache {
 }
 
 impl TailCache {
-    pub(in crate::query) fn new(cache_memory_bytes: u64) -> Self {
-        let capacity_bytes = if cache_memory_bytes == 0 {
-            0
-        } else {
-            (usize::try_from(cache_memory_bytes / 8).unwrap_or(usize::MAX))
-                .clamp(16 << 20, 128 << 20)
-        };
+    pub(in crate::query) fn new(capacity_bytes: usize) -> Self {
         Self {
             capacity_bytes,
             state: Mutex::new(CacheState {
@@ -333,9 +316,17 @@ impl TailCache {
         let Some(built) = build_block(snapshot, key.clone(), start_rev, end_rev)? else {
             return Ok(None);
         };
+        self.admit_block(built).map(Some)
+    }
+
+    fn admit_block(
+        &self,
+        built: Arc<SealedTailBlock>,
+    ) -> Result<Arc<SealedTailBlock>, EngineError> {
+        let key = built.key.clone();
         let block_bytes = built.base_bytes;
         if block_bytes > self.capacity_bytes {
-            return Ok(Some(built));
+            return Ok(built);
         }
         let mut evicted = Vec::new();
         let chosen = {
@@ -346,61 +337,65 @@ impl TailCache {
                 state.bytes = state.bytes.saturating_add(block_bytes);
                 state.entries.insert(key.clone(), built.clone());
                 state.order.push_back(key);
-                evict_over_capacity(&mut state, self.capacity_bytes, None, &mut evicted);
+                evict_over_capacity(&mut state, self.capacity_bytes, &mut evicted);
                 self.entry_count
                     .store(state.entries.len(), Ordering::Relaxed);
                 built
             }
         };
         drop(evicted);
-        Ok(Some(chosen))
+        Ok(chosen)
     }
 
-    fn account_virtual_bytes(
+    /// The state lock serializes publication and eviction. A virtual map is always
+    /// locked second. An evicted block can still serve its existing query.
+    fn admit_virtual(
         &self,
-        keep: &TailBlockKey,
-        added_bytes: usize,
-    ) -> Result<(), EngineError> {
-        if added_bytes == 0 || !self.is_enabled() {
-            return Ok(());
-        }
+        block: &SealedTailBlock,
+        key: VirtualColumnKey,
+        column: ArrayRef,
+        bytes: usize,
+    ) -> Result<ArrayRef, EngineError> {
         let mut evicted = Vec::new();
         {
             let mut state = self.state.lock().map_err(|_| poisoned())?;
-            if state.entries.contains_key(keep) {
-                state.bytes = state.bytes.saturating_add(added_bytes);
-                evict_over_capacity(&mut state, self.capacity_bytes, Some(keep), &mut evicted);
-                self.entry_count
-                    .store(state.entries.len(), Ordering::Relaxed);
+            if !state
+                .entries
+                .get(&block.key)
+                .is_some_and(|resident| std::ptr::eq(resident.as_ref(), block))
+                || block.total_bytes().saturating_add(bytes) > self.capacity_bytes
+            {
+                return Ok(column);
             }
+            let mut virtuals = block.virtuals.lock().map_err(|_| poisoned())?;
+            if let Some(existing) = virtuals.get(&key) {
+                return Ok(existing.clone());
+            }
+            virtuals.insert(key, column.clone());
+            drop(virtuals);
+            state.bytes += bytes;
+            evict_over_capacity(&mut state, self.capacity_bytes, &mut evicted);
+            self.entry_count
+                .store(state.entries.len(), Ordering::Relaxed);
         }
-        drop(evicted);
-        Ok(())
+        Ok(column)
     }
 }
 
 fn evict_over_capacity(
     state: &mut CacheState,
     capacity_bytes: usize,
-    keep: Option<&TailBlockKey>,
     evicted: &mut Vec<Arc<SealedTailBlock>>,
 ) {
-    let mut skipped = VecDeque::new();
     while state.bytes > capacity_bytes {
-        let Some(oldest) = state.order.pop_front() else {
-            break;
-        };
-        if keep.is_some_and(|pinned| pinned == &oldest) {
-            skipped.push_back(oldest);
-            continue;
-        }
+        let oldest = state
+            .order
+            .pop_front()
+            .expect("resident bytes have an eviction key");
         if let Some(block) = state.entries.remove(&oldest) {
-            state.bytes = state.bytes.saturating_sub(block.total_bytes());
+            state.bytes -= block.total_bytes();
             evicted.push(block);
         }
-    }
-    while let Some(pinned) = skipped.pop_back() {
-        state.order.push_front(pinned);
     }
 }
 
@@ -484,4 +479,43 @@ fn poisoned() -> EngineError {
         component: "tail block cache",
         reason: "cache state unavailable".into(),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn oversized_virtual_result_stays_outside_resident_tail_budget() {
+    use arrow_array::Int32Array;
+    use arrow_schema::Schema;
+    let key = TailBlockKey {
+        identity: LogIdentity {
+            table_id: "t".into(),
+            history_epoch: "h".into(),
+        },
+        anchor_run: RunId::fresh(),
+        block_index: 0,
+    };
+    let cache = TailCache::new(128);
+    let block = Arc::new(SealedTailBlock {
+        key: key.clone(),
+        batch: RecordBatch::new_empty(Arc::new(Schema::empty())),
+        bounds: TailBounds {
+            columns: Vec::new(),
+        },
+        spans: Box::default(),
+        virtuals: Mutex::default(),
+        base_bytes: 96,
+    });
+    cache.admit_block(block.clone()).unwrap();
+    let column: ArrayRef = Arc::new(Int32Array::from_iter_values(0..128));
+    let key = VirtualColumnKey {
+        source_index: 0,
+        path_text: "$.x".into(),
+        target_type: DataType::Int32,
+    };
+    let result = cache
+        .admit_virtual(&block, key, column.clone(), column.get_array_memory_size())
+        .unwrap();
+    assert!(Arc::ptr_eq(&result, &column));
+    assert!(block.virtuals.lock().unwrap().is_empty());
+    assert_eq!(block.total_bytes(), 96);
 }

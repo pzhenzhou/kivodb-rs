@@ -10,6 +10,7 @@ use crate::checkpoint::compaction::{
 };
 use crate::domain::error::EngineError;
 use crate::resources::{Claim, Retained};
+use crate::write::lanes::MaintenanceHost;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
@@ -39,6 +40,10 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
         .collect();
     let files = fixture_files(&reader, snapshot.clone()).await;
     assert_eq!(files.len(), 2);
+    // This test owns the uncertain publication and its explicit resume.
+    // Claim the automatic turn before making this compaction selectable.
+    crate::write::tests::until(|| table.inner.try_claim_maintenance()).await;
+    table.inner.begin_maintenance_turn();
     table
         .bind_analytics_compaction(Readers {
             files: Arc::new(FilesFixture {
@@ -76,6 +81,7 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
         table.resume_publication(&id).unwrap().wait().await.unwrap(),
         second.revision()
     );
+    table.inner.release_maintenance();
     let attempts = memory.attempts.lock().unwrap().clone();
     assert!(attempts.iter().all(
         |(bytes, condition)| bytes.as_slice() == attempts[0].0.as_slice()
