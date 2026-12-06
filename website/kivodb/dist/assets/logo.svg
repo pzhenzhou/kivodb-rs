@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 204 56" role="img" aria-labelledby="title">
+  <title id="title">kivodb</title>
+  <g transform="translate(7 0) skewX(-7)" fill="none" stroke="#D53740" stroke-width="7" stroke-linejoin="round">
+    <path d="M6 5v44m22-30L7 34m10-7 14 22M41 20v29M54 19l11 30h3l12-30"/>
+    <ellipse cx="99" cy="34" rx="13" ry="13.5"/>
+    <path d="M147 5v44m0-15c0-18-26-18-26 0s26 18 26 0ZM162 5v44m0-15c0-18 26-18 26 0s-26 18-26 0Z"/>
+    <path d="M41 7v7" stroke-width="8"/>
+  </g>
+</svg>
