@@ -657,10 +657,8 @@ fn process_cpu_seconds() -> f64 {
     };
     // SAFETY: t is writable and initialized; clock_gettime writes exactly one
     // timespec. The process CPU clock does not accept any other pointer.
-    assert_eq!(
-        unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t) },
-        0
-    );
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t) };
+    assert_eq!(rc, 0);
     t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
 }
 

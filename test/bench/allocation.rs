@@ -42,6 +42,7 @@ fn add(size: usize, realloc: bool, moved: usize) {
 // failures are ignored. Returned pointers are never dereferenced by the counter.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: Forwards the caller-validated `GlobalAlloc::alloc` layout directly to `BackingAllocator`.
         let p = unsafe { BackingAllocator.alloc(layout) };
         if !p.is_null() {
             add(layout.size(), false, 0);
@@ -50,6 +51,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: Forwards the caller-validated `GlobalAlloc::alloc_zeroed` layout directly to `BackingAllocator`.
         let p = unsafe { BackingAllocator.alloc_zeroed(layout) };
         if !p.is_null() {
             add(layout.size(), false, 0);
@@ -58,6 +60,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: Forwards the caller-validated `GlobalAlloc::realloc` arguments directly to `BackingAllocator`.
         let p = unsafe { BackingAllocator.realloc(ptr, layout, size) };
         if !p.is_null() {
             add(
@@ -70,6 +73,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Forwards the caller-validated `GlobalAlloc::dealloc` pointer and layout to `BackingAllocator`.
         unsafe { BackingAllocator.dealloc(ptr, layout) }
     }
 }

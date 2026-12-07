@@ -5,11 +5,10 @@ check to a written rule wherever one exists.
 
 ## rustfmt
 
-`rustfmt.toml` already enforces import granularity (`Module`), import grouping
-(`StdExternalCrate`), comment normalization and macro formatting. CI runs
-`cargo fmt --check`.
-
-Proposed addition: `hex_literal_case = "Lower"` ([style-rules.md](style-rules.md) §2).
+`rustfmt.toml` enforces import granularity (`Module`), import grouping
+(`StdExternalCrate`), comment normalization, macro formatting, and lowercase hex
+literals (`hex_literal_case = "Lower"`, [style-rules.md](style-rules.md) §2). CI
+runs `cargo fmt --check`.
 
 ## Lints already enforced
 
@@ -24,10 +23,12 @@ lints therefore already fail the build:
 | `clippy::len_without_is_empty` | API sets together (style-rules §11) |
 | `clippy::wrong_self_convention` | `as_`, `to_`, `into_` prefixes (style-rules §9) |
 | `clippy::await_holding_lock` | No sync guard across `.await` (concurrency §1, §3 P2) |
+| `clippy::fn_params_excessive_bools` | Enum instead of excessive `bool` parameters (style-rules §4; enabled in `Cargo.toml` `[lints.clippy]`) |
+| `clippy::undocumented_unsafe_blocks` | `// SAFETY:` comments on every `unsafe` block (style-rules §11; enabled in `Cargo.toml` `[lints.clippy]`) |
 
 ## Lints to enable after migration
 
-These lints are not in clippy's default set. Enabling one before the matching
+These lints are not enabled yet. Enabling one before the matching
 migration fails CI on existing code. Enable each in `Cargo.toml` `[lints]`
 after the refactoring procedure in SKILL.md removes the last violation of its
 rule.
@@ -35,9 +36,7 @@ rule.
 | Lint | Group | Rule |
 |---|---|---|
 | `clippy::wildcard_imports` | pedantic | No glob imports (style-rules §1). Allows `use super::*` in tests by default. |
-| `clippy::fn_params_excessive_bools` | pedantic | Enum instead of `bool` (style-rules §4) |
 | `clippy::large_futures` | pedantic | Futures too large to move cheaply (concurrency §3) |
-| `clippy::undocumented_unsafe_blocks` | restriction | `// SAFETY:` comments (style-rules §11) |
 | `clippy::unwrap_used` | restriction | `expect` over `unwrap` (style-rules §11). Allow in tests with `allow-unwrap-in-tests` in `clippy.toml`. |
 | `clippy::significant_drop_tightening` | nursery | Release guards early (concurrency §2, §3 P3). Nursery lints can change; check results by hand. |
 | `missing_docs` | rustc | Public API documentation (style-rules §10) |
@@ -95,3 +94,17 @@ Run it for every code change. Allowlist and remediation rules:
   dedicated refactoring tasks using the migration procedure in `SKILL.md`.
   After removing debt, regenerate the file with
   `deslop-please --update-allow .agents/deslop-allow` and review the diff.
+
+## `scripts/check-repo-invariants.py`
+
+Run `python3 scripts/check-repo-invariants.py` on every code or documentation
+change. It enforces deterministic repository invariants without requiring prose
+reminders:
+
+- No `#![feature(...)]` attributes under `src/` or `test/` (style-rules §11).
+- Exact version alignment across all `arrow-*` and `parquet-variant*` crates in `Cargo.toml`.
+- Declared top-level `src/` layout with no loose `.rs` files and `#[cfg(test)]`-only `src/golden/`.
+- Top-level architectural dependency redlines (`common` isolated from other layers, DataFusion, and S3 clients; `object_store` limited to `common`; `catalog` isolated from engine runtime layers; `storage` isolated from upper execution and directory layers).
+- Parity between `.agents/skills/`, `.claude/skills/` symlinks, and `AGENTS.md`.
+- Valid local Markdown links and concrete repo paths in agent and design docs.
+- No production `thread::spawn` and no unreviewed `catch_unwind` under `src/` (concurrency §1, style-rules §11).
