@@ -213,6 +213,9 @@ async fn t19_states_match_on_base_tail_and_increment() {
             } else {
                 assert_eq!(cells(&strict.unwrap(), 0), vec![ScalarValue::Int64(number)]);
             }
+            // Escaped result buffers retain their query-memory lease. Release
+            // the validated result before asserting that all memory is free.
+            drop(batches);
             released(&db, &table).await;
             let tolerant = run(&table, &format!("SELECT try_variant_get(value, '{sql_path}', 'BIGINT') FROM states WHERE id = {row}")).await;
             assert!(

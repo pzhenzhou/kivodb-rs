@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use datafusion::common::Result;
+use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
@@ -70,6 +70,20 @@ impl OperatorPool {
         let excess = bytes - covered;
         if excess != 0 {
             if checked {
+                // A spillable operator needs another input batch to initiate a spill.
+                // Its first batch (including after a spill) can use the full limit.
+                if reservation.consumer().can_spill()
+                    && consumer.covered.saturating_add(consumer.excess.size()) > 0
+                    && let MemoryLimit::Finite(limit) = self.memory_limit()
+                {
+                    let headroom = self.minimum.min(limit / 8);
+                    if self.reserved().saturating_add(excess) > limit - headroom {
+                        return Err(DataFusionError::ResourcesExhausted(format!(
+                            "{} needs {headroom} bytes of scan headroom",
+                            self.name()
+                        )));
+                    }
+                }
                 consumer.excess.try_grow(excess)?;
             } else {
                 consumer.excess.grow(excess);
@@ -182,4 +196,25 @@ fn operator_credit_is_charged_once_and_returns_on_last_release() {
     drop((a, b));
     assert!(owner.upgrade().is_none());
     assert_eq!(shared.reserved(), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn spillable_growth_keeps_scan_headroom_after_the_first_batch() {
+    let registration = crate::query::tests::registration();
+    let pool: Arc<dyn MemoryPool> = Arc::new(OperatorPool::new(registration, 1024));
+    let MemoryLimit::Finite(limit) = pool.memory_limit() else {
+        panic!("bounded query");
+    };
+    let spillable = MemoryConsumer::new("sort")
+        .with_can_spill(true)
+        .register(&pool);
+    let scan = MemoryConsumer::new("scan").register(&pool);
+    let headroom = 1024.min(limit / 8);
+    spillable.try_grow(limit - headroom).unwrap();
+    assert!(spillable.try_grow(1).is_err());
+    scan.try_grow(headroom).unwrap();
+    scan.free();
+    spillable.free();
+    spillable.try_grow(limit).unwrap();
 }

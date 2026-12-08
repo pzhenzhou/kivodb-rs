@@ -25,6 +25,8 @@ use futures_util::StreamExt;
 use super::scan::ScanContext;
 use super::table::KivoTable;
 use super::views;
+#[cfg(test)]
+use crate::common::config::QueryConfig;
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
 use crate::query::error::{from_datafusion, from_sql};
@@ -55,11 +57,24 @@ pub(in crate::query) async fn plan(
         sql,
         &[],
         context.base.reads.registration.memory().clone(),
-        context.partitions,
+        config(
+            context.partitions,
+            QueryConfig::default().operator_min_bytes as usize,
+        ),
         disk,
     )
     .await?;
     execute(frame, &context.base.reads.registration).await
+}
+
+/// Keep the merge reservation within the admitted per-operator minimum.
+pub(in crate::query) fn config(partitions: usize, operator_minimum: usize) -> SessionConfig {
+    let mut config = SessionConfig::new()
+        .with_target_partitions(partitions)
+        .with_information_schema(false);
+    let merge = &mut config.options_mut().execution.sort_spill_reservation_bytes;
+    *merge = (*merge).min(operator_minimum);
+    config
 }
 
 /// Bind SQL once using the table definition. Physical scan preparation starts
@@ -70,15 +85,12 @@ pub(in crate::query) async fn bind(
     sql: &str,
     params: &[ArrayRef],
     memory: Arc<dyn MemoryPool>,
-    partitions: usize,
+    config: SessionConfig,
     disk: Arc<DiskManager>,
 ) -> Result<BoundFrame, EngineError> {
     let mut builder = RuntimeEnvBuilder::new().with_memory_pool(memory);
     builder.disk_manager = Some(disk);
     let runtime = builder.build_arc().map_err(from_datafusion)?;
-    let config = SessionConfig::new()
-        .with_target_partitions(partitions)
-        .with_information_schema(false);
     let state = SessionStateBuilder::new()
         .with_config(config)
         .with_runtime_env(runtime)

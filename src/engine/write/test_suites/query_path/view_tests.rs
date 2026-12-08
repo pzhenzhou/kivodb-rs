@@ -322,11 +322,11 @@ async fn view_group_sort_respects_bounded_query_memory() {
         assert_eq!(row, 50000);
     }
     trace.reference(false);
-    for _ in 0..3 {
+    for limit in [16 << 20, (16 << 20) - (256 << 10), 16 << 20] {
         let mut request = QueryRequest::new(
             "SELECT a,variant_to_json(value) AS payload FROM view_spill ORDER BY payload,a",
         );
-        request.memory_bytes = Some(16 << 20);
+        request.memory_bytes = Some(limit);
         request.threads = std::num::NonZeroUsize::new(1);
         let mut cursor = table.query(request).await.unwrap();
         let mut count = 0;

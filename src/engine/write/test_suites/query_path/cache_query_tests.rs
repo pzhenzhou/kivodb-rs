@@ -20,6 +20,7 @@ async fn populated() -> Fixture {
 
 async fn populated_with_cache(memory: u64, disk: u64) -> Fixture {
     let mut fixture = Fixture::with_cache(memory, disk).await;
+    cache_tests::ready(&fixture.table.inner.service.queries).await;
     fixture.put((0..256).collect(), 0).await;
     fixture.checkpoint().await;
     fixture.put(vec![3, 7, 19], 1).await;
@@ -287,7 +288,6 @@ async fn c5_checkpoint_warms_read_cache_for_first_query() {
     // Do NOT read or prime the cache before this check: checkpoint write-through
     // warm-up must populate footer, segments, and deletion objects immediately
     // after confirmed S3 upload.
-    cache_tests::flush_bytes(&fixture.table.inner.service.queries).await;
     fixture.reset_reads();
     let cache_before = fixture.db.cache_sample();
     let scan_before = fixture.table.read_sample();
@@ -299,7 +299,14 @@ async fn c5_checkpoint_warms_read_cache_for_first_query() {
         "first query after checkpoint should hit warmed cache with 0 origin range reads"
     );
     assert_eq!(cache_after.miss_bytes[1], cache_before.miss_bytes[1]);
-    assert!(cache_after.hit_bytes[1] > cache_before.hit_bytes[1]);
+    assert!(cache_after.hit_bytes[0] > cache_before.hit_bytes[0]);
+    assert_eq!(cache_after.work.device_write_bytes, Some(0));
+    assert_eq!(
+        cache_after.work.device_read_bytes,
+        cache_before.work.device_read_bytes
+    );
+    assert_eq!(cache_after.work.crc_bytes, cache_before.work.crc_bytes);
+    assert_eq!(cache_after.work.hash_bytes, cache_before.work.hash_bytes);
     let hits: u64 = cache_after
         .hit_bytes
         .iter()

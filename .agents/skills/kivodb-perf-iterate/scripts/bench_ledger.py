@@ -5,12 +5,15 @@ Subcommands:
   inspect        Print a compact diagnostic digest of `report.json` (and optional `intervals.jsonl`),
                  including normalized per-unit work, stage costs, and background/work-shift lag.
   check-contract Verify that baseline and candidate reports share the locked benchmark contract.
+  preflight      Verify git diff respects immutable evaluator files and leaves no `PERF_PROBE:` markers.
   record         Append one sanitized, tab-separated row to `tmp/<task-name>/results.tsv`.
 """
 import argparse
 from collections import Counter
 import json
 from pathlib import Path
+import re
+import subprocess
 import sys
 
 LEDGER_COLUMNS = [
@@ -29,8 +32,13 @@ LEDGER_COLUMNS = [
     'cpu_s',
     'layer',
     'status',
+    'evidence',
     'hypothesis',
 ]
+
+IMMUTABLE_PREFIXES = ('test/bench/workloads/',)
+IMMUTABLE_FILES = {'test/bench/mixed/round.rs'}
+PROBE_MARKER = 'PERF_PROBE:'
 
 LAYER_CHOICES = ('-', 'baseline', 'probe', 'mechanism', 'layout', 'local', 'cleanup')
 
@@ -518,6 +526,89 @@ def resolve_layer(layer, status):
     return '-'
 
 
+def run_git(repo, *git_args):
+    proc = subprocess.run(
+        ['git', '-C', str(repo), *git_args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise SystemExit(f'git {" ".join(git_args)} failed: {proc.stderr.strip()}')
+    return proc.stdout
+
+
+def changed_repo_files(repo, base_ref=None):
+    files = set()
+    if base_ref:
+        out = run_git(repo, 'diff', '--name-only', base_ref)
+        files.update(line.strip() for line in out.splitlines() if line.strip())
+    else:
+        for diff_args in (('diff', '--name-only'), ('diff', '--cached', '--name-only')):
+            out = run_git(repo, *diff_args)
+            files.update(line.strip() for line in out.splitlines() if line.strip())
+    untracked = run_git(repo, 'ls-files', '--others', '--exclude-standard')
+    files.update(line.strip() for line in untracked.splitlines() if line.strip())
+    return sorted(files)
+
+
+def cargo_default_features_changed(repo, base_ref=None):
+    if base_ref:
+        diff_text = run_git(repo, 'diff', base_ref, '--', 'Cargo.toml')
+    else:
+        diff_text = run_git(repo, 'diff', '--', 'Cargo.toml') + '\n' + run_git(
+            repo, 'diff', '--cached', '--', 'Cargo.toml'
+        )
+    for line in diff_text.splitlines():
+        if line.startswith(('+', '-')) and not line.startswith(('+++', '---')):
+            if re.match(r'^[+-]\s*default\s*=\s*\[', line):
+                return True
+    return False
+
+
+def find_probe_markers(repo):
+    hits = []
+    for sub in ('src', 'test/bench'):
+        base = repo / sub
+        if not base.exists():
+            continue
+        for path in sorted(base.rglob('*.rs')):
+            rel = path.relative_to(repo).as_posix()
+            for lineno, line in enumerate(path.read_text().splitlines(), 1):
+                if PROBE_MARKER in line:
+                    hits.append(f'{rel}:{lineno}: {line.strip()}')
+    return hits
+
+
+def check_preflight(repo, mode='optimize', base_ref=None):
+    repo = Path(repo)
+    failures = []
+    changed = changed_repo_files(repo, base_ref=base_ref)
+    for rel in changed:
+        if rel in IMMUTABLE_FILES or rel.startswith(IMMUTABLE_PREFIXES):
+            failures.append(f'immutable evaluator file modified: {rel}')
+    if 'Cargo.toml' in changed and cargo_default_features_changed(repo, base_ref=base_ref):
+        failures.append('immutable Cargo.toml [features] default modified')
+    probes = find_probe_markers(repo)
+    if mode == 'optimize' and probes:
+        for hit in probes:
+            failures.append(f'leftover {PROBE_MARKER} marker in optimize mode: {hit}')
+    return failures, probes
+
+
+def cmd_preflight(args):
+    failures, probes = check_preflight(Path(args.repo), mode=args.mode, base_ref=args.base_ref)
+    if failures:
+        print('PREFLIGHT FAILED:', file=sys.stderr)
+        for item in failures:
+            print(f'  - {item}', file=sys.stderr)
+        raise SystemExit(1)
+    if args.mode == 'probe':
+        print(f'PREFLIGHT OK (probe mode; {len(probes)} {PROBE_MARKER} marker(s) present)')
+    else:
+        print('PREFLIGHT OK (optimize mode; immutable files intact, 0 leftover probe markers)')
+
+
 def cmd_record(args):
     _, candidate = load_report(args.report)
     if args.baseline:
@@ -533,6 +624,24 @@ def cmd_record(args):
     s = summarize_round(target)
     pass_round = candidate.get('highest_passing_round')
     layer = resolve_layer(args.layer, args.status)
+
+    if args.status == 'keep' and layer in ('-', 'baseline', 'probe'):
+        raise SystemExit(
+            f'refusing to record status=keep with layer={layer!r}; '
+            'use mechanism, layout, local, or cleanup (probes must use status=probe)'
+        )
+
+    evidence = args.evidence
+    if args.status == 'baseline':
+        evidence = evidence or '-'
+    else:
+        if not evidence:
+            raise SystemExit(
+                f'refusing to record status={args.status} without --evidence <measured-artifact-path>'
+            )
+        if not Path(evidence).exists():
+            raise SystemExit(f'evidence artifact does not exist: {evidence}')
+
     row = [
         args.iter,
         args.ref,
@@ -549,6 +658,7 @@ def cmd_record(args):
         f'{s["cpu_s"]:.1f}',
         layer,
         args.status,
+        evidence,
         args.hypothesis,
     ]
     line = '\t'.join(sanitize_tsv(v) for v in row) + '\n'
@@ -589,6 +699,20 @@ def main():
     p_check.add_argument('candidate', help='candidate report.json or run directory')
     p_check.set_defaults(func=cmd_check_contract)
 
+    p_pre = sub.add_parser(
+        'preflight',
+        help='verify diff keeps immutable evaluator files intact and leaves no PERF_PROBE: markers',
+    )
+    p_pre.add_argument(
+        '--mode',
+        default='optimize',
+        choices=('optimize', 'probe'),
+        help='optimize rejects PERF_PROBE: markers; probe allows them',
+    )
+    p_pre.add_argument('--base-ref', default=None, help='optional git ref to diff against instead of HEAD')
+    p_pre.add_argument('--repo', default='.', help='repository root path (default: current directory)')
+    p_pre.set_defaults(func=cmd_preflight)
+
     p_rec = sub.add_parser('record', help='append one iteration row to results.tsv')
     p_rec.add_argument('tsv', help='path to tmp/<task-name>/results.tsv')
     p_rec.add_argument('report', help='report.json file or run output directory')
@@ -606,6 +730,11 @@ def main():
         required=True,
         choices=('baseline', 'keep', 'discard', 'probe', 'invalid', 'crash'),
         help='iteration decision',
+    )
+    p_rec.add_argument(
+        '--evidence',
+        default=None,
+        help='path to measured artifact (report.json, profile log, profiler output) motivating this iteration; required unless status=baseline',
     )
     p_rec.add_argument('--hypothesis', required=True, help='short falsifiable hypothesis or description')
     p_rec.add_argument('--round', type=int, default=None, help='target round_id to summarize')

@@ -539,7 +539,9 @@ impl BaseScan {
                             failure::corrupt(format!("data object {}: {error}", object.key()))
                         })?;
                         Ok(CachedFooter {
-                            credit: None,
+                            bytes: 0,
+                            pins: None,
+                            _pin: None,
                             footer: opened.footer().clone(),
                             checksums,
                         })

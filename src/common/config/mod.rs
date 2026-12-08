@@ -45,6 +45,9 @@ pub use resources::{
 pub use sections::{
     CatalogConfig, CheckpointConfig, FORMAT_VERSION, S3Config, WalConfig, WriteConfig,
 };
+pub(crate) use threads::{
+    CHECKPOINT_BLOCKING_THREADS, INDEX_BLOCKING_THREADS, MAINTENANCE_BLOCKING_THREADS,
+};
 pub use threads::{ThreadConfig, ThreadGroups};
 pub use tree_build::TreeBuildConfig;
 

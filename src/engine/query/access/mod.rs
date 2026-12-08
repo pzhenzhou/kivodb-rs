@@ -311,7 +311,7 @@ impl Candidates {
 }
 
 /// One output column requested from a base file or live Tail scan.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum ProjectionSlot {
     Real(usize),
     Virtual(VirtualDynamicColumn),

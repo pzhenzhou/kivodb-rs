@@ -7,6 +7,9 @@ use foyer::{Code, Error, ErrorKind};
 use vortex::buffer::ByteBuffer;
 use vortex::scan::selection::Selection;
 
+use super::block::{ColumnKey, PhysicalColumn};
+use super::tail_block::{SealedTailBlock, TailBlockKey, TailField};
+use super::verified::VerifiedBytes;
 use crate::format::row_selection::SelectionPage;
 use crate::format::zonemap::bloom::Bloom;
 use crate::storage::analytics::ObjectRef;
@@ -20,10 +23,6 @@ pub(in crate::query) struct StoreKey {
 }
 
 impl StoreKey {
-    pub(super) fn identity(self) -> ([u8; 32], u64) {
-        (self.sha256, self.length)
-    }
-
     pub(super) fn new(object: &ObjectRef, kind: u8, segment: u32) -> Self {
         Self {
             sha256: *object.digest(),
@@ -58,32 +57,81 @@ impl Code for StoreKey {
     }
 }
 
+/// Disjoint immutable resident identities. Only stored byte keys are persisted.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(in crate::query) enum CacheKey {
+    Stored(StoreKey),
+    Column(Arc<ColumnKey>),
+    Tail(TailBlockKey),
+    TailPath(TailBlockKey, TailField),
+}
+
+impl CacheKey {
+    pub(super) fn weight(&self) -> usize {
+        let owned = match self {
+            Self::Column(key) => key.resident_bytes(),
+            Self::Tail(key) => key.owned_bytes(),
+            Self::TailPath(key, field) => {
+                key.owned_bytes()
+                    + field.path.capacity() * size_of::<String>()
+                    + field.path.iter().map(String::capacity).sum::<usize>()
+                    + field.target.size()
+            }
+            _ => 0,
+        };
+        size_of::<Self>() + owned + 256
+    }
+}
+
+impl Code for CacheKey {
+    fn encode(&self, writer: &mut impl Write) -> foyer::Result<()> {
+        match self {
+            Self::Stored(key) => {
+                1_u8.encode(writer)?;
+                key.encode(writer)
+            }
+            _ => Err(Error::new(ErrorKind::Unsupported, "key is memory-only")),
+        }
+    }
+
+    fn decode(reader: &mut impl Read) -> foyer::Result<Self> {
+        if u8::decode(reader)? != 1 {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "unsupported cache key version",
+            ));
+        }
+        Ok(Self::Stored(StoreKey::decode(reader)?))
+    }
+
+    fn estimated_size(&self) -> usize {
+        46
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(in crate::query) enum CacheValue {
     Bytes(ByteBuffer),
+    Verified(Arc<VerifiedBytes>),
+    Column(Arc<PhysicalColumn>),
+    Tail(Arc<SealedTailBlock>),
     Footer(super::CachedFooter),
-    Bloom {
-        bloom: Arc<super::Metadata<Bloom>>,
-        bytes: usize,
-    },
-    SelectionPages {
-        pages: Arc<super::Metadata<BTreeMap<u64, SelectionPage>>>,
-        bytes: usize,
-    },
-    Visible {
-        selection: Arc<super::Metadata<Option<Selection>>>,
-        bytes: usize,
-    },
+    Bloom(Arc<super::Metadata<Bloom>>),
+    SelectionPages(Arc<super::Metadata<BTreeMap<u64, SelectionPage>>>),
+    Visible(Arc<super::Metadata<Option<Selection>>>),
 }
 
 impl CacheValue {
     pub(super) fn weight(&self) -> usize {
         match self {
             Self::Bytes(bytes) => bytes.len(),
-            Self::Footer(cached) => cached.credit.as_ref().map_or(0, |p| p.num_permits()),
-            Self::Bloom { bytes, .. }
-            | Self::SelectionPages { bytes, .. }
-            | Self::Visible { bytes, .. } => *bytes,
+            Self::Verified(bytes) => VerifiedBytes::weight_for(bytes.bytes().len()),
+            Self::Column(column) => column.weight(),
+            Self::Tail(tail) => tail.weight(),
+            Self::Footer(cached) => cached.bytes,
+            Self::Bloom(value) => value.weight(),
+            Self::SelectionPages(value) => value.weight(),
+            Self::Visible(value) => value.weight(),
         }
     }
 }
@@ -92,12 +140,15 @@ impl Code for CacheValue {
     fn encode(&self, writer: &mut impl Write) -> foyer::Result<()> {
         match self {
             Self::Bytes(bytes) => writer.write_all(bytes.as_slice()).map_err(Error::io_error),
-            Self::Footer(_)
-            | Self::Bloom { .. }
-            | Self::SelectionPages { .. }
-            | Self::Visible { .. } => {
-                Err(Error::new(ErrorKind::Unsupported, "value is memory-only"))
-            }
+            Self::Verified(bytes) => writer
+                .write_all(bytes.bytes().as_slice())
+                .map_err(Error::io_error),
+            Self::Column(_)
+            | Self::Tail(_)
+            | Self::Footer(_)
+            | Self::Bloom(_)
+            | Self::SelectionPages(_)
+            | Self::Visible(_) => Err(Error::new(ErrorKind::Unsupported, "value is memory-only")),
         }
     }
 

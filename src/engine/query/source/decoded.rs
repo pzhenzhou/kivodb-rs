@@ -1,34 +1,28 @@
 //! Ordered whole-column fills and snapshot-specific base scan output.
-use std::cell::RefCell;
 use std::ops::Range;
-use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array};
-use arrow_buffer::BooleanBuffer;
+use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use arrow_schema::{DataType, Field, SchemaRef};
 use datafusion::execution::SendableRecordBatchStream;
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use futures_util::{StreamExt, stream};
-use vortex::array::VortexSessionExecute;
-use vortex::array::arrays::StructArray;
-use vortex::array::arrays::struct_::StructArrayExt;
+use futures_util::stream;
+use tokio::sync::OnceCell;
 use vortex::array::expr::{Expression, col, pack};
 use vortex::arrow::ArrowSessionExt;
 use vortex::dtype::Nullability;
-use vortex::file::VortexFile;
-use vortex::layout::scan::split_by::SplitBy;
 
 use super::{BaseScan, FileScan, ScanOptions};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::query::access::ProjectionSlot;
-use crate::query::cache::columns::{
-    self, ColumnCache, ColumnFill, ColumnKey, ColumnRead, PhysicalColumn,
-};
+use crate::query::cache::columns::{BorrowedColumn, ColumnCache, ColumnKey};
+use crate::query::cache::observation::ColumnPhase;
+use crate::query::cache::{ReadCache, strings};
 use crate::query::dynamic::extract::{self, ColumnExtraction};
-use crate::query::error::from_vortex;
+use crate::query::error::{from_datafusion, from_vortex};
 use crate::query::snapshot::{BLOCK_ROWS, BlockVisibility};
 use crate::query::source::filter::ScanFilter;
 use crate::storage;
@@ -38,20 +32,93 @@ mod sizing;
 const WINDOW: usize = BLOCK_ROWS;
 
 mod fill;
+mod load;
+mod materialize;
 #[derive(Clone)]
 struct FieldRead {
     expr: Expression,
     field: Field,
-    conversion: Conversion,
+    materialization: Materialization,
     key: ColumnKey,
 }
 
 #[derive(Clone)]
-enum Conversion {
+enum Materialization {
     Declared(Arc<Field>),
-    Typed,
+    Typed(DataType),
     Partial(extract::VirtualDynamicColumn),
     Path(Arc<Field>, extract::VirtualDynamicColumn),
+}
+
+// Variant kernels consume offset-backed wire bytes. Internal shredded fields
+// do not use DataFusion view kernels; standalone string slots still do.
+fn variant_physical_type(data_type: &DataType) -> DataType {
+    match data_type {
+        DataType::BinaryView => DataType::Binary,
+        DataType::Utf8View => DataType::Utf8,
+        DataType::Struct(fields) => DataType::Struct(
+            fields
+                .iter()
+                .map(|field| {
+                    Arc::new(
+                        field
+                            .as_ref()
+                            .clone()
+                            .with_data_type(variant_physical_type(field.data_type())),
+                    )
+                })
+                .collect(),
+        ),
+        _ => data_type.clone(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn variant_export_uses_compact_children_within_fill_budget() {
+    use arrow_array::{BinaryViewArray, StringViewArray, StructArray};
+    use vortex::VortexSessionDefault;
+    use vortex::array::VortexSessionExecute;
+    use vortex::session::VortexSession;
+
+    let binary: ArrayRef = Arc::new(BinaryViewArray::from_iter(
+        (0..WINDOW).map(|i| (i % 8 == 0).then_some(b"residual".as_slice())),
+    ));
+    let one = StringViewArray::from(vec!["x".repeat(4096)]);
+    let text = arrow_select::take::take(&one, &UInt32Array::from(vec![0; WINDOW]), None).unwrap();
+    let input: ArrayRef = Arc::new(StructArray::from(vec![
+        (
+            Arc::new(Field::new("value", DataType::BinaryView, true)),
+            binary,
+        ),
+        (
+            Arc::new(Field::new("typed_value", DataType::Utf8View, true)),
+            text,
+        ),
+    ]));
+    let target = variant_physical_type(input.data_type());
+    let DataType::Struct(fields) = &target else {
+        panic!("struct projection")
+    };
+    assert_eq!(fields[0].data_type(), &DataType::Binary);
+    assert_eq!(fields[1].data_type(), &DataType::Utf8);
+    let session = VortexSession::default();
+    let encoded = session.arrow().from_arrow_array(input, true).unwrap();
+    let mut ctx = session.create_execution_ctx();
+    let bytes = sizing::payload(&encoded, &target, &session, &mut ctx)
+        .unwrap()
+        .unwrap();
+    let reservation = WINDOW * 96 + 1024 + bytes * 4;
+    let output = session
+        .arrow()
+        .execute_arrow(
+            encoded,
+            Some(&Field::new("v", target.clone(), true)),
+            &mut ctx,
+        )
+        .unwrap();
+    assert_eq!(output.data_type(), &target);
+    assert!(output.get_array_memory_size() <= reservation);
 }
 
 impl BaseScan {
@@ -63,7 +130,10 @@ impl BaseScan {
         keys: &[ColumnKey],
     ) -> Result<Option<Vec<FieldRead>>, EngineError> {
         let data = file.visibility.file().data();
-        let Some(footer) = self.cache.footer(data.data()) else {
+        let Some(footer) = self
+            .cache
+            .footer(data.data(), self.reads.registration.memory())?
+        else {
             return Ok(None);
         };
         let schema = self
@@ -92,17 +162,19 @@ impl BaseScan {
             let name = declared.name();
             let actual = schema.field_with_name(name).map_err(failure::corrupt)?;
             let stored_type = stored.field(src).data_type();
-            let (expr, mut physical, conversion) = match slot {
+            let (expr, mut physical, materialization) = match slot {
                 ProjectionSlot::Real(_) => (
                     col(name.as_str()),
                     stored_type.clone(),
-                    Conversion::Declared(declared.clone()),
+                    Materialization::Declared(declared.clone()),
                 ),
                 ProjectionSlot::Virtual(spec) => {
                     match extract::classify_for_file(spec, actual, &file.visibility) {
-                        ColumnExtraction::CompleteShredded { physical } => {
-                            (spec.typed_projection(name), physical, Conversion::Typed)
-                        }
+                        ColumnExtraction::CompleteShredded { physical } => (
+                            spec.typed_projection(name),
+                            physical,
+                            Materialization::Typed(spec.target_type.clone()),
+                        ),
                         ColumnExtraction::PartialShredded => {
                             let expr = pack(
                                 [
@@ -128,25 +200,41 @@ impl BaseScan {
                             (
                                 expr,
                                 field.data_type().clone(),
-                                Conversion::Partial(spec.clone()),
+                                Materialization::Partial(spec.clone()),
                             )
                         }
                         ColumnExtraction::Unshredded => (
                             col(name.as_str()),
                             stored_type.clone(),
-                            Conversion::Path(declared.clone(), spec.clone()),
+                            Materialization::Path(declared.clone(), spec.clone()),
                         ),
                     }
                 }
             };
+            let composite_variant = match &materialization {
+                Materialization::Declared(root) | Materialization::Path(root, _) => {
+                    storage::shredding::is_shredded(root, &physical)
+                }
+                Materialization::Partial(_) => true,
+                Materialization::Typed(_) => false,
+            };
+            if composite_variant {
+                physical = variant_physical_type(&physical);
+            }
             if physical == DataType::Utf8 {
                 physical = DataType::Utf8View;
+            }
+            let mut key = keys[index].clone();
+            key.target = physical.clone();
+            if matches!(materialization, Materialization::Path(..)) {
+                key.path.clear();
+                key.nested.clear();
             }
             reads.push(FieldRead {
                 expr,
                 field: Field::new(index.to_string(), physical, true),
-                key: keys[index].clone(),
-                conversion,
+                key,
+                materialization,
             });
         }
         Ok(Some(reads))
@@ -161,17 +249,38 @@ impl BaseScan {
         filter: &Arc<ScanFilter>,
         exact: Option<&[u64]>,
     ) -> Result<Option<SendableRecordBatchStream>, EngineError> {
+        match self
+            .try_decoded(cache, file, rows, options, filter, exact)
+            .await
+        {
+            Err(EngineError::ResourceExhausted { .. }) => Ok(None),
+            result => result,
+        }
+    }
+
+    async fn try_decoded(
+        &self,
+        cache: &Arc<ColumnCache>,
+        file: &FileScan,
+        rows: &Range<u64>,
+        options: &ScanOptions<'_>,
+        filter: &Arc<ScanFilter>,
+        exact: Option<&[u64]>,
+    ) -> Result<Option<SendableRecordBatchStream>, EngineError> {
         #[cfg(test)]
         if crate::query::dynamic::probe::reference(file.visibility.schema.identity()) {
             return Ok(None);
         }
-        if rows.is_empty() {
+        if rows.is_empty() || options.fetch == Some(0) {
             return Ok(Some(super::empty(options.output)));
         }
         let slots = options
             .projection
             .slots_or_all(options.stored.fields().len());
         if options.fetch.is_some() && (filter.has_row_filter() || filter.prefer_pushed) {
+            return Ok(None);
+        }
+        if slots.is_empty() {
             return Ok(None);
         }
         let object = file.visibility.file().data().data();
@@ -249,111 +358,190 @@ impl BaseScan {
             None => (rows.start / WINDOW as u64..=(stop - 1) / WINDOW as u64).collect(),
         };
         blocks.dedup();
-        let keys = blocks
+        let Some(reads) = self.fields(file, options, &slots, &slot_keys)? else {
+            return Ok(None);
+        };
+        let physical_plan_bytes = reads
+            .iter()
+            .map(|r| r.key.resident_bytes())
+            .fold(0usize, usize::saturating_add)
+            .saturating_mul(block_count);
+        plan.try_resize(physical_plan_bytes)
+            .map_err(from_datafusion)?;
+        let keys: Vec<_> = blocks
             .iter()
             .flat_map(|&block| {
-                slot_keys.iter().map(move |key| ColumnKey {
+                reads.iter().map(move |r| ColumnKey {
                     block,
-                    ..key.clone()
+                    ..r.key.clone()
                 })
             })
-            .collect::<Vec<_>>();
-        let election = if exact.is_some() || options.fetch.is_some() || filter.prefer_pushed {
-            let Some(hits) = keys
-                .iter()
-                .map(|key| cache.lookup(key).map(ColumnRead::Ready))
-                .collect::<Option<Vec<_>>>()
-            else {
+            .collect();
+        let lookup_only = exact.is_some() || options.fetch.is_some() || filter.prefer_pushed;
+        if !lookup_only && !cache.observe(&keys)? {
+            return Ok(None);
+        }
+        let inputs = filter.inputs();
+        let mut predicate = vec![false; slots.len()];
+        for input in inputs {
+            let Some(index) = slots.iter().position(|slot| slot == &input) else {
                 return Ok(None);
             };
-            hits
-        } else {
-            let Some(election) = cache.elect(&keys)? else {
-                return Ok(None);
-            };
-            election
+            predicate[index] = true;
+        }
+        let opened = Arc::new(OnceCell::new());
+        let phase = load::Phase {
+            file,
+            cache,
+            input: opened,
+            lookup_only,
         };
+        let predicate_reads: Vec<_> = keys
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| predicate[i % slots.len()])
+            .map(|(i, key)| {
+                (
+                    i,
+                    FieldRead {
+                        key: key.clone(),
+                        ..reads[i % slots.len()].clone()
+                    },
+                )
+            })
+            .collect();
         let mut ready = vec![None; keys.len()];
-        let mut waits = Vec::new();
-        let mut owners = Vec::new();
-        for (i, read) in election.into_iter().enumerate() {
-            match read {
-                ColumnRead::Ready(c) => ready[i] = Some(c),
-                ColumnRead::Wait(f) => waits.push((i, f)),
-                ColumnRead::Fill(f) => owners.push((i, f)),
-            }
-        }
-        if !owners.is_empty() {
-            let base = self.clone();
-            let file = file.clone();
-            let cache = cache.clone();
-            let Some(reads) = self.fields(&file, options, &slots, &slot_keys)? else {
-                return Ok(None);
-            };
-            let n = reads.len();
-            let elected = owners
-                .into_iter()
-                .map(|(i, f)| {
-                    let mut r = reads[i % n].clone();
-                    r.key = keys[i].clone();
-                    (i, f, r)
-                })
-                .collect();
-            let rx = self.prepare(async move { base.fill_elected(&file, cache, elected).await });
-            let result = tokio::select! {
-                biased;
-                _=self.reads.registration.cancelled()=>return Err(self.reads.registration.stop_reason()),
-                result=rx=>result.map_err(|_|failure::corrupt("block fill task stopped"))?,
-            };
-            match result {
-                Ok(Some(filled)) => {
-                    for (i, c) in filled {
-                        ready[i] = Some(c);
-                    }
-                }
-                Ok(None) | Err(EngineError::ResourceExhausted { .. }) => return Ok(None),
-                Err(error) => return Err(error),
-            }
-        }
-        for (i, wait) in waits {
-            let Some(c) = columns::join(wait, &self.reads.registration).await? else {
-                return Ok(None);
-            };
-            ready[i] = Some(c);
+        if !self
+            .load_columns(&phase, predicate_reads, &mut ready, ColumnPhase::Predicate)
+            .await?
+        {
+            return Ok(None);
         }
         let visible = self.block_visibility(file).await?;
         let pool = self.reads.registration.memory();
         let charge = MemoryConsumer::new("Arrow scan output").register(pool);
-        let mut batches = Vec::new();
-        let mut remaining = options.fetch.unwrap_or(usize::MAX);
-        for (&b, columns) in blocks.iter().zip(ready.chunks_mut(slots.len())) {
+        let masks_charge = charge.new_empty();
+        masks_charge
+            .try_grow(blocks.len().saturating_mul(WINDOW / 8 + 256))
+            .map_err(from_datafusion)?;
+        let mut masks = Vec::with_capacity(blocks.len());
+        for (&b, columns) in blocks.iter().zip(ready.chunks(slots.len())) {
             let start = b as usize * WINDOW;
-            let stop = (start + WINDOW).min(rows.end as usize);
-            let range = start.max(rows.start as usize)..stop;
+            let range = start.max(rows.start as usize)..(start + WINDOW).min(stop as usize);
             let windows = Windows {
                 columns: columns
-                    .iter_mut()
-                    .map(|c| c.take().map(|data| PinnedColumn::new(data, start)))
+                    .iter()
+                    .map(|c| c.clone().map(|data| PinnedColumn::new(data, start)))
                     .collect(),
                 slots: &slots,
                 filter,
                 selection: &visible,
-                pool,
             };
-            for r in windows.ranges(range) {
-                let take = exact.map(|ids| {
-                    &ids[ids.partition_point(|&i| i < r.start as u64)
-                        ..ids.partition_point(|&i| i < r.end as u64)]
-                });
-                let mut batch = match windows.batch(r, options.output, &charge, take) {
-                    Ok(Some(batch)) => batch,
-                    Ok(None) => continue,
-                    Err(EngineError::ResourceExhausted { .. }) => return Ok(None),
-                    Err(error) => return Err(error),
-                };
-                if batch.num_rows() > remaining {
-                    batch = batch.slice(0, remaining);
+            let mut mask = BooleanBufferBuilder::new(range.len());
+            for r in windows.ranges(range.clone()) {
+                let keep = windows.mask(&r, &reads, &charge, &self.cache)?;
+                mask.append_buffer(&keep);
+            }
+            let mut mask = mask.finish();
+            if let Some(ids) = exact {
+                let mut selected = BooleanBufferBuilder::new(range.len());
+                selected.append_n(range.len(), false);
+                for &id in &ids[ids.partition_point(|&i| i < range.start as u64)
+                    ..ids.partition_point(|&i| i < range.end as u64)]
+                {
+                    let index = id as usize - range.start;
+                    if !mask.value(index) {
+                        return Err(failure::corrupt("exact PK references an invisible row"));
+                    }
+                    selected.set_bit(index, true);
                 }
+                mask = selected.finish();
+            }
+            masks.push((range, mask));
+        }
+        #[cfg(test)]
+        crate::query::dynamic::probe::pause_output(file.visibility.schema.identity()).await;
+        let output_reads = keys
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                !predicate[i % slots.len()] && masks[i / slots.len()].1.count_set_bits() > 0
+            })
+            .map(|(i, key)| {
+                (
+                    i,
+                    FieldRead {
+                        key: key.clone(),
+                        ..reads[i % slots.len()].clone()
+                    },
+                )
+            })
+            .collect();
+        if !self
+            .load_columns(&phase, output_reads, &mut ready, ColumnPhase::Output)
+            .await?
+        {
+            return Ok(None);
+        }
+        let mut batches = Vec::new();
+        let mut remaining = options.fetch.unwrap_or(usize::MAX);
+        for ((&b, columns), (range, mask)) in
+            blocks.iter().zip(ready.chunks_mut(slots.len())).zip(masks)
+        {
+            if mask.count_set_bits() == 0 {
+                continue;
+            }
+            let windows = Windows {
+                columns: columns
+                    .iter_mut()
+                    .map(|c| {
+                        c.take()
+                            .map(|data| PinnedColumn::new(data, b as usize * WINDOW))
+                    })
+                    .collect(),
+                slots: &slots,
+                filter,
+                selection: &visible,
+            };
+            for r in windows.ranges(range.clone()) {
+                let selected = mask.slice(r.start - range.start, r.len());
+                if selected.count_set_bits() == 0 {
+                    continue;
+                }
+                let scratch = charge.new_empty();
+                scratch
+                    .try_grow(
+                        selected
+                            .count_set_bits()
+                            .min(remaining)
+                            .saturating_mul(8)
+                            .saturating_add(64),
+                    )
+                    .map_err(from_datafusion)?;
+                let indices =
+                    UInt32Array::from_iter_values(selected.set_indices_u32().take(remaining));
+                let mut arrays = Vec::with_capacity(reads.len());
+                for ((column, read), field) in windows
+                    .columns
+                    .iter()
+                    .zip(&reads)
+                    .zip(options.output.fields())
+                {
+                    let input = column
+                        .as_ref()
+                        .ok_or_else(|| failure::corrupt("missing decoded output column"))?
+                        .slice(r.clone());
+                    arrays.push(materialize::selected(
+                        input,
+                        &indices,
+                        read,
+                        field.data_type(),
+                        &charge,
+                        &self.cache,
+                        ColumnPhase::Output,
+                    )?);
+                }
+                let batch = canonical_batch(arrays, options.output, &charge)?;
                 remaining -= batch.num_rows();
                 batches.push(Ok(batch));
                 if remaining == 0 {
@@ -386,20 +574,15 @@ impl BaseScan {
     }
 }
 
-/// Hold the current native part only. An escaping slice retains its own pins.
+/// Windows holds the column lease through predicate evaluation or detached output.
 struct PinnedColumn {
-    data: Arc<PhysicalColumn>,
+    data: BorrowedColumn,
     origin: usize,
-    current: RefCell<Option<(usize, ArrayRef)>>,
 }
 
 impl PinnedColumn {
-    fn new(data: Arc<PhysicalColumn>, origin: usize) -> Self {
-        Self {
-            data,
-            origin,
-            current: RefCell::default(),
-        }
+    fn new(data: BorrowedColumn, origin: usize) -> Self {
+        Self { data, origin }
     }
 
     /// A zero-copy slice must stop at this physical chunk boundary.
@@ -407,13 +590,9 @@ impl PinnedColumn {
         self.origin + self.data.locate(row - self.origin).2
     }
 
-    fn slice(&self, rows: Range<usize>, pool: &Arc<dyn MemoryPool>) -> Option<ArrayRef> {
+    fn slice(&self, rows: Range<usize>) -> ArrayRef {
         let (index, offset, _) = self.data.locate(rows.start - self.origin);
-        let mut current = self.current.borrow_mut();
-        if current.as_ref().is_none_or(|(part, _)| *part != index) {
-            *current = Some((index, self.data.pin_part(index, pool)?));
-        }
-        Some(current.as_ref()?.1.slice(offset, rows.len()))
+        self.data.part(index).slice(offset, rows.len())
     }
 }
 
@@ -422,7 +601,6 @@ struct Windows<'a> {
     slots: &'a [ProjectionSlot],
     filter: &'a ScanFilter,
     selection: &'a BlockVisibility,
-    pool: &'a Arc<dyn MemoryPool>,
 }
 
 impl Windows<'_> {
@@ -441,99 +619,43 @@ impl Windows<'_> {
         })
     }
 
-    fn mask(&self, rows: &Range<usize>) -> Result<BooleanBuffer, EngineError> {
+    fn mask(
+        &self,
+        rows: &Range<usize>,
+        reads: &[FieldRead],
+        charge: &MemoryReservation,
+        work: &ReadCache,
+    ) -> Result<BooleanBuffer, EngineError> {
         let keep = self.selection.mask(rows.clone())?;
-        let slice = |i: usize| self.columns[i].as_ref()?.slice(rows.clone(), self.pool);
+        if keep.count_set_bits() == 0 {
+            return Ok(keep);
+        }
+        let mut arrays = Vec::with_capacity(self.columns.len());
+        for (column, read) in self.columns.iter().zip(reads) {
+            let array = match column {
+                Some(column) => {
+                    let array = column.slice(rows.clone());
+                    Some(materialize::predicate(array, read, charge, work)?)
+                }
+                None => None,
+            };
+            arrays.push(array);
+        }
         self.filter.base_mask(
             keep,
             |index| {
                 self.slots
                     .iter()
                     .position(|s| matches!(s,ProjectionSlot::Real(i) if *i==index))
-                    .and_then(slice)
+                    .and_then(|i| arrays[i].clone())
             },
             |spec| {
                 self.slots
                     .iter()
                     .position(|s| matches!(s,ProjectionSlot::Virtual(v) if v==spec))
-                    .and_then(slice)
+                    .and_then(|i| arrays[i].clone())
             },
         )
-    }
-
-    fn batch(
-        &self,
-        rows: Range<usize>,
-        output: &SchemaRef,
-        charge: &MemoryReservation,
-        exact: Option<&[u64]>,
-    ) -> Result<Option<RecordBatch>, EngineError> {
-        let temp = charge.new_empty();
-        temp.try_grow(rows.len() * 8)
-            .map_err(crate::query::error::from_datafusion)?;
-        let mut mask = self.mask(&rows)?;
-        if let Some(ids) = exact {
-            let mut selected = arrow_buffer::BooleanBufferBuilder::new(rows.len());
-            selected.append_n(rows.len(), false);
-            for &id in ids {
-                let i = id as usize - rows.start;
-                if !mask.value(i) {
-                    return Err(failure::corrupt("exact PK references an invisible row"));
-                }
-                selected.set_bit(i, true);
-            }
-            mask = selected.finish();
-        }
-        let slice = |column: &Option<PinnedColumn>, range| {
-            column
-                .as_ref()
-                .and_then(|col| col.slice(range, self.pool))
-                .ok_or(EngineError::ResourceExhausted {
-                    resource: "decoded column pin",
-                })
-        };
-        let mut runs = mask.set_slices();
-        let Some((lo, hi)) = runs.next() else {
-            return Ok(None);
-        };
-        if runs.next().is_none() {
-            let arrays: Vec<ArrayRef> = self
-                .columns
-                .iter()
-                .map(|column| slice(column, rows.start + lo..rows.start + hi))
-                .collect::<Result<_, _>>()?;
-            return canonical_batch(arrays, output, charge).map(Some);
-        }
-        let indices = UInt32Array::from_iter_values(mask.set_indices_u32());
-        let mut arrays = Vec::with_capacity(self.columns.len());
-        for column in &self.columns {
-            let input = slice(column, rows.clone())?;
-            let owned = charge.new_empty();
-            let bound = sizing::gather_bytes(&input, &indices);
-            owned
-                .try_grow(bound)
-                .map_err(crate::query::error::from_datafusion)?;
-            let result = arrow_select::take::take(input.as_ref(), &indices, None)
-                .map_err(failure::corrupt)?;
-            if result.data_type() == &DataType::Utf8View {
-                // The take can share source data. Keep descriptor scratch charged until
-                // canonical_batch copies the selected values and validity bitmap.
-                let pin = Arc::new(AssertUnwindSafe(owned));
-                let data = storage::pin_data(result.to_data(), &mut |_| Ok(pin.clone()))
-                    .map_err(failure::corrupt)?;
-                arrays.push(arrow_array::make_array(data));
-                continue;
-            }
-            let actual = result.get_array_memory_size();
-            owned
-                .try_resize(actual)
-                .map_err(crate::query::error::from_datafusion)?;
-            let pin = Arc::new(AssertUnwindSafe(owned));
-            let data = storage::pin_data(result.to_data(), &mut |_| Ok(pin.clone()))
-                .map_err(failure::corrupt)?;
-            arrays.push(arrow_array::make_array(data));
-        }
-        canonical_batch(arrays, output, charge).map(Some)
     }
 }
 
@@ -552,7 +674,7 @@ fn canonical_batch(
         .zip(schema.fields())
         .map(|(array, field)| {
             if field.data_type() == &DataType::Utf8 && array.data_type() == &DataType::Utf8View {
-                crate::query::cache::strings::canonical(array, charge)
+                strings::canonical(array, charge)
             } else {
                 Ok(array)
             }

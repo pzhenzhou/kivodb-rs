@@ -135,7 +135,7 @@ impl QueryService {
                 config.query.read_retry.clone(),
                 objects.retry_quota,
             )),
-            tail_cache: Arc::new(TailCache::shared(cache.resident.clone())),
+            tail_cache: Arc::new(TailCache::shared(cache.store.clone())),
             cache,
             increments: Arc::new(IncrementCache::default()),
             cpu_slots: QueryCpuSlots::new(read_workers.saturating_mul(2).max(4)),
@@ -291,7 +291,10 @@ impl QueryService {
             &request.sql,
             &request.params,
             memory.clone(),
-            limits.threads.get(),
+            session::config(
+                limits.threads.get(),
+                self.config.query.operator_min_bytes as usize,
+            ),
             self.spill_for_query(owner.clone())?,
         )
         .await?;
@@ -564,10 +567,6 @@ impl QueryService {
     ) -> Arc<ScanContext> {
         let executor =
             QueryExecutor::new(self.read.clone(), registration.clone(), snapshot.clone());
-        let view = snapshot.view();
-        let _ = self
-            .tail_cache
-            .evict_before(view.identity(), view.checkpoint());
         Arc::new(ScanContext {
             snapshot: snapshot.clone(),
             schema: relation::table_schema(snapshot.view().schema()),

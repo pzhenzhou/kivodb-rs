@@ -636,15 +636,22 @@ impl FileVisibility {
         let charge = MemoryConsumer::new("file visibility").register(registration.memory());
         let object = self.persistent_flat_only();
         let (selection, metadata) = if let Some(object) = object
-            && let Some(hit) = cache.visible(object)
+            && let Some(hit) = cache.visible(object, registration.memory())?
         {
             registration.record_scan_bytes(object.length());
             (Visible::from_cached((**hit).clone()), Some(hit))
         } else {
             let selection = blocks.await?.selection(&charge)?;
-            let metadata = object.map(|object| {
-                cache.put_visible(object, selection.as_cached(), selection.approx_bytes())
-            });
+            let metadata = object
+                .map(|object| {
+                    cache.put_visible(
+                        object,
+                        selection.as_cached(),
+                        selection.approx_bytes(),
+                        registration.memory(),
+                    )
+                })
+                .transpose()?;
             (selection, metadata)
         };
         let pin = metadata

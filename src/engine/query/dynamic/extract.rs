@@ -733,7 +733,7 @@ fn supports_lossless_direct_cast(source: &DataType, target: &DataType) -> bool {
     }
 }
 
-fn extract_variant_path(
+pub(in crate::query) fn extract_variant_path(
     variant_array: &ArrayRef,
     path: VariantPath<'_>,
     target_type: &DataType,

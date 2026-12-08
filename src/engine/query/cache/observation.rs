@@ -1,0 +1,113 @@
+//! Bounded mechanism counters. Sampling never changes cache admission or execution.
+use std::array;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use crate::query::sample::{CacheWorkSample, ReadOwner};
+
+/// Column work phase. Mixed is the pre-late-materialization fill path.
+#[derive(Clone, Copy)]
+pub(in crate::query) enum ColumnPhase {
+    Predicate = 1,
+    Output,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::query) enum Delivery {
+    Ram = 0,
+    Shared,
+    Disk,
+    Origin,
+}
+
+#[derive(Default)]
+pub(super) struct CacheWork {
+    fill_rows: [AtomicU64; 3],
+    fill_us: [AtomicU64; 3],
+    conversion_rows: [AtomicU64; 3],
+    conversion_us: [AtomicU64; 3],
+    wait_us: [AtomicU64; 3],
+    delivery_bytes: [[AtomicU64; 4]; 3],
+    crc_bytes: [AtomicU64; 3],
+    object_decode_bytes: [AtomicU64; 3],
+    hash_bytes: [AtomicU64; 3],
+}
+
+/// Elapsed service or wait observation; cancellation also ends the measured span.
+#[must_use]
+pub(in crate::query) struct WorkTimer<'a> {
+    counter: &'a AtomicU64,
+    started: Instant,
+}
+
+impl Drop for WorkTimer<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_add(
+            self.started.elapsed().as_micros().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+impl CacheWork {
+    pub(in crate::query) fn fill(&self, phase: ColumnPhase) -> WorkTimer<'_> {
+        WorkTimer {
+            counter: &self.fill_us[phase as usize],
+            started: Instant::now(),
+        }
+    }
+
+    pub(in crate::query) fn filled(&self, phase: ColumnPhase, rows: usize) {
+        self.fill_rows[phase as usize].fetch_add(rows as u64, Ordering::Relaxed);
+    }
+
+    pub(in crate::query) fn conversion(&self, phase: ColumnPhase, rows: usize) -> WorkTimer<'_> {
+        self.conversion_rows[phase as usize].fetch_add(rows as u64, Ordering::Relaxed);
+        WorkTimer {
+            counter: &self.conversion_us[phase as usize],
+            started: Instant::now(),
+        }
+    }
+
+    pub(in crate::query) fn wait(&self, phase: ColumnPhase) -> WorkTimer<'_> {
+        WorkTimer {
+            counter: &self.wait_us[phase as usize],
+            started: Instant::now(),
+        }
+    }
+
+    pub(in crate::query) fn delivery(&self, owner: ReadOwner, source: Delivery, bytes: usize) {
+        self.delivery_bytes[owner as usize][source as usize]
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    pub(in crate::query) fn crc(&self, owner: ReadOwner, bytes: usize) {
+        self.crc_bytes[owner as usize].fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    pub(in crate::query) fn hash(&self, owner: ReadOwner, bytes: usize) {
+        self.hash_bytes[owner as usize].fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    pub(in crate::query) fn object_decode(&self, owner: ReadOwner, bytes: usize) {
+        self.object_decode_bytes[owner as usize].fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    pub(in crate::query) fn sample(&self) -> CacheWorkSample {
+        let load = |values: &[AtomicU64; 3]| array::from_fn(|i| values[i].load(Ordering::Relaxed));
+        CacheWorkSample {
+            fill_rows: load(&self.fill_rows),
+            fill_us: load(&self.fill_us),
+            conversion_rows: load(&self.conversion_rows),
+            conversion_us: load(&self.conversion_us),
+            wait_us: load(&self.wait_us),
+            delivery_bytes: array::from_fn(|owner| {
+                array::from_fn(|source| self.delivery_bytes[owner][source].load(Ordering::Relaxed))
+            }),
+            crc_bytes: load(&self.crc_bytes),
+            object_decode_bytes: load(&self.object_decode_bytes),
+            hash_bytes: load(&self.hash_bytes),
+            ..CacheWorkSample::default()
+        }
+    }
+}

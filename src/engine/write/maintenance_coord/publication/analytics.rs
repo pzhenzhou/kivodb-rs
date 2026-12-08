@@ -186,20 +186,6 @@ pub(super) async fn start_analytics(
     let snapshot = Arc::new(frozen.snapshot);
     let mut anchors = super::anchors::PreparedAnchors::default();
     anchors.prepare(table, snapshot.checkpoint).await?;
-    let retired_data = frozen
-        .relocation
-        .as_ref()
-        .map(|r| {
-            r.mapping
-                .inputs
-                .iter()
-                .map(|f| {
-                    let object = f.data().data();
-                    (*object.digest(), object.length())
-                })
-                .collect()
-        })
-        .unwrap_or_default();
     let pre_resolved = if frozen.relocation.is_none() {
         pre_resolve_survivors(table, &head, &snapshot, &manifest, &workspace, deadline).await?
     } else {
@@ -284,7 +270,6 @@ pub(super) async fn start_analytics(
         }
     };
     let pending = Arc::new(Pending {
-        retired_data,
         catalog: frozen.catalog,
         id,
         original: head,

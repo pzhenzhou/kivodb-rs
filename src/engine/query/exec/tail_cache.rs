@@ -14,13 +14,14 @@ use arrow_schema::SchemaRef;
 use arrow_select::{concat, take};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
 
+#[cfg(test)]
 use crate::common::identity::LogIdentity;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::domain::record::RecordBody;
-use crate::query::cache::columns::PhysicalColumn;
-use crate::query::cache::resident::{Key, ResidentCache, Value};
-use crate::query::cache::tail_block::{RevisionSpan, TailField};
+use crate::query::cache::columns::{BorrowedColumn, PhysicalColumn};
+use crate::query::cache::store::{CacheKey as Key, CacheValue as Value, Store};
+use crate::query::cache::tail_block::{BorrowedTail, RevisionSpan, TailField};
 pub(in crate::query) use crate::query::cache::tail_block::{SealedTailBlock, TailBlockKey};
 use crate::query::dynamic::extract::{self as dynamic_extract, VirtualDynamicColumn};
 use crate::query::snapshot::QuerySnapshot;
@@ -189,30 +190,28 @@ fn select_rows(array: &ArrayRef, rows: Option<&[u64]>) -> Result<ArrayRef, Engin
 }
 
 // Only a physically leased block can be shared across query pools.
-type TailFlight = Arc<OnceLock<Result<Option<Arc<PhysicalColumn>>, EngineError>>>;
+type TailFlight = Arc<OnceLock<Result<Option<BorrowedColumn>, EngineError>>>;
 
 pub(in crate::query) struct TailCache {
-    resident: Arc<ResidentCache>,
+    store: Arc<Store>,
     flights: Mutex<HashMap<Key, TailFlight>>,
-    last_evicted: Mutex<HashMap<LogIdentity, u64>>,
 }
 
 impl TailCache {
     #[cfg(test)]
-    pub(in crate::query) fn new(capacity: usize) -> Self {
-        Self::shared(ResidentCache::new(capacity))
+    pub(in crate::query) async fn new(capacity: usize) -> Self {
+        Self::shared(Store::memory_only(capacity).await)
     }
 
-    pub(in crate::query) fn shared(resident: Arc<ResidentCache>) -> Self {
+    pub(in crate::query) fn shared(store: Arc<Store>) -> Self {
         Self {
-            resident,
+            store,
             flights: Mutex::default(),
-            last_evicted: Mutex::default(),
         }
     }
 
     pub(in crate::query) fn is_enabled(&self) -> bool {
-        self.resident.capacity > 0
+        self.store.capacity > 0 && self.store.tiers().is_some()
     }
 
     /// Return whether `revision` lies inside a sealed 64-revision window of `snapshot`.
@@ -234,34 +233,6 @@ impl TailCache {
         start_rev > view.checkpoint() && end_rev <= view.queryable()
     }
 
-    /// Evict sealed blocks fully covered by an advanced checkpoint `C`.
-    pub(in crate::query) fn evict_before(
-        &self,
-        identity: &LogIdentity,
-        checkpoint: u64,
-    ) -> Result<(), EngineError> {
-        if checkpoint == 0 {
-            return Ok(());
-        }
-        {
-            let mut seen = self.last_evicted.lock().map_err(|_| poisoned())?;
-            let prior = seen.entry(identity.clone()).or_default();
-            if *prior >= checkpoint {
-                return Ok(());
-            }
-            *prior = checkpoint;
-        }
-        self.resident.retire(|key| match key {
-            Key::Tail(k) | Key::TailPath(k, _) => {
-                k.identity == *identity
-                    && TailBlockKey::revision_range(k.block_index)
-                        .is_some_and(|(_, end)| end <= checkpoint)
-            }
-            _ => false,
-        });
-        Ok(())
-    }
-
     /// Look up or build the sealed 64-revision block covering `revision` if eligible.
     /// Returns `Ok(None)` when the window is unsealed, exceeds bounds, or contains schema changes.
     pub(in crate::query) fn get_or_build(
@@ -269,7 +240,8 @@ impl TailCache {
         snapshot: &QuerySnapshot,
         revision: u64,
         ordinal: u64,
-    ) -> Result<Option<Arc<SealedTailBlock>>, EngineError> {
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Result<Option<BorrowedTail>, EngineError> {
         if !self.is_enabled() {
             return Ok(None);
         }
@@ -307,34 +279,28 @@ impl TailCache {
             block_index,
             row_block: position / MAX_BLOCK_ROWS as u64,
         };
-        if let Some(Value::Tail(existing)) = self.resident.get(&Key::Tail(key.clone())) {
-            return Ok(Some(existing));
+        if let Some(Value::Tail(existing)) = self.store.get(&Key::Tail(key.clone())) {
+            return existing.borrow(pool).map(Some);
         }
         let Some(built) = build_block(snapshot, key.clone(), start_rev, end_rev)? else {
             return Ok(None);
         };
-        let weight =
-            built.spans.len() * size_of::<RevisionSpan>() + size_of::<SealedTailBlock>() + 512;
-        let Some(permit) = self.resident.claim(weight) else {
+        let weight = built.weight();
+        if weight > self.store.entry_limit() {
             return Ok(None);
-        };
+        }
         let block = Arc::new(SealedTailBlock {
-            _credit: Some(Arc::new(permit)),
+            pins: Some(self.store.pins(weight)),
             ..built
         });
-        self.resident
-            .insert(Key::Tail(key), Value::Tail(block.clone()), weight, None);
-        Ok(Some(block))
+        let borrowed = block.borrow(pool)?;
+        self.store.insert(Key::Tail(key), Value::Tail(block));
+        Ok(Some(borrowed))
     }
 
     fn hit(&self, key: &Key, pool: &Arc<dyn MemoryPool>) -> Result<Option<ArrayRef>, EngineError> {
-        if let Some(Value::Column(column)) = self.resident.get(key) {
-            return column
-                .pin_part(0, pool)
-                .map(Some)
-                .ok_or(EngineError::ResourceExhausted {
-                    resource: "Tail column pin",
-                });
+        if let Some(column) = self.store.borrow_column(key, pool)? {
+            return column.pin_part(0).map(Some);
         }
         Ok(None)
     }
@@ -368,18 +334,13 @@ impl TailCache {
         let mut direct = None;
         let result = flight
             .get_or_init(|| {
-                if let Some(Value::Column(block)) = self.resident.get(&key) {
+                if let Some(block) = self.store.borrow_column(&key, pool)? {
                     return Ok(Some(block));
                 }
                 let input = crate::query::cache::strings::private_strings(build()?)?;
-                let mut column = PhysicalColumn::default();
                 let staging = MemoryConsumer::new("sealed Tail field").register(pool);
-                match column.append(
-                    &input,
-                    self.resident.block_limit(),
-                    |n| self.resident.claim(n),
-                    &staging,
-                ) {
+                let mut column = PhysicalColumn::new(pool, &staging);
+                match column.append(&input, self.store.entry_limit()) {
                     Ok(true) => {}
                     Ok(false) | Err(EngineError::ResourceExhausted { .. }) => {
                         direct = Some(input);
@@ -387,10 +348,7 @@ impl TailCache {
                     }
                     Err(error) => return Err(error),
                 }
-                let weight = column.weight();
-                let column = Arc::new(column);
-                self.resident
-                    .insert(key.clone(), Value::Column(column.clone()), weight, None);
+                let column = self.store.publish_column(key.clone(), column)?;
                 Ok(Some(column))
             })
             .clone();
@@ -403,9 +361,7 @@ impl TailCache {
         }
         drop(pending);
         match result? {
-            Some(col) => col.pin_part(0, pool).ok_or(EngineError::ResourceExhausted {
-                resource: "Tail column pin",
-            }),
+            Some(col) => col.reborrow(pool)?.pin_part(0),
             None => match direct {
                 Some(owned) => Ok(owned),
                 None => crate::query::cache::strings::private_strings(build()?),
@@ -492,7 +448,7 @@ fn build_block(
         columns: schema.fields().len(),
         bounds,
         spans: spans.into_boxed_slice(),
-        _credit: None,
+        pins: None,
     }))
 }
 
@@ -504,13 +460,13 @@ fn poisoned() -> EngineError {
 }
 
 #[cfg(test)]
-#[test]
-fn oversized_virtual_result_stays_outside_resident_tail_budget() {
+#[tokio::test]
+async fn oversized_virtual_result_stays_outside_resident_tail_budget() {
     use arrow_array::Int32Array;
 
     use crate::query::memory::QueryMemory;
-    let resident = ResidentCache::new(128);
-    let cache = TailCache::shared(resident.clone());
+    let store = Store::memory_only(128).await;
+    let cache = TailCache::shared(store.clone());
     let pool = QueryMemory::new(&Default::default())
         .unwrap()
         .view("small".into(), 4096);
@@ -563,5 +519,7 @@ fn oversized_virtual_result_stays_outside_resident_tail_budget() {
         assert!(Arc::ptr_eq(&leader.join().unwrap(), &column));
         assert!(Arc::ptr_eq(&waiter, &second));
     });
-    assert_eq!(resident.usage(), 0);
+    let mut sample = crate::query::sample::CacheWorkSample::default();
+    store.observe(&mut sample);
+    assert_eq!(sample.resident_charged_bytes, 0);
 }

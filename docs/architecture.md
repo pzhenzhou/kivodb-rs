@@ -46,8 +46,8 @@ Operators configure two primary capacity knobs: `resources.memory_limit` and `re
 - **Maintenance (`M_maint`)**: Fixed floor for checkpoint encoding, sorting, uploads, compaction and garbage collection. Reads and writes cannot borrow from this partition.
 - **Write buffer (`M_write`)**: Retained raw batches, indexed tail snapshots and in-memory primary-key directory layers.
 - **Wait queue (`W_wait`)**: Bounded memory for pending write batches waiting under backpressure.
-- **Query execution (`M_query`)**: Memory reserved for SQL planning, scanning, hashing and sorting.
-- **Read cache (`M_cache`)**: One byte-bounded RAM cache for immutable compute-oriented Arrow columns, footers, decoded selections and filters. Compressed Vortex segments remain on the local disk tier and object storage. Bounded disk staging and index memory also count inside this partition.
+- **Query execution (`M_query`)**: Memory reserved for SQL planning, scanning, hashing and sorting. One shared retention reservation also covers each cache backing borrowed by queries. Each borrower counts that backing once against its per-query logical bound.
+- **Read cache (`M_cache`)**: One foyer HybridCache for immutable Arrow columns, sealed Tail blocks, decoded metadata, and verified compressed bytes. This partition bounds indexed resident weight plus backend index and transient memory. Foyer owns S3-FIFO eviction and WriteOnEviction disk spill. Only compressed bytes can spill. Query retention leases keep borrowed allocations alive after eviction. Immutable obsolete entries leave through normal eviction; cache occupancy does not control snapshot lifetime or remote-object garbage collection.
 
 The managed default assigns the remaining memory to the read cache after bounding the other owners. Let L be `resources.memory_limit`. Let M0 be `max(L / 10, 128 MiB)`. The original write, waiting-write and query shares W0, J0 and Q0 divide L minus M0 in proportions 30/90, 5/90 and 35/90, with floors of 64, 16 and 64 MiB. The engine computes integer bytes and applies these caps:
 

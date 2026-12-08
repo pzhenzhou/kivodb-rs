@@ -1,11 +1,31 @@
 //! Fill consecutive missing blocks with the same input projection in one ordered scan.
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Range;
+use std::sync::Arc;
 
-use super::*;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use futures_util::StreamExt;
+use vortex::array::VortexSessionExecute;
+use vortex::array::arrays::StructArray;
+use vortex::array::arrays::struct_::StructArrayExt;
+use vortex::array::expr::pack;
+use vortex::arrow::ArrowSessionExt;
+use vortex::dtype::Nullability;
+use vortex::file::VortexFile;
+use vortex::layout::scan::split_by::SplitBy;
+
+use super::{BaseScan, FieldRead, FileScan, WINDOW, sizing};
+use crate::domain::error::EngineError;
+use crate::domain::failure;
+use crate::query::cache::columns::{
+    BorrowedColumn, ColumnCache, ColumnFill, ColumnKey, PhysicalColumn,
+};
+use crate::query::cache::observation::ColumnPhase;
 use crate::query::cache::strings::private_strings;
+use crate::query::error::from_vortex;
 
 type Elected = (usize, ColumnFill, FieldRead);
-type Filled = (usize, Arc<PhysicalColumn>);
+type Filled = (usize, BorrowedColumn);
 
 impl BaseScan {
     pub(super) async fn fill_elected(
@@ -13,6 +33,8 @@ impl BaseScan {
         file: &FileScan,
         cache: Arc<ColumnCache>,
         elected: Vec<Elected>,
+        input: Arc<tokio::sync::OnceCell<VortexFile>>,
+        phase: ColumnPhase,
     ) -> Result<Option<Vec<Filled>>, EngineError> {
         let pool = self.reads.registration.memory();
         let charge = Arc::new(MemoryConsumer::new("decoded input segments").register(pool));
@@ -20,31 +42,6 @@ impl BaseScan {
         let mut result = Vec::new();
         let staging = MemoryConsumer::new("ordered block fill").register(pool);
         for (index, owner, read) in elected {
-            // A cached canonical Variant already contains every path in this block.
-            if let Conversion::Path(root, spec) = &read.conversion {
-                let key = ColumnKey {
-                    path: Vec::new(),
-                    target: root.data_type().clone(),
-                    ..read.key.clone()
-                };
-                if let Some(column) = cache.lookup(&key) {
-                    let mut derived = PhysicalColumn::for_key(&read.key);
-                    let mut pos = 0;
-                    while pos < column.rows() {
-                        let (i, _, next) = column.locate(pos);
-                        let Some(array) = column.pin_part(i, pool) else {
-                            return Ok(None);
-                        };
-                        let out = private_strings(extract::extract_from_unshredded(&array, spec)?)?;
-                        if !cache.append(&mut derived, &out, &staging)? {
-                            return Ok(None);
-                        }
-                        pos = next;
-                    }
-                    result.push((index, owner.publish(derived)?));
-                    continue;
-                }
-            }
             groups
                 .entry(read.key.block)
                 .or_default()
@@ -53,7 +50,7 @@ impl BaseScan {
         if groups.is_empty() {
             return Ok(Some(result));
         }
-        let opened = self.open(file, charge).await?;
+        let opened = input.get_or_try_init(|| self.open(file, charge)).await?;
         let mut groups: VecDeque<_> = groups.into_iter().collect();
         while let Some((first, group)) = groups.pop_front() {
             let mut span = vec![group];
@@ -73,15 +70,7 @@ impl BaseScan {
             let range = first * WINDOW as u64..end;
             let reads: Vec<_> = span[0].iter().map(|(_, _, r)| r.clone()).collect();
             let Some(columns) = self
-                .fill_span(
-                    &opened,
-                    &reads,
-                    range,
-                    &staging,
-                    &cache,
-                    #[cfg(test)]
-                    file.visibility.schema.identity(),
-                )
+                .fill_span(opened, &reads, range, &staging, &cache, phase)
                 .await?
             else {
                 return Ok(None);
@@ -100,8 +89,9 @@ impl BaseScan {
         range: Range<u64>,
         staging: &MemoryReservation,
         cache: &ColumnCache,
-        #[cfg(test)] history: &crate::common::identity::LogIdentity,
+        phase: ColumnPhase,
     ) -> Result<Option<Vec<PhysicalColumn>>, EngineError> {
+        let _fill_timer = self.cache.column_fill(phase);
         let projection = pack(
             fields
                 .iter()
@@ -122,7 +112,11 @@ impl BaseScan {
             .map_err(from_vortex)?;
         let total = usize::try_from(range.end - range.start).map_err(failure::corrupt)?;
         let mut columns: Vec<_> = (0..total.div_ceil(WINDOW))
-            .flat_map(|_| fields.iter().map(|r| PhysicalColumn::for_key(&r.key)))
+            .flat_map(|_| {
+                fields
+                    .iter()
+                    .map(|_| PhysicalColumn::new(self.reads.registration.memory(), staging))
+            })
             .collect();
         let mut pos = 0usize;
         while let Some(chunk) = stream.next().await {
@@ -166,48 +160,16 @@ impl BaseScan {
                     .arrow()
                     .execute_arrow(input.clone(), Some(&read.field), &mut ctx)
                     .map_err(from_vortex)?;
-                #[cfg(test)]
-                if let Conversion::Declared(field) | Conversion::Path(field, _) = &read.conversion
-                    && storage::shredding::is_shredded(field, a.data_type())
-                {
-                    crate::query::dynamic::probe::record_unshred(history);
-                }
-                let a = match &read.conversion {
-                    Conversion::Declared(field) => {
-                        storage::shredding::decode(a, field).map_err(failure::corrupt)?
-                    }
-                    Conversion::Typed
-                        if a.data_type() == &DataType::Utf8View
-                            && read.key.target == DataType::Utf8 =>
-                    {
-                        a
-                    }
-                    Conversion::Typed => extract::widen_typed_array(&a, &read.key.target)?,
-                    Conversion::Path(field, spec) => {
-                        let root =
-                            storage::shredding::decode(a, field).map_err(failure::corrupt)?;
-                        extract::extract_from_unshredded(&root, spec)?
-                    }
-                    Conversion::Partial(spec) => {
-                        let parts = a
-                            .as_any()
-                            .downcast_ref::<arrow_array::StructArray>()
-                            .ok_or_else(|| failure::corrupt("partial path struct"))?;
-                        extract::extract_from_partial_shredded(
-                            parts.column(0),
-                            parts.column(1),
-                            spec,
-                        )?
-                        .0
-                    }
-                };
                 let a = private_strings(a)?;
                 let mut offset = 0;
                 while offset < count {
                     let row = pos + offset;
                     let len = (WINDOW - row % WINDOW).min(count - offset);
                     let column = &mut columns[row / WINDOW * fields.len() + i];
-                    if !cache.append(column, &a.slice(offset, len), staging)? {
+                    if !self
+                        .cache
+                        .append_column(column, &a.slice(offset, len), phase)?
+                    {
                         return Ok(None);
                     }
                     offset += len;

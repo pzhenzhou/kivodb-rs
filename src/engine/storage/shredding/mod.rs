@@ -44,6 +44,9 @@ fn node(
 }
 
 fn binary(array: &ArrayRef) -> Result<ArrayRef, Error> {
+    if array.data_type() == &DataType::Binary {
+        return Ok(array.clone());
+    }
     arrow_cast::cast(array, &DataType::Binary).map_err(invalid)
 }
 
@@ -288,6 +291,12 @@ fn unpack(array: &StructArray, root: bool) -> Result<ArrayRef, Error> {
     node(columns, validity, array.len())
 }
 
+/// Normalize the persisted shredded layout for upstream Variant kernels. The
+/// caller reserves conversion workspace before this function can allocate.
+pub(crate) fn variant_view(column: &ArrayRef) -> Result<ArrayRef, Error> {
+    unpack(structure(column)?, true)
+}
+
 pub(crate) fn decode(column: ArrayRef, target: &Field) -> Result<ArrayRef, Error> {
     if !is_shredded(target, column.data_type()) {
         return Ok(column);
@@ -318,7 +327,7 @@ pub(crate) fn decode(column: ArrayRef, target: &Field) -> Result<ArrayRef, Error
 
 /// Unshred one scalar leaf struct `{value, typed_value}` using the root Variant metadata
 /// without touching any sibling shredded fields.
-pub(crate) fn decode_leaf(metadata: &ArrayRef, leaf: &ArrayRef) -> Result<ArrayRef, Error> {
+pub(crate) fn variant_leaf_view(metadata: &ArrayRef, leaf: &ArrayRef) -> Result<ArrayRef, Error> {
     let leaf = structure(leaf)?;
     let bytes = binary(metadata)?;
     let meta = bytes
@@ -349,7 +358,11 @@ pub(crate) fn decode_leaf(metadata: &ArrayRef, leaf: &ArrayRef) -> Result<ArrayR
         field("value", value, true),
         field("typed_value", typed, true),
     ];
-    let logical = node(columns, validity, leaf.len())?;
+    node(columns, validity, leaf.len())
+}
+
+pub(crate) fn decode_leaf(metadata: &ArrayRef, leaf: &ArrayRef) -> Result<ArrayRef, Error> {
+    let logical = variant_leaf_view(metadata, leaf)?;
     let logical = VariantArray::try_new(logical.as_ref()).map_err(invalid)?;
     let result = unshred_variant(&logical).map_err(invalid)?;
     let mut children = Vec::new();

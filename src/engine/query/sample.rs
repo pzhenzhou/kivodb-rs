@@ -2,6 +2,7 @@
 //!
 //! Only metrics whose data exists in the current call chain are recorded:
 //! finished queries, errors by class, duration and admission wait.
+
 use std::array;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -41,6 +42,7 @@ impl ErrorClass {
 /// Recorders of one table. A query records once, when its registration ends.
 #[derive(Debug, Default)]
 pub(crate) struct QueryMetrics {
+    pub(in crate::query) owner: ReadOwner,
     queries: AtomicU64,
     scan_files: AtomicU64,
     scan_bytes: AtomicU64,
@@ -58,6 +60,13 @@ pub(crate) struct QueryMetrics {
 }
 
 impl QueryMetrics {
+    pub(in crate::query) fn mutation() -> Self {
+        Self {
+            owner: ReadOwner::Mutation,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn scan_file(&self) {
         self.scan_files.fetch_add(1, Ordering::Relaxed);
     }
@@ -193,6 +202,8 @@ pub struct QueryErrorCounts {
 /// Index 0 is memory; index 1 is disk. Footer Rust values are not byte buffers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CacheSample {
+    /// Cache mechanism work and resource gauges.
+    pub work: CacheWorkSample,
     /// Segment and whole-object bytes supplied by each tier.
     pub hit_bytes: [u64; 2],
     /// Requested bytes not supplied by each tier, including invalid entries.
@@ -216,8 +227,50 @@ impl CacheMetrics {
 
     pub(in crate::query) fn sample(&self) -> CacheSample {
         CacheSample {
+            work: CacheWorkSample::default(),
             hit_bytes: array::from_fn(|tier| self.hit[tier].load(Ordering::Relaxed)),
             miss_bytes: array::from_fn(|tier| self.miss[tier].load(Ordering::Relaxed)),
         }
     }
+}
+
+/// The owner of physical byte work, independent of SQL query metrics.
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::query) enum ReadOwner {
+    #[default]
+    Sql,
+    Mutation,
+    Background,
+}
+
+/// Cache observation, cumulative except byte gauges. Phase order is mixed,
+/// predicate, output. Owner order is SQL, mutation, background. Delivery order
+/// is RAM, shared-flight/keeper, disk, origin. Unavailable gauges are None.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheWorkSample {
+    pub fill_rows: [u64; 3],
+    pub fill_us: [u64; 3],
+    pub conversion_rows: [u64; 3],
+    pub conversion_us: [u64; 3],
+    pub wait_us: [u64; 3],
+    pub delivery_bytes: [[u64; 4]; 3],
+    pub crc_bytes: [u64; 3],
+    /// Bytes submitted to whole-object authenticated decoders, including retries.
+    /// This is not a claim about the decoder's internal SHA implementation.
+    pub object_decode_bytes: [u64; 3],
+    /// Whole-object digest bytes at untrusted delivery boundaries, by owner.
+    pub hash_bytes: [u64; 3],
+    pub resident_charged_bytes: u64,
+    pub resident_capacity_bytes: u64,
+    pub resident_indexed_bytes: Option<u64>,
+    pub query_retained_bytes: Option<u64>,
+    /// Device counters include framing/alignment and are not logical payload bytes.
+    pub device_read_bytes: Option<u64>,
+    pub device_write_bytes: Option<u64>,
+    pub device_read_ios: Option<u64>,
+    pub device_write_ios: Option<u64>,
+    /// Foyer Evict, Replace, Remove, Clear events across all value classes.
+    pub leave_events: Option<[u64; 4]>,
+    /// Bytes, columns, tail, metadata; each row uses the event order above.
+    pub leave_events_by_class: Option<[[u64; 4]; 4]>,
 }

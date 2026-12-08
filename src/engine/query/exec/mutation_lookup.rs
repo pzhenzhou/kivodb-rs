@@ -18,7 +18,7 @@ use crate::query::error::from_datafusion;
 use crate::query::memory::OperatorPool;
 use crate::query::registry::{Registering, Registry};
 use crate::query::request::QueryLimits;
-use crate::query::{QueryService, QuerySnapshot, Visibility};
+use crate::query::{QueryMetrics, QueryService, QuerySnapshot, Visibility};
 
 pub(crate) struct MutationRows {
     pub present: BTreeSet<EncodedKey>,
@@ -47,7 +47,7 @@ impl QueryService {
                     Registering {
                         table,
                         visibility: Visibility::RealTime,
-                        metrics: Arc::default(),
+                        metrics: Arc::new(QueryMetrics::mutation()),
                         memory: service.memory.view("mutation lookup".into(), budget),
                     },
                 )?;

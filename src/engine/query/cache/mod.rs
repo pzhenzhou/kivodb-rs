@@ -5,11 +5,15 @@
 //! object remains authoritative after an eviction or a corrupt disk read.
 mod block;
 pub(in crate::query) mod columns;
+mod delivery;
 mod entry;
 mod flight;
 mod metadata;
-pub(in crate::query) mod resident;
-mod store;
+pub(in crate::query) mod observation;
+mod verified;
+pub use crate::query::sample::CacheWorkSample;
+use crate::query::sample::ReadOwner;
+pub(in crate::query) mod store;
 pub(in crate::query) mod strings;
 pub(in crate::query) mod tail_block;
 pub(in crate::query) const BLOCK_ROWS: usize = 8192;
@@ -22,7 +26,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use datafusion::execution::memory_pool::MemoryReservation;
+use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
 use futures_util::FutureExt;
 use tokio::runtime::Handle;
 use tokio::time::Instant;
@@ -34,6 +38,7 @@ use vortex::scan::selection::Selection;
 
 use self::flight::Flights;
 use self::store::{CacheValue, Store, StoreKey};
+use self::verified::SharedBytes;
 use super::error::{from_datafusion, from_vortex, to_vortex};
 use super::objects::{FileReader, QueryReads, range_error};
 use super::registry::Registration;
@@ -45,6 +50,7 @@ use crate::format::row_selection::{Domain, DomainKind, SelectionPage};
 use crate::format::zonemap::bloom::Bloom;
 use crate::format::zonemap::selection;
 use crate::format::{FormatError, SelectionPayload};
+use crate::query::memory::pins::{BufferPins, LogicalPin};
 use crate::storage::analytics::{ByteRange, FileState, ObjectRef, SelectionMode};
 use crate::storage::segment_checksum;
 
@@ -53,7 +59,23 @@ use crate::storage::segment_checksum;
 pub(super) struct CachedFooter {
     pub footer: Footer,
     pub checksums: Arc<[u32]>,
-    pub(super) credit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    pub(super) bytes: usize,
+    pub(super) pins: Option<Arc<BufferPins>>,
+    pub(super) _pin: Option<LogicalPin>,
+}
+
+impl CachedFooter {
+    fn borrow(mut self, pool: &Arc<dyn MemoryPool>) -> Result<Self, EngineError> {
+        self._pin = self
+            .pins
+            .as_ref()
+            .map(|pins| pins.acquire(pool))
+            .transpose()
+            .map_err(|_| EngineError::ResourceExhausted {
+                resource: "query memory",
+            })?;
+        Ok(self)
+    }
 }
 
 /// One key space for every cached object.
@@ -94,7 +116,7 @@ impl CacheKey<'_> {
 
 #[derive(Clone, Copy)]
 enum BytesSource {
-    VerifiedFlight,
+    Verified,
     DiskCache,
     Origin,
 }
@@ -108,40 +130,68 @@ struct CachedRange<'a> {
 
 /// One database owns the tiers, byte metrics and origin-read elections.
 pub(crate) struct ReadCache {
-    pub(in crate::query) resident: Arc<resident::ResidentCache>,
     columns: Arc<columns::ColumnCache>,
-    store: Store,
-    flights: Flights<ByteBuffer>,
+    pub(in crate::query) store: Arc<Store>,
+    flights: Flights<SharedBytes>,
     footer_flights: Flights<CachedFooter>,
     selection_flights: Flights<Arc<Metadata<BTreeMap<u64, SelectionPage>>>>,
     metrics: CacheMetrics,
+    work: observation::CacheWork,
     #[cfg(test)]
     bloom_decodes: AtomicUsize,
 }
 
 impl ReadCache {
-    pub(crate) fn retire_data(&self, objects: &[([u8; 32], u64)]) {
-        let retired: std::collections::HashSet<_> = objects.iter().copied().collect();
-        self.resident.retire(|key| match key {
-            resident::Key::Column(column) => retired.contains(&(column.digest, column.length)),
-            resident::Key::Metadata(key) => retired.contains(&key.identity()),
-            _ => false,
-        });
+    pub(in crate::query) fn column_fill(
+        &self,
+        phase: observation::ColumnPhase,
+    ) -> observation::WorkTimer<'_> {
+        self.work.fill(phase)
+    }
+
+    /// Observe only physical rows whose copied backing was admitted to the fill.
+    pub(in crate::query) fn append_column(
+        &self,
+        column: &mut block::PhysicalColumn,
+        array: &arrow_array::ArrayRef,
+        phase: observation::ColumnPhase,
+    ) -> Result<bool, EngineError> {
+        let appended = column.append(array, self.store.entry_limit())?;
+        if appended {
+            self.work.filled(phase, array.len());
+        }
+        Ok(appended)
+    }
+
+    pub(in crate::query) fn column_conversion(
+        &self,
+        phase: observation::ColumnPhase,
+        rows: usize,
+    ) -> observation::WorkTimer<'_> {
+        self.work.conversion(phase, rows)
+    }
+
+    pub(in crate::query) fn column_wait(
+        &self,
+        phase: observation::ColumnPhase,
+    ) -> observation::WorkTimer<'_> {
+        self.work.wait(phase)
+    }
+
+    fn record_crc(&self, owner: ReadOwner, bytes: usize) {
+        self.work.crc(owner, bytes);
     }
 
     pub(super) fn new(config: &KivoConfig, read: Handle) -> Self {
-        let (_, index, buffers) = config.query.cache.disk_limits();
-        let resident = resident::ResidentCache::new(
-            config.query.cache.memory_bytes as usize - index - buffers,
-        );
+        let store = Store::new(config, read);
         Self {
-            columns: columns::ColumnCache::shared(resident.clone()),
-            store: Store::new(config, read, resident.clone()),
-            resident,
+            columns: columns::ColumnCache::shared(store.clone()),
+            store,
             flights: Flights::default(),
             footer_flights: Flights::default(),
             selection_flights: Flights::default(),
             metrics: CacheMetrics::default(),
+            work: observation::CacheWork::default(),
             #[cfg(test)]
             bloom_decodes: AtomicUsize::new(0),
         }
@@ -151,7 +201,10 @@ impl ReadCache {
         &self,
         output: &arrow_schema::Schema,
     ) -> Option<&Arc<columns::ColumnCache>> {
-        (self.columns.entry_limit != 0 && !output.fields().is_empty()).then_some(&self.columns)
+        (self.store.tiers().is_some()
+            && self.columns.entry_limit != 0
+            && !output.fields().is_empty())
+        .then_some(&self.columns)
     }
 
     /// Create the cache structure and start disk-tier recovery.
@@ -169,14 +222,21 @@ impl ReadCache {
     }
 
     pub(super) fn sample(&self) -> CacheSample {
-        self.metrics.sample()
+        let mut sample = self.metrics.sample();
+        sample.work = self.work.sample();
+        self.store.observe(&mut sample.work);
+        sample
     }
 
     /// Footers are Rust values and never enter the disk tier.
-    pub(super) fn footer(&self, object: &Arc<ObjectRef>) -> Option<CachedFooter> {
+    pub(super) fn footer(
+        &self,
+        object: &Arc<ObjectRef>,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Result<Option<CachedFooter>, EngineError> {
         match self.store.memory(&CacheKey::Footer { object }.stored()) {
-            Some(CacheValue::Footer(cached)) => Some(cached),
-            _ => None,
+            Some(CacheValue::Footer(cached)) => cached.borrow(pool).map(Some),
+            _ => Ok(None),
         }
     }
 
@@ -185,16 +245,19 @@ impl ReadCache {
         object: &Arc<ObjectRef>,
         mut cached: CachedFooter,
     ) -> CachedFooter {
-        let bytes = cached.footer.approx_byte_size().map_or(usize::MAX, |n| {
-            n.saturating_add(cached.checksums.len() * size_of::<u32>())
-        });
-        cached.credit = self.resident.claim(bytes).map(Arc::new);
-        if cached.credit.is_some() {
-            self.store.admit(
-                CacheKey::Footer { object }.stored(),
-                CacheValue::Footer(cached.clone()),
-            );
-        }
+        let bytes = cached
+            .footer
+            .approx_byte_size()
+            .unwrap_or(object.length() as usize)
+            .saturating_add(cached.footer.segment_map().len() * size_of::<SegmentSpec>())
+            .saturating_add(cached.checksums.len() * size_of::<u32>())
+            .saturating_add(size_of::<CachedFooter>() + size_of::<BufferPins>() + 64);
+        cached.bytes = bytes;
+        cached.pins = Some(Arc::new(BufferPins::new(bytes, self.store.backing.clone())));
+        self.store.admit(
+            CacheKey::Footer { object }.stored(),
+            CacheValue::Footer(cached.clone()),
+        );
         cached
     }
 
@@ -203,13 +266,14 @@ impl ReadCache {
     pub(super) fn visible(
         &self,
         object: &Arc<ObjectRef>,
-    ) -> Option<Arc<Metadata<Option<Selection>>>> {
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Result<Option<Arc<Metadata<Option<Selection>>>>, EngineError> {
         match self.store.memory(&CacheKey::Visible { object }.stored()) {
-            Some(CacheValue::Visible { selection, .. }) => {
+            Some(CacheValue::Visible(selection)) => {
                 self.metrics.hit(0, object.length());
-                Some(selection)
+                selection.borrow(pool).map(Some)
             }
-            _ => None,
+            _ => Ok(None),
         }
     }
 
@@ -218,18 +282,16 @@ impl ReadCache {
         object: &Arc<ObjectRef>,
         selection: Option<Selection>,
         bytes: usize,
-    ) -> Arc<Metadata<Option<Selection>>> {
-        let selection = Metadata::new(selection, self.resident.claim(bytes));
-        if selection.resident() {
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Result<Arc<Metadata<Option<Selection>>>, EngineError> {
+        let selection = Metadata::new(selection, bytes, self.store.backing.clone());
+        {
             self.store.admit(
                 CacheKey::Visible { object }.stored(),
-                CacheValue::Visible {
-                    selection: selection.clone(),
-                    bytes,
-                },
+                CacheValue::Visible(selection.clone()),
             );
         }
-        selection
+        selection.borrow(pool)
     }
 
     fn selection_pages(
@@ -240,7 +302,7 @@ impl ReadCache {
             .store
             .memory(&CacheKey::SelectionPages { object }.stored())
         {
-            Some(CacheValue::SelectionPages { pages, .. }) => {
+            Some(CacheValue::SelectionPages(pages)) => {
                 self.metrics.hit(0, object.length());
                 Some(pages)
             }
@@ -254,14 +316,11 @@ impl ReadCache {
         decoded: BTreeMap<u64, SelectionPage>,
     ) -> Arc<Metadata<BTreeMap<u64, SelectionPage>>> {
         let bytes = selection_pages_bytes(&decoded);
-        let pages = Metadata::new(decoded, self.resident.claim(bytes));
-        if pages.resident() {
+        let pages = Metadata::new(decoded, bytes, self.store.backing.clone());
+        {
             self.store.admit(
                 CacheKey::SelectionPages { object }.stored(),
-                CacheValue::SelectionPages {
-                    pages: pages.clone(),
-                    bytes,
-                },
+                CacheValue::SelectionPages(pages.clone()),
             );
         }
         pages
@@ -274,7 +333,7 @@ impl ReadCache {
         registration: &Registration,
         fetch: impl FnOnce() -> F,
     ) -> Result<CachedFooter, EngineError> {
-        if let Some(footer) = self.footer(object) {
+        if let Some(footer) = self.footer(object, registration.memory())? {
             return Ok(footer);
         }
         self.footer_flights
@@ -282,14 +341,16 @@ impl ReadCache {
                 CacheKey::Footer { object }.stored(),
                 registration,
                 || async {
-                    if let Some(footer) = self.footer(object) {
+                    if let Some(footer) = self.footer(object, registration.memory())? {
                         return Ok(footer);
                     }
                     let footer = fetch().await?;
-                    Ok(self.put_footer(object, footer))
+                    self.put_footer(object, footer)
+                        .borrow(registration.memory())
                 },
             )
-            .await
+            .await?
+            .borrow(registration.memory())
     }
 
     #[cfg(test)]
@@ -314,7 +375,8 @@ impl ReadCache {
             return Err(failure::corrupt("file Bloom"));
         }
         let key = CacheKey::Bloom { object }.stored();
-        if let Some(CacheValue::Bloom { bloom, .. }) = self.store.memory(&key) {
+        if let Some(CacheValue::Bloom(bloom)) = self.store.memory(&key) {
+            let bloom = bloom.borrow(reads.registration.memory())?;
             let pin = bloom.pin(reads.registration.memory(), None)?;
             self.metrics.hit(0, object.length());
             return Ok((bloom, pin));
@@ -344,102 +406,18 @@ impl ReadCache {
                     }
                     #[cfg(test)]
                     self.bloom_decodes.fetch_add(1, Ordering::Relaxed);
-                    Bloom::decode(bytes.as_slice(), object).map_err(failure::corrupt)
+                    Bloom::decode_authenticated(bytes.as_slice(), object).map_err(failure::corrupt)
                 },
             )
             .await?;
         charge.shrink(charge.size() - bloom.memory_bytes());
         let bytes = size_of::<Bloom>() + bloom.memory_bytes();
-        let permit = self.resident.claim(bloom.memory_bytes());
-        let bloom = Metadata::new(bloom, permit);
-        if bloom.resident() {
-            self.store.admit(
-                key,
-                CacheValue::Bloom {
-                    bloom: bloom.clone(),
-                    bytes,
-                },
-            );
+        let bloom = Metadata::new(bloom, bytes, self.store.backing.clone());
+        {
+            self.store.admit(key, CacheValue::Bloom(bloom.clone()));
         }
         let pin = bloom.pin(reads.registration.memory(), Some(charge))?;
-        Ok((bloom, pin))
-    }
-
-    /// Only the supplied decoder authenticates whole-object bytes.
-    pub(super) async fn object<T, F: Future<Output = Result<ByteBuffer, EngineError>>>(
-        &self,
-        object: &Arc<ObjectRef>,
-        reads: &QueryReads,
-        fetch: impl Fn(Instant) -> F,
-        mut decode: impl FnMut(&ByteBuffer) -> Result<T, EngineError>,
-    ) -> Result<T, EngineError> {
-        self.read(
-            CachedRange {
-                key: CacheKey::Object { object }.stored(),
-                length: object.length(),
-                identity: object.key(),
-                alignment: Alignment::none(),
-            },
-            reads,
-            fetch,
-            |bytes, _| decode(bytes),
-        )
-        .await
-    }
-
-    async fn read<T, F: Future<Output = Result<ByteBuffer, EngineError>>>(
-        &self,
-        range: CachedRange<'_>,
-        reads: &QueryReads,
-        fetch: impl Fn(Instant) -> F,
-        mut decode: impl FnMut(&ByteBuffer, BytesSource) -> Result<T, EngineError>,
-    ) -> Result<T, EngineError> {
-        let CachedRange {
-            key,
-            length,
-            identity,
-            alignment,
-        } = range;
-        if let Some(CacheValue::Bytes(bytes)) = self.store.disk(&key).await {
-            let bytes = bytes.aligned(alignment);
-            match decode(&bytes, BytesSource::DiskCache) {
-                Ok(value) => {
-                    self.metrics.hit(1, bytes.len() as u64);
-                    return Ok(value);
-                }
-                Err(EngineError::Corruption { .. }) => self.store.remove(&key),
-                Err(error) => return Err(error),
-            }
-        }
-        self.metrics.miss(1, length);
-        let mut decoded = None;
-        let bytes = self
-            .flights
-            .read(key, &reads.registration, || async {
-                let deadline = reads.deadline();
-                let (bytes, value) = reads
-                    .retry
-                    .verified(
-                        &reads.registration,
-                        identity,
-                        deadline,
-                        || fetch(deadline),
-                        |bytes| {
-                            let bytes = bytes.aligned(alignment);
-                            let value = decode(&bytes, BytesSource::Origin)?;
-                            Ok((bytes, value))
-                        },
-                    )
-                    .await?;
-                decoded = Some(value);
-                self.store.admit(key, CacheValue::Bytes(bytes.clone()));
-                Ok(bytes)
-            })
-            .await?;
-        match decoded {
-            Some(value) => Ok(value),
-            None => decode(&bytes, BytesSource::VerifiedFlight),
-        }
+        Ok((bloom.borrow(reads.registration.memory())?, pin))
     }
 
     pub(super) fn file(self: &Arc<Self>, object: Arc<ObjectRef>) -> FileSegmentCache {
@@ -465,10 +443,16 @@ impl ReadCache {
         match kind {
             crate::storage::analytics::ObjectKind::Bloom
             | crate::storage::analytics::ObjectKind::Selection => {
-                self.store.write_bytes(
-                    CacheKey::Object { object: &object }.stored(),
-                    bytes.as_slice(),
-                );
+                if bytes.len() as u64 == object.length()
+                    && &crate::object_store::digest(bytes.as_slice()) == object.digest()
+                {
+                    self.work.hash(ReadOwner::Background, bytes.len());
+                    self.admit_verified(
+                        CacheKey::Object { object: &object }.stored(),
+                        bytes.as_slice(),
+                        Alignment::none(),
+                    );
+                }
             }
             crate::storage::analytics::ObjectKind::Data => {
                 self.warm_data_object(object, bytes, deadline).await;
@@ -538,16 +522,18 @@ impl ReadCache {
                 let Some(slice) = raw.get(start..end) else {
                     return;
                 };
+                cache.work.crc(ReadOwner::Background, slice.len());
                 if !segment_checksum::verify_segment(slice, expected) {
                     return;
                 }
-                cache.store.write_bytes(
+                cache.admit_verified(
                     CacheKey::Segment {
                         object: &object,
                         segment: SegmentId::from(index as u32),
                     }
                     .stored(),
                     slice,
+                    spec.alignment,
                 );
             }
             if deadline.is_none_or(|end| Instant::now() < end) {
@@ -556,7 +542,9 @@ impl ReadCache {
                     CachedFooter {
                         footer,
                         checksums,
-                        credit: None,
+                        bytes: 0,
+                        pins: None,
+                        _pin: None,
                     },
                 );
             }
@@ -639,7 +627,7 @@ pub(super) struct FileSegments {
     _footer: Option<Arc<CachedFooter>>,
     segments: Arc<[SegmentSpec]>,
     checksums: Arc<[u32]>,
-    charge: Arc<MemoryReservation>,
+    _charge: Arc<MemoryReservation>,
 }
 
 impl FileSegments {
@@ -681,7 +669,7 @@ impl FileSegments {
             _footer: None,
             segments,
             checksums,
-            charge,
+            _charge: charge,
         }
     }
 }
@@ -694,7 +682,6 @@ impl SegmentSource for FileSegments {
         let cache = self.cache.clone();
         let spec = self.segments.get(*id as usize).copied();
         let expected = self.checksums.get(*id as usize).copied();
-        let charge = self.charge.clone();
         let registration = self.reads.registration.clone();
         registration.record_scan_segment_request();
         async move {
@@ -707,8 +694,13 @@ impl SegmentSource for FileSegments {
             let spec = spec.ok_or_else(|| corrupt("missing segment specification"))?;
             let expected = expected.ok_or_else(|| corrupt("missing CRC32C"))?;
             let valid = |bytes: &ByteBuffer| {
-                bytes.len() == spec.length as usize
-                    && segment_checksum::verify_segment(bytes.as_slice(), expected)
+                if bytes.len() != spec.length as usize {
+                    return false;
+                }
+                cache
+                    .cache
+                    .record_crc(registration.read_owner(), bytes.len());
+                segment_checksum::verify_segment(bytes.as_slice(), expected)
             };
             let attempts = AtomicUsize::new(0);
             let key = CacheKey::Segment {
@@ -752,7 +744,7 @@ impl SegmentSource for FileSegments {
                     }
                 },
                 |bytes, source| {
-                    if matches!(source, BytesSource::VerifiedFlight) || valid(bytes) {
+                    if matches!(source, BytesSource::Verified) || valid(bytes) {
                         Ok(bytes.clone())
                     } else {
                         Err(failure::corrupt("CRC32C mismatch"))
@@ -764,11 +756,6 @@ impl SegmentSource for FileSegments {
                 _ = registration.cancelled() => return Err(to_vortex(EngineError::Cancelled)),
                 result = read => result.map_err(to_vortex)?,
             };
-            charge.try_grow(bytes.len()).map_err(|_| {
-                to_vortex(EngineError::ResourceExhausted {
-                    resource: "query memory",
-                })
-            })?;
             registration.record_scan_bytes(bytes.len() as u64);
             Ok(BufferHandle::new_host(bytes))
         }
@@ -808,7 +795,7 @@ impl FileDeletions {
                 return Err(failure::corrupt("selection cardinality"));
             }
             self.reads.registration.record_scan_bytes(object.length());
-            return Ok(pages);
+            return pages.borrow(self.memory());
         }
         let range = ByteRange::new(0, object.length(), object.length()).map_err(range_error)?;
         let (table, history, id, rows) = file.deleted().domain();
@@ -831,7 +818,7 @@ impl FileDeletions {
                         .map(ByteBuffer::from)
                 },
                 |bytes| {
-                    selection::decode(
+                    selection::decode_authenticated(
                         bytes::Bytes::copy_from_slice(bytes.as_slice()),
                         object,
                         &domain,
@@ -858,7 +845,10 @@ impl FileDeletions {
         {
             return Err(failure::corrupt("selection cardinality"));
         }
-        let pages = self.cache.put_selection_pages(object, pages);
+        let pages = self
+            .cache
+            .put_selection_pages(object, pages)
+            .borrow(self.memory())?;
         self.reads.registration.record_scan_bytes(object.length());
         Ok(pages)
     }
@@ -871,6 +861,7 @@ pub(crate) struct SelectionLoad<'a> {
     pub page_limits: crate::common::config::ArtifactCaps,
     pub caps: crate::common::config::ArtifactCaps,
     pub deadline: Instant,
+    pub lease: crate::resources::Retained,
 }
 
 impl ReadCache {
@@ -891,55 +882,86 @@ impl ReadCache {
             page_limits,
             caps,
             deadline,
+            lease,
         } = load;
         if Instant::now() >= deadline {
             return Err(expired());
         }
         if let Some(pages) = self.selection_pages(object) {
             if selection_pages_bytes(&pages) as u64 <= caps.decoded {
-                return Ok(pages);
+                return Ok(pages.retain(lease.clone()));
             }
             return Err(EngineError::ResourceExhausted {
                 resource: "selection pages",
             });
         }
         let object_key = CacheKey::Object { object }.stored();
-        let disk = tokio::time::timeout_at(deadline, self.store.disk(&object_key))
-            .await
-            .map_err(|_| expired())?;
-        if let Some(CacheValue::Bytes(raw)) = disk {
-            match decode_selection(raw.as_slice(), object, domain, page_limits, caps) {
-                Ok(decoded) => {
-                    self.metrics.hit(1, raw.len() as u64);
-                    let pages = self.put_selection_pages(object, decoded);
-                    return Ok(pages);
-                }
-                Err(EngineError::Corruption { .. }) => {
-                    self.store.remove(&object_key);
-                    self.metrics.miss(1, object.length());
-                }
-                Err(error) => return Err(error),
-            }
-        } else {
-            self.metrics.miss(1, object.length());
-        }
         let selection_key = CacheKey::SelectionPages { object }.stored();
-        self.selection_flights
+        let pages = self
+            .selection_flights
             .read_until(selection_key, deadline, expired, || async {
                 if let Some(pages) = self.selection_pages(object) {
-                    if selection_pages_bytes(&pages) as u64 <= caps.decoded {
-                        return Ok(pages);
+                    if selection_pages_bytes(&pages) as u64 > caps.decoded {
+                        return Err(EngineError::ResourceExhausted {
+                            resource: "selection pages",
+                        });
                     }
-                    return Err(EngineError::ResourceExhausted {
-                        resource: "selection pages",
-                    });
+                    return Ok(pages.retain(lease.clone()));
                 }
+                let cached = match self.store.memory(&object_key) {
+                    Some(value) => Some(value),
+                    None => tokio::time::timeout_at(
+                        deadline,
+                        self.store.disk(&object_key, object.length()),
+                    )
+                    .await
+                    .map_err(|_| expired())?,
+                };
+                if let Some(value) = cached {
+                    let decoded = match &value {
+                        CacheValue::Verified(raw) => decode_selection_authenticated(
+                            raw.bytes().as_slice(),
+                            object,
+                            domain,
+                            page_limits,
+                            caps,
+                        ),
+                        CacheValue::Bytes(raw) => {
+                            self.work.hash(ReadOwner::Background, raw.len());
+                            decode_selection(raw.as_slice(), object, domain, page_limits, caps)
+                        }
+                        _ => Err(failure::corrupt("selection cache value")),
+                    };
+                    match decoded {
+                        Ok(decoded) => {
+                            if let CacheValue::Bytes(raw) = value {
+                                self.metrics.hit(1, raw.len() as u64);
+                                self.work.delivery(
+                                    ReadOwner::Background,
+                                    observation::Delivery::Disk,
+                                    raw.len(),
+                                );
+                                self.admit_verified(object_key, raw.as_slice(), Alignment::none());
+                            }
+                            return Ok(self
+                                .put_selection_pages(object, decoded)
+                                .retain(lease.clone()));
+                        }
+                        Err(EngineError::Corruption { .. }) => self.store.remove(&object_key),
+                        Err(error) => return Err(error),
+                    }
+                }
+                self.metrics.miss(1, object.length());
                 let raw = fetch().await?;
+                self.work.hash(ReadOwner::Background, raw.len());
                 let pages = decode_selection(raw.as_ref(), object, domain, page_limits, caps)?;
-                self.store.write_bytes(object_key, raw.as_ref());
-                Ok(self.put_selection_pages(object, pages))
+                self.admit_verified(object_key, raw.as_ref(), Alignment::none());
+                Ok(self
+                    .put_selection_pages(object, pages)
+                    .retain(lease.clone()))
             })
-            .await
+            .await?;
+        Ok(pages.retain(lease))
     }
 }
 
@@ -950,7 +972,20 @@ fn decode_selection(
     page_limits: crate::common::config::ArtifactCaps,
     caps: crate::common::config::ArtifactCaps,
 ) -> Result<BTreeMap<u64, SelectionPage>, EngineError> {
-    selection::decode(
+    if raw.len() as u64 != object.length() || &crate::object_store::digest(raw) != object.digest() {
+        return Err(failure::corrupt("selection object digest"));
+    }
+    decode_selection_authenticated(raw, object, domain, page_limits, caps)
+}
+
+fn decode_selection_authenticated(
+    raw: &[u8],
+    object: &ObjectRef,
+    domain: &Domain,
+    page_limits: crate::common::config::ArtifactCaps,
+    caps: crate::common::config::ArtifactCaps,
+) -> Result<BTreeMap<u64, SelectionPage>, EngineError> {
+    selection::decode_authenticated(
         bytes::Bytes::copy_from_slice(raw),
         object,
         domain,

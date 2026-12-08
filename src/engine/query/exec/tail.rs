@@ -21,6 +21,7 @@ use crate::domain::failure;
 use crate::domain::record::RecordBody;
 use crate::format::{self, SELECTION_PAGE_ROWS};
 use crate::query::access::{FileProjection, ProjectionSlot};
+use crate::query::cache::tail_block::BorrowedTail;
 use crate::query::dynamic::extract as dynamic_extract;
 use crate::query::error;
 use crate::query::registry::Registration;
@@ -241,7 +242,7 @@ enum TailWork {
 }
 
 struct SealedWork {
-    block: Arc<SealedTailBlock>,
+    block: BorrowedTail,
     /// `None` means all rows `0..block.num_rows()` are live in order.
     live_rows: Option<Vec<u64>>,
     live_count: usize,
@@ -292,6 +293,7 @@ fn next_work(state: &mut Scan) -> Result<Option<TailWork>, EngineError> {
                 .checked_mul(SELECTION_PAGE_ROWS as u64)
                 .and_then(|n| n.checked_add(state.consumed))
                 .ok_or_else(|| failure::corrupt("Tail ordinal out of range"))?,
+            state.registration.memory(),
         )? {
             if let Some(sealed) = collect_sealed_work(state, block)? {
                 return Ok(Some(TailWork::Sealed(sealed)));
@@ -305,7 +307,7 @@ fn next_work(state: &mut Scan) -> Result<Option<TailWork>, EngineError> {
 
 fn collect_sealed_work(
     state: &mut Scan,
-    block: Arc<SealedTailBlock>,
+    block: BorrowedTail,
 ) -> Result<Option<SealedWork>, EngineError> {
     let first_rev = state.pages[state.next_page].id.revision;
     let Some(block_index) = TailBlockKey::block_for_revision(first_rev) else {

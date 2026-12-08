@@ -185,10 +185,15 @@ impl ScanFilter {
                 .map(&mut real)
                 .chain(stage.virtual_specs.iter().map(&mut virtual_column))
                 .collect::<Option<Vec<_>>>();
-            if let Some(columns) = columns {
+            {
+                let columns =
+                    columns.ok_or_else(|| failure::corrupt("missing base filter input"))?;
                 let (schema, expr) = if columns.iter().any(|a| a.data_type() == &DataType::Utf8View)
                 {
-                    let Some(view) = &stage.view else { continue };
+                    let view = stage
+                        .view
+                        .as_ref()
+                        .ok_or_else(|| failure::corrupt("unbound view predicate"))?;
                     (&view.0, &view.1)
                 } else {
                     (&stage.schema, &stage.expr)
@@ -199,6 +204,27 @@ impl ScanFilter {
             }
         }
         Ok(keep)
+    }
+
+    /// Every compiled input is required; a partial input set cannot evaluate
+    /// this filter and must use the ordinary scan before electing cache fills.
+    pub(super) fn inputs(&self) -> Vec<crate::query::access::ProjectionSlot> {
+        use crate::query::access::ProjectionSlot;
+        let mut inputs = Vec::new();
+        for stage in [&self.real_stage, &self.virtual_stage]
+            .into_iter()
+            .flatten()
+        {
+            inputs.extend(stage.real_cols.iter().copied().map(ProjectionSlot::Real));
+            inputs.extend(
+                stage
+                    .virtual_specs
+                    .iter()
+                    .cloned()
+                    .map(ProjectionSlot::Virtual),
+            );
+        }
+        inputs
     }
 
     pub(in crate::query) fn has_bound_checks(&self) -> bool {
@@ -640,6 +666,23 @@ mod tests {
     use arrow_array::{StringArray, StringViewArray};
 
     use super::*;
+
+    #[test]
+    fn missing_compiled_predicate_input_is_an_error() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
+        let predicate: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("id", 0)),
+            Operator::Gt,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(0)))),
+        ));
+        let filter = ScanFilter::new(Some(&predicate), &schema, 1, None);
+        assert_eq!(filter.inputs().len(), 1);
+        assert!(
+            filter
+                .base_mask(BooleanBuffer::new_set(3), |_| None, |_| None)
+                .is_err()
+        );
+    }
 
     #[test]
     fn already_view_predicates_filter_base_and_tail_rows() {

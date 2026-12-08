@@ -61,11 +61,22 @@ pub(crate) fn encode_with(
 pub(crate) struct Bloom(fastbloom::BloomFilter);
 
 impl Bloom {
+    #[cfg(test)]
     pub(crate) fn decode(bytes: &[u8], object: &ObjectRef) -> Result<Self, FormatError> {
+        if &object_store::digest(bytes) != object.digest() {
+            return Err(FormatError::Corruption("file Bloom digest"));
+        }
+        Self::decode_authenticated(bytes, object)
+    }
+
+    /// The caller has verified the whole-object digest at its delivery boundary.
+    pub(crate) fn decode_authenticated(
+        bytes: &[u8],
+        object: &ObjectRef,
+    ) -> Result<Self, FormatError> {
         let bad = || FormatError::Corruption("file Bloom");
         if object.kind() != ObjectKind::Bloom
             || bytes.len() as u64 != object.length()
-            || &object_store::digest(bytes) != object.digest()
             || bytes.len() < 20
             || &bytes[..8] != b"KIVOBL01"
         {

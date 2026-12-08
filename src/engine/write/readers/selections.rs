@@ -37,6 +37,7 @@ impl<S: MetadataObjects> DeletionSource for ObjectReader<S> {
                                         page_limits: self.format.limits().selection_page,
                                         caps,
                                         deadline: r.deadline,
+                                        lease: r.lease.clone(),
                                     },
                                     expired,
                                     || self.object(object, encoded_cap, r.deadline),

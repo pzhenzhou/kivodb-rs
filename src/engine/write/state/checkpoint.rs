@@ -168,7 +168,6 @@ pub(in crate::write) struct FenceAttempt {
 }
 
 pub(in crate::write) struct Pending {
-    pub retired_data: Vec<([u8; 32], u64)>,
     pub id: String,
     pub(in crate::write) original: Head,
     pub(in crate::write) current: Current,
