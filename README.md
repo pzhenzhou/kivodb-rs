@@ -1,6 +1,6 @@
 # KivoDB
 
-KivoDB is an embedded analytical database for mutable time-series and event data. It runs inside an application process and answers SQL queries over records that keep arriving and changing. Today, KivoDB uses local disk for the write-ahead log (WAL), primary-key directory, and read cache, and persists immutable columnar checkpoints to S3-compatible object storage. **An optional local-only checkpoint storage backend is planned for standalone edge and smart-device deployments.**
+KivoDB (*pronounced "KEE-voh D-B"*) is an embedded analytical database for mutable time-series and event data. It runs inside an application process and answers SQL queries over records that keep arriving and changing. Today, KivoDB uses local disk for the write-ahead log (WAL), primary-key directory, and read cache, and persists immutable columnar checkpoints to S3-compatible object storage. **An optional local-only checkpoint storage backend is planned for standalone edge and smart-device deployments.**
 
 ⚠️  **KivoDB is under active development.**
 
