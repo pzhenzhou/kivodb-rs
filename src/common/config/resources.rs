@@ -17,7 +17,8 @@ const FLOOR_MAINT_BYTES: u64 = 128 << 20;
 const FLOOR_WRITE_BYTES: u64 = 64 << 20;
 const FLOOR_WAIT_BYTES: u64 = 16 << 20;
 const FLOOR_QUERY_BYTES: u64 = 64 << 20;
-const FLOOR_CACHE_BYTES: u64 = 32 << 20;
+/// Minimum resident Arrow cache capacity at database startup.
+pub const FLOOR_CACHE_BYTES: u64 = 32 << 20;
 
 /// Top-level resource limits that derive all fine-grained memory and disk budgets.
 #[derive(Clone, Debug, Default, Eq, Serialize, Deserialize)]
@@ -102,18 +103,22 @@ impl ResolvedBudgets {
                 "local_disk_space ({local_disk_space}) below minimum {MIN_LOCAL_DISK_SPACE_BYTES}"
             )));
         }
-        // Static 5-partition split: M_maint (10%, floor 128 MiB), remaining 90%
-        // split across M_write (30), W_wait (5), M_query (35), M_cache (20).
-        let m_maint = (memory_limit / 10).max(FLOOR_MAINT_BYTES);
-        let rem = memory_limit.saturating_sub(m_maint);
-        let m_write = (rem * 30 / 90).max(FLOOR_WRITE_BYTES);
-        let w_wait = (rem * 5 / 90).max(FLOOR_WAIT_BYTES);
-        let m_query = (rem * 35 / 90).max(FLOOR_QUERY_BYTES);
-        let m_cache = rem
-            .saturating_sub(m_write)
-            .saturating_sub(w_wait)
-            .saturating_sub(m_query)
-            .max(FLOOR_CACHE_BYTES);
+        let original_maint = (memory_limit / 10).max(FLOOR_MAINT_BYTES);
+        let rem = memory_limit - original_maint;
+        // Quotient/remainder arithmetic avoids multiplying the full limit.
+        let share = |n: u64| rem / 90 * n + rem % 90 * n / 90;
+        let m_maint = original_maint.min(1 << 30);
+        let m_write = share(30)
+            .clamp(FLOOR_WRITE_BYTES, 1280 << 20)
+            .min((64 << 20) + memory_limit / 9);
+        let w_wait = share(5)
+            .clamp(FLOOR_WAIT_BYTES, 128 << 20)
+            .min((16 << 20) + memory_limit / 128);
+        let m_query = share(35)
+            .max(FLOOR_QUERY_BYTES)
+            .min((192 << 20).max(memory_limit / 4))
+            .min(3 << 30);
+        let m_cache = memory_limit - m_maint - m_write - w_wait - m_query;
         let sum = m_maint
             .saturating_add(m_write)
             .saturating_add(w_wait)
@@ -217,5 +222,134 @@ mod tests {
     #[test]
     fn auto_detected_memory_is_at_least_minimum_floor() {
         assert!(detect_available_memory_bytes() >= MIN_MEMORY_LIMIT_BYTES);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn capped_partitions_preserve_total_capacity() {
+    for mib in [512, 1024, 4096, 12288, 65536] {
+        let b = ResolvedBudgets::partition(mib << 20, 32 << 30).unwrap();
+        assert_eq!(
+            b.m_maint + b.m_write + b.w_wait + b.m_query + b.m_cache,
+            mib << 20
+        );
+        assert!(b.m_cache >= FLOOR_CACHE_BYTES);
+        if mib == 12288 {
+            assert_eq!((b.m_cache, b.m_query), (6800 << 20, 3072 << 20));
+        }
+        if mib == 65536 {
+            assert_eq!(b.m_cache, 60032 << 20);
+        }
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    //! Startup floor and residual ownership through the configuration loader.
+    use crate::common::config::{ConfigError, KivoConfig};
+
+    fn load(values: &[(&str, String)]) -> Result<KivoConfig, ConfigError> {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("resources.toml");
+        let mut settings = String::from("s3.bucket = \"test\"\n");
+        for (name, value) in values {
+            let name = name
+                .strip_prefix("KIVODB_")
+                .unwrap()
+                .to_lowercase()
+                .replace("__", ".");
+            settings.push_str(&format!("{name} = {value}\n"));
+        }
+        std::fs::write(&path, settings).unwrap();
+        KivoConfig::load(Some(&path))
+    }
+
+    #[test]
+    fn cache_floor_is_not_rounded_up_in_any_profile() {
+        for bytes in [0, 1, (32 << 20) - 1, 32 << 20] {
+            for disk in [0, 1 << 30] {
+                for managed in [false, true] {
+                    let mut settings = vec![
+                        ("KIVODB_QUERY__CACHE__MEMORY_BYTES", bytes.to_string()),
+                        ("KIVODB_QUERY__CACHE__DISK_BYTES", disk.to_string()),
+                    ];
+                    if managed {
+                        settings
+                            .push(("KIVODB_RESOURCES__MEMORY_LIMIT", (512u64 << 20).to_string()));
+                    }
+                    let result = load(&settings);
+                    if bytes == 32 << 20 {
+                        assert_eq!(result.unwrap().query.cache.memory_bytes, bytes);
+                    } else {
+                        let message = result.unwrap_err().to_string();
+                        assert!(message.contains("query.cache.memory_bytes"), "{message}");
+                        assert!(
+                            message.contains(&bytes.to_string()) && message.contains("33554432"),
+                            "{message}"
+                        );
+                    }
+                    let mut config = KivoConfig::default();
+                    config.s3.bucket = "test".into();
+                    config.query.cache.memory_bytes = bytes;
+                    config.query.cache.disk_bytes = disk;
+                    assert_eq!(config.query.validate().is_ok(), bytes == 32 << 20);
+                    assert_eq!(config.validate().is_ok(), bytes == 32 << 20);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn effective_cache_is_the_remainder_after_leaf_overrides() {
+        for (mib, query, cache) in [
+            (512, 156587349, 98333129),
+            (1024, 256 << 20, 459509305),
+            (4096, 1024 << 20, 2197069644),
+            (12288, 3072 << 20, 6800 << 20),
+            (65536, 3072 << 20, 60032 << 20),
+        ] {
+            let cfg = load(&[(
+                "KIVODB_RESOURCES__MEMORY_LIMIT",
+                (mib * 1048576u64).to_string(),
+            )])
+            .unwrap();
+            assert_eq!(cfg.query.memory_bytes, query, "{mib}");
+            assert_eq!(
+                cfg.query.max_query_memory_bytes,
+                (query / 2).max(16 << 20),
+                "{mib}"
+            );
+            assert_eq!(cfg.query.cache.memory_bytes, cache, "{mib}");
+            let p = cfg.capacity_profile();
+            assert_eq!(
+                p.m_maint + p.m_write + p.w_wait + p.m_query + p.m_cache,
+                p.memory_limit
+            );
+        }
+        let settings = [
+            ("KIVODB_RESOURCES__MEMORY_LIMIT", (12u64 << 30).to_string()),
+            ("KIVODB_QUERY__MEMORY_BYTES", (4u64 << 30).to_string()),
+        ];
+        let config = load(&settings).unwrap();
+        assert_eq!(config.query.cache.memory_bytes, 5776 << 20);
+        assert!(
+            load(&[
+                ("KIVODB_RESOURCES__MEMORY_LIMIT", (12u64 << 30).to_string()),
+                ("KIVODB_QUERY__MEMORY_BYTES", (10000u64 << 20).to_string())
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn managed_direct_invalid_cache_is_not_replaced_by_derivation() {
+        for bytes in [0, 1, (32 << 20) - 1] {
+            let mut cfg = KivoConfig::default();
+            cfg.resources.memory_limit = Some(512 << 20);
+            cfg.query.cache.memory_bytes = bytes;
+            let error = cfg.resolve_resources().unwrap_err().to_string();
+            assert!(error.contains("query.cache.memory_bytes"), "{error}");
+        }
     }
 }

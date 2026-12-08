@@ -83,6 +83,10 @@ lexopt = "0.3"
 name = "s3_catalog"
 path = "test/e2e/s3_catalog.rs"
 
+[lints.clippy]
+fn_params_excessive_bools = "warn"
+undocumented_unsafe_blocks = "warn"
+
 # Vortex debug symbols exceed the memory of an a1.medium orb (vortex-fastlanes
 # alone needs over 6 GiB). Other crates keep full debug symbols.
 [profile.dev.package.vortex]

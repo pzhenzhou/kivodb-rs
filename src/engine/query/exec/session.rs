@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use arrow_array::ArrayRef;
+use arrow_schema::SchemaRef;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{ScalarValue, TableReference};
 use datafusion::dataframe::DataFrame;
@@ -13,7 +14,7 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::disk_manager::DiskManager;
 #[cfg(test)]
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
-use datafusion::execution::memory_pool::MemoryPool;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::execute_stream;
@@ -23,10 +24,18 @@ use futures_util::StreamExt;
 #[cfg(test)]
 use super::scan::ScanContext;
 use super::table::KivoTable;
+use super::views;
+#[cfg(test)]
+use crate::common::config::QueryConfig;
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
 use crate::query::error::{from_datafusion, from_sql};
 use crate::query::{BatchStream, Registration, dynamic, ordering};
+
+pub(in crate::query) struct BoundFrame {
+    frame: DataFrame,
+    output: SchemaRef,
+}
 
 /// Plan `sql` over the table of `context` and start its execution stream.
 /// Errors before execution (SQL, plan, Dynamic use) return here.
@@ -48,11 +57,24 @@ pub(in crate::query) async fn plan(
         sql,
         &[],
         context.base.reads.registration.memory().clone(),
-        context.partitions,
+        config(
+            context.partitions,
+            QueryConfig::default().operator_min_bytes as usize,
+        ),
         disk,
     )
     .await?;
     execute(frame, &context.base.reads.registration).await
+}
+
+/// Keep the merge reservation within the admitted per-operator minimum.
+pub(in crate::query) fn config(partitions: usize, operator_minimum: usize) -> SessionConfig {
+    let mut config = SessionConfig::new()
+        .with_target_partitions(partitions)
+        .with_information_schema(false);
+    let merge = &mut config.options_mut().execution.sort_spill_reservation_bytes;
+    *merge = (*merge).min(operator_minimum);
+    config
 }
 
 /// Bind SQL once using the table definition. Physical scan preparation starts
@@ -63,15 +85,12 @@ pub(in crate::query) async fn bind(
     sql: &str,
     params: &[ArrayRef],
     memory: Arc<dyn MemoryPool>,
-    partitions: usize,
+    config: SessionConfig,
     disk: Arc<DiskManager>,
-) -> Result<DataFrame, EngineError> {
+) -> Result<BoundFrame, EngineError> {
     let mut builder = RuntimeEnvBuilder::new().with_memory_pool(memory);
     builder.disk_manager = Some(disk);
     let runtime = builder.build_arc().map_err(from_datafusion)?;
-    let config = SessionConfig::new()
-        .with_target_partitions(partitions)
-        .with_information_schema(false);
     let state = SessionStateBuilder::new()
         .with_config(config)
         .with_runtime_env(runtime)
@@ -135,15 +154,26 @@ pub(in crate::query) async fn bind(
         plan
     };
     provider.collect_paths(&plan).map_err(from_datafusion)?;
-    Ok(DataFrame::new(
-        state,
-        ordering::plan(plan).map_err(from_sql)?,
-    ))
+    let output = Arc::new(plan.schema().as_arrow().clone());
+    let use_views = rewrite_dynamic && views::eligible(&plan).map_err(from_sql)?;
+    let plan = if use_views {
+        provider.use_views();
+        views::rewrite(plan, provider).map_err(from_sql)?
+    } else {
+        plan
+    };
+    #[cfg(test)]
+    crate::query::dynamic::probe::record_views(table_def.identity(), use_views);
+    Ok(BoundFrame {
+        frame: DataFrame::new(state, ordering::plan(plan).map_err(from_sql)?),
+        output,
+    })
 }
 
 /// Count independent stateful operator instances before a scan can open any
 /// objects. A stateless pipeline keeps a single admission minimum.
-pub(in crate::query) async fn operator_instances(frame: &DataFrame) -> Result<u64, EngineError> {
+pub(in crate::query) async fn operator_instances(bound: &BoundFrame) -> Result<u64, EngineError> {
+    let frame = &bound.frame;
     let mut stateful = false;
     frame
         .logical_plan()
@@ -193,13 +223,17 @@ pub(in crate::query) async fn operator_instances(frame: &DataFrame) -> Result<u6
 }
 
 pub(in crate::query) async fn execute(
-    frame: DataFrame,
+    bound: BoundFrame,
     registration: &Registration,
 ) -> Result<BatchStream, EngineError> {
+    let frame = bound.frame;
     let plan = frame.create_physical_plan().await.map_err(from_sql)?;
     if registration.is_cancelled() {
         return Err(registration.stop_reason());
     }
     let stream = execute_stream(plan, Arc::new(frame.task_ctx())).map_err(from_sql)?;
-    Ok(stream.map(|batch| batch.map_err(from_sql)).boxed())
+    let charge = MemoryConsumer::new("canonical query output").register(registration.memory());
+    Ok(stream
+        .map(move |batch| views::output(batch.map_err(from_sql)?, &bound.output, &charge))
+        .boxed())
 }

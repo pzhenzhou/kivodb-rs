@@ -73,10 +73,10 @@ These principles explain the binding wording in [.agents/engineering-contracts.m
 
 ## Verification gates
 
-- For every code change, run `cargo build --locked`, `cargo fmt --check`, and `deslop-please --allow .agents/deslop-allow`. Fix each new `deslop-please` finding from first principles; do not move code mechanically to hide it.
+- For every code change, run `cargo build --locked`, `cargo fmt --check`, `deslop-please --allow .agents/deslop-allow`, and `python3 scripts/check-repo-invariants.py`. Fix each new `deslop-please` finding from first principles; do not move code mechanically to hide it.
 - Run focused tests for the affected behavior. Run `cargo test --locked` and `cargo clippy --locked --all-targets -- -D warnings` when the scope warrants them. Add meaningful tests for changed behavior, failure paths, and contracts.
 - Match the check to the claim. Functional, performance, and longevity or stress tests are separate classes. A refactor needs functional tests and a basic performance comparison.
 - Judge results with executable checks. Self-review finds omissions; it does not prove correctness or performance.
-- For a prose-only change, check references, terminology, and consistency with the contracts.
+- For a prose-only change, run `python3 scripts/check-repo-invariants.py` and check terminology and consistency with the contracts.
 - Report only the checks that you ran. Do not name a check that this repository does not provide. Fix failures; do not hide them with retries, skips, or wider tolerances.
 - Finish when the acceptance checks pass. Report the changes, the checks, and the remaining blockers. Do not describe planned capabilities as implemented.

@@ -55,9 +55,10 @@ disables the separate lookup passes. Only `F3_VARIANT=operation` remains.
 It uses the 79-byte operation ID spelling. The Primary tree variants and
 `f3_q_cost` retired with the data-directory tree. These historical results do
 not measure the current bbtree PK directory.
-The S5 matrix and raw-log mapping are recorded in `tmp/f3-measurement.md`.
-The S5 filter and selection-representation experiments are retired. Their code
-is in commit `d8051e1`; their results are in `tmp/f3-measurement.md`.
+The S5 matrix summary and findings are recorded in
+`.agents/skills/kivodb-performance-design/references/case-study-s5.md`.
+The S5 filter and selection-representation experiments are retired (their code
+lives in commit `d8051e1`).
 
 The synthetic base stores all requested entries in actual IPC page blocks.
 The fixture bulk-loads leaves to the ordinary fill target under the production
@@ -92,8 +93,8 @@ not allocator calls. `retained` is the final node lease, not RSS or the peak
 scratch allocation. Process peak RSS includes fixture input and earlier cases.
 
 The random distribution uses a stateless SplitMix64 finalizer reviewed in
-rand_xoshiro 0.7.0, revision `242e4bdaf8d43a59d84c5511f427026026ea4c97`,
-`src/splitmix64.rs`. The adaptation removes generator state and the sequence
+`rand_xoshiro` 0.7.0, revision `242e4bdaf8d43a59d84c5511f427026026ea4c97`
+(upstream `splitmix64.rs`). The adaptation removes generator state and the sequence
 increment. Its MIT notice is retained in `test/bench/licenses/rand-xoshiro-MIT.txt`.
 The Engine index maintainer owns this experiment and its fixed-key fixtures.
 

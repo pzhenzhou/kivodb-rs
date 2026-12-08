@@ -49,6 +49,13 @@ pub(in crate::query) fn conform(
 
 fn column_to(column: ArrayRef, field: &Field) -> Result<ArrayRef, EngineError> {
     let column = storage::shredding::decode(column, field).map_err(failure::corrupt)?;
+    let column = if column.data_type() == &arrow_schema::DataType::Utf8
+        && field.data_type() == &arrow_schema::DataType::Utf8View
+    {
+        arrow_cast::cast(&column, field.data_type()).map_err(failure::corrupt)?
+    } else {
+        column
+    };
     let mismatch = || {
         failure::corrupt(format!(
             "column {}: actual {:?}, expected {:?}",

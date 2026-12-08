@@ -98,6 +98,21 @@ WITH (
 - **Snapshot consistency.** Each query pins one revision per table. `RealTime` queries read through I. `Indexed` queries read through Q, and callers that need read-your-writes on indexed data await queryability for a committed revision before querying. Both modes see whole batches and at most one live row per primary key.
 - **Query cost.** Queries reuse the index through Q and cache sealed uncheckpointed tail blocks with on-demand dynamic attribute extraction. `RealTime` queries also resolve changes in (Q, I] for fresher results. Full primary-key equality lookups use the local `bbtree` directory. Scans prune irrelevant Vortex files, read only required columns, and reuse a byte-bounded memory and local-disk cache with boundary checksum verification.
 
+## Benchmark
+
+Peak mixed-load round (Round 3) of `device-rich` on one AWS EC2 `m5.xlarge` (`4 vCPU`, `16 GiB RAM`, Amazon S3, `--features mimalloc`, warm read cache): `12,000 rows/s` writes (`100` rows/batch) and `24.0 QPS` SQL queries over `4.20M → 6.60M` rows (`139` dynamic paths, `0` errors or timeouts).
+
+| Operation | Load | p50 | p99 |
+| --- | --- | ---: | ---: |
+| Query (`indexed` / `real_time`) | `24.0 QPS` (7 SQL families) | `9.9–64.1 ms` | `31.2–207.0 ms` |
+| Query (`wait_indexed`) | `24.0 QPS` (`await_queryable`) | `9.3–62.6 ms` | `41.9–169.5 ms` |
+| Write `insert` | `85%` of `12,000 rows/s` | `8.5 ms` | `29.4 ms` |
+| Write `update` (partial) | `10%` of `12,000 rows/s` | `24.7 ms` | `78.0 ms` |
+| Write `correct` (dynamic) | `3%` of `12,000 rows/s` | `8.4 ms` | `29.8 ms` |
+| Write `delete` | `2%` of `12,000 rows/s` | `5.9 ms` | `38.9 ms` |
+
+Round 3 resource usage: `60.7%` avg / `87.4%` peak CPU, `5.91 GiB` peak RSS, and `1.05 GiB` peak local disk. See [docs/benchmark.md](docs/benchmark.md) for full results, SQL queries, sizing guidance, and reproduction steps.
+
 ## Build
 
 Install Rust through rustup. Native dependencies also need a C compiler, a C++17 compiler and libclang. Run the following command from the repository root. Rustup selects the toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml).

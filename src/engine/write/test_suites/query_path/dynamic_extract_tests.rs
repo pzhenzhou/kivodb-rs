@@ -656,3 +656,171 @@ async fn narrow_paths_with_residual_stay_partial() {
 
     db.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resident_variant_paths_and_point_reads_skip_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::write::publication_tests::configured(&dir);
+    config.query.cache.disk_bytes = 0;
+    config.compaction.enabled = false;
+    config.checkpoint.interval = std::time::Duration::ZERO;
+    let db = Database::initialize(Arc::new(Memory::default()), config, "resident_paths".into())
+        .await
+        .unwrap();
+    let table = maintenance_tests::create(&db, "telemetry").await;
+    let ids: Vec<i64> = (0..2048).collect();
+    let values = ids
+        .iter()
+        .map(|id| {
+            let mut value = json!({"tag":format!("tag{}",id%5),"mixed":17});
+            if id % 7 == 0 {
+                value["mixed"] = json!("no integer");
+            }
+            if id % 257 == 0 {
+                value["rare"] = json!("rare");
+            }
+            Some(value)
+        })
+        .collect::<Vec<_>>();
+    let revision = put(&table, ids, encoded_json(&values)).await;
+    table.await_queryable(revision).await.unwrap();
+    checkpoint(&table).await;
+    let trace = crate::query::path_probe::Trace::new(table.identity());
+    let point = "SELECT id,value FROM telemetry WHERE id IN (3,19) ORDER BY id";
+    for _ in 0..2 {
+        let before = table.read_sample();
+        assert_eq!(rows_matrix(&run(&table, point).await.unwrap()).len(), 2);
+        assert!(table.read_sample().scan_segment_requests > before.scan_segment_requests);
+    }
+    let sqls = [
+        "SELECT id FROM telemetry WHERE try_variant_get(value,'$.tag','VARCHAR') LIKE 'tag%' AND try_variant_get(value,'$.tag','VARCHAR') IN ('tag1','tag2') ORDER BY id",
+        "SELECT id,value FROM telemetry ORDER BY id",
+        "SELECT try_variant_get(value,'$.tag','VARCHAR') FROM telemetry ORDER BY id",
+        "SELECT try_variant_get(value,'$.mixed','INT') FROM telemetry ORDER BY id",
+        "SELECT try_variant_get(value,'$.rare','VARCHAR') FROM telemetry ORDER BY id",
+        "SELECT id FROM telemetry WHERE try_variant_get(value,'$.tag','VARCHAR') LIKE 'tag%' AND try_variant_get(value,'$.tag','VARCHAR') IN ('tag1','tag2') ORDER BY id",
+        point,
+    ];
+    for sql in sqls {
+        trace.reference(true);
+        let expected = rows_matrix(&run(&table, sql).await.unwrap());
+        trace.reference(false);
+        for _ in 0..2 {
+            run(&table, sql).await.unwrap();
+        }
+        trace.unshred_calls();
+        let before = table.read_sample();
+        let work = db.cache_sample().work;
+        let actual = rows_matrix(&run(&table, sql).await.unwrap());
+        let after = table.read_sample();
+        assert_eq!(actual, expected, "{sql}");
+        assert_eq!(
+            before.scan_segment_requests, after.scan_segment_requests,
+            "{sql}"
+        );
+        assert_eq!(before.scan_opens, after.scan_opens, "{sql}");
+        assert_eq!(trace.unshred_calls(), 0, "{sql}");
+        if sql.contains("try_variant_get") {
+            assert_eq!(
+                db.cache_sample().work.conversion_rows,
+                work.conversion_rows,
+                "typed paths must not unshred a whole root: {sql}"
+            );
+        }
+    }
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn predicate_publication_precedes_output_and_empty_masks_skip_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::write::publication_tests::configured(&dir);
+    config.compaction.enabled = false;
+    config.checkpoint.interval = std::time::Duration::ZERO;
+    config.query.cache.disk_bytes = 0;
+    config.analytics_write.shred_max_fields = 16;
+    config.analytics_write.shred_min_percent = 5;
+    config.checkpoint.memory_bytes = 64 << 20;
+    config.write.maintenance_bytes += 64 << 20;
+    let db = Database::initialize(
+        Arc::new(Memory::default()),
+        config,
+        "phase_publication".into(),
+    )
+    .await
+    .unwrap();
+    let table = maintenance_tests::create(&db, "telemetry").await;
+    let ids: Vec<i64> = (0..2048).collect();
+    let values = ids
+        .iter()
+        .map(|id| Some(json!({"n":id,"payload":"long-payload-for-materialization"})))
+        .collect::<Vec<_>>();
+    let revision = put(&table, ids, encoded_json(&values)).await;
+    table.await_queryable(revision).await.unwrap();
+    checkpoint(&table).await;
+    assert_eq!(table.checkpoint_sample().shredded_data_files, 1);
+    let trace = crate::query::path_probe::Trace::new(table.identity());
+    let sql = "SELECT id,value FROM telemetry WHERE id >= 0 ORDER BY id";
+    let expected = rows_matrix(&run(&table, sql).await.unwrap());
+    run(&table, sql).await.unwrap();
+    crate::query::cache_tests::clear_columns(&table.inner.service.queries).await;
+    let before = db.cache_sample().work;
+    let gate = trace.hold_output();
+    let leader_table = table.clone();
+    let leader = tokio::spawn(async move { run(&leader_table, sql).await.unwrap() });
+    tokio::time::timeout(std::time::Duration::from_secs(10), gate.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let during = db.cache_sample().work;
+    assert!(during.fill_rows[1] > before.fill_rows[1]);
+    assert_eq!(during.fill_rows[2], before.fill_rows[2]);
+    assert_eq!(during.conversion_rows, before.conversion_rows);
+    let follower = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run(&table, "SELECT id FROM telemetry WHERE id >= 0 ORDER BY id"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(rows_matrix(&follower).len(), 2048);
+    assert!(!leader.is_finished());
+    gate.release.add_permits(1);
+    assert_eq!(rows_matrix(&leader.await.unwrap()), expected);
+    let after = db.cache_sample().work;
+    assert_eq!(after.conversion_rows[0], 0);
+    assert_eq!(after.conversion_rows[2] - before.conversion_rows[2], 2048);
+    crate::query::cache_tests::clear_columns(&table.inner.service.queries).await;
+    let before = db.cache_sample().work;
+    assert!(
+        rows_matrix(
+            &run(
+                &table,
+                "SELECT value FROM telemetry WHERE id > 10 AND id < 11"
+            )
+            .await
+            .unwrap()
+        )
+        .is_empty()
+    );
+    let after = db.cache_sample().work;
+    assert_eq!(after.fill_rows[2], before.fill_rows[2]);
+    assert_eq!(after.conversion_rows, before.conversion_rows);
+    let before = db.cache_sample().work;
+    assert_eq!(
+        rows_matrix(
+            &run(
+                &table,
+                "SELECT value FROM telemetry WHERE id >= 100 AND id < 101"
+            )
+            .await
+            .unwrap()
+        )
+        .len(),
+        1
+    );
+    let after = db.cache_sample().work;
+    assert_eq!(after.conversion_rows[2] - before.conversion_rows[2], 1);
+    db.close().await.unwrap();
+}

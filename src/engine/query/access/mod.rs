@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use arrow_array::UInt64Array;
+use arrow_array::{ArrayRef, StringArray, UInt64Array};
 use arrow_schema::{DataType, Schema, SchemaRef};
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{Expr, Operator};
@@ -124,7 +124,7 @@ impl PkKeys {
                             valid = false;
                             break;
                         }
-                        let value = value.to_array_of_size(1).ok()?;
+                        let value = key_array(value)?;
                         let key = codec.primary_tuple(table, &[value]).ok()?;
                         *budget = budget.checked_sub(key.as_bytes().len() + 64)?;
                         keys.insert(key);
@@ -139,14 +139,22 @@ impl PkKeys {
         if fields.iter().all(|path| equal.contains_key(path)) {
             let values = fields
                 .iter()
-                .map(|path| equal[path].to_array_of_size(1))
-                .collect::<Result<Vec<_>, _>>()
-                .ok()?;
+                .map(|path| key_array(equal[path]))
+                .collect::<Option<Vec<_>>>()?;
             let key = codec.primary_tuple(table, &values).ok()?;
             *budget = budget.checked_sub(key.as_bytes().len() + 64)?;
             return Some(Self { keys: vec![key] });
         }
         list.map(|keys| Self { keys })
+    }
+}
+
+// Persistent primary keys keep their canonical encoding even when the
+// SQL execution plan uses a private string representation.
+fn key_array(value: &ScalarValue) -> Option<ArrayRef> {
+    match value {
+        ScalarValue::Utf8View(text) => Some(Arc::new(StringArray::from(vec![text.as_deref()]))),
+        _ => value.to_array_of_size(1).ok(),
     }
 }
 
@@ -303,7 +311,7 @@ impl Candidates {
 }
 
 /// One output column requested from a base file or live Tail scan.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum ProjectionSlot {
     Real(usize),
     Virtual(VirtualDynamicColumn),

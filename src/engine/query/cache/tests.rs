@@ -38,7 +38,7 @@ fn reads() -> QueryReads {
     }
 }
 
-fn object(bytes: &[u8]) -> Arc<ObjectRef> {
+pub(super) fn object(bytes: &[u8]) -> Arc<ObjectRef> {
     Arc::new(
         ObjectRef::new(
             "rust-analytics-1/checkpoint/cache/data-0".into(),
@@ -119,7 +119,50 @@ pub(crate) fn remove_object(service: &QueryService, object: &ObjectRef) {
 
 pub(crate) async fn contains_object(service: &QueryService, object: &ObjectRef) -> bool {
     let key = CacheKey::Object { object }.stored();
-    service.cache.store.memory(&key).is_some() || service.cache.store.disk(&key).await.is_some()
+    service.cache.store.memory(&key).is_some()
+        || service
+            .cache
+            .store
+            .disk(&key, object.length())
+            .await
+            .is_some()
+}
+
+/// Hold actual copied cache buffers across replacement by foreground reads.
+pub(crate) fn hold_capacity(service: &QueryService, headroom: usize) -> Vec<arrow_array::ArrayRef> {
+    use arrow_array::{ArrayRef, StringArray};
+    use datafusion::execution::memory_pool::MemoryConsumer;
+
+    use super::columns::{ColumnKey, PhysicalColumn};
+    use super::store::CacheKey as StoredKey;
+    let store = &service.cache.store;
+    let pool = service.memory.view(
+        "cache pressure".into(),
+        service.config.query.max_query_memory_bytes,
+    );
+    let staging = MemoryConsumer::new("cache pressure copy").register(&pool);
+    let payload = (store.entry_limit() / 2).max(1);
+    let mut held = Vec::new();
+    for block in 0..store.capacity.saturating_sub(headroom).div_ceil(payload) {
+        let array: ArrayRef = Arc::new(StringArray::from(vec!["p".repeat(payload)]));
+        let key = ColumnKey {
+            digest: [91; 32],
+            length: 1,
+            schema: [92; 32],
+            block: block as u64,
+            field: 1,
+            path: Vec::new(),
+            nested: Vec::new(),
+            target: arrow_schema::DataType::Utf8,
+        };
+        let mut column = PhysicalColumn::new(&pool, &staging);
+        assert!(column.append(&array, store.entry_limit()).unwrap());
+        let column = store
+            .publish_column(StoredKey::Column(Arc::new(key)), column)
+            .unwrap();
+        held.push(column.pin_part(0).unwrap());
+    }
+    held
 }
 
 pub(crate) fn usage(service: &QueryService) -> usize {
@@ -173,6 +216,10 @@ struct SegmentFixture {
 }
 
 async fn segment_fixture() -> SegmentFixture {
+    segment_fixture_disk(None).await
+}
+
+async fn segment_fixture_disk(dir: Option<&std::path::Path>) -> SegmentFixture {
     let model: Vec<u8> = (0..128).map(|v| v ^ 13).collect();
     let memory = Arc::new(Memory::default());
     let pin = memory
@@ -194,7 +241,12 @@ async fn segment_fixture() -> SegmentFixture {
         .unwrap(),
     );
     let mut config = KivoConfig::default();
-    config.query.cache.disk_bytes = 0;
+    config.query.cache.disk_bytes = if let Some(dir) = dir {
+        config.wal.dir = dir.display().to_string();
+        64 << 20
+    } else {
+        0
+    };
     let cache = Arc::new(ReadCache::new(&config, Handle::current()));
     cache.open().await.unwrap();
     cache.ready().await;
@@ -315,16 +367,18 @@ async fn c4_cancelled_leader_hands_off_to_live_waiter() {
 
 #[tokio::test(start_paused = true)]
 async fn whole_object_other_errors_are_not_evicted_or_retried() {
+    let dir = tempfile::tempdir().unwrap();
     let SegmentFixture {
         cache,
         object,
         model,
         ..
-    } = segment_fixture().await;
+    } = segment_fixture_disk(Some(dir.path())).await;
     let key = CacheKey::Object { object: &object }.stored();
     cache
         .store
-        .admit(key, CacheValue::Bytes(ByteBuffer::from(model.clone())));
+        .inject_bytes(key, CacheValue::Bytes(ByteBuffer::from(model.clone())));
+    assert!(cache.store.flush_bytes().await > 0);
     let calls = AtomicUsize::new(0);
     let outcome = cache
         .object(
@@ -348,7 +402,7 @@ async fn whole_object_other_errors_are_not_evicted_or_retried() {
         })
     ));
     assert_eq!(calls.load(Ordering::Relaxed), 0);
-    assert!(cache.store.memory(&key).is_some());
+    assert!(cache.store.disk(&key, object.length()).await.is_some());
     cache.store.remove(&key);
     let _ = cache
         .object(
@@ -373,7 +427,7 @@ async fn whole_object_other_errors_are_not_evicted_or_retried() {
 #[tokio::test]
 async fn c5_capacity_measures_retained_bytes_not_entry_count() {
     let mut config = KivoConfig::default();
-    config.query.cache.memory_bytes = 4096;
+    config.query.cache.memory_bytes = 8192;
     config.query.cache.disk_bytes = 0;
     let cache = ReadCache::new(&config, Handle::current());
     cache.open().await.unwrap();
@@ -387,7 +441,12 @@ async fn c5_capacity_measures_retained_bytes_not_entry_count() {
         let key = StoreKey::new(&object, 1, number);
         cache
             .store
-            .admit(key, CacheValue::Bytes(ByteBuffer::from(bytes)));
+            .inject_bytes(key, CacheValue::Bytes(ByteBuffer::from(bytes)));
+        assert!(cache.store.memory(&key).is_none());
+        cache.store.admit(
+            key,
+            CacheValue::Visible(super::Metadata::new(None, 32, cache.store.backing.clone())),
+        );
         keys.push(key);
     }
     let retained: usize = keys
@@ -400,7 +459,8 @@ async fn c5_capacity_measures_retained_bytes_not_entry_count() {
         retained <= config.query.cache.memory_bytes as usize,
         "retained={retained}"
     );
-    assert_eq!(retained, cache.store.usage());
+    assert!(cache.store.usage() >= retained);
+    assert!(cache.store.usage() <= 8192);
     cache.close().await;
 }
 
@@ -451,15 +511,20 @@ async fn bloom_cache_rejects_corrupt_bytes_and_wrong_object_kind() {
     bytes[0] ^= 1;
     cache
         .store
-        .admit(raw, CacheValue::Bytes(ByteBuffer::from(bytes)));
+        .inject_bytes(raw, CacheValue::Bytes(ByteBuffer::from(bytes)));
     assert!(cache.store.flush_bytes().await > 0);
     assert!(cache.store.memory(&raw).is_none());
-    assert!(matches!(
-        cache.bloom(&object, &reads, &charge()).await,
-        Err(EngineError::Corruption { .. })
-    ));
-    assert!(memory.ranges.lock().unwrap().requests.is_empty());
-    assert!(cache.store.memory(&decoded).is_none());
+    assert!(
+        cache
+            .bloom(&object, &reads, &charge())
+            .await
+            .unwrap()
+            .0
+            .may_contain(&[42])
+    );
+    assert_eq!(memory.ranges.lock().unwrap().requests.len(), 1);
+    assert!(cache.store.memory(&decoded).is_some());
+    memory.ranges.lock().unwrap().requests.clear();
     cache.store.clear().await;
 
     memory.ranges.lock().unwrap().flip_next = 2;
@@ -472,7 +537,7 @@ async fn bloom_cache_rejects_corrupt_bytes_and_wrong_object_kind() {
     assert!(cache.store.memory(&raw).is_none());
 
     let held = charge();
-    let valid = cache.bloom(&object, &reads, &held).await.unwrap();
+    let (valid, _pin) = cache.bloom(&object, &reads, &held).await.unwrap();
     assert!(valid.may_contain(&[42]));
     let sample = cache.sample();
     assert!(matches!(
@@ -484,13 +549,14 @@ async fn bloom_cache_rejects_corrupt_bytes_and_wrong_object_kind() {
 
     cache.store.remove(&decoded);
     assert!(valid.may_contain(&[42]));
-    assert_eq!(held.size(), valid.memory_bytes());
+    assert_eq!(held.size(), 0);
+    cache.store.flush_bytes().await;
     let before = cache.bloom_decodes();
-    let replacement = cache.bloom(&object, &reads, &charge()).await.unwrap();
+    let (replacement, _) = cache.bloom(&object, &reads, &charge()).await.unwrap();
     assert_eq!(cache.bloom_decodes(), before + 1);
     assert!(!Arc::ptr_eq(&valid, &replacement));
     assert_eq!(
-        cache.sample().hit_bytes[0] - sample.hit_bytes[0],
+        cache.sample().hit_bytes[1] - sample.hit_bytes[1],
         object.length()
     );
     cache.close().await;
@@ -501,7 +567,7 @@ async fn disk_bytes_round_trip_and_format_error_propagates() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = KivoConfig::default();
     config.wal.dir = dir.path().to_str().unwrap().into();
-    config.query.cache.memory_bytes = 1 << 20;
+    config.query.cache.memory_bytes = crate::common::config::FLOOR_CACHE_BYTES;
     config.query.cache.disk_bytes = 256 << 20;
     let cache = ReadCache::new(&config, Handle::current());
     cache.open().await.unwrap();
@@ -541,16 +607,41 @@ async fn disk_bytes_round_trip_and_format_error_propagates() {
     corrupt[0] ^= 1;
     cache
         .store
-        .admit(key, CacheValue::Bytes(ByteBuffer::from(corrupt)));
+        .inject_bytes(key, CacheValue::Bytes(ByteBuffer::from(corrupt)));
     cache.store.flush_bytes().await;
     assert!(cache.store.memory(&key).is_none());
-    assert!(matches!(
-        cache.object(&object, &reads(), |_| fetch(), decode).await,
-        Err(EngineError::Corruption { .. })
-    ));
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    assert!(cache.store.disk(&key).await.is_some());
+    assert_eq!(
+        cache
+            .object(&object, &reads(), |_| fetch(), decode)
+            .await
+            .unwrap()
+            .as_slice(),
+        model
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    cache.store.flush_bytes().await;
+    assert!(cache.store.disk(&key, object.length()).await.is_some());
     cache.close().await;
+    drop(cache);
+
+    let reopened = ReadCache::new(&config, Handle::current());
+    reopened.open().await.unwrap();
+    reopened.ready().await;
+    assert_eq!(
+        reopened
+            .object(&object, &reads(), |_| fetch(), decode)
+            .await
+            .unwrap()
+            .as_slice(),
+        model
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(reopened.sample().hit_bytes[1], model.len() as u64);
+    assert!(matches!(
+        reopened.store.memory(&key),
+        Some(CacheValue::Verified(_))
+    ));
+    reopened.close().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -652,6 +743,9 @@ pub(crate) async fn shared_footer(service: &QueryService, memory: Arc<Memory>, f
                 .map_err(error::from_vortex)?;
             let checksums = segment_checksum::checksums(&opened).map_err(error::from_vortex)?;
             Ok(super::CachedFooter {
+                bytes: 0,
+                pins: None,
+                _pin: None,
                 footer: opened.footer().clone(),
                 checksums,
             })
@@ -736,7 +830,7 @@ async fn lookups_do_not_wait_for_cache_recovery() {
         );
     }
     assert_eq!(calls.load(Ordering::Relaxed), 3);
-    assert_eq!(cache.sample().hit_bytes[0], model.len() as u64);
+    assert_eq!(cache.sample().hit_bytes, [model.len() as u64, 0]);
     cache.close().await;
 }
 
@@ -785,6 +879,7 @@ pub(crate) async fn checked_segment_admissions(
         .open_options()
         .open_buffer(ByteBuffer::from(bytes.clone()))
         .unwrap();
+    service.cache.store.flush_bytes().await;
     let admitted: Vec<_> = receiver.try_iter().collect();
     assert!(!admitted.is_empty());
     for admission in admitted {
@@ -810,7 +905,12 @@ pub(crate) async fn checked_segment_admissions(
             expected,
             "unverified bytes entered cache"
         );
-        let Some(CacheValue::Bytes(cached)) = service.cache.store.memory(&admission.key) else {
+        let Some(CacheValue::Bytes(cached)) = service
+            .cache
+            .store
+            .disk(&admission.key, expected.len() as u64)
+            .await
+        else {
             panic!("validated segment missing");
         };
         assert_eq!(cached.as_slice(), expected);
@@ -828,12 +928,13 @@ async fn warm_uploaded_respects_expired_deadline() {
     use crate::storage::analytics::ObjectKind;
     use crate::storage::analytics::file_write::ObjectCacheWarm;
 
+    let dir = tempfile::tempdir().unwrap();
     let SegmentFixture {
         cache,
         object,
         model,
         ..
-    } = segment_fixture().await;
+    } = segment_fixture_disk(Some(dir.path())).await;
     let receiver = cache.store.observe_admissions();
     let warmer = CacheWarmer(cache.clone());
     let expired = tokio::time::Instant::now()
@@ -864,7 +965,7 @@ async fn warm_uploaded_respects_expired_deadline() {
 }
 
 #[tokio::test]
-async fn memory_cache_segment_hit_skips_redundant_crc_while_origin_and_disk_verify() {
+async fn disk_disabled_verified_ram_hits_skip_crc_until_eviction() {
     use crate::storage::segment_checksum;
 
     let SegmentFixture {
@@ -886,7 +987,28 @@ async fn memory_cache_segment_hit_skips_redundant_crc_while_origin_and_disk_veri
                 segment_checksum::VERIFIED_BYTES.with(std::cell::Cell::get),
                 verified
             );
+            cache.store.remove(
+                &CacheKey::Segment {
+                    object: &object,
+                    segment: 0.into(),
+                }
+                .stored(),
+            );
+            let third = reader.request(0.into()).await.unwrap();
+            assert_eq!(third.as_host_opt().unwrap().as_slice(), model.as_slice());
+            assert_eq!(
+                segment_checksum::VERIFIED_BYTES.with(std::cell::Cell::get),
+                verified * 2
+            );
         })
         .await;
     cache.close().await;
 }
+
+/// Preserve admission hints and immutable metadata while cooling Arrow blocks.
+pub(crate) async fn clear_columns(service: &QueryService) {
+    service.cache.store.clear_columns().await;
+}
+
+#[path = "lease_tests.rs"]
+mod lease_tests;

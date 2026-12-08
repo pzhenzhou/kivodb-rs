@@ -292,6 +292,10 @@ pub(crate) struct Registration {
 }
 
 impl Registration {
+    pub(in crate::query) fn read_owner(&self) -> super::sample::ReadOwner {
+        self.metrics.owner
+    }
+
     pub(super) fn register_spill(
         &self,
         path: &Path,

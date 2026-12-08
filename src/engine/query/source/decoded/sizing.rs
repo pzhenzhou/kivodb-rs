@@ -1,6 +1,10 @@
 //! Bound UTF-8 conversion from encoded lengths. Only numeric metadata is
 //! materialized before the one payload conversion.
-use arrow_array::{Array, ArrayRef, StringArray, UInt32Array, UInt64Array};
+use arrow_array::{
+    Array, ArrayRef, BinaryArray, BinaryViewArray, StringArray, StringViewArray, StructArray,
+    UInt32Array, UInt64Array,
+};
+use arrow_data::ArrayData;
 use arrow_schema::DataType;
 use vortex::array::arrays::dict::DictArraySlotsExt;
 use vortex::array::arrays::varbin::VarBinArraySlotsExt;
@@ -21,10 +25,21 @@ pub(super) fn payload(
     session: &VortexSession,
     ctx: &mut ExecutionCtx,
 ) -> Result<Option<usize>, EngineError> {
-    if target != &DataType::Utf8 {
-        return Ok(Some(array.len() * 8));
+    match target {
+        DataType::Utf8 | DataType::Utf8View => {
+            Ok(lengths(array, session, ctx)?.map(|(_, sum)| sum))
+        }
+        DataType::Struct(_)
+        | DataType::List(_)
+        | DataType::LargeList(_)
+        | DataType::Binary
+        | DataType::BinaryView => Ok(array.statistics().compute_uncompressed_size_in_bytes(ctx)),
+        _ => Ok(Some(
+            array
+                .len()
+                .saturating_mul(target.primitive_width().unwrap_or(1)),
+        )),
     }
-    Ok(lengths(array, session, ctx)?.map(|(_, sum)| sum))
 }
 
 fn lengths(
@@ -92,17 +107,75 @@ fn sizes(lengths: impl Iterator<Item = usize>) -> (usize, usize) {
 }
 
 pub(super) fn gather_bytes(array: &ArrayRef, indices: &UInt32Array) -> usize {
-    let strings = array
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .map_or(0, |strings| {
-            indices
-                .values()
-                .iter()
-                .map(|&i| strings.value_length(i as usize) as usize)
-                .sum::<usize>()
-        });
-    (strings + indices.len() * 9 + 256).saturating_mul(2)
+    let payload = if let Some(a) = array.as_any().downcast_ref::<StringViewArray>() {
+        indices
+            .values()
+            .iter()
+            .map(|&i| {
+                if a.is_valid(i as usize) {
+                    a.value(i as usize).len()
+                } else {
+                    0
+                }
+            })
+            .sum::<usize>()
+    } else if let Some(a) = array.as_any().downcast_ref::<BinaryViewArray>() {
+        indices
+            .values()
+            .iter()
+            .map(|&i| {
+                if a.is_valid(i as usize) {
+                    a.value(i as usize).len()
+                } else {
+                    0
+                }
+            })
+            .sum::<usize>()
+    } else if let Some(a) = array.as_any().downcast_ref::<StringArray>() {
+        indices
+            .values()
+            .iter()
+            .map(|&i| a.value_length(i as usize) as usize)
+            .sum::<usize>()
+    } else if let Some(a) = array.as_any().downcast_ref::<BinaryArray>() {
+        indices
+            .values()
+            .iter()
+            .map(|&i| a.value_length(i as usize) as usize)
+            .sum::<usize>()
+    } else if let Some(a) = array.as_any().downcast_ref::<StructArray>() {
+        return a
+            .columns()
+            .iter()
+            .fold(indices.len().div_ceil(8) + 1024, |n, child| {
+                n.saturating_add(gather_bytes(child, indices))
+            });
+    } else if let Some(width) = array.data_type().primitive_width() {
+        indices.len().saturating_mul(width)
+    } else {
+        // Unique indices visit ordinary list children at most once, but
+        // several child views can alias one payload. Upstream gc copies each
+        // referenced value, so allocation capacity alone is not a bound.
+        return array
+            .get_array_memory_size()
+            .saturating_add(view_payload_bytes(&array.to_data()))
+            .saturating_mul(4)
+            .saturating_add(1024);
+    };
+    payload
+        .saturating_add(indices.len().saturating_mul(24))
+        .saturating_add(1024)
+        .saturating_mul(2)
+}
+
+pub(super) fn view_payload_bytes(data: &ArrayData) -> usize {
+    match data.data_type() {
+        DataType::Utf8View => StringViewArray::from(data.clone()).total_buffer_bytes_used(),
+        DataType::BinaryView => BinaryViewArray::from(data.clone()).total_buffer_bytes_used(),
+        _ => data.child_data().iter().fold(0usize, |bytes, child| {
+            bytes.saturating_add(view_payload_bytes(child))
+        }),
+    }
 }
 
 #[cfg(test)]

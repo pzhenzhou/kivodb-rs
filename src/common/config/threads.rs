@@ -5,6 +5,11 @@ use serde::{Deserialize, Serialize};
 
 use super::ConfigError;
 
+/// Blocking pool ceilings shared by runtime construction and transient budgets.
+pub(crate) const INDEX_BLOCKING_THREADS: usize = 4;
+pub(crate) const CHECKPOINT_BLOCKING_THREADS: usize = 2;
+pub(crate) const MAINTENANCE_BLOCKING_THREADS: usize = 4;
+
 /// Total async workers and the fraction reserved for reads.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

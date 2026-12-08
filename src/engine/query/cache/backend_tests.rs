@@ -7,7 +7,7 @@ use foyer::{Code, Load};
 use tokio::sync::Semaphore;
 use vortex::buffer::ByteBuffer;
 
-use super::{CacheValue, Store, StoreKey};
+use super::{CacheKey, CacheValue, Store, StoreKey};
 
 pub(in crate::query::cache) struct Admission {
     pub key: StoreKey,
@@ -43,12 +43,12 @@ impl Hooks {
     pub(super) fn admitted(&self, key: StoreKey, value: &CacheValue) {
         let sender = self.admissions.lock().unwrap().clone();
         if let Some(sender) = sender
-            && let CacheValue::Bytes(bytes) = value
+            && let CacheValue::Verified(bytes) = value
         {
             sender
                 .send(Admission {
                     key,
-                    bytes: bytes.clone(),
+                    bytes: bytes.bytes().clone(),
                 })
                 .unwrap();
         }
@@ -86,7 +86,7 @@ impl Store {
                 // foyer 0.22.6 EntrySerializer writes uncompressed value then key.
                 // Match both, require exactly one record, and change only its value.
                 let mut needle = value;
-                key.encode(&mut needle).unwrap();
+                CacheKey::Stored(key).encode(&mut needle).unwrap();
                 let mut matches = Vec::new();
                 for entry in fs::read_dir(directory).unwrap() {
                     let path = entry.unwrap().path();
@@ -117,13 +117,13 @@ impl Store {
             .unwrap();
         let before = cache.statistics().disk_read_bytes();
         assert!(matches!(
-            cache.storage().load(&key).await.unwrap(),
+            cache.storage().load(&CacheKey::Stored(key)).await.unwrap(),
             Load::Miss
         ));
         assert!(cache.statistics().disk_read_bytes() > before);
         let after = cache.statistics().disk_read_bytes();
         assert!(matches!(
-            cache.storage().load(&key).await.unwrap(),
+            cache.storage().load(&CacheKey::Stored(key)).await.unwrap(),
             Load::Miss
         ));
         assert_eq!(
@@ -132,4 +132,132 @@ impl Store {
             "foyer removed the invalid entry"
         );
     }
+}
+
+#[tokio::test]
+async fn cancelled_disk_load_keeps_slot_until_close_can_drain() {
+    use std::sync::atomic::Ordering;
+    use std::task::Poll;
+
+    use futures_util::poll;
+    use tokio::runtime::Builder;
+    use tokio::sync::oneshot;
+
+    use crate::common::config::KivoConfig;
+    use crate::query::cache::tests::object;
+
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut config = KivoConfig::default();
+    config.wal.dir = directory.path().display().to_string();
+    config.query.cache.memory_bytes = 32 << 20;
+    config.query.cache.disk_bytes = 64 << 20;
+    config.query.cache.disk_io_threads = Some(1);
+    let store = Store::new(&config, runtime.handle().clone());
+    store.open().await.unwrap();
+    store.ready().await;
+    let data = vec![5; 4096];
+    let key = StoreKey::new(&object(&data), 3, 0);
+    store.inject_bytes(key, CacheValue::Bytes(ByteBuffer::from(data)));
+    store.flush_bytes().await;
+    let Some(CacheValue::Bytes(raw)) = store.disk(&key, 4096).await else {
+        panic!("expected a deserialized disk entry");
+    };
+    let escaped = raw.slice(0..1);
+    drop(raw);
+    assert_eq!(store.disk_reads.available_permits(), 0);
+    drop(escaped);
+    assert_eq!(store.disk_reads.available_permits(), 1);
+    let (entered, started) = oneshot::channel();
+    let (release, held) = mpsc::channel();
+    let worker = runtime.spawn_blocking(move || {
+        entered.send(()).unwrap();
+        held.recv().unwrap();
+    });
+    started.await.unwrap();
+    let mut load = Box::pin(store.disk(&key, 4096));
+    assert!(matches!(poll!(&mut load), Poll::Pending));
+    assert_eq!(store.disk_reads.available_permits(), 0);
+    drop(load);
+    let mut close = Box::pin(store.close());
+    assert!(matches!(poll!(&mut close), Poll::Pending));
+    assert!(store.closing.load(Ordering::Acquire));
+    assert_eq!(store.disk_reads.available_permits(), 0);
+    assert!(store.disk(&key, 4096).await.is_none());
+    release.send(()).unwrap();
+    worker.await.unwrap();
+    close.await;
+    assert!(store.disk_reads.is_closed());
+    assert_eq!(store.disk_reads.available_permits(), 1);
+    runtime.shutdown_background();
+}
+
+#[test]
+fn stalled_flusher_bounds_maximum_byte_entries() {
+    use std::sync::Barrier;
+    use std::thread;
+
+    use tokio::runtime::Builder;
+    use vortex::buffer::Alignment;
+
+    use crate::common::config::KivoConfig;
+    use crate::query::cache::ReadCache;
+    use crate::query::cache::tests::object;
+    use crate::query::cache::verified::VerifiedBytes;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = KivoConfig::default();
+    config.wal.dir = directory.path().display().to_string();
+    config.threads.total = 9;
+    config.wal.sync_concurrency = 2;
+    config.query.cache.disk_io_threads = Some(2);
+    config.query.cache.memory_bytes = 32 << 20;
+    config.query.cache.disk_bytes = 128 << 20;
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let cache = ReadCache::new(&config, runtime.handle().clone());
+    runtime.block_on(async {
+        cache.open().await.unwrap();
+        cache.ready().await;
+    });
+    let limits = config.cache_limits();
+    let slot = limits.disk_entry_limit + 4096;
+    let key_weight = CacheKey::Stored(StoreKey::new(&object(&[0]), 3, 0)).weight();
+    let len = (limits.disk_entry_limit - key_weight - VerifiedBytes::weight_for(0)) & !63;
+    let inserters = 23;
+    let start = Barrier::new(inserters);
+    let tasks = runtime.metrics().num_alive_tasks();
+    // No thread drives this current-thread runtime until the admission burst ends.
+    thread::scope(|scope| {
+        for id in 0..inserters {
+            let cache = &cache;
+            let start = &start;
+            scope.spawn(move || {
+                let mut bytes = vec![0; len];
+                start.wait();
+                for seq in 0..(3 * limits.capacity / (len * inserters) + 1) {
+                    bytes[..8].copy_from_slice(&((seq * inserters + id) as u64).to_le_bytes());
+                    let key = StoreKey::new(&object(&bytes), 3, 0);
+                    cache.admit_verified(key, &bytes, Alignment::none());
+                }
+            });
+        }
+    });
+    assert_eq!(runtime.metrics().num_alive_tasks(), tasks);
+    let work = cache.sample().work;
+    assert!(work.leave_events.unwrap()[0] > 0);
+    assert_eq!(work.device_write_bytes, Some(0));
+    assert_eq!(work.query_retained_bytes, Some(0));
+    let bound = limits.capacity + limits.staging / 4 + (inserters + 1) * slot;
+    assert!(work.resident_charged_bytes <= bound as u64);
+    assert!(bound < config.query.cache.memory_bytes as usize);
+    runtime.block_on(async {
+        cache.store.tiers().unwrap().storage().wait().await;
+        assert!(cache.sample().work.device_write_bytes.unwrap() > 0);
+        cache.close().await;
+    });
 }

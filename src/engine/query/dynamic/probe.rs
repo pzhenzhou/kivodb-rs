@@ -1,6 +1,6 @@
 //! Per-history trace and full-scan reference for Dynamic differential tests.
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use vortex::array::expr::Expression;
 
@@ -9,11 +9,18 @@ use crate::common::identity::LogIdentity;
 #[derive(Default)]
 struct State {
     reference: bool,
+    output_gate: Option<Arc<OutputGate>>,
+    view_routes: Vec<bool>,
     scans: Vec<(String, Option<String>, bool)>,
     unshred_calls: u64,
 }
 
 static TRACES: Mutex<BTreeMap<String, State>> = Mutex::new(BTreeMap::new());
+
+pub(crate) struct OutputGate {
+    pub entered: tokio::sync::Semaphore,
+    pub release: tokio::sync::Semaphore,
+}
 
 pub(crate) struct Trace(String);
 impl Trace {
@@ -29,8 +36,21 @@ impl Trace {
         Self(key)
     }
 
+    pub(crate) fn hold_output(&self) -> Arc<OutputGate> {
+        let gate = Arc::new(OutputGate {
+            entered: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        TRACES.lock().unwrap().get_mut(&self.0).unwrap().output_gate = Some(gate.clone());
+        gate
+    }
+
     pub(crate) fn reference(&self, on: bool) {
         TRACES.lock().unwrap().get_mut(&self.0).unwrap().reference = on;
+    }
+
+    pub(crate) fn view_routes(&self) -> Vec<bool> {
+        std::mem::take(&mut TRACES.lock().unwrap().get_mut(&self.0).unwrap().view_routes)
     }
 
     pub(crate) fn scans(&self) -> Vec<(String, Option<String>, bool)> {
@@ -75,5 +95,23 @@ pub(in crate::query) fn record(
 pub(in crate::query) fn record_unshred(history: &LogIdentity) {
     if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_epoch) {
         state.unshred_calls += 1;
+    }
+}
+
+pub(in crate::query) fn record_views(history: &LogIdentity, views: bool) {
+    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_epoch) {
+        state.view_routes.push(views);
+    }
+}
+
+pub(in crate::query) async fn pause_output(history: &LogIdentity) {
+    let gate = TRACES
+        .lock()
+        .unwrap()
+        .get_mut(&history.history_epoch)
+        .and_then(|s| s.output_gate.take());
+    if let Some(gate) = gate {
+        gate.entered.add_permits(1);
+        gate.release.acquire().await.unwrap().forget();
     }
 }

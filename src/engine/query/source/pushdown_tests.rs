@@ -744,7 +744,7 @@ impl Fixture {
                 cache,
                 session: executor.session(),
             },
-            tail_cache: Arc::new(crate::query::exec::tail_cache::TailCache::new(0)),
+            tail_cache: Arc::new(crate::query::exec::tail_cache::TailCache::new(0).await),
             cpu_slots: crate::query::exec::cpu_slots::QueryCpuSlots::new(4),
             _executor: executor,
             partitions,

@@ -1,10 +1,12 @@
 //! The pinned relation of one query.
+mod block;
 mod cache;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use datafusion::execution::memory_pool::MemoryReservation;
+pub(in crate::query) use block::{BLOCK_ROWS, BlockVisibility};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use tokio::runtime::Handle;
 use tokio::time::Instant;
 use vortex::buffer::Buffer;
@@ -572,14 +574,14 @@ pub(crate) enum Visible {
 }
 
 impl Visible {
-    pub(super) fn from_cached(cached: Option<Selection>) -> Self {
+    fn from_cached(cached: Option<Selection>) -> Self {
         match cached {
             Some(selection) => Self::Rows(selection),
             None => Self::Nothing,
         }
     }
 
-    pub(super) fn as_cached(&self) -> Option<Selection> {
+    fn as_cached(&self) -> Option<Selection> {
         match self {
             Self::Nothing => None,
             Self::Rows(selection) => Some(selection.clone()),
@@ -587,7 +589,7 @@ impl Visible {
     }
 
     /// Approximate heap bytes retained by this visible-row selection.
-    pub(crate) fn approx_bytes(&self) -> usize {
+    fn approx_bytes(&self) -> usize {
         match self {
             Self::Nothing | Self::Rows(Selection::All) => size_of::<Self>(),
             Self::Rows(Selection::IncludeByIndex(indices) | Selection::ExcludeByIndex(indices)) => {
@@ -611,15 +613,66 @@ pub(crate) struct FileVisibility {
     overlay: Option<FileOverlay>,
 }
 
+#[must_use]
+pub(super) struct VisibleSelection {
+    selection: Visible,
+    _charge: MemoryReservation,
+    _pin: Option<crate::query::memory::pins::LogicalPin>,
+    _metadata: Option<Arc<crate::query::Metadata<Option<Selection>>>>,
+}
+impl AsRef<Visible> for VisibleSelection {
+    fn as_ref(&self) -> &Visible {
+        &self.selection
+    }
+}
+
 impl FileVisibility {
+    pub(super) async fn ordinary_selection(
+        &self,
+        cache: &super::cache::ReadCache,
+        registration: &super::registry::Registration,
+        blocks: impl Future<Output = Result<Arc<BlockVisibility>, EngineError>>,
+    ) -> Result<VisibleSelection, EngineError> {
+        let charge = MemoryConsumer::new("file visibility").register(registration.memory());
+        let object = self.persistent_flat_only();
+        let (selection, metadata) = if let Some(object) = object
+            && let Some(hit) = cache.visible(object, registration.memory())?
+        {
+            registration.record_scan_bytes(object.length());
+            (Visible::from_cached((**hit).clone()), Some(hit))
+        } else {
+            let selection = blocks.await?.selection(&charge)?;
+            let metadata = object
+                .map(|object| {
+                    cache.put_visible(
+                        object,
+                        selection.as_cached(),
+                        selection.approx_bytes(),
+                        registration.memory(),
+                    )
+                })
+                .transpose()?;
+            (selection, metadata)
+        };
+        let pin = metadata
+            .as_ref()
+            .map(|m| m.pin(registration.memory(), Some(&charge)))
+            .transpose()?
+            .flatten();
+        Ok(VisibleSelection {
+            selection,
+            _charge: charge,
+            _metadata: metadata,
+            _pin: pin,
+        })
+    }
+
     pub(crate) fn file(&self) -> &FileState {
         &self.file
     }
 
     /// Persistent deletion object when no overlay or `(Q, I]` delta applies.
-    pub(super) fn persistent_flat_only(
-        &self,
-    ) -> Option<&Arc<crate::storage::analytics::ObjectRef>> {
+    fn persistent_flat_only(&self) -> Option<&Arc<crate::storage::analytics::ObjectRef>> {
         if !matches!(self.delta, DeltaCoverage::None) || self.overlay.is_some() {
             return None;
         }
@@ -627,69 +680,6 @@ impl FileVisibility {
             SelectionMode::Flat(object) => Some(object),
             SelectionMode::None | SelectionMode::All => None,
         }
-    }
-
-    /// Persistent pages and the overlay share the file's immutable row domain.
-    pub(super) async fn selection(
-        &self,
-        deletions: &FileDeletions,
-        covered: &[u64],
-        charge: &MemoryReservation,
-        deadline: Instant,
-    ) -> Result<Visible, EngineError> {
-        let deleted = self.file.deleted();
-        match (deleted.mode(), &self.overlay) {
-            (SelectionMode::All, _) => return Ok(Visible::Nothing),
-            (SelectionMode::None, None) if covered.is_empty() => {
-                return Ok(Visible::Rows(Selection::All));
-            }
-            _ => {}
-        }
-        if Instant::now() >= deadline {
-            return Err(EngineError::Object(ObjectError::Transient(
-                "selection read deadline expired".into(),
-            )));
-        }
-        let (table, history, id, rows) = deleted.domain();
-        let domain = Domain::new(
-            table.into(),
-            history.into(),
-            DomainKind::File(id.into()),
-            rows,
-        )
-        .map_err(failure::corrupt)?;
-        if self
-            .overlay
-            .as_ref()
-            .is_some_and(|overlay| overlay.domain != domain)
-        {
-            return Err(failure::corrupt("overlay file domain"));
-        }
-        let pages = if matches!(deleted.mode(), SelectionMode::Flat(_)) {
-            let directories = self
-                .directories
-                .as_ref()
-                .ok_or_else(|| failure::corrupt("a base file without a directory capture"))?;
-            Some(
-                deletions
-                    .pages(&self.file, directories.format.limits())
-                    .await?,
-            )
-        } else {
-            None
-        };
-        let empty = BTreeMap::new();
-        let pages_ref = pages.as_deref().unwrap_or(&empty);
-        let decoded = if pages.is_some() {
-            selection_pages_bytes(pages_ref)
-        } else {
-            0
-        };
-        charge.try_grow(decoded).map_err(|_| memory_error())?;
-        let result = merge(rows, pages_ref, self.overlay.as_ref(), covered, charge);
-        drop(pages);
-        charge.shrink(decoded);
-        result
     }
 }
 

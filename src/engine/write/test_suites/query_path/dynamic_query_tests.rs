@@ -50,7 +50,7 @@ fn cells(batches: &[RecordBatch], column: usize) -> Vec<ScalarValue> {
         .collect()
 }
 
-fn encoded_json(model: &[Option<Value>]) -> ArrayRef {
+pub(super) fn encoded_json(model: &[Option<Value>]) -> ArrayRef {
     let strings: Vec<_> = model
         .iter()
         .map(|v| v.as_ref().map(Value::to_string))
@@ -126,7 +126,7 @@ async fn put_result(
         .unwrap()
 }
 
-async fn checkpoint(table: &WriteTable) {
+pub(super) async fn checkpoint(table: &WriteTable) {
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     table.discard_local_checkpoint().await.unwrap();
@@ -213,6 +213,9 @@ async fn t19_states_match_on_base_tail_and_increment() {
             } else {
                 assert_eq!(cells(&strict.unwrap(), 0), vec![ScalarValue::Int64(number)]);
             }
+            // Escaped result buffers retain their query-memory lease. Release
+            // the validated result before asserting that all memory is free.
+            drop(batches);
             released(&db, &table).await;
             let tolerant = run(&table, &format!("SELECT try_variant_get(value, '{sql_path}', 'BIGINT') FROM states WHERE id = {row}")).await;
             assert!(

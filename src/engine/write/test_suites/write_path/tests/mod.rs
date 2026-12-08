@@ -378,7 +378,7 @@ fn logical_digest_ignores_dictionary_layout_slices_and_dynamic_field_order() {
 }
 
 #[path = "../../../../../../test/bench/allocation.rs"]
-pub(super) mod allocation;
+pub(crate) mod allocation;
 #[global_allocator]
 static ALLOCATOR: allocation::CountingAllocator = allocation::CountingAllocator;
 

@@ -16,6 +16,7 @@ cargo test --locked --lib <test_name> -- --exact     # one test
 cargo bench --locked --bench wal_prepare             # WAL preparation profile (see test/bench/README.md)
 F3_ROWS=10000000 cargo test --release --locked --lib f3_directory_cost -- --ignored --nocapture  # F3 directory profile
 deslop-please --allow .agents/deslop-allow          # structure check; rules in the kivodb-rust-style tooling reference
+python3 scripts/check-repo-invariants.py            # deterministic layout, version, skill-parity, doc-link, and guard checks
 ```
 
 Select the Cargo feature combinations that the change affects. Do not assume
@@ -34,9 +35,10 @@ KIVODB_E2E_S3_ADDR=127.0.0.1:18334 cargo test --locked --test s3_catalog -- --ig
 ## Crate layout facts that are not obvious
 
 - There is one crate, not a workspace. The library is `kivodb`, rooted at
-  `src/engine/lib.rs`. That file pulls in `src/catalog`, `src/common` and
-  `src/object_store` with `#[path = "..."]`, so they resolve as `crate::catalog`
-  and so on even though they sit outside `src/engine/`.
+  `src/engine/lib.rs`. That file pulls in `src/catalog`, `src/common`, and
+  `src/object_store` (plus the `#[cfg(test)]`-only `src/golden` harness) with
+  `#[path = "..."]`, so they resolve as `crate::catalog` and so on even though
+  they sit outside `src/engine/`.
 - `build.rs` lives at `src/engine/wal/build.rs`. It compiles
   `src/engine/wal/entry.proto` with `protobuf-codegen-pure` (protobuf 2.x) into
   `OUT_DIR`. Edit the `.proto` file, not generated code.
@@ -58,9 +60,9 @@ KIVODB_E2E_S3_ADDR=127.0.0.1:18334 cargo test --locked --test s3_catalog -- --ig
 - [Architecture](../docs/architecture.md) defines product scope, authority, watermarks and resource ownership.
 - [Write path](../docs/write-path.md) covers ordered mutations, WAL, indexing, checkpoint publication and recovery.
 - [Read path](../docs/read-path.md) covers snapshot visibility, pruning, exact key lookup and caching.
-- `.agents/skills/` holds reusable agent workflows: `kivodb-rust-style` (coding
-  style and concurrency rules) and `kivodb-performance-design` (performance
-  design and measurement). Link a skill from `.claude/skills/` so that Claude
-  Code discovers it.
+- `.agents/skills/` holds reusable agent workflows (see the authoritative skill
+  table in [AGENTS.md](../AGENTS.md)). Link each skill from `.claude/skills/`
+  so that Claude Code discovers it (`scripts/check-repo-invariants.py` verifies
+  parity).
 - `tmp/` holds task progress notes, verification reports, measurement logs and
   e2e logs. It is gitignored and is not durable design.

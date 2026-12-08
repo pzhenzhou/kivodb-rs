@@ -6,7 +6,7 @@ use crate::common::config::ArtifactCaps;
 use crate::format::page::arrays::{self, Cell};
 use crate::format::{
     FormatError, IpcBounds, PageExpectation, PageShape, SELECTION_PAGE_ROWS, SelectionPayload,
-    page, preflight, preflight_page, selection_schema, selection_span,
+    page, preflight, selection_schema, selection_span,
 };
 #[derive(Clone, Debug, PartialEq)]
 pub struct SelectionPage {
@@ -169,14 +169,27 @@ impl SelectionPage {
         number: u64,
         caps: ArtifactCaps,
     ) -> Result<Self, FormatError> {
+        if crate::object_store::digest(bytes) != digest {
+            return Err(FormatError::Corruption("selection page digest"));
+        }
+        Self::decode_authenticated(bytes, shape, domain, number, caps)
+    }
+
+    /// The enclosing object authenticated these page bytes.
+    pub(crate) fn decode_authenticated(
+        bytes: &[u8],
+        shape: PageShape,
+        domain: &Domain,
+        number: u64,
+        caps: ArtifactCaps,
+    ) -> Result<Self, FormatError> {
         if shape.rows != 1 || shape.file_keys != 0 {
             return Err(FormatError::Corruption("selection page shape"));
         }
         let schema = selection_schema();
         // The declared shape is an upper bound: observed lists may not exceed it.
-        let observed = preflight_page(
+        let observed = preflight::authenticated_page(
             bytes,
-            &digest,
             &schema,
             PageExpectation {
                 rows: 1,

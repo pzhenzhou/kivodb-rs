@@ -137,7 +137,7 @@ Rules:
   version before evaluating variants.
 - `off` disables compaction; `policy` runs the production selector. Change one
   mechanism per variant (`M6`), write a new log file under `tmp/<task-name>/`,
-  and compare with `scripts/compare_matrix.py` (§8).
+  and compare with `.agents/skills/kivodb-performance-design/scripts/compare_matrix.py` (§8).
 - The fidelity test covers 30 flushes × 64 rows on put-only workloads, whereas
   the matrix runs 200 flushes × 1,024 rows including deletes. State that scope
   in every model report.
@@ -222,7 +222,7 @@ Allocation counts do not measure peak live memory. For memory claims, report:
 
 Select the comparison script that matches the output format (`M5`):
 
-**1. `kivodb-bench` `report.json` files (`scripts/compare_bench.py`).**
+**1. `kivodb-bench` `report.json` files (`.agents/skills/kivodb-performance-design/scripts/compare_bench.py`).**
 Compares matching rounds across two `report.json` files (or report directories),
 printing round throughput (`queries_per_s`, `write_rows_per_s`, higher is
 better), resource peaks (`peak_rss_bytes`, `process_cpu_seconds`, `drain_ms`,
@@ -234,7 +234,7 @@ python3 .agents/skills/kivodb-performance-design/scripts/compare_bench.py \
   tmp/<task-name>/base/report.json tmp/<task-name>/candidate/report.json
 ```
 
-**2. Space-separated `KIND key=value` logs (`scripts/compare_logs.py`).**
+**2. Space-separated `KIND key=value` logs (`.agents/skills/kivodb-performance-design/scripts/compare_logs.py`).**
 Joins two logs on `--key` fields and prints `before -> after` with ratios. By
 default `ratio = before / after` (`> 1.0x` means the candidate reduced cost);
 pass `--higher-is-better` for throughput fields so `ratio = after / before`
@@ -247,7 +247,7 @@ python3 .agents/skills/kivodb-performance-design/scripts/compare_logs.py \
   tmp/<task-name>/f3-base.log tmp/<task-name>/f3-candidate.log
 ```
 
-**3. Deterministic `MATRIX` logs (`scripts/compare_matrix.py`).**
+**3. Deterministic `MATRIX` logs (`.agents/skills/kivodb-performance-design/scripts/compare_matrix.py`).**
 Compares every metric of one arm with zero tolerance and exits `1` if any gated
 cost metric increases or disappears:
 

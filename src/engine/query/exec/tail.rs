@@ -15,12 +15,13 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures_util::{TryStreamExt, stream};
 
 use super::cpu_slots::QueryCpuSlots;
-use super::tail_cache::{SealedTailBlock, TailBlockKey, TailCache};
+use super::tail_cache::{SealedRead, SealedTailBlock, TailBlockKey, TailCache};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::domain::record::RecordBody;
 use crate::format::{self, SELECTION_PAGE_ROWS};
 use crate::query::access::{FileProjection, ProjectionSlot};
+use crate::query::cache::tail_block::BorrowedTail;
 use crate::query::dynamic::extract as dynamic_extract;
 use crate::query::error;
 use crate::query::registry::Registration;
@@ -139,6 +140,7 @@ pub(super) fn scan(
         output: output.clone(),
         filter,
         next_page: 0,
+        consumed: 0,
         pending: None,
         coalescer: BatchCoalescer::new(output.clone(), batch_size),
         batch_size,
@@ -228,6 +230,7 @@ struct Scan {
     output: SchemaRef,
     filter: Arc<ScanFilter>,
     next_page: usize,
+    consumed: u64,
     pending: Option<RecordBatch>,
     coalescer: BatchCoalescer,
     batch_size: usize,
@@ -239,7 +242,7 @@ enum TailWork {
 }
 
 struct SealedWork {
-    block: Arc<SealedTailBlock>,
+    block: BorrowedTail,
     /// `None` means all rows `0..block.num_rows()` are live in order.
     live_rows: Option<Vec<u64>>,
     live_count: usize,
@@ -253,6 +256,7 @@ struct ChunkPage {
     end: u64,
     live: Arc<crate::index::LivePage>,
     full_live: bool,
+    skip: u64,
     row_count: usize,
     chunk_offset: u64,
 }
@@ -280,10 +284,17 @@ fn next_work(state: &mut Scan) -> Result<Option<TailWork>, EngineError> {
             state.next_page += 1;
             continue;
         }
-        if let Some(block) = state
-            .tail_cache
-            .get_or_build(&state.snapshot, first.id.revision)?
-        {
+        if let Some(block) = state.tail_cache.get_or_build(
+            &state.snapshot,
+            first.id.revision,
+            first
+                .id
+                .page
+                .checked_mul(SELECTION_PAGE_ROWS as u64)
+                .and_then(|n| n.checked_add(state.consumed))
+                .ok_or_else(|| failure::corrupt("Tail ordinal out of range"))?,
+            state.registration.memory(),
+        )? {
             if let Some(sealed) = collect_sealed_work(state, block)? {
                 return Ok(Some(TailWork::Sealed(sealed)));
             }
@@ -296,7 +307,7 @@ fn next_work(state: &mut Scan) -> Result<Option<TailWork>, EngineError> {
 
 fn collect_sealed_work(
     state: &mut Scan,
-    block: Arc<SealedTailBlock>,
+    block: BorrowedTail,
 ) -> Result<Option<SealedWork>, EngineError> {
     let first_rev = state.pages[state.next_page].id.revision;
     let Some(block_index) = TailBlockKey::block_for_revision(first_rev) else {
@@ -332,33 +343,36 @@ fn collect_sealed_work(
             .span_for(page.id.revision)
             .filter(|span| span.run == page.id.run)
         else {
-            return Err(failure::corrupt("Tail page missing from sealed block"));
+            break;
         };
-        let page_base = u64::from(span.start_row) + start;
-        let row_count = page.live.cardinality();
-        state.next_page += 1;
+        let from = start + state.consumed;
+        if from < span.source_start || from >= span.source_start + u64::from(span.len) {
+            break;
+        }
+        let until = end.min(span.source_start + u64::from(span.len));
+        let base = u64::from(span.start_row) + from - span.source_start;
+        if page.live.cardinality() == end - start && base == expected_next && live_rows.is_none() {
+            expected_next += until - from;
+        } else {
+            let rows = live_rows.get_or_insert_with(|| (0..expected_next).collect());
+            rows.extend(
+                page.live
+                    .offsets()
+                    .map(|i| start + u64::from(i))
+                    .filter(|&i| i >= from && i < until)
+                    .map(|i| base + (i - from)),
+            );
+        }
         #[cfg(test)]
         {
             page_count += 1;
         }
-        if row_count == 0 {
-            continue;
+        if until < end {
+            state.consumed = until - start;
+            break;
         }
-        let full_live = row_count == end - start;
-        if live_rows.is_none() && full_live && page_base == expected_next {
-            expected_next += row_count;
-        } else {
-            let rows = live_rows.get_or_insert_with(|| (0..expected_next).collect());
-            if full_live {
-                rows.extend(page_base..(page_base + row_count));
-            } else {
-                rows.extend(
-                    page.live
-                        .offsets()
-                        .map(|offset| page_base + u64::from(offset)),
-                );
-            }
-        }
+        state.consumed = 0;
+        state.next_page += 1;
     }
 
     let (live_rows, live_count) = match live_rows {
@@ -427,11 +441,21 @@ fn next_chunk(state: &mut Scan) -> Result<Option<Chunk>, EngineError> {
                     .pruned_pages += 1;
             }
             state.next_page += 1;
+            state.consumed = 0;
             continue;
         }
-        let row_count = page.live.cardinality() as usize;
+        let skip = state.consumed;
+        let row_count = if skip == 0 {
+            page.live.cardinality() as usize
+        } else {
+            page.live
+                .offsets()
+                .filter(|&i| u64::from(i) >= skip)
+                .count()
+        };
         if row_count == 0 {
             state.next_page += 1;
+            state.consumed = 0;
             continue;
         }
         if !pages.is_empty() && total_rows.saturating_add(row_count) > state.batch_size {
@@ -440,8 +464,9 @@ fn next_chunk(state: &mut Scan) -> Result<Option<Chunk>, EngineError> {
         let full_live = page.live.cardinality() == end - start;
         pages.push(ChunkPage {
             payload: payload.clone(),
-            start,
+            start: start + skip,
             end,
+            skip,
             live: page.live.clone(),
             full_live,
             row_count,
@@ -449,6 +474,7 @@ fn next_chunk(state: &mut Scan) -> Result<Option<Chunk>, EngineError> {
         });
         total_rows += row_count;
         state.next_page += 1;
+        state.consumed = 0;
         if total_rows >= state.batch_size {
             break;
         }
@@ -491,7 +517,8 @@ impl PageSlicePlan {
                 let indices = UInt64Array::from_iter_values(
                     page.live
                         .offsets()
-                        .map(|offset| page.start + u64::from(offset)),
+                        .filter(|&offset| u64::from(offset) >= page.skip)
+                        .map(|offset| (page.start - page.skip) + u64::from(offset)),
                 );
                 slices.push(PageSlice::Take { page_idx, indices });
             }
@@ -538,7 +565,8 @@ impl PageSlicePlan {
                 let offsets: Vec<u64> = page
                     .live
                     .offsets()
-                    .map(|offset| page.start + u64::from(offset))
+                    .filter(|&offset| u64::from(offset) >= page.skip)
+                    .map(|offset| (page.start - page.skip) + u64::from(offset))
                     .collect();
                 let indices = UInt64Array::from_iter_values(
                     page_rows
@@ -828,12 +856,16 @@ fn eval_sealed(
             .map_err(failure::corrupt);
     }
 
+    let reader = SealedRead {
+        block: &sealed.block,
+        cache: tail_cache,
+        snapshot,
+        pool: registration.memory(),
+    };
     let mut cached_full_real: HashMap<usize, ArrayRef> = HashMap::new();
     let stage1_local: Option<Vec<u64>> =
         match filter.eval_real_stage(sealed.live_count, |col_idx| {
-            let array = sealed
-                .block
-                .select_column(col_idx, sealed.live_rows.as_deref())?;
+            let array = reader.select_column(col_idx, sealed.live_rows.as_deref())?;
             cached_full_real.insert(col_idx, array.clone());
             Ok(array)
         })? {
@@ -855,9 +887,7 @@ fn eval_sealed(
             if let Some(full) = cached_full_real.get(&col_idx) {
                 return select_optional(full, stage1_local_ref.as_deref());
             }
-            sealed
-                .block
-                .select_column(col_idx, stage1_block_rows.as_deref())
+            reader.select_column(col_idx, stage1_block_rows.as_deref())
         },
         |spec| {
             extract_sealed_virtual(
@@ -899,11 +929,7 @@ fn eval_sealed(
                 if let Some(full) = cached_full_real.get(col_idx) {
                     columns.push(select_optional(full, final_local.as_deref())?);
                 } else {
-                    columns.push(
-                        sealed
-                            .block
-                            .select_column(*col_idx, final_block_rows.as_deref())?,
-                    );
+                    columns.push(reader.select_column(*col_idx, final_block_rows.as_deref())?);
                 }
             }
             ProjectionSlot::Virtual(spec) => {
@@ -923,6 +949,20 @@ fn eval_sealed(
             }
         }
     }
+    let reservation = datafusion::execution::memory_pool::MemoryConsumer::new("Tail scan output")
+        .register(registration.memory());
+    let columns = if output
+        .fields()
+        .iter()
+        .any(|f| f.data_type() == &arrow_schema::DataType::Utf8View)
+    {
+        columns
+    } else {
+        columns
+            .into_iter()
+            .map(|array| crate::query::cache::strings::canonical(array, &reservation))
+            .collect::<Result<Vec<_>, _>>()?
+    };
     let out = conform::conform(columns, output)?;
     Ok(Some(out))
 }
@@ -936,8 +976,13 @@ fn extract_sealed_virtual(
     needed_rows: usize,
     spec: &crate::query::dynamic::extract::VirtualDynamicColumn,
 ) -> Result<ArrayRef, EngineError> {
-    let (array, extracted_rows) =
-        block.virtual_column(tail_cache, spec, block_rows, needed_rows)?;
+    let (array, extracted_rows) = SealedRead {
+        block,
+        cache: tail_cache,
+        snapshot,
+        pool: registration.memory(),
+    }
+    .virtual_column(spec, block_rows, needed_rows)?;
     if extracted_rows > 0 {
         registration.record_tail_dynamic_extract(extracted_rows);
         #[cfg(test)]

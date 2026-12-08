@@ -291,7 +291,7 @@ fn bloom_contained_is_false_or_unknown_and_requires_exact_types() {
             ObjectKind::Bloom,
         )
         .unwrap();
-        Arc::new(Bloom::decode(&bytes, &object).unwrap())
+        Arc::new(Bloom::decode(&bytes, &object).unwrap().into())
     };
     let snapshot = snapshot();
     let files = snapshot.rows().unwrap();
@@ -435,7 +435,7 @@ async fn bloom_reader_charges_live_buffers_and_releases_on_failure() {
     assert_eq!(pool.reserved(), held.size());
     held.free();
     let loaded = reader.read(&object).await.unwrap();
-    let decoded_bytes = loaded.bloom.memory_bytes();
+    let decoded_bytes = loaded.bloom.weight();
     assert_eq!(pool.reserved(), decoded_bytes);
     drop(loaded);
     assert_eq!(pool.reserved(), 0);
@@ -452,7 +452,7 @@ async fn bloom_reader_charges_live_buffers_and_releases_on_failure() {
     assert_eq!(pool.reserved(), held.size());
     held.shrink(1);
     let warm = reader.read(&object).await.unwrap();
-    assert_eq!(pool.reserved(), held.size() + warm.bloom.memory_bytes());
+    assert_eq!(pool.reserved(), held.size() + warm.bloom.weight());
     assert_eq!(
         cache.sample().hit_bytes[0] - before.hit_bytes[0],
         object.length()

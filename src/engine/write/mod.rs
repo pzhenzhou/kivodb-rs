@@ -196,3 +196,6 @@ pub(crate) use crate::common::test_support::recovery_crashpoint;
 #[cfg(test)]
 #[path = "test_suites/analytics_checkpoint/mod.rs"]
 mod analytics_checkpoint_tests;
+
+#[cfg(test)]
+pub(crate) use tests::allocation as allocation_probe;

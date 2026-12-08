@@ -394,3 +394,6 @@ async fn unnest_checks_only_the_expanded_dynamic_column() {
     assert_eq!(ids, [1, 2]);
     db.close().await.unwrap();
 }
+
+#[path = "view_tests.rs"]
+mod view_tests;

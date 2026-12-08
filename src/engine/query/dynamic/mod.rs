@@ -209,6 +209,14 @@ fn is_variant(field: &FieldRef) -> bool {
             .is_some_and(|name| name == VARIANT_EXTENSION)
 }
 
+/// Only JSON rendering is independent of the internal string representation.
+pub(super) fn view_transparent(function: &ScalarUDF) -> bool {
+    function
+        .inner()
+        .downcast_ref::<VariantFunction>()
+        .is_some_and(|f| f.function == Function::ToJson)
+}
+
 /// The three Variant functions.
 pub(super) fn functions() -> [ScalarUDF; 3] {
     [Function::Get, Function::TryGet, Function::ToJson].map(|function| {

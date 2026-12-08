@@ -17,7 +17,9 @@ use tokio::runtime::{Builder, Handle};
 
 #[cfg(test)]
 use self::probe::Probe;
-use crate::common::config::KivoConfig;
+use crate::common::config::{
+    CHECKPOINT_BLOCKING_THREADS, INDEX_BLOCKING_THREADS, KivoConfig, MAINTENANCE_BLOCKING_THREADS,
+};
 
 /// Linux nice value for checkpoint threads (CFS weight 655 vs 1024 at nice 0).
 /// Keeps foreground queries ahead under contention while guaranteeing >= 0.55 core
@@ -26,11 +28,6 @@ const CHECKPOINT_NICE: i32 = 2;
 
 /// Linux nice value for background maintenance / compaction threads (CFS weight 110).
 const MAINTENANCE_NICE: i32 = 10;
-
-/// Bounded blocking-pool ceiling for index, checkpoint, and maintenance runtimes.
-const INDEX_BLOCKING_THREADS: usize = 4;
-const CHECKPOINT_BLOCKING_THREADS: usize = 2;
-const MAINTENANCE_BLOCKING_THREADS: usize = 4;
 
 fn lower_thread_priority(runtime_name: &'static str, nice: i32) {
     #[cfg(target_os = "linux")]

@@ -39,11 +39,14 @@ pub use objects::{CURRENT_POINTER_BYTES, ObjectLimits};
 pub use query::{CacheConfig, QueryConfig, ReadRetryConfig};
 pub use resources::{
     CapacityProfile, DEFAULT_FALLBACK_MEMORY_BYTES, DEFAULT_LOCAL_DISK_SPACE_BYTES,
-    MIN_LOCAL_DISK_SPACE_BYTES, MIN_MEMORY_LIMIT_BYTES, ResolvedBudgets, ResourceConfig,
-    detect_available_memory_bytes,
+    FLOOR_CACHE_BYTES, MIN_LOCAL_DISK_SPACE_BYTES, MIN_MEMORY_LIMIT_BYTES, ResolvedBudgets,
+    ResourceConfig, detect_available_memory_bytes,
 };
 pub use sections::{
     CatalogConfig, CheckpointConfig, FORMAT_VERSION, S3Config, WalConfig, WriteConfig,
+};
+pub(crate) use threads::{
+    CHECKPOINT_BLOCKING_THREADS, INDEX_BLOCKING_THREADS, MAINTENANCE_BLOCKING_THREADS,
 };
 pub use threads::{ThreadConfig, ThreadGroups};
 pub use tree_build::TreeBuildConfig;

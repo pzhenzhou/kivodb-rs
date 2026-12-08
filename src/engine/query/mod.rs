@@ -30,7 +30,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 #[cfg(test)]
 pub(crate) use self::cache::tests as cache_tests;
-pub(crate) use self::cache::{ReadCache, SelectionLoad};
+pub(crate) use self::cache::{Metadata, ReadCache, SelectionLoad};
 #[cfg(test)]
 pub(crate) use self::dynamic::probe as path_probe;
 pub use self::exec::QueryCursor;
@@ -121,6 +121,7 @@ impl QueryService {
                 reason: e.to_string(),
             })?
             .read;
+        let cache = Arc::new(ReadCache::new(config, executors.read.clone()));
         Ok(Self {
             config: config.clone(),
             registry: Arc::default(),
@@ -134,8 +135,8 @@ impl QueryService {
                 config.query.read_retry.clone(),
                 objects.retry_quota,
             )),
-            cache: Arc::new(ReadCache::new(config, executors.read.clone())),
-            tail_cache: Arc::new(TailCache::new(config.query.cache.budgets().tail)),
+            tail_cache: Arc::new(TailCache::shared(cache.store.clone())),
+            cache,
             increments: Arc::new(IncrementCache::default()),
             cpu_slots: QueryCpuSlots::new(read_workers.saturating_mul(2).max(4)),
             #[cfg(test)]
@@ -290,7 +291,10 @@ impl QueryService {
             &request.sql,
             &request.params,
             memory.clone(),
-            limits.threads.get(),
+            session::config(
+                limits.threads.get(),
+                self.config.query.operator_min_bytes as usize,
+            ),
             self.spill_for_query(owner.clone())?,
         )
         .await?;
@@ -543,7 +547,7 @@ struct BoundQuery {
     limits: QueryLimits,
     provider: Arc<table::KivoTable>,
     memory: Arc<memory::OperatorPool>,
-    frame: datafusion::dataframe::DataFrame,
+    frame: session::BoundFrame,
     instances: u64,
 }
 
@@ -563,10 +567,6 @@ impl QueryService {
     ) -> Arc<ScanContext> {
         let executor =
             QueryExecutor::new(self.read.clone(), registration.clone(), snapshot.clone());
-        let view = snapshot.view();
-        let _ = self
-            .tail_cache
-            .evict_before(view.identity(), view.checkpoint());
         Arc::new(ScanContext {
             snapshot: snapshot.clone(),
             schema: relation::table_schema(snapshot.view().schema()),

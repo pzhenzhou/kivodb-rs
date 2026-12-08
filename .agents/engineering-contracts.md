@@ -28,7 +28,7 @@ Keep the single-crate source layout below. Do not introduce a multi-crate worksp
 
 ## Source layout and module boundaries
 
-`src/` contains directories only: no source files directly under `src/`. Keep these five top-level directories:
+`src/` contains directories only: no source files directly under `src/`. Keep these five production top-level directories (plus the `#[cfg(test)]`-only `src/golden/` harness mounted from `src/engine/lib.rs`):
 
 | Directory           | Responsibility                                                                                                                                                                                                                                        |
 | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

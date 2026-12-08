@@ -11,3 +11,4 @@ reorder_impl_items = true
 reorder_imports = true
 tab_spaces = 4
 overflow_delimited_expr = false
+hex_literal_case = "Lower"

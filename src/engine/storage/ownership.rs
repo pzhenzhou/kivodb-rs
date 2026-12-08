@@ -1,5 +1,6 @@
 //! Attach the existing resident reservation to Arrow backing storage without
 //! copying its contents. Descendant arrays can escape their original owner.
+use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -88,11 +89,17 @@ pub(crate) fn pin_data<T: Send + Sync + std::panic::RefUnwindSafe + 'static>(
 /// for the buffers before the copy. Notify the caller of each actual capacity.
 pub(crate) fn copy_data(
     value: ArrayData,
-    mut copied: impl FnMut(usize),
+    mut copied: impl FnMut(&Buffer) -> Result<(), ArrowError>,
 ) -> Result<ArrayData, ArrowError> {
+    let mut copies = HashMap::new();
     remap(value, &mut |buf| {
+        let key = (buf.as_ptr() as usize, buf.len());
+        if let Some(owned) = copies.get(&key) {
+            return Ok(Buffer::clone(owned));
+        }
         let owned = Buffer::from_slice_ref(buf.as_slice());
-        copied(owned.capacity());
+        copied(&owned)?;
+        copies.insert(key, owned.clone());
         Ok(owned)
     })
 }

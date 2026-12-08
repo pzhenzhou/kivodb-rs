@@ -68,10 +68,24 @@ pub fn decode(
     page_caps: ArtifactCaps,
     caps: ArtifactCaps,
 ) -> Result<BTreeMap<u64, SelectionPage>, FormatError> {
+    if &crate::object_store::digest(&bytes) != object.digest() {
+        return Err(bad());
+    }
+    decode_authenticated(bytes, object, domain, page_caps, caps)
+}
+
+/// The caller has verified the enclosing object's digest.
+pub(crate) fn decode_authenticated(
+    bytes: Bytes,
+    object: &ObjectRef,
+    domain: &Domain,
+    page_caps: ArtifactCaps,
+    caps: ArtifactCaps,
+) -> Result<BTreeMap<u64, SelectionPage>, FormatError> {
     if bytes.len() as u64 != object.length() {
         return Err(bad());
     }
-    let batch = codec::decode(bytes, object.digest(), schema(), caps, 65536)?;
+    let batch = codec::decode_authenticated(bytes, schema(), caps, 65536)?;
     let numbers = batch
         .column(0)
         .as_any()
@@ -92,9 +106,8 @@ pub fn decode(
             return Err(bad());
         }
         let bytes = payloads.value(row);
-        let page = SelectionPage::decode(
+        let page = SelectionPage::decode_authenticated(
             bytes,
-            crate::object_store::digest(bytes),
             PageShape {
                 rows: 1,
                 file_keys: 0,
