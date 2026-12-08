@@ -10,7 +10,7 @@ KivoDB is an **in-process analytical store for live, mutable data**. Your applic
 
 - **Embeddable and resource-bounded.** KivoDB runs inside the application process within a fixed memory, disk, and thread budget. Tail latency stays steady and predictable under mixed read/write load, even when CPU, memory, and disk are tight.
 - **Mutable writes and SQL analytics in one store.** Applications submit atomic primary-key upserts, partial updates, and deletes instead of append-only logs. SQL queries read consistent results directly from the same data, with no separate sync step.
-- **Schema evolution without migrations.** Typed keys and static columns keep filters and lookups fast. A `Dynamic` column accepts new attributes at any time and shreds frequent paths into typed columns during checkpoints.
+- **Schemaless attributes, columnar speed.** Write arbitrary attributes into a `Dynamic` column with no schema changes. Checkpoints automatically shred frequent paths into typed columns so SQL queries stay fast.
 
 ### Best-fit scenarios
 
