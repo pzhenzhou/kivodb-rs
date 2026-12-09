@@ -23,11 +23,11 @@ use crate::format::{self, SELECTION_PAGE_ROWS};
 use crate::query::access::{FileProjection, ProjectionSlot};
 use crate::query::cache::tail_block::BorrowedTail;
 use crate::query::dynamic::extract as dynamic_extract;
-use crate::query::error;
 use crate::query::registry::Registration;
 use crate::query::snapshot::{QuerySnapshot, TailPage};
 use crate::query::source::conform;
 use crate::query::source::filter::{RowSelectionOutcome, ScanFilter};
+use crate::query::{error, memory};
 use crate::storage::runs::RawRecord;
 
 #[cfg(test)]
@@ -960,7 +960,13 @@ fn eval_sealed(
     } else {
         columns
             .into_iter()
-            .map(|array| crate::query::cache::strings::canonical(array, &reservation))
+            .map(|array| {
+                crate::query::cache::strings::canonical(
+                    array,
+                    &reservation,
+                    memory::provenance(registration.memory()).as_ref(),
+                )
+            })
             .collect::<Result<Vec<_>, _>>()?
     };
     let out = conform::conform(columns, output)?;

@@ -7,6 +7,7 @@
 //! eliminates repeated per-query micro-batch concatenation and binary Variant decoding
 //! without retaining any `RawRecord` or `q_lease` references.
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use arrow_array::{Array, ArrayRef, UInt64Array};
@@ -26,7 +27,9 @@ pub(in crate::query) use crate::query::cache::tail_block::{SealedTailBlock, Tail
 use crate::query::dynamic::extract::{self as dynamic_extract, VirtualDynamicColumn};
 use crate::query::snapshot::QuerySnapshot;
 use crate::query::source::filter::ScanFilter;
+use crate::query::{error, memory};
 use crate::storage::runs::TailBounds;
+use crate::storage::{self, LeaseKey};
 
 /// Number of contiguous revisions coalesced into one sealed analytical Tail block.
 pub(in crate::query) const BLOCK_REVISIONS: u64 = 64;
@@ -135,14 +138,24 @@ impl SealedRead<'_> {
                 .iter()
                 .map(|a| a.get_array_memory_size())
                 .fold(256usize, usize::saturating_add);
-            staging
-                .try_grow(bytes)
-                .map_err(crate::query::error::from_datafusion)?;
+            staging.try_grow(bytes).map_err(error::from_datafusion)?;
             let refs = parts.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
             let combined = concat::concat(&refs).map_err(failure::corrupt)?;
-            let owner = Arc::new(std::panic::AssertUnwindSafe(staging));
-            let data = crate::storage::pin_data(combined.to_data(), &mut |_| Ok(owner.clone()))
-                .map_err(failure::corrupt)?;
+            let owner = Arc::new(AssertUnwindSafe(staging));
+            let data = if let Some(provenance) = memory::provenance(self.pool) {
+                provenance
+                    .pin(
+                        combined.to_data(),
+                        owner.clone(),
+                        LeaseKey::of(&owner),
+                        bytes,
+                        |_| true,
+                    )
+                    .map_err(error::from_datafusion)?
+            } else {
+                storage::pin_data(combined.to_data(), &mut |_| Ok(owner.clone()))
+                    .map_err(failure::corrupt)?
+            };
             Ok(arrow_array::make_array(data))
         })?;
         select_rows(&full, rows)

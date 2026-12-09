@@ -48,7 +48,8 @@ These principles explain the binding wording in [.agents/engineering-contracts.m
 - Claim only the guarantee that the protocol has confirmed. Durability, queryability, and checkpoint coverage are separate guarantees.
 - Keep every outcome distinguishable: absence, unsupported capability, invalid input, resource exhaustion, corruption, conflict, and unknown outcome. A failure never becomes an empty result or a successful end of stream.
 - Bound every resource: queues, bytes, threads, retries, and time. Accepted work keeps its resources and its completion responsibility until it actually completes.
-- Reuse a proven implementation before you write a new one. Remove work before you make the remaining work faster.
+- Do not build general-purpose data structures (such as LRU caches, concurrent maps, queues, or trees) from scratch. Reuse an existing dependency or an approved crate unless measured evidence or a contract mismatch proves it insufficient. Remove work before you make the remaining work faster.
+- Use adopted frameworks to their full capability and respect their constraints. Follow each framework's extension interfaces, built-in capabilities, invariants, and best practices instead of building parallel mechanisms outside it.
 - Keep dependencies acyclic and interfaces narrow. Composition constructs concrete backends; business logic receives them.
 
 ## Repository guardrails

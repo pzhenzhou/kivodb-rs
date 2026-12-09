@@ -135,7 +135,11 @@ impl KivoConfig {
     pub fn resolve_resources(&mut self) -> Result<super::CapacityProfile, ConfigError> {
         // Directly constructed configurations have no explicit-key provenance.
         // Reject an invalid cache before managed defaults can replace it.
-        self.query.cache.validate()?;
+        if self.resources.memory_limit.is_some() && !self.resources.applied {
+            self.query.cache.validate_read_cache()?;
+        } else {
+            self.query.cache.validate()?;
+        }
         if self.resources.applied {
             return Ok(self.capacity_profile());
         }
@@ -583,6 +587,7 @@ fn check_shape(
 
 /// Fixed admission and I/O budgets for one read cache.
 pub(crate) struct CacheLimits {
+    pub plan_bytes: usize,
     pub capacity: usize,
     pub disk_bytes: usize,
     pub staging: usize,
@@ -595,7 +600,10 @@ impl KivoConfig {
     pub(crate) fn cache_limits(&self) -> CacheLimits {
         let (disk, index, staging) = self.query.cache.disk_limits();
         let memory = self.query.cache.memory_bytes as usize;
-        let available = memory.saturating_sub(index + staging);
+        let plan_bytes = self.query.cache.plan_bytes();
+        let available = memory
+            .saturating_sub(index + staging)
+            .saturating_sub(plan_bytes);
         let available = available.saturating_sub((available / 1024).min(8192) * size_of::<u64>());
         let read = self
             .threads
@@ -619,6 +627,7 @@ impl KivoConfig {
         let slot = block_size.min(available / reserved_slots.saturating_add(8)) & !4095;
         let enabled = disk > 0 && staging >= 128 << 10 && slot > 4096;
         CacheLimits {
+            plan_bytes,
             capacity: if enabled {
                 available - reserved_slots * slot
             } else {
@@ -696,11 +705,13 @@ mod tests {
             interval = "30s"
             workers = 2
             [query.cache]
+            plan_memory_bytes = 1048576
             disk_io_threads = 8
         "#,
         )
         .unwrap();
         let file = KivoConfig::load_with_environment(Some(&path), env(&[])).unwrap();
+        assert_eq!(file.cache_limits().plan_bytes, 1 << 20);
         assert_eq!(file.threads.total, 12);
         assert_eq!(file.query.cache.disk_io_threads, Some(8));
         assert_eq!(
@@ -730,6 +741,7 @@ mod tests {
                 ("KIVODB_CHECKPOINT__INTERVAL", "2m"),
                 ("KIVODB_WRITE__MAX_RPS", "23"),
                 ("KIVODB_THREADS__TOTAL", "8"),
+                ("KIVODB_QUERY__CACHE__PLAN_MEMORY_BYTES", "0"),
                 ("KIVODB_QUERY__CACHE__DISK_IO_THREADS", "3"),
                 ("KIVODB_THREADS__READ_RATIO", "0.75"),
                 ("KIVODB_DYNAMIC__MAX_NODES", "4096"),
@@ -740,6 +752,8 @@ mod tests {
             ]),
         )
         .unwrap();
+        assert_eq!(merged.query.cache.plan_memory_bytes, Some(0));
+        assert_eq!(merged.cache_limits().plan_bytes, 0);
         assert_eq!(merged.threads.total, 8);
         assert_eq!(merged.query.cache.disk_io_threads, Some(3));
         assert_eq!(merged.threads.read_ratio, 0.75);

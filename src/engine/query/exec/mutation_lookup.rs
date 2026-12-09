@@ -15,7 +15,7 @@ use crate::domain::error::EngineError;
 use crate::index::EncodedKey;
 use crate::query::access::FileProjection;
 use crate::query::error::from_datafusion;
-use crate::query::memory::OperatorPool;
+use crate::query::memory::GrantedQueryPool;
 use crate::query::registry::{Registering, Registry};
 use crate::query::request::QueryLimits;
 use crate::query::{QueryMetrics, QueryService, QuerySnapshot, Visibility};
@@ -68,7 +68,7 @@ impl QueryService {
                         .await?,
                 );
                 let observed = snapshot.view().queryable();
-                let operators = Arc::new(OperatorPool::new(
+                let operators = Arc::new(GrantedQueryPool::new(
                     registration.clone(),
                     service.config.query.operator_min_bytes as usize,
                 ));

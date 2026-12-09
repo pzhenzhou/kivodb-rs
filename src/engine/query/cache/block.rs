@@ -11,8 +11,8 @@ use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
 use crate::common::schema::FieldId;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
-use crate::query::error;
 use crate::query::memory::pins::{BackingStats, BufferPins, LogicalPin};
+use crate::query::{error, memory};
 use crate::storage;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -53,6 +53,11 @@ pub(in crate::query) struct PhysicalColumn {
     parts: Vec<Part>,
     rows: usize,
     bytes: usize,
+    detached_bytes: usize,
+    non_inline_bytes: usize,
+    arena_bytes: usize,
+    #[cfg(test)]
+    header_visits: std::sync::atomic::AtomicUsize,
     owner: Ownership,
 }
 
@@ -62,6 +67,11 @@ impl PhysicalColumn {
             parts: Vec::new(),
             rows: 0,
             bytes: 0,
+            detached_bytes: 0,
+            non_inline_bytes: 0,
+            arena_bytes: 0,
+            #[cfg(test)]
+            header_visits: std::sync::atomic::AtomicUsize::new(0),
             owner: Ownership::Producer {
                 pool: pool.clone(),
                 reservation: staging.new_empty(),
@@ -129,6 +139,34 @@ impl PhysicalColumn {
                 return Err(failure::corrupt(error));
             }
         };
+        let payload = match data.data_type() {
+            DataType::Utf8View => {
+                arrow_array::StringViewArray::from(data.clone()).total_buffer_bytes_used()
+            }
+            DataType::BinaryView => {
+                arrow_array::BinaryViewArray::from(data.clone()).total_buffer_bytes_used()
+            }
+            _ => 0,
+        };
+        let simple = matches!(
+            data.data_type(),
+            DataType::Boolean | DataType::Utf8View | DataType::BinaryView
+        ) || data.data_type().primitive_width().is_some();
+        if simple {
+            self.detached_bytes += data
+                .get_slice_memory_size()
+                .map_err(failure::corrupt)?
+                .saturating_add(payload);
+        }
+        self.non_inline_bytes += payload;
+        if matches!(data.data_type(), DataType::Utf8View | DataType::BinaryView) {
+            self.arena_bytes += data
+                .buffers()
+                .iter()
+                .skip(1)
+                .map(|b| b.capacity())
+                .sum::<usize>();
+        }
         reservation.shrink(bound - retained);
         self.bytes += retained;
         self.parts.push(Part {
@@ -153,8 +191,10 @@ impl PhysicalColumn {
             .map_err(|_| EngineError::ResourceExhausted {
                 resource: "query memory",
             })?;
+        let provenance = memory::provenance(pool);
         self.owner = Ownership::Published(pins);
         Ok(BorrowedColumn {
+            provenance,
             column: Arc::new(self),
             pin,
         })
@@ -173,9 +213,73 @@ impl PhysicalColumn {
                 resource: "query memory",
             })?;
         Ok(BorrowedColumn {
+            provenance: memory::provenance(pool),
             column: self.clone(),
             pin,
         })
+    }
+
+    /// The lease covers all parts. A full hit uses fill-time sizes only; partial
+    /// view hits inspect selected headers, never string payload pointers.
+    pub(in crate::query) fn can_retain(
+        &self,
+        part: usize,
+        offset: usize,
+        selected: &arrow_buffer::BooleanBuffer,
+        count: usize,
+    ) -> bool {
+        if count.saturating_mul(2) < self.rows || count == 0 {
+            return false;
+        }
+        let array = &self.parts[part].array;
+        let is_view = matches!(array.data_type(), DataType::Utf8View | DataType::BinaryView);
+        let fixed = match array.data_type() {
+            DataType::Utf8View | DataType::BinaryView => Some(16),
+            DataType::Boolean => Some(1),
+            other => other.primitive_width(),
+        };
+        let Some(width) = fixed else {
+            return false;
+        };
+        let (detached, payload) = if count == self.rows {
+            (self.detached_bytes, self.non_inline_bytes)
+        } else {
+            let payload = if is_view && self.arena_bytes > 0 {
+                let views = if let Some(view) = array
+                    .as_any()
+                    .downcast_ref::<arrow_array::StringViewArray>()
+                {
+                    view.views()
+                } else {
+                    array
+                        .as_any()
+                        .downcast_ref::<arrow_array::BinaryViewArray>()
+                        .expect("byte view")
+                        .views()
+                };
+                selected.set_indices().fold(0usize, |sum, row| {
+                    #[cfg(test)]
+                    self.header_visits
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let length = views[offset + row] as u32 as usize;
+                    sum.saturating_add(if array.is_valid(offset + row) && length > 12 {
+                        length
+                    } else {
+                        0
+                    })
+                })
+            } else {
+                0
+            };
+            let values = if array.data_type() == &DataType::Boolean {
+                count.div_ceil(8)
+            } else {
+                count.saturating_mul(width)
+            };
+            (values.saturating_add(payload), payload)
+        };
+        self.bytes <= detached.saturating_mul(2).saturating_add(4096)
+            && (!is_view || self.arena_bytes <= payload.saturating_mul(2))
     }
 
     pub(in crate::query) fn weight(&self) -> usize {
@@ -198,6 +302,7 @@ impl PhysicalColumn {
 #[derive(Clone)]
 #[must_use]
 pub(in crate::query) struct BorrowedColumn {
+    provenance: Option<Arc<storage::Provenance>>,
     pub(super) column: Arc<PhysicalColumn>,
     pin: LogicalPin,
 }
@@ -208,9 +313,22 @@ impl BorrowedColumn {
     }
 
     pub(in crate::query) fn pin_part(&self, index: usize) -> Result<ArrayRef, EngineError> {
-        storage::pin_data(self.part(index).to_data(), &mut |_| Ok(self.pin.clone()))
-            .map(make_array)
-            .map_err(failure::corrupt)
+        if let Some(provenance) = &self.provenance {
+            provenance
+                .pin(
+                    self.part(index).to_data(),
+                    self.pin.clone(),
+                    storage::LeaseKey::of(&self.pin.0),
+                    self.weight(),
+                    |_| true,
+                )
+                .map(make_array)
+                .map_err(error::from_datafusion)
+        } else {
+            storage::pin_data(self.part(index).to_data(), &mut |_| Ok(self.pin.clone()))
+                .map(make_array)
+                .map_err(failure::corrupt)
+        }
     }
 
     pub(in crate::query) fn reborrow(
@@ -277,9 +395,59 @@ mod tests {
         drop(part);
         drop(borrowed);
         assert_eq!(stats.retained(), weight);
-        assert_eq!(pool.reserved(), weight);
+        let metadata = memory::provenance(pool).unwrap().metadata_bytes();
+        assert_eq!(pool.reserved(), weight + metadata);
         drop(child);
         assert_eq!(stats.live(), 0);
         assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn m9_full_column_retention_uses_fill_sizes_without_header_visits() {
+        use std::sync::atomic::Ordering;
+
+        use arrow_array::StringViewArray;
+        use arrow_buffer::BooleanBuffer;
+        let registration = tests::registration();
+        let charge = MemoryConsumer::new("retention sizes").register(registration.memory());
+        let values: ArrayRef = Arc::new(StringViewArray::from_iter_values(
+            (0..8192).map(|row| format!("device-{row:032}")),
+        ));
+        let mut column = PhysicalColumn::new(registration.memory(), &charge);
+        assert!(column.append(&values, usize::MAX).unwrap());
+        assert!(column.can_retain(0, 0, &BooleanBuffer::new_set(8192), 8192));
+        assert_eq!(column.header_visits.load(Ordering::Relaxed), 0);
+        let dense = BooleanBuffer::from_iter((0..8192).map(|row| row % 20 != 1));
+        assert!(column.can_retain(0, 0, &dense, dense.count_set_bits()));
+        assert_eq!(
+            column.header_visits.load(Ordering::Relaxed),
+            dense.count_set_bits()
+        );
+        column.header_visits.store(0, Ordering::Relaxed);
+        assert!(!column.can_retain(0, 0, &BooleanBuffer::new_set(16), 16));
+        assert_eq!(column.header_visits.load(Ordering::Relaxed), 0);
+        drop(column);
+        let huge = StringViewArray::from_iter_values(
+            std::iter::once("x".repeat(256 << 10)).chain((0..8192).map(|_| "inline".to_owned())),
+        );
+        let mut bloated = PhysicalColumn::new(registration.memory(), &charge);
+        assert!(
+            bloated
+                .append(&(Arc::new(huge.slice(1, 8192)) as ArrayRef), usize::MAX)
+                .unwrap()
+        );
+        assert!(!bloated.can_retain(0, 0, &BooleanBuffer::new_set(8192), 8192));
+        assert_eq!(bloated.header_visits.load(Ordering::Relaxed), 0);
+        drop(bloated);
+        // A part-local density check would incorrectly accept this tiny window.
+        let mut multipart = PhysicalColumn::new(registration.memory(), &charge);
+        assert!(multipart.append(&values.slice(0, 32), usize::MAX).unwrap());
+        assert!(
+            multipart
+                .append(&values.slice(32, 8160), usize::MAX)
+                .unwrap()
+        );
+        assert!(!multipart.can_retain(0, 0, &BooleanBuffer::new_set(16), 16));
+        assert_eq!(multipart.header_visits.load(Ordering::Relaxed), 0);
     }
 }

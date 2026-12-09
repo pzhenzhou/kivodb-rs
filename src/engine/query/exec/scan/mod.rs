@@ -3,25 +3,30 @@
 //! worker limit even when the snapshot contains many files.
 use std::fmt;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use arrow_schema::SchemaRef;
 use datafusion::common::Statistics;
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::error::Result as DataFusionResult;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion::physical_expr::PhysicalExpr;
+#[cfg(test)]
+use datafusion::physical_plan::Partitioning;
 use datafusion::physical_plan::coop::make_cooperative;
-use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, SchedulingType};
+use datafusion::physical_plan::filter_pushdown::{
+    ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
+};
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
-};
+use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures_util::{StreamExt, TryStreamExt, stream};
 
+use self::description::ScanDescription;
 use super::cpu_slots::QueryCpuSlots;
 use super::executor::QueryExecutor;
 use super::tail;
@@ -119,6 +124,7 @@ impl TaskQueue {
 
 pub(in crate::query) struct ScanExec {
     context: Arc<ScanContext>,
+    description: ScanDescription,
     queue: Arc<TaskQueue>,
     projection: FileProjection,
     schema: SchemaRef,
@@ -130,36 +136,51 @@ pub(in crate::query) struct ScanExec {
 }
 
 impl ScanExec {
-    /// `schema` is the projected table schema.
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::query) fn new(
         context: Arc<ScanContext>,
         tasks: Vec<ScanTask>,
-        projection: FileProjection,
-        schema: SchemaRef,
-        pushdown: Pushdown,
-        tail_filter: Arc<ScanFilter>,
-        limit: Option<usize>,
+        description: ScanDescription,
         rows: Option<VisibleCount>,
-    ) -> Self {
-        let properties = PlanProperties::new(
-            EquivalenceProperties::new(schema.clone()),
-            Partitioning::UnknownPartitioning(context.partitions),
-            EmissionType::Incremental,
-            Boundedness::Bounded,
-        )
-        .with_scheduling_type(SchedulingType::Cooperative);
-        Self {
+    ) -> DataFusionResult<Self> {
+        let properties = Arc::new(description.properties(context.partitions)?);
+        let schema = description.output()?;
+        let projection = description.projection();
+        let pushdown = Arc::new(description.pushdown(context.snapshot.view().schema()));
+        let tail_filter = description.filter();
+        let limit = description.limit;
+        Ok(Self {
             context,
+            description,
             queue: Arc::new(TaskQueue::new(tasks.into())),
             projection,
             schema,
-            properties: Arc::new(properties),
-            pushdown: Arc::new(pushdown),
+            properties,
+            pushdown,
             tail_filter,
             limit,
             rows,
-        }
+        })
+    }
+
+    fn with_description(&self, description: ScanDescription) -> DataFusionResult<Self> {
+        let properties = Arc::new(description.properties(self.context.partitions)?);
+        let schema = description.output()?;
+        let projection = description.projection();
+        let pushdown = Arc::new(description.pushdown(self.context.snapshot.view().schema()));
+        let tail_filter = description.filter();
+        let limit = description.limit;
+        Ok(Self {
+            context: self.context.clone(),
+            description,
+            queue: self.queue.clone(),
+            projection,
+            schema,
+            properties,
+            pushdown,
+            tail_filter,
+            limit,
+            rows: None,
+        })
     }
 }
 
@@ -247,9 +268,9 @@ impl ExecutionPlan for ScanExec {
 
     fn apply_expressions(
         &self,
-        _visit: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DataFusionResult<TreeNodeRecursion>,
+        visit: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DataFusionResult<TreeNodeRecursion>,
     ) -> DataFusionResult<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
+        self.description.visit(visit)
     }
 
     fn with_new_children(
@@ -259,12 +280,54 @@ impl ExecutionPlan for ScanExec {
         leaf(self, children)
     }
 
+    fn handle_child_pushdown_result(
+        &self,
+        phase: FilterPushdownPhase,
+        result: ChildPushdownResult,
+        _: &ConfigOptions,
+    ) -> DataFusionResult<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        if phase != FilterPushdownPhase::Pre || result.parent_filters.is_empty() {
+            return Ok(FilterPushdownPropagation::all_unsupported(result));
+        }
+        let filters = result
+            .parent_filters
+            .iter()
+            .map(|filter| filter.filter.clone())
+            .collect::<Vec<_>>();
+        let (description, filters) = self.description.absorb(&filters)?;
+        let updated_node = if filters
+            .iter()
+            .any(|result| matches!(result, PushedDown::Yes))
+        {
+            Some(Arc::new(self.with_description(description)?) as Arc<dyn ExecutionPlan>)
+        } else {
+            None
+        };
+        Ok(FilterPushdownPropagation {
+            filters,
+            updated_node,
+        })
+    }
+
+    fn try_swapping_with_projection(
+        &self,
+        projection: &ProjectionExec,
+    ) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
+        self.description
+            .project(projection)?
+            .map(|description| {
+                Ok(Arc::new(self.with_description(description)?) as Arc<dyn ExecutionPlan>)
+            })
+            .transpose()
+    }
+
     /// A recursive query executes its recursive term again after this reset.
     /// The new execution needs a new queue: the consumed queue would end the
     /// scan at once and return an empty relation instead of the rows.
     fn reset_state(self: Arc<Self>) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         Ok(Arc::new(Self {
             context: self.context.clone(),
+            description: self.description.clone(),
             queue: Arc::new(self.queue.reset()),
             projection: self.projection.clone(),
             schema: self.schema.clone(),
@@ -366,3 +429,196 @@ pub(super) fn leaf(
         }))
     }
 }
+
+/// Filtered scan with final properties and post-admission execution state.
+#[derive(Debug)]
+pub(super) struct PendingScan {
+    pub(super) description: ScanDescription,
+    partitions: usize,
+    properties: Arc<PlanProperties>,
+    ready: OnceLock<Arc<dyn ExecutionPlan>>,
+}
+
+impl PendingScan {
+    pub(super) fn new(description: ScanDescription, partitions: usize) -> DataFusionResult<Self> {
+        let properties = Arc::new(description.properties(partitions)?);
+        Ok(Self {
+            description,
+            partitions,
+            properties,
+            ready: OnceLock::new(),
+        })
+    }
+
+    fn with_description(&self, description: ScanDescription) -> DataFusionResult<Self> {
+        Self::new(description, self.partitions)
+    }
+
+    #[cfg(test)]
+    pub(super) fn check_properties(&self, scan: &dyn ExecutionPlan) -> DataFusionResult<()> {
+        assert_eq!(self.schema(), scan.schema());
+        let expected = &self.properties().eq_properties;
+        let actual = &scan.properties().eq_properties;
+        let classes = |properties: &datafusion::physical_expr::EquivalenceProperties| {
+            properties
+                .eq_group()
+                .iter()
+                .map(|class| class.iter().cloned().collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(classes(expected), classes(actual));
+        assert_eq!(expected.constants(), actual.constants());
+        assert_eq!(expected.constraints(), actual.constraints());
+        assert_eq!(expected.oeq_class(), actual.oeq_class());
+        assert!(
+            matches!((&self.properties().partitioning,&scan.properties().partitioning),
+                (Partitioning::UnknownPartitioning(left),Partitioning::UnknownPartitioning(right)) if left==right)
+        );
+        assert_eq!(
+            self.properties().output_ordering(),
+            scan.properties().output_ordering()
+        );
+        assert_eq!(self.properties().boundedness, scan.properties().boundedness);
+        assert_eq!(
+            self.properties().emission_type,
+            scan.properties().emission_type
+        );
+        assert_eq!(
+            self.properties().scheduling_type,
+            scan.properties().scheduling_type
+        );
+        assert_eq!(self.fetch(), scan.fetch());
+        assert_eq!(
+            self.supports_limit_pushdown(),
+            scan.supports_limit_pushdown()
+        );
+        let args = StatisticsArgs::new();
+        assert_eq!(
+            self.statistics_from_inputs(&[], &args)?,
+            scan.statistics_from_inputs(&[], &args)?
+        );
+        Ok(())
+    }
+
+    pub(super) fn bind(&self, scan: Arc<dyn ExecutionPlan>) -> DataFusionResult<()> {
+        self.ready
+            .set(scan)
+            .map_err(|_| DataFusionError::Internal("query scan bound twice".into()))
+    }
+}
+
+impl DisplayAs for PendingScan {
+    fn fmt_as(&self, _format: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("ScanExec")
+    }
+}
+
+impl ExecutionPlan for PendingScan {
+    fn name(&self) -> &str {
+        "ScanExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        Vec::new()
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        leaf(self, children)
+    }
+
+    fn apply_expressions(
+        &self,
+        visit: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DataFusionResult<TreeNodeRecursion>,
+    ) -> DataFusionResult<TreeNodeRecursion> {
+        self.description.visit(visit)
+    }
+
+    fn handle_child_pushdown_result(
+        &self,
+        phase: FilterPushdownPhase,
+        result: ChildPushdownResult,
+        _: &ConfigOptions,
+    ) -> DataFusionResult<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        if phase != FilterPushdownPhase::Pre || result.parent_filters.is_empty() {
+            return Ok(FilterPushdownPropagation::all_unsupported(result));
+        }
+        let filters = result
+            .parent_filters
+            .iter()
+            .map(|filter| filter.filter.clone())
+            .collect::<Vec<_>>();
+        let (description, filters) = self.description.absorb(&filters)?;
+        let updated_node = if filters
+            .iter()
+            .any(|result| matches!(result, PushedDown::Yes))
+        {
+            Some(Arc::new(self.with_description(description)?) as Arc<dyn ExecutionPlan>)
+        } else {
+            None
+        };
+        Ok(FilterPushdownPropagation {
+            filters,
+            updated_node,
+        })
+    }
+
+    fn try_swapping_with_projection(
+        &self,
+        projection: &ProjectionExec,
+    ) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
+        self.description
+            .project(projection)?
+            .map(|description| {
+                Ok(Arc::new(self.with_description(description)?) as Arc<dyn ExecutionPlan>)
+            })
+            .transpose()
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        _: &[Arc<Statistics>],
+        _: &StatisticsArgs,
+    ) -> DataFusionResult<Arc<Statistics>> {
+        Ok(Arc::new(Statistics::new_unknown(&self.schema())))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        ctx: Arc<TaskContext>,
+    ) -> DataFusionResult<SendableRecordBatchStream> {
+        self.ready
+            .get()
+            .ok_or_else(|| DataFusionError::Internal("executed an unbound query scan".into()))?
+            .execute(partition, ctx)
+    }
+}
+
+#[test]
+fn m9_unbound_scan_refuses_execution() {
+    let description = ScanDescription::new(
+        Arc::new(arrow_schema::Schema::empty()),
+        Vec::new(),
+        None,
+        0,
+        None,
+        None,
+        None,
+    );
+    let leaf = PendingScan::new(description, 2).unwrap();
+    assert!(matches!(
+        leaf.execute(0, Arc::new(TaskContext::default())),
+        Err(DataFusionError::Internal(_))
+    ));
+}
+
+pub(in crate::query) mod description;
+#[cfg(test)]
+mod pushdown_tests;

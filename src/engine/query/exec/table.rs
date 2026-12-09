@@ -6,29 +6,35 @@ use std::sync::{Arc, OnceLock};
 use arrow_schema::SchemaRef;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::DFSchema;
-use datafusion::error::Result as DataFusionResult;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::logical_expr::utils::conjunction;
 use datafusion::logical_expr::{Expr, LogicalPlan, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 
 use super::pk::PkLookupExec;
-use super::scan::{ScanContext, ScanExec, ScanTask};
+use super::scan::description::ScanDescription;
+use super::scan::{PendingScan, ScanContext, ScanExec, ScanTask};
 use super::tail;
-use crate::query::access::{BloomReader, Candidates, FileProjection, PkKeys};
+use crate::common::schema::TableDef;
+use crate::query::access::{BloomReader, FileProjection, PkKeys};
 use crate::query::dynamic::extract::{self as dynamic_extract, DynamicPlan};
 #[cfg(test)]
 use crate::query::dynamic::probe as path_probe;
 use crate::query::dynamic::projection as path_projection;
 use crate::query::error::to_datafusion;
-use crate::query::source::filter::ScanFilter;
-use crate::query::source::{FileScan, Pushdown};
+use crate::query::source::FileScan;
 
 /// The table at one snapshot. Every reference to the table in one query uses
 /// this snapshot.
 #[derive(Debug)]
 pub(in crate::query) struct KivoTable {
     schema: SchemaRef,
+    #[cfg(test)]
+    pub(super) work: Arc<crate::query::plan_cache::PlanningWork>,
     views: OnceLock<()>,
+    defer_filtered: OnceLock<Arc<TableDef>>,
+    pending: OnceLock<()>,
     context: OnceLock<Arc<ScanContext>>,
     paths: OnceLock<Arc<path_projection::Paths>>,
     dynamic_plan: OnceLock<Arc<DynamicPlan>>,
@@ -38,11 +44,24 @@ impl KivoTable {
     pub(in crate::query) fn unbound(schema: SchemaRef) -> Self {
         Self {
             schema,
+            #[cfg(test)]
+            work: Arc::default(),
             paths: OnceLock::new(),
+            defer_filtered: OnceLock::new(),
+            pending: OnceLock::new(),
             views: OnceLock::new(),
             context: OnceLock::new(),
             dynamic_plan: OnceLock::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::query) fn with_work(
+        mut self,
+        work: Arc<crate::query::plan_cache::PlanningWork>,
+    ) -> Self {
+        self.work = work;
+        self
     }
 
     pub(in crate::query) fn bind_dynamic_plan(
@@ -103,13 +122,85 @@ impl KivoTable {
 
     #[cfg(test)]
     pub(in crate::query) fn new(context: Arc<ScanContext>) -> Self {
-        Self {
-            schema: context.schema.clone(),
-            paths: OnceLock::new(),
-            views: OnceLock::new(),
-            context: OnceLock::from(context),
-            dynamic_plan: OnceLock::new(),
+        let table = Self::unbound(context.schema.clone());
+        table.context.set(context).expect("new query table");
+        table
+    }
+
+    pub(super) fn defer_filtered(&self, table: Arc<TableDef>) {
+        self.defer_filtered.set(table).expect("one admission plan");
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        self.pending.get().is_some()
+    }
+
+    pub(super) async fn finish_scan(&self, plan: &Arc<dyn ExecutionPlan>) -> DataFusionResult<()> {
+        let mut active = None;
+        plan.apply(|node| {
+            if node.downcast_ref::<PendingScan>().is_some() {
+                if active.is_some() {
+                    return Err(DataFusionError::Internal(
+                        "multiple active pending scans".into(),
+                    ));
+                }
+                active = Some(node.clone());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        if let Some(active) = active {
+            let pending = active
+                .downcast_ref::<PendingScan>()
+                .expect("located pending scan");
+            let scan = self.plan_scan(pending.description.clone(), false).await?;
+            #[cfg(test)]
+            pending.check_properties(scan.as_ref())?;
+            pending.bind(scan)?;
         }
+        Ok(())
+    }
+
+    fn describe(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> DataFusionResult<ScanDescription> {
+        let effective = self.effective_schema();
+        let predicate = conjunction(filters.iter().cloned())
+            .map(|filter| {
+                let input = DFSchema::try_from(effective.as_ref().clone())?;
+                state.create_physical_expr(filter, &input)
+            })
+            .transpose()?;
+        let paths = self.paths.get().cloned();
+        let real_columns = self.schema.fields().len();
+        #[cfg(test)]
+        let reference = self
+            .context
+            .get()
+            .map(|context| context.snapshot.view().schema())
+            .or_else(|| self.defer_filtered.get())
+            .is_some_and(|table| path_probe::reference(table.identity()));
+        #[cfg(test)]
+        let predicate = predicate.filter(|_| !reference);
+        #[cfg(test)]
+        let paths = paths.filter(|_| !reference);
+        #[cfg(test)]
+        let real_columns = if reference { 0 } else { real_columns };
+        let columns = projection
+            .cloned()
+            .unwrap_or_else(|| (0..effective.fields().len()).collect());
+        Ok(ScanDescription::new(
+            effective,
+            columns,
+            predicate,
+            real_columns,
+            self.dynamic_plan.get().cloned(),
+            paths,
+            limit.filter(|_| filters.is_empty()),
+        ))
     }
 
     async fn plan(
@@ -121,6 +212,19 @@ impl KivoTable {
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         let effective = self.effective_schema();
         let Some(context) = self.context.get() else {
+            if let Some(table) = self.defer_filtered.get()
+                && !filters.is_empty()
+                && PkKeys::recognize(filters, table, &effective).is_none()
+            {
+                let pending = Arc::new(PendingScan::new(
+                    self.describe(state, projection, filters, limit)?,
+                    state.config().target_partitions(),
+                )?);
+                self.pending.set(()).map_err(|_| {
+                    DataFusionError::Internal("multiple pending scans in single scan plan".into())
+                })?;
+                return Ok(pending);
+            }
             // Use the same partition ceiling as the real scan. The budget plan
             // has no snapshot, file statistics, range source or executable input.
             use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
@@ -158,43 +262,41 @@ impl KivoTable {
                 file_projection,
             )));
         }
-        let predicate = conjunction(filters.iter().cloned())
-            .map(|filter| {
-                let input = DFSchema::try_from(effective.as_ref().clone())?;
-                state.create_physical_expr(filter, &input)
-            })
-            .transpose()?;
-        #[cfg(test)]
-        let predicate = predicate.filter(|_| !path_probe::reference(table.identity()));
+        self.plan_scan(
+            self.describe(state, projection, filters, limit)?,
+            filters.is_empty() && limit.is_none(),
+        )
+        .await
+    }
+
+    async fn plan_scan(
+        &self,
+        description: ScanDescription,
+        exact_count: bool,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        let context = self
+            .context
+            .get()
+            .ok_or_else(|| DataFusionError::Internal("finishing scan without snapshot".into()))?;
         let rows = context.snapshot.visible_rows();
-        let count = if filters.is_empty() && limit.is_none() {
+        let count = if exact_count {
             Some(rows.count().map_err(to_datafusion)?)
         } else {
             None
         };
-        // Residual predicates must run before a row can count toward LIMIT.
-        let limit = limit.filter(|_| filters.is_empty());
-        let pushdown = Pushdown::new(predicate.as_ref(), table, &effective, dynamic_plan.cloned());
-        let tail_filter = Arc::new(ScanFilter::new(
-            predicate.as_ref(),
-            &effective,
-            self.schema.fields().len(),
-            dynamic_plan.map(Arc::as_ref),
-        ));
+        let limit = description.limit;
+        let tail_filter = description.filter();
         let blooms = BloomReader {
             cache: context.base.cache.clone(),
             reads: context.base.reads.clone(),
             partitions: context.partitions,
         };
-        let selected = Candidates::select(
-            &context.snapshot,
-            predicate,
-            &effective,
-            &blooms,
-            dynamic_plan.map(Arc::as_ref),
-        )
-        .await
-        .map_err(to_datafusion)?;
+        #[cfg(test)]
+        self.work.selected();
+        let selected = description
+            .select(&context.snapshot, &blooms)
+            .await
+            .map_err(to_datafusion)?;
         debug_assert_eq!(
             selected.files.len() as u64 + selected.pruned,
             context
@@ -240,13 +342,9 @@ impl KivoTable {
         Ok(Arc::new(ScanExec::new(
             context.clone(),
             tasks,
-            file_projection,
-            projected,
-            pushdown,
-            tail_filter,
-            limit,
+            description,
             count,
-        )))
+        )?))
     }
 }
 

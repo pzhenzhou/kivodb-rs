@@ -397,3 +397,280 @@ async fn unnest_checks_only_the_expanded_dynamic_column() {
 
 #[path = "view_tests.rs"]
 mod view_tests;
+
+mod plan_cache {
+    //! Compare the public query path with a fresh SQL bind and the original budget input.
+    use std::num::NonZeroUsize;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use arrow_array::{ArrayRef, Int32Array, Int64Array, StringArray};
+    use arrow_schema::SchemaRef;
+    use datafusion::common::ScalarValue;
+
+    use crate::api::{QueryRequest, QueryableTracker, Reader, RecordCursor, Visibility, Writer};
+    use crate::domain::error::EngineError;
+    use crate::query::path_probe::Trace;
+    use crate::query::tests::Registering;
+    use crate::write::WriteTable;
+    use crate::write::analytics_checkpoint_tests::database::Database;
+    use crate::write::maintenance_tests::create;
+    use crate::write::publication_tests::{Memory, configured};
+    use crate::write::tests::{batch, until};
+
+    async fn collect(
+        table: &WriteTable,
+        req: QueryRequest,
+    ) -> Result<Vec<(SchemaRef, Vec<ScalarValue>)>, EngineError> {
+        let mut cursor = table.query(req).await?;
+        let mut rows = Vec::new();
+        while let Some(batch) = cursor.next().await? {
+            for row in 0..batch.num_rows() {
+                rows.push((
+                    batch.schema(),
+                    batch
+                        .columns()
+                        .iter()
+                        .map(|a| ScalarValue::try_from_array(a, row).unwrap())
+                        .collect(),
+                ));
+            }
+        }
+        Ok(rows)
+    }
+
+    fn request(sql: &str, param: ArrayRef, parts: usize) -> QueryRequest {
+        let mut req = QueryRequest::new(sql);
+        req.params = vec![param];
+        req.threads = NonZeroUsize::new(parts);
+        req.visibility = Visibility::Indexed;
+        req
+    }
+
+    fn number(n: Option<i64>) -> ArrayRef {
+        Arc::new(Int64Array::from(vec![n]))
+    }
+
+    async fn compare(table: &WriteTable, req: QueryRequest) -> ([usize; 4], usize) {
+        let work = &table.inner.service.queries.hooks.work;
+        work.trace_tree.store(true, Ordering::Relaxed);
+        work.legacy.store(true, Ordering::Relaxed);
+        let reference = collect(table, req.clone()).await;
+        let tree = work.tree.lock().unwrap().clone();
+        let grant = work.grant.load(Ordering::Relaxed);
+        work.legacy.store(false, Ordering::Relaxed);
+        let before = work.counts();
+        let candidate = collect(table, req.clone()).await;
+        let result = |value: Result<_, EngineError>| {
+            value.map_err(|e| (std::mem::discriminant(&e), e.to_string()))
+        };
+        assert_eq!(result(candidate), result(reference), "{}", req.sql);
+        assert_eq!(*work.tree.lock().unwrap(), tree, "{}", req.sql);
+        assert_eq!(work.grant.load(Ordering::Relaxed), grant, "{}", req.sql);
+        let after = work.counts();
+        (std::array::from_fn(|i| after[i] - before[i]), grant)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m9_query_planning_work_grants_and_fallbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = configured(&dir);
+        cfg.threads.total = 10;
+        let db = Database::initialize(Arc::new(Memory::default()), cfg, "plan-test".into())
+            .await
+            .unwrap();
+        let table = create(&db, "events").await;
+        let token = table.put(batch(vec![1, 2, 3])).await.unwrap();
+        table.await_queryable(token.revision()).await.unwrap();
+        let sql = "SELECT id,count(*) FROM events WHERE id >= $1 GROUP BY id ORDER BY id";
+        let work = &table.inner.service.queries.hooks.work;
+        let trace = Trace::new(table.identity());
+        let mut first = true;
+        for parts in [1, 2, 4] {
+            for reference in [false, true] {
+                trace.reference(reference);
+                let mut req = request(sql, number(Some(2)), parts);
+                if reference {
+                    req.memory_bytes =
+                        Some(table.inner.service.config.query.max_query_memory_bytes - 1);
+                }
+                let (counts, _) = compare(&table, req).await;
+                assert_eq!(counts, [usize::from(first), 1, 1, 1], "{parts} partitions");
+                let routes = trace.view_routes();
+                assert_eq!(routes.len(), 2);
+                assert_eq!(routes[0], routes[1]);
+                first = false;
+            }
+        }
+        trace.reference(false);
+        let before = work.counts();
+        work.legacy.store(true, Ordering::Relaxed);
+        collect(&table, request(sql, number(Some(2)), 2))
+            .await
+            .unwrap();
+        work.legacy.store(false, Ordering::Relaxed);
+        let after = work.counts();
+        assert_eq!(
+            std::array::from_fn::<_, 4, _>(|i| after[i] - before[i]),
+            [1, 2, 2, 1],
+            "legacy control must fail the warm structural budget"
+        );
+        for (sql, builds, selects) in [
+            ("SELECT id FROM events WHERE id=$1", 1, 0),
+            (
+                "SELECT id,count(*) FROM events WHERE id IN ($1,2) GROUP BY id ORDER BY id",
+                2,
+                0,
+            ),
+            (
+                "SELECT count(*) FROM events a JOIN events b ON a.id=b.id WHERE a.id>=$1",
+                2,
+                2,
+            ),
+            (
+                "SELECT count(*) FROM (SELECT id FROM events WHERE id >= $1) a",
+                2,
+                1,
+            ),
+        ] {
+            let (counts, _) = compare(&table, request(sql, number(Some(1)), 2)).await;
+            assert_eq!(&counts[1..], &[1, builds, selects], "{sql}");
+        }
+        for (sql, builds) in [
+            ("SELECT count(*) FROM events", 2),
+            ("EXPLAIN SELECT count(*) FROM events", 1),
+        ] {
+            let (counts, _) = compare(&table, QueryRequest::new(sql)).await;
+            assert_eq!(counts[..3], [1, 1, builds], "{sql}");
+        }
+        let fold =
+            "SELECT id,count(*) FROM events WHERE CAST($1 AS BIGINT)=0 GROUP BY id ORDER BY id";
+        for (v, expected) in [(Some(0), 7), (Some(1), 1), (None, 1)] {
+            let (_, grant) = compare(&table, request(fold, number(v), 2)).await;
+            assert_eq!(grant, expected);
+        }
+        for param in [
+            Arc::new(Int32Array::from(vec![2])) as ArrayRef,
+            number(None),
+            Arc::new(StringArray::from(vec!["bad"])),
+        ] {
+            let (counts, _) = compare(&table, request(sql, param, 2)).await;
+            assert_eq!(counts[0], 0);
+        }
+        for (sql, grant) in [
+            (
+                "SELECT id FROM events WHERE id>=$1 ORDER BY id DESC LIMIT 2",
+                1,
+            ),
+            (
+                "SELECT id,count(*) AS c FROM events WHERE id>=$1 GROUP BY id ORDER BY c DESC,id LIMIT 2",
+                5,
+            ),
+        ] {
+            let (_, actual) = compare(&table, request(sql, number(Some(1)), 2)).await;
+            assert_eq!(actual, grant);
+        }
+        let path_sql = "SELECT try_variant_get(value,$1,$2) AS v FROM events ORDER BY id";
+        for (path, kind) in [
+            ("$", "VARCHAR"),
+            ("$.missing", "BIGINT"),
+            ("invalid", "VARCHAR"),
+        ] {
+            let mut req = request(path_sql, Arc::new(StringArray::from(vec![path])), 2);
+            req.params.push(Arc::new(StringArray::from(vec![kind])));
+            assert!(matches!(
+                table.query(req.clone()).await,
+                Err(EngineError::InvalidInput { .. })
+            ));
+            let (counts, _) = compare(&table, req).await;
+            // Variant return-field inference needs literal paths and types
+            // before DataFusion can produce a permission-checked template.
+            assert_eq!(counts, [1, 0, 0, 0]);
+        }
+        let dynamic = "SELECT try_variant_get(value,'$.missing','VARCHAR') FROM events WHERE id>=$1 ORDER BY id";
+        for (first, value) in [(true, 1), (false, 2)] {
+            let (counts, _) = compare(&table, request(dynamic, number(Some(value)), 2)).await;
+            assert_eq!(counts[0], usize::from(first));
+        }
+        let duplicates = request(
+            "SELECT id AS a, id AS a FROM events WHERE id=$1",
+            number(Some(1)),
+            2,
+        );
+        assert!(matches!(
+            table.query(duplicates.clone()).await,
+            Err(EngineError::InvalidInput { .. })
+        ));
+        compare(&table, duplicates).await;
+        let mut rejected = request(sql, number(Some(1)), 2);
+        rejected.memory_bytes = Some(table.inner.service.config.query.operator_min_bytes);
+        let before = work.counts();
+        assert!(matches!(
+            table.query(rejected).await,
+            Err(EngineError::ResourceExhausted { .. })
+        ));
+        assert_eq!(
+            before[3],
+            work.counts()[3],
+            "memory rejection reached range selection"
+        );
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m9_resident_plan_allows_full_pool_admission_and_overlapping_visibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::write::query_tests::database(&dir).await;
+        let table = create(&db, "events").await;
+        table.inner.publication.lock().unwrap().index.pause = Some("visibility".into());
+        table.put(batch(vec![1, 2, 3])).await.unwrap();
+        let sql = "SELECT count(*) FROM events WHERE id >= $1";
+        let req = request(sql, number(Some(1)), 1);
+        let service = &table.inner.service.queries;
+        collect(&table, req.clone()).await.unwrap();
+        let before = service.hooks.work.counts();
+        let mut live = req.clone();
+        live.visibility = Visibility::RealTime;
+        let (indexed, realtime) = tokio::join!(table.query(req), table.query(live));
+        let (mut indexed, mut realtime) = (indexed.unwrap(), realtime.unwrap());
+        for (cursor, count) in [(&mut indexed, 0), (&mut realtime, 3)] {
+            let batch = cursor.next().await.unwrap().unwrap();
+            assert_eq!(
+                ScalarValue::try_from_array(batch.column(0), 0).unwrap(),
+                ScalarValue::Int64(Some(count))
+            );
+            assert!(cursor.next().await.unwrap().is_none());
+        }
+        drop((indexed, realtime));
+        assert_eq!(service.hooks.work.counts()[0], before[0]);
+        until(|| service.memory().reserved() == 0 && service.list().unwrap().is_empty()).await;
+        let size = table.inner.service.config.query.memory_bytes;
+        let pool = service.memory().view("full pool".into(), size);
+        let owner = service
+            .registry()
+            .register(
+                service.registry().next_id(),
+                Registering {
+                    table: table.identity().clone(),
+                    visibility: Visibility::Indexed,
+                    memory: pool.clone(),
+                    metrics: Arc::default(),
+                },
+            )
+            .unwrap();
+        let minimum = table.inner.service.config.query.operator_min_bytes;
+        let (_, grant) = service
+            .memory()
+            .reserve_snapshot(&pool, &owner, 1, || Ok(((), size - minimum)))
+            .await
+            .unwrap();
+        assert_eq!(pool.reserved(), size as usize);
+        drop(grant);
+        assert_eq!(pool.reserved(), 0);
+        assert_eq!(service.memory().reserved(), 0);
+        drop(owner);
+        table.inner.publication.lock().unwrap().index.pause = None;
+        table.inner.service.index_lane.request(&table.inner);
+        db.close().await.unwrap();
+    }
+}

@@ -1,6 +1,7 @@
-//! Attach the existing resident reservation to Arrow backing storage without
-//! copying its contents. Descendant arrays can escape their original owner.
+//! Allocation ownership and query-scoped provenance follow Arrow buffers.
+mod provenance;
 use std::collections::HashMap;
+use std::panic::RefUnwindSafe;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,6 +10,7 @@ use arrow_array::{RecordBatch, make_array};
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
 use arrow_data::ArrayData;
 use arrow_schema::ArrowError;
+pub(crate) use provenance::{LeaseKey, Provenance};
 use tokio::sync::OwnedSemaphorePermit;
 
 /// A single debt charge follows every shared buffer owner. Retirement is idempotent.
@@ -56,33 +58,59 @@ impl Drop for Retention {
     }
 }
 
-struct Owner<T> {
+struct Owner<T, A> {
+    // Unregister before releasing the original buffer and allowing address reuse.
+    _attachment: Option<Arc<A>>,
     _buffer: Buffer,
     _reservation: Arc<T>,
 }
-fn buffer<T: Send + Sync + std::panic::RefUnwindSafe + 'static>(
+fn buffer<T: Send + Sync + RefUnwindSafe + 'static>(
     value: &Buffer,
     reservation: &Arc<T>,
+) -> Result<Buffer, ArrowError> {
+    tracked_buffer::<T, ()>(value, reservation, None)
+}
+pub(super) fn tracked_buffer<
+    T: Send + Sync + RefUnwindSafe + 'static,
+    A: Send + Sync + RefUnwindSafe + 'static,
+>(
+    value: &Buffer,
+    reservation: &Arc<T>,
+    attachment: Option<Arc<A>>,
 ) -> Result<Buffer, ArrowError> {
     let pointer = NonNull::new(value.as_ptr().cast_mut())
         .ok_or_else(|| ArrowError::InvalidArgumentError("null Arrow buffer pointer".into()))?;
     let owner = Arc::new(Owner {
+        _attachment: attachment,
         _buffer: value.clone(),
         _reservation: reservation.clone(),
     });
-    // SAFETY: The immutable original Buffer owns this exact pointer and byte
-    // length, including its slice offset. Owner retains it until the custom
-    // allocation's last reference drops. This wrapper never mutates/frees the
-    // pointer itself. Arrow propagates this owner through slices and children.
+    // SAFETY: Owner retains the original immutable span and unregisters its
+    // provenance before releasing that span. Slices retain this same Owner.
+    // The wrapper never mutates or frees the pointer itself.
     Ok(unsafe { Buffer::from_custom_allocation(pointer, value.len(), owner) })
 }
 /// Attach separate owners to the backings of one validated Arrow array. The
 /// callback can only supply a lease. It cannot replace or shorten a buffer.
-pub(crate) fn pin_data<T: Send + Sync + std::panic::RefUnwindSafe + 'static>(
+pub(crate) fn pin_data<T: Send + Sync + RefUnwindSafe + 'static>(
     value: ArrayData,
     pin: &mut impl FnMut(&Buffer) -> Result<Arc<T>, ArrowError>,
 ) -> Result<ArrayData, ArrowError> {
     remap(value, &mut |value| buffer(value, &pin(value)?))
+}
+
+pub(crate) fn pin_array_buffers<T: Send + Sync + RefUnwindSafe + 'static>(
+    value: ArrayData,
+    owner: &Arc<T>,
+    owns: impl Fn(&Buffer) -> bool,
+) -> Result<ArrayData, ArrowError> {
+    remap(value, &mut |value| {
+        if owns(value) {
+            buffer(value, owner)
+        } else {
+            Ok(value.clone())
+        }
+    })
 }
 
 /// Copy an array into allocations with known capacities. Admission accounts
@@ -105,10 +133,10 @@ pub(crate) fn copy_data(
 }
 
 // Both callers preserve bytes, alignment and logical length of each buffer.
-fn remap(
+pub(super) fn remap<E>(
     value: ArrayData,
-    wrap: &mut impl FnMut(&Buffer) -> Result<Buffer, ArrowError>,
-) -> Result<ArrayData, ArrowError> {
+    wrap: &mut impl FnMut(&Buffer) -> Result<Buffer, E>,
+) -> Result<ArrayData, E> {
     let buffers = value
         .buffers()
         .iter()
@@ -122,7 +150,7 @@ fn remap(
     let nulls = value
         .nulls()
         .map(|n| {
-            Ok::<_, ArrowError>(NullBuffer::new(BooleanBuffer::new(
+            Ok::<_, E>(NullBuffer::new(BooleanBuffer::new(
                 wrap(n.inner().inner())?,
                 n.offset(),
                 n.len(),
@@ -138,7 +166,7 @@ fn remap(
     // The existing Arrow array supplies the validated offsets, lengths and types.
     Ok(unsafe { builder.build_unchecked() })
 }
-pub(crate) fn retain_reservation<T: Send + Sync + std::panic::RefUnwindSafe + 'static>(
+pub(crate) fn retain_reservation<T: Send + Sync + RefUnwindSafe + 'static>(
     batch: RecordBatch,
     reservation: Arc<T>,
 ) -> Result<RecordBatch, ArrowError> {

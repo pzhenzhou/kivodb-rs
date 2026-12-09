@@ -266,6 +266,57 @@ mod startup_tests {
     }
 
     #[test]
+    fn plan_cache_budget_is_part_of_the_resolved_cache_partition() {
+        let mut cfg = KivoConfig::default();
+        assert_eq!(cfg.query.cache.plan_memory_bytes, None);
+        assert_eq!(cfg.cache_limits().plan_bytes, 4 << 20);
+        cfg.resources.memory_limit = Some(12 << 30);
+        let profile = cfg.resolve_resources().unwrap();
+        assert_eq!(profile.m_cache, 6800 << 20);
+        for (memory, derived) in [
+            (profile.m_cache, 16 << 20),
+            (32 << 20, 512 << 10),
+            (8192, 0),
+            (512, 0),
+        ] {
+            cfg.query.cache.memory_bytes = memory;
+            for explicit in [None, Some(0), Some(memory / 2)] {
+                cfg.query.cache.plan_memory_bytes = explicit;
+                let limits = cfg.cache_limits();
+                assert_eq!(limits.plan_bytes, explicit.unwrap_or(derived) as usize);
+                let (_, index, staging) = cfg.query.cache.disk_limits();
+                let hints = (limits.capacity / 1024).min(8192) * size_of::<u64>();
+                assert!(
+                    limits.plan_bytes + limits.capacity + index + staging + hints
+                        <= memory as usize
+                );
+                if limits.disk_bytes == 0 && limits.capacity < 1024 {
+                    assert_eq!(limits.capacity + limits.plan_bytes, memory as usize);
+                }
+            }
+        }
+        cfg.query.cache.memory_bytes = 32 << 20;
+        cfg.query.cache.plan_memory_bytes = Some((16 << 20) + 1);
+        assert!(
+            cfg.query
+                .cache
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("query.cache.plan_memory_bytes")
+        );
+    }
+
+    #[test]
+    fn explicit_plan_budget_uses_the_final_managed_partition() {
+        let mut cfg = KivoConfig::default();
+        cfg.resources.memory_limit = Some(12 << 30);
+        cfg.query.cache.plan_memory_bytes = Some(256 << 20);
+        cfg.resolve_resources().unwrap();
+        assert_eq!(cfg.cache_limits().plan_bytes, 256 << 20);
+    }
+
+    #[test]
     fn cache_floor_is_not_rounded_up_in_any_profile() {
         for bytes in [0, 1, (32 << 20) - 1, 32 << 20] {
             for disk in [0, 1 << 30] {

@@ -8,15 +8,14 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::logical_expr::Operator;
-use datafusion::physical_expr::expressions::{
-    BinaryExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, LikeExpr, Literal, NotExpr,
-};
-use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr, utils};
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, InListExpr, Literal};
+use datafusion::physical_expr::{PhysicalExpr, utils};
 
+use super::predicate::Backend;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::query::dynamic::extract::{DynamicPlan, VirtualDynamicColumn};
-use crate::query::source::conform;
+use crate::query::source::{conform, predicate};
 use crate::storage::runs::{BoundValue, ColumnBounds, TailBounds};
 
 /// Range comparison against cached `RawRecord` scalar column bounds.
@@ -51,7 +50,7 @@ pub(in crate::query) struct VirtualStageOutcome {
 }
 
 /// One compiled filter stage bound to a compact schema of only its required columns.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct FilterStage {
     schema: SchemaRef,
     view: Option<(SchemaRef, Arc<dyn PhysicalExpr>)>,
@@ -88,9 +87,10 @@ impl FilterStage {
 
 /// Conservative Tail pruning and two-phase filter plan.
 ///
-/// DataFusion retains the full residual filter above `ScanExec` (`Inexact`), so
-/// ignoring any unsupported or fallible expression preserves exact SQL semantics.
-#[derive(Clone, Default)]
+/// Logical pushdown stays Inexact. Physical pushdown removes only complete,
+/// total conjuncts accepted by the shared exact classifier; all other SQL
+/// expressions remain in DataFusion's residual filter.
+#[derive(Clone, Debug, Default)]
 pub(in crate::query) struct ScanFilter {
     bounds: Vec<BoundCheck>,
     pub(in crate::query) prefer_pushed: bool,
@@ -108,7 +108,7 @@ impl ScanFilter {
         let Some(predicate) = predicate else {
             return Self::default();
         };
-        if has_strict_variant_get(predicate) {
+        if predicate::strict_variant(predicate) {
             return Self {
                 prefer_pushed: true,
                 ..Self::default()
@@ -123,12 +123,13 @@ impl ScanFilter {
             if conjunct.data_type(effective).ok() != Some(DataType::Boolean) {
                 continue;
             }
-            if !is_safe_tail_expr(conjunct, effective) {
+            if !predicate::eligible(conjunct, effective, effective, Backend::Tail) {
                 prefer_pushed = true;
                 continue;
             }
             let refs = referenced_columns(conjunct);
             if refs.is_empty() {
+                real_conjuncts.push(conjunct.clone());
                 continue;
             }
             let touches_virtual = refs.iter().any(|&index| index >= real_column_count);
@@ -150,6 +151,14 @@ impl ScanFilter {
             }
         }
 
+        // A constant inside a referenced predicate must not disappear. A wholly
+        // constant filter stays with DataFusion, where row counts are known.
+        if real_conjuncts
+            .iter()
+            .all(|expr| referenced_columns(expr).is_empty())
+        {
+            real_conjuncts.clear();
+        }
         let real_stage = build_stage(&real_conjuncts, effective, real_column_count, None);
         let virtual_stage = build_stage(
             &virtual_conjuncts,
@@ -331,69 +340,6 @@ impl ScanFilter {
             })
         }
     }
-}
-
-fn has_strict_variant_get(predicate: &Arc<dyn PhysicalExpr>) -> bool {
-    let mut strict = false;
-    let _ = predicate.apply(|node| {
-        if let Some(fun) = node.downcast_ref::<ScalarFunctionExpr>()
-            && fun.name() == "variant_get"
-            && fun.args().len() == 3
-        {
-            strict = true;
-            return Ok(TreeNodeRecursion::Stop);
-        }
-        Ok(TreeNodeRecursion::Continue)
-    });
-    strict
-}
-
-fn is_safe_tail_expr(expr: &Arc<dyn PhysicalExpr>, schema: &SchemaRef) -> bool {
-    if let Some(column) = expr.downcast_ref::<Column>() {
-        return schema
-            .fields()
-            .get(column.index())
-            .is_some_and(|field| field.name() == column.name());
-    }
-    if expr.downcast_ref::<Literal>().is_some() {
-        return true;
-    }
-    if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
-        let supported = matches!(
-            binary.op(),
-            Operator::And
-                | Operator::Or
-                | Operator::Eq
-                | Operator::NotEq
-                | Operator::Lt
-                | Operator::LtEq
-                | Operator::Gt
-                | Operator::GtEq
-        );
-        return supported
-            && is_safe_tail_expr(binary.left(), schema)
-            && is_safe_tail_expr(binary.right(), schema);
-    }
-    if let Some(in_list) = expr.downcast_ref::<InListExpr>() {
-        return is_safe_tail_expr(in_list.expr(), schema)
-            && in_list
-                .list()
-                .iter()
-                .all(|item| is_safe_tail_expr(item, schema));
-    }
-    if let Some(like) = expr.downcast_ref::<LikeExpr>() {
-        return is_safe_tail_expr(like.expr(), schema) && is_safe_tail_expr(like.pattern(), schema);
-    }
-    if let Some(not) = expr.downcast_ref::<NotExpr>() {
-        return is_safe_tail_expr(not.arg(), schema);
-    }
-    if let Some(is_null) = expr.downcast_ref::<IsNullExpr>() {
-        return is_safe_tail_expr(is_null.arg(), schema);
-    }
-    if let Some(is_not_null) = expr.downcast_ref::<IsNotNullExpr>() {
-        return is_safe_tail_expr(is_not_null.arg(), schema);
-    }
-    false
 }
 
 fn referenced_columns(expr: &Arc<dyn PhysicalExpr>) -> BTreeSet<usize> {
@@ -664,6 +610,7 @@ fn predicate_mask(
 #[cfg(test)]
 mod tests {
     use arrow_array::{StringArray, StringViewArray};
+    use datafusion::physical_expr::expressions::LikeExpr;
 
     use super::*;
 

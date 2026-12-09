@@ -529,6 +529,15 @@ pub(crate) async fn concurrent_visibility(
     source.deletion_release.add_permits(1);
     let batches = task.await.unwrap().unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    service.registry.drained().await;
+    assert!(registration.upgrade().is_none());
+    // Escaping output owns its detached buffers after the query registration ends.
+    let payload = batches
+        .iter()
+        .map(RecordBatch::get_array_memory_size)
+        .sum::<usize>();
+    assert!(memory.reserved() <= 2 * payload + 4096);
+    drop(batches);
     released(service, registration, &memory).await;
     assert!(
         ordered,

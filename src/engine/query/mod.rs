@@ -11,6 +11,7 @@ mod exec;
 mod memory;
 mod objects;
 mod ordering;
+use self::exec::session::plan_cache;
 mod registry;
 mod request;
 mod sample;
@@ -93,6 +94,7 @@ pub(crate) struct QueryService {
     registry: Arc<Registry>,
     pending: Arc<Semaphore>,
     planning: Semaphore,
+    plans: plan_cache::PlanCache,
     memory: QueryMemory,
     read: Handle,
     source: Arc<dyn RangeSource>,
@@ -128,6 +130,7 @@ impl QueryService {
             pending: Arc::new(Semaphore::new(config.query.queue_limit)),
             planning: Semaphore::new(config.query.queue_limit.min(read_workers)),
             spill: OnceLock::new(),
+            plans: plan_cache::PlanCache::new(config.cache_limits().plan_bytes),
             memory: QueryMemory::new(&config.query)?,
             read: executors.read.clone(),
             source: objects.source,
@@ -244,7 +247,7 @@ impl QueryService {
     async fn plan_request(
         &self,
         owner: &Arc<Registration>,
-        table: &TableDef,
+        table: &Arc<TableDef>,
         request: QueryRequest,
         limits: QueryLimits,
         drop_started: &mut watch::Receiver<String>,
@@ -280,12 +283,15 @@ impl QueryService {
         self.hooks
             .sessions
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let provider = Arc::new(table::KivoTable::unbound(relation::table_schema(table)));
-        let memory = Arc::new(memory::OperatorPool::new(
+        let provider = table::KivoTable::unbound(relation::table_schema(table));
+        #[cfg(test)]
+        let provider = provider.with_work(self.hooks.work.clone());
+        let provider = Arc::new(provider);
+        let memory = Arc::new(memory::GrantedQueryPool::new(
             owner.clone(),
             self.config.query.operator_min_bytes as usize,
         ));
-        let frame = session::bind(
+        let mut frame = session::bind(
             provider.clone(),
             table,
             &request.sql,
@@ -296,10 +302,19 @@ impl QueryService {
                 self.config.query.operator_min_bytes as usize,
             ),
             self.spill_for_query(owner.clone())?,
+            Some(session::CacheAccess {
+                cache: &self.plans,
+                live: &check,
+            }),
         )
         .await?;
         check()?;
-        let instances = session::operator_instances(&frame).await?;
+        let instances = session::operator_instances(&mut frame, table).await?;
+        #[cfg(test)]
+        self.hooks
+            .work
+            .grant
+            .store(instances as usize, std::sync::atomic::Ordering::Relaxed);
         check()?;
         Ok(BoundQuery {
             pending,
@@ -319,6 +334,7 @@ impl QueryService {
     ) {
         self.increments.remove_table(table);
         self.registry.stop_table(table, reason);
+        self.plans.stop_table(table);
     }
 
     #[cfg(test)]
@@ -546,13 +562,13 @@ struct BoundQuery {
     visibility: Visibility,
     limits: QueryLimits,
     provider: Arc<table::KivoTable>,
-    memory: Arc<memory::OperatorPool>,
+    memory: Arc<memory::GrantedQueryPool>,
     frame: session::BoundFrame,
     instances: u64,
 }
 
 struct Prepared {
-    operators: Arc<memory::OperatorPool>,
+    operators: Arc<memory::GrantedQueryPool>,
     stream: BatchStream,
     snapshot: Arc<QuerySnapshot>,
 }
@@ -682,6 +698,7 @@ pub(crate) mod tests {
     /// Test-only control points in the query task. No wall-clock waits.
     #[derive(Default)]
     pub(crate) struct Hooks {
+        pub(crate) work: Arc<super::plan_cache::PlanningWork>,
         pub spill_files: AtomicUsize,
         pub planners: Mutex<std::collections::VecDeque<Hold>>,
         pub sessions: AtomicUsize,

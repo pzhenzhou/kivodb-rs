@@ -318,7 +318,7 @@ pub(super) enum ProjectionSlot {
 }
 
 /// The columns that a base or Tail task reads.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct FileProjection {
     slots: Option<Vec<ProjectionSlot>>,
     paths: Option<Arc<super::dynamic::projection::Paths>>,
@@ -386,6 +386,20 @@ impl FileProjection {
         match &self.slots {
             Some(slots) => slots.clone(),
             None => (0..base_columns).map(ProjectionSlot::Real).collect(),
+        }
+    }
+
+    /// Add predicate inputs without changing the positions of requested output slots.
+    pub(super) fn with_inputs(&self, inputs: &[ProjectionSlot], base_columns: usize) -> Self {
+        let mut slots = self.slots_or_all(base_columns);
+        for input in inputs {
+            if !slots.contains(input) {
+                slots.push(input.clone());
+            }
+        }
+        Self {
+            slots: Some(slots),
+            paths: self.paths.clone(),
         }
     }
 

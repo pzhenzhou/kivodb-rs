@@ -11,8 +11,8 @@ use datafusion::physical_plan::collect;
 use datafusion::prelude::SessionContext;
 use futures_util::TryStreamExt;
 
-use super::{Fixture, Pushdown};
-use crate::query::access::FileProjection;
+use super::Fixture;
+use crate::query::exec::scan::description::ScanDescription;
 use crate::query::exec::{KivoTable, ScanContext, ScanExec, ScanTask, session};
 use crate::query::source::FileScan;
 
@@ -128,16 +128,7 @@ async fn t7_pushdown_reads_fewer_payload_segments() {
             Operator::Lt,
             Arc::new(Literal::new(ScalarValue::UInt64(Some(128)))),
         ));
-        let pushdown = if enabled {
-            Pushdown::new(
-                Some(&predicate),
-                context.snapshot.view().schema(),
-                &context.schema,
-                None,
-            )
-        } else {
-            Pushdown::default()
-        };
+        let predicate = enabled.then_some(predicate);
         let files = context
             .snapshot
             .view()
@@ -159,16 +150,16 @@ async fn t7_pushdown_reads_fewer_payload_segments() {
                 }
             })
             .collect();
-        let plan = Arc::new(ScanExec::new(
-            context.clone(),
-            tasks,
-            FileProjection::from_indices(Some(&(0..context.schema.fields().len()).collect()), None),
+        let description = ScanDescription::new(
             context.schema.clone(),
-            pushdown,
-            Arc::new(crate::query::source::filter::ScanFilter::default()),
+            (0..context.schema.fields().len()).collect(),
+            predicate,
+            context.schema.fields().len(),
             None,
             None,
-        ));
+            None,
+        );
+        let plan = Arc::new(ScanExec::new(context.clone(), tasks, description, None).unwrap());
         let batches = collect(plan, SessionContext::new().task_ctx())
             .await
             .unwrap();

@@ -122,6 +122,10 @@ miss. Each line points to the full rule.
     state is one enum, not several fields. State is not mirrored by a second
     component, and a constant is defined once, also for tests.
     (module-design §2)
+22. No hand-rolled general-purpose data structures (such as LRU caches) or
+    custom logic that duplicates an adopted framework's native traits,
+    optimizer rules, or kernels without recorded proof of necessity.
+    (`.agents/engineering-contracts.md`)
 
 ## When you write or modify code
 

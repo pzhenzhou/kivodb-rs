@@ -217,6 +217,10 @@ pub(super) fn view_transparent(function: &ScalarUDF) -> bool {
         .is_some_and(|f| f.function == Function::ToJson)
 }
 
+pub(super) fn is_variant_function(function: &ScalarUDF) -> bool {
+    function.inner().downcast_ref::<VariantFunction>().is_some()
+}
+
 /// The three Variant functions.
 pub(super) fn functions() -> [ScalarUDF; 3] {
     [Function::Get, Function::TryGet, Function::ToJson].map(|function| {
