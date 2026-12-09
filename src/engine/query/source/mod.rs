@@ -14,6 +14,7 @@ use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_schema::{Field, Schema, SchemaRef};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_plan::filter::batch_filter;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures_util::{StreamExt, stream};
 use tokio::sync::{OnceCell, oneshot};
@@ -39,6 +40,9 @@ pub(crate) use covered::{reset_test_calls as reset_covered_calls, test_calls as 
 mod covered;
 mod decoded;
 pub(in crate::query) mod filter;
+pub(in crate::query) mod predicate;
+#[cfg(test)]
+mod predicate_tests;
 mod pushdown;
 pub(super) use pushdown::Pushdown;
 
@@ -309,6 +313,60 @@ impl BaseScan {
         options: ScanOptions<'_>,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream, EngineError> {
+        let original = options
+            .projection
+            .slots_or_all(options.stored.fields().len());
+        let inputs = options
+            .pushdown
+            .inputs()
+            .into_iter()
+            .map(ProjectionSlot::Real)
+            .collect::<Vec<_>>();
+        let projection = options
+            .projection
+            .with_inputs(&inputs, options.stored.fields().len());
+        let slots = projection.slots_or_all(options.stored.fields().len());
+        let mut fields = options.output.fields().to_vec();
+        for slot in &slots[original.len()..] {
+            let ProjectionSlot::Real(index) = slot else {
+                unreachable!("exact inputs are real columns")
+            };
+            fields.push(options.pushdown.field(*index).clone());
+        }
+        let schema = Arc::new(Schema::new_with_metadata(
+            fields,
+            options.output.metadata().clone(),
+        ));
+        let output = options.output.clone();
+        let stream = self
+            .project_inner(
+                file,
+                prepared,
+                ScanOptions {
+                    projection: &projection,
+                    output: &schema,
+                    ..options
+                },
+                context,
+            )
+            .await?;
+        if original.len() == slots.len() {
+            return Ok(stream);
+        }
+        let columns = (0..original.len()).collect::<Vec<_>>();
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            output,
+            stream.map(move |batch| batch?.project(&columns).map_err(Into::into)),
+        )))
+    }
+
+    async fn project_inner(
+        &self,
+        file: &FileScan,
+        prepared: PreparedRows,
+        options: ScanOptions<'_>,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream, EngineError> {
         let PreparedRows {
             opened,
             selection,
@@ -363,10 +421,12 @@ impl BaseScan {
                 .build()
                 .await
                 .map_err(from_vortex)?;
-            let adapter = options
+            let applied = options
                 .pushdown
                 .apply(Arc::new(adapter), context.session_config().options())
                 .map_err(from_datafusion)?;
+            let residual = applied.residual_for(output).map_err(from_datafusion)?;
+            let adapter = applied.source;
             let adapter =
                 match options.fetch {
                     Some(fetch) => adapter.with_fetch(Some(fetch)).ok_or_else(|| {
@@ -406,7 +466,12 @@ impl BaseScan {
                         super::dynamic::probe::record_unshred(&history);
                     }
                 }
-                conform::conform(batch.columns().to_vec(), &schema).map_err(to_datafusion)
+                let batch =
+                    conform::conform(batch.columns().to_vec(), &schema).map_err(to_datafusion)?;
+                match &residual {
+                    Some(predicate) => batch_filter(&batch, predicate),
+                    None => Ok(batch),
+                }
             });
             return Ok(Box::pin(RecordBatchStreamAdapter::new(
                 output.clone(),
@@ -461,10 +526,12 @@ impl BaseScan {
             .build()
             .await
             .map_err(from_vortex)?;
-        let adapter = options
+        let applied = options
             .pushdown
             .apply(Arc::new(adapter), context.session_config().options())
             .map_err(from_datafusion)?;
+        let residual = applied.residual_for(output).map_err(from_datafusion)?;
+        let adapter = applied.source;
         let adapter = match options.fetch {
             Some(fetch) => {
                 adapter
@@ -499,14 +566,18 @@ impl BaseScan {
                 )
                 .map_err(Into::into);
             }
-            materialize_virtual_batch(
+            let batch = materialize_virtual_batch(
                 &batch,
                 &output_builds,
                 &schema,
                 #[cfg(test)]
                 &history,
             )
-            .map_err(to_datafusion)
+            .map_err(to_datafusion)?;
+            match &residual {
+                Some(predicate) => batch_filter(&batch, predicate),
+                None => Ok(batch),
+            }
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             output.clone(),

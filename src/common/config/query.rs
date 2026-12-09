@@ -71,6 +71,8 @@ impl SpillConfig {
 pub struct CacheConfig {
     /// Byte-weighted memory capacity, separate from query reservations.
     pub memory_bytes: u64,
+    /// Fixed share of memory_bytes for SQL plan templates. Zero disables them.
+    pub plan_memory_bytes: Option<u64>,
     /// Maximum local disk cache capacity in bytes.
     pub disk_bytes: u64,
     /// Relative directory under the database's local WAL directory.
@@ -83,6 +85,7 @@ impl Default for CacheConfig {
     fn default() -> Self {
         Self {
             memory_bytes: 268_435_456,
+            plan_memory_bytes: None,
             disk_bytes: 8_589_934_592,
             disk_dir: "query-cache".into(),
             disk_io_threads: None,
@@ -110,7 +113,28 @@ impl CacheConfig {
         self.disk_io_threads.unwrap_or(read_threads)
     }
 
+    pub(super) fn plan_bytes(&self) -> usize {
+        match self.plan_memory_bytes {
+            Some(bytes) => bytes as usize,
+            None if self.memory_bytes < super::FLOOR_CACHE_BYTES => 0,
+            None => (self.memory_bytes as usize / 64).clamp(512 << 10, 16 << 20),
+        }
+    }
+
     pub(super) fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_read_cache()?;
+        if let Some(bytes) = self.plan_memory_bytes
+            && (usize::try_from(bytes).is_err() || bytes > self.memory_bytes / 2)
+        {
+            return Err(ConfigError::Message(
+                "query.cache.plan_memory_bytes must fit usize and cannot exceed half of query.cache.memory_bytes".into(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn validate_read_cache(&self) -> Result<(), ConfigError> {
         if self.memory_bytes < super::resources::FLOOR_CACHE_BYTES {
             return Err(ConfigError::Message(format!(
                 "query.cache.memory_bytes ({}) must be at least {} bytes",

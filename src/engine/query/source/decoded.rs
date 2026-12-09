@@ -2,7 +2,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array};
+use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use arrow_schema::{DataType, Field, SchemaRef};
 use datafusion::execution::SendableRecordBatchStream;
@@ -23,9 +23,10 @@ use crate::query::cache::observation::ColumnPhase;
 use crate::query::cache::{ReadCache, strings};
 use crate::query::dynamic::extract::{self, ColumnExtraction};
 use crate::query::error::{from_datafusion, from_vortex};
+use crate::query::memory;
 use crate::query::snapshot::{BLOCK_ROWS, BlockVisibility};
 use crate::query::source::filter::ScanFilter;
-use crate::storage;
+use crate::storage::{self, Provenance};
 
 mod sizing;
 
@@ -34,6 +35,7 @@ const WINDOW: usize = BLOCK_ROWS;
 mod fill;
 mod load;
 mod materialize;
+mod selection;
 #[derive(Clone)]
 struct FieldRead {
     expr: Expression,
@@ -85,7 +87,9 @@ fn variant_export_uses_compact_children_within_fill_budget() {
         (0..WINDOW).map(|i| (i % 8 == 0).then_some(b"residual".as_slice())),
     ));
     let one = StringViewArray::from(vec!["x".repeat(4096)]);
-    let text = arrow_select::take::take(&one, &UInt32Array::from(vec![0; WINDOW]), None).unwrap();
+    let text =
+        arrow_select::take::take(&one, &arrow_array::UInt32Array::from(vec![0; WINDOW]), None)
+            .unwrap();
     let input: ArrayRef = Arc::new(StructArray::from(vec![
         (
             Arc::new(Field::new("value", DataType::BinaryView, true)),
@@ -274,19 +278,32 @@ impl BaseScan {
         if rows.is_empty() || options.fetch == Some(0) {
             return Ok(Some(super::empty(options.output)));
         }
-        let slots = options
+        let output_slots = options
             .projection
             .slots_or_all(options.stored.fields().len());
         if options.fetch.is_some() && (filter.has_row_filter() || filter.prefer_pushed) {
             return Ok(None);
         }
-        if slots.is_empty() {
+        if output_slots.is_empty() {
             return Ok(None);
+        }
+        let projection = options
+            .projection
+            .with_inputs(&filter.inputs(), options.stored.fields().len());
+        let slots = projection.slots_or_all(options.stored.fields().len());
+        let mut fields = options.output.fields().to_vec();
+        for slot in &slots[output_slots.len()..] {
+            fields.push(match slot {
+                ProjectionSlot::Real(index) => options.stored.field(*index).clone().into(),
+                ProjectionSlot::Virtual(spec) => {
+                    Arc::new(Field::new(&spec.name, spec.target_type.clone(), true))
+                }
+            });
         }
         let object = file.visibility.file().data().data();
         let slot_keys = slots
             .iter()
-            .zip(options.output.fields())
+            .zip(&fields)
             .map(|(slot, out)| {
                 let (src, path) = match slot {
                     ProjectionSlot::Real(i) => (*i, Vec::new()),
@@ -508,18 +525,13 @@ impl BaseScan {
                 if selected.count_set_bits() == 0 {
                     continue;
                 }
-                let scratch = charge.new_empty();
-                scratch
-                    .try_grow(
-                        selected
-                            .count_set_bits()
-                            .min(remaining)
-                            .saturating_mul(8)
-                            .saturating_add(64),
-                    )
-                    .map_err(from_datafusion)?;
-                let indices =
-                    UInt32Array::from_iter_values(selected.set_indices_u32().take(remaining));
+                let provenance = memory::provenance(self.reads.registration.memory());
+                let selected = selection::Selection::output(
+                    selected,
+                    remaining,
+                    &charge,
+                    options.output.fields(),
+                )?;
                 let mut arrays = Vec::with_capacity(reads.len());
                 for ((column, read), field) in windows
                     .columns
@@ -527,21 +539,23 @@ impl BaseScan {
                     .zip(&reads)
                     .zip(options.output.fields())
                 {
-                    let input = column
+                    let column = column
                         .as_ref()
-                        .ok_or_else(|| failure::corrupt("missing decoded output column"))?
-                        .slice(r.clone());
-                    arrays.push(materialize::selected(
-                        input,
-                        &indices,
+                        .ok_or_else(|| failure::corrupt("missing decoded output column"))?;
+                    let (part, offset, _) = column.data.locate(r.start - column.origin);
+                    arrays.push(materialize::cached(
+                        &column.data,
+                        part,
+                        offset,
+                        &selected,
                         read,
                         field.data_type(),
                         &charge,
                         &self.cache,
-                        ColumnPhase::Output,
+                        provenance.as_ref(),
                     )?);
                 }
-                let batch = canonical_batch(arrays, options.output, &charge)?;
+                let batch = canonical_batch(arrays, options.output, &charge, provenance.as_ref())?;
                 remaining -= batch.num_rows();
                 batches.push(Ok(batch));
                 if remaining == 0 {
@@ -665,6 +679,7 @@ fn canonical_batch(
     arrays: Vec<ArrayRef>,
     schema: &SchemaRef,
     charge: &MemoryReservation,
+    provenance: Option<&Arc<Provenance>>,
 ) -> Result<RecordBatch, EngineError> {
     if arrays.len() != schema.fields().len() {
         return Err(failure::corrupt("relation column count"));
@@ -674,7 +689,7 @@ fn canonical_batch(
         .zip(schema.fields())
         .map(|(array, field)| {
             if field.data_type() == &DataType::Utf8 && array.data_type() == &DataType::Utf8View {
-                strings::canonical(array, charge)
+                strings::canonical(array, charge, provenance)
             } else {
                 Ok(array)
             }
@@ -695,7 +710,8 @@ fn sparse_string_outputs_release_the_source_view_and_validity() {
     let registration = crate::query::tests::registration();
     let charge = MemoryConsumer::new("sparse result").register(registration.memory());
     for i in [17, 128] {
-        let batch = canonical_batch(vec![Arc::new(source.slice(i, 1))], &schema, &charge).unwrap();
+        let batch =
+            canonical_batch(vec![Arc::new(source.slice(i, 1))], &schema, &charge, None).unwrap();
         let a = batch
             .column(0)
             .as_any()
@@ -732,9 +748,10 @@ fn canonical_batch_converts_each_declared_string_independently() {
             Field::new("first", types[0].clone(), true),
             Field::new("second", types[1].clone(), true),
         ]));
-        assert!(canonical_batch(vec![view.clone(); 3], &schema, &charge).is_err());
-        assert!(canonical_batch(vec![view.clone()], &schema, &charge).is_err());
-        let batch = canonical_batch(vec![view.clone(), view.clone()], &schema, &charge).unwrap();
+        assert!(canonical_batch(vec![view.clone(); 3], &schema, &charge, None).is_err());
+        assert!(canonical_batch(vec![view.clone()], &schema, &charge, None).is_err());
+        let batch =
+            canonical_batch(vec![view.clone(), view.clone()], &schema, &charge, None).unwrap();
         for (array, field) in batch.columns().iter().zip(schema.fields()) {
             assert_eq!(array.data_type(), field.data_type());
             assert!(array.is_null(1));

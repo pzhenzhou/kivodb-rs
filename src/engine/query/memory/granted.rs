@@ -24,7 +24,7 @@ struct Usage {
 
 /// Each consumer borrows up to one operator minimum. Only its excess reaches
 /// the shared pool. The execution tasks keep the grant until their last drop.
-pub(in crate::query) struct OperatorPool {
+pub(in crate::query) struct GrantedQueryPool {
     minimum: usize,
     grant: OnceLock<MemoryReservation>,
     usage: Mutex<Usage>,
@@ -32,7 +32,7 @@ pub(in crate::query) struct OperatorPool {
     owner: Arc<Registration>,
 }
 
-impl OperatorPool {
+impl GrantedQueryPool {
     pub(in crate::query) fn new(owner: Arc<Registration>, minimum: usize) -> Self {
         Self {
             owner,
@@ -50,7 +50,7 @@ impl OperatorPool {
 
     /// Atomically split `bytes` out of the pre-reserved grant after consumers
     /// have released their temporary charges so unused operator headroom returns
-    /// to the shared pool when `OperatorPool` drops.
+    /// to the shared pool when `GrantedQueryPool` drops.
     pub(in crate::query) fn split_retained(&self, bytes: usize) -> Option<MemoryReservation> {
         let usage = self.usage.lock().expect("operator memory ledger");
         let grant = self.grant.get()?;
@@ -95,22 +95,22 @@ impl OperatorPool {
     }
 }
 
-impl fmt::Debug for OperatorPool {
+impl fmt::Debug for GrantedQueryPool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OperatorPool")
+        f.debug_struct("GrantedQueryPool")
             .field("query", &self.owner.id())
             .field("minimum", &self.minimum)
             .finish_non_exhaustive()
     }
 }
 
-impl fmt::Display for OperatorPool {
+impl fmt::Display for GrantedQueryPool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.owner.memory().fmt(f)
     }
 }
 
-impl MemoryPool for OperatorPool {
+impl MemoryPool for GrantedQueryPool {
     fn name(&self) -> &str {
         self.owner.memory().name()
     }
@@ -174,7 +174,7 @@ fn operator_credit_is_charged_once_and_returns_on_last_release() {
     let grant = MemoryConsumer::new("admission").register(&underlying);
     grant.try_grow(1024).unwrap();
     let owner = Arc::downgrade(&registration);
-    let operators = Arc::new(OperatorPool::new(registration, 512));
+    let operators = Arc::new(GrantedQueryPool::new(registration, 512));
     operators.install(grant);
     let pool: Arc<dyn MemoryPool> = operators;
     let a = MemoryConsumer::new("sort")
@@ -202,7 +202,7 @@ fn operator_credit_is_charged_once_and_returns_on_last_release() {
 #[test]
 fn spillable_growth_keeps_scan_headroom_after_the_first_batch() {
     let registration = crate::query::tests::registration();
-    let pool: Arc<dyn MemoryPool> = Arc::new(OperatorPool::new(registration, 1024));
+    let pool: Arc<dyn MemoryPool> = Arc::new(GrantedQueryPool::new(registration, 1024));
     let MemoryLimit::Finite(limit) = pool.memory_limit() else {
         panic!("bounded query");
     };

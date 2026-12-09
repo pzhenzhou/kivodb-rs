@@ -2,10 +2,10 @@
 pub(in crate::query) mod pins;
 pub(super) mod spill;
 use std::fmt;
-use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 
 use datafusion::common::DataFusionError;
 use datafusion::execution::memory_pool::{
@@ -18,6 +18,7 @@ use super::registry::Registration;
 use super::tests::Hold;
 use crate::common::config::QueryConfig;
 use crate::domain::error::EngineError;
+use crate::storage::Provenance;
 
 /// The only ledger for query-class memory. All queries of a database share it.
 pub(crate) struct QueryMemory {
@@ -46,12 +47,13 @@ impl QueryMemory {
 
     /// A counting view with this query's upper bound.
     pub(crate) fn view(&self, name: String, limit_bytes: u64) -> Arc<dyn MemoryPool> {
-        Arc::new(QueryMemoryView {
+        Arc::new_cyclic(|view: &Weak<QueryMemoryView>| QueryMemoryView {
             name,
             pool: self.pool.clone(),
             limit: usize::try_from(limit_bytes).unwrap_or(usize::MAX),
             used: Arc::default(),
             released: self.admission.released.clone(),
+            provenance: Provenance::new(view.clone()),
         })
     }
 
@@ -170,11 +172,17 @@ pub(crate) struct MemoryGrant {
 /// then forwards to the shared pool, and counts this query's bytes.
 #[derive(Debug)]
 pub(crate) struct QueryMemoryView {
+    provenance: Arc<Provenance>,
     name: String,
     pool: Arc<dyn MemoryPool>,
     limit: usize,
     used: Arc<AtomicUsize>,
     released: Arc<Notify>,
+}
+
+pub(in crate::query) fn provenance(pool: &Arc<dyn MemoryPool>) -> Option<Arc<Provenance>> {
+    pool.downcast_ref::<QueryMemoryView>()
+        .map(|view| view.provenance.clone())
 }
 
 impl QueryMemoryView {
@@ -246,5 +254,5 @@ impl MemoryPool for QueryMemoryView {
     }
 }
 
-mod operators;
-pub(super) use operators::OperatorPool;
+mod granted;
+pub(super) use granted::GrantedQueryPool;

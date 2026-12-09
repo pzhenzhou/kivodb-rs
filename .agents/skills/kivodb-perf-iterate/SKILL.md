@@ -36,6 +36,7 @@ Before editing code, fix six items in `HANDOFF.md`:
 
 - **No benchmark-specific shortcuts**: Never branch on or tune magic constants for a specific benchmark's table name, column name, SQL query text, dynamic attribute path, fixed batch size, fixed round count, or synthetic key distribution. Every optimization must reflect a general database cost property.
 - **No band-aid patch sprawl**: Do not layer ad-hoc local `if` bypasses around a slow path when the mechanism itself can be simplified or fixed. Do not introduce a new configuration knob unless operators have a cross-workload reason to tune it (`kivodb-rust-style`, `references/module-design.md` §1.6).
+- **No wheel-reinvention outside adopted frameworks**: Use an adopted framework or library's native capabilities, extension interfaces, and configuration before writing custom logic. Respect upstream invariants and best practices. Build a custom mechanism or generic data structure outside the framework only when fresh measurements prove that the native path cannot satisfy a required contract.
 - **One bottleneck, one layer per iteration**: Never bundle multiple speculative changes into one iteration. Keep each edit minimal, localized to the owning module, and cleanly revertible.
 
 ## 2. Establish Expected Cost
@@ -97,10 +98,11 @@ Evaluate candidate fixes in strict leverage order and select the highest layer t
 2. **Data layout (`layout`)**: Change physical layout, pruning metadata, column projection, or columnar encoding to read, write, or decode fewer bytes.
 3. **Local implementation (`local`)**: Lower per-unit CPU or allocation cost for unavoidable work (`kivodb-performance-design/references/rust-practices.md`).
 
-Record a concrete 6-line plan in `HANDOFF.md` before editing:
+Record a concrete 7-line plan in `HANDOFF.md` before editing:
 - **Evidence**: Exact artifact path (`tmp/<task-name>/...`) from the current best revision + measured counter/CPU share.
 - **Amdahl ceiling**: Maximum theoretical gain on the primary metric if this gap closes.
 - **Layer**: `mechanism` | `layout` | `local` | `probe` | `cleanup`.
+- **Framework & library fit**: Name the adopted framework or crate that owns this responsibility. State which native interface or capability the change uses, or cite the measurement proving why the native path cannot work.
 - **Generalization check**: Why the change improves general KivoDB workloads rather than only the locked benchmark, and which cross-workload smoke cases will verify it.
 - **Blast radius**: Coupled paths, producer/reader pairs, and shared resource partitions (`M_maint`, `M_write`, `W_wait`, `M_query`, `M_cache`).
 - **Verification counters**: Exact counters and `M9` structural guard assertions that must move.
@@ -136,7 +138,7 @@ Run Tier 2 only after Tier 1 passes. When results arrive:
 Evaluate every Tier 2 run in strict lexicographic order against the current best run:
 
 1. **Hard integrity gate**: Discard immediately if correctness fails (`checks.status != "pass"`), any contract hash or threshold drifted, or any boundary verification was weakened.
-2. **Generalization and cleanliness gate**: Discard immediately if the diff introduces benchmark-specific special cases, leaves any `PERF_PROBE:` marker in optimize mode, fails `deslop-please` or `check-repo-invariants.py`, or regresses non-target workloads in `smoke.py`.
+2. **Generalization and cleanliness gate**: Discard immediately if the diff introduces benchmark-specific special cases, bypasses an adopted framework or hand-rolls a generic data structure without recorded proof, leaves any `PERF_PROBE:` marker in optimize mode, fails `deslop-please` or `check-repo-invariants.py`, or regresses non-target workloads in `smoke.py`.
 3. **Capacity and error gate**:
    - Strictly higher passing capacity (`highest_passing_round` or `capacity_verdict == "passed"` when current best failed) with zero earlier-round regressions -> **keep**.
    - Same passing capacity, zero earlier regressions, and strictly fewer hard failures (`errors + timeouts + unsent`) -> **keep**.

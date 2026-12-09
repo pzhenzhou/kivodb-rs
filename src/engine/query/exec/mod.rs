@@ -19,6 +19,9 @@ pub(in crate::query) mod tail_cache;
 pub(crate) mod tail_tests;
 mod views;
 
+#[cfg(test)]
+pub(in crate::query) use views::output;
+
 pub(in crate::query) use self::cursor::Message;
 pub use self::cursor::QueryCursor;
 pub(crate) use self::cursor::RESULT_QUEUE;

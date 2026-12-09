@@ -338,3 +338,150 @@ async fn view_group_sort_respects_bounded_query_memory() {
     }
     db.close().await.unwrap();
 }
+
+mod output_retention {
+    //! Downstream DataFusion slices cannot export a complete ColumnCache lease.
+    use std::num::NonZeroUsize;
+    use std::sync::Arc;
+
+    use arrow_array::{
+        Array, ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, StringViewArray,
+    };
+
+    use crate::api::{
+        Delete, Put, QueryRequest, QueryableTracker, Reader, RecordCursor, Visibility, Writer,
+    };
+    use crate::catalog::{CreateOptions, TableSpec};
+    use crate::storage::relation;
+    use crate::write::analytics_checkpoint_tests::database::Database;
+    use crate::write::publication_tests::{self, Memory};
+    use crate::write::query_plan_tests::dynamic_query_tests::checkpoint;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn output_retention_after_filtered_limits_and_holey_views() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = publication_tests::configured(&dir);
+        config.compaction.enabled = false;
+        config.checkpoint.interval = std::time::Duration::ZERO;
+        config.query.cache.disk_bytes = 0;
+        let db = Database::initialize(Arc::new(Memory::default()), config, "retention".into())
+            .await
+            .unwrap();
+        let spec: TableSpec = serde_json::from_value(serde_json::json!({
+        "name":"retention", "columns":{"id":{"type":"int64"},"score":{"type":"float64"},"label":{"type":"utf8"}},
+        "keys":{"pk":["id"]},"primary_key":"pk", "value":{"nullable":true}
+    })).unwrap();
+        let created = db
+            .catalog()
+            .create_table(
+                spec,
+                CreateOptions {
+                    operation_id: "retention".into(),
+                    if_not_exists: false,
+                },
+            )
+            .await
+            .unwrap();
+        let table = db.writer(&created.identity).unwrap();
+        let schema = relation::table_schema(&table.inner.definition);
+        for start in (0..16384i64).step_by(512) {
+            let arrays = schema
+                .fields()
+                .iter()
+                .map(|field| -> ArrayRef {
+                    match field.name().as_str() {
+                        "id" => Arc::new(Int64Array::from_iter_values(start..start + 512)),
+                        "score" => Arc::new(Float64Array::from(vec![0.0; 512])),
+                        "label" => Arc::new(StringArray::from_iter_values(
+                            (start..start + 512)
+                                .map(|row| format!("retained-string-payload-{row:032}")),
+                        )),
+                        _ => arrow_array::new_null_array(field.data_type(), 512),
+                    }
+                })
+                .collect();
+            let receipt = table
+                .put(Put::new(
+                    RecordBatch::try_new(schema.clone(), arrays).unwrap(),
+                ))
+                .await
+                .unwrap();
+            table.await_queryable(receipt.revision()).await.unwrap();
+        }
+        checkpoint(&table).await;
+        let cases = [
+            ("SELECT id FROM retention WHERE id >= 0 LIMIT 1", 1),
+            ("SELECT id FROM retention WHERE id >= 0 LIMIT 16", 16),
+            (
+                "SELECT id FROM retention WHERE id >= 0 LIMIT 1 OFFSET 4096",
+                1,
+            ),
+            ("SELECT id FROM retention WHERE score = 0.0 LIMIT 1", 1),
+            (
+                "SELECT arrow_cast(label, 'Utf8View') FROM retention WHERE id >= 0 LIMIT 1",
+                1,
+            ),
+        ];
+        let mut escaped = Vec::new();
+        for (sql, expected) in cases {
+            for warm in 0..2 {
+                let mut request = QueryRequest::new(sql);
+                request.visibility = Visibility::Indexed;
+                request.threads = NonZeroUsize::new(2);
+                let mut cursor = table.query(request).await.unwrap();
+                let mut batches = Vec::new();
+                while let Some(batch) = cursor.next().await.unwrap() {
+                    batches.push(batch);
+                }
+                assert_eq!(
+                    batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                    expected
+                );
+                drop(cursor);
+                if warm == 1 {
+                    escaped.extend(batches);
+                }
+            }
+        }
+        // Scatter deletions through every cached block, then retain an explicit view
+        // after native filtering has allocated new descriptors over the shared arena.
+        let keys = RecordBatch::try_new(
+            Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                "id",
+                arrow_schema::DataType::Int64,
+                false,
+            )])),
+            vec![Arc::new(Int64Array::from_iter_values(
+                (0..16384i64).step_by(10),
+            ))],
+        )
+        .unwrap();
+        let deleted = table.delete(Delete::new(keys)).await.unwrap();
+        table.await_queryable(deleted.revision()).await.unwrap();
+        let mut request = QueryRequest::new(
+            "SELECT arrow_cast(label, 'Utf8View') FROM retention WHERE id >= 0 LIMIT 1",
+        );
+        request.visibility = Visibility::Indexed;
+        request.threads = NonZeroUsize::new(2);
+        let mut cursor = table.query(request).await.unwrap();
+        while let Some(batch) = cursor.next().await.unwrap() {
+            escaped.push(batch);
+        }
+        drop(cursor);
+        db.close().await.unwrap();
+        let payload = escaped
+            .iter()
+            .flat_map(RecordBatch::columns)
+            .map(|array| {
+                if let Some(view) = array.as_any().downcast_ref::<StringViewArray>() {
+                    view.len() * 16 + view.iter().flatten().map(str::len).sum::<usize>()
+                } else {
+                    array.len() * 8
+                }
+            })
+            .sum::<usize>();
+        assert!(table.inner.service.queries.memory().reserved() <= 2 * payload + 4096);
+        drop(escaped);
+        assert_eq!(table.inner.service.queries.memory().reserved(), 0);
+    }
+}

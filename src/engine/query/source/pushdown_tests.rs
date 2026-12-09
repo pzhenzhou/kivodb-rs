@@ -165,7 +165,7 @@ async fn t6_deleted_matching_rows_never_reach_output() {
         let updated = filters
             .apply(Arc::new(source), &ConfigOptions::new())
             .unwrap();
-        let actual = scan(updated.as_ref()).await;
+        let actual = scan(updated.source.as_ref()).await;
         eprintln!(
             "Q3(a2) selected={}/{} density={} deleted_matches={matching_deleted:?} actual={actual:?} model={expected:?}",
             visible.len(),
@@ -415,7 +415,9 @@ async fn t6_safe_scalar_operator_matrix_matches_datafusion() {
         let total = expressions.len();
         for (label, predicate) in expressions {
             let expected = model(&batch, &predicate, &visible);
-            let filters = Pushdown::new(Some(&predicate), &table, &batch.schema(), None);
+            assert!(super::predicate::exact(&predicate, &batch.schema(), 2));
+            let filters = Pushdown::new(Some(&predicate), &table, &batch.schema(), None)
+                .with_exact(vec![predicate.clone()], batch.schema());
             assert!(
                 !filters.filters.is_empty(),
                 "{name} {label}: safe predicate rejected"
@@ -433,8 +435,27 @@ async fn t6_safe_scalar_operator_matrix_matches_datafusion() {
             let updated = filters
                 .apply(source.clone(), &ConfigOptions::new())
                 .unwrap();
-            let actual = scan(updated.as_ref()).await;
+            assert!(updated.residual_for(&batch.schema()).unwrap().is_none());
+            let actual = scan(updated.source.as_ref()).await;
             assert_eq!(actual, expected, "{name} {label}: visible result model");
+            let mask = crate::query::source::filter::ScanFilter::new(
+                Some(&predicate),
+                &batch.schema(),
+                2,
+                None,
+            )
+            .base_mask(
+                arrow_buffer::BooleanBuffer::from_iter(
+                    (0..rows).map(|row| visible.contains(&(row as u64))),
+                ),
+                |index| Some(batch.column(index).clone()),
+                |_| None,
+            )
+            .unwrap();
+            assert_eq!(
+                mask.set_indices().map(|i| i as u64).collect::<Vec<_>>(),
+                expected
+            );
         }
         total_cases += total;
         eprintln!(
@@ -569,7 +590,7 @@ fn t6_whitelist_rejects_partial_and_unverified_expressions() {
         Field::new("v", DataType::Int64, true),
     ]));
     assert!(
-        !super::eligible(&id, &schema, &stored),
+        !super::predicate::eligible(&id, &schema, &stored, super::Backend::Vortex),
         "different storage type stays residual"
     );
 }
@@ -851,3 +872,6 @@ async fn detached_file_work_holds_snapshot_until_completion() {
     }
     fixture.db.close().await.unwrap();
 }
+
+#[path = "pushdown_residual_tests.rs"]
+mod residual;

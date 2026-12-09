@@ -205,6 +205,7 @@ memory_bytes = 268435456
 disk_bytes = 8589934592
 # Relative to the database's local WAL directory.
 disk_dir = "query-cache"
+# Omitted plan_memory_bytes uses 1/64 of memory_bytes, clamped to 512 KiB..16 MiB. Zero disables plan caching.
 # Omitted disk_io_threads uses the derived threads.read worker count.
 
 [query.read_retry]

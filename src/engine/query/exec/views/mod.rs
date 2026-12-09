@@ -1,4 +1,8 @@
 //! Conservative internal string-view schema propagation.
+mod retained;
+#[cfg(test)]
+mod retained_tests;
+
 use std::sync::Arc;
 
 use arrow_array::{RecordBatch, RecordBatchOptions};
@@ -19,6 +23,7 @@ use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::query::cache::strings;
 use crate::query::dynamic;
+use crate::storage::Provenance;
 
 pub(super) fn schema(input: &SchemaRef) -> SchemaRef {
     Arc::new(Schema::new_with_metadata(
@@ -168,10 +173,11 @@ fn sort_input(input: &LogicalPlan) -> Result<LogicalPlan> {
 
 /// Restore only the representation substitutions approved at canonical binding.
 /// The producer owns conversion memory before it sends the batch to the cursor.
-pub(super) fn output(
+pub(in crate::query) fn output(
     batch: RecordBatch,
     target: &SchemaRef,
     charge: &MemoryReservation,
+    provenance: &Provenance,
 ) -> std::result::Result<RecordBatch, EngineError> {
     if batch.num_columns() != target.fields().len() {
         return Err(failure::corrupt("query output column count"));
@@ -185,18 +191,19 @@ pub(super) fn output(
                 return Ok(array.clone());
             }
             if field.data_type() == &DataType::Utf8 && array.data_type() == &DataType::Utf8View {
-                strings::canonical(array.clone(), charge)
+                strings::canonical(array.clone(), charge, None)
             } else {
                 Err(failure::corrupt("unproved query output type substitution"))
             }
         })
         .collect::<std::result::Result<Vec<_>, EngineError>>()?;
-    RecordBatch::try_new_with_options(
+    let batch = RecordBatch::try_new_with_options(
         target.clone(),
         arrays,
         &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
     )
-    .map_err(failure::corrupt)
+    .map_err(failure::corrupt)?;
+    retained::output(batch, provenance, charge)
 }
 
 #[cfg(test)]
@@ -226,7 +233,13 @@ mod tests {
         ));
         let batch =
             RecordBatch::try_new(schema(&target), vec![Arc::new(source.slice(0, 1))]).unwrap();
-        let result = output(batch, &target, &charge).unwrap();
+        let result = output(
+            batch,
+            &target,
+            &charge,
+            &Provenance::new(Arc::downgrade(&pool)),
+        )
+        .unwrap();
         assert_eq!(result.schema(), target);
         assert_eq!(result.num_rows(), 1);
         assert_eq!(
@@ -259,7 +272,17 @@ mod tests {
             &RecordBatchOptions::new().with_row_count(Some(31)),
         )
         .unwrap();
-        assert_eq!(output(batch, &empty, &charge).unwrap().num_rows(), 31);
+        assert_eq!(
+            output(
+                batch,
+                &empty,
+                &charge,
+                &Provenance::new(Arc::downgrade(&pool))
+            )
+            .unwrap()
+            .num_rows(),
+            31
+        );
         let target = Arc::new(Schema::new(vec![Field::new(
             "explicit",
             DataType::Utf8View,
@@ -267,10 +290,26 @@ mod tests {
         )]));
         let array: ArrayRef = Arc::new(StringViewArray::from(vec![Some("value"), None]));
         let batch = RecordBatch::try_new(target.clone(), vec![array.clone()]).unwrap();
-        let result = output(batch, &target, &charge).unwrap();
+        let result = output(
+            batch,
+            &target,
+            &charge,
+            &Provenance::new(Arc::downgrade(&pool)),
+        )
+        .unwrap();
         assert!(Arc::ptr_eq(result.column(0), &array));
         assert_eq!(pool.reserved(), 0);
         let zero = RecordBatch::new_empty(target.clone());
-        assert_eq!(output(zero, &target, &charge).unwrap().num_rows(), 0);
+        assert_eq!(
+            output(
+                zero,
+                &target,
+                &charge,
+                &Provenance::new(Arc::downgrade(&pool))
+            )
+            .unwrap()
+            .num_rows(),
+            0
+        );
     }
 }

@@ -1,18 +1,17 @@
 //! Total scalar predicates that Vortex may evaluate even on invisible rows.
 use std::sync::Arc;
 
-use arrow_schema::{DataType, SchemaRef, TimeUnit};
+use arrow_schema::{DataType, SchemaRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::datasource::source::DataSource;
-use datafusion::error::Result as DataFusionResult;
-use datafusion::logical_expr::Operator;
-use datafusion::physical_expr::expressions::{
-    BinaryExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, Literal, NotExpr,
-};
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{PhysicalExpr, utils};
+use datafusion::physical_plan::filter_pushdown::PushedDown;
 
-use super::conform;
+use super::predicate::Backend;
+use super::{conform, predicate};
 use crate::common::schema::TableDef;
 use crate::query::dynamic::extract::DynamicPlan;
 use crate::query::snapshot::FileVisibility;
@@ -23,6 +22,9 @@ pub(in crate::query) struct Pushdown {
     filters: Vec<Arc<dyn PhysicalExpr>>,
     dynamic_predicate: Option<Arc<dyn PhysicalExpr>>,
     dynamic_plan: Option<Arc<DynamicPlan>>,
+    exact: Vec<Arc<dyn PhysicalExpr>>,
+    relation: Option<SchemaRef>,
+    stored: Option<SchemaRef>,
 }
 
 impl Pushdown {
@@ -32,8 +34,12 @@ impl Pushdown {
         relation: &SchemaRef,
         dynamic_plan: Option<Arc<DynamicPlan>>,
     ) -> Self {
+        let stored = conform::file_schema(table, relation);
         let Some(predicate) = predicate else {
-            return Self::default();
+            return Self {
+                stored: Some(stored),
+                ..Self::default()
+            };
         };
         let mut dynamic = false;
         let mut strict = false;
@@ -56,14 +62,14 @@ impl Pushdown {
                 filters: Vec::new(),
                 dynamic_predicate: Some(predicate.clone()),
                 dynamic_plan,
+                ..Self::default()
             };
         }
-        let stored = conform::file_schema(table, relation);
         let filters = utils::split_conjunction(predicate)
             .into_iter()
             .filter(|expression| {
                 expression.data_type(relation).ok() == Some(DataType::Boolean)
-                    && eligible(expression, relation, &stored)
+                    && predicate::eligible(expression, relation, &stored, Backend::Vortex)
             })
             .filter_map(|expression| {
                 expression
@@ -84,8 +90,10 @@ impl Pushdown {
             .collect();
         Self {
             filters,
+            stored: Some(stored),
             dynamic_predicate: dynamic.then(|| predicate.clone()),
             dynamic_plan,
+            ..Self::default()
         }
     }
 
@@ -98,89 +106,130 @@ impl Pushdown {
         crate::query::dynamic::filter::for_file(predicate, visibility, self.dynamic_plan.as_deref())
     }
 
-    /// Keep the existing source if the adapter cannot convert a safe conjunct.
+    pub(in crate::query) fn with_exact(
+        mut self,
+        exact: Vec<Arc<dyn PhysicalExpr>>,
+        relation: SchemaRef,
+    ) -> Self {
+        self.exact = exact;
+        self.relation = Some(relation);
+        self
+    }
+
+    pub(super) fn inputs(&self) -> Vec<usize> {
+        let mut columns = self
+            .exact
+            .iter()
+            .flat_map(utils::collect_columns)
+            .map(|column| column.index())
+            .collect::<Vec<_>>();
+        columns.sort_unstable();
+        columns.dedup();
+        columns
+    }
+
+    pub(super) fn field(&self, index: usize) -> &Arc<arrow_schema::Field> {
+        &self
+            .relation
+            .as_ref()
+            .expect("exact inputs have a relation")
+            .fields()[index]
+    }
+
+    /// Preserve each adapter decision. Only accepted exact predicates need a fallback.
     pub(in crate::query) fn apply(
         &self,
         source: Arc<dyn DataSource>,
         config: &ConfigOptions,
-    ) -> DataFusionResult<Arc<dyn DataSource>> {
-        let pushed = source.try_pushdown_filters(self.filters.clone(), config)?;
-        Ok(pushed.updated_node.unwrap_or(source))
-    }
-}
-
-fn scalar(data_type: &DataType) -> bool {
-    matches!(
-        data_type,
-        DataType::Boolean
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt64
-            | DataType::Utf8
-            | DataType::Binary
-            | DataType::Decimal128(_, _)
-    ) || matches!(data_type, DataType::Timestamp(TimeUnit::Microsecond, Some(zone)) if zone.as_ref() == "UTC")
-}
-
-fn eligible(expression: &Arc<dyn PhysicalExpr>, relation: &SchemaRef, stored: &SchemaRef) -> bool {
-    let Ok(data_type) = expression.data_type(relation) else {
-        return false;
-    };
-    if !scalar(&data_type) {
-        return false;
-    }
-    if let Some(column) = expression.downcast_ref::<Column>() {
-        return relation.fields().get(column.index()).is_some_and(|field| {
-            field.name() == column.name()
-                && stored
-                    .fields()
-                    .get(column.index())
-                    .is_some_and(|stored_field| stored_field.data_type() == field.data_type())
-        });
-    }
-    if expression.downcast_ref::<Literal>().is_some() {
-        return true;
-    }
-    if let Some(binary) = expression.downcast_ref::<BinaryExpr>() {
-        let left = binary.left().data_type(relation).ok();
-        let right = binary.right().data_type(relation).ok();
-        let compatible = match binary.op() {
-            Operator::And | Operator::Or => left == Some(DataType::Boolean) && left == right,
-            Operator::Eq
-            | Operator::NotEq
-            | Operator::Lt
-            | Operator::LtEq
-            | Operator::Gt
-            | Operator::GtEq => left.is_some() && left == right,
-            _ => false,
-        };
-        return compatible
-            && eligible(binary.left(), relation, stored)
-            && eligible(binary.right(), relation, stored);
-    }
-    if let Some(list) = expression.downcast_ref::<InListExpr>() {
-        let expected = list.expr().data_type(relation).ok();
-        return eligible(list.expr(), relation, stored)
-            && list.list().iter().all(|value| {
-                value.downcast_ref::<Literal>().is_some()
-                    && value.data_type(relation).ok() == expected
-                    && eligible(value, relation, stored)
-            });
-    }
-    if let Some(not) = expression.downcast_ref::<NotExpr>() {
-        return not.arg().data_type(relation).ok() == Some(DataType::Boolean)
-            && eligible(not.arg(), relation, stored);
-    }
-    if expression.downcast_ref::<IsNullExpr>().is_some()
-        || expression.downcast_ref::<IsNotNullExpr>().is_some()
-    {
-        return expression
-            .children()
+    ) -> DataFusionResult<Applied> {
+        let source_schema = source.eq_properties().schema().clone();
+        let mut offers = self
+            .filters
             .iter()
-            .all(|child| eligible(child, relation, stored));
+            .filter_map(|filter| utils::reassign_expr_columns(filter.clone(), &source_schema).ok())
+            .collect::<Vec<_>>();
+        let mut positions = Vec::with_capacity(self.exact.len());
+        for exact in &self.exact {
+            let relation = self
+                .relation
+                .as_ref()
+                .expect("exact predicates have a relation");
+            let safe = self.stored.as_ref().is_some_and(|stored| {
+                predicate::eligible(exact, relation, stored, Backend::Vortex)
+            });
+            let rewritten = if safe {
+                exact
+                    .clone()
+                    .transform_up(|expr| {
+                        let Some(column) = expr.downcast_ref::<Column>() else {
+                            return Ok(Transformed::no(expr));
+                        };
+                        let stored = self.stored.as_ref().ok_or_else(|| {
+                            DataFusionError::Internal("exact scan has no stored schema".into())
+                        })?;
+                        let name = stored.field(column.index()).name();
+                        let index = source_schema.index_of(name)?;
+                        Ok(Transformed::yes(
+                            Arc::new(Column::new(name, index)) as Arc<dyn PhysicalExpr>
+                        ))
+                    })
+                    .ok()
+                    .map(|result| result.data)
+            } else {
+                None
+            };
+            if let Some(filter) = rewritten {
+                let position = match offers.iter().position(|offered| offered == &filter) {
+                    Some(position) => position,
+                    None => {
+                        offers.push(filter);
+                        offers.len() - 1
+                    }
+                };
+                positions.push(Some(position));
+            } else {
+                positions.push(None);
+            }
+        }
+        let pushed = source.try_pushdown_filters(offers.clone(), config)?;
+        if pushed.filters.len() != offers.len() {
+            return Err(DataFusionError::Internal(
+                "Vortex filter result count mismatch".into(),
+            ));
+        }
+        let residual = self
+            .exact
+            .iter()
+            .zip(positions)
+            .filter(|(_, position)| {
+                position.is_none_or(|index| matches!(pushed.filters[index], PushedDown::No))
+            })
+            .map(|(filter, _)| filter.clone())
+            .collect();
+        Ok(Applied {
+            source: pushed.updated_node.unwrap_or(source),
+            residual,
+        })
     }
-    // Float64, casts, arithmetic, functions, nested fields and Dynamic stay residual.
-    false
+}
+
+pub(in crate::query) struct Applied {
+    pub source: Arc<dyn DataSource>,
+    pub residual: Vec<Arc<dyn PhysicalExpr>>,
+}
+
+impl Applied {
+    pub(super) fn residual_for(
+        &self,
+        schema: &SchemaRef,
+    ) -> DataFusionResult<Option<Arc<dyn PhysicalExpr>>> {
+        let predicates = self
+            .residual
+            .iter()
+            .map(|predicate| utils::reassign_expr_columns(predicate.clone(), schema))
+            .collect::<DataFusionResult<Vec<_>>>()?;
+        Ok(utils::conjunction_opt(predicates))
+    }
 }
 
 #[cfg(test)]
