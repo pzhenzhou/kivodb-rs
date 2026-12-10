@@ -70,6 +70,7 @@ async fn adapter(batch: RecordBatch, visible: &[u64]) -> VortexDataSource {
     assert_eq!(file.footer().layout().nchildren(), 0);
     let excluded = (0..rows).filter(|row| !visible.contains(row)).collect();
     let source = Arc::new(VisibleFileSource {
+        history: None,
         path_filter: None,
         dtype: None,
         projection: None,

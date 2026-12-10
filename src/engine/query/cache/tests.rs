@@ -1012,3 +1012,5 @@ pub(crate) async fn clear_columns(service: &QueryService) {
 
 #[path = "lease_tests.rs"]
 mod lease_tests;
+
+pub(crate) use lease_tests::{occupy_verified, reload_displaced};

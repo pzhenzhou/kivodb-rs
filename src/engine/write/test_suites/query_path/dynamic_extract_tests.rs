@@ -824,3 +824,106 @@ async fn predicate_publication_precedes_output_and_empty_masks_skip_output() {
     assert_eq!(after.conversion_rows[2] - before.conversion_rows[2], 1);
     db.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exact_rows_decode_only_missing_physical_fields() {
+    for (warm, missing, resident) in [("id", "value", "id"), ("value", "id", "value")] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::write::publication_tests::configured(&dir);
+        config.query.cache.disk_bytes = 0;
+        config.compaction.enabled = false;
+        config.checkpoint.interval = std::time::Duration::ZERO;
+        config.checkpoint.rows_per_file = 16384;
+        let db = Database::initialize(Arc::new(Memory::default()), config, "exact".into())
+            .await
+            .unwrap();
+        let table = maintenance_tests::create(&db, "samples").await;
+        for start in (0..8704i64).step_by(512) {
+            let ids: Vec<_> = (start..start + 512).collect();
+            let values = ids
+                .iter()
+                .map(|id| Some(json!({"reading": id})))
+                .collect::<Vec<_>>();
+            let revision = put(&table, ids, encoded_json(&values)).await;
+            table.await_queryable(revision).await.unwrap();
+        }
+        checkpoint(&table).await;
+        assert_eq!(table.checkpoint_sample().data_files, 1);
+        let sql = "SELECT id,value FROM samples WHERE id IN (0,51,8191,8192,8209,8703) ORDER BY id";
+        let trace = crate::query::path_probe::Trace::new(table.identity());
+        trace.reference(true);
+        let expected = rows_matrix(&run(&table, sql).await.unwrap());
+        trace.reference(false);
+        assert_eq!(expected.len(), 6);
+        for _ in 0..3 {
+            run(&table, &format!("SELECT {warm} FROM samples"))
+                .await
+                .unwrap();
+        }
+        trace.physical_projections();
+        let before = table.read_sample();
+        let cache = db.cache_sample().work;
+        let actual = run(&table, sql).await.unwrap();
+        let projections = trace.physical_projections();
+        assert_eq!(rows_matrix(&actual), expected);
+        assert_eq!(table.read_sample().scan_opens - before.scan_opens, 1);
+        assert_eq!(db.cache_sample().work.fill_rows, cache.fill_rows);
+        assert!(!projections.is_empty());
+        let physical = |name: &str| {
+            let field = table
+                .inner
+                .definition
+                .fields()
+                .iter()
+                .find(|field| field.name == name)
+                .unwrap();
+            format!("$.f_{}", field.id)
+        };
+        assert!(
+            projections
+                .iter()
+                .all(|p| p.contains(&physical(missing)) && !p.contains(&physical(resident))),
+            "resident {resident}, missing {missing}, Vortex actually received {projections:?}"
+        );
+        assert_eq!(db.cache_sample().work.query_retained_bytes, Some(0));
+        drop(actual);
+        assert_eq!(table.inner.service.queries.memory().reserved(), 0);
+        trace.unknown_exact_size_once();
+        let before = table.read_sample();
+        let retried = run(&table, sql).await.unwrap();
+        assert_eq!(rows_matrix(&retried), expected);
+        assert_eq!(table.read_sample().scan_opens - before.scan_opens, 2);
+        drop(retried);
+        assert_eq!(table.inner.service.queries.memory().reserved(), 0);
+        if warm == "id" {
+            // Only the second block has a surviving row for the output fill.
+            for _ in 0..3 {
+                run(&table, "SELECT value FROM samples WHERE id >= 8192")
+                    .await
+                    .unwrap();
+            }
+            trace.physical_projections();
+            let before = table.read_sample();
+            let actual = run(&table, sql).await.unwrap();
+            assert_eq!(rows_matrix(&actual), expected);
+            assert_eq!(table.read_sample().scan_opens - before.scan_opens, 1);
+            let projections = trace.physical_projections();
+            assert_eq!(projections.len(), 1);
+            assert!(!projections[0].contains(&physical("id")));
+            assert!(projections[0].contains(&physical("value")));
+            let before = table.read_sample();
+            let hot = run(
+                &table,
+                "SELECT id,value FROM samples WHERE id IN (8192,8209,8703) ORDER BY id",
+            )
+            .await
+            .unwrap();
+            assert_eq!(rows_matrix(&hot), expected[3..]);
+            assert_eq!(before.scan_opens, table.read_sample().scan_opens);
+            assert!(trace.physical_projections().is_empty());
+            drop((actual, hot));
+            assert_eq!(table.inner.service.queries.memory().reserved(), 0);
+        }
+        db.close().await.unwrap();
+    }
+}

@@ -361,9 +361,37 @@ impl Store {
         true
     }
 
+    /// Foyer takes a shard read lock for usage. Sample before locking ColumnCache state.
+    pub(super) fn promotion_indexed_bytes(&self) -> Option<usize> {
+        if self.can_demote() {
+            return None;
+        }
+        Some(
+            self.tiers()
+                .map_or(self.capacity, |tiers| tiers.memory().usage()),
+        )
+    }
+
+    pub(super) fn decoded_bytes(&self) -> usize {
+        self.backing.decoded()
+    }
+
+    pub(super) fn promotion_evictions(&self) -> [u64; 3] {
+        let mut evictions =
+            std::array::from_fn(|class| self.events.0[class][0].load(Ordering::Relaxed));
+        if self.disk_active.load(Ordering::Acquire) {
+            evictions[0] = 0;
+        }
+        evictions
+    }
+
+    pub(super) fn can_demote(&self) -> bool {
+        self.disk_active.load(Ordering::Acquire)
+    }
+
     /// Allocate a compute backing with this instance's live-byte observation.
     pub(in crate::query) fn pins(&self, bytes: usize) -> BufferPins {
-        BufferPins::new(bytes, self.backing.clone())
+        BufferPins::decoded(bytes, self.backing.clone())
     }
 
     pub(in crate::query) fn publish_column(

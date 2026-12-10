@@ -22,18 +22,24 @@ type Flight = watch::Sender<Option<BorrowedColumn>>;
 struct State {
     pending: HashMap<ColumnKey, Flight>,
     hints: Box<[u64]>,
+    demand: Demand,
 }
 
 // A negative fingerprint prevents repeated speculative scans of an immutable
 // unsupported or oversized column. Collisions affect admission only.
 const BYPASS: u64 = 1 << 63;
+const SCANNED: u64 = 1 << 62;
+const FINGERPRINT: u64 = (1 << 48) - 1;
 impl State {
     fn hint(&mut self, fingerprint: u64) -> &mut u64 {
         let start = fingerprint as usize % self.hints.len();
         let slot = (0..8)
             .map(|offset| (start + offset) % self.hints.len())
-            .find(|&index| self.hints[index] == 0 || self.hints[index] & !BYPASS == fingerprint)
+            .find(|&index| self.hints[index] == 0 || self.hints[index] & FINGERPRINT == fingerprint)
             .unwrap_or(start);
+        if self.hints[slot] & FINGERPRINT != fingerprint {
+            self.hints[slot] = fingerprint;
+        }
         &mut self.hints[slot]
     }
 }
@@ -55,7 +61,166 @@ pub(in crate::query) enum ColumnRead {
 pub(in crate::query) struct ColumnFill {
     cache: Arc<ColumnCache>,
     published: bool,
+    credit: Option<usize>,
     key: ColumnKey,
+}
+
+const EXACT_TOUCHES: u64 = 6;
+const COUNT_SHIFT: u32 = 48;
+const EPOCH_SHIFT: u32 = 52;
+const EPOCH_MASK: u64 = 0x3ff;
+const COOLDOWN: usize = 64;
+
+#[derive(Default)]
+struct Demand {
+    misses: usize,
+    credits: usize,
+    transferred: usize,
+    evictions: [u64; 3],
+    resume_at: usize,
+}
+
+impl Demand {
+    fn release(&mut self, credit: Option<usize>, published: bool) {
+        if let Some(bytes) = credit {
+            self.credits -= bytes;
+            if published {
+                self.transferred = self.transferred.wrapping_add(bytes);
+            }
+        }
+    }
+
+    fn permits(
+        &mut self,
+        store: &Store,
+        credit: usize,
+        needed: usize,
+        indexed: Option<usize>,
+    ) -> bool {
+        let events = store.promotion_evictions();
+        if self.evictions != events {
+            self.evictions = events;
+            self.resume_at = self.misses.saturating_add(COOLDOWN);
+        }
+        let committed = (self.credits - credit).saturating_add(needed);
+        self.misses >= self.resume_at
+            && store.decoded_bytes().saturating_add(committed)
+                <= store.capacity - store.capacity / 4
+            && indexed.is_none_or(|bytes| bytes.saturating_add(committed) <= store.capacity)
+    }
+}
+
+impl ColumnCache {
+    /// Called once per unique missing key in a block, irrespective of the
+    /// number of row ordinals or projection aliases. Do not wait on other fills.
+    pub(in crate::query) fn exact_miss(
+        self: &Arc<Self>,
+        key: &ColumnKey,
+        may_fill: bool,
+    ) -> Result<Option<ColumnFill>, EngineError> {
+        if self.entry_limit == 0 {
+            return Ok(None);
+        }
+        let hash = (self.hash.hash_one(key) & FINGERPRINT).max(1);
+        let mut state = self.state.lock().map_err(|_| unavailable())?;
+        if state.hints.is_empty() || state.pending.contains_key(key) {
+            return Ok(None);
+        }
+        state.demand.misses = state.demand.misses.saturating_add(1);
+        let epoch = (state.demand.misses / state.hints.len()) as u64 & EPOCH_MASK;
+        let hint = state.hint(hash);
+        if *hint & BYPASS != 0 {
+            return Ok(None);
+        }
+        let age = epoch.wrapping_sub((*hint >> EPOCH_SHIFT) & EPOCH_MASK) & EPOCH_MASK;
+        let previous = if age <= 1 {
+            (*hint >> COUNT_SHIFT) & 15
+        } else {
+            0
+        };
+        let count = (previous + 1).min(15);
+        *hint = (*hint & SCANNED) | hash | (count << COUNT_SHIFT) | (epoch << EPOCH_SHIFT);
+        if count < EXACT_TOUCHES || !may_fill || state.pending.len() >= state.hints.len() {
+            return Ok(None);
+        }
+        let transferred = state.demand.transferred;
+        drop(state);
+        let indexed = self.store.promotion_indexed_bytes();
+        let mut state = self.state.lock().map_err(|_| unavailable())?;
+        let indexed = indexed
+            .map(|bytes| bytes.saturating_add(state.demand.transferred.wrapping_sub(transferred)));
+        if state.pending.contains_key(key)
+            || state.pending.len() >= state.hints.len()
+            || *state.hint(hash) & BYPASS != 0
+        {
+            return Ok(None);
+        }
+        // Only an inspection credit. Conversion resizes it from encoded lengths.
+        let credit = self.entry_limit.min(1 << 20);
+        if !state.demand.permits(&self.store, 0, credit, indexed) {
+            return Ok(None);
+        }
+        state.demand.credits += credit;
+        state.pending.insert(key.clone(), watch::channel(None).0);
+        Ok(Some(ColumnFill {
+            cache: self.clone(),
+            key: key.clone(),
+            published: false,
+            credit: Some(credit),
+        }))
+    }
+}
+
+impl ColumnFill {
+    pub(in crate::query) fn speculative(&self) -> bool {
+        self.credit.is_some()
+    }
+
+    pub(in crate::query) fn reserve_promotion(
+        &mut self,
+        bytes: usize,
+    ) -> Result<bool, EngineError> {
+        let Some(credit) = self.credit else {
+            return Ok(true);
+        };
+        let store = &self.cache.store;
+        let transferred = self
+            .cache
+            .state
+            .lock()
+            .map_err(|_| unavailable())?
+            .demand
+            .transferred;
+        let indexed = store.promotion_indexed_bytes();
+        let mut state = self.cache.state.lock().map_err(|_| unavailable())?;
+        // A concurrent publication can transfer its indexed bytes out of our
+        // credits between the foyer sample and this lock.
+        let indexed = indexed
+            .map(|bytes| bytes.saturating_add(state.demand.transferred.wrapping_sub(transferred)));
+        if !state.demand.permits(store, credit, bytes, indexed) {
+            return Ok(false);
+        }
+        state.demand.credits = state.demand.credits - credit + bytes;
+        self.credit = Some(bytes);
+        Ok(true)
+    }
+
+    pub(in crate::query) fn admit_column(
+        &mut self,
+        column: &PhysicalColumn,
+    ) -> Result<bool, EngineError> {
+        if !self.speculative() {
+            return Ok(true);
+        }
+        let bytes = CacheKey::Column(Arc::new(self.key.clone()))
+            .weight()
+            .saturating_add(column.weight());
+        if bytes > self.cache.entry_limit {
+            self.cache.exclude(&self.key)?;
+            return Ok(false);
+        }
+        self.reserve_promotion(bytes)
+    }
 }
 
 impl ColumnCache {
@@ -86,24 +251,27 @@ impl ColumnCache {
         if self.entry_limit == 0 || self.store.tiers().is_none() {
             return Ok(false);
         }
+        let missing: Vec<_> = keys
+            .iter()
+            .filter(|key| {
+                self.store
+                    .get(&CacheKey::Column(Arc::new((*key).clone())))
+                    .is_none()
+            })
+            .collect();
         let mut state = self.state.lock().map_err(|_| unavailable())?;
         let mut admitted = true;
-        for key in keys {
-            if self
-                .store
-                .get(&CacheKey::Column(Arc::new(key.clone())))
-                .is_some()
-                || state.pending.contains_key(key)
-            {
+        for key in missing {
+            if state.pending.contains_key(key) {
                 continue;
             }
-            let hash = (self.hash.hash_one(key) & !BYPASS).max(1);
+            let hash = (self.hash.hash_one(key) & FINGERPRINT).max(1);
             let hint = state.hint(hash);
-            if *hint == (hash | BYPASS) {
+            if *hint & BYPASS != 0 {
                 admitted = false;
             } else {
-                admitted &= *hint == hash;
-                *hint = hash;
+                admitted &= *hint & SCANNED != 0;
+                *hint |= SCANNED;
             }
         }
         Ok(admitted)
@@ -119,7 +287,7 @@ impl ColumnCache {
         }
         let hashes: Vec<_> = keys
             .iter()
-            .map(|key| (self.hash.hash_one(key) & !BYPASS).max(1))
+            .map(|key| (self.hash.hash_one(key) & FINGERPRINT).max(1))
             .collect();
         let cached = keys
             .iter()
@@ -131,11 +299,11 @@ impl ColumnCache {
         for ((key, hit), hash) in keys.iter().zip(&cached).zip(hashes) {
             if hit.is_none() && !state.pending.contains_key(key) {
                 let hint = state.hint(hash);
-                if *hint == (hash | BYPASS) {
+                if *hint & BYPASS != 0 {
                     return Ok(None);
                 }
-                first |= *hint != hash;
-                *hint = hash;
+                first |= *hint & SCANNED == 0;
+                *hint |= SCANNED;
                 missing += 1;
             }
         }
@@ -154,6 +322,7 @@ impl ColumnCache {
                 result.push(ColumnRead::Fill(ColumnFill {
                     cache: self.clone(),
                     published: false,
+                    credit: None,
                     key: key.clone(),
                 }));
             }
@@ -163,7 +332,7 @@ impl ColumnCache {
     }
 
     pub(in crate::query) fn exclude(&self, key: &ColumnKey) -> Result<(), EngineError> {
-        let fingerprint = (self.hash.hash_one(key) & !BYPASS).max(1);
+        let fingerprint = (self.hash.hash_one(key) & FINGERPRINT).max(1);
         let mut state = self.state.lock().map_err(|_| unavailable())?;
         *state.hint(fingerprint) = fingerprint | BYPASS;
         Ok(())
@@ -193,6 +362,7 @@ impl ColumnFill {
         let flight = {
             let mut state = self.cache.state.lock().map_err(|_| unavailable())?;
             self.published = true;
+            state.demand.release(self.credit.take(), true);
             state.pending.remove(&self.key)
         };
         if let Some(flight) = flight {
@@ -207,6 +377,7 @@ impl Drop for ColumnFill {
         if !self.published
             && let Ok(mut state) = self.cache.state.lock()
         {
+            state.demand.release(self.credit.take(), false);
             state.pending.remove(&self.key);
         }
     }
@@ -261,6 +432,78 @@ mod tests {
         let mut column = PhysicalColumn::new(registration.memory(), &charge);
         assert!(column.append(&values, cache.store.entry_limit()).unwrap());
         column
+    }
+
+    #[tokio::test]
+    async fn changing_hot_set_keeps_demand_in_the_immutable_generation() {
+        let cache = ColumnCache::new(32 << 20).await;
+        let mut request = key("x");
+        for generation in 1..=3 {
+            request.digest[0] = generation;
+            for touch in 1..=EXACT_TOUCHES {
+                let owner = cache.exact_miss(&request, true).unwrap();
+                assert_eq!(owner.is_some(), touch == EXACT_TOUCHES);
+                if let Some(mut owner) = owner {
+                    let value = column(&cache);
+                    assert!(owner.admit_column(&value).unwrap());
+                    drop(owner.publish(value).unwrap());
+                }
+            }
+            let registration = crate::query::tests::registration();
+            assert!(
+                cache
+                    .lookup(&request, registration.memory())
+                    .unwrap()
+                    .is_some()
+            );
+            for block in 1..=128 {
+                let cold = ColumnKey {
+                    block,
+                    ..request.clone()
+                };
+                assert!(cache.exact_miss(&cold, true).unwrap().is_none());
+            }
+        }
+        assert_eq!(cache.state.lock().unwrap().demand.credits, 0);
+    }
+
+    #[tokio::test]
+    async fn exact_promotion_shares_flight_and_credits_follow_the_last_lease() {
+        let cache = ColumnCache::new(32 << 20).await;
+        let request = key("x");
+        let mut owner = None;
+        for _ in 0..16 {
+            owner = cache.exact_miss(&request, true).unwrap();
+            if owner.is_some() {
+                break;
+            }
+        }
+        let mut owner = owner.expect("repeat demand elects a leader");
+        assert!(cache.exact_miss(&request, true).unwrap().is_none());
+        assert!(!owner.reserve_promotion(cache.store.capacity).unwrap());
+        let registration = crate::query::tests::registration();
+        let reads = cache
+            .elect(std::slice::from_ref(&request), registration.memory())
+            .unwrap()
+            .unwrap();
+        let ColumnRead::Wait(waiter) = reads.into_iter().next().unwrap() else {
+            panic!("analytical reader must join the exact flight");
+        };
+        drop(owner);
+        assert!(join(waiter, &registration).await.unwrap().is_none());
+        assert_eq!(cache.state.lock().unwrap().demand.credits, 0);
+        let mut owner = cache.exact_miss(&request, true).unwrap().unwrap();
+        let value = column(&cache);
+        let weight = value.weight();
+        assert!(owner.admit_column(&value).unwrap());
+        let lease = owner.publish(value).unwrap();
+        assert_eq!(cache.state.lock().unwrap().demand.credits, 0);
+        let stored = CacheKey::Column(Arc::new(request));
+        cache.store.tiers().unwrap().remove(&stored);
+        assert!(cache.store.get(&stored).is_none());
+        assert_eq!(cache.store.decoded_bytes(), weight);
+        drop(lease);
+        assert_eq!(cache.store.decoded_bytes(), 0);
     }
 
     #[tokio::test]

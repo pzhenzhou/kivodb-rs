@@ -1,70 +1,151 @@
 # Architecture
 
-## Product scope
+This document records KivoDB's design rationale, system boundaries, and
+durable invariants. Exact configuration defaults, derivation formulas, and
+implementation details live in `src/` and [kivodb.toml](../config/kivodb.toml).
 
-KivoDB embeds in an application that analyzes mutable records. A typical query filters events by a time range and groups them by a field such as account or region. An event can arrive late, change, or be deleted. An aggregate must count each surviving record once, even when an update moves the record into a different group.
+## Product scope and system boundaries
 
-The table schema declares the primary key that identifies a record, plus optional partition and sort keys that cluster records for scans. Each table selects one of three data models (`kv`, `hybrid`, or `nested`): typed key columns paired with a schemaless `Dynamic` value column, typed keys plus static columns plus a `Dynamic` column, or typed keys plus a fixed `STRUCT` value column. A logical partition can span files, and a file can cover multiple partition values. This lets the engine size files for columnar reads. Time participates in the layout when the application declares it. Queries that omit a time condition still cover the whole table.
+KivoDB embeds in an application process to analyze mutable records and events.
+Records can arrive late, update in place, or be deleted. Aggregates count each
+surviving record once, even when an update moves a record to another group.
+
+A table schema declares a typed primary key and optional partition and sort
+keys. Persisted tables use two value modes: `Dynamic` (schemaless Variant
+attributes) or `Nested` (fixed `STRUCT` value), both alongside typed keys and
+optional static columns. SQL DDL exposes these as `kv`, `hybrid`, and `nested`.
+
+- **Partitions decoupled from files**: One logical partition can span multiple
+  files, and one file can cover multiple partition values. This lets KivoDB
+  size immutable columnar files for efficient object-store reads instead of
+  creating small per-partition files.
+- **Time is optional**: Time clusters data only when declared in table keys;
+  queries without time filters still scan the whole table.
+- **No append-only shortcut**: Analytical workloads still preserve batch
+  atomicity and primary-key deduplication. Public point lookup by primary key
+  is optional and is not a high-QPS OLTP target, though internal exact key
+  resolution remains required for upsert visibility.
+- **Single-writer deployment**: One engine instance exclusively owns its local
+  directory and remote namespace. Conditional writes guard against stale
+  publishers, while deployment isolation prevents competing engines from
+  reclaiming each other's objects.
 
 ## Authority and ownership
 
-| Decision | Owner | Reason |
+Give each protocol one owner to prevent split-brain decisions and duplicate
+retries.
+
+| Decision | Owner | Why |
 | --- | --- | --- |
-| Which table a name denotes | Catalog | Creating a table assigns a fresh history identity. Reusing a name after a drop cannot make an old revision valid in the new history. |
-| Which mutation wins | One commit sequence per table history | Each atomic batch receives a revision. Input order breaks ties within a revision. |
-| Which files form a checkpoint | The table's published manifest | Uploads can complete in any order. Only one conditional change to the table's current pointer makes a complete set authoritative. |
-| Which rows SQL can observe | KivoDB | The engine knows the data and deletion information for the selected revision. DataFusion can then plan and evaluate SQL over that relation. |
+| Table name to history | Catalog | Creating a table assigns a fresh history identity. Reusing a dropped name cannot make an old revision valid in the new history. |
+| Mutation winner | One commit sequence per history | Each atomic batch gets one revision; input order breaks ties within a batch. |
+| Authoritative checkpoint | Published table manifest | Uploads finish in any order; one conditional pointer swap publishes a complete generation. |
+| Visible rows for SQL | KivoDB | The engine resolves visibility and deletions for one revision before DataFusion evaluates SQL. |
 
-The deployment gives one engine exclusive ownership of its local store and remote namespace. Conditional writes protect publication against a stale parent or a delayed request. The deployment must also exclude competing engines that could reclaim each other's objects.
+Table creation prepares a fresh write-ahead log (WAL) and an empty checkpoint
+before publishing the name. Table drop seals admission and retires the history,
+preventing stale handles from writing into a recreated table with the same name.
 
-Creating a table prepares a fresh WAL and an empty checkpoint before the catalog publishes the name. Dropping a table closes admission and retires its history. These operations keep a caller that holds an old table handle from writing into a newly created table with the same name.
+## Durability, visibility, and watermarks
 
-## Durability and visibility
+Each table history maintains three monotonic watermarks covering consecutive
+whole revisions, always ordered as **C ≤ Q ≤ I**.
 
-Each history has three watermarks. Each watermark covers consecutive whole revisions.
-
-| Watermark | Guarantee |
+| Watermark | Guarantee through this revision |
 | --- | --- |
-| **I**, ingested | The local write-ahead log (WAL) holds the decided batch and its result. Ingestion has published the complete batch in memory. Acknowledgment can return. |
-| **Q**, indexed | A single published index view accounts for every mutation through this revision, including the older rows those mutations hide. |
-| **C**, checkpointed | The remote manifest covers this revision and the engine has installed that manifest locally. |
+| **I** (ingested) | Decided batch and original result are durable in local WAL and published in memory; ack can return. |
+| **Q** (indexed) | One published index view accounts for every mutation and all older rows they hide. |
+| **C** (checkpointed) | Remote manifest covers this revision and the engine has installed it locally. |
 
-The order is **C ≤ Q ≤ I**. It lets a write finish without waiting for index construction or object storage. A real-time query can include the in-memory interval above Q. An indexed query can avoid the cost of resolving that interval. If the process fails, the checkpoint and intact local WAL together recover acknowledged writes. Permanent loss of the local volume can lose writes beyond the published remote checkpoint.
+```text
+Revisions:   0 ==================== C ==================== Q ============ I
+             |<--- Base (<= C) ---->|<-- Indexed Tail ---->|<-- Delta --->|
+             |                      |       (C, Q]         |    (Q, I]    |
 
-## Storage and lifetime
+Storage:     Remote object store    Local WAL + Arrow RAM (uncheckpointed)
+             (Vortex + Manifest)    Local bbtree PK directory & read cache
 
-Arrow holds typed batches for recent writes. Vortex stores immutable columnar files on S3-compatible object storage. A manifest binds files, schema, index data, deletions and operation results to the same generation. Control metadata can use JSON. Records, indexes, row selections and original results use binary formats. Object references pin an immutable version, its length and its digest.
+Advancers:   Checkpointer (CAS) -> C   Indexer (atomic) -> Q   Writer -> I
 
-A query pins one history, schema and generation plus the recent rows it needs. A new checkpoint or a table drop can change what later callers open. Existing readers keep the earlier objects until their work finishes. Garbage collection needs proof that an object has no remaining owner, including a pinned reader or a publication with an uncertain outcome. An object listing alone cannot supply that proof.
+Durability:  Survives local-volume  Survives process crash via WAL replay;
+             loss                   lost if local volume is permanently lost
 
-## Resource policy
+Queries:     |<=========== Indexed mode (pins Q) ==========>|
+             |<========== Real-time mode (pins Q + delta through I) =====>|
+```
 
-Reads, writes and maintenance share the host's CPU, memory, disk and object-store bandwidth. Indexing needs capacity to advance Q. Checkpoints need capacity to advance C and release old WAL and memory. The engine isolates CPU across five dedicated runtimes (`read`, `write`, `index`, `checkpoint` and `maintenance`), bounds each runtime's blocking pool, and lowers OS scheduling priority for background checkpoint, maintenance and index threads on Linux so foreground queries retain CPU priority. The engine also reserves memory and disk capacity for indexing and checkpoints even during a large scan or compaction.
+**Why three watermarks**:
+- Separating `I` from `Q` and `C` keeps write latency independent of indexing
+  and object-store uploads.
+- Separating `Q` from `C` lets queries reuse precomputed visibility over recent
+  in-memory mutations without forcing frequent small checkpoints.
+- Crash recovery replays local WAL above `C` to restore acknowledged writes;
+  permanent local-volume loss can lose writes in `(C, I]`.
 
-Operators configure two primary capacity knobs: `resources.memory_limit` and `resources.local_disk_space`. When omitted, the engine detects container or host memory and budgets 75% of it (minimum 512 MiB, fallback 4 GiB if detection is unavailable), and defaults local disk space to 32 GiB (minimum 2 GiB). From these two limits, the engine derives five static memory partitions and five local disk partitions at startup:
+### Base + Tail and asynchronous Merge-on-Write
 
-- **Maintenance (`M_maint`)**: Fixed floor for checkpoint encoding, sorting, uploads, compaction and garbage collection. Reads and writes cannot borrow from this partition.
-- **Write buffer (`M_write`)**: Retained raw batches, indexed tail snapshots and in-memory primary-key directory layers.
-- **Wait queue (`W_wait`)**: Bounded memory for pending write batches waiting under backpressure.
-- **Query execution (`M_query`)**: Memory reserved for SQL planning, scanning, hashing and sorting. One shared retention reservation also covers each cache backing borrowed by queries. Each borrower counts that backing once against its per-query logical bound.
-- **Read cache (`M_cache`)**: One foyer HybridCache for immutable Arrow columns, sealed Tail blocks, decoded metadata, and verified compressed bytes. This partition bounds indexed resident weight plus backend index and transient memory. Foyer owns S3-FIFO eviction and WriteOnEviction disk spill. Only compressed bytes can spill. Query retention leases keep borrowed allocations alive after eviction. Immutable obsolete entries leave through normal eviction; cache occupancy does not control snapshot lifetime or remote-object garbage collection.
+KivoDB organizes each table as an immutable columnar **Base** (`<= C`) paired
+with an in-memory **Indexed Tail** (`(C, Q]`) and a short unindexed **Delta**
+(`(Q, I]`). Rather than pure Merge-on-Read (MoR) or synchronous Merge-on-Write
+(MoW), KivoDB uses **asynchronous Merge-on-Write with bounded delta
+resolution**:
 
-The managed default assigns the remaining memory to the read cache after bounding the other owners. Let L be `resources.memory_limit`. Let M0 be `max(L / 10, 128 MiB)`. The original write, waiting-write and query shares W0, J0 and Q0 divide L minus M0 in proportions 30/90, 5/90 and 35/90, with floors of 64, 16 and 64 MiB. The engine computes integer bytes and applies these caps:
+- **Why not pure Merge-on-Read**: Pure MoR appends mutations cheaply, but every
+  analytical scan must globally hash- or sort-deduplicate primary keys across
+  overlapping files.
+- **Why not synchronous Merge-on-Write**: Updating deletion bitmaps inside the
+  foreground write commit pushes primary-key directory lookups onto `Put`
+  latency.
+- **KivoDB's hybrid trade-off**: Foreground `Put` advances `I` after local WAL
+  durability alone. Background indexing (`Q`) performs in-memory MoW by
+  resolving superseded base row positions against the local exact primary-key
+  directory, and checkpoints (`C`) persist those positions as per-file deletion
+  bitmaps. `Indexed` queries pay zero deduplication cost, while `RealTime`
+  queries resolve only the bounded `(Q, I]` delta. Maintaining the local exact
+  primary-key directory is therefore mandatory to power MoW deletion bitmaps,
+  even though high-QPS public point reads are not a primary goal.
 
-| Owner | Default capacity |
-| --- | --- |
-| Maintenance | `min(M0, 1 GiB)` |
-| Write | `min(W0, 1280 MiB, 64 MiB + L / 9)` |
-| Waiting writes | `min(J0, 128 MiB, 16 MiB + L / 128)` |
-| Query | `min(Q0, max(192 MiB, L / 4), 3 GiB)` |
-| Cache | L minus the effective capacities of the other owners |
+## Storage formats and object lifetime
 
-The default per-query maximum is half the effective query capacity, with a 16 MiB floor. A 12 GiB managed limit gives queries 3,072 MiB and the cache 6,800 MiB. A 64 GiB limit gives the cache 60,032 MiB. Explicit leaf overrides take precedence. The cache receives the remainder only when its capacity is not explicit. Startup rejects `query.cache.memory_bytes` below 32 MiB, including zero, in standalone and managed configurations with or without local disk caching. Validation never rounds an invalid explicit cache capacity up.
+Arrow holds uncheckpointed in-memory batches; Vortex stores immutable columnar
+files on S3-compatible object storage. One manifest binds files, schema, exact
+directory artifacts, pruning statistics, deletions, and original results into
+one generation. JSON is restricted to small control metadata so pointers stay
+inspectable, while records, indexes, selections, Bloom filters, and results use
+binary formats. Object references pin immutable version, length, and digest.
 
-Detailed subsystem settings remain optional overrides. Validation rejects overrides whose combined demand exceeds the configured memory or local disk limit. `Database::capacity_profile()` reports the derived partition sizes and effective concurrency bounds.
+Queries pin one history, schema, generation, and required memory runs. Later
+checkpoints or drops never reclaim objects held by active readers. Garbage
+collection requires positive proof that no manifest, pending publication, or
+pinned reader references an object; listing remote objects finds candidates but
+never proves safety to delete.
 
-Within `M_write`, a process-wide credit pool manages write backpressure. Each active table receives an exclusive credit floor and borrows extra capacity from a shared floating pool. Released credits return to the floating pool first. When a table cannot fit a write batch, the engine triggers an urgent checkpoint on the table holding the most floating credits and queues the request within `W_wait` until credits are released or the write's admission timeout expires.
+## Resource isolation policy
 
-Admission accounts for retained bytes as well as task count. A small slice can keep a large buffer alive. A cancelled request can leave I/O in flight. In both cases, the work that holds the resource keeps its reservation until release. Budgets guide admission and leave headroom for dependency allocations and the operating system.
+Reads, writes, indexing, checkpoints, and maintenance share host CPU, memory,
+and local disk. KivoDB isolates them so heavy scans or compaction cannot starve
+checkpoints, and write bursts cannot exhaust query memory.
 
-The [write path](write-path.md) defines how these watermarks advance. The [read path](read-path.md) defines the relation visible at each query boundary.
+- **CPU isolation**: Five dedicated async runtimes (`read`, `write`, `index`,
+  `checkpoint`, `maintenance`) each bound their blocking pools. On Linux,
+  `checkpoint` runs at slightly lower OS priority and `maintenance` at much
+  lower priority, while `read`, `write`, and `index` keep default priority.
+  Foreground queries and `Q` progress stay ahead under contention without
+  starving `C` progress.
+- **Static memory and disk partitioning**: When operators set
+  `resources.memory_limit` or `resources.local_disk_space`, startup derives
+  five static memory partitions (maintenance, write buffer, wait queue, query
+  execution, read cache) and five local disk partitions (WAL, exact directory,
+  spill, read cache, temporary build space). When omitted, standalone subsystem
+  defaults remain in effect.
+- **Cache receives the memory remainder**: Maintenance, write, wait, and query
+  execution need bounded ceilings, whereas analytical latency scales directly
+  with read-cache residency.
+- **Write backpressure and retained-byte accounting**: A process-wide write
+  credit pool pairs per-table floors with a shared floating pool, queueing
+  overflow in bounded wait memory and triggering urgent checkpoints to reclaim
+  credits. Admission tracks retained backing bytes until in-flight buffers and
+  cancelled I/O actually finish.
+
+See [write-path.md](write-path.md) for watermark progression and recovery, and
+[read-path.md](read-path.md) for visibility, pruning, and caching.

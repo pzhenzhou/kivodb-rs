@@ -14,7 +14,6 @@ use super::checkpoint_state::CheckpointState;
 use super::compaction_state::{
     CommitLimits, Queue as CompactionQueue, State as CompactionState, Work as CompactionWork,
 };
-use super::input_shape::MutationKind;
 use super::lanes::{
     CheckpointHost, CheckpointLane, ExactCoordinator, GarbageState, Gate as GenericGate, IndexHost,
     IndexLane, IndexState, MaintenanceHost, MaintenanceLane, ServiceHealth,
@@ -316,11 +315,11 @@ pub(in crate::write) async fn lookup_mutation_rows(
     table: LogIdentity,
     capture: impl FnMut() -> Result<QuerySnapshot, EngineError> + Send + 'static,
     keys: Vec<crate::index::EncodedKey>,
-    fetch_rows: bool,
+    fields: Option<Arc<[crate::query::MutationField]>>,
 ) -> Result<crate::query::MutationRows, EngineError> {
     service
         .queries
-        .mutation_rows(table, capture, keys, fetch_rows)
+        .mutation_rows(table, capture, keys, fields)
         .await
 }
 
@@ -332,11 +331,12 @@ pub(in crate::write) enum Work {
 /// Partial mutation rows read at `observed` = I0 outside the commit owner.
 pub(in crate::write) struct PrefetchedMutation {
     pub(in crate::write) accepted: Arc<Accepted>,
-    pub(in crate::write) kind: MutationKind,
     pub(in crate::write) patch: RecordBatch,
     pub(in crate::write) keys: Vec<crate::index::EncodedKey>,
     pub(in crate::write) distinct: BTreeSet<crate::index::EncodedKey>,
     pub(in crate::write) digest: [u8; 32],
+    /// Delete only needs presence. Update needs these stored fields on both lookup attempts.
+    pub(in crate::write) fields: Option<Arc<[crate::query::MutationField]>>,
     pub(in crate::write) found: crate::query::MutationRows,
     pub(in crate::write) observed: u64,
     pub(in crate::write) lookup_elapsed: Duration,

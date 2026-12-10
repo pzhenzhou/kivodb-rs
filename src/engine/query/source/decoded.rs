@@ -13,6 +13,7 @@ use tokio::sync::OnceCell;
 use vortex::array::expr::{Expression, col, pack};
 use vortex::arrow::ArrowSessionExt;
 use vortex::dtype::Nullability;
+use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 
 use super::{BaseScan, FileScan, ScanOptions};
 use crate::domain::error::EngineError;
@@ -32,6 +33,7 @@ mod sizing;
 
 const WINDOW: usize = BLOCK_ROWS;
 
+mod exact;
 mod fill;
 mod load;
 mod materialize;
@@ -251,7 +253,7 @@ impl BaseScan {
         rows: &Range<u64>,
         options: &ScanOptions<'_>,
         filter: &Arc<ScanFilter>,
-        exact: Option<&[u64]>,
+        exact: Option<&StrictSortedBuffer<u64>>,
     ) -> Result<Option<SendableRecordBatchStream>, EngineError> {
         match self
             .try_decoded(cache, file, rows, options, filter, exact)
@@ -269,7 +271,7 @@ impl BaseScan {
         rows: &Range<u64>,
         options: &ScanOptions<'_>,
         filter: &Arc<ScanFilter>,
-        exact: Option<&[u64]>,
+        exact: Option<&StrictSortedBuffer<u64>>,
     ) -> Result<Option<SendableRecordBatchStream>, EngineError> {
         #[cfg(test)]
         if crate::query::dynamic::probe::reference(file.visibility.schema.identity()) {
@@ -356,7 +358,10 @@ impl BaseScan {
         }
         let block_count = exact.map_or(
             ((stop - 1) / WINDOW as u64 - rows.start / WINDOW as u64 + 1) as usize,
-            <[u64]>::len,
+            |ids| {
+                ids.chunk_by(|a, b| a / WINDOW as u64 == b / WINDOW as u64)
+                    .count()
+            },
         );
         let plan =
             MemoryConsumer::new("block elections").register(self.reads.registration.memory());
@@ -370,11 +375,6 @@ impl BaseScan {
         {
             return Ok(None);
         }
-        let mut blocks: Vec<u64> = match exact {
-            Some(ids) => ids.iter().map(|&id| id / WINDOW as u64).collect(),
-            None => (rows.start / WINDOW as u64..=(stop - 1) / WINDOW as u64).collect(),
-        };
-        blocks.dedup();
         let Some(reads) = self.fields(file, options, &slots, &slot_keys)? else {
             return Ok(None);
         };
@@ -385,6 +385,12 @@ impl BaseScan {
             .saturating_mul(block_count);
         plan.try_resize(physical_plan_bytes)
             .map_err(from_datafusion)?;
+        if let Some(ids) = exact {
+            return self
+                .exact_columns(file, cache, ids, reads, options.output, plan)
+                .await;
+        }
+        let blocks: Vec<_> = (rows.start / WINDOW as u64..=(stop - 1) / WINDOW as u64).collect();
         let keys: Vec<_> = blocks
             .iter()
             .flat_map(|&block| {
@@ -394,7 +400,7 @@ impl BaseScan {
                 })
             })
             .collect();
-        let lookup_only = exact.is_some() || options.fetch.is_some() || filter.prefer_pushed;
+        let lookup_only = options.fetch.is_some() || filter.prefer_pushed;
         if !lookup_only && !cache.observe(&keys)? {
             return Ok(None);
         }
@@ -459,21 +465,7 @@ impl BaseScan {
                 let keep = windows.mask(&r, &reads, &charge, &self.cache)?;
                 mask.append_buffer(&keep);
             }
-            let mut mask = mask.finish();
-            if let Some(ids) = exact {
-                let mut selected = BooleanBufferBuilder::new(range.len());
-                selected.append_n(range.len(), false);
-                for &id in &ids[ids.partition_point(|&i| i < range.start as u64)
-                    ..ids.partition_point(|&i| i < range.end as u64)]
-                {
-                    let index = id as usize - range.start;
-                    if !mask.value(index) {
-                        return Err(failure::corrupt("exact PK references an invisible row"));
-                    }
-                    selected.set_bit(index, true);
-                }
-                mask = selected.finish();
-            }
+            let mask = mask.finish();
             masks.push((range, mask));
         }
         #[cfg(test)]

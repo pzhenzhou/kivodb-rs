@@ -811,3 +811,58 @@ async fn m9_provenance_cleanup_flat_holey_view() {
     drop(result);
     assert_eq!(pool.reserved(), 0);
 }
+
+#[tokio::test]
+async fn exact_export_transfers_fresh_buffers_and_releases_external_owners() {
+    use arrow_array::UInt8Array;
+    use arrow_buffer::{Buffer, ScalarBuffer};
+
+    let source: ArrayRef = Arc::new(Int32Array::from(vec![17, 23]));
+    let ptr = source.to_data().buffers()[0].as_ptr();
+    let pool = crate::query::tests::registration().memory().clone();
+    let charge = MemoryConsumer::new("exact ownership").register(&pool);
+    let work = ReadCache::new(&Default::default(), tokio::runtime::Handle::current());
+    let read_source = read(&source);
+    let transferred =
+        super::exported(source, &read_source, &DataType::Int32, &charge, &work, None).unwrap();
+    assert_eq!(transferred.to_data().buffers()[0].as_ptr(), ptr);
+    drop(transferred);
+    // An externally owned slice can report just one visible byte of capacity
+    // while its bytes::Bytes owner retains an entire arena.
+    struct Arena {
+        bytes: Vec<u8>,
+        _lifetime: Arc<()>,
+    }
+    impl AsRef<[u8]> for Arena {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+    let lifetime = Arc::new(());
+    let parent = Arc::downgrade(&lifetime);
+    let external = bytes::Bytes::from_owner(Arena {
+        bytes: vec![42; 1 << 20],
+        _lifetime: lifetime,
+    })
+    .slice(4096..4097);
+    let ptr = external.as_ptr();
+    let array: ArrayRef = Arc::new(UInt8Array::new(
+        ScalarBuffer::from(Buffer::from(external)),
+        None,
+    ));
+    let read_source = read(&array);
+    let detached =
+        super::exported(array, &read_source, &DataType::UInt8, &charge, &work, None).unwrap();
+    assert_ne!(detached.to_data().buffers()[0].as_ptr(), ptr);
+    assert!(parent.upgrade().is_none());
+    assert_eq!(
+        detached
+            .as_any()
+            .downcast_ref::<UInt8Array>()
+            .unwrap()
+            .value(0),
+        42
+    );
+    drop(detached);
+    assert_eq!(pool.reserved(), 0);
+}

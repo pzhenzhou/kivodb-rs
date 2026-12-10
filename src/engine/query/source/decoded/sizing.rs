@@ -39,6 +39,51 @@ pub(super) fn payload(
     }
 }
 
+/// Charge the dictionary backing and the payload of the selected codes. Inspect only
+/// materialized view headers; expanding a large compressed dictionary to size it
+/// would require a reservation before its size was known.
+pub(super) fn exact_payload(
+    array: &Encoded,
+    target: &DataType,
+    session: &VortexSession,
+    ctx: &mut ExecutionCtx,
+) -> Result<Option<usize>, EngineError> {
+    if let Some(shared) = array.as_opt::<Shared>() {
+        return exact_payload(shared.current_array_ref(), target, session, ctx);
+    }
+    if matches!(target, DataType::Utf8 | DataType::Utf8View)
+        && let Some(dict) = array.as_opt::<Dict>()
+        && dict.values().len() > super::WINDOW
+    {
+        let Some(values) = dict.values().as_opt::<VarBinView>() else {
+            return Ok(None);
+        };
+        if !dict.values().is_host() || array.len() > super::WINDOW {
+            return Ok(None);
+        }
+        let codes = session
+            .arrow()
+            .execute_arrow(dict.codes().clone(), None, ctx)
+            .map_err(from_vortex)?;
+        let codes = arrow_cast::cast(&codes, &DataType::UInt64).map_err(failure::corrupt)?;
+        let codes = codes
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .expect("UInt64 cast");
+        let mut bytes = usize::try_from(dict.values().nbytes()).map_err(failure::corrupt)?;
+        for code in codes.iter().flatten() {
+            let index = usize::try_from(code).map_err(failure::corrupt)?;
+            let view = values
+                .views()
+                .get(index)
+                .ok_or_else(|| failure::corrupt("dictionary code outside values"))?;
+            bytes = bytes.saturating_add(view.len() as usize);
+        }
+        return Ok(Some(bytes));
+    }
+    payload(array, target, session, ctx)
+}
+
 fn lengths(
     array: &Encoded,
     session: &VortexSession,

@@ -184,7 +184,7 @@ impl PhysicalColumn {
         let Ownership::Producer { pool, reservation } = &self.owner else {
             return Err(failure::corrupt("column already published"));
         };
-        let pins = BufferPins::new(self.bytes, stats);
+        let pins = BufferPins::decoded(self.bytes, stats);
         reservation.free();
         let pin = pins
             .acquire(pool)

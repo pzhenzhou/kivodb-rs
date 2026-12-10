@@ -176,23 +176,44 @@ pub(super) fn selected(
     materialization
         .try_grow(conversion_bound(&taken)?)
         .map_err(from_datafusion)?;
+    let result = convert(&taken, read, target, work, phase)?;
+
+    // The converter can reuse selected metadata or validity. Keep both charges
+    // until it finishes, then transfer all surviving capacity to one owner.
+    drop(taken);
+    drop(input);
+    let result = arrow_array::make_array(strings::compact_views(result.to_data())?);
+    let result = own(result, materialization, provenance)?;
+    drop(gather);
+    Ok(result)
+}
+
+/// Convert selected physical rows. Callers own the input through conversion and
+/// transfer or compact surviving buffers before returning a batch.
+fn convert(
+    input: &ArrayRef,
+    read: &FieldRead,
+    target: &DataType,
+    work: &ReadCache,
+    phase: ColumnPhase,
+) -> Result<ArrayRef, EngineError> {
     let whole_rows = match &read.materialization {
         Materialization::Declared(field)
-            if storage::shredding::is_shredded(field, taken.data_type()) =>
+            if storage::shredding::is_shredded(field, input.data_type()) =>
         {
-            taken.len()
+            input.len()
         }
         _ => 0,
     };
     let timer = work.column_conversion(phase, whole_rows);
     let result = match &read.materialization {
         Materialization::Declared(field) => {
-            storage::shredding::decode(taken.clone(), field).map_err(failure::corrupt)?
+            storage::shredding::decode(input.clone(), field).map_err(failure::corrupt)?
         }
-        Materialization::Typed(target) => extract::widen_typed_array(&taken, target)?,
+        Materialization::Typed(target) => extract::widen_typed_array(input, target)?,
         Materialization::Path(root, spec) => {
-            if storage::shredding::is_shredded(root, taken.data_type()) {
-                let variant = storage::shredding::variant_view(&taken).map_err(failure::corrupt)?;
+            if storage::shredding::is_shredded(root, input.data_type()) {
+                let variant = storage::shredding::variant_view(input).map_err(failure::corrupt)?;
                 extract::extract_variant_path(
                     &variant,
                     spec.variant_path(),
@@ -200,11 +221,11 @@ pub(super) fn selected(
                     &spec.name,
                 )?
             } else {
-                extract::extract_from_unshredded(&taken, spec)?
+                extract::extract_from_unshredded(input, spec)?
             }
         }
         Materialization::Partial(spec) => {
-            let parts = taken
+            let parts = input
                 .as_any()
                 .downcast_ref::<StructArray>()
                 .ok_or_else(|| failure::corrupt("partial path struct"))?;
@@ -227,13 +248,6 @@ pub(super) fn selected(
         result
     };
     drop(timer);
-    // The converter can reuse selected metadata or validity. Keep both charges
-    // until it finishes, then transfer all surviving capacity to one owner.
-    drop(taken);
-    drop(input);
-    let result = arrow_array::make_array(strings::compact_views(result.to_data())?);
-    let result = own(result, materialization, provenance)?;
-    drop(gather);
     Ok(result)
 }
 
@@ -259,6 +273,91 @@ fn conversion_bound(array: &ArrayRef) -> Result<usize, EngineError> {
         .saturating_add(slots(&data).saturating_mul(32))
         .saturating_add(1024)
         .saturating_mul(8))
+}
+
+/// Missing-field exports already contain precisely the requested rows. A Vortex
+/// export can still reference an external segment or dictionary arena.
+pub(super) fn exported(
+    input: ArrayRef,
+    read: &FieldRead,
+    target: &DataType,
+    charge: &MemoryReservation,
+    cache: &ReadCache,
+    provenance: Option<&Arc<Provenance>>,
+) -> Result<ArrayRef, EngineError> {
+    let conversion = charge.new_empty();
+    let unchanged = unchanged(&input, read);
+    let output = if unchanged && input.data_type() == target {
+        input
+    } else {
+        conversion
+            .try_grow(conversion_bound(&input)?)
+            .map_err(from_datafusion)?;
+        if unchanged {
+            arrow_cast::cast(&input, target).map_err(failure::corrupt)?
+        } else {
+            convert(&input, read, target, cache, ColumnPhase::Output)?
+        }
+    };
+    let data = output.into_data();
+    let logical = data
+        .get_slice_memory_size()
+        .map_err(failure::corrupt)?
+        .saturating_add(sizing::view_payload_bytes(&data));
+    let owner = charge.new_empty();
+    let headers = data
+        .get_array_memory_size()
+        .saturating_sub(data.get_buffer_memory_size());
+    let bound = logical
+        .saturating_add(headers)
+        .saturating_add(1024)
+        .saturating_mul(4);
+    owner.try_grow(bound).map_err(from_datafusion)?;
+    let data = if data.get_array_memory_size() > bound {
+        // A slice or view may retain far more than the selected bytes. Rebase it
+        // before transferring buffers. Arrow GC handles variadic view arenas.
+        let mut selected =
+            arrow_data::transform::MutableArrayData::new(vec![&data], false, data.len());
+        selected
+            .try_extend(0, 0, data.len())
+            .map_err(failure::corrupt)?;
+        strings::compact_views(selected.freeze())?
+    } else {
+        data
+    };
+    let array = arrow_array::make_array(owned_export_buffers(data)?);
+    own(array, owner, provenance)
+}
+
+fn owned_export_buffers(data: ArrayData) -> Result<ArrayData, EngineError> {
+    use arrow_buffer::{Buffer, NullBuffer};
+    fn owned(buffer: Buffer) -> Buffer {
+        // into_mutable succeeds only for unique Arrow allocations with zero
+        // pointer offset. An external owner's reported capacity can hide a parent.
+        match buffer.into_mutable() {
+            Ok(buffer) => buffer.into(),
+            Err(buffer) => Buffer::from_slice_ref(&buffer),
+        }
+    }
+    let (dtype, len, nulls, offset, buffers, children) = data.into_parts();
+    let nulls = nulls.map(|n| {
+        let bits = n.into_inner();
+        let (offset, len) = (bits.offset(), bits.len());
+        NullBuffer::new(BooleanBuffer::new(owned(bits.into_inner()), offset, len))
+    });
+    ArrayData::builder(dtype)
+        .len(len)
+        .offset(offset)
+        .nulls(nulls)
+        .buffers(buffers.into_iter().map(owned).collect())
+        .child_data(
+            children
+                .into_iter()
+                .map(owned_export_buffers)
+                .collect::<Result<_, _>>()?,
+        )
+        .build()
+        .map_err(failure::corrupt)
 }
 
 #[cfg(test)]

@@ -18,7 +18,7 @@ use crate::query::error::from_datafusion;
 use crate::query::memory::GrantedQueryPool;
 use crate::query::registry::{Registering, Registry};
 use crate::query::request::QueryLimits;
-use crate::query::{QueryMetrics, QueryService, QuerySnapshot, Visibility};
+use crate::query::{MutationField, QueryMetrics, QueryService, QuerySnapshot, Visibility};
 
 pub(crate) struct MutationRows {
     pub present: BTreeSet<EncodedKey>,
@@ -35,7 +35,7 @@ impl QueryService {
         table: LogIdentity,
         capture: impl FnMut() -> Result<QuerySnapshot, EngineError> + Send + 'static,
         keys: Vec<EncodedKey>,
-        fetch: bool,
+        fields: Option<Arc<[MutationField]>>,
     ) -> Result<MutationRows, EngineError> {
         let service = self.clone();
         self.read
@@ -102,7 +102,7 @@ impl QueryService {
                     .map(|(key, _)| key)
                     .collect();
                 let mut batches = Vec::new();
-                if fetch {
+                if let Some(fields) = fields {
                     let context = service.context(
                         &registration,
                         &snapshot,
@@ -111,12 +111,20 @@ impl QueryService {
                             threads: std::num::NonZeroUsize::MIN,
                         },
                     );
-                    let all_columns: Vec<usize> = (0..context.schema.fields().len()).collect();
-                    let projection = FileProjection::from_indices(Some(&all_columns), None);
+                    let indices = bind_fields(&fields, snapshot.view().schema(), &context.schema)?;
+                    let output = Arc::new(
+                        context
+                            .schema
+                            .project(&indices)
+                            .map_err(crate::checkpoint::corrupt)?,
+                    );
+                    let projection = FileProjection::from_indices(Some(&indices), None);
+                    #[cfg(test)]
+                    let hits = service.hooks.mutation.lock().unwrap().apply(&output, hits);
                     let mut rows = RowFetch {
                         context: &context,
                         projection: &projection,
-                        output: &context.schema,
+                        output: &output,
                     }
                     .fetch(hits, Arc::new(TaskContext::default()))
                     .await?;
@@ -158,5 +166,100 @@ impl QueryService {
             })
             .await
             .map_err(crate::checkpoint::worker_error)?
+    }
+}
+
+fn bind_fields(
+    fields: &[MutationField],
+    definition: &crate::common::schema::TableDef,
+    schema: &arrow_schema::Schema,
+) -> Result<Vec<usize>, EngineError> {
+    if fields.is_empty() {
+        return Err(crate::checkpoint::corrupt("empty Update projection"));
+    }
+    fields
+        .iter()
+        .map(|field| {
+            let declared = definition.fields().get(field.index);
+            let physical = schema.fields().get(field.index);
+            match (declared, physical) {
+                (Some(d), Some(p)) if d.id == field.id && &d.name == p.name() => Ok(field.index),
+                _ => Err(crate::checkpoint::corrupt(
+                    "mutation projection does not match pinned schema",
+                )),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+impl crate::query::tests::MutationProbe {
+    fn apply(&mut self, output: &arrow_schema::Schema, mut hits: Vec<KeyHit>) -> Vec<KeyHit> {
+        use crate::query::tests::MutationFault;
+        if let Some(log) = &mut self.projections {
+            log.push(
+                output
+                    .fields()
+                    .iter()
+                    .map(|field| field.name().clone())
+                    .collect(),
+            );
+        }
+        match self.fault.take() {
+            Some(MutationFault::WrongOrdinal) => {
+                let KeyHit::Base(location) = &mut hits[0] else {
+                    panic!("expected Base key")
+                };
+                location.ordinal = (location.ordinal + 1) % 3;
+            }
+            Some(MutationFault::DuplicateTail) => {
+                let KeyHit::Tail(version) = &hits[0] else {
+                    panic!("expected Tail key")
+                };
+                hits.push(KeyHit::Tail(version.clone()));
+            }
+            Some(MutationFault::Missing) => {
+                hits.pop();
+            }
+            None => {}
+        }
+        hits
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_projection_rejects_changed_id_or_missing_ordinal() {
+        let spec = crate::ddl::parse_create_table("CREATE TABLE stale (id BIGINT NOT NULL, x BIGINT NOT NULL, value DYNAMIC, PRIMARY KEY(id))").unwrap().spec;
+        let def = spec
+            .compile(
+                LogIdentity {
+                    table_id: "stale".into(),
+                    history_epoch: "h".into(),
+                },
+                &Default::default(),
+            )
+            .unwrap();
+        let schema = crate::storage::relation::table_schema(&def);
+        let id = def.fields()[0].id;
+        assert_eq!(
+            bind_fields(&[MutationField { index: 0, id }], &def, &schema).unwrap(),
+            [0]
+        );
+        for fields in [
+            vec![],
+            vec![MutationField {
+                index: 0,
+                id: def.fields()[1].id,
+            }],
+            vec![MutationField { index: 10, id }],
+        ] {
+            assert!(matches!(
+                bind_fields(&fields, &def, &schema),
+                Err(EngineError::Corruption { .. })
+            ));
+        }
     }
 }

@@ -104,14 +104,14 @@ Peak mixed-load round (Round 3) of `device-rich` on one AWS EC2 `m5.xlarge` (`4 
 
 | Operation | Load | p50 | p99 |
 | --- | --- | ---: | ---: |
-| Query (`indexed` / `real_time`) | `24.0 QPS` (7 SQL families) | `9.8–58.2 ms` | `30.6–204.9 ms` |
-| Query (`wait_indexed`) | `24.0 QPS` (`await_queryable`) | `10.5–58.5 ms` | `39.3–131.6 ms` |
-| Write `insert` | `85%` of `12,000 rows/s` | `8.9 ms` | `30.0 ms` |
-| Write `update` (partial) | `10%` of `12,000 rows/s` | `25.1 ms` | `78.5 ms` |
-| Write `correct` (dynamic) | `3%` of `12,000 rows/s` | `8.7 ms` | `28.4 ms` |
-| Write `delete` | `2%` of `12,000 rows/s` | `6.0 ms` | `40.9 ms` |
+| Query (`indexed` / `real_time`) | `24.0 QPS` (7 SQL families) | `7.2–56.0 ms` | `25.7–159.1 ms` |
+| Query (`wait_indexed`) | `24.0 QPS` (`await_queryable`) | `7.7–56.1 ms` | `34.3–151.4 ms` |
+| Write `insert` | `85%` of `12,000 rows/s` | `7.9 ms` | `26.4 ms` |
+| Write `update` (partial) | `10%` of `12,000 rows/s` | `15.6 ms` | `55.4 ms` |
+| Write `correct` (dynamic) | `3%` of `12,000 rows/s` | `7.9 ms` | `28.1 ms` |
+| Write `delete` | `2%` of `12,000 rows/s` | `5.0 ms` | `30.8 ms` |
 
-Round 3 resource usage: `59.2%` avg / `86.3%` peak CPU, `5.93 GiB` peak RSS, and `1.04 GiB` peak local disk. See [docs/benchmark.md](docs/benchmark.md) for full results, SQL queries, sizing guidance, and reproduction steps.
+Round 3 resource usage: `54.5%` avg / `84.8%` peak CPU, `6.37 GiB` peak RSS, and `1.03 GiB` peak local disk. See [docs/benchmark.md](docs/benchmark.md) for full results, SQL queries, sizing guidance, and reproduction steps.
 
 ## Build
 

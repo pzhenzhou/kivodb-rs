@@ -695,11 +695,24 @@ pub(crate) mod tests {
             .unwrap()
     }
 
+    pub(crate) enum MutationFault {
+        WrongOrdinal,
+        DuplicateTail,
+        Missing,
+    }
+
+    #[derive(Default)]
+    pub(crate) struct MutationProbe {
+        pub fault: Option<MutationFault>,
+        pub projections: Option<Vec<Vec<String>>>,
+    }
+
     /// Test-only control points in the query task. No wall-clock waits.
     #[derive(Default)]
     pub(crate) struct Hooks {
         pub(crate) work: Arc<super::plan_cache::PlanningWork>,
         pub spill_files: AtomicUsize,
+        pub mutation: Mutex<MutationProbe>,
         pub planners: Mutex<std::collections::VecDeque<Hold>>,
         pub sessions: AtomicUsize,
         pub hold: Mutex<Option<Hold>>,
@@ -788,6 +801,12 @@ pub(crate) mod tests {
 pub(crate) mod base_tests;
 
 pub(crate) use self::exec::MutationRows;
+
+/// A stored top-level field bound against the write's accepted schema.
+pub(crate) struct MutationField {
+    pub index: usize,
+    pub id: crate::common::schema::FieldId,
+}
 
 #[cfg(test)]
 pub(crate) fn sql_functions() -> [datafusion::logical_expr::ScalarUDF; 3] {

@@ -1,55 +1,116 @@
 # Write path, WAL and checkpoints
 
-The [architecture](architecture.md) defines the ingested (I), indexed (Q) and checkpointed (C) watermarks. All three belong to one table history. The write path advances each watermark at the point where the engine can guarantee its meaning.
+The [architecture](architecture.md) defines the `I`, `Q`, and `C` watermarks.
+This document explains the write-path protocol choices, system boundaries, and
+design rationale.
 
-## One decision per batch
+## Protocol choices and system boundaries
 
-The writer validates every input row against the table schema, including rows that a later mutation will replace. It reserves space for preparation, the write-ahead log (WAL) and the retained batch. Independent batches can prepare concurrently. One commit owner decides their order within a history. For an `Update` or `Delete` that needs existing rows, the engine prefetches matching rows concurrently outside the serial commit loop through the committed prefix up to I, waiting in FIFO order on query memory (`M_query`) when memory is momentarily tight. When the prepared mutation reaches the commit owner, it revalidates only the concurrent interval committed since prefetch and re-runs the lookup only if an overlapping primary key changed.
+| Stage | Protocol choice | System boundary and why |
+| --- | --- | --- |
+| **Admission** | Reserve write memory before WAL append and revision assignment; queue in bounded wait memory or reject on timeout. | Rejecting before WAL append prevents unaccepted batches from polluting commit order. Once admitted, completion belongs to the engine: caller cancellation stops waiting, not accepted work. |
+| **Commit order** | Prepare batches concurrently; serialize commit decisions through one commit owner per history. | Keeps schema validation and prefetch parallel while guaranteeing one linear revision sequence and deterministic within-batch tie-breaking. |
+| **Read-modify-write** | For `Update` and `Delete`, prefetch matching rows concurrently outside the commit loop up to `I`, then revalidate only the concurrent interval committed since prefetch. | Prevents object-store or cache lookups from blocking all writes, while re-running lookup on overlapping key changes preserves serializable order. |
+| **Durability (`I`)** | Append decided effects and original results together to local WAL; group-commit concurrent `Put` batches while isolating `Update`/`Delete`. | Decided effects let recovery replay partial updates without re-reading old rows; original results preserve operation-ID lookup after WAL reclamation. |
+| **Uncertain WAL write** | Halt write progression across the entire write service until recovery confirms the durable sequence. | Assigning revisions on top of an unknown WAL tail risks silent data loss or divergent history across restarts. |
 
-Write requests (`Put`, `Update` and `Delete`) carry an optional `timeout` that defaults to `write.admission_timeout`. Asynchronous submission (`submit_*`) waits in the bounded write-credit queue when the process-wide write buffer is full. While waiting, the engine requests an urgent checkpoint on the table holding the largest floating credit share and wakes waiting tables in round-robin order as checkpoints release memory. If the deadline expires or the wait queue is full, submission returns `EngineError::AdmissionTimeout` or a resource exhaustion error before appending to the WAL or assigning a revision. Non-blocking callers can use `try_submit_*` to reject immediately instead of waiting.
+## Ordered batch semantics
 
-An upsert replaces the entire row with the same primary key. A partial update preserves omitted columns and replaces each supplied non-key column, including an explicit SQL NULL. A delete removes the matching row. Updates and deletes skip absent keys. Within one batch, later occurrences of a key take precedence. A successful request that matches no keys still has a revision and an original result.
+Every batch is atomic and validates every input row against the table schema,
+including rows superseded later in the same batch.
 
-The WAL records the decided effects and original result together. Recovery can therefore reproduce a partial update without looking up old values again. Grouping several batches for one disk synchronization amortizes its cost. Each batch keeps its revision, input order and result. The writer publishes I only after durable append and complete ingestion. It acknowledges the batch at that point.
+- `Put` replaces the full row; `Update` preserves omitted columns and replaces
+  supplied non-key columns (including explicit SQL NULL); `Delete` removes
+  matching rows. Updates and deletes skip absent keys.
+- Later occurrences of a primary key within a batch win. A successful request
+  matching zero keys still receives a revision and original result.
+- Repeating a write submits a new mutation rather than acting idempotently;
+  callers resolve uncertain outcomes by operation identity.
+- The writer advances `I` and acknowledges a batch only after durable WAL
+  append and complete in-memory publication.
 
-The same atomicity rule governs SQL ingestion. One INSERT statement maps to one ordered batch. All input must fit and pass validation before submission. If a later row fails, earlier rows from the statement cannot become visible.
+## Publish an indexed prefix (`Q`)
 
-Admission transfers completion responsibility to the engine. A caller that stops waiting can resolve the original operation by identity. Submitting the same data again requests another mutation. If the engine cannot determine the outcome of a WAL write, it stops advancing that history until recovery establishes the durable sequence.
+The indexer is the in-memory Merge-on-Write boundary. It takes a consecutive
+interval above `Q`, selects each typed primary key's last mutation by
+`(revision, input_order)`, removes superseded in-memory rows from the live
+selection, and resolves checkpointed predecessors in batches against the exact
+primary-key directory to mark their file positions as hidden in an in-memory
+overlay. A delete hides an old row without supplying a new one.
 
-## Publish an indexed prefix
+**Why publication is atomic**: The indexer publishes new keys, live rows, and
+hidden base positions together in one immutable view. Publishing a replacement
+before hiding its predecessor lets concurrent scans double-count the record;
+hiding the predecessor first temporarily loses it. Existing readers keep their
+previous view while the next view builds.
 
-The indexer takes a consecutive interval above Q. For each typed primary key it selects the last mutation by revision and then by position within the batch. It removes superseded in-memory rows from the live selection. For keys that replace a checkpointed row, it resolves the old file and row position in batches against the exact primary-key directory and records that position as hidden. Deletion-page verification during this lookup reuses the shared read cache and runs cold origin misses with bounded concurrency on the index object client so remote I/O does not stall Q. A delete can hide an old row without supplying a new one.
+## Build a checkpoint (`C`) and compact
 
-The indexer publishes the new keys, live rows and hidden positions together. Publishing the replacement before hiding its predecessor would let a scan count both. Publishing only the deletion would temporarily lose the record. Readers keep their previous complete view while the indexer builds the next one.
+Checkpoints materialize an indexed prefix into immutable remote files without
+scaling workspace cost to total backlog:
 
-## Build a checkpoint
+1. **Freeze one bounded anchor (`C < T ≤ Q`)**: Select the oldest bounded
+   anchor so encoding memory, sort space, and temporary disk stay independent
+   of total write lag, scheduling follow-up rounds immediately if backlog
+   remains.
+2. **Resolve PK winners before clustering sort**: Reduce repeated keys through
+   `T` before sorting by clustering order; sorting first could reorder repeated
+   keys and select the wrong winner.
+3. **Carry forward untouched files (persistent Merge-on-Write)**: Write new
+   columnar files in final order, keep unaffected files intact, and persist
+   positional deletion bitmaps against their original file identities instead
+   of equality-delete files. Incremental cost stays proportional to new writes
+   rather than table size.
+4. **Update directory, statistics, and original results**: Stream primary-key
+   directory changes, file statistics, and operation results through bounded
+   workspaces. Zero-surviving-row revisions still record results so callers can
+   resolve them after WAL reclamation.
+5. **Upload and freeze one manifest under pre-reserved budgets**: Upload
+   immutable artifacts with bounded concurrency and freeze one manifest with
+   one publication identity. Budget exhaustion leaves the installed generation
+   intact.
 
-The indexer records bounded incremental checkpoint anchors whenever accumulated indexed bytes or rows cross `checkpoint.batch_bytes` or `checkpoint.batch_rows`. A single checkpoint round freezes one bounded anchor prefix so checkpoint memory, sort space and temporary disk stay independent of total uncheckpointed write backlog.
+Before swapping the manifest pointer, the engine prepares the replacement base
+and rebases only surviving indexed entries with `revision > T` (avoiding a full
+rebuild from raw batches) so local visibility remains continuous.
 
-1. Pin the installed manifest and select the oldest bounded anchor target revision T with C < T ≤ Q. Later writes cannot change this input.
-2. Resolve primary-key winners through T before sorting the surviving new rows by the declared clustering order. Sorting first could change the winner for a repeated key.
-3. Write the new columnar files. Assign row positions in their final file order. Carry forward untouched files and record deletions against their original file identities.
-4. Stream primary-key directory changes through a bounded external sorted run to update the exact primary-key directory, pruning statistics and original operation-result coverage. Even a revision with no surviving rows needs its result after WAL reclamation.
-5. Upload encoded files with bounded concurrency (`checkpoint.upload_concurrency`), streaming immutable memory-mapped primary-key shards directly without a second temporary copy or double hashing. Delete each local temporary file as soon as object storage confirms it, and freeze one manifest with the complete set of references and one publication identity. Reserve encoding memory, temporary disk and upload capacity before producing the corresponding output. A build that exceeds its budget leaves the installed generation intact.
-
-Before replacing the current manifest pointer, the engine prepares the surviving indexed tail above T by filtering and rebasing only the entries with revision greater than T instead of rebuilding from raw batches. If uncheckpointed revisions remain after local installation, the maintenance lane schedules the next incremental round immediately.
-
-An incremental checkpoint reuses unaffected data files. Compaction handles larger rewrites independently. Compaction can publish a new generation at the same C because it changes physical positions while preserving the logical rows. It publishes relocated key entries and deletion information with the replacement files. A row position has meaning only in its own file.
+**Why compaction is separate**: Compaction rewrites physical files
+asynchronously at the same `C` (new generation with relocated PK entries and
+remapped deletions). Because row ordinals are file-local, publishing relocated
+keys and deletions in the same generation keeps pinned readers consistent while
+preventing large rewrites from blocking `C` advancement or WAL reclamation.
 
 ## Publish, confirm and install
 
-The publisher uploads immutable objects and conditionally replaces the table's current manifest pointer against the pinned parent. This compare-and-swap prevents an old publisher from overwriting a newer generation. Before that change, the engine prepares the replacement base and the indexed rows above T so that local installation preserves one continuous view.
+Publishers upload immutable objects first, then conditionally replace the
+table's current manifest pointer via compare-and-swap (CAS) against the pinned
+parent.
 
-| Outcome | Action |
+| CAS outcome | Protocol action |
 | --- | --- |
-| The store confirms the change, or the pointer identifies the exact proposal | Install the matching base, index and surviving tail together. Advance C to T. |
-| The store definitively rejects the first attempt | Keep the installed generation. Resolve a stale parent before preparing another publication. |
-| The response is lost and the outcome is unknown | Retain the original proposal, objects and publication identity. Read the pointer to confirm, or conditionally fence the original parent so the delayed write can no longer succeed. |
+| **Confirmed** or pointer matches the exact proposal | Atomically install base, index, and surviving tail; advance `C` to `T`. |
+| **Definitively rejected** on first attempt | Keep the installed generation; resolve a stale parent before retrying. |
+| **Response lost (unknown outcome)** | Retain the proposal, objects, and publication identity; confirm by reading the pointer or conditionally fence the original parent before retrying. |
 
-Reading the old pointer once cannot settle an unknown outcome. The original request can still arrive after the read. A replacement proposal or early cleanup could then leave the published manifest pointing at missing objects.
+**Why a single pointer read cannot settle an unknown outcome**: The delayed
+original CAS request can still arrive after a read sees the old pointer.
+Retrying or deleting objects before conditionally fencing the original parent
+could leave a later-committed manifest pointing at missing objects.
 
-## Recover and reclaim
+## Recovery and reclamation boundaries
 
-Startup fences prior publishers and reads the catalog and table pointers. It verifies the selected manifest, schema, exact-key coverage and original results before making the history available. It then replays the consecutive WAL suffix above the checkpoint into private state. A gap, corrupt object or missing active history fails recovery. Only complete recovery opens admission.
+Startup conditionally fences prior publishers on catalog and table pointers,
+verifies the manifest, schema, exact primary-key coverage, and operation-result
+root coverage, and replays the consecutive local WAL suffix above `C` into
+private state. Any WAL gap, corrupt object, or missing active history fails
+startup; admission opens only after complete recovery.
 
-A crash before remote publication leaves the previous checkpoint authoritative. A crash after remote publication uses the new checkpoint, even if the previous process never installed it locally. During normal operation, WAL reclamation requires confirmed local installation and release by required WAL consumers. Remote object reclamation separately accounts for current manifests, pending publications and pinned readers. These separate rules keep an old query readable while the writer releases log space.
+**Crash boundary**: A crash before remote CAS keeps the previous checkpoint
+authoritative; a crash after remote CAS adopts the new checkpoint even if local
+installation never finished.
+
+**Why WAL reclamation and remote GC use separate rules**: Local WAL reclamation
+depends on confirmed local checkpoint installation and required WAL consumers.
+Remote object GC separately tracks current manifests, pending publications, and
+pinned readers. Separating them lets writers free local log space while slow
+queries finish over older remote generations.
