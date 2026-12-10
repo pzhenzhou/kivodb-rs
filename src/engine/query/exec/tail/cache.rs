@@ -7,14 +7,13 @@
 //! eliminates repeated per-query micro-batch concatenation and binary Variant decoding
 //! without retaining any `RawRecord` or `q_lease` references.
 use std::collections::HashMap;
-use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use arrow_array::{Array, ArrayRef, UInt64Array};
+use arrow_array::{Array, ArrayRef};
 use arrow_schema::SchemaRef;
-use arrow_select::{concat, take};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
 
+use super::{Rows, TailMemory, memory as stage_memory};
 #[cfg(test)]
 use crate::common::identity::LogIdentity;
 use crate::domain::error::EngineError;
@@ -22,19 +21,19 @@ use crate::domain::failure;
 use crate::domain::record::RecordBody;
 use crate::query::cache::columns::{BorrowedColumn, PhysicalColumn};
 use crate::query::cache::store::{CacheKey as Key, CacheValue as Value, Store};
+use crate::query::cache::strings;
 use crate::query::cache::tail_block::{BorrowedTail, RevisionSpan, TailField};
 pub(in crate::query) use crate::query::cache::tail_block::{SealedTailBlock, TailBlockKey};
-use crate::query::dynamic::extract::{self as dynamic_extract, VirtualDynamicColumn};
+use crate::query::dynamic::extract::VirtualDynamicColumn;
+use crate::query::error;
 use crate::query::snapshot::QuerySnapshot;
 use crate::query::source::filter::ScanFilter;
-use crate::query::{error, memory};
 use crate::storage::runs::TailBounds;
-use crate::storage::{self, LeaseKey};
 
 /// Number of contiguous revisions coalesced into one sealed analytical Tail block.
 pub(in crate::query) const BLOCK_REVISIONS: u64 = 64;
 
-/// Maximum rows coalesced into a single sealed block to keep memory and take vectors bounded.
+/// Maximum rows coalesced into a single sealed block to bound column and bitmap allocations.
 const MAX_BLOCK_ROWS: usize = 8192;
 
 /// Minimum surviving rows (or 25% of block) to amortize full-block virtual Dynamic caching.
@@ -75,11 +74,38 @@ impl SealedTailBlock {
     }
 }
 
+pub(super) enum SealedColumn {
+    Cached(BorrowedColumn),
+    Owned(ArrayRef),
+}
+
+impl SealedColumn {
+    pub(super) fn part(&self) -> &ArrayRef {
+        match self {
+            Self::Cached(column) => column.part(0),
+            Self::Owned(array) => array,
+        }
+    }
+
+    pub(super) fn select(
+        &self,
+        rows: &Rows,
+        mem: &TailMemory,
+        multiple: bool,
+    ) -> Result<ArrayRef, EngineError> {
+        match self {
+            Self::Cached(column) => rows.cached(column, mem, multiple),
+            Self::Owned(array) => rows.apply(array, mem),
+        }
+    }
+}
+
 pub(super) struct SealedRead<'a> {
     pub block: &'a SealedTailBlock,
     pub cache: &'a TailCache,
     pub snapshot: &'a QuerySnapshot,
     pub pool: &'a Arc<dyn MemoryPool>,
+    pub mem: &'a TailMemory,
 }
 
 impl SealedRead<'_> {
@@ -95,11 +121,7 @@ impl SealedRead<'_> {
         )
     }
 
-    pub(super) fn select_column(
-        &self,
-        index: usize,
-        rows: Option<&[u64]>,
-    ) -> Result<ArrayRef, EngineError> {
+    pub(super) fn column(&self, index: usize) -> Result<SealedColumn, EngineError> {
         let tail = self.snapshot.view().tail();
         let array = |span: &RevisionSpan| {
             let raw = tail
@@ -126,45 +148,32 @@ impl SealedRead<'_> {
             .ok_or_else(|| failure::corrupt("empty sealed Tail"))?;
         let target = array(first)?.data_type().clone();
         let slot = self.slot(index, Vec::new(), target);
-        let full = self.cache.field(slot, self.pool, || {
+        self.cache.field(slot, self.pool, || {
             let parts = self
                 .block
                 .spans
                 .iter()
                 .map(array)
                 .collect::<Result<Vec<_>, _>>()?;
-            let staging = MemoryConsumer::new("Tail concatenation").register(self.pool);
-            let bytes = parts
-                .iter()
-                .map(|a| a.get_array_memory_size())
-                .fold(256usize, usize::saturating_add);
-            staging.try_grow(bytes).map_err(error::from_datafusion)?;
-            let refs = parts.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
-            let combined = concat::concat(&refs).map_err(failure::corrupt)?;
-            let owner = Arc::new(AssertUnwindSafe(staging));
-            let data = if let Some(provenance) = memory::provenance(self.pool) {
-                provenance
-                    .pin(
-                        combined.to_data(),
-                        owner.clone(),
-                        LeaseKey::of(&owner),
-                        bytes,
-                        |_| true,
-                    )
-                    .map_err(error::from_datafusion)?
+            let bytes = parts.iter().try_fold(0usize, |sum, a| {
+                stage_memory::value_bytes(a).map(|n| sum.saturating_add(n))
+            })?;
+            let owner = self
+                .mem
+                .reserve(stage_memory::allocation(bytes, &parts[0]))?;
+            let combined = stage_memory::concat(&parts)?;
+            if parts.len() > 1 && stage_memory::copies_values(combined.data_type()) {
+                self.mem.own(combined, owner)
             } else {
-                storage::pin_data(combined.to_data(), &mut |_| Ok(owner.clone()))
-                    .map_err(failure::corrupt)?
-            };
-            Ok(arrow_array::make_array(data))
-        })?;
-        select_rows(&full, rows)
+                self.mem.detach(&combined)
+            }
+        })
     }
 
     pub(super) fn virtual_column(
         &self,
         spec: &VirtualDynamicColumn,
-        rows: Option<&[u64]>,
+        rows: &Rows,
         needed: usize,
     ) -> Result<(ArrayRef, u64), EngineError> {
         let slot = self.slot(
@@ -173,32 +182,22 @@ impl SealedRead<'_> {
             spec.target_type.clone(),
         );
         if let Some(hit) = self.cache.hit(&slot, self.pool)? {
-            return Ok((select_rows(&hit, rows)?, 0));
+            return Ok((rows.cached(&hit, self.mem, true)?, 0));
         }
         if needed < CACHE_FILL_MIN_ROWS && needed.saturating_mul(4) < self.block.rows {
-            let input = self.select_column(spec.source_index, rows)?;
-            return Ok((
-                dynamic_extract::extract_from_unshredded(&input, spec)?,
-                needed as u64,
-            ));
+            let source = self.column(spec.source_index)?;
+            let _space = self.mem.reserve(rows.gather_bound(source.part())?)?;
+            let input = rows.gather(source.part(), false)?;
+            return Ok((self.mem.extract(&input, spec)?, needed as u64));
         }
         let mut decoded = 0;
         let full = self.cache.field(slot, self.pool, || {
-            let input = self.select_column(spec.source_index, None)?;
+            let source = self.column(spec.source_index)?;
+            let input = source.part();
             decoded = self.block.rows as u64;
-            dynamic_extract::extract_from_unshredded(&input, spec)
+            self.mem.extract(input, spec)
         })?;
-        Ok((select_rows(&full, rows)?, decoded))
-    }
-}
-
-fn select_rows(array: &ArrayRef, rows: Option<&[u64]>) -> Result<ArrayRef, EngineError> {
-    match rows {
-        Some(rows) => {
-            let indices = UInt64Array::from_iter_values(rows.iter().copied());
-            take::take(array.as_ref(), &indices, None).map_err(failure::corrupt)
-        }
-        None => Ok(array.clone()),
+        Ok((full.select(rows, self.mem, true)?, decoded))
     }
 }
 
@@ -311,11 +310,12 @@ impl TailCache {
         Ok(Some(borrowed))
     }
 
-    fn hit(&self, key: &Key, pool: &Arc<dyn MemoryPool>) -> Result<Option<ArrayRef>, EngineError> {
-        if let Some(column) = self.store.borrow_column(key, pool)? {
-            return column.pin_part(0).map(Some);
-        }
-        Ok(None)
+    fn hit(
+        &self,
+        key: &Key,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Result<Option<BorrowedColumn>, EngineError> {
+        self.store.borrow_column(key, pool)
     }
 
     #[cfg(test)]
@@ -333,9 +333,9 @@ impl TailCache {
         key: Key,
         pool: &Arc<dyn MemoryPool>,
         mut build: impl FnMut() -> Result<ArrayRef, EngineError>,
-    ) -> Result<ArrayRef, EngineError> {
+    ) -> Result<SealedColumn, EngineError> {
         if let Some(array) = self.hit(&key, pool)? {
-            return Ok(array);
+            return Ok(SealedColumn::Cached(array));
         }
         // All fills run synchronously on the current CPU slot and never wait on
         // I/O or quotas. Virtual fills only depend on declared slots.
@@ -344,13 +344,50 @@ impl TailCache {
             pending.entry(key.clone()).or_default().clone()
         };
 
+        let mut compact = || -> Result<ArrayRef, EngineError> {
+            let array = build()?;
+            if !matches!(
+                array.data_type(),
+                arrow_schema::DataType::Utf8
+                    | arrow_schema::DataType::Utf8View
+                    | arrow_schema::DataType::BinaryView
+            ) {
+                return Ok(array);
+            }
+            let reserve = MemoryConsumer::new("Tail private views").register(pool);
+            let bytes = stage_memory::value_bytes(&array)?.saturating_add(
+                if array.data_type() == &arrow_schema::DataType::Utf8 {
+                    array.len().saturating_mul(16)
+                } else {
+                    0
+                },
+            );
+            reserve
+                .try_grow(stage_memory::allocation(bytes, &array))
+                .map_err(error::from_datafusion)?;
+            let private = strings::private_strings(array)?;
+            let compact = arrow_array::make_array(strings::compact_views(private.into_data())?);
+            // A refused fill can escape directly. Its new descriptors and arenas
+            // keep this reservation. GC can reuse validity and inline descriptors.
+            let actual = compact.get_array_memory_size();
+            if actual > reserve.size() {
+                return Err(failure::corrupt(
+                    "Tail private views exceeded reserved bound",
+                ));
+            }
+            reserve.shrink(reserve.size() - actual);
+            let owner = Arc::new(std::panic::AssertUnwindSafe(reserve));
+            crate::storage::pin_data(compact.into_data(), &mut |_| Ok(owner.clone()))
+                .map(arrow_array::make_array)
+                .map_err(failure::corrupt)
+        };
         let mut direct = None;
         let result = flight
             .get_or_init(|| {
                 if let Some(block) = self.store.borrow_column(&key, pool)? {
                     return Ok(Some(block));
                 }
-                let input = crate::query::cache::strings::private_strings(build()?)?;
+                let input = compact()?;
                 let staging = MemoryConsumer::new("sealed Tail field").register(pool);
                 let mut column = PhysicalColumn::new(pool, &staging);
                 match column.append(&input, self.store.entry_limit()) {
@@ -374,10 +411,10 @@ impl TailCache {
         }
         drop(pending);
         match result? {
-            Some(col) => col.reborrow(pool)?.pin_part(0),
+            Some(col) => col.reborrow(pool).map(SealedColumn::Cached),
             None => match direct {
-                Some(owned) => Ok(owned),
-                None => crate::query::cache::strings::private_strings(build()?),
+                Some(owned) => Ok(SealedColumn::Owned(owned)),
+                None => compact().map(SealedColumn::Owned),
             },
         }
     }
@@ -504,7 +541,7 @@ async fn oversized_virtual_result_stays_outside_resident_tail_budget() {
     let result = cache
         .field(key.clone(), &pool, || Ok(column.clone()))
         .unwrap();
-    assert!(Arc::ptr_eq(&result, &column));
+    assert!(Arc::ptr_eq(result.part(), &column));
     // A refused fill belongs to its query. A waiter must own its own scratch.
     let other = QueryMemory::new(&Default::default())
         .unwrap()
@@ -529,10 +566,199 @@ async fn oversized_virtual_result_stays_outside_resident_tail_budget() {
         let waiter = cache
             .field(key.clone(), &other, || Ok(second.clone()))
             .unwrap();
-        assert!(Arc::ptr_eq(&leader.join().unwrap(), &column));
-        assert!(Arc::ptr_eq(&waiter, &second));
+        assert!(Arc::ptr_eq(leader.join().unwrap().part(), &column));
+        assert!(Arc::ptr_eq(waiter.part(), &second));
     });
     let mut sample = crate::query::sample::CacheWorkSample::default();
     store.observe(&mut sample);
     assert_eq!(sample.resident_charged_bytes, 0);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn sixteen_contiguous_sealed_rows_release_the_block_before_coalescing() {
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_buffer::BooleanBuffer;
+    use arrow_select::coalesce::BatchCoalescer;
+
+    let registration = crate::query::tests::registration();
+    let pool = registration.memory();
+    let mem = TailMemory::new(&registration);
+    let cache = TailCache::new(8 << 20).await;
+    let key = Key::TailPath(
+        TailBlockKey {
+            identity: LogIdentity {
+                table_id: "events".into(),
+                history_epoch: "retention".into(),
+            },
+            anchor_run: crate::common::identity::RunId::fresh(),
+            block_index: 0,
+            row_block: 0,
+        },
+        TailField {
+            source: 1,
+            path: vec![],
+            target: arrow_schema::DataType::Int64,
+        },
+    );
+    let initial = pool.reserved();
+    drop(
+        cache
+            .field(key.clone(), pool, || {
+                Ok(Arc::new(Int64Array::from_iter_values(0..4096)))
+            })
+            .unwrap(),
+    );
+    let column = cache
+        .hit(&key, pool)
+        .unwrap()
+        .expect("resident sealed field");
+    let text_key = match &key {
+        Key::TailPath(block, _) => Key::TailPath(
+            block.clone(),
+            TailField {
+                source: 2,
+                path: vec![],
+                target: arrow_schema::DataType::Utf8View,
+            },
+        ),
+        _ => unreachable!(),
+    };
+    let text = cache
+        .field(text_key.clone(), pool, || {
+            Ok(Arc::new(arrow_array::StringViewArray::from_iter_values(
+                (0..4096).map(|_| "long enough for an external arena"),
+            )))
+        })
+        .unwrap();
+    let SealedColumn::Cached(text) = text else {
+        panic!("resident string field")
+    };
+    let view = text
+        .part(0)
+        .as_any()
+        .downcast_ref::<arrow_array::StringViewArray>()
+        .unwrap();
+    assert_eq!(view.data_buffers().len(), 1);
+    assert_eq!(view.data_buffers()[0].len(), view.total_buffer_bytes_used());
+    let all = Rows::All(4096);
+    for field in [&column, &text] {
+        let selected = all.cached(field, &mem, true).unwrap();
+        let original = field.part(0).to_data();
+        let selected = selected.to_data();
+        for (a, b) in original.buffers().iter().zip(selected.buffers()) {
+            assert_eq!(a.as_ptr(), b.as_ptr());
+        }
+    }
+    let rows = Rows::from_bits(BooleanBuffer::collect_bool(4096, |i| {
+        (500..516).contains(&i)
+    }));
+    let ids = rows.cached(&column, &mem, true).unwrap();
+    let names = rows.cached(&text, &mem, true).unwrap();
+    assert_ne!(
+        ids.to_data().buffers()[0].as_ptr(),
+        column.part(0).to_data().buffers()[0].as_ptr()
+    );
+    assert_ne!(
+        names.to_data().buffers()[1].as_ptr(),
+        text.part(0).to_data().buffers()[1].as_ptr()
+    );
+    drop((column, text));
+    cache.store.tiers().unwrap().remove(&key);
+    cache.store.tiers().unwrap().remove(&text_key);
+    assert!(cache.hit(&key, pool).unwrap().is_none());
+    let result = RecordBatch::try_from_iter([("id", ids), ("name", names)]).unwrap();
+    assert!(
+        pool.reserved() <= initial + 4096,
+        "guard must release the cache pin before push_batch"
+    );
+    let mut coalescer = BatchCoalescer::new(result.schema(), 1024);
+    coalescer.push_batch(result).unwrap();
+    assert!(coalescer.next_completed_batch().is_none());
+    coalescer.finish_buffered_batch().unwrap();
+    let out = coalescer.next_completed_batch().unwrap();
+    assert_eq!(
+        out.column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .values()
+            .as_ref(),
+        (500..516).collect::<Vec<_>>()
+    );
+    drop(out);
+    drop(coalescer);
+    assert_eq!(pool.reserved(), initial);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn sparse_nested_fields_release_dictionary_and_list_storage() {
+    use arrow_array::types::Int64Type;
+    use arrow_array::{Int64Array, ListArray, StringArray, StructArray};
+    use arrow_buffer::BooleanBuffer;
+    use arrow_schema::{DataType, Field};
+    let reg = crate::query::tests::registration();
+    let mem = TailMemory::new(&reg);
+    let pool = reg.memory();
+    let initial = pool.reserved();
+    let store = TailCache::new(8 << 20).await;
+    let list: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(
+        (0..1024).map(|i| Some(vec![Some(i), Some(i + 1)])),
+    ));
+    let structure: ArrayRef = Arc::new(StructArray::from(vec![(
+        Arc::new(Field::new("points", list.data_type().clone(), false)),
+        list.clone(),
+    )]));
+    let strings =
+        StringArray::from_iter_values((0..1024).map(|i| format!("a long dictionary value {i}")));
+    let dictionary = arrow_cast::cast(
+        &strings,
+        &DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8View)),
+    )
+    .unwrap();
+    for array in [
+        list,
+        structure,
+        dictionary,
+        Arc::new(Int64Array::from_iter_values(0..1024)) as ArrayRef,
+    ] {
+        let key = Key::TailPath(
+            TailBlockKey {
+                identity: LogIdentity {
+                    table_id: "nested".into(),
+                    history_epoch: "1".into(),
+                },
+                anchor_run: crate::common::identity::RunId::fresh(),
+                block_index: 0,
+                row_block: 0,
+            },
+            TailField {
+                source: 1,
+                path: vec![],
+                target: array.data_type().clone(),
+            },
+        );
+        let column = store
+            .field(key.clone(), pool, || Ok(array.clone()))
+            .unwrap();
+        let rows = Rows::from_bits(BooleanBuffer::collect_bool(1024, |i| {
+            [5, 131, 700].contains(&i)
+        }));
+        let result = column.select(&rows, &mem, true).unwrap();
+        drop(column);
+        store.store.tiers().unwrap().remove(&key);
+        let mut counters = crate::query::sample::CacheWorkSample::default();
+        store.store.observe(&mut counters);
+        assert_eq!(counters.query_retained_bytes, Some(0));
+        assert!(pool.reserved() < initial + 70000);
+        for (row, id) in [5, 131, 700].into_iter().enumerate() {
+            assert_eq!(
+                datafusion::common::ScalarValue::try_from_array(&result, row).unwrap(),
+                datafusion::common::ScalarValue::try_from_array(&array, id).unwrap()
+            );
+        }
+        drop(result);
+        assert_eq!(pool.reserved(), initial);
+    }
 }

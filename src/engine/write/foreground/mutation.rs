@@ -17,7 +17,7 @@ use super::table_core::{
 use crate::common::config::WriteShape;
 use crate::domain::error::EngineError;
 use crate::index::{EncodedKey, KeyCodec};
-use crate::query::{Increment, MutationRows, QuerySnapshot, Visibility};
+use crate::query::{Increment, MutationField, MutationRows, QuerySnapshot, Visibility};
 use crate::wal::{Mutation, MutationKind, PutPayload, RecordBody};
 
 pub(super) fn delete_digest(mutations: &[Mutation]) -> [u8; 32] {
@@ -43,19 +43,20 @@ fn match_rows(
     let codec = KeyCodec::new(definition.limits());
     let mut positions = BTreeMap::new();
     for (batch_index, batch) in source.batches.iter().enumerate() {
-        for key in codec
-            .bind(definition, batch)
-            .map_err(input::invalid)?
-            .encode_primary()
-            .map_err(input::invalid)?
-        {
-            if !source.present.contains(&key.key)
-                || positions
-                    .insert(key.key, (batch_index, key.input_ordinal as usize))
-                    .is_some()
-            {
-                return Err(crate::checkpoint::corrupt("mutation lookup key mismatch"));
-            }
+        let mut row = 0;
+        let mut mismatch = false;
+        codec
+            .visit_partial_primary(definition, batch, |key| {
+                if !source.present.contains(&key)
+                    || positions.insert(key, (batch_index, row)).is_some()
+                {
+                    mismatch = true;
+                }
+                row += 1;
+            })
+            .map_err(input::invalid)?;
+        if mismatch {
+            return Err(crate::checkpoint::corrupt("mutation lookup key mismatch"));
         }
     }
     if positions.len() != source.present.len() {
@@ -187,6 +188,10 @@ async fn prefetch(
         .map_err(|_| failed())?;
     let (patch, keys, digest) =
         input::partial(&table.definition, &records, &config.dynamic, kind, columns)?;
+    let fields = match kind {
+        Kind::Delete => None,
+        Kind::Update => Some(stored_fields(&table.definition, &patch)?),
+    };
     let distinct = keys.iter().cloned().collect::<BTreeSet<_>>();
     drop(permit);
     let lookup_started = Instant::now();
@@ -199,23 +204,46 @@ async fn prefetch(
             Ok(QuerySnapshot::new(view, delta.map(Increment::new)))
         },
         distinct.iter().cloned().collect(),
-        kind == Kind::Update,
+        fields.clone(),
     )
     .await?;
     let observed = found.observed;
     let lookup_elapsed = lookup_started.elapsed();
     Ok(PrefetchedMutation {
         accepted,
-        kind,
         patch,
         keys,
         distinct,
         digest,
+        fields,
         found,
         observed,
         lookup_elapsed,
         ready: Instant::now(),
     })
+}
+
+/// Store full locator roots, including siblings of nested key leaves.
+fn stored_fields(
+    definition: &crate::common::schema::TableDef,
+    patch: &RecordBatch,
+) -> Result<Arc<[MutationField]>, EngineError> {
+    let primary = definition
+        .key(definition.primary_key())
+        .ok_or_else(|| input::invalid("missing primary key"))?;
+    let stored = definition.fields().iter().enumerate().filter(|(_, field)| {
+        primary
+            .fields
+            .iter()
+            .any(|path| path.0.first() == Some(&field.id))
+            || patch.column_by_name(&field.name).is_none()
+    });
+    Ok(stored
+        .map(|(index, field)| MutationField {
+            index,
+            id: field.id,
+        })
+        .collect())
 }
 
 fn has_conflict(table: &Table, observed: u64, distinct: &BTreeSet<EncodedKey>) -> bool {
@@ -251,11 +279,11 @@ fn has_conflict(table: &Table, observed: u64, distinct: &BTreeSet<EncodedKey>) -
 pub(super) async fn finish(prefetched: PrefetchedMutation) -> Result<Prepared, EngineError> {
     let PrefetchedMutation {
         accepted,
-        kind,
         patch,
         keys,
         distinct,
         digest,
+        fields,
         mut found,
         observed,
         lookup_elapsed,
@@ -279,7 +307,7 @@ pub(super) async fn finish(prefetched: PrefetchedMutation) -> Result<Prepared, E
                 Ok(QuerySnapshot::new(view, delta.map(Increment::new)))
             },
             distinct.into_iter().collect(),
-            kind == Kind::Update,
+            fields.clone(),
         )
         .await?;
         base_files = base_files.saturating_add(found.base_files);
@@ -294,8 +322,8 @@ pub(super) async fn finish(prefetched: PrefetchedMutation) -> Result<Prepared, E
         .acquire_owned()
         .await
         .map_err(|_| failed())?;
-    let (batch, mutations, effect_digest) = match kind {
-        Kind::Delete => {
+    let (batch, mutations, effect_digest) = match fields {
+        None => {
             let mutations: Vec<_> = keys
                 .iter()
                 .filter(|key| found.present.remove(*key))
@@ -308,13 +336,10 @@ pub(super) async fn finish(prefetched: PrefetchedMutation) -> Result<Prepared, E
             let effect = delete_digest(&mutations);
             (None, mutations, effect)
         }
-        Kind::Update => {
+        Some(fields) => {
             let rows = match_rows(&found, &keys, &table.definition)?;
             let schema = crate::storage::relation::table_schema(&table.definition);
-            let primary = table
-                .definition
-                .key(table.definition.primary_key())
-                .ok_or_else(|| input::invalid("missing primary key"))?;
+            let mut stored = fields.iter().enumerate().peekable();
             let mut columns = Vec::with_capacity(schema.fields().len());
             let mut shape = WriteShape {
                 rows: rows.patch.len() as u64,
@@ -322,16 +347,14 @@ pub(super) async fn finish(prefetched: PrefetchedMutation) -> Result<Prepared, E
                 ..Default::default()
             };
             for (i, field) in schema.fields().iter().enumerate() {
-                let locator = primary
-                    .fields
-                    .iter()
-                    .any(|path| path.0[0] == table.definition.fields()[i].id);
-                let source = match patch.column_by_name(field.name()).filter(|_| !locator) {
-                    Some(col) => ColumnSource::Patch(col),
-                    None => {
-                        ColumnSource::Stored(found.batches.iter().map(|b| b.column(i)).collect())
-                    }
-                };
+                let source =
+                    if let Some((slot, _)) = stored.next_if(|(_, field)| field.index == i) {
+                        ColumnSource::Stored(found.batches.iter().map(|b| b.column(slot)).collect())
+                    } else {
+                        ColumnSource::Patch(patch.column_by_name(field.name()).ok_or_else(
+                            || crate::checkpoint::corrupt("missing Update patch column"),
+                        )?)
+                    };
                 let is_dynamic = table.definition.fields()[i].logical_type
                     == crate::common::schema::LogicalType::Dynamic;
                 source.measure(&rows, &mut shape, is_dynamic)?;

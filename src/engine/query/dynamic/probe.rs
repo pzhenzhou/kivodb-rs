@@ -9,6 +9,8 @@ use crate::common::identity::LogIdentity;
 #[derive(Default)]
 struct State {
     reference: bool,
+    unknown_exact_size: bool,
+    physical_projections: Vec<String>,
     output_gate: Option<Arc<OutputGate>>,
     view_routes: Vec<bool>,
     scans: Vec<(String, Option<String>, bool)>,
@@ -55,6 +57,26 @@ impl Trace {
 
     pub(crate) fn scans(&self) -> Vec<(String, Option<String>, bool)> {
         std::mem::take(&mut TRACES.lock().unwrap().get_mut(&self.0).unwrap().scans)
+    }
+
+    pub(crate) fn unknown_exact_size_once(&self) {
+        TRACES
+            .lock()
+            .unwrap()
+            .get_mut(&self.0)
+            .unwrap()
+            .unknown_exact_size = true;
+    }
+
+    pub(crate) fn physical_projections(&self) -> Vec<String> {
+        std::mem::take(
+            &mut TRACES
+                .lock()
+                .unwrap()
+                .get_mut(&self.0)
+                .unwrap()
+                .physical_projections,
+        )
     }
 
     pub(crate) fn unshred_calls(&self) -> u64 {
@@ -114,4 +136,18 @@ pub(in crate::query) async fn pause_output(history: &LogIdentity) {
         gate.entered.add_permits(1);
         gate.release.acquire().await.unwrap().forget();
     }
+}
+
+pub(in crate::query) fn physical_projection(history: &LogIdentity, expr: &Expression) {
+    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_epoch) {
+        state.physical_projections.push(expr.to_string());
+    }
+}
+
+pub(in crate::query) fn unknown_exact_size(history: &LogIdentity) -> bool {
+    TRACES
+        .lock()
+        .unwrap()
+        .get_mut(&history.history_epoch)
+        .is_some_and(|state| std::mem::take(&mut state.unknown_exact_size))
 }

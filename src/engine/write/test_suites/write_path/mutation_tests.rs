@@ -393,6 +393,28 @@ async fn correctness_dictionary_keys_survive_wal_and_checkpoint() {
         .unwrap();
     assert_eq!(r.original.affected_rows, 1);
     assert_eq!(rows(&w, "WHERE tenant=1 AND id=1").await[0].1, 42);
+    w.await_queryable(r.revision()).await.unwrap();
+    {
+        let definition = &w.inner.definition;
+        let codec = crate::index::KeyCodec::new(definition.limits());
+        let model = cols(&[1], Some(&[42]), Some(&[Some("c")]));
+        let expected = codec
+            .bind(definition, &model)
+            .unwrap()
+            .encode_row(0)
+            .unwrap();
+        let view = w.read_view().unwrap();
+        let actual = view
+            .roots()
+            .primary()
+            .get(&expected.primary)
+            .unwrap()
+            .keys
+            .as_ref()
+            .unwrap();
+        assert_eq!(actual.named, expected.named);
+        assert_eq!(actual.timeline, expected.timeline);
+    }
     let r = w
         .delete(Delete {
             keys: with_ids(&cols(&[1], None, None), keys),
@@ -460,6 +482,7 @@ async fn update_lookup_does_not_block_concurrent_put() {
         .expect("Put must commit while Update is paused outside commit loop")
         .unwrap();
     update.wait().await.unwrap();
+    assert_eq!(w.write_totals().mutation_relookups, 0);
     assert_eq!(
         rows(&w, "").await,
         vec![(1, 20, Some("init".into())), (2, 30, Some("two".into()))]
@@ -492,6 +515,14 @@ async fn concurrent_conflicting_update_relooks_up_and_preserves_both_columns() {
         .hooks
         .pause_mutation_lookup
         .store(true, Ordering::Release);
+    w.inner
+        .service
+        .queries
+        .hooks
+        .mutation
+        .lock()
+        .unwrap()
+        .projections = Some(Vec::new());
     let m2 = w
         .try_submit_update(Update {
             records: cols(&[1], None, Some(&[Some("from-m2")])),
@@ -522,5 +553,23 @@ async fn concurrent_conflicting_update_relooks_up_and_preserves_both_columns() {
     m2.wait().await.unwrap();
     assert_eq!(rows(&w, "").await, vec![(1, 99, Some("from-m2".into()))]);
     assert_eq!(w.write_totals().mutation_relookups, 1);
+    let projections = w
+        .inner
+        .service
+        .queries
+        .hooks
+        .mutation
+        .lock()
+        .unwrap()
+        .projections
+        .take()
+        .unwrap();
+    assert_eq!(projections.len(), 3);
+    assert_eq!(projections[0], projections[2]);
+    assert!(!projections[0].iter().any(|name| name == "value"));
+    assert!(!projections[1].iter().any(|name| name == "rank"));
     db.close().await.unwrap();
 }
+
+#[path = "mutation_projection_tests.rs"]
+mod projection;

@@ -19,6 +19,7 @@ pub(in crate::query) type RetentionPin = Arc<AssertUnwindSafe<Arc<Slot<Retention
 #[derive(Debug, Default)]
 pub(in crate::query) struct BackingStats {
     live: AtomicUsize,
+    decoded: AtomicUsize,
     retained: AtomicUsize,
 }
 
@@ -27,18 +28,26 @@ impl BackingStats {
         self.live.load(Ordering::Relaxed)
     }
 
+    pub(in crate::query) fn decoded(&self) -> usize {
+        self.decoded.load(Ordering::Acquire)
+    }
+
     pub(in crate::query) fn retained(&self) -> usize {
         self.retained.load(Ordering::Relaxed)
     }
 }
 
 struct Backing {
+    decoded: bool,
     bytes: usize,
     stats: Arc<BackingStats>,
 }
 
 impl Drop for Backing {
     fn drop(&mut self) {
+        if self.decoded {
+            self.stats.decoded.fetch_sub(self.bytes, Ordering::Release);
+        }
         self.stats.live.fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
@@ -93,9 +102,24 @@ pub(in crate::query) struct BufferPins {
 
 impl BufferPins {
     pub(in crate::query) fn new(bytes: usize, stats: Arc<BackingStats>) -> Self {
+        Self::tracked(bytes, stats, false)
+    }
+
+    pub(in crate::query) fn decoded(bytes: usize, stats: Arc<BackingStats>) -> Self {
+        Self::tracked(bytes, stats, true)
+    }
+
+    fn tracked(bytes: usize, stats: Arc<BackingStats>, decoded: bool) -> Self {
+        if decoded {
+            stats.decoded.fetch_add(bytes, Ordering::Release);
+        }
         stats.live.fetch_add(bytes, Ordering::Relaxed);
         Self {
-            backing: Arc::new(Backing { bytes, stats }),
+            backing: Arc::new(Backing {
+                bytes,
+                stats,
+                decoded,
+            }),
             borrowers: Mutex::default(),
         }
     }

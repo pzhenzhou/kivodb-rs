@@ -1,7 +1,13 @@
 //! Structural guards for byte ownership, admission, and verification boundaries.
+use std::sync::Arc;
+
+use vortex::buffer::Alignment;
 use vortex::layout::segments::SegmentSource;
 
-use super::{CacheKey, Hold, SegmentFixture, segment_fixture, segment_reader};
+use super::{
+    CacheKey, Hold, ObjectRef, QueryService, SegmentFixture, object, reads, segment_fixture,
+    segment_reader,
+};
 use crate::query::cache::verified::VerifiedBytes;
 
 #[tokio::test]
@@ -522,4 +528,55 @@ async fn bytes_above_spill_limit_stay_in_ram_until_eviction() {
     assert!(cache.store.disk(&evicted, len).await.is_none());
     assert_eq!(cache.sample().work.device_read_bytes, reads_before);
     cache.close().await;
+}
+
+pub(crate) async fn occupy_verified(service: &QueryService, bytes: usize) -> Vec<Arc<ObjectRef>> {
+    let cache = &service.cache;
+    cache.ready().await;
+    assert!(cache.store.can_demote());
+    let mut cold = Vec::new();
+    let mut payload = vec![11; bytes];
+    let prototype = object(&payload);
+    let key = CacheKey::Object { object: &prototype }.stored();
+    let weight = crate::query::cache::store::CacheKey::Stored(key).weight()
+        + VerifiedBytes::weight_for(bytes);
+    while cache.store.capacity - cache.store.usage() >= weight {
+        payload[..8].copy_from_slice(&(cold.len() as u64).to_le_bytes());
+        let object = object(&payload);
+        cache.admit_verified(
+            CacheKey::Object { object: &object }.stored(),
+            &payload,
+            Alignment::none(),
+        );
+        cold.push(object);
+        assert!(cold.len() <= cache.store.capacity / bytes + 1);
+    }
+    assert!(cold.len() * weight > cache.store.capacity * 85 / 100);
+    cold
+}
+
+pub(crate) async fn reload_displaced(service: &QueryService, cold: &[Arc<ObjectRef>]) {
+    let cache = &service.cache;
+    cache.store.tiers().unwrap().storage().wait().await;
+    let object = cold
+        .iter()
+        .find(|object| {
+            cache
+                .store
+                .memory(&CacheKey::Object { object }.stored())
+                .is_none()
+        })
+        .expect("an eligible Verified entry must be displaced");
+    let before = cache.sample().work.device_read_bytes.unwrap();
+    let bytes = cache
+        .object(
+            object,
+            &reads(),
+            |_| async { panic!("displaced Verified entry required an origin read") },
+            |bytes| Ok(bytes.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(crate::object_store::digest(&bytes), *object.digest());
+    assert!(cache.sample().work.device_read_bytes.unwrap() > before);
 }

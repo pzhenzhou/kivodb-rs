@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use arrow_schema::DataType;
+use datafusion::execution::memory_pool::MemoryConsumer;
 use futures_util::StreamExt;
 use vortex::array::VortexSessionExecute;
 use vortex::array::arrays::StructArray;
@@ -27,6 +28,25 @@ use crate::query::error::from_vortex;
 type Elected = (usize, ColumnFill, FieldRead);
 type Filled = (usize, BorrowedColumn);
 
+/// Buffer headers, alignment, validity and view descriptors can dominate an
+/// encoded zero-length payload. Struct children have the same row domain.
+/// A variable-cardinality child needs its own certified length.
+fn conversion_space(dtype: &DataType, rows: usize) -> Option<usize> {
+    let header = 2048usize.saturating_add(rows.div_ceil(8));
+    match dtype {
+        DataType::Struct(fields) => fields.iter().try_fold(header, |size, field| {
+            Some(size.saturating_add(conversion_space(field.data_type(), rows)?))
+        }),
+        DataType::Utf8 | DataType::Utf8View | DataType::Binary | DataType::BinaryView => {
+            Some(header.saturating_add(rows.saturating_mul(16)))
+        }
+        DataType::Boolean => Some(header.saturating_add(rows.div_ceil(8))),
+        _ => dtype
+            .primitive_width()
+            .map(|w| header.saturating_add(rows.saturating_mul(w))),
+    }
+}
+
 impl BaseScan {
     pub(super) async fn fill_elected(
         &self,
@@ -40,7 +60,6 @@ impl BaseScan {
         let charge = Arc::new(MemoryConsumer::new("decoded input segments").register(pool));
         let mut groups = BTreeMap::<u64, Vec<Elected>>::new();
         let mut result = Vec::new();
-        let staging = MemoryConsumer::new("ordered block fill").register(pool);
         for (index, owner, read) in elected {
             groups
                 .entry(read.key.block)
@@ -69,13 +88,19 @@ impl BaseScan {
             let end = ((first + span.len() as u64) * WINDOW as u64).min(total);
             let range = first * WINDOW as u64..end;
             let reads: Vec<_> = span[0].iter().map(|(_, _, r)| r.clone()).collect();
+            let promotion = span[0]
+                .first_mut()
+                .and_then(|(_, owner, _)| owner.speculative().then_some(owner));
             let Some(columns) = self
-                .fill_span(opened, &reads, range, &staging, &cache, phase)
+                .fill_span(opened, &reads, range, &cache, phase, promotion)
                 .await?
             else {
                 return Ok(None);
             };
-            for ((i, owner, _), column) in span.into_iter().flatten().zip(columns) {
+            for ((i, mut owner, _), column) in span.into_iter().flatten().zip(columns) {
+                if !owner.admit_column(&column)? {
+                    return Ok(None);
+                }
                 result.push((i, owner.publish(column)?));
             }
         }
@@ -87,10 +112,12 @@ impl BaseScan {
         opened: &VortexFile,
         fields: &[FieldRead],
         range: Range<u64>,
-        staging: &MemoryReservation,
         cache: &ColumnCache,
         phase: ColumnPhase,
+        mut promotion: Option<&mut ColumnFill>,
     ) -> Result<Option<Vec<PhysicalColumn>>, EngineError> {
+        let staging =
+            MemoryConsumer::new("ordered block fill").register(self.reads.registration.memory());
         let _fill_timer = self.cache.column_fill(phase);
         let projection = pack(
             fields
@@ -115,7 +142,7 @@ impl BaseScan {
             .flat_map(|_| {
                 fields
                     .iter()
-                    .map(|_| PhysicalColumn::new(self.reads.registration.memory(), staging))
+                    .map(|_| PhysicalColumn::new(self.reads.registration.memory(), &staging))
             })
             .collect();
         let mut pos = 0usize;
@@ -152,6 +179,19 @@ impl BaseScan {
                     })?;
                     return Ok(None);
                 }
+                if let Some(owner) = promotion.as_deref_mut() {
+                    let Some(headers) = conversion_space(read.field.data_type(), count) else {
+                        return Ok(None);
+                    };
+                    // Export, canonical strings and the owned physical copy may coexist.
+                    let bound = columns[0]
+                        .weight()
+                        .saturating_add(read.key.resident_bytes())
+                        .saturating_add(bytes.saturating_add(headers).saturating_mul(3));
+                    if !owner.reserve_promotion(bound)? {
+                        return Ok(None);
+                    }
+                }
                 if work.try_grow(bytes.saturating_mul(4)).is_err() {
                     return Ok(None);
                 }
@@ -182,4 +222,10 @@ impl BaseScan {
         }
         Ok(Some(columns))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn promotion_reserves_view_descriptors_even_for_an_empty_string_payload() {
+    assert!(conversion_space(&DataType::Utf8, WINDOW).unwrap() >= WINDOW * 16);
 }

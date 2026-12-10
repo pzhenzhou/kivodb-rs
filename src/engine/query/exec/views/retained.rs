@@ -25,7 +25,7 @@ const HEADER_ALLOWANCE: usize = 4096;
 // Arrow dictionary builders allocate a hash table even for one selected value.
 const DICTIONARY_SCRATCH: usize = 8192;
 
-pub(super) fn output(
+pub(in crate::query::exec) fn output(
     batch: RecordBatch,
     provenance: &storage::Provenance,
     charge: &MemoryReservation,
@@ -59,7 +59,47 @@ pub(super) fn output(
     .map_err(failure::corrupt)
 }
 
-fn detach(array: &ArrayRef, charge: &MemoryReservation) -> Result<ArrayRef, EngineError> {
+/// Visible payload, including referenced view and dictionary values, for kernel staging.
+pub(in crate::query::exec) fn copy_bytes(array: &ArrayRef) -> Result<usize, EngineError> {
+    let data = array.to_data();
+    logical_bytes(&data, 0, data.len(), Measure::Copy, &mut false)
+}
+
+pub(in crate::query::exec) fn fits_column(
+    array: &ArrayRef,
+    lease_bytes: usize,
+) -> Result<bool, EngineError> {
+    let mut inspection = Inspection::new(false);
+    inspection.array(array)?;
+    Ok(!inspection.detach
+        && inspection.retained.max(lease_bytes)
+            <= inspection
+                .logical
+                .saturating_mul(2)
+                .saturating_add(HEADER_ALLOWANCE))
+}
+
+pub(in crate::query::exec) fn fits_tracked(
+    array: &ArrayRef,
+    tracker: &storage::Provenance,
+) -> Result<bool, EngineError> {
+    let mut inspected = Inspection::new(!tracker.is_empty());
+    inspected.array(array)?;
+    let leased = tracker
+        .retained(&inspected.addresses[..inspected.address_count])
+        .map_err(from_datafusion)?;
+    Ok(!inspected.detach
+        && inspected.retained.max(leased)
+            <= inspected
+                .logical
+                .saturating_mul(2)
+                .saturating_add(HEADER_ALLOWANCE))
+}
+
+pub(in crate::query::exec) fn detach(
+    array: &ArrayRef,
+    charge: &MemoryReservation,
+) -> Result<ArrayRef, EngineError> {
     let data = array.to_data();
     let mut needs_compaction = false;
     let logical = logical_bytes(&data, 0, data.len(), Measure::Copy, &mut needs_compaction)?;

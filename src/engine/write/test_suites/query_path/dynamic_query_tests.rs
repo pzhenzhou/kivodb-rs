@@ -1118,5 +1118,8 @@ mod binding;
 #[path = "../write_path/decimal_tests.rs"]
 mod decimal_tests;
 
+#[path = "../cache/exact_demand.rs"]
+mod exact_demand;
+
 #[path = "dynamic_extract_tests.rs"]
 mod extract_tests;

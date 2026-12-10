@@ -223,21 +223,12 @@ impl BaseScan {
         charge
             .try_grow(std::mem::size_of_val(ordinals))
             .map_err(from_datafusion)?;
-        let selection = Selection::IncludeByIndex(
-            StrictSortedBuffer::try_new(Buffer::from(ordinals.to_vec()))
-                .map_err(failure::corrupt)?,
-        );
+        let sorted = StrictSortedBuffer::try_new(Buffer::from(ordinals.to_vec()))
+            .map_err(failure::corrupt)?;
         if let Some(cache) = self.cache.decoded_for(options.output) {
             let filter = Arc::new(filter::ScanFilter::default());
             if let Some(stream) = self
-                .decoded(
-                    cache,
-                    file,
-                    &(first..end),
-                    &options,
-                    &filter,
-                    Some(ordinals),
-                )
+                .decoded(cache, file, &(first..end), &options, &filter, Some(&sorted))
                 .await?
             {
                 return Ok(stream);
@@ -280,7 +271,7 @@ impl BaseScan {
             file,
             PreparedRows {
                 opened,
-                selection,
+                selection: Selection::IncludeByIndex(sorted),
                 rows: first..end,
                 charge,
             },
@@ -408,6 +399,8 @@ impl BaseScan {
                 path_filter.is_some(),
             );
             let source = Arc::new(VisibleFileSource {
+                #[cfg(test)]
+                history: Some(file.visibility.schema.identity().clone()),
                 path_filter,
                 projection,
                 dtype,
@@ -513,6 +506,8 @@ impl BaseScan {
             path_filter.is_some(),
         );
         let source = Arc::new(VisibleFileSource {
+            #[cfg(test)]
+            history: Some(file.visibility.schema.identity().clone()),
             path_filter,
             projection,
             dtype,
@@ -652,6 +647,8 @@ fn empty(schema: &SchemaRef) -> SendableRecordBatchStream {
 
 /// One file's Vortex source with its visible-row selection.
 struct VisibleFileSource {
+    #[cfg(test)]
+    history: Option<crate::common::identity::LogIdentity>,
     path_filter: Option<Expression>,
     projection: Option<Expression>,
     dtype: Option<DType>,
@@ -690,6 +687,10 @@ impl DataSource for VisibleFileSource {
                 Some(other) => vortex::array::expr::and(other, f.clone()),
                 None => f.clone(),
             });
+        }
+        #[cfg(test)]
+        if let Some(history) = &self.history {
+            super::dynamic::probe::physical_projection(history, &request.projection);
         }
         self.inner.scan(ScanRequest {
             selection: self.selection.clone(),

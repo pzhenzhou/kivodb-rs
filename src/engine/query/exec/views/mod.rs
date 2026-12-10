@@ -1,5 +1,5 @@
 //! Conservative internal string-view schema propagation.
-mod retained;
+pub(super) mod retained;
 #[cfg(test)]
 mod retained_tests;
 

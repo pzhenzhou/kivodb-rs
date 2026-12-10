@@ -35,17 +35,9 @@ enum BoundOp {
     GtEq,
 }
 
-/// Outcome of running a filter stage over a chunk.
-pub(in crate::query) enum RowSelectionOutcome {
-    Empty,
-    All,
-    Selected(Vec<u64>),
-}
-
-/// Outcome of Stage 2 (virtual Dynamic filter), carrying extracted filter columns for Stage 3 reuse.
+/// Virtual inputs have the compact real-stage survivor domain.
 pub(in crate::query) struct VirtualStageOutcome {
-    pub final_rows: RowSelectionOutcome,
-    pub stage2_relative: Option<Vec<u64>>,
+    pub relative: Option<BooleanBuffer>,
     pub extracted: HashMap<String, ArrayRef>,
 }
 
@@ -60,8 +52,8 @@ struct FilterStage {
 }
 
 impl FilterStage {
-    /// Evaluate the stage predicate and return surviving row offsets (`NULL` is false).
-    fn surviving_rows(&self, columns: Vec<ArrayRef>) -> Result<Vec<u64>, EngineError> {
+    /// Evaluate the stage predicate and return the survivor mask (`NULL` is false).
+    fn mask(&self, columns: Vec<ArrayRef>) -> Result<BooleanBuffer, EngineError> {
         let views = columns.iter().any(|a| a.data_type() == &DataType::Utf8View);
         let (batch, expr) = if views && let Some((schema, expr)) = &self.view {
             (conform::conform(columns, schema)?, expr)
@@ -78,10 +70,7 @@ impl FilterStage {
                 .collect::<Result<Vec<_>, _>>()?;
             (conform::conform(canonical, &self.schema)?, &self.expr)
         };
-        Ok(predicate_mask(expr, &batch)?
-            .set_indices()
-            .map(|i| i as u64)
-            .collect())
+        predicate_mask(expr, &batch)
     }
 }
 
@@ -244,6 +233,21 @@ impl ScanFilter {
         self.real_stage.is_some() || self.virtual_stage.is_some()
     }
 
+    /// Values, validity and normalized selection for each evaluated Tail stage.
+    pub(in crate::query) fn stage_widths(&self) -> (usize, usize) {
+        let width = |stage: &FilterStage| stage.real_cols.len() + stage.virtual_specs.len();
+        (
+            self.real_stage.as_ref().map_or(0, width),
+            self.virtual_stage.as_ref().map_or(0, width),
+        )
+    }
+
+    pub(in crate::query) fn mask_bytes(&self, rows: usize) -> usize {
+        let stages =
+            usize::from(self.real_stage.is_some()) + usize::from(self.virtual_stage.is_some());
+        stages * (3 * rows.div_ceil(8) + 192)
+    }
+
     /// Return `false` only when cached `RawRecord` bounds prove no row can match.
     pub(in crate::query) fn may_match_bounds(&self, bounds: &TailBounds) -> bool {
         for check in &self.bounds {
@@ -260,85 +264,42 @@ impl ScanFilter {
     /// Stage 1: evaluate real-column predicates before touching Dynamic `value`.
     pub(in crate::query) fn eval_real_stage(
         &self,
-        total_rows: usize,
         mut load_column: impl FnMut(usize) -> Result<ArrayRef, EngineError>,
-    ) -> Result<RowSelectionOutcome, EngineError> {
+    ) -> Result<Option<BooleanBuffer>, EngineError> {
         let Some(stage) = &self.real_stage else {
-            return Ok(RowSelectionOutcome::All);
+            return Ok(None);
         };
         let mut columns = Vec::with_capacity(stage.real_cols.len());
         for &col_idx in &stage.real_cols {
             columns.push(load_column(col_idx)?);
         }
-        let surviving = stage.surviving_rows(columns)?;
-        if surviving.is_empty() {
-            Ok(RowSelectionOutcome::Empty)
-        } else if surviving.len() == total_rows {
-            Ok(RowSelectionOutcome::All)
-        } else {
-            Ok(RowSelectionOutcome::Selected(surviving))
-        }
+        stage.mask(columns).map(Some)
     }
 
-    /// Stage 2: evaluate filter-referenced virtual Dynamic columns on Stage-1 survivors only.
     pub(in crate::query) fn eval_virtual_stage(
         &self,
-        stage1: Option<Vec<u64>>,
-        total_rows: usize,
-        mut load_real: impl FnMut(usize) -> Result<ArrayRef, EngineError>,
-        mut extract_virtual: impl FnMut(&VirtualDynamicColumn) -> Result<ArrayRef, EngineError>,
+        mut load: impl FnMut(crate::query::access::ProjectionSlot) -> Result<ArrayRef, EngineError>,
     ) -> Result<VirtualStageOutcome, EngineError> {
         let Some(stage) = &self.virtual_stage else {
-            let final_rows = match stage1 {
-                Some(rows) => RowSelectionOutcome::Selected(rows),
-                None => RowSelectionOutcome::All,
-            };
             return Ok(VirtualStageOutcome {
-                final_rows,
-                stage2_relative: None,
+                relative: None,
                 extracted: HashMap::new(),
             });
         };
         let mut columns = Vec::with_capacity(stage.real_cols.len() + stage.virtual_specs.len());
         for &col_idx in &stage.real_cols {
-            columns.push(load_real(col_idx)?);
+            columns.push(load(crate::query::access::ProjectionSlot::Real(col_idx))?);
         }
         let mut extracted = HashMap::with_capacity(stage.virtual_specs.len());
         for spec in &stage.virtual_specs {
-            let array = extract_virtual(spec)?;
+            let array = load(crate::query::access::ProjectionSlot::Virtual(spec.clone()))?;
             extracted.insert(spec.name.clone(), array.clone());
             columns.push(array);
         }
-        let relative = stage.surviving_rows(columns)?;
-        if relative.is_empty() {
-            return Ok(VirtualStageOutcome {
-                final_rows: RowSelectionOutcome::Empty,
-                stage2_relative: None,
-                extracted,
-            });
-        }
-        let stage1_len = stage1.as_ref().map_or(total_rows, Vec::len);
-        if relative.len() == stage1_len {
-            let final_rows = match stage1 {
-                Some(rows) => RowSelectionOutcome::Selected(rows),
-                None => RowSelectionOutcome::All,
-            };
-            Ok(VirtualStageOutcome {
-                final_rows,
-                stage2_relative: None,
-                extracted,
-            })
-        } else {
-            let mapped = match &stage1 {
-                Some(rows) => relative.iter().map(|&pos| rows[pos as usize]).collect(),
-                None => relative.clone(),
-            };
-            Ok(VirtualStageOutcome {
-                final_rows: RowSelectionOutcome::Selected(mapped),
-                stage2_relative: Some(relative),
-                extracted,
-            })
-        }
+        Ok(VirtualStageOutcome {
+            relative: Some(stage.mask(columns)?),
+            extracted,
+        })
     }
 }
 
@@ -706,13 +667,13 @@ mod tests {
                 "sealed views need no cast"
             );
             for input in [sealed.clone(), raw.clone()] {
-                let RowSelectionOutcome::Selected(rows) = filter
-                    .eval_real_stage(input.len(), |_| Ok(input.clone()))
-                    .unwrap()
-                else {
+                let Some(rows) = filter.eval_real_stage(|_| Ok(input.clone())).unwrap() else {
                     panic!("predicate must remove non-matching and NULL rows");
                 };
-                assert_eq!(rows, expected);
+                assert_eq!(
+                    rows.set_indices().map(|i| i as u64).collect::<Vec<_>>(),
+                    expected
+                );
             }
         }
     }
