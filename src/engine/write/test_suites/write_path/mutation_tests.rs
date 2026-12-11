@@ -573,3 +573,9 @@ async fn concurrent_conflicting_update_relooks_up_and_preserves_both_columns() {
 
 #[path = "mutation_projection_tests.rs"]
 mod projection;
+
+#[path = "group_commit/tests.rs"]
+mod group_commit_tests;
+
+#[path = "group_commit/profile.rs"]
+mod group_commit_profile;

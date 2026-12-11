@@ -10,6 +10,7 @@ use crate::wal::{LogIdentity, WalStore};
 
 #[derive(Default)]
 pub(in crate::write) struct Hooks {
+    pub(in crate::write) group: crate::write::group_commit_hooks::GroupHook,
     pub(in crate::write) accepted_at_drain: AtomicU64,
     pub(in crate::write) prepare: Mutex<(bool, bool, bool)>,
     pub(super) changed: Condvar,

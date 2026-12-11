@@ -1,24 +1,29 @@
 //! Resolve partial writes at the table commit position. Only decided effects
 //! reach WAL; recovery never re-reads old rows to decide a mutation.
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
 use sha2::{Digest, Sha256};
+use tokio::sync::{OwnedSemaphorePermit, TryAcquireError};
 
 use super::input;
 pub(super) use super::input_shape::MutationKind as Kind;
+#[cfg(test)]
+use super::preparation_profile::{CpuScope, Stage};
 use super::table_core::{
-    Accepted, PrefetchedMutation, Prepared, Table, Work, WriteSample, failed, lookup_mutation_rows,
-    mark_service_failed, pin_active_write, wal_rejected,
+    Accepted, MutationTiming, PrefetchedMutation, Prepared, Table, Work, WriteSample, failed,
+    lookup_mutation_rows, mark_service_failed, pin_active_write, wal_rejected,
 };
 use crate::common::config::WriteShape;
 use crate::domain::error::EngineError;
 use crate::index::{EncodedKey, KeyCodec};
 use crate::query::{Increment, MutationField, MutationRows, QuerySnapshot, Visibility};
-use crate::wal::{Mutation, MutationKind, PutPayload, RecordBody};
+use crate::storage::ValidatedBatch;
+use crate::wal::{DataInput, Mutation, MutationKind, PutPayload, RecordBody};
 
 pub(super) fn delete_digest(mutations: &[Mutation]) -> [u8; 32] {
     let mut hash = Sha256::new();
@@ -147,13 +152,16 @@ pub(super) fn dispatch(
                         .clone();
                     match sender {
                         Some(sender) => {
-                            prefetched.ready = Instant::now();
+                            prefetched.timing = MutationTiming::new(Instant::now());
                             if sender
                                 .send(Work::Mutation(Box::new(prefetched)))
                                 .await
                                 .is_err()
                             {
                                 accepted.fail("mutation::dispatch", EngineError::Closed);
+                            } else {
+                                #[cfg(test)]
+                                accepted.table.hooks.group.enqueued();
                             }
                         }
                         None => accepted.fail("mutation::dispatch", EngineError::Closed),
@@ -219,7 +227,7 @@ async fn prefetch(
         found,
         observed,
         lookup_elapsed,
-        ready: Instant::now(),
+        timing: MutationTiming::new(Instant::now()),
     })
 }
 
@@ -275,54 +283,115 @@ fn has_conflict(table: &Table, observed: u64, distinct: &BTreeSet<EncodedKey>) -
     false
 }
 
-/// Revalidate prefetched rows at the commit position I1 and materialize the mutation.
-pub(super) async fn finish(prefetched: PrefetchedMutation) -> Result<Prepared, EngineError> {
-    let PrefetchedMutation {
-        accepted,
-        patch,
-        keys,
-        distinct,
-        digest,
-        fields,
-        mut found,
-        observed,
-        lookup_elapsed,
-        ready,
-    } = prefetched;
-    let table = &accepted.table;
-    let config = &table.service.config;
-    let queue_wait = ready.elapsed();
+/// Timings and lookup totals for the one materialization attempt.
+struct Attempt {
+    started: Instant,
+    merge_started: Instant,
+    relookups: u64,
+    base_files: u64,
+    base_rows: u64,
+}
+
+/// An extension never waits for CPU or performs a fresh lookup behind a prefix.
+pub(super) fn try_finish(
+    mut prefetched: Box<PrefetchedMutation>,
+    started: Instant,
+) -> Result<ControlFlow<Box<PrefetchedMutation>, Prepared>, EngineError> {
+    let table = &prefetched.accepted.table;
+    if has_conflict(table, prefetched.observed, &prefetched.distinct) {
+        prefetched.timing.record_checks(started.elapsed());
+        return Ok(ControlFlow::Break(prefetched));
+    }
+    let permit = match table.service.cpu.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(TryAcquireError::NoPermits) => {
+            prefetched.timing.record_checks(started.elapsed());
+            return Ok(ControlFlow::Break(prefetched));
+        }
+        Err(TryAcquireError::Closed) => return Err(failed()),
+    };
+    let attempt = Attempt {
+        started,
+        merge_started: Instant::now(),
+        relookups: 0,
+        base_files: prefetched.found.base_files,
+        base_rows: prefetched.found.base_rows,
+    };
+    materialize(*prefetched, permit, attempt).map(ControlFlow::Continue)
+}
+
+/// Revalidate at the head, where no prepared prefix is waiting for its WAL commit.
+pub(super) async fn finish(mut prefetched: PrefetchedMutation) -> Result<Prepared, EngineError> {
+    let table = &prefetched.accepted.table;
     let started = Instant::now();
-    let mut base_files = found.base_files;
-    let mut base_rows = found.base_rows;
-    let mut relookups = 0_u64;
-    if has_conflict(table, observed, &distinct) {
-        drop(found);
+    let mut base_files = prefetched.found.base_files;
+    let mut base_rows = prefetched.found.base_rows;
+    let mut relookups = 0;
+    if has_conflict(table, prefetched.observed, &prefetched.distinct) {
+        // Release the obsolete lookup before reserving a fresh result.
+        drop(prefetched.found);
         let capture_table = table.clone();
-        found = lookup_mutation_rows(
+        prefetched.found = lookup_mutation_rows(
             &table.service,
             table.definition.identity().clone(),
             move || {
                 let (view, delta) = pin_active_write(&capture_table, Visibility::RealTime)?;
                 Ok(QuerySnapshot::new(view, delta.map(Increment::new)))
             },
-            distinct.into_iter().collect(),
-            fields.clone(),
+            std::mem::take(&mut prefetched.distinct)
+                .into_iter()
+                .collect(),
+            prefetched.fields.clone(),
         )
         .await?;
-        base_files = base_files.saturating_add(found.base_files);
-        base_rows = base_rows.saturating_add(found.base_rows);
+        base_files = base_files.saturating_add(prefetched.found.base_files);
+        base_rows = base_rows.saturating_add(prefetched.found.base_rows);
         relookups = 1;
     }
     let merge_started = Instant::now();
-    let _permit = table
+    let permit = table
         .service
         .cpu
         .clone()
         .acquire_owned()
         .await
         .map_err(|_| failed())?;
-    let (batch, mutations, effect_digest) = match fields {
+    materialize(
+        prefetched,
+        permit,
+        Attempt {
+            started,
+            merge_started,
+            relookups,
+            base_files,
+            base_rows,
+        },
+    )
+}
+
+fn materialize(
+    prefetched: PrefetchedMutation,
+    _permit: OwnedSemaphorePermit,
+    attempt: Attempt,
+) -> Result<Prepared, EngineError> {
+    let PrefetchedMutation {
+        accepted,
+        patch,
+        keys,
+        distinct: _,
+        digest,
+        fields,
+        mut found,
+        observed: _,
+        lookup_elapsed,
+        timing,
+    } = prefetched;
+    let table = &accepted.table;
+    let config = &table.service.config;
+    let queue_wait = timing.queue_wait(attempt.started);
+    #[cfg(test)]
+    let _cpu = CpuScope::start(Stage::Mutation);
+    let (batch, mutations, effect_digest, index_cost) = match fields {
         None => {
             let mutations: Vec<_> = keys
                 .iter()
@@ -334,7 +403,7 @@ pub(super) async fn finish(prefetched: PrefetchedMutation) -> Result<Prepared, E
                 })
                 .collect();
             let effect = delete_digest(&mutations);
-            (None, mutations, effect)
+            (None, mutations, effect, None)
         }
         Some(fields) => {
             let rows = match_rows(&found, &keys, &table.definition)?;
@@ -405,25 +474,40 @@ pub(super) async fn finish(prefetched: PrefetchedMutation) -> Result<Prepared, E
                 // The partial request checked new values. Untouched fields can
                 // still carry timestamps committed under the original domain.
                 let columns = input::Columns::bind(&table.definition, batch.schema_ref(), None)?;
-                let (batch, mutations, effect) = input::prepare_bound(
+                let input::PreparedInput {
+                    batch,
+                    digest: effect,
+                } = input::prepare_bound(
                     &table.definition,
                     batch,
                     &limits,
                     columns,
                     &crate::common::schema::LogicalType::STORED_TIMESTAMP_MICROS,
                 )?;
+                let keys = KeyCodec::new(table.definition.limits())
+                    .prepare(
+                        &table.definition,
+                        batch.batch(),
+                        table.history_format.as_ref().map(|format| format.layout()),
+                    )
+                    .map_err(input::prepared_key_error)?;
                 if let Some(format) = &table.history_format {
                     crate::checkpoint::analytics::data::admit_rows(
-                        &table.definition,
-                        &batch,
+                        &keys,
                         format,
                         &config.analytics_write,
                         &config.checkpoint,
                     )?;
                 }
-                (Some(batch), mutations, effect)
+                let cost = input::prepared_index_cost(
+                    &keys,
+                    config.write.index_retained_bytes,
+                    config.write.retained_bytes,
+                )?;
+                let mutations = input::prepared_mutations(keys);
+                (Some(batch), mutations, effect, Some(cost))
             } else {
-                (None, Vec::new(), delete_digest(&[]))
+                (None, Vec::new(), delete_digest(&[]), None)
             }
         }
     };
@@ -433,16 +517,11 @@ pub(super) async fn finish(prefetched: PrefetchedMutation) -> Result<Prepared, E
         .sum::<u64>();
     let raw = batch
         .as_ref()
-        .map_or(0, input::input_bytes)
+        .map_or(0, |batch| input::input_bytes(batch.batch()))
         .saturating_add(key_bytes)
         .saturating_add(2048);
-    let (state, scratch) = match &batch {
-        Some(batch) => input::index_cost(
-            &table.definition,
-            batch,
-            config.write.index_retained_bytes,
-            config.write.retained_bytes,
-        )?,
+    let (state, scratch) = match index_cost {
+        Some(cost) => cost,
         None => input::delete_index_cost(
             &mutations,
             config.write.index_retained_bytes,
@@ -461,8 +540,8 @@ pub(super) async fn finish(prefetched: PrefetchedMutation) -> Result<Prepared, E
         lease.resize("Q retained", state, "decided mutation")?;
     }
     accepted.q_workspace.store(workspace, Ordering::Release);
-    let payload = PutPayload::materialized(
-        crate::wal::DataInput {
+    let payload = PutPayload::validated(
+        DataInput {
             identity: table.definition.identity().clone(),
             schema_version: table.definition.schema_version(),
             operation_id: accepted.operation().as_str().into(),
@@ -475,16 +554,16 @@ pub(super) async fn finish(prefetched: PrefetchedMutation) -> Result<Prepared, E
     )
     .map_err(wal_rejected)?;
     let size_hint = payload.size_hint().map_err(wal_rejected)?;
-    let merge_elapsed = merge_started.elapsed();
-    let total_elapsed = started.elapsed();
+    let merge_elapsed = attempt.merge_started.elapsed();
+    let total_elapsed = timing.residence(attempt.started.elapsed());
     table.write_totals.record_mutation(
         queue_wait,
         total_elapsed,
         lookup_elapsed,
         merge_elapsed,
-        relookups,
-        base_files,
-        base_rows,
+        attempt.relookups,
+        attempt.base_files,
+        attempt.base_rows,
     );
     let sample = WriteSample {
         validation_digest: total_elapsed,
@@ -492,7 +571,7 @@ pub(super) async fn finish(prefetched: PrefetchedMutation) -> Result<Prepared, E
     };
     Ok(Prepared {
         accepted,
-        batch,
+        batch: batch.map(ValidatedBatch::into_batch),
         effect_digest: Some(effect_digest),
         mutations,
         digest,

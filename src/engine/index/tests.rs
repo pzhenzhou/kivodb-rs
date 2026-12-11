@@ -90,6 +90,10 @@ fn typed_keys_follow_scalar_order_and_keep_all_mutations() {
         let batch = batch(values);
         let bound = codec.bind(&definition, &batch).unwrap();
         let keys = bound.encode_primary().unwrap();
+        assert_eq!(
+            codec.prepare(&definition, &batch, None).unwrap().primary(),
+            keys
+        );
         assert!(keys.windows(2).all(|pair| pair[0].key < pair[1].key));
         assert_eq!(bound.encode_row(0).unwrap().primary, keys[0].key);
     }
@@ -126,6 +130,13 @@ fn dictionary_keys_use_logical_values_and_key_errors_remain_explicit() {
             .unwrap()
             .encode_primary()
             .unwrap()
+    );
+    assert_eq!(
+        codec
+            .prepare(&definition, &encoded, None)
+            .unwrap()
+            .primary(),
+        codec.prepare(&definition, &plain, None).unwrap().primary(),
     );
     let null = batch(Arc::new(StringArray::from(vec![None, Some("a")])));
     assert!(matches!(
@@ -177,6 +188,14 @@ fn nested_locator_can_encode_but_cannot_measure_an_update() {
         .unwrap()
         .encode_primary()
         .unwrap();
+    assert_eq!(
+        codec.prepare(&definition, &rows, None).unwrap().primary(),
+        codec
+            .bind(&definition, &rows)
+            .unwrap()
+            .encode_primary()
+            .unwrap(),
+    );
     assert!(matches!(
         codec.bind_update_sizes(&definition, &rows),
         Err(KeyError::InvalidInput("unknown stored nested key"))

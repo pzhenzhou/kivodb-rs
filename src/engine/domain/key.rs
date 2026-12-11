@@ -16,6 +16,11 @@ use crate::common::schema::{
     Field, FieldPath, KeyId, LogicalType, PhysicalLayout, SchemaError, TableDef,
 };
 
+mod prepared;
+#[cfg(test)]
+pub(crate) mod work;
+pub(crate) use prepared::{PreparationError, PreparedKeys};
+
 /// Bytes compare lexically only within the same schema and key definition.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EncodedKey(Arc<[u8]>);
@@ -715,6 +720,8 @@ impl BoundKeys<'_> {
         row: usize,
         max: usize,
     ) -> Result<EncodedKey, KeyError> {
+        #[cfg(test)]
+        work::tuple();
         let mut out = KeyBytes {
             bytes: Vec::new(),
             max,
@@ -808,6 +815,8 @@ impl<'a> BoundValue<'a> {
     }
 
     fn encode(&self, row: usize, out: &mut KeyBuf<'_>) -> Result<(), KeyError> {
+        #[cfg(test)]
+        work::scalar();
         let row = match self.dictionary_keys {
             Some(keys) => dictionary_index(keys, row)?,
             None => row,

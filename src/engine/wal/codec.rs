@@ -17,6 +17,7 @@ use super::{
     RecordBody, SchemaDefinition, WalError,
 };
 use crate::common::config::WalConfig;
+use crate::storage::ValidatedBatch;
 
 /// The envelope version changes mutation semantics, not metadata or IPC layout.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -406,6 +407,17 @@ fn validate_data(
     config: &WalConfig,
     version: EnvelopeVersion,
 ) -> Result<(), WalError> {
+    validate_data_shape(operation_id, mutations, payload, config, version)?;
+    validate_arrays(payload)
+}
+
+fn validate_data_shape(
+    operation_id: &str,
+    mutations: &[Mutation],
+    payload: Option<&RecordBatch>,
+    config: &WalConfig,
+    version: EnvelopeVersion,
+) -> Result<(), WalError> {
     if operation_id.is_empty() {
         return Err(invalid("empty operation identity"));
     }
@@ -438,8 +450,14 @@ fn validate_data(
     if refs.len() != rows {
         return Err(invalid("payload rows are not fully referenced"));
     }
+    Ok(())
+}
+
+fn validate_arrays(payload: Option<&RecordBatch>) -> Result<(), WalError> {
     if let Some(batch) = payload {
         for array in batch.columns() {
+            #[cfg(test)]
+            crate::storage::batch_validation_probe::array();
             array
                 .to_data()
                 .validate_full()
@@ -451,14 +469,14 @@ fn validate_data(
 
 /// Immutable Data input before the table commit owner assigns a revision/result.
 /// It contains every ordered mutation, including repeated keys.
-pub(crate) struct DataInput {
+pub(crate) struct DataInput<Payload = RecordBatch> {
     pub identity: LogIdentity,
     pub schema_version: u64,
     pub operation_id: String,
     pub request_digest: [u8; 32],
     pub effect_digest: Option<[u8; 32]>,
     pub mutations: Vec<Mutation>,
-    pub payload: Option<RecordBatch>,
+    pub payload: Option<Payload>,
 }
 
 /// Checked, owned IPC plus the exact input and limits that produced it.
@@ -541,6 +559,38 @@ impl PreparedData {
         config: &WalConfig,
         version: EnvelopeVersion,
     ) -> Result<Self, WalError> {
+        Self::validate_input(&input, config, version)?;
+        validate_arrays(input.payload.as_ref())?;
+        Self::encode(input, config, version)
+    }
+
+    pub(super) fn validated(
+        input: DataInput<ValidatedBatch>,
+        config: &WalConfig,
+    ) -> Result<Self, WalError> {
+        let version = if input.effect_digest.is_some() {
+            EnvelopeVersion::MaterializedEffect
+        } else {
+            EnvelopeVersion::OrderedMutations
+        };
+        let input = DataInput {
+            identity: input.identity,
+            schema_version: input.schema_version,
+            operation_id: input.operation_id,
+            request_digest: input.request_digest,
+            effect_digest: input.effect_digest,
+            mutations: input.mutations,
+            payload: input.payload.map(ValidatedBatch::into_batch),
+        };
+        Self::validate_input(&input, config, version)?;
+        Self::encode(input, config, version)
+    }
+
+    fn validate_input(
+        input: &DataInput,
+        config: &WalConfig,
+        version: EnvelopeVersion,
+    ) -> Result<(), WalError> {
         identity(&input.identity)?;
         if input.effect_digest.is_some() != (version == EnvelopeVersion::MaterializedEffect) {
             return Err(invalid("effect digest and envelope version differ"));
@@ -548,13 +598,21 @@ impl PreparedData {
         if input.schema_version == 0 {
             return Err(invalid("zero schema version"));
         }
-        validate_data(
+        validate_data_shape(
             &input.operation_id,
             &input.mutations,
             input.payload.as_ref(),
             config,
             version,
         )?;
+        Ok(())
+    }
+
+    fn encode(
+        input: DataInput,
+        config: &WalConfig,
+        version: EnvelopeVersion,
+    ) -> Result<Self, WalError> {
         // Reject oversized hexadecimal key metadata before encoding IPC.
         let key_bytes = input
             .mutations

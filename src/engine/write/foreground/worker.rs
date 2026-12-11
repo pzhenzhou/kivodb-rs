@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -7,15 +8,19 @@ use arrow_array::RecordBatch;
 use tokio::sync::mpsc;
 
 use super::input;
+#[cfg(test)]
+use super::preparation_profile::{CpuScope, Stage};
 use super::runs::RunStore;
 use super::table_core::{
-    Accepted, Prepared, Table, Work, WriteSample, failed, mark_service_failed, wal_rejected,
+    Accepted, Prepared, PutCommitSample, Table, Work, WriteSample, failed, mark_service_failed,
+    wal_rejected,
 };
 use crate::api::CommitResult;
 use crate::domain::error::{EngineError, UnknownCause};
+use crate::domain::key::KeyCodec;
 use crate::wal::{
-    AppendError, DecidedRecord, EncodedPut, ExecutionError, OperationResult, OperationStatus,
-    PutPayload, RecordBody,
+    AppendError, DataInput, DecidedRecord, EncodedPut, ExecutionError, OperationResult,
+    OperationStatus, PutPayload, RecordBody,
 };
 
 pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: input::Columns) {
@@ -47,46 +52,69 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
                         .await
                         .expect("prepare test hook");
                 }
+                #[cfg(test)]
+                let _cpu = CpuScope::start(Stage::Put);
                 let mut sample = WriteSample {
                     preparation_queue: owner.accepted.elapsed(),
                     ..WriteSample::default()
                 };
                 let now = Instant::now();
-                let (batch, mutations, digest) = input::prepare_bound(
+                let input::PreparedInput { batch, digest } = input::prepare_bound(
                     &owner.table.definition,
                     batch,
                     &owner.table.service.config.dynamic,
                     columns,
                     &crate::common::schema::LogicalType::TIMESTAMP_MICROS,
                 )?;
+                let keys = KeyCodec::new(owner.table.definition.limits())
+                    .prepare(
+                        &owner.table.definition,
+                        batch.batch(),
+                        owner
+                            .table
+                            .history_format
+                            .as_ref()
+                            .map(|format| format.layout()),
+                    )
+                    .map_err(input::prepared_key_error)?;
                 if let Some(format) = &owner.table.history_format {
                     crate::checkpoint::analytics::data::admit_rows(
-                        &owner.table.definition,
-                        &batch,
+                        &keys,
                         format,
                         &owner.table.service.config.analytics_write,
                         &owner.table.service.config.checkpoint,
                     )?;
                 }
-                sample.validation_digest = now.elapsed();
+                let sizing_started = Instant::now();
+                let (state, scratch) = input::prepared_index_cost(
+                    &keys,
+                    owner.table.service.config.write.index_retained_bytes,
+                    owner.table.service.config.write.retained_bytes,
+                )?;
+                let sizing_elapsed = sizing_started.elapsed();
+                let mutations = input::prepared_mutations(keys);
+                sample.validation_digest = now.elapsed().saturating_sub(sizing_elapsed);
                 let now = Instant::now();
-                let payload = PutPayload::new(
-                    owner.table.definition.identity().clone(),
-                    owner.table.definition.schema_version(),
-                    owner.operation().as_str().into(),
-                    digest,
-                    mutations.clone(),
-                    batch.clone(),
+                let payload = PutPayload::validated(
+                    DataInput {
+                        identity: owner.table.definition.identity().clone(),
+                        schema_version: owner.table.definition.schema_version(),
+                        operation_id: owner.operation().as_str().into(),
+                        request_digest: digest,
+                        effect_digest: None,
+                        mutations: mutations.clone(),
+                        payload: Some(batch.clone()),
+                    },
                     &owner.table.service.config.wal,
                 )
                 .map_err(wal_rejected)?;
                 let size_hint = payload.size_hint().map_err(wal_rejected)?;
-                let cost = input::input_bytes(&batch)
+                let cost = input::input_bytes(batch.batch())
                     .saturating_add(payload.retained_bytes())
                     .saturating_add(size_hint.saturating_add(20).saturating_mul(2))
                     .saturating_add(4096);
                 owner.tighten(cost)?;
-                let raw_cost = input::input_bytes(&batch)
+                let raw_cost = input::input_bytes(batch.batch())
                     .saturating_add(
                         mutations
                             .iter()
@@ -94,12 +122,6 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
                             .sum::<u64>(),
                     )
                     .saturating_add(2048);
-                let (state, scratch) = input::index_cost(
-                    &owner.table.definition,
-                    &batch,
-                    owner.table.service.config.write.index_retained_bytes,
-                    owner.table.service.config.write.retained_bytes,
-                )?;
                 let scratch = scratch.saturating_add(raw_cost);
                 let mut lease = owner.lease.lock().unwrap_or_else(|e| e.into_inner());
                 if raw_cost > lease.amount("raw retained") {
@@ -114,10 +136,10 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
                 lease.resize("Q retained", state, "encoded keys")?;
                 owner.q_workspace.store(scratch, Ordering::Release);
                 drop(lease);
-                sample.ipc = now.elapsed();
+                sample.ipc = now.elapsed().saturating_add(sizing_elapsed);
                 Ok::<_, EngineError>(Prepared {
                     accepted: owner,
-                    batch: Some(batch),
+                    batch: Some(batch.into_batch()),
                     effect_digest: None,
                     mutations,
                     digest,
@@ -145,6 +167,9 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
                             // before closing this sender.
                             if sender.send(Work::Put(Box::new(prepared))).await.is_err() {
                                 accepted.fail("worker::prepare", EngineError::Closed);
+                            } else {
+                                #[cfg(test)]
+                                accepted.table.hooks.group.enqueued();
                             }
                         }
                         None => accepted.fail("worker::prepare", EngineError::Closed),
@@ -171,6 +196,7 @@ struct Decision {
     publication: RunStore,
     results: Vec<CommitResult>,
     sample: WriteSample,
+    puts: PutCommitSample,
 }
 fn decide(
     table: &Table,
@@ -190,6 +216,7 @@ fn decide(
     let mut results = Vec::new();
     let mut bytes = 0_u64;
     let mut sample = WriteSample::default();
+    let mut puts = PutCommitSample::default();
     let start = Instant::now();
     let decided_at = tokio::time::Instant::now();
     while let Some(p) = candidates.pop_front() {
@@ -230,6 +257,8 @@ fn decide(
                 .saturating_add(16 * (selected.len() as u64 + 1))
                 > i32::MAX as u64
         {
+            #[cfg(test)]
+            table.hooks.group.suffix.fetch_add(1, Ordering::Relaxed);
             candidates.push_front(p);
             break;
         }
@@ -283,6 +312,12 @@ fn decide(
             continue;
         }
         publication = next;
+        if !p.is_mutation() {
+            puts.requests += 1;
+            puts.preparation_queue += p.sample.preparation_queue;
+            puts.preparation += p.sample.validation_digest.saturating_add(p.sample.ipc);
+            puts.group_wait += decided_at.saturating_duration_since(p.ready);
+        }
         sample.preparation_queue += p.sample.preparation_queue;
         sample.validation_digest += p.sample.validation_digest;
         sample.ipc += p.sample.ipc;
@@ -306,6 +341,7 @@ fn decide(
         publication,
         results,
         sample,
+        puts,
     }
 }
 /// Fixed ready_at deadline. New arrivals never replace this timestamp.
@@ -323,7 +359,6 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
     let mut pending = VecDeque::new();
     let mut deferred = None;
     loop {
-        let mut isolated = false;
         if pending.is_empty() {
             let work = match deferred.take() {
                 Some(work) => work,
@@ -332,6 +367,8 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
                     None => break,
                 },
             };
+            #[cfg(test)]
+            table.hooks.group.before_head().await;
             match work {
                 Work::Put(p) => pending.push_back(*p),
                 Work::Mutation(prefetched) => {
@@ -342,7 +379,6 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
                     }
                     match super::mutation::finish(*prefetched).await {
                         Ok(p) => {
-                            isolated = true;
                             pending.push_back(p);
                         }
                         Err(e) => {
@@ -358,34 +394,57 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
             pending.front().expect("nonempty queue").ready,
             &table.service.config.write,
         );
-        while !isolated
-            && deferred.is_none()
+        while deferred.is_none()
             && pending.len() < table.service.config.write.max_group_records
+            && !table.service.health.is_failed()
         {
-            match receiver.try_recv() {
-                Ok(Work::Put(p)) => pending.push_back(*p),
-                Ok(edit) => {
-                    deferred = Some(edit);
-                    break;
-                }
+            if pending
+                .iter()
+                .fold(0_u64, |bytes, item| bytes.saturating_add(item.size_hint))
+                >= table.service.config.write.max_group_encoded_bytes
+            {
+                break;
+            }
+            let work = match receiver.try_recv() {
+                Ok(work) => work,
                 Err(mpsc::error::TryRecvError::Disconnected) => break,
                 Err(mpsc::error::TryRecvError::Empty) => {
-                    if tokio::time::Instant::now() >= until
-                        || pending.iter().map(|p| p.size_hint).sum::<u64>()
-                            >= table.service.config.write.max_group_encoded_bytes
-                    {
+                    if tokio::time::Instant::now() >= until {
                         break;
                     }
                     tokio::select! {
                         work = receiver.recv() => match work {
-                            Some(Work::Put(prepared)) => pending.push_back(*prepared),
-                            Some(edit) => {
-                                deferred = Some(edit);
-                                break;
-                            }
+                            Some(work) => work,
                             None => break,
                         },
                         _ = tokio::time::sleep_until(until) => break,
+                    }
+                }
+            };
+            match work {
+                Work::Put(prepared) => pending.push_back(*prepared),
+                Work::Mutation(mut prefetched) => {
+                    let started = Instant::now();
+                    let conflict = pending.iter().any(|prepared| {
+                        prepared.mutations.iter().any(|mutation| {
+                            prefetched
+                                .distinct
+                                .contains(mutation.primary_key.as_slice())
+                        })
+                    });
+                    if conflict {
+                        prefetched.timing.record_checks(started.elapsed());
+                        deferred = Some(Work::Mutation(prefetched));
+                        break;
+                    }
+                    let accepted = prefetched.accepted.clone();
+                    match super::mutation::try_finish(prefetched, started) {
+                        Ok(ControlFlow::Continue(prepared)) => pending.push_back(prepared),
+                        Ok(ControlFlow::Break(prefetched)) => {
+                            deferred = Some(Work::Mutation(prefetched));
+                            break;
+                        }
+                        Err(error) => accepted.fail("worker::run -> mutation::try_finish", error),
                     }
                 }
             }
@@ -450,6 +509,10 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
             .iter()
             .map(|p| p.accepted.wal_started.clone())
             .collect();
+        #[cfg(test)]
+        if table.hooks.group.reject_next.swap(false, Ordering::AcqRel) {
+            decision.encoded.clear();
+        }
         let wal_started = Instant::now();
         let outcome = match table
             .service
@@ -473,10 +536,15 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
             {
                 #[cfg(test)]
                 table.hooks.before_ingest().await;
+                #[cfg(test)]
+                table
+                    .hooks
+                    .group
+                    .committed(decision.puts.requests, decision.selected.len());
                 decision.sample.wal = receipt.timings;
                 table
                     .write_totals
-                    .record_commit(isolated, &decision.sample, wal_elapsed);
+                    .record_commit(&decision.puts, &decision.sample, wal_elapsed);
                 let now = Instant::now();
                 let old = {
                     let mut publication =
