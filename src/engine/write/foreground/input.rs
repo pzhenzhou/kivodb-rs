@@ -11,8 +11,9 @@ pub(super) use super::input_shape::invalid;
 use crate::common::config::DynamicLimits;
 use crate::common::schema::{Field, LogicalType, TableDef, ValueMode};
 use crate::domain::error::EngineError;
+use crate::domain::key::{EncodedKey, PreparationError, PreparedKeys};
 use crate::index::KeyCodec;
-use crate::storage::relation;
+use crate::storage::{ColumnCast, ValidatedBatch, relation};
 use crate::wal::{Mutation, MutationKind};
 
 fn dynamic_error(e: crate::storage::StorageError) -> EngineError {
@@ -129,9 +130,7 @@ fn bound_index_cost(
     let mut bytes = 0_u64;
     // Each adjacent run contributes at most one final PK. This bound uses
     // one live key even when the entire batch is unique.
-    let mut runs = 0;
-    let mut ordered = true;
-    let mut previous = None;
+    let mut runs = PrimaryRuns::new();
     for ordinal in 0..rows {
         let keys = bound.encode_row(ordinal as u64).map_err(invalid)?;
         bytes = bytes
@@ -143,33 +142,71 @@ fn bound_index_cost(
         for (_, key) in &keys.fields {
             bytes = bytes.saturating_add(key.as_bytes().len() as u64);
         }
-        if previous.as_ref() != Some(&keys.primary) {
-            ordered &= previous.as_ref().is_none_or(|last| last < &keys.primary);
-            runs += 1;
-            previous = Some(keys.primary);
+        runs.observe(keys.primary);
+    }
+    let runs = runs.finish((0..rows).map(|row| bound.primary_at(row).map_err(key_error)))?;
+    index_cost_from_totals(def, rows, runs, bytes, retained, raw_retained_limit)
+}
+
+/// One sizing policy for both admission's measured fallback and prepared keys.
+struct PrimaryRuns {
+    count: u64,
+    ordered: bool,
+    previous: Option<EncodedKey>,
+}
+
+impl PrimaryRuns {
+    fn new() -> Self {
+        Self {
+            count: 0,
+            ordered: true,
+            previous: None,
         }
     }
-    // Ordered input needs no set. Bound the extra work on unordered input.
-    // If the set fills, the run count remains a safe upper bound on tree edits.
-    if !ordered {
+
+    fn observe(&mut self, key: EncodedKey) {
+        if self.previous.as_ref() != Some(&key) {
+            self.ordered &= self
+                .previous
+                .as_ref()
+                .is_none_or(|previous| previous < &key);
+            self.count += 1;
+            self.previous = Some(key);
+        }
+    }
+
+    fn finish(
+        self,
+        keys: impl Iterator<Item = Result<EncodedKey, EngineError>>,
+    ) -> Result<u64, EngineError> {
+        if self.ordered {
+            return Ok(self.count);
+        }
+        // If the bounded set fills, adjacent runs still bound every subsequence.
         let mut seen = std::collections::HashSet::new();
         let mut remaining = 64 * 1024usize;
-        let mut complete = true;
-        for row in 0..rows {
-            let key = bound.primary_at(row).map_err(key_error)?;
+        for key in keys {
+            let key = key?;
             if !seen.contains(&key) {
                 let Some(next) = remaining.checked_sub(key.as_bytes().len() + 64) else {
-                    complete = false;
-                    break;
+                    return Ok(self.count);
                 };
                 remaining = next;
                 seen.insert(key);
             }
         }
-        if complete {
-            runs = seen.len() as u64;
-        }
+        Ok(seen.len() as u64)
     }
+}
+
+fn index_cost_from_totals(
+    def: &TableDef,
+    rows: usize,
+    runs: u64,
+    bytes: u64,
+    retained: u64,
+    raw_retained_limit: u64,
+) -> Result<(u64, u64), EngineError> {
     let fields = def
         .keys()
         .iter()
@@ -285,7 +322,19 @@ pub(super) fn prepare(
     limits: &DynamicLimits,
 ) -> Result<(RecordBatch, Vec<Mutation>, [u8; 32]), EngineError> {
     let columns = Columns::bind(def, batch.schema_ref(), None)?;
-    prepare_bound(def, batch, limits, columns, &LogicalType::TIMESTAMP_MICROS)
+    let PreparedInput { batch, digest } =
+        prepare_bound(def, batch, limits, columns, &LogicalType::TIMESTAMP_MICROS)?;
+    let batch = batch.into_batch();
+    let keys = KeyCodec::new(def.limits())
+        .prepare(def, &batch, None)
+        .map_err(prepared_key_error)?;
+    let mutations = prepared_mutations(keys);
+    Ok((batch, mutations, digest))
+}
+
+pub(super) struct PreparedInput {
+    pub batch: ValidatedBatch,
+    pub digest: [u8; 32],
 }
 
 pub(super) fn prepare_bound(
@@ -294,20 +343,18 @@ pub(super) fn prepare_bound(
     limits: &DynamicLimits,
     columns: Columns,
     timestamps: &RangeInclusive<i64>,
-) -> Result<(RecordBatch, Vec<Mutation>, [u8; 32]), EngineError> {
+) -> Result<PreparedInput, EngineError> {
     if batch.num_rows() == 0
         || batch.num_rows() > limits.max_rows
         || input_bytes(&batch) > limits.max_input_bytes as u64
     {
         return Err(invalid("empty or oversized input batch"));
     }
-    for a in batch.columns() {
-        a.to_data().validate_full().map_err(invalid)?;
-    }
+    let validated = ValidatedBatch::try_new(batch).map_err(invalid)?;
+    let batch = validated.batch();
     // Resolve in declaration order. Physical column order and metadata layout do
     // not define request identity. Preserve row order when decoding key dictionaries.
-    let mut fields = Vec::with_capacity(def.fields().len());
-    let mut arrays = Vec::with_capacity(def.fields().len());
+    let mut selected = Vec::with_capacity(def.fields().len());
     for (declared, i) in columns.0 {
         let field = &def.fields()[declared];
         let physical = &batch.schema_ref().fields()[i];
@@ -326,27 +373,18 @@ pub(super) fn prepare_bound(
                 operation: "typed extension",
             });
         }
-        if let Some(target) = decoded_key_type(def, field, physical.data_type())? {
-            arrays.push(arrow_cast::cast(batch.column(i), &target).map_err(invalid)?);
-            fields.push(Arc::new(physical.as_ref().clone().with_data_type(target)));
-        } else {
-            fields.push(physical.clone());
-            arrays.push(batch.column(i).clone());
-        }
+        selected.push(ColumnCast {
+            index: i,
+            target: decoded_key_type(def, field, physical.data_type())?,
+        });
     }
-    let batch = RecordBatch::try_new(
-        Arc::new(Schema::new_with_metadata(
-            fields,
-            batch.schema_ref().metadata().clone(),
-        )),
-        arrays,
-    )
-    .map_err(invalid)?;
-    let batch = if def.value_mode() == ValueMode::Dynamic {
-        crate::storage::convert_dynamic_batch(&batch, limits).map_err(dynamic_error)?
+    let validated = validated.select_cast(&selected).map_err(invalid)?;
+    let validated = if def.value_mode() == ValueMode::Dynamic {
+        validated.normalize_dynamic(limits).map_err(dynamic_error)?
     } else {
-        batch
+        validated
     };
+    let batch = validated.batch();
     // Interpret Dynamic input metadata before replacing fields with the declaration.
     let fields: Vec<_> = def
         .fields()
@@ -356,10 +394,11 @@ pub(super) fn prepare_bound(
             relation::arrow_field(field).with_data_type(array.data_type().clone())
         })
         .collect();
-    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), batch.columns().to_vec())
+    let batch = validated
+        .with_schema(Arc::new(Schema::new(fields)))
         .map_err(invalid)?;
-    let (mutations, digest) = effects(def, &batch, timestamps)?;
-    Ok((batch, mutations, digest))
+    let digest = effect_digest(def, batch.batch(), timestamps)?;
+    Ok(PreparedInput { batch, digest })
 }
 
 /// Verify a canonical WAL payload without applying foreground conversion limits.
@@ -391,11 +430,11 @@ pub(super) fn recovered_effects(
     effects(def, batch, &LogicalType::STORED_TIMESTAMP_MICROS)
 }
 
-fn effects(
+fn effect_digest(
     def: &TableDef,
     batch: &RecordBatch,
     timestamps: &RangeInclusive<i64>,
-) -> Result<(Vec<Mutation>, [u8; 32]), EngineError> {
+) -> Result<[u8; 32], EngineError> {
     let mut hash = Sha256::new();
     hash.update(b"kivodb.logical-put/1");
     hash.update(def.fingerprint());
@@ -417,6 +456,15 @@ fn effects(
             node.hash(row, &mut hash, timestamps)?;
         }
     }
+    Ok(hash.finalize().into())
+}
+
+fn effects(
+    def: &TableDef,
+    batch: &RecordBatch,
+    timestamps: &RangeInclusive<i64>,
+) -> Result<(Vec<Mutation>, [u8; 32]), EngineError> {
+    let digest = effect_digest(def, batch, timestamps)?;
     let codec = KeyCodec::new(def.limits());
     let bound = codec.bind(def, batch).map_err(key_error)?;
     bound.check_secondary().map_err(key_error)?;
@@ -429,7 +477,14 @@ fn effects(
             payload_row: Some(r.input_ordinal),
         })
         .collect();
-    Ok((mutations, hash.finalize().into()))
+    Ok((mutations, digest))
+}
+
+pub(super) fn prepared_key_error(error: PreparationError) -> EngineError {
+    match error {
+        PreparationError::Logical(error) => key_error(error),
+        PreparationError::Physical(error) => crate::checkpoint::key_error(error),
+    }
 }
 
 fn key_error(error: crate::index::KeyError) -> EngineError {
@@ -847,4 +902,36 @@ pub(super) fn partial(
         .visit_partial_primary(definition, &batch, |key| keys.push(key))
         .map_err(key_error)?;
     Ok((batch, keys, hash.finalize().into()))
+}
+
+/// Use the same ordered-run and bounded distinct-key model without encoding again.
+pub(super) fn prepared_index_cost(
+    keys: &PreparedKeys<'_>,
+    retained: u64,
+    raw_retained_limit: u64,
+) -> Result<(u64, u64), EngineError> {
+    let mut runs = PrimaryRuns::new();
+    for row in keys.primary() {
+        runs.observe(row.key.clone());
+    }
+    let runs = runs.finish(keys.primary().iter().map(|row| Ok(row.key.clone())))?;
+    index_cost_from_totals(
+        keys.definition(),
+        keys.batch().num_rows(),
+        runs,
+        keys.index_bytes(),
+        retained,
+        raw_retained_limit,
+    )
+}
+
+pub(super) fn prepared_mutations(keys: PreparedKeys<'_>) -> Vec<Mutation> {
+    keys.into_primary()
+        .into_iter()
+        .map(|row| Mutation {
+            primary_key: row.key.as_bytes().to_vec(),
+            kind: MutationKind::Put,
+            payload_row: Some(row.input_ordinal),
+        })
+        .collect()
 }

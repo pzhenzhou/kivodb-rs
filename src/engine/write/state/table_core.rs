@@ -117,22 +117,20 @@ fn duration_us(duration: Duration) -> u64 {
 impl WriteTotalsCounters {
     pub(in crate::write) fn record_commit(
         &self,
-        isolated_mutation: bool,
+        puts: &PutCommitSample,
         sample: &WriteSample,
         wal_append: Duration,
     ) {
-        if !isolated_mutation {
+        if puts.requests > 0 {
             self.put_groups.fetch_add(1, Ordering::Relaxed);
             self.put_requests
-                .fetch_add(sample.requests as u64, Ordering::Relaxed);
+                .fetch_add(puts.requests as u64, Ordering::Relaxed);
             self.put_prepare_queue_us
-                .fetch_add(duration_us(sample.preparation_queue), Ordering::Relaxed);
-            self.put_prepare_cpu_us.fetch_add(
-                duration_us(sample.validation_digest.saturating_add(sample.ipc)),
-                Ordering::Relaxed,
-            );
+                .fetch_add(duration_us(puts.preparation_queue), Ordering::Relaxed);
+            self.put_prepare_cpu_us
+                .fetch_add(duration_us(puts.preparation), Ordering::Relaxed);
             self.put_commit_queue_us
-                .fetch_add(duration_us(sample.group_wait), Ordering::Relaxed);
+                .fetch_add(duration_us(puts.group_wait), Ordering::Relaxed);
         }
         self.commit_decide_us.fetch_add(
             duration_us(sample.finalize_queue.saturating_add(sample.finalization)),
@@ -323,6 +321,44 @@ pub(in crate::write) async fn lookup_mutation_rows(
         .await
 }
 
+/// Put-only totals are separate from the public whole-group sample.
+#[derive(Default)]
+pub(in crate::write) struct PutCommitSample {
+    pub(in crate::write) requests: usize,
+    pub(in crate::write) preparation_queue: Duration,
+    pub(in crate::write) preparation: Duration,
+    pub(in crate::write) group_wait: Duration,
+}
+
+/// Deferred conflict checks are commit work, not queue residence.
+pub(in crate::write) struct MutationTiming {
+    ready: Instant,
+    checks: Duration,
+}
+
+impl MutationTiming {
+    pub(in crate::write) fn new(ready: Instant) -> Self {
+        Self {
+            ready,
+            checks: Duration::ZERO,
+        }
+    }
+
+    pub(in crate::write) fn record_checks(&mut self, elapsed: Duration) {
+        self.checks += elapsed;
+    }
+
+    pub(in crate::write) fn queue_wait(&self, started: Instant) -> Duration {
+        started
+            .saturating_duration_since(self.ready)
+            .saturating_sub(self.checks)
+    }
+
+    pub(in crate::write) fn residence(&self, elapsed: Duration) -> Duration {
+        self.checks.saturating_add(elapsed)
+    }
+}
+
 pub(in crate::write) enum Work {
     Put(Box<Prepared>),
     Mutation(Box<PrefetchedMutation>),
@@ -340,7 +376,7 @@ pub(in crate::write) struct PrefetchedMutation {
     pub(in crate::write) found: crate::query::MutationRows,
     pub(in crate::write) observed: u64,
     pub(in crate::write) lookup_elapsed: Duration,
-    pub(in crate::write) ready: Instant,
+    pub(in crate::write) timing: MutationTiming,
 }
 
 pub(in crate::write) struct Prepared {
@@ -353,6 +389,12 @@ pub(in crate::write) struct Prepared {
     pub(in crate::write) payload: PutPayload,
     pub(in crate::write) ready: tokio::time::Instant,
     pub(in crate::write) sample: WriteSample,
+}
+
+impl Prepared {
+    pub(in crate::write) fn is_mutation(&self) -> bool {
+        self.effect_digest.is_some()
+    }
 }
 
 pub(in crate::write) struct PublicationState {

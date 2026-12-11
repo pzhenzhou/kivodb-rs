@@ -199,3 +199,15 @@ mod analytics_checkpoint_tests;
 
 #[cfg(test)]
 pub(crate) use tests::allocation as allocation_probe;
+
+#[cfg(test)]
+#[path = "test_suites/write_path/preparation_tests.rs"]
+mod preparation_tests;
+
+#[cfg(test)]
+#[path = "test_suites/write_path/preparation_profile.rs"]
+mod preparation_profile;
+
+#[cfg(test)]
+#[path = "test_suites/write_path/group_commit/hooks.rs"]
+mod group_commit_hooks;

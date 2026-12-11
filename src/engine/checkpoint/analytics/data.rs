@@ -11,6 +11,7 @@ use arrow_select::take::take_record_batch;
 use crate::common::config::FileWriteConfig;
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
+use crate::domain::key::PreparedKeys;
 use crate::format::zonemap::bloom;
 use crate::index::KeyCodec;
 use crate::storage::analytics::HistoryFormat;
@@ -81,30 +82,19 @@ pub(crate) fn physical(
 /// existing bounded preparation worker before a WAL decision. Taking a compact
 /// row avoids charging a slice for all of its original backing buffers.
 pub(crate) fn admit_rows(
-    definition: &TableDef,
-    batch: &RecordBatch,
+    keys: &PreparedKeys<'_>,
     format: &HistoryFormat,
     writer: &FileWriteConfig,
     checkpoint: &crate::common::config::CheckpointConfig,
 ) -> Result<(), EngineError> {
+    let definition = keys.definition();
     if !format.layout().matches(definition) {
         return Err(super::super::corrupt("analytics admission history"));
     }
-    let codec = KeyCodec::new(definition.limits());
-    // Keep only actual tuple lengths after validating each permutation.
-    let mut key_bytes: Vec<u64> = codec
-        .encode_layout_primary(definition, batch, format.layout())
-        .map_err(super::super::key_error)?
-        .into_iter()
-        .map(|r| r.key.as_bytes().len() as u64)
-        .collect();
-    for (bytes, row) in key_bytes.iter_mut().zip(
-        codec
-            .encode_layout_cluster(definition, batch, format.layout())
-            .map_err(super::super::key_error)?,
-    ) {
-        *bytes += row.key.as_bytes().len() as u64;
-    }
+    let batch = keys.batch();
+    let key_bytes = keys
+        .physical_bytes(format.layout())
+        .map_err(super::super::key_error)?;
     let sort_limit = checkpoint.analytics_sort_chunk_bytes();
     let materialize_limit = checkpoint.analytics_materialize_bytes();
     let max_key_bytes = key_bytes.iter().copied().max().unwrap_or(0);

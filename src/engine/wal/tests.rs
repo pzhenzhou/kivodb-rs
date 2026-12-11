@@ -300,6 +300,7 @@ mod codec_rejection;
 mod encoding;
 mod lifecycle;
 mod recovery;
+mod validated;
 
 mod fixtures;
 pub(super) use fixtures::{append, baseline, config, definition, fixtures, identity, result_only};

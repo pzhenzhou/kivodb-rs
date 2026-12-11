@@ -3,6 +3,7 @@ use super::backend::KivoWalEntry;
 use super::codec::{DataInput, PreparedData, invalid, limit};
 use super::{codec, *};
 use crate::common::config::WalConfig;
+use crate::storage::ValidatedBatch;
 
 pub(crate) struct PutPayload {
     data: PreparedData,
@@ -21,6 +22,7 @@ impl EncodedPut {
     }
 }
 impl PutPayload {
+    #[cfg(test)]
     pub(crate) fn new(
         identity: LogIdentity,
         schema_version: u64,
@@ -44,10 +46,25 @@ impl PutPayload {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn materialized(input: DataInput, config: &WalConfig) -> Result<Self, WalError> {
         let identity = input.identity.clone();
         let schema_version = input.schema_version;
         let data = PreparedData::new(input, config)?;
+        Ok(Self {
+            data,
+            identity,
+            schema_version,
+        })
+    }
+
+    pub(crate) fn validated(
+        input: DataInput<ValidatedBatch>,
+        config: &WalConfig,
+    ) -> Result<Self, WalError> {
+        let identity = input.identity.clone();
+        let schema_version = input.schema_version;
+        let data = PreparedData::validated(input, config)?;
         Ok(Self {
             data,
             identity,

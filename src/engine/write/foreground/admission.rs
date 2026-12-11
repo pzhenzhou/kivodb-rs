@@ -176,6 +176,8 @@ impl WriteTable {
             || q_state > resources.available(&history)
         {
             drop(resources);
+            #[cfg(test)]
+            super::preparation_profile::record_fallback();
             let measured = match kind {
                 Some(crate::write::mutation::Kind::Delete) => input::delete_input_cost,
                 Some(crate::write::mutation::Kind::Update) => input::update_input_cost,

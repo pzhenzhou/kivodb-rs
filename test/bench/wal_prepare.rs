@@ -8,6 +8,23 @@ use arrow_array::{BinaryArray, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 pub use kivodb::common;
 use kivodb::wal::*;
+
+// This benchmark invokes only PreparedData::new. The private trusted-path
+// carrier is uninhabited here; it cannot be used to skip input validation.
+mod storage {
+    pub(crate) enum ValidatedBatch {}
+
+    impl ValidatedBatch {
+        pub(crate) fn into_batch(self) -> arrow_array::RecordBatch {
+            match self {}
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) mod batch_validation_probe {
+        pub(crate) fn array() {}
+    }
+}
 use sha2::{Digest, Sha256};
 
 // Compile the production codec unchanged to measure its private phase boundary.
