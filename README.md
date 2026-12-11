@@ -102,16 +102,18 @@ WITH (
 
 Peak mixed-load round (Round 3) of `device-rich` on one AWS EC2 `m5.xlarge` (`4 vCPU`, `16 GiB RAM`, Amazon S3, `--features mimalloc`, warm read cache): `12,000 rows/s` writes (`100` rows/batch) and `24.0 QPS` SQL queries over `4.20M → 6.60M` rows (`139` dynamic paths, `0` errors or timeouts).
 
+The table shows measured end-to-end latency from run `bb909ac8-a0ec-495e-8072-f9ef0ba5bf0d`. The 24 QPS total spans all query families and visibility modes.
+
 | Operation | Load | p50 | p99 |
 | --- | --- | ---: | ---: |
-| Query (`indexed` / `real_time`) | `24.0 QPS` (7 SQL families) | `7.2–56.0 ms` | `25.7–159.1 ms` |
-| Query (`wait_indexed`) | `24.0 QPS` (`await_queryable`) | `7.7–56.1 ms` | `34.3–151.4 ms` |
-| Write `insert` | `85%` of `12,000 rows/s` | `7.9 ms` | `26.4 ms` |
-| Write `update` (partial) | `10%` of `12,000 rows/s` | `15.6 ms` | `55.4 ms` |
-| Write `correct` (dynamic) | `3%` of `12,000 rows/s` | `7.9 ms` | `28.1 ms` |
-| Write `delete` | `2%` of `12,000 rows/s` | `5.0 ms` | `30.8 ms` |
+| Query (`indexed` / `real_time`) | Part of `24.0 QPS` (7 SQL families) | `7.4–57.5 ms` | `27.1–157.8 ms` |
+| Query (`wait_indexed`) | Part of `24.0 QPS` (`await_queryable`) | `8.1–58.7 ms` | `35.8–139.5 ms` |
+| Write `insert` | `85%` of `12,000 rows/s` | `7.4 ms` | `23.5 ms` |
+| Write `update` (partial) | `10%` of `12,000 rows/s` | `15.0 ms` | `58.3 ms` |
+| Write `correct` (dynamic) | `3%` of `12,000 rows/s` | `7.4 ms` | `21.7 ms` |
+| Write `delete` | `2%` of `12,000 rows/s` | `4.7 ms` | `25.4 ms` |
 
-Round 3 resource usage: `54.5%` avg / `84.8%` peak CPU, `6.37 GiB` peak RSS, and `1.03 GiB` peak local disk. See [docs/benchmark.md](docs/benchmark.md) for full results, SQL queries, sizing guidance, and reproduction steps.
+Round 3 resource usage: `54.1%` avg / `86.1%` peak CPU, `6.38 GiB` peak RSS, and `1.03 GiB` peak local disk. See [docs/benchmark.md](docs/benchmark.md) for full results, SQL queries, sizing guidance, and reproduction steps.
 
 ## Build
 
