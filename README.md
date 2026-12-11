@@ -186,3 +186,8 @@ make e2e-clean
 - [Write path, WAL and checkpoints](docs/write-path.md)
 - [Read path, pruning and caching](docs/read-path.md)
 - [Benchmark results](docs/benchmark.md)
+
+## License
+
+KivoDB is licensed under the [Apache License, Version 2.0](LICENSE).
+Third-party code retains its existing license notices.
