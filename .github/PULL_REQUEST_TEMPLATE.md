@@ -39,6 +39,8 @@
   - [ ] `cargo build --locked`
   - [ ] `cargo clippy --locked --all-targets -- -D warnings`
   - [ ] `cargo test --locked`
+  - [ ] Golden workload tests (`cargo test --locked --lib golden:: -- --test-threads=4`)
+  - [ ] S3 E2E tests (`make e2e`)
   - [ ] `deslop-please --allow .agents/deslop-allow` (zero new findings)
   - [ ] `python3 scripts/check-repo-invariants.py`
 - **New / updated tests:** <!-- Unit, integration, failure-path, and structural guard tests added. -->
