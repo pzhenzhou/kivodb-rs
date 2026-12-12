@@ -25,6 +25,7 @@ use crate::resources::encoding::JOBS;
 use crate::resources::{Claim, Lease};
 use crate::storage::analytics::FormatError;
 use crate::storage::data_write::DataInput;
+use crate::storage::shredding::statistics;
 use crate::storage::{data_write, segment_checksum};
 
 /// Per-file allowance for the footer, segment headers, zone maps and padding.
@@ -184,6 +185,7 @@ impl<S: DataObjects> FileWriter<S> {
                         digest,
                         rows: 0,
                         dynamic_layout: None,
+                        dynamic_stats: None,
                         lease: Arc::new(completed),
                         registry: owner.registry.clone(),
                     });
@@ -207,6 +209,14 @@ impl<S: DataObjects> FileWriter<S> {
     pub fn encode(
         self: &Arc<Self>,
         batch: RecordBatch,
+    ) -> Result<FileTicket<Vec<Arc<EncodedFile>>>, EngineError> {
+        self.encode_with_stats(batch, statistics::LIMIT)
+    }
+
+    pub(crate) fn encode_with_stats(
+        self: &Arc<Self>,
+        batch: RecordBatch,
+        stats_cap: usize,
     ) -> Result<FileTicket<Vec<Arc<EncodedFile>>>, EngineError> {
         let shape = DataInput::inspect(&batch).map_err(storage)?;
         let config = &self.config;
@@ -270,7 +280,14 @@ impl<S: DataObjects> FileWriter<S> {
             let joined = task::spawn_blocking(move || {
                 let _active = work_active;
                 let _lease = lease;
-                owner.encode_blocking(batch, temporary, scratch_claim, footer_claim, &runtime)
+                owner.encode_blocking(
+                    batch,
+                    temporary,
+                    scratch_claim,
+                    footer_claim,
+                    stats_cap,
+                    &runtime,
+                )
             })
             .await;
             let _ = reply.send(joined.map_err(join_error).and_then(|r| r));
@@ -285,6 +302,7 @@ impl<S: DataObjects> FileWriter<S> {
         temporary: Arc<Lease>,
         scratch_limit: u64,
         footer_limit: u64,
+        stats_cap: usize,
         runtime: &Handle,
     ) -> Result<Vec<Arc<EncodedFile>>, EngineError> {
         fs::create_dir_all(&self.directory).map_err(local)?;
@@ -366,6 +384,7 @@ impl<S: DataObjects> FileWriter<S> {
                 let workspace =
                     scratch_limit.saturating_sub(shape.canonical_bytes().saturating_mul(2));
                 let mut dynamic_layout = None;
+                let mut dynamic_stats = None;
                 let mut workspace_skipped = false;
                 let compact = if allow_shredding
                     && logical
@@ -392,15 +411,24 @@ impl<S: DataObjects> FileWriter<S> {
                                 s.canonical_bytes().saturating_mul(2) <= scratch_limit
                             });
                             if fits_layout && fits_scratch {
-                                dynamic_layout = logical
+                                if let Some((index, (_, field))) = logical
                                     .fields()
                                     .iter()
                                     .zip(shredded.schema_ref().fields())
-                                    .find_map(|(before, after)| {
-                                        (before.metadata().contains_key("kivodb.variant_encoding")
-                                            && before.data_type() != after.data_type())
-                                        .then(|| after.data_type().clone())
-                                    });
+                                    .enumerate()
+                                    .find(|(_, (before, after))| {
+                                        before.metadata().contains_key("kivodb.variant_encoding")
+                                            && before.data_type() != after.data_type()
+                                    })
+                                {
+                                    // The file lease covers the layout (half the allowance)
+                                    // and at most 16 KiB of path statistics for this attempt.
+                                    dynamic_layout = Some(field.data_type().clone());
+                                    dynamic_stats = Some(
+                                        statistics::packed(shredded.column(index), stats_cap)
+                                            .map_err(storage)?,
+                                    );
+                                }
                                 shredded
                             } else {
                                 workspace_skipped = !fits_scratch;
@@ -472,6 +500,7 @@ impl<S: DataObjects> FileWriter<S> {
                     digest,
                     rows: rows as u64,
                     dynamic_layout,
+                    dynamic_stats,
                     lease: temporary.clone(),
                     registry: self.registry.clone(),
                 });
@@ -603,6 +632,7 @@ impl<S: DataObjects> FileWriter<S> {
                     path,
                     digest: encoded,
                     dynamic_layout: None,
+                    dynamic_stats: None,
                     rows,
                     lease,
                     registry: owner.registry.clone(),

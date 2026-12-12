@@ -18,6 +18,7 @@ pub(crate) fn statistics(
     rows: &RecordBatch,
     caps: ArtifactCaps,
     layout: Option<&DataType>,
+    packed: Option<&[u8]>,
 ) -> Result<RecordBatch, EngineError> {
     struct Extremum {
         key: Vec<u8>,
@@ -161,21 +162,20 @@ pub(crate) fn statistics(
         .enumerate()
         .find(|(_, f)| matches!(f.logical_type, LogicalType::Dynamic))
     {
-        let payload = layout
-            .map(|layout| {
-                dynamic::collect(
-                    layout,
-                    rows.column(i),
-                    (caps.decoded.min(caps.encoded) / 8) as usize,
-                )
-            })
-            .transpose()
-            .map_err(corrupt)?;
+        let fallback;
+        let payload = match (packed, layout) {
+            (None, Some(layout)) => {
+                fallback = dynamic::collect(layout, rows.column(i), dynamic::capacity(caps))
+                    .map_err(corrupt)?;
+                Some(fallback.as_slice())
+            }
+            _ => packed,
+        };
         collector
             .fields
             .push(Field::new(dynamic::COLUMN, DataType::Binary, true));
         collector.arrays.push(Arc::new(BinaryArray::from(vec![
-            payload.as_deref().filter(|b| !b.is_empty()),
+            payload.filter(|b| !b.is_empty()),
         ])));
     }
     let schema = statistics_schema(definition);
@@ -368,6 +368,7 @@ mod statistics_tests {
             &definition,
             &rows,
             crate::common::config::AnalyticsFormatLimits::correctness_profile().file_descriptor,
+            None,
             None,
         )
         .unwrap();
@@ -636,7 +637,7 @@ mod statistics_tests {
             encoded: 1 << 20,
             decoded: 1 << 20,
         };
-        let stats = statistics(&definition, &batch, caps, None).unwrap();
+        let stats = statistics(&definition, &batch, caps, None, None).unwrap();
         // big (field 0): oversized key makes min/max NULL while preserving null_count=1
         assert!(stats.column(0).is_null(0));
         assert!(stats.column(1).is_null(0));

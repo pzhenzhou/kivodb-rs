@@ -1,14 +1,17 @@
 //! Bounded file statistics for scalar Dynamic paths. One table has one Dynamic root.
 
-use arrow_array::ArrayRef;
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Float64Type, Int32Type, Int64Type, TimestampMicrosecondType};
+use arrow_array::{Array, ArrayRef, BinaryArray};
 use arrow_schema::{DataType, TimeUnit};
 use parquet_variant::{Variant, VariantPath};
 use parquet_variant_compute::VariantArray;
 
-use super::{Error, invalid};
+use super::{Error, invalid, part, structure};
+use crate::common::config::ArtifactCaps;
 
 pub(crate) const COLUMN: &str = "dynamic_paths";
-const LIMIT: usize = 16 * 1024;
+pub(crate) const LIMIT: usize = 16 * 1024;
 const SIGN: u64 = 1 << 63;
 
 pub(crate) fn tag(kind: &DataType) -> Option<u8> {
@@ -43,7 +46,7 @@ fn matches_packed_physical(value: &Variant<'_, '_>, physical: &DataType) -> bool
     let Some(scalar) = super::select::scalar(value) else {
         return false;
     };
-    match (scalar, physical) {
+    match (scalar.data_type(), physical) {
         (DataType::Decimal32(9, s), DataType::Decimal128(9, ps)) => s == *ps,
         (DataType::Decimal64(18, s), DataType::Decimal128(18, ps)) => s == *ps,
         (scalar, physical) => &scalar == physical,
@@ -82,13 +85,7 @@ fn ordered<'a>(value: &'a Variant<'_, '_>, kind: u8) -> Option<Ordered<'a>> {
         (1, Variant::BooleanFalse) => 0,
         (2, Variant::Int32(v)) => i64::from(*v) as u64 ^ SIGN,
         (3, Variant::Int64(v)) => *v as u64 ^ SIGN,
-        (4, Variant::Double(v)) if v.is_finite() => {
-            if v.is_sign_negative() {
-                !v.to_bits()
-            } else {
-                v.to_bits() ^ SIGN
-            }
-        }
+        (4, Variant::Double(v)) => float_key(*v)?,
         (5, value) => return Some(Ordered::Bytes(value.as_string()?.as_bytes())),
         (6, Variant::Binary(v)) => return Some(Ordered::Bytes(v)),
         (7, Variant::TimestampMicros(v)) => v.timestamp_micros() as u64 ^ SIGN,
@@ -97,17 +94,58 @@ fn ordered<'a>(value: &'a Variant<'_, '_>, kind: u8) -> Option<Ordered<'a>> {
     Some(Ordered::Word(number.to_be_bytes()))
 }
 
+fn float_key(value: f64) -> Option<u64> {
+    value.is_finite().then(|| {
+        if value.is_sign_negative() {
+            !value.to_bits()
+        } else {
+            value.to_bits() ^ SIGN
+        }
+    })
+}
+
+pub(crate) fn capacity(caps: ArtifactCaps) -> usize {
+    LIMIT.min((caps.decoded.min(caps.encoded) / 8) as usize)
+}
+
+enum Input<'a> {
+    Raw(&'a VariantArray),
+    Packed {
+        metadata: &'a BinaryArray,
+        column: &'a ArrayRef,
+    },
+}
+
 pub(crate) fn collect(layout: &DataType, column: &ArrayRef, cap: usize) -> Result<Vec<u8>, Error> {
     let array = VariantArray::try_new(column.as_ref()).map_err(invalid)?;
     let mut bytes = Vec::new();
-    visit(layout, &mut Vec::new(), &array, cap.min(LIMIT), &mut bytes)?;
+    visit(
+        layout,
+        &mut Vec::new(),
+        Input::Raw(&array),
+        cap.min(LIMIT),
+        &mut bytes,
+    )?;
+    Ok(bytes)
+}
+
+pub(crate) fn packed(column: &ArrayRef, cap: usize) -> Result<Vec<u8>, Error> {
+    let metadata = part(structure(column)?, "metadata")?.as_binary::<i32>();
+    let mut bytes = Vec::new();
+    visit(
+        column.data_type(),
+        &mut Vec::new(),
+        Input::Packed { metadata, column },
+        cap.min(LIMIT),
+        &mut bytes,
+    )?;
     Ok(bytes)
 }
 
 fn visit(
     layout: &DataType,
     names: &mut Vec<String>,
-    array: &VariantArray,
+    input: Input<'_>,
     cap: usize,
     out: &mut Vec<u8>,
 ) -> Result<(), Error> {
@@ -118,60 +156,68 @@ fn visit(
         return Ok(());
     };
     if let DataType::Struct(children) = typed.data_type() {
-        for f in children {
-            names.push(f.name().clone());
-            visit(f.data_type(), names, array, cap, out)?;
+        for (index, child) in children.iter().enumerate() {
+            names.push(child.name().clone());
+            let next = match input {
+                Input::Raw(array) => Input::Raw(array),
+                Input::Packed { metadata, column } => Input::Packed {
+                    metadata,
+                    column: structure(part(structure(column)?, "typed_value")?)?.column(index),
+                },
+            };
+            visit(child.data_type(), names, next, cap, out)?;
             names.pop();
         }
         return Ok(());
     }
-    let physical_type = typed.data_type();
-    let Some(kind) = physical_tag(physical_type) else {
+    let physical = typed.data_type();
+    let Some(kind) = physical_tag(physical) else {
         return Ok(());
     };
-    let record_bounds = tag(physical_type).is_some();
     let Some(key) = key(names.iter().map(String::as_str)) else {
         return Ok(());
     };
-    let left = cap.saturating_sub(out.len());
-    if key.len() + 16 > left {
+    let Some(left) = cap.saturating_sub(out.len()).checked_sub(key.len() + 16) else {
         return Ok(());
-    }
-    let path = VariantPath::from_iter(names.iter().map(|s| s.as_str().into()));
-    let mut nulls = 0u64;
-    let mut bounds: Option<(Vec<u8>, Vec<u8>)> = None;
-    let mut complete = true;
-    for row in 0..array.len() {
-        if array.is_null(row) {
-            nulls += 1;
-            continue;
+    };
+    let mut summary = Summary {
+        limit: left / 2,
+        nulls: 0,
+        bounds: None,
+    };
+    let complete = match input {
+        Input::Raw(array) => {
+            let path = VariantPath::from_iter(names.iter().map(|s| s.as_str().into()));
+            summary.raw(array, &path, physical, kind)?
         }
-        let root = array.try_value(row).map_err(invalid)?;
-        let Some(value) = root.get_path(&path) else {
-            nulls += 1;
-            continue;
-        };
-        if matches!(value, Variant::Null) {
-            nulls += 1;
-            continue;
+        Input::Packed { metadata, column } => {
+            let leaf = structure(column)?;
+            summary.typed(
+                part(leaf, "typed_value")?,
+                part(leaf, "value")?.as_binary::<i32>(),
+                metadata,
+                kind,
+            )?
         }
-        if !record_bounds {
-            if !matches_packed_physical(&value, physical_type) {
-                complete = false;
-                break;
-            }
-            continue;
-        }
-        let Some(value) = ordered(&value, kind) else {
-            complete = false;
-            break;
-        };
+    };
+    summary.append(out, &key, kind, complete);
+    Ok(())
+}
+
+/// Incomplete paths still encode the exact prefix preceding the first failure.
+struct Summary {
+    limit: usize,
+    nulls: u64,
+    bounds: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+impl Summary {
+    fn add(&mut self, value: Ordered<'_>) -> bool {
         let value = value.bytes();
-        if value.len() > (left - key.len() - 16) / 2 {
-            complete = false;
-            break;
+        if value.len() > self.limit {
+            return false;
         }
-        if let Some((lo, hi)) = &mut bounds {
+        if let Some((lo, hi)) = &mut self.bounds {
             if value < lo.as_slice() {
                 lo.clear();
                 lo.extend_from_slice(value);
@@ -181,27 +227,151 @@ fn visit(
                 hi.extend_from_slice(value);
             }
         } else {
-            bounds = Some((value.to_vec(), value.to_vec()));
+            self.bounds = Some((value.to_vec(), value.to_vec()));
+        }
+        true
+    }
+
+    fn variant(&mut self, value: &Variant<'_, '_>, physical: &DataType, kind: u8) -> bool {
+        if matches!(value, Variant::Null) {
+            self.nulls += 1;
+            true
+        } else if tag(physical).is_none() {
+            matches_packed_physical(value, physical)
+        } else {
+            ordered(value, kind).is_some_and(|v| self.add(v))
         }
     }
-    fn part(out: &mut Vec<u8>, bytes: &[u8]) {
-        out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
-        out.extend_from_slice(bytes);
+
+    fn raw(
+        &mut self,
+        array: &VariantArray,
+        path: &VariantPath<'_>,
+        physical: &DataType,
+        kind: u8,
+    ) -> Result<bool, Error> {
+        for row in 0..array.len() {
+            if array.is_null(row) {
+                self.nulls += 1;
+                continue;
+            }
+            let root = array.try_value(row).map_err(invalid)?;
+            if let Some(value) = root.get_path(path) {
+                if !self.variant(&value, physical, kind) {
+                    return Ok(false);
+                }
+            } else {
+                self.nulls += 1;
+            }
+        }
+        Ok(true)
     }
-    part(out, &key);
-    out.push(kind);
-    out.push(if !complete {
-        0
-    } else if bounds.is_some() {
-        2
-    } else {
-        1
-    });
-    out.extend_from_slice(&nulls.to_le_bytes());
-    let (lo, hi) = bounds.unwrap_or_default();
-    part(out, &lo);
-    part(out, &hi);
-    Ok(())
+
+    // Bind the Arrow type once. Residual validity and typed validity are disjoint.
+    fn typed(
+        &mut self,
+        typed: &ArrayRef,
+        residual: &BinaryArray,
+        metadata: &BinaryArray,
+        kind: u8,
+    ) -> Result<bool, Error> {
+        let leaf = Leaf {
+            typed,
+            residual,
+            metadata,
+            kind,
+        };
+        let word = |v: u64| Some(Ordered::Word(v.to_be_bytes()));
+        match typed.data_type() {
+            DataType::Boolean => {
+                let a = typed.as_boolean();
+                leaf.scan(self, |i| word(u64::from(a.value(i))))
+            }
+            DataType::Int32 => {
+                let a = typed.as_primitive::<Int32Type>();
+                leaf.scan(self, |i| word(i64::from(a.value(i)) as u64 ^ SIGN))
+            }
+            DataType::Int64 => {
+                let a = typed.as_primitive::<Int64Type>();
+                leaf.scan(self, |i| word(a.value(i) as u64 ^ SIGN))
+            }
+            DataType::Timestamp(..) => {
+                let a = typed.as_primitive::<TimestampMicrosecondType>();
+                leaf.scan(self, |i| word(a.value(i) as u64 ^ SIGN))
+            }
+            DataType::Float64 => {
+                let a = typed.as_primitive::<Float64Type>();
+                leaf.scan(self, |i| float_key(a.value(i)).and_then(word))
+            }
+            DataType::Utf8 => {
+                let a = typed.as_string::<i32>();
+                leaf.scan(self, |i| Some(Ordered::Bytes(a.value(i).as_bytes())))
+            }
+            DataType::Binary => {
+                let a = typed.as_binary::<i32>();
+                leaf.scan(self, |i| Some(Ordered::Bytes(a.value(i))))
+            }
+            _ if residual.null_count() == residual.len() => {
+                self.nulls = typed.null_count() as u64;
+                Ok(true)
+            }
+            _ => leaf.scan(self, |_| None),
+        }
+    }
+
+    fn append(self, out: &mut Vec<u8>, key: &[u8], kind: u8, complete: bool) {
+        fn part(out: &mut Vec<u8>, bytes: &[u8]) {
+            out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        part(out, key);
+        out.push(kind);
+        out.push(if !complete {
+            0
+        } else if self.bounds.is_some() {
+            2
+        } else {
+            1
+        });
+        out.extend_from_slice(&self.nulls.to_le_bytes());
+        let (lo, hi) = self.bounds.unwrap_or_default();
+        part(out, &lo);
+        part(out, &hi);
+    }
+}
+
+struct Leaf<'a> {
+    typed: &'a ArrayRef,
+    residual: &'a BinaryArray,
+    metadata: &'a BinaryArray,
+    kind: u8,
+}
+
+impl Leaf<'_> {
+    fn scan<'a>(
+        &self,
+        summary: &mut Summary,
+        read: impl Fn(usize) -> Option<Ordered<'a>>,
+    ) -> Result<bool, Error> {
+        let has_residual = self.residual.null_count() != self.residual.len();
+        let record_bounds = tag(self.typed.data_type()).is_some();
+        for row in 0..self.typed.len() {
+            if self.typed.is_valid(row) {
+                if record_bounds && !read(row).is_some_and(|value| summary.add(value)) {
+                    return Ok(false);
+                }
+            } else if has_residual && self.residual.is_valid(row) {
+                let value = Variant::try_new(self.metadata.value(row), self.residual.value(row))
+                    .map_err(invalid)?;
+                if !summary.variant(&value, self.typed.data_type(), self.kind) {
+                    return Ok(false);
+                }
+            } else {
+                summary.nulls += 1;
+            }
+        }
+        Ok(true)
+    }
 }
 
 pub(crate) struct Bounds<'a> {

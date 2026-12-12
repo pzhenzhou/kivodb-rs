@@ -5,6 +5,7 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field as ArrowField, Schema};
+use parquet_variant::Variant;
 use sha2::{Digest, Sha256};
 
 pub(super) use super::input_shape::invalid;
@@ -435,7 +436,7 @@ fn effect_digest(
     batch: &RecordBatch,
     timestamps: &RangeInclusive<i64>,
 ) -> Result<[u8; 32], EngineError> {
-    let mut hash = Sha256::new();
+    let mut hash = BufferedSha256::new();
     hash.update(b"kivodb.logical-put/1");
     hash.update(def.fingerprint());
     bytes(&mut hash, def.identity().table_id.as_bytes());
@@ -456,7 +457,7 @@ fn effect_digest(
             node.hash(row, &mut hash, timestamps)?;
         }
     }
-    Ok(hash.finalize().into())
+    Ok(hash.finalize())
 }
 
 fn effects(
@@ -619,7 +620,49 @@ fn check_child_field(
     Ok(())
 }
 
-fn bytes(hash: &mut Sha256, value: &[u8]) {
+// Coalesce small logical tags and lengths. Large values bypass the buffer.
+// The byte stream is shared by request identity and WAL replay.
+struct BufferedSha256 {
+    hash: Sha256,
+    pending: [u8; 256],
+    len: usize,
+}
+
+impl BufferedSha256 {
+    fn new() -> Self {
+        Self {
+            hash: Sha256::new(),
+            pending: [0; 256],
+            len: 0,
+        }
+    }
+
+    fn update(&mut self, value: impl AsRef<[u8]>) {
+        let bytes = value.as_ref();
+        if bytes.len() > self.pending.len() - self.len {
+            self.flush();
+            if bytes.len() >= self.pending.len() {
+                self.hash.update(bytes);
+                return;
+            }
+        }
+        let end = self.len + bytes.len();
+        self.pending[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+    }
+
+    fn flush(&mut self) {
+        self.hash.update(&self.pending[..self.len]);
+        self.len = 0;
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        self.flush();
+        self.hash.finalize().into()
+    }
+}
+
+fn bytes(hash: &mut BufferedSha256, value: &[u8]) {
     hash.update((value.len() as u64).to_le_bytes());
     hash.update(value);
 }
@@ -627,7 +670,7 @@ impl Node<'_> {
     fn hash(
         &self,
         row: usize,
-        hash: &mut Sha256,
+        hash: &mut BufferedSha256,
         timestamps: &RangeInclusive<i64>,
     ) -> Result<(), EngineError> {
         if self.array.is_null(row) {
@@ -659,10 +702,9 @@ impl Node<'_> {
                 let a = self.array.as_struct();
                 let metadata = a.column(0).as_binary::<i32>().value(row);
                 let value = a.column(1).as_binary::<i32>().value(row);
-                variant(
-                    parquet_variant::Variant::try_new(metadata, value).map_err(invalid)?,
-                    hash,
-                )?;
+                // Dynamic is a root field only. Put and Update normalized these
+                // immutable bytes. Replay checked them with validate_stored_variant.
+                variant(Variant::new(metadata, value), hash)?;
             }
             Kind::Json => {
                 let text = self.array.as_string::<i32>().value(row);
@@ -719,7 +761,7 @@ impl Node<'_> {
     }
 }
 
-fn variant(value: parquet_variant::Variant<'_, '_>, hash: &mut Sha256) -> Result<(), EngineError> {
+fn variant(value: Variant<'_, '_>, hash: &mut BufferedSha256) -> Result<(), EngineError> {
     use parquet_variant::Variant as V;
     macro_rules! number {
         ($tag:expr, $v:expr) => {{
@@ -802,13 +844,14 @@ fn variant(value: parquet_variant::Variant<'_, '_>, hash: &mut Sha256) -> Result
         }
         V::Object(v) => {
             hash.update([22]);
-            let mut fields = v
-                .iter_try()
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(invalid)?;
-            fields.sort_unstable_by(|a, b| a.0.cmp(b.0));
-            hash.update((fields.len() as u64).to_le_bytes());
-            for (name, value) in fields {
+            hash.update((v.len() as u64).to_le_bytes());
+            let mut previous = None;
+            for field in v.iter_try() {
+                let (name, value) = field.map_err(invalid)?;
+                if previous.is_some_and(|last| last >= name) {
+                    return Err(invalid("duplicate or unsorted Variant object field"));
+                }
+                previous = Some(name);
                 bytes(hash, name.as_bytes());
                 variant(value, hash)?;
             }
@@ -836,7 +879,7 @@ pub(super) fn partial(
     }
     let mut fields = Vec::new();
     let mut columns = Vec::new();
-    let mut hash = Sha256::new();
+    let mut hash = BufferedSha256::new();
     hash.update(match kind {
         super::input_shape::MutationKind::Delete => b"kivodb.delete/1".as_slice(),
         super::input_shape::MutationKind::Update => b"kivodb.update/1".as_slice(),
@@ -901,7 +944,7 @@ pub(super) fn partial(
     codec
         .visit_partial_primary(definition, &batch, |key| keys.push(key))
         .map_err(key_error)?;
-    Ok((batch, keys, hash.finalize().into()))
+    Ok((batch, keys, hash.finalize()))
 }
 
 /// Use the same ordered-run and bounded distinct-key model without encoding again.

@@ -5,10 +5,11 @@ use std::sync::Arc;
 
 use arrow_array::builder::{BinaryBuilder, StructBuilder};
 use arrow_array::*;
+use arrow_buffer::{Buffer, NullBufferBuilder};
 use arrow_schema::{DataType, Field, TimeUnit};
 use parquet_variant::{
     ObjectFieldBuilder, Variant, VariantBuilder, VariantBuilderExt, VariantDecimal4,
-    VariantDecimal8, VariantDecimal16, VariantMetadata,
+    VariantDecimal8, VariantDecimal16,
 };
 
 use super::variant::{EXTENSION, inspect_value, validate_field};
@@ -53,17 +54,6 @@ pub fn convert_dynamic(
         limits.max_input_bytes,
     )?;
 
-    let children = vec![
-        Field::new("metadata", DataType::Binary, false),
-        Field::new("value", DataType::Binary, false),
-    ];
-    let mut output = StructBuilder::new(
-        children.clone(),
-        vec![
-            Box::new(BinaryBuilder::new()),
-            Box::new(BinaryBuilder::new()),
-        ],
-    );
     let mut budget = Budget {
         limits,
         nodes: 0,
@@ -79,17 +69,103 @@ pub fn convert_dynamic(
             .saturating_mul(8)
             .saturating_add(array.len().div_ceil(8)),
     )?;
+    let output = if matches!(node.kind, Kind::Encoded) {
+        normalize_encoded(array, &mut budget)?
+    } else {
+        encode(&node, &mut budget)?
+    };
+    let mut metadata = field.metadata().clone();
+    metadata.insert("ARROW:extension:name".into(), EXTENSION.into());
+    metadata.insert("ARROW:extension:metadata".into(), String::new());
+    metadata.insert("kivodb.variant_encoding".into(), "parquet.variant/1".into());
+    let field = Field::new(
+        field.name(),
+        output.data_type().clone(),
+        field.is_nullable(),
+    )
+    .with_metadata(metadata);
+    Ok((field, output))
+}
+
+// A Binary slice can retain both the original offset table and all values.
+// Allow normal builder slack, but never share unknown or oversized owners.
+fn compact(array: &BinaryArray) -> bool {
+    fn bounded(buffer: &Buffer) -> bool {
+        buffer.ptr_offset() == 0
+            && buffer.capacity() >= buffer.len()
+            && buffer.capacity() <= buffer.len().saturating_mul(2).max(64)
+    }
+    array.nulls().is_none()
+        && array.value_offsets()[0] == 0
+        && array.value_offsets()[array.len()] as usize == array.values().len()
+        && bounded(array.offsets().inner().inner())
+        && bounded(array.values())
+}
+
+fn normalize_encoded<'a>(
+    array: &'a ArrayRef,
+    budget: &mut Budget<'_, 'a>,
+) -> Result<ArrayRef, StorageError> {
+    let source = cast::<StructArray>(array.as_ref())?;
+    let metadata = cast::<BinaryArray>(source.column(0).as_ref())?;
+    let values = cast::<BinaryArray>(source.column(1).as_ref())?;
+    let share = source.nulls().is_none() && compact(metadata) && compact(values);
+    let mut copy = (!share).then(|| {
+        (
+            BinaryBuilder::with_capacity(source.len(), 0),
+            BinaryBuilder::with_capacity(source.len(), 0),
+            NullBufferBuilder::new(source.len()),
+        )
+    });
+    for row in 0..source.len() {
+        budget.visit(0)?;
+        let valid = source.is_valid(row);
+        if valid {
+            budget.encoded(metadata, values, row, 0)?;
+        }
+        if let Some((names, data, validity)) = &mut copy {
+            names.append_value(if valid { metadata.value(row) } else { &[] });
+            data.append_value(if valid { values.value(row) } else { &[] });
+            validity.append(valid);
+        }
+    }
+    let Some((mut names, mut data, mut validity)) = copy else {
+        return Ok(Arc::clone(array));
+    };
+    Ok(Arc::new(
+        StructArray::try_new(
+            source.fields().clone(),
+            vec![Arc::new(names.finish()), Arc::new(data.finish())],
+            validity.finish(),
+        )
+        .map_err(invalid)?,
+    ))
+}
+
+fn encode<'a>(node: &Node<'a>, budget: &mut Budget<'_, 'a>) -> Result<ArrayRef, StorageError> {
+    let array = node.array;
+    let children = vec![
+        Field::new("metadata", DataType::Binary, false),
+        Field::new("value", DataType::Binary, false),
+    ];
+    let mut output = StructBuilder::new(
+        children,
+        vec![
+            Box::new(BinaryBuilder::new()),
+            Box::new(BinaryBuilder::new()),
+        ],
+    );
     for row in 0..array.len() {
         budget.names.clear();
         budget.name_bytes = 0;
         let container_null = array.is_null(row)
-            && !matches!(field.data_type(), DataType::Null | DataType::Union(..));
+            && !matches!(array.data_type(), DataType::Null | DataType::Union(..));
         let (metadata, value) = if container_null {
             budget.visit(0)?;
             (Vec::new(), Vec::new())
         } else {
             let mut builder = VariantBuilder::new();
-            emit(&node, row, 0, &mut builder, &mut budget)?;
+            emit(node, row, 0, &mut builder, budget)?;
             builder.try_finish().map_err(invalid)?
         };
         output
@@ -102,19 +178,7 @@ pub fn convert_dynamic(
             .append_value(value);
         output.append(!container_null);
     }
-    let mut metadata = field.metadata().clone();
-    metadata.insert("ARROW:extension:name".into(), EXTENSION.into());
-    metadata.insert("ARROW:extension:metadata".into(), String::new());
-    metadata.insert("kivodb.variant_encoding".into(), "parquet.variant/1".into());
-    Ok((
-        Field::new(
-            field.name(),
-            DataType::Struct(children.into()),
-            field.is_nullable(),
-        )
-        .with_metadata(metadata),
-        Arc::new(output.finish()),
-    ))
+    Ok(Arc::new(output.finish()))
 }
 
 /// Normalize the reserved `value` column of a Dynamic-mode Put batch.
@@ -276,14 +340,14 @@ fn bind<'a>(
     Ok(Node { array, kind })
 }
 
-struct Budget<'a> {
+struct Budget<'a, 'data> {
     limits: &'a DynamicLimits,
     nodes: usize,
     bytes: usize,
-    names: HashSet<String>,
+    names: HashSet<&'data str>,
     name_bytes: usize,
 }
-impl Budget<'_> {
+impl<'data> Budget<'_, 'data> {
     fn charge(&mut self, bytes: usize) -> Result<(), StorageError> {
         self.bytes = self.bytes.saturating_add(bytes);
         bound(
@@ -302,23 +366,61 @@ impl Budget<'_> {
         self.charge(32)
     }
 
-    fn name(&mut self, name: &str) -> Result<(), StorageError> {
-        if !self.names.contains(name) {
+    fn name(&mut self, name: &'data str) -> Result<(), StorageError> {
+        if self.names.insert(name) {
             self.name_bytes = self.name_bytes.saturating_add(name.len());
             bound(
                 "Dynamic name bytes",
                 self.name_bytes,
                 self.limits.max_name_bytes,
             )?;
-            bound(
-                "Dynamic names",
-                self.names.len().saturating_add(1),
-                self.limits.max_fields,
-            )?;
+            bound("Dynamic names", self.names.len(), self.limits.max_fields)?;
             self.charge(name.len().saturating_add(8))?;
-            self.names.insert(name.to_owned());
         }
         Ok(())
+    }
+
+    fn encoded(
+        &mut self,
+        metadata: &'data BinaryArray,
+        values: &'data BinaryArray,
+        row: usize,
+        depth: usize,
+    ) -> Result<Variant<'data, 'data>, StorageError> {
+        if metadata.is_null(row) || values.is_null(row) {
+            return Err(invalid("NULL Variant child"));
+        }
+        let names = metadata.value(row);
+        let value = values.value(row);
+        let mut validation = self.limits.validation_limits();
+        validation.max_depth -= depth;
+        validation.max_variant_nodes = self.limits.max_nodes - self.nodes + 1;
+        validation.max_variant_scalar_bytes = self.limits.max_scalar_bytes;
+        let inspected = inspect_value(names, value, &validation)?;
+        // visit already charged the root. Preflight bounded the remaining nodes.
+        self.nodes += inspected.nodes - 1;
+        let before = self.bytes;
+        if depth == 0
+            && let Some(bytes) = inspected.ordered_name_bytes
+        {
+            // A root dictionary has no sibling names to deduplicate.
+            self.charge(bytes.saturating_add(inspected.metadata.len().saturating_mul(8)))?;
+        } else {
+            if depth == 0 {
+                self.names.clear();
+                self.name_bytes = 0;
+            }
+            for name in inspected.metadata.iter() {
+                self.name(name)?;
+            }
+        }
+        let mut overhead = inspected.nodes.saturating_mul(32);
+        if depth == 0 {
+            // Preserved metadata can include duplicate or unused entries.
+            overhead = overhead.max(names.len().saturating_sub(self.bytes - before));
+        }
+        self.charge(value.len().saturating_add(overhead))?;
+        Ok(inspected.value)
     }
 
     fn scalar(&mut self, len: usize) -> Result<(), StorageError> {
@@ -327,12 +429,12 @@ impl Budget<'_> {
     }
 }
 
-fn emit<B: VariantBuilderExt>(
-    node: &Node<'_>,
+fn emit<'a, B: VariantBuilderExt>(
+    node: &Node<'a>,
     row: usize,
     depth: usize,
     out: &mut B,
-    budget: &mut Budget<'_>,
+    budget: &mut Budget<'_, 'a>,
 ) -> Result<(), StorageError> {
     budget.visit(depth)?;
     if node.array.is_null(row) || node.array.data_type() == &DataType::Null {
@@ -376,26 +478,7 @@ fn emit<B: VariantBuilderExt>(
             let array = cast::<StructArray>(node.array)?;
             let metadata = cast::<BinaryArray>(array.column(0).as_ref())?;
             let values = cast::<BinaryArray>(array.column(1).as_ref())?;
-            if metadata.is_null(row) || values.is_null(row) {
-                return Err(invalid("NULL Variant child"));
-            }
-            let (m, v) = (metadata.value(row), values.value(row));
-            let mut validation = budget.limits.validation_limits();
-            validation.max_depth = validation.max_depth.saturating_sub(depth);
-            validation.max_variant_nodes = budget
-                .limits
-                .max_nodes
-                .saturating_sub(budget.nodes)
-                .saturating_add(1);
-            validation.max_variant_scalar_bytes = budget.limits.max_scalar_bytes;
-            let (variant, nodes) = inspect_value(m, v, &validation)?;
-            budget.nodes = budget.nodes.saturating_add(nodes - 1);
-            bound("Dynamic nodes", budget.nodes, budget.limits.max_nodes)?;
-            for name in VariantMetadata::try_new(m).map_err(invalid)?.iter() {
-                budget.name(name)?;
-            }
-            budget.charge(v.len().saturating_add(nodes.saturating_mul(32)))?;
-            out.append_value(variant);
+            out.append_value(budget.encoded(metadata, values, row, depth)?);
         }
         Kind::Scalar => scalar(node.array, row, out, budget)?,
     }
@@ -406,7 +489,7 @@ fn scalar<B: VariantBuilderExt>(
     array: &dyn Array,
     row: usize,
     out: &mut B,
-    budget: &mut Budget<'_>,
+    budget: &mut Budget<'_, '_>,
 ) -> Result<(), StorageError> {
     macro_rules! primitive {
         ($ty:ty, $variant:ident) => {

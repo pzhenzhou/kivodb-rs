@@ -1,4 +1,5 @@
 //! File-local Variant layout. User names occur only inside typed object structs.
+mod pack;
 mod select;
 pub(crate) mod statistics;
 #[cfg(test)]
@@ -9,10 +10,7 @@ use std::sync::Arc;
 use arrow_array::{Array, ArrayRef, BinaryArray, BooleanArray, RecordBatch, StructArray};
 use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef};
-use parquet_variant::VariantPath;
-use parquet_variant_compute::{
-    VariantArray, VariantValueArrayBuilder, shred_variant, unshred_variant,
-};
+use parquet_variant_compute::{VariantArray, shred_variant, unshred_variant};
 
 use super::{StorageError as Error, invalid};
 use crate::common::config::FileWriteConfig;
@@ -54,83 +52,6 @@ fn part<'a>(array: &'a StructArray, name: &str) -> Result<&'a ArrayRef, Error> {
     array
         .column_by_name(name)
         .ok_or_else(|| invalid(format!("missing shredded field {name}")))
-}
-
-fn pack(
-    array: &StructArray,
-    source: &VariantArray,
-    path: &VariantPath<'_>,
-) -> Result<ArrayRef, Error> {
-    let typed = part(array, "typed_value")?;
-    let mut columns = Vec::new();
-    if path.is_empty() {
-        let bytes = binary(source.metadata_column())?;
-        let metadata = bytes
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .ok_or_else(|| invalid("Variant metadata"))?;
-        let bytes = BinaryArray::from_iter_values((0..source.len()).map(|i| {
-            if source.is_null(i) {
-                &[]
-            } else {
-                metadata.value(i)
-            }
-        }));
-        columns.push(field("metadata", Arc::new(bytes), false));
-    }
-    if let Some(object) = typed.as_any().downcast_ref::<StructArray>() {
-        let mut children = Vec::new();
-        for (f, child) in object.fields().iter().zip(object.columns()) {
-            children.push(field(
-                f.name(),
-                pack(
-                    structure(child)?,
-                    source,
-                    &path.clone().join(f.name().as_str()),
-                )?,
-                false,
-            ));
-        }
-        let present = BooleanArray::from_iter((0..object.len()).map(|i| Some(object.is_valid(i))));
-        columns.push(field("value", binary(part(array, "value")?)?, true));
-        columns.push(field("object_present", Arc::new(present), false));
-        columns.push(field(
-            "typed_value",
-            node(children, None, object.len())?,
-            false,
-        ));
-    } else {
-        // Arrow also accepts SQL casts while shredding. Preserve each source
-        // value whose Variant type differs, including an explicit null.
-        let mut residual = VariantValueArrayBuilder::new(source.len());
-        let mut other = Vec::with_capacity(source.len());
-        for row in 0..source.len() {
-            let root = (!source.is_null(row)).then(|| source.value(row));
-            let value = root.as_ref().and_then(|r| r.get_path(path));
-            if let Some(value) = value
-                && (select::scalar(&value).as_ref() != Some(typed.data_type())
-                    || typed.is_null(row))
-            {
-                residual.append_value(value);
-                other.push(true);
-            } else {
-                residual.append_null();
-                other.push(false);
-            }
-        }
-        let mut typed = arrow_select::nullif::nullif(typed.as_ref(), &BooleanArray::from(other))
-            .map_err(invalid)?;
-        if let DataType::Decimal32(p, s) | DataType::Decimal64(p, s) = typed.data_type() {
-            typed = arrow_cast::cast(&typed, &DataType::Decimal128(*p, *s)).map_err(invalid)?;
-        }
-        columns.push(field(
-            "value",
-            binary(&(Arc::new(residual.build().map_err(invalid)?) as ArrayRef))?,
-            true,
-        ));
-        columns.push(field("typed_value", typed, true));
-    }
-    node(columns, None, array.len())
 }
 
 /// Transient bytes per row and selected path for shredding builders, masks and offsets.
@@ -211,7 +132,7 @@ pub(crate) fn encode(
         match select::select(&input, config, remaining.min(usize::MAX as u64) as usize)? {
             select::Selection::Schema(schema) => {
                 let shredded = shred_variant(&input, &schema).map_err(invalid)?;
-                *column = pack(shredded.inner(), &input, &VariantPath::default())?;
+                *column = pack::pack(shredded.inner(), &input)?;
                 *f = Arc::new(Field::new(f.name(), column.data_type().clone(), false));
                 shredded_any = true;
             }
