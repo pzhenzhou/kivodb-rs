@@ -184,11 +184,18 @@ fn offset_table_end(start: usize, count: usize, width: usize) -> Result<usize, S
         .ok_or_else(|| invalid("Variant offset table overflow"))
 }
 
+pub(super) struct Inspected<'m, 'v> {
+    pub(super) value: Variant<'m, 'v>,
+    pub(super) metadata: VariantMetadata<'m>,
+    pub(super) nodes: usize,
+    pub(super) ordered_name_bytes: Option<usize>,
+}
+
 pub(super) fn inspect_value<'m, 'v>(
     metadata: &'m [u8],
     value: &'v [u8],
     limits: &StorageLimits,
-) -> Result<(Variant<'m, 'v>, usize), StorageError> {
+) -> Result<Inspected<'m, 'v>, StorageError> {
     let header = *metadata
         .first()
         .ok_or_else(|| invalid("empty Variant metadata"))?;
@@ -206,14 +213,17 @@ pub(super) fn inspect_value<'m, 'v>(
     if metadata.size() != metadata_len {
         return Err(invalid("trailing Variant metadata bytes"));
     }
-    let mut name_bytes = 0_usize;
-    for name in metadata.iter() {
-        name_bytes = name_bytes.saturating_add(name.len());
-        bound(
-            "Variant name bytes",
-            name_bytes,
-            limits.max_variant_name_bytes,
-        )?;
+    // The validated final offset bounds all dictionary bytes. An unsorted
+    // dictionary can still have ordered entries. Check each UTF-8 boundary
+    // and establish whether accounting needs to deduplicate names.
+    let mut ordered = true;
+    if !metadata.is_sorted() {
+        let mut previous = None;
+        for name in metadata.iter_try() {
+            let name = name.map_err(invalid)?;
+            ordered &= previous.is_none_or(|last| last < name);
+            previous = Some(name);
+        }
     }
     // Upstream's fallible constructor recursively validates values. Bound its
     // recursion and work first, since it has no public shallow fallible cursor.
@@ -222,8 +232,12 @@ pub(super) fn inspect_value<'m, 'v>(
     if preflight(value, &metadata, 0, &mut nodes, limits)? != value.len() {
         return Err(invalid("trailing Variant value bytes"));
     }
-    let variant = Variant::try_new_with_metadata(metadata, value).map_err(invalid)?;
-    Ok((variant, nodes))
+    Ok(Inspected {
+        value: Variant::try_new_with_metadata(metadata.clone(), value).map_err(invalid)?,
+        metadata,
+        nodes,
+        ordered_name_bytes: ordered.then_some(name_bytes),
+    })
 }
 
 fn preflight(

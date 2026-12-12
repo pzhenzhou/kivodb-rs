@@ -17,6 +17,7 @@ use crate::index::KeyCodec;
 use crate::storage::analytics::HistoryFormat;
 use crate::storage::analytics::file_write::{self, ArtifactBytes};
 use crate::storage::data_write::DataInput;
+use crate::storage::shredding::statistics;
 
 /// Vectorized micro-batch size for checkpoint materialization, amortizing per-batch
 /// Arrow buffer overhead via a single interleave across interleaved tail revisions.
@@ -375,7 +376,11 @@ pub(crate) async fn encode_block<
     let format = view
         .history_format()
         .ok_or_else(|| super::super::corrupt("analytics format"))?;
-    let encoded = writer.encode(physical)?.wait().await?;
+    let caps = format.limits().file_descriptor;
+    let encoded = writer
+        .encode_with_stats(physical, statistics::capacity(caps))?
+        .wait()
+        .await?;
     let mut offset = 0_usize;
     for data in encoded {
         let length = data.rows() as usize;
@@ -389,15 +394,15 @@ pub(crate) async fn encode_block<
         let file_rows = rows[offset..end].to_vec();
         let logical = batch.slice(offset, length);
         let definition = view.schema().clone();
-        let caps = format.limits().file_descriptor;
-        let dynamic_layout = data.dynamic_layout.clone();
+        let encoded_file = data.clone();
         let statistics = writer
             .encode_artifact(caps.encoded, caps.decoded, move || {
                 let stats = super::metadata::statistics(
                     &definition,
                     &logical,
                     caps,
-                    dynamic_layout.as_ref(),
+                    encoded_file.dynamic_layout.as_ref(),
+                    encoded_file.dynamic_stats.as_deref(),
                 )?;
                 let bytes = super::metadata::ipc(&stats, caps)?;
                 // The file writer already bounded the encoded input. Measure the

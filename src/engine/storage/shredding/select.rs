@@ -1,4 +1,6 @@
 //! Choose a bounded set of scalar paths from the rows of one encoding attempt.
+use std::cmp::Reverse;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use arrow_schema::{DataType, TimeUnit};
@@ -8,84 +10,162 @@ use parquet_variant_compute::{ShreddedSchemaBuilder, VariantArray};
 use super::{Error, invalid};
 use crate::common::config::FileWriteConfig;
 
-pub(super) fn scalar(value: &Variant<'_, '_>) -> Option<DataType> {
+/// Only the scale varies within each admitted decimal width.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scalar {
+    Boolean,
+    Int8,
+    Int16,
+    Int32,
+    Int64,
+    Float32,
+    Float64,
+    Utf8,
+    Binary,
+    Decimal4(i8),
+    Decimal8(i8),
+    Decimal16(i8),
+    Timestamp(TimeUnit, bool),
+}
+
+impl Scalar {
+    pub(super) fn matches(self, target: &DataType) -> bool {
+        match self {
+            Self::Timestamp(unit, utc) => matches!(target, DataType::Timestamp(t, zone)
+                if *t == unit && zone.as_deref() == utc.then_some("UTC")),
+            _ => self.data_type() == *target,
+        }
+    }
+
+    pub(super) fn data_type(self) -> DataType {
+        match self {
+            Self::Boolean => DataType::Boolean,
+            Self::Int8 => DataType::Int8,
+            Self::Int16 => DataType::Int16,
+            Self::Int32 => DataType::Int32,
+            Self::Int64 => DataType::Int64,
+            Self::Float32 => DataType::Float32,
+            Self::Float64 => DataType::Float64,
+            Self::Utf8 => DataType::Utf8,
+            Self::Binary => DataType::Binary,
+            Self::Decimal4(scale) => DataType::Decimal32(9, scale),
+            Self::Decimal8(scale) => DataType::Decimal64(18, scale),
+            Self::Decimal16(scale) => DataType::Decimal128(38, scale),
+            Self::Timestamp(unit, utc) => DataType::Timestamp(unit, utc.then(|| "UTC".into())),
+        }
+    }
+}
+
+pub(super) fn scalar(value: &Variant<'_, '_>) -> Option<Scalar> {
     use Variant::*;
     Some(match value {
-        BooleanTrue | BooleanFalse => DataType::Boolean,
-        Int8(_) => DataType::Int8,
-        Int16(_) => DataType::Int16,
-        Int32(_) => DataType::Int32,
-        Int64(_) => DataType::Int64,
-        Float(_) => DataType::Float32,
-        Double(_) => DataType::Float64,
-        Decimal4(d) => DataType::Decimal32(9, d.scale() as i8),
-        Decimal8(d) => DataType::Decimal64(18, d.scale() as i8),
-        Decimal16(d) => DataType::Decimal128(38, d.scale() as i8),
-        String(_) | ShortString(_) => DataType::Utf8,
-        Binary(_) => DataType::Binary,
-        TimestampMicros(_) => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-        TimestampNtzMicros(_) => DataType::Timestamp(TimeUnit::Microsecond, None),
+        BooleanTrue | BooleanFalse => Scalar::Boolean,
+        Int8(_) => Scalar::Int8,
+        Int16(_) => Scalar::Int16,
+        Int32(_) => Scalar::Int32,
+        Int64(_) => Scalar::Int64,
+        Float(_) => Scalar::Float32,
+        Double(_) => Scalar::Float64,
+        Decimal4(d) => Scalar::Decimal4(d.scale() as i8),
+        Decimal8(d) => Scalar::Decimal8(d.scale() as i8),
+        Decimal16(d) => Scalar::Decimal16(d.scale() as i8),
+        String(_) | ShortString(_) => Scalar::Utf8,
+        Binary(_) => Scalar::Binary,
+        TimestampMicros(_) => Scalar::Timestamp(TimeUnit::Microsecond, true),
+        TimestampNtzMicros(_) => Scalar::Timestamp(TimeUnit::Microsecond, false),
         TimestampNanos(t) if t.timestamp_subsec_nanos() % 1000 != 0 => {
-            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
+            Scalar::Timestamp(TimeUnit::Nanosecond, true)
         }
         TimestampNtzNanos(t) if t.and_utc().timestamp_subsec_nanos() % 1000 != 0 => {
-            DataType::Timestamp(TimeUnit::Nanosecond, None)
+            Scalar::Timestamp(TimeUnit::Nanosecond, false)
         }
         _ => return None,
     })
 }
 
 #[derive(Default)]
-struct Frequency {
+struct Frequency<'a> {
     rows: usize,
-    types: BTreeMap<DataType, usize>,
+    types: Vec<(Scalar, usize)>,
+    children: BTreeMap<&'a str, Frequency<'a>>,
 }
 
 struct Survey {
-    paths: BTreeMap<Vec<String>, Frequency>,
     remaining: usize,
     depth: usize,
 }
 
 impl Survey {
-    fn visit(&mut self, parent: &mut Vec<String>, value: Variant<'_, '_>) -> bool {
+    // The tree borrows dictionary strings for this attempt. Charge the old
+    // full path cost even when several paths share their prefix in memory.
+    fn visit<'a>(
+        &mut self,
+        parent: &mut Frequency<'a>,
+        value: Variant<'a, '_>,
+        depth: usize,
+        prefix: usize,
+    ) -> bool {
         let Variant::Object(object) = value else {
             return true;
         };
-        if parent.len() == self.depth {
+        if depth == self.depth {
             return true;
         }
         for (name, child) in object.iter() {
-            let cost = 256 + name.len();
-            if cost > self.remaining {
+            if 256 + name.len() > self.remaining {
                 return false;
             }
-            parent.push(name.to_owned());
-            if !self.paths.contains_key(parent) {
-                let cost = parent.iter().map(|s| s.len() + 64).sum::<usize>() + 256;
-                let Some(left) = self.remaining.checked_sub(cost) else {
-                    return false;
-                };
-                self.remaining = left;
-                self.paths.insert(parent.clone(), Frequency::default());
-            }
-            let stats = self.paths.get_mut(parent).expect("path inserted");
+            let path_cost = prefix + name.len() + 64;
+            let stats = match parent.children.entry(name) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let Some(left) = self.remaining.checked_sub(path_cost + 256) else {
+                        return false;
+                    };
+                    self.remaining = left;
+                    entry.insert(Frequency::default())
+                }
+            };
             stats.rows += 1;
             if let Some(kind) = scalar(&child) {
-                if !stats.types.contains_key(&kind) {
+                if let Some((_, count)) = stats.types.iter_mut().find(|(k, _)| *k == kind) {
+                    *count += 1;
+                } else {
                     let Some(left) = self.remaining.checked_sub(192) else {
                         return false;
                     };
                     self.remaining = left;
+                    stats.types.push((kind, 1));
                 }
-                *stats.types.entry(kind).or_default() += 1;
-            }
-            if !self.visit(parent, child) {
+            } else if !self.visit(stats, child, depth + 1, path_cost) {
                 return false;
             }
-            parent.pop();
         }
         true
+    }
+}
+
+type Candidate<'a> = (Reverse<usize>, Vec<&'a str>, DataType);
+
+impl<'a> Frequency<'a> {
+    fn candidates(self, threshold: usize, path: &mut Vec<&'a str>, out: &mut Vec<Candidate<'a>>) {
+        for (name, child) in self.children {
+            if child.rows < threshold {
+                continue;
+            }
+            path.push(name);
+            // The original reverse traversal chose the smallest Arrow type on ties.
+            if let Some((_, kind)) = child
+                .types
+                .iter()
+                .map(|(k, n)| (Reverse(*n), k.data_type()))
+                .min()
+            {
+                out.push((Reverse(child.rows), path.clone(), kind));
+            }
+            child.candidates(threshold, path, out);
+            path.pop();
+        }
     }
 }
 
@@ -101,13 +181,14 @@ pub(super) fn select(
     budget: usize,
 ) -> Result<Selection, Error> {
     let mut survey = Survey {
-        paths: BTreeMap::new(),
         depth: config.shred_max_depth,
         remaining: budget,
     };
-    let mut path = Vec::new();
+    let mut root = Frequency::default();
     for row in 0..array.len() {
-        if !array.is_null(row) && !survey.visit(&mut path, array.try_value(row).map_err(invalid)?) {
+        if !array.is_null(row)
+            && !survey.visit(&mut root, array.try_value(row).map_err(invalid)?, 0, 0)
+        {
             return Ok(Selection::BudgetExceeded);
         }
     }
@@ -115,17 +196,8 @@ pub(super) fn select(
         .len()
         .saturating_mul(usize::from(config.shred_min_percent))
         .div_ceil(100);
-    let mut candidates: Vec<_> = survey
-        .paths
-        .into_iter()
-        .filter_map(|(path, freq)| {
-            if freq.rows < threshold {
-                return None;
-            }
-            let (kind, _) = freq.types.into_iter().rev().max_by_key(|(_, n)| *n)?;
-            Some((std::cmp::Reverse(freq.rows), path, kind))
-        })
-        .collect();
+    let mut candidates = Vec::new();
+    root.candidates(threshold, &mut Vec::new(), &mut candidates);
     candidates.sort_unstable();
     let mut nodes = BTreeSet::new();
     let mut leaves = BTreeSet::new();
@@ -143,8 +215,7 @@ pub(super) fn select(
         for n in 1..=path.len() {
             nodes.insert(path[..n].to_vec());
         }
-        let parts =
-            VariantPath::from_iter(path.iter().map(|s| VariantPathElement::field(s.as_str())));
+        let parts = VariantPath::from_iter(path.iter().map(|s| VariantPathElement::field(*s)));
         schema = schema.with_path(parts, &kind).map_err(invalid)?;
         leaves.insert(path);
     }

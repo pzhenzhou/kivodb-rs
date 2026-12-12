@@ -201,6 +201,10 @@ mod analytics_checkpoint_tests;
 pub(crate) use tests::allocation as allocation_probe;
 
 #[cfg(test)]
+#[path = "test_suites/write_path/digest_tests.rs"]
+mod digest_tests;
+
+#[cfg(test)]
 #[path = "test_suites/write_path/preparation_tests.rs"]
 mod preparation_tests;
 

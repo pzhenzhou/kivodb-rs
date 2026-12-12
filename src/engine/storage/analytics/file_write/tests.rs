@@ -73,6 +73,7 @@ async fn retained_outputs_charge_actual_bytes_and_allow_next_encoding() {
         ledger.clone(),
     );
     let first = writer.encode(batch(1, 64)).unwrap().wait().await.unwrap();
+    assert!(first[0].dynamic_stats.is_none());
     let first_bytes = first.iter().map(|f| f.length()).sum::<u64>();
     assert_eq!(ledger.used("file temporary"), first_bytes);
     let second = writer.encode(batch(1, 64)).unwrap().wait().await.unwrap();
@@ -375,9 +376,17 @@ async fn split_output_selects_paths_from_its_own_final_range() {
         ..Default::default()
     };
     let writer = writer(dir.path().into(), config, Arc::default());
-    let files = writer.encode(batch).unwrap().wait().await.unwrap();
+    let files = writer.encode(batch.clone()).unwrap().wait().await.unwrap();
     assert_eq!(files.iter().map(|f| f.rows()).collect::<Vec<_>>(), [32, 32]);
-    for (file, name) in files.iter().zip(["first", "other"]) {
+    for ((file, name), group) in files.iter().zip(["first", "other"]).zip(&groups) {
+        let expected = crate::storage::shredding::statistics::collect(
+            file.dynamic_layout.as_ref().unwrap(),
+            group.column(0),
+            16 << 10,
+        )
+        .unwrap();
+        assert!(!expected.is_empty());
+        assert_eq!(file.dynamic_stats.as_ref(), Some(&expected));
         let DataType::Struct(root) = file.dynamic_layout.as_ref().unwrap() else {
             panic!("shredded root")
         };
@@ -388,6 +397,18 @@ async fn split_output_selects_paths_from_its_own_final_range() {
         assert_eq!(children[0].name(), name);
     }
     drop(files);
+    let limited = writer
+        .encode_with_stats(batch, 8)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(
+        limited
+            .iter()
+            .all(|file| file.dynamic_stats.as_ref().is_some_and(Vec::is_empty))
+    );
+    drop(limited);
     writer.close().await.unwrap();
 }
 
@@ -780,4 +801,43 @@ fn t3_encode_artifact_offloads_closure_off_async_worker_and_detects_tamper() {
         .recv_timeout(Duration::from_secs(3))
         .expect("encode_artifact closure blocked the single-threaded Tokio async worker");
     handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn single_row_retry_discards_shredded_statistics() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = large_variant_batch(1);
+    let raw = writer(
+        dir.path().join("raw"),
+        FileWriteConfig::default(),
+        Arc::default(),
+    );
+    let files = raw.encode(input.clone()).unwrap().wait().await.unwrap();
+    let limit = files[0]
+        .length()
+        .max(DataInput::inspect(&input).unwrap().canonical_bytes());
+    drop(files);
+    raw.close().await.unwrap();
+
+    // Measure the two encodings first so the test does not depend on a fixed Vortex size.
+    let mut config = FileWriteConfig {
+        shred_max_fields: 16,
+        ..Default::default()
+    };
+    let full = writer(dir.path().join("full"), config.clone(), Arc::default());
+    let files = full.encode(input.clone()).unwrap().wait().await.unwrap();
+    assert!(files[0].length() > limit);
+    assert!(files[0].dynamic_stats.is_some());
+    drop(files);
+    full.close().await.unwrap();
+
+    config.file_bytes = limit;
+    config.target_bytes = limit;
+    let small = writer(dir.path().join("retry"), config, Arc::default());
+    let files = small.encode(input).unwrap().wait().await.unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(files[0].dynamic_layout.is_none());
+    assert!(files[0].dynamic_stats.is_none());
+    drop(files);
+    small.close().await.unwrap();
 }
