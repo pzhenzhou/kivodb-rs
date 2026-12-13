@@ -57,30 +57,13 @@ impl FileVisibility {
         deadline: Instant,
     ) -> Result<BlockVisibility, EngineError> {
         let stored = self.file.deleted();
-        let (table, history, id, rows) = stored.domain();
-        let domain = Domain::new(
-            table.into(),
-            history.into(),
-            DomainKind::File(id.into()),
-            rows,
-        )
-        .map_err(failure::corrupt)?;
+        let domain = Domain::from_root(stored);
+        let rows = domain.rows();
         if covered.last().is_some_and(|&r| r >= rows) || covered.windows(2).any(|p| p[0] >= p[1]) {
             return Err(failure::corrupt("covered row domain/order"));
         }
         if let Some(overlay) = &self.overlay {
-            if overlay.domain != domain {
-                return Err(failure::corrupt("overlay file domain"));
-            }
-            let empty = RowSelection::new(domain, Membership::None).map_err(failure::corrupt)?;
-            for (&number, page) in &overlay.pages {
-                let expected = empty.page(number).map_err(failure::corrupt)?;
-                if page.domain() != expected.domain()
-                    || !matches!(page.membership(), Membership::Bitmap(_))
-                {
-                    return Err(failure::corrupt("overlay page domain or encoding"));
-                }
-            }
+            overlay.validate_domain(&domain)?;
         }
         let pages = if matches!(stored.mode(), SelectionMode::Flat(_)) {
             if Instant::now() >= deadline {
@@ -153,7 +136,7 @@ impl BlockVisibility {
         let number = (begin / SELECTION_PAGE_ROWS) as u64;
         let off = begin % SELECTION_PAGE_ROWS;
         let p = self.pages.get(&number);
-        let overlay = self.overlay.as_ref().and_then(|o| o.pages.get(&number));
+        let overlay = self.overlay.as_ref().filter(|o| o.has_page(number));
         let lo = self.covered.partition_point(|&x| x < begin as u64);
         let hi = self.covered.partition_point(|&x| x < (begin + len) as u64);
         if p.is_none() && overlay.is_none() && lo == hi {
@@ -162,15 +145,8 @@ impl BlockVisibility {
         let mut out = MutableBuffer::from_len_zeroed(len.div_ceil(64) * 8);
         let words = out.typed_data_mut::<u64>();
         merge_page_words(words, p.map(SelectionPage::payload), off, len);
-        if let Some(page) = overlay
-            && let Membership::Bitmap(bits) = page.membership()
-        {
-            for (w, v) in words
-                .iter_mut()
-                .zip(bits.slice(off, len).bit_chunks().iter_padded())
-            {
-                *w |= v;
-            }
+        if let Some(page) = overlay {
+            page.merge_page(number, off, words);
         }
         for &v in &self.covered[lo..hi] {
             let j = v as usize - begin;

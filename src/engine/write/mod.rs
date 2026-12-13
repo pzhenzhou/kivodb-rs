@@ -15,8 +15,18 @@
 mod lock_order;
 
 // --- Shared state core & three independent lane schedulers (Layer 1) ---
+#[path = "state/checkpoint/dispatch.rs"]
+mod checkpoint_dispatch;
+#[path = "state/checkpoint/local.rs"]
+mod checkpoint_local;
+#[path = "state/checkpoint/remote.rs"]
+mod checkpoint_remote;
+#[path = "state/checkpoint/publication.rs"]
+mod checkpoint_round;
 #[path = "state/checkpoint.rs"]
 mod checkpoint_state;
+#[path = "state/checkpoint/stats.rs"]
+mod checkpoint_stats;
 #[path = "state/compaction.rs"]
 mod compaction_state;
 #[path = "state/lanes.rs"]
@@ -53,6 +63,8 @@ mod registry;
 mod runs;
 #[path = "foreground/service.rs"]
 mod service;
+#[path = "foreground/suffix.rs"]
+mod suffix;
 #[path = "foreground/table.rs"]
 mod table;
 #[path = "foreground/worker.rs"]
@@ -107,8 +119,17 @@ use runs::RunStore;
 pub use runs::{RawRecord, RunPin};
 pub(crate) use service::WriteService;
 pub use table::WriteTable;
+use table_core::check_available;
 pub use table_core::{WriteSample, WriteTotals};
-use table_core::{check_available, failed};
+
+use crate::domain::error::EngineError;
+
+fn failed() -> EngineError {
+    EngineError::ComponentFailed {
+        component: "write",
+        reason: "service requires recovery".into(),
+    }
+}
 #[cfg(test)]
 use tokio::sync::Notify;
 

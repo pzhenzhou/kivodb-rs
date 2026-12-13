@@ -2,6 +2,7 @@
 
 use crate::domain::key as keys;
 mod live;
+mod overlay;
 
 pub(crate) use keys::ScalarEncoder;
 #[cfg(test)]

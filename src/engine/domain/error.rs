@@ -12,6 +12,8 @@ use crate::common::identity::{LogIdentity, OperationId};
 /// deliberately no blanket conversion from WalError to rejection or uncertainty.
 #[derive(Clone, Debug, Error)]
 pub enum EngineError {
+    #[error("confirmed publication {publication_id} stalled during local installation")]
+    LocalInstallStalled { publication_id: String },
     /// The immutable identity remains Retiring until DELETE or absence is confirmed.
     #[error("object retirement for {key} is unresolved: {source}")]
     GcRetirementUnknown {

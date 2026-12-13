@@ -890,3 +890,43 @@ async fn uncertain_retirement_execution_still_seals_service() {
     );
     assert!(db.close().await.is_err());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drop_returns_all_suffix_keys_while_writer_survives() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = configured(&dir);
+    config.catalog.drop_retention = Duration::ZERO;
+    config.checkpoint.interval = Duration::ZERO;
+    config.checkpoint.trigger_bytes = u64::MAX;
+    let db = Database::initialize(Arc::new(Memory::default()), config, "db".into())
+        .await
+        .unwrap();
+    let table = create(&db, "suffix").await;
+    let resources = &table.inner.service.resources;
+    let first = table.put(batch(vec![1, 1, 2])).await.unwrap();
+    table.await_queryable(first.revision()).await.unwrap();
+    until(|| resources.used(crate::write::suffix::KEYS) == 2).await;
+    table.hold_index_builds();
+    table.put(batch(vec![2, 3])).await.unwrap();
+    assert_eq!(table.read_view().unwrap().queryable(), 1);
+    assert_eq!(resources.used(crate::write::suffix::KEYS), 4);
+    db.catalog()
+        .drop_table("suffix", drop_options("drop-suffix"))
+        .await
+        .unwrap();
+    table.release_index_builds();
+    until(|| {
+        table
+            .inner
+            .service
+            .store
+            .histories()
+            .unwrap()
+            .iter()
+            .any(|h| &h.identity == table.identity() && h.retired)
+    })
+    .await;
+    assert_eq!(resources.used(crate::write::suffix::KEYS), 0);
+    assert!(matches!(table.read_view(), Err(EngineError::Dropped)));
+    db.close().await.unwrap();
+}

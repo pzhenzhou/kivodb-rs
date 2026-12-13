@@ -66,18 +66,17 @@ pub(crate) struct Failure {
     pub utilization: Utilization,
 }
 /// Runs only inside a scheduler-owned blocking task with a full workspace lease.
-pub(crate) struct Input {
-    pub view: Arc<ReadView>,
-    /// True when `view` was materialized from a surviving incremental anchor
-    /// whose base overlay must be resolved against the installed `directories`.
-    pub needs_overlay: bool,
+pub(crate) enum Input {
+    IndexedView(Arc<ReadView>),
+    /// Owns only the pinned run interval and base descriptors. The build
+    /// reduces this interval before any consumer can read its winners.
+    HistoricalCut(Arc<ReadView>),
 }
 
 impl Input {
-    pub(crate) fn new(view: Arc<ReadView>) -> Self {
-        Self {
-            view,
-            needs_overlay: false,
+    pub(crate) fn capture(&self) -> &Arc<ReadView> {
+        match self {
+            Self::IndexedView(v) | Self::HistoricalCut(v) => v,
         }
     }
 }

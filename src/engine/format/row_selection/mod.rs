@@ -9,7 +9,7 @@ use super::{FormatError, IDENTITY_CAP, selection_span};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DomainKind {
-    File(String),
+    File(Arc<str>),
     Memory {
         run: crate::common::identity::RunId,
         revision: u64,
@@ -17,8 +17,8 @@ pub enum DomainKind {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Domain {
-    table: String,
-    history: String,
+    table: Arc<str>,
+    history: Arc<str>,
     kind: DomainKind,
     rows: u64,
     offset: u64,
@@ -40,13 +40,25 @@ impl Domain {
             return Err(FormatError::Corruption("selection domain"));
         }
         Ok(Self {
-            table,
-            history,
+            table: table.into(),
+            history: history.into(),
             kind,
             rows,
             offset: 0,
             total_rows: rows,
         })
+    }
+
+    pub(crate) fn from_root(root: &crate::format::SelectionRoot) -> Self {
+        let rows = root.domain().3;
+        Self {
+            table: root.table_id().clone(),
+            history: root.history_epoch().clone(),
+            kind: DomainKind::File(root.file_id().clone()),
+            rows,
+            offset: 0,
+            total_rows: rows,
+        }
     }
 
     pub fn rows(&self) -> u64 {
@@ -109,6 +121,10 @@ impl RowSelection {
             membership,
             cardinality,
         })
+    }
+
+    pub(crate) fn belongs_to(&self, domain: &Domain) -> bool {
+        self.domain == *domain
     }
 
     pub fn domain(&self) -> &Domain {
@@ -258,14 +274,8 @@ impl RowSelection {
     /// Return one page in local offsets, without enumerating other pages.
     pub fn page(&self, number: u64) -> Result<RowSelection, FormatError> {
         let (start, end) = selection_span(self.domain.rows, number)?;
-        let kind = self.domain.kind.clone();
-        let mut domain = Domain::new(
-            self.domain.table.clone(),
-            self.domain.history.clone(),
-            kind,
-            end - start,
-        )?;
-        domain.total_rows = self.domain.total_rows;
+        let mut domain = self.domain.clone();
+        domain.rows = end - start;
         domain.offset = self
             .domain
             .offset
@@ -296,7 +306,8 @@ impl RowSelection {
     /// Page numbers are generated lazily; an All selection over a huge domain
     /// never allocates a vector proportional to that domain.
     pub fn pages(&self) -> impl Iterator<Item = Result<(u64, RowSelection), FormatError>> + '_ {
-        (0..self.domain.rows.div_ceil(65536)).map(|n| self.page(n).map(|page| (n, page)))
+        (0..self.domain.rows.div_ceil(super::SELECTION_PAGE_ROWS as u64))
+            .map(|n| self.page(n).map(|page| (n, page)))
     }
 }
 #[cfg(test)]

@@ -268,7 +268,7 @@ impl<S: DataObjects> FileWriter<S> {
         let runtime = Handle::current();
         let (reply, result) = oneshot::channel();
         tokio::spawn(async move {
-            let mut lease = match admission.acquire().await {
+            let lease = match admission.acquire().await {
                 Ok(lease) => lease,
                 Err(error) => {
                     let _ = reply.send(Err(error));
@@ -603,7 +603,7 @@ impl<S: DataObjects> FileWriter<S> {
         let owner = self.clone();
         let (reply, result) = oneshot::channel();
         tokio::spawn(async move {
-            let mut work = match admission.acquire().await {
+            let work = match admission.acquire().await {
                 Ok(lease) => lease,
                 Err(error) => {
                     let _ = reply.send(Err(error));

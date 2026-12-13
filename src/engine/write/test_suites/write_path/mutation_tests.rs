@@ -497,78 +497,84 @@ async fn concurrent_conflicting_update_relooks_up_and_preserves_both_columns() {
 
     use tokio::time;
 
-    let dir = tempfile::tempdir().unwrap();
-    let config = configured(&dir);
-    let db = Database::initialize(Arc::new(Memory::default()), config, "db".into())
-        .await
-        .unwrap();
-    let id = events(&db).await;
-    let w = db.writer(&id).unwrap();
-    w.put(Put {
-        records: cols(&[1], Some(&[10]), Some(&[Some("init")])),
-        timeout: None,
-    })
-    .await
-    .unwrap();
-    // Pause M2 right after it prefetches key 1 at I0 (rank=10, value="init").
-    w.inner
-        .hooks
-        .pause_mutation_lookup
-        .store(true, Ordering::Release);
-    w.inner
-        .service
-        .queries
-        .hooks
-        .mutation
-        .lock()
-        .unwrap()
-        .projections = Some(Vec::new());
-    let m2 = w
-        .try_submit_update(Update {
-            records: cols(&[1], None, Some(&[Some("from-m2")])),
+    for trim in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = configured(&dir);
+        let db = Database::initialize(Arc::new(Memory::default()), config, "db".into())
+            .await
+            .unwrap();
+        let id = events(&db).await;
+        let w = db.writer(&id).unwrap();
+        w.put(Put {
+            records: cols(&[1], Some(&[10]), Some(&[Some("init")])),
             timeout: None,
         })
+        .await
         .unwrap();
-    time::timeout(Duration::from_secs(5), async {
-        while !w
-            .inner
+        // Pause M2 right after it prefetches key 1 at I0 (rank=10, value="init").
+        w.inner
             .hooks
-            .mutation_lookup_entered
-            .load(Ordering::Acquire)
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("M2 must pause after prefetch");
-    // Commit M1 on the same key modifying a different column (rank=99).
-    w.update(Update {
-        records: cols(&[1], Some(&[99]), None),
-        timeout: None,
-    })
-    .await
-    .unwrap();
-    // Release M2: finish must detect the key conflict in (I0, I1] and relookup at I1.
-    w.inner.hooks.mutation_lookup_resume.notify_waiters();
-    m2.wait().await.unwrap();
-    assert_eq!(rows(&w, "").await, vec![(1, 99, Some("from-m2".into()))]);
-    assert_eq!(w.write_totals().mutation_relookups, 1);
-    let projections = w
-        .inner
-        .service
-        .queries
-        .hooks
-        .mutation
-        .lock()
-        .unwrap()
-        .projections
-        .take()
+            .pause_mutation_lookup
+            .store(true, Ordering::Release);
+        w.inner
+            .service
+            .queries
+            .hooks
+            .mutation
+            .lock()
+            .unwrap()
+            .projections = Some(Vec::new());
+        let m2 = w
+            .try_submit_update(Update {
+                records: cols(&[1], None, Some(&[Some("from-m2")])),
+                timeout: None,
+            })
+            .unwrap();
+        time::timeout(Duration::from_secs(5), async {
+            while !w
+                .inner
+                .hooks
+                .mutation_lookup_entered
+                .load(Ordering::Acquire)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("M2 must pause after prefetch");
+        // Commit M1 on the same key modifying a different column (rank=99).
+        w.update(Update {
+            records: cols(&[1], Some(&[99]), None),
+            timeout: None,
+        })
+        .await
         .unwrap();
-    assert_eq!(projections.len(), 3);
-    assert_eq!(projections[0], projections[2]);
-    assert!(!projections[0].iter().any(|name| name == "value"));
-    assert!(!projections[1].iter().any(|name| name == "rank"));
-    db.close().await.unwrap();
+        if trim {
+            checkpoint(&w).await;
+            assert_eq!(w.progress().unwrap().checkpoint().revision, 2);
+        }
+        // A trimmed interval must force the same relookup as an explicit conflict.
+        w.inner.hooks.mutation_lookup_resume.notify_waiters();
+        m2.wait().await.unwrap();
+        assert_eq!(rows(&w, "").await, vec![(1, 99, Some("from-m2".into()))]);
+        assert_eq!(w.write_totals().mutation_relookups, 1);
+        let projections = w
+            .inner
+            .service
+            .queries
+            .hooks
+            .mutation
+            .lock()
+            .unwrap()
+            .projections
+            .take()
+            .unwrap();
+        assert_eq!(projections.len(), 3);
+        assert_eq!(projections[0], projections[2]);
+        assert!(!projections[0].iter().any(|name| name == "value"));
+        assert!(!projections[1].iter().any(|name| name == "rank"));
+        db.close().await.unwrap();
+    }
 }
 
 #[path = "mutation_projection_tests.rs"]

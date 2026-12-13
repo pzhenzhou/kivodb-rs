@@ -38,7 +38,10 @@ pub enum DirectoryKind {
 
 /// File-directory identity without an object descriptor or deletion state.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct FileKey {
+pub struct FileKey(std::sync::Arc<FileIdentity>);
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct FileIdentity {
     cluster_min: Vec<u8>,
     file_id: String,
 }
@@ -47,30 +50,30 @@ impl FileKey {
         if cluster_min.is_empty() || file_id.is_empty() || file_id.len() > IDENTITY_CAP {
             return Err(FormatError::Corruption("file key"));
         }
-        Ok(Self {
+        Ok(Self(std::sync::Arc::new(FileIdentity {
             cluster_min,
             file_id,
-        })
+        })))
     }
 
     pub fn from_file(file: &DataFileRef) -> Self {
-        Self {
+        Self(std::sync::Arc::new(FileIdentity {
             cluster_min: file.cluster_bounds().0.to_vec(),
             file_id: file.file_id().into(),
-        }
+        }))
     }
 
     pub fn cluster_min(&self) -> &[u8] {
-        &self.cluster_min
+        &self.0.cluster_min
     }
 
     pub fn file_id(&self) -> &str {
-        &self.file_id
+        &self.0.file_id
     }
 
     pub fn encoded(&self) -> Vec<u8> {
-        let mut key = self.cluster_min.clone();
-        key.extend_from_slice(self.file_id.as_bytes());
+        let mut key = self.0.cluster_min.clone();
+        key.extend_from_slice(self.0.file_id.as_bytes());
         key
     }
 }

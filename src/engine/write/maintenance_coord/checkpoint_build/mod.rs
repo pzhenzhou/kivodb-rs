@@ -142,6 +142,7 @@ struct FreezeState {
     upload_work: Option<Arc<WorkLimit>>,
 }
 struct Ready<S: DataObjects> {
+    cut: Option<cut::Cut>,
     exact_resources: Arc<ExactResources>,
     exact_work: Arc<Semaphore>,
     exact_directory: PathBuf,
@@ -453,6 +454,7 @@ pub(in crate::write) use freeze::{UncoveredFixture, register_uncovered_fixture};
 
 mod attachments;
 mod build;
+mod cut;
 mod directory;
 mod freeze;
 

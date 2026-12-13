@@ -99,6 +99,9 @@ pub(crate) fn decode_authenticated(
     if numbers.null_count() != 0 || payloads.null_count() != 0 || batch.num_rows() == 0 {
         return Err(bad());
     }
+    // The outer IPC preflight bounds the binary column. Nested decoded
+    // entries also coexist with that column until the last page is valid.
+    let mut remaining = caps.decoded;
     let mut pages = BTreeMap::new();
     for row in 0..batch.num_rows() {
         let number = numbers.value(row);
@@ -119,7 +122,42 @@ pub(crate) fn decode_authenticated(
             number,
             page_caps,
         )?;
+        remaining = charge_page(remaining, page.payload())?;
         pages.insert(number, page);
     }
     Ok(pages)
+}
+
+fn charge_page(
+    remaining: u64,
+    payload: &crate::format::SelectionPayload,
+) -> Result<u64, FormatError> {
+    use crate::format::SelectionPayload;
+    let bytes = match payload {
+        SelectionPayload::All => 0,
+        SelectionPayload::Ranges(v) => v.capacity() * 8,
+        SelectionPayload::Positions(v) => v.capacity() * 2,
+        SelectionPayload::Bitmap(v) => v.capacity(),
+    };
+    remaining
+        .checked_sub(512 + bytes as u64)
+        .ok_or(FormatError::ResourceExhausted("nested selection entries"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::charge_page;
+    use crate::format::{FormatError, SelectionPayload};
+
+    #[test]
+    fn nested_deletion_entries_charge_capacity_before_map_insertion() {
+        let page = SelectionPayload::Positions(Vec::with_capacity(65536));
+        let used = 512 + 65536 * 2;
+        assert_eq!(charge_page(used, &page), Ok(0));
+        assert!(matches!(
+            charge_page(used - 1, &page),
+            Err(FormatError::ResourceExhausted(_))
+        ));
+        assert_eq!(charge_page(512, &SelectionPayload::All), Ok(0));
+    }
 }

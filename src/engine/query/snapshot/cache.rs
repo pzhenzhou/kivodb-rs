@@ -209,7 +209,7 @@ impl IncrementCache {
                     &view,
                     &roots,
                     base_queryable,
-                    built.new_keys.as_deref().unwrap_or(&[]),
+                    &built.new_keys,
                     workspace,
                     &cancelled,
                 )?;

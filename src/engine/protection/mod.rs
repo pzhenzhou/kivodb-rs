@@ -33,6 +33,15 @@ struct State {
     authorities: BTreeMap<String, Arc<ObjectIdentity>>,
     retiring: BTreeMap<String, ListedObject>,
 }
+fn authority_key(history: &crate::common::identity::LogIdentity) -> String {
+    format!("{}/{}", history.table_id, history.history_epoch)
+}
+
+pub(crate) struct PreparedAuthority {
+    key: String,
+    object: Arc<ObjectIdentity>,
+}
+
 #[derive(Default)]
 pub(crate) struct Registry {
     state: Mutex<State>,
@@ -315,7 +324,7 @@ impl Registry {
         if !root.belongs_to(self) {
             return Err(crate::domain::failure::corrupt("foreign root authority"));
         }
-        let key = format!("{}/{}", history.table_id, history.history_epoch);
+        let key = authority_key(history);
         let object = Arc::new(root.object.clone());
         let mut state = self.state.lock().map_err(poisoned)?;
         let previous = state.authorities.insert(key, object);
@@ -326,29 +335,60 @@ impl Registry {
         Ok(())
     }
 
-    /// Legacy checkpoints have no analytics object graph. Only the confirmed
-    /// publication owner calls this after resolving CURRENT.
-    pub(crate) fn legacy_authority(
-        &self,
-        head: &crate::authority::Head,
-    ) -> Result<(), EngineError> {
-        if head.current.index_format.is_some() {
-            return Err(crate::domain::failure::corrupt(
-                "analytics authority requires root capability",
+    /// Prepare all owned metadata before acquiring the publication locks.
+    pub(crate) fn prepare_authority(
+        self: &Arc<Self>,
+        current: &crate::authority::Current,
+        root: Option<&Root>,
+    ) -> Result<PreparedAuthority, EngineError> {
+        if current.index_format.is_some() {
+            let root = root.ok_or_else(|| failure::corrupt("missing analytics capability"))?;
+            if !root.belongs_to(self) || !root.matches_manifest(&current.manifest) {
+                return Err(failure::corrupt(
+                    "foreign or mismatched analytics authority",
+                ));
+            }
+        } else if root.is_some() {
+            return Err(failure::corrupt(
+                "legacy authority has analytics capability",
             ));
         }
-        let key = format!(
-            "{}/{}",
-            head.current.history.table_id, head.current.history.history_epoch
-        );
-        let object = Arc::new(head.current.manifest.clone());
+        let key = authority_key(&current.history);
+        if !self
+            .state
+            .lock()
+            .map_err(poisoned)?
+            .authorities
+            .contains_key(&key)
+        {
+            return Err(failure::corrupt("missing authority slot"));
+        }
+        Ok(PreparedAuthority {
+            key,
+            object: Arc::new(current.manifest.clone()),
+        })
+    }
+
+    /// Last fallible step. Only an existing, unchanged parent can transfer.
+    pub(crate) fn transfer<T>(
+        &self,
+        prepared: &PreparedAuthority,
+        parent: &ObjectIdentity,
+        commit: impl FnOnce() -> T,
+    ) -> Result<(Arc<ObjectIdentity>, T), EngineError> {
         let mut state = self.state.lock().map_err(poisoned)?;
-        let previous = state.authorities.insert(key, object);
+        let slot = state
+            .authorities
+            .get_mut(&prepared.key)
+            .filter(|v| v.as_ref() == parent)
+            .ok_or_else(|| failure::corrupt("authority parent changed"))?;
+        let retired = std::mem::replace(slot, prepared.object.clone());
         state.epoch = state.epoch.saturating_add(1);
-        drop(state);
-        drop(previous);
+        Ok((retired, commit()))
+    }
+
+    pub(crate) fn notify_transfer(&self) {
         self.changed.notify_one();
-        Ok(())
     }
 
     /// Called only after Catalog recovery registered every managed history.
@@ -363,9 +403,7 @@ impl Registry {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        state
-            .authorities
-            .remove(&format!("{}/{}", history.table_id, history.history_epoch));
+        state.authorities.remove(&authority_key(history));
         state.epoch = state.epoch.saturating_add(1);
         drop(state);
         self.changed.notify_one();

@@ -285,6 +285,18 @@ impl RunStore {
     }
 }
 
+pub(super) fn raw_bytes(
+    batch: Option<&arrow_array::RecordBatch>,
+    mutations: &[crate::wal::Mutation],
+) -> u64 {
+    let payload = batch.map_or(0, super::input::input_bytes);
+    mutations
+        .iter()
+        .fold(payload.saturating_add(2048), |bytes, m| {
+            bytes.saturating_add(m.primary_key.capacity() as u64 + 64)
+        })
+}
+
 #[derive(Default)]
 pub(super) struct RevisionReservation {
     pub raw: Option<crate::resources::Lease>,

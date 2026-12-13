@@ -191,9 +191,7 @@ fn finish_check(table: &Table, error: Option<&EngineError>) -> Result<(), Engine
     let config = &table.service.config.compaction;
     update(table, |state| state.complete_check(error, config))?;
     let work = super::table_core::compaction_work(table)?;
-    work.lock()
-        .map_err(|_| super::table_core::failed())?
-        .settled();
+    work.lock().map_err(|_| crate::write::failed())?.settled();
     Ok(())
 }
 

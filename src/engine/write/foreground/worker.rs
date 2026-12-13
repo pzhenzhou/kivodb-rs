@@ -12,7 +12,7 @@ use super::input;
 use super::preparation_profile::{CpuScope, Stage};
 use super::runs::RunStore;
 use super::table_core::{
-    Accepted, Prepared, PutCommitSample, Table, Work, WriteSample, failed, mark_service_failed,
+    Accepted, Prepared, PutCommitSample, Table, Work, WriteSample, mark_service_failed,
     wal_rejected,
 };
 use crate::api::CommitResult;
@@ -22,6 +22,7 @@ use crate::wal::{
     AppendError, DataInput, DecidedRecord, EncodedPut, ExecutionError, OperationResult,
     OperationStatus, PutPayload, RecordBody,
 };
+use crate::write::failed;
 
 pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: input::Columns) {
     accepted
@@ -114,14 +115,8 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
                     .saturating_add(size_hint.saturating_add(20).saturating_mul(2))
                     .saturating_add(4096);
                 owner.tighten(cost)?;
-                let raw_cost = input::input_bytes(batch.batch())
-                    .saturating_add(
-                        mutations
-                            .iter()
-                            .map(|m| m.primary_key.capacity() as u64 + 64)
-                            .sum::<u64>(),
-                    )
-                    .saturating_add(2048);
+                let raw_cost = super::runs::raw_bytes(Some(batch.batch()), &mutations);
+                let state = state.saturating_add(super::suffix::masks(mutations.len() as u64));
                 let scratch = scratch.saturating_add(raw_cost);
                 let mut lease = owner.lease.lock().unwrap_or_else(|e| e.into_inner());
                 if raw_cost > lease.amount("raw retained") {
@@ -286,7 +281,7 @@ fn decide(
             let mut lease = p.accepted.lease.lock().unwrap_or_else(|e| e.into_inner());
             super::runs::RevisionReservation {
                 raw: Some(lease.take("raw retained")),
-                q: Some(Arc::new(lease.take("Q retained"))),
+                q: Some(super::suffix::take(&mut lease)),
                 workspace: p.accepted.q_workspace.load(Ordering::Acquire),
             }
         };

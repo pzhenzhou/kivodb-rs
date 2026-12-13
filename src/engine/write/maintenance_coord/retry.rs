@@ -13,48 +13,57 @@ pub struct RetrySample {
     pub next_retry_in: Option<Duration>,
     pub failed_since: Option<Instant>,
 }
+enum RetryState {
+    Active { next: Instant },
+    Stopped,
+    Interrupted,
+}
 pub(super) struct Retry {
     sample: RetrySample,
-    next: Instant,
-    stopped: bool,
+    state: RetryState,
     failures: u64,
 }
 impl Default for Retry {
     fn default() -> Self {
         Self {
             sample: RetrySample::default(),
-            next: Instant::now(),
-            stopped: false,
+            state: RetryState::Active {
+                next: Instant::now(),
+            },
             failures: 0,
         }
     }
 }
 impl Retry {
     pub fn ready(&self, now: Instant) -> bool {
-        !self.stopped && now >= self.next
+        matches!(self.state, RetryState::Active {next} if now >= next)
     }
 
     pub fn expedite(&mut self, now: Instant) {
-        if !self.stopped {
-            self.next = now;
+        if matches!(self.state, RetryState::Active { .. }) {
+            self.resume_now(now);
+        }
+    }
+
+    pub fn resume_interrupted(&mut self) {
+        if matches!(self.state, RetryState::Interrupted) {
+            self.resume_now(Instant::now());
         }
     }
 
     pub fn resume_now(&mut self, now: Instant) {
-        self.stopped = false;
-        self.next = now;
+        self.state = RetryState::Active { next: now };
     }
 
     pub fn retry_after(&mut self, delay: Duration, now: Instant) {
-        self.stopped = false;
-        self.next = now + delay;
+        self.resume_now(now + delay);
     }
 
     pub fn defer_capacity(&mut self, error: EngineError, delay: Duration, now: Instant) {
         self.sample.failure = Some(error);
-        self.sample.class = Some(RetryClass::Capacity);
+
         self.sample.failed_since.get_or_insert(now);
-        self.next = now + delay;
+        self.retry_after(delay, now);
     }
 
     pub fn active_failure(&self) -> Option<EngineError> {
@@ -69,7 +78,8 @@ impl Retry {
     }
 
     pub fn is_any_exhausted(first: &Self, second: &Self) -> bool {
-        (first.stopped || second.stopped)
+        (!matches!(first.state, RetryState::Active { .. })
+            || !matches!(second.state, RetryState::Active { .. }))
             && (first.sample.failure.is_some() || second.sample.failure.is_some())
     }
 
@@ -108,18 +118,15 @@ impl Retry {
         // Lifecycle sealing stops future work. It is not a new maintenance
         // failure, and must not turn a successful install into a failed Close.
         if class == RetryClass::Lifecycle {
-            self.stopped = true;
+            if !matches!(self.state, RetryState::Stopped) {
+                self.state = RetryState::Interrupted;
+            }
             return;
         }
         self.sample.rounds = self.sample.rounds.saturating_add(1);
         self.sample.attempts = attempts;
         self.sample.failed_since.get_or_insert(now);
         self.sample.failure = Some(error);
-        self.sample.class = Some(class);
-        self.stopped = !matches!(
-            class,
-            RetryClass::Transient | RetryClass::PublicationUnknown
-        );
         self.failures = self.failures.saturating_add(1);
         let entropy = u64::from_le_bytes(
             *crate::common::identity::fresh_id()
@@ -127,22 +134,34 @@ impl Retry {
                 .first_chunk::<8>()
                 .unwrap_or(b"00000000"),
         );
-        self.next = now + cfg.retry_delay(self.failures, entropy);
+        self.state = if matches!(
+            class,
+            RetryClass::Transient | RetryClass::PublicationUnknown
+        ) {
+            RetryState::Active {
+                next: now + cfg.retry_delay(self.failures, entropy),
+            }
+        } else {
+            RetryState::Stopped
+        };
     }
 
     pub fn success(&mut self) {
         self.sample.failure = None;
-        self.sample.class = None;
         self.sample.failed_since = None;
-        self.stopped = false;
         self.failures = 0;
-        self.next = Instant::now();
+        self.resume_now(Instant::now());
     }
 
     pub fn snapshot(&self) -> RetrySample {
         let mut sample = self.sample.clone();
-        sample.next_retry_in = (!self.stopped && sample.failure.is_some())
-            .then(|| self.next.saturating_duration_since(Instant::now()));
+        sample.class = sample.failure.as_ref().map(EngineError::retry_class);
+        if let RetryState::Active { next } = self.state {
+            sample.next_retry_in = sample
+                .failure
+                .as_ref()
+                .map(|_| next.saturating_duration_since(Instant::now()));
+        }
         sample
     }
 }
@@ -151,6 +170,47 @@ impl Retry {
 mod tests {
     use super::*;
     use crate::object_store::ObjectError;
+    #[test]
+    fn single_rep_capacity_delay_survives_lifecycle_resume() {
+        let mut retry = Retry::default();
+        let now = Instant::now();
+        let delay = Duration::from_secs(5);
+        retry.fail(EngineError::Dropped, 1, &CheckpointConfig::default(), now);
+        retry.defer_capacity(
+            EngineError::ResourceExhausted {
+                resource: "test capacity",
+            },
+            delay,
+            now,
+        );
+        retry.resume_interrupted();
+        assert!(!retry.ready(now + delay / 2));
+        assert!(retry.ready(now + delay));
+        assert_eq!(retry.snapshot().class, Some(RetryClass::Capacity));
+        retry.success();
+        assert!(retry.snapshot().class.is_none());
+    }
+
+    #[test]
+    fn aborted_drop_restarts_only_lifecycle_interruptions() {
+        let cfg = CheckpointConfig::default();
+        let mut retry = Retry::default();
+        retry.fail(EngineError::Dropped, 1, &cfg, Instant::now());
+        assert!(!retry.ready(Instant::now()));
+        retry.resume_interrupted();
+        assert!(retry.ready(Instant::now()));
+        retry.fail(
+            EngineError::Corruption {
+                reason: "identity".into(),
+            },
+            1,
+            &cfg,
+            Instant::now(),
+        );
+        retry.fail(EngineError::Dropped, 1, &cfg, Instant::now());
+        retry.resume_interrupted();
+        assert!(!retry.ready(Instant::now() + Duration::from_secs(60)));
+    }
     #[test]
     fn completed_round_retains_failure_and_backoff_is_bounded() {
         let cfg = CheckpointConfig::default();
@@ -164,9 +224,12 @@ mod tests {
                 now,
             );
             assert!(!retry.ready(now));
-            assert!(retry.next - now >= cfg.retry_interval);
-            assert!(retry.next - now <= cfg.retry_backoff_max);
-            now = retry.next;
+            let RetryState::Active { next } = retry.state else {
+                panic!()
+            };
+            assert!(next - now >= cfg.retry_interval);
+            assert!(next - now <= cfg.retry_backoff_max);
+            now = next;
             assert!(retry.ready(now));
             assert!(retry.sample.failure.is_some());
         }
@@ -181,7 +244,7 @@ mod tests {
             now,
         );
         assert!(!retry.ready(now + Duration::from_secs(10000)));
-        assert_eq!(retry.sample.class, Some(RetryClass::Terminal));
+        assert_eq!(retry.snapshot().class, Some(RetryClass::Terminal));
     }
     #[test]
     fn configuration_and_unclassified_sources_do_not_enable_retries() {

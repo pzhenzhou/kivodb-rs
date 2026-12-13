@@ -16,6 +16,7 @@ use crate::domain::error::EngineError;
 use crate::gc::{GcReport, GraphSource};
 use crate::index::IndexSnapshot;
 use crate::object_store::MaintenanceObjects;
+use crate::resources::Lease;
 use crate::visibility::ReadView;
 
 /// Service-wide terminal failure flag and change broadcast.
@@ -90,20 +91,41 @@ pub struct IndexSample {
 }
 
 /// Zero-copy incremental checkpoint boundary captured at `batch_bytes` / `batch_rows`.
+#[derive(Clone)]
 pub(in crate::write) struct CheckpointAnchor {
     pub queryable: u64,
-    pub overlay_checkpoint: u64,
-    pub roots: Arc<IndexSnapshot>,
+}
+
+/// A paused view fixes the cut sequence through the remote outcome.
+/// Unpause also discards the unpublished pruning decision.
+#[derive(Clone)]
+pub(in crate::write) struct IndexPause {
+    pub started_at: Instant,
+    pub id: String,
+    pub discard_through: u64,
+}
+#[cfg(test)]
+impl From<&str> for IndexPause {
+    fn from(id: &str) -> Self {
+        Self {
+            started_at: Instant::now(),
+            id: id.to_owned(),
+            discard_through: 0,
+        }
+    }
 }
 
 pub(in crate::write) struct IndexState {
     pub queryable_raw_bytes: u64,
     pub checkpoint_raw_bytes: u64,
     pub view: Arc<ReadView>,
+    /// Own one suffix credit per distinct key in the published primary index.
+    pub indexed_keys: Option<Lease>,
+    pub anchor_epoch: u64,
     pub anchors: VecDeque<CheckpointAnchor>,
     pub anchor_raw_bytes: u64,
     pub anchor_rows: u64,
-    pub pause: Option<String>,
+    pub pause: Option<IndexPause>,
     pub failure: Option<EngineError>,
     pub retry: Retry,
     pub sample: IndexSample,
@@ -119,6 +141,7 @@ impl IndexState {
         Self {
             queryable_raw_bytes: 0,
             checkpoint_raw_bytes: 0,
+            indexed_keys: None,
             view: Arc::new(ReadView {
                 protection: None,
                 reader: None,
@@ -144,6 +167,7 @@ impl IndexState {
                 roots,
                 tail,
             }),
+            anchor_epoch: 0,
             anchors: VecDeque::new(),
             anchor_raw_bytes: 0,
             anchor_rows: 0,

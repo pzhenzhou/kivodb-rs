@@ -34,7 +34,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
             let writer = self.compaction_writer.for_round(round.clone());
             writer.reset_upload_stats();
             let started = Instant::now();
-            let view = input.view;
+            let view = input.capture().clone();
             let result = async {
                 let readers = readers.ok_or(EngineError::Unsupported {
                     operation: "analytics compaction readers",
@@ -95,6 +95,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                         },
                     };
                     let proposal = Arc::new(Ready {
+                        cut: None,
                         exact_resources: self.exact_resources.clone(),
                         exact_work: self.exact_work.clone(),
                         exact_directory: self.exact_directory.clone(),
@@ -167,18 +168,26 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
             let writer = self.writer.for_round(round.clone());
             writer.reset_upload_stats();
             let started = Instant::now();
-            let view = input.view;
+            let view = input.capture().clone();
             let table_ref = self.table.upgrade();
-            let work_view = view.clone();
             let work_config = config.clone();
             let sort_timer = table_ref.as_ref().map(|table| {
                 crate::common::metrics::ElapsedMicros::start(
                     &table.checkpoint_timings.sort_winners_us,
                 )
             });
+            let owner = table_ref.clone();
             let result = task::spawn_blocking(move || {
                 let mut directory = directory;
-                let sorted = sort::winners(&work_view, &mut directory, &work_config);
+                let sorted = match input {
+                    Input::HistoricalCut(view) => {
+                        owner.as_ref().ok_or(EngineError::Closed).and_then(|table| {
+                            super::cut::build(table, &view, &mut directory, &work_config, deadline)
+                        })
+                    }
+                    Input::IndexedView(view) => sort::winners(&view, &mut directory, &work_config)
+                        .map(|sorted| super::cut::Prepared { sorted, cut: None }),
+                };
                 (directory, sorted)
             })
             .await;
@@ -194,8 +203,11 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                     });
                 }
             };
+            let mut cut = None;
             let encoded = match sorted {
-                Ok(sorted) => {
+                Ok(prepared) => {
+                    let sorted = prepared.sorted;
+                    cut = prepared.cut;
                     let encode_timer = table_ref.as_ref().map(|table| {
                         crate::common::metrics::ElapsedMicros::start(
                             &table.checkpoint_timings.data_encode_us,
@@ -241,6 +253,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                         report,
                         directory,
                         proposal: Arc::new(Ready {
+                            cut,
                             exact_resources: self.exact_resources.clone(),
                             exact_work: self.exact_work.clone(),
                             exact_directory: self.exact_directory.clone(),

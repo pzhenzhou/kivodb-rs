@@ -414,6 +414,9 @@ mod routing_tests {
         let dir = tempfile::tempdir().unwrap();
         let objects = Arc::new(Memory::default());
         let mut config = crate::write::publication_tests::configured(&dir);
+        config.write.index_workspace_bytes = 128 << 20;
+        config.write.maintenance_bytes = 1 << 30;
+        assert_eq!(config.lookup_width(1 << 20), 1);
         config.compaction.enabled = false;
         let db = crate::database::Database::initialize(
             objects.clone(),
@@ -518,6 +521,117 @@ mod routing_tests {
             1,
             "repopulated SelectionPages must serve subsequent lookups with zero origin reads"
         );
+        crate::query::cache_tests::clear(&table.inner.service.queries).await;
+        objects.reads.lock().unwrap().clear();
+        cold_maximum_descriptor(&table, &snapshot).await;
+        assert_eq!(objects.reads.lock().unwrap().len(), 1);
         db.close().await.unwrap();
+    }
+
+    // Keep the real deletion object, file ID and row domain. Expand the
+    // physical bounds and both object references to their format limits.
+    async fn cold_maximum_descriptor(
+        table: &WriteTable,
+        snapshot: &crate::directory::DirectorySnapshot,
+    ) {
+        use crate::directory::{ExactDirectory, ExactLocation, ExactMutation, Generation};
+        use crate::format::{DataFileRef, ObjectRef, SelectionMode, zonemap};
+        use crate::index::exact_tests::MemoryExact;
+        let mut snap = snapshot.clone();
+        let files = snap.files.as_ref().unwrap();
+        let (id, _) = files
+            .roots
+            .iter()
+            .find(|(_, r)| matches!(r.mode(), SelectionMode::Flat(_)))
+            .unwrap();
+        let pos = files.directory.position(id).unwrap();
+        let stored = &files.directory.shards[pos.shard];
+        let mut entry = stored
+            .shard
+            .entry(&files.layout, pos.row, usize::MAX)
+            .unwrap();
+        let long = |obj: &ObjectRef| {
+            let prefix = "rust-analytics-1/";
+            Arc::new(
+                ObjectRef::new(
+                    format!("{prefix}{}", "x".repeat(4096 - prefix.len())),
+                    "v".repeat(4096),
+                    obj.length(),
+                    *obj.digest(),
+                    obj.kind(),
+                )
+                .unwrap(),
+            )
+        };
+        let f = &entry.file;
+        let max = 1 << 20;
+        entry.file = Arc::new(
+            DataFileRef::new(
+                id.clone(),
+                long(f.data()),
+                f.row_count(),
+                *f.schema(),
+                1,
+                *f.comparator(),
+                vec![1; max],
+                vec![2; max],
+                long(f.metadata()),
+                max,
+            )
+            .unwrap(),
+        );
+        let file = crate::format::page::FileKey::from_file(&entry.file);
+        let shard = zonemap::StoredShard {
+            shard: Arc::new(zonemap::Shard::build(&files.layout, &[entry]).unwrap()),
+            object: stored.object.clone(),
+        };
+        snap.files = Some(Arc::new(zonemap::Snapshot {
+            index: files.index.clone(),
+            deletions: files.deletions.clone(),
+            directory: zonemap::Directory::new(vec![shard]).unwrap(),
+            layout: files.layout.clone(),
+            roots: files.roots.clone(),
+            retention: files.retention.clone(),
+        }));
+        let key = crate::index::EncodedKey::from_record(&vec![1; max]).unwrap();
+        let stamp = crate::common::identity::VersionStamp {
+            revision: 1,
+            mutation_ordinal: 0,
+        };
+        let exact = MemoryExact::empty(snap.identity.clone(), Generation(snap.generation - 1));
+        snap.exact = Some(
+            exact
+                .batch_upsert(
+                    Generation(snap.generation),
+                    &[ExactMutation {
+                        key: key.clone(),
+                        value: Some(ExactLocation {
+                            stamp,
+                            file,
+                            ordinal: 0,
+                        }),
+                    }],
+                )
+                .unwrap(),
+        );
+        let source = table.inner.pk_source.lock().unwrap().clone();
+        let loan = table
+            .inner
+            .service
+            .handoff_workspace
+            .borrow(128 << 20)
+            .await
+            .unwrap();
+        let got = source
+            .lookup_batch(crate::index::base::PkRequest {
+                snapshot: Arc::new(snap),
+                keys: vec![key],
+                output_bytes: 128 << 20,
+                deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+                lease: crate::resources::Retained::new(loan),
+            })
+            .await
+            .unwrap();
+        assert_eq!(got[0].1.as_ref().unwrap().file_key.cluster_min().len(), max);
     }
 }

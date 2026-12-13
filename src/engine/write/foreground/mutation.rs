@@ -15,7 +15,7 @@ pub(super) use super::input_shape::MutationKind as Kind;
 #[cfg(test)]
 use super::preparation_profile::{CpuScope, Stage};
 use super::table_core::{
-    Accepted, MutationTiming, PrefetchedMutation, Prepared, Table, Work, WriteSample, failed,
+    Accepted, MutationTiming, PrefetchedMutation, Prepared, Table, Work, WriteSample,
     lookup_mutation_rows, mark_service_failed, pin_active_write, wal_rejected,
 };
 use crate::common::config::WriteShape;
@@ -24,6 +24,7 @@ use crate::index::{EncodedKey, KeyCodec};
 use crate::query::{Increment, MutationField, MutationRows, QuerySnapshot, Visibility};
 use crate::storage::ValidatedBatch;
 use crate::wal::{DataInput, Mutation, MutationKind, PutPayload, RecordBody};
+use crate::write::failed;
 
 pub(super) fn delete_digest(mutations: &[Mutation]) -> [u8; 32] {
     let mut hash = Sha256::new();
@@ -511,15 +512,7 @@ fn materialize(
             }
         }
     };
-    let key_bytes = mutations
-        .iter()
-        .map(|m| m.primary_key.capacity() as u64 + 64)
-        .sum::<u64>();
-    let raw = batch
-        .as_ref()
-        .map_or(0, |batch| input::input_bytes(batch.batch()))
-        .saturating_add(key_bytes)
-        .saturating_add(2048);
+    let raw = super::runs::raw_bytes(batch.as_ref().map(|batch| batch.batch()), &mutations);
     let (state, scratch) = match index_cost {
         Some(cost) => cost,
         None => input::delete_index_cost(
@@ -528,6 +521,7 @@ fn materialize(
             config.write.retained_bytes,
         ),
     };
+    let state = state.saturating_add(super::suffix::masks(mutations.len() as u64));
     let workspace = scratch.saturating_add(raw);
     if workspace > config.write.index_workspace_bytes {
         return Err(EngineError::ResourceExhausted {

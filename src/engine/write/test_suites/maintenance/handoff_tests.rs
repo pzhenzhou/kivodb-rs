@@ -40,8 +40,7 @@ fn check_installed(table: &crate::write::WriteTable, expected: Option<&String>) 
     assert_eq!(&head.current.publication, expected.unwrap());
 }
 
-// The index has captured I before publication pauses Q. Release the index only
-// after the publisher actually subscribed to index_idle.
+// Hold a captured foreground turn until the installer wins at unchanged Q.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn captured_index_completes_during_publication() {
     let dir = tempfile::tempdir().unwrap();
@@ -69,21 +68,16 @@ async fn captured_index_completes_during_publication() {
         .unwrap();
     let ticket = table.publish_checkpoint().unwrap();
     assert_eq!(Some(&ticket.publication_id), ready.publication.as_ref());
-    until(|| table.inner.index_idle.receiver_count() > 0).await;
-    assert!(!*table.inner.index_idle.borrow());
     let service = &table.inner.service;
-    println!(
-        "captured index; publication={:?} waiting for idle, Q workspace available={:?} request={}",
-        ready.publication,
-        service.q_workspace.available_bytes(),
-        service.config.write.index_workspace_bytes
-    );
-    release.send(()).unwrap();
-    let installed = time::timeout(Duration::from_secs(3), ticket.wait()).await.unwrap_or_else(|_| {
-        panic!("original publication waiting; idle={}, idle observers={}, Q borrowers={}, Q available={:?}",*table.inner.index_idle.borrow(),table.inner.index_idle.receiver_count(),service.q_workspace.waiting_borrows(),service.q_workspace.available_bytes())
-    }).unwrap();
+    let installed = time::timeout(Duration::from_secs(5), ticket.wait())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(installed, first);
+    assert!(!*table.inner.index_idle.borrow());
+    assert_eq!(table.progress().unwrap().queryable(), first);
     check_installed(&table, ready.publication.as_ref());
+    release.send(()).unwrap();
     table.await_queryable(second.clone()).await.unwrap();
     let p = table.progress().unwrap();
     assert_eq!(
@@ -337,7 +331,7 @@ async fn exact_lookup_completes_while_exact_work_held() {
     assert!(close.unresolved_operation.is_none());
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn iter4_guard_reuses_the_paused_versions_and_resolves_only_new_keys() {
+async fn catch_up_shares_winners_and_revalidates_overwrites_deletes_and_reinserts() {
     use crate::api::{Delete, Update};
 
     let dir = tempfile::tempdir().unwrap();
@@ -354,8 +348,10 @@ async fn iter4_guard_reuses_the_paused_versions_and_resolves_only_new_keys() {
     let keys = |ids| Delete::new(batch(ids).records.project(&[0]).unwrap());
     let pre = table.delete(keys(vec![2])).await.unwrap().revision();
     table.await_queryable(pre.clone()).await.unwrap();
-    let pre_view = table.read_view().unwrap();
-    let prepared = pre_view.roots().rebase_survivors(base.revision);
+    let hooks = &table.inner.publication_hooks;
+    hooks.arm(crate::api::CheckpointPhase::Install);
+    let ticket = table.publish_checkpoint().unwrap();
+    until(|| hooks.entered.load(std::sync::atomic::Ordering::Acquire)).await;
     let query = indexed("SELECT id, variant_to_json(value) FROM handoff ORDER BY id");
     let pinned = table.query(query.clone()).await.unwrap();
 
@@ -371,19 +367,12 @@ async fn iter4_guard_reuses_the_paused_versions_and_resolves_only_new_keys() {
     table.await_queryable(end.clone()).await.unwrap();
 
     let view = table.read_view().unwrap();
-    let pin = table.pin_ingested(pre.revision, end.revision).unwrap();
-    assert!(
-        prepared
-            .advance_survivors(view.roots(), &pin, 0)
-            .unwrap()
-            .is_none()
-    );
-    let built = prepared
-        .advance_survivors(view.roots(), &pin, u64::MAX)
-        .unwrap()
-        .unwrap();
     let oracle = view.roots().rebase_survivors(base.revision);
-    let roots = &built.roots;
+    hooks.release.notify_one();
+    assert_eq!(ticket.wait().await.unwrap(), base);
+    let new_view = table.read_view().unwrap();
+    let roots = new_view.roots();
+    assert!(table.checkpoint_sample().local.slices >= end.revision - pre.revision);
     assert_eq!(roots.estimated_bytes, oracle.estimated_bytes);
     assert_eq!(roots.primary().len(), oracle.primary().len());
     for (key, expected) in oracle.primary() {
@@ -393,23 +382,7 @@ async fn iter4_guard_reuses_the_paused_versions_and_resolves_only_new_keys() {
     for (id, expected) in oracle.live() {
         assert!(Arc::ptr_eq(roots.live().get(id).unwrap(), expected));
     }
-    let mut wanted = oracle
-        .primary()
-        .keys()
-        .filter(|key| !prepared.primary().contains_key(*key))
-        .cloned()
-        .collect::<Vec<_>>();
-    let mut found = built.new_keys.clone().unwrap();
-    found.sort();
-    wanted.sort();
-    assert_eq!(found, wanted);
-    assert_eq!(found.len(), 3);
-    drop((built, oracle, prepared, pin, view, pre_view));
-
-    assert_eq!(
-        table.publish_checkpoint().unwrap().wait().await.unwrap(),
-        base
-    );
+    drop((new_view, oracle, view));
     let p = table.progress().unwrap();
     assert_eq!(
         (p.checkpoint(), p.queryable(), p.ingested()),

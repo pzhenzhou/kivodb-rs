@@ -47,9 +47,13 @@ previous view while the next view builds.
 ## Build a checkpoint (`C`) and compact
 
 Checkpoints materialize an indexed prefix into immutable remote files without
-scaling workspace cost to total backlog:
+scaling workspace cost to total backlog.
 
-1. **Freeze one bounded anchor (`C < T ≤ Q`)**: Select the oldest bounded
+The checkpoint owner selects a target revision `T` for each round.
+An advancing checkpoint satisfies `C < T ≤ Q`. Compaction and metadata
+refreshes use `T = C`. The target applies only to this round.
+
+1. **Freeze one bounded anchor**: Select the oldest bounded
    anchor so encoding memory, sort space, and temporary disk stay independent
    of total write lag, scheduling follow-up rounds immediately if backlog
    remains.
@@ -70,9 +74,10 @@ scaling workspace cost to total backlog:
    one publication identity. Budget exhaustion leaves the installed generation
    intact.
 
-Before swapping the manifest pointer, the engine prepares the replacement base
-and rebases only surviving indexed entries with `revision > T` (avoiding a full
-rebuild from raw batches) so local visibility remains continuous.
+For an advancing checkpoint, the indexer keeps publishing `Q` against the
+installed base throughout preparation, remote confirmation and local staging.
+Physical compaction and same-`C` directory or coverage refreshes pause `Q`
+during publication.
 
 **Why compaction is separate**: Compaction rewrites physical files
 asynchronously at the same `C` (new generation with relocated PK entries and
@@ -88,7 +93,7 @@ parent.
 
 | CAS outcome | Protocol action |
 | --- | --- |
-| **Confirmed** or pointer matches the exact proposal | Atomically install base, index, and surviving tail; advance `C` to `T`. |
+| **Confirmed** or pointer matches the exact proposal | Retain the confirmed head. Finish local installation without another CAS or fence. |
 | **Definitively rejected** on first attempt | Keep the installed generation; resolve a stale parent before retrying. |
 | **Response lost (unknown outcome)** | Retain the proposal, objects, and publication identity; confirm by reading the pointer or conditionally fence the original parent before retrying. |
 
@@ -96,6 +101,23 @@ parent.
 original CAS request can still arrive after a read sees the old pointer.
 Retrying or deleting objects before conditionally fencing the original parent
 could leave a later-committed manifest pointing at missing objects.
+
+During `PublicationUnknown`, new writes and queries cannot enter. Already
+accepted writes can finish. For an advancing checkpoint the indexer can
+still reach `I` on the old base. For valid targets, `await_queryable` succeeds
+at or below `Q`. It returns `PublicationUnknown` for an unreached target through
+`I` while uncertainty persists. Retry the wait after `Q` advances.
+`await_checkpoint` requires installed coverage.
+
+Confirmation clears only the matching uncertainty barrier. The service
+stages the local directory and catches up a private index from `T` to a
+fixed `Q`. It reuses the indexed winners and live pages. If `Q` moves, it
+extends the candidate. At equal `Q` it switches the base, tail and index
+together and advances `C`. Existing readers keep their pinned generation.
+A bounded local retry can end with `LocalInstallStalled`. Reads and writes
+can continue on the valid old base. Resume the same publication to finish
+local work, or reopen to recover the confirmed head. WAL reclamation waits
+for installed `C`.
 
 ## Recovery and reclamation boundaries
 

@@ -404,13 +404,14 @@ impl DataFileRef {
 /// A selection root binds a fixed physical row domain, not a memory RunID.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectionRoot {
-    table: String,
-    history: String,
-    file: String,
+    table: Arc<str>,
+    history: Arc<str>,
+    file: Arc<str>,
     rows: u64,
     cardinality: u64,
     mode: SelectionMode,
 }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SelectionMode {
     All,
@@ -444,13 +445,25 @@ impl SelectionRoot {
             return Err(FormatError::Corruption("selection domain or cardinality"));
         }
         Ok(Self {
-            table,
-            history,
-            file,
+            table: table.into(),
+            history: history.into(),
+            file: file.into(),
             rows,
             cardinality,
             mode,
         })
+    }
+
+    pub(crate) fn table_id(&self) -> &Arc<str> {
+        &self.table
+    }
+
+    pub(crate) fn history_epoch(&self) -> &Arc<str> {
+        &self.history
+    }
+
+    pub(crate) fn file_id(&self) -> &Arc<str> {
+        &self.file
     }
 
     pub fn domain(&self) -> (&str, &str, &str, u64) {
@@ -478,11 +491,7 @@ impl FileState {
         data: Arc<DataFileRef>,
         deleted: Arc<SelectionRoot>,
     ) -> Result<Self, FormatError> {
-        if deleted.table != table
-            || deleted.history != history
-            || data.file_id != deleted.file
-            || data.rows != deleted.rows
-        {
+        if deleted.domain() != (table, history, data.file_id.as_str(), data.rows) {
             return Err(FormatError::Corruption("file deletion domain"));
         }
         Ok(Self { data, deleted })

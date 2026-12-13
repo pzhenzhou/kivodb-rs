@@ -195,8 +195,7 @@ async fn exact_pk_source_pins_manifest_and_preserves_tail_duplicate_order() {
             .roots()
             .base_overlay()
             .values()
-            .flat_map(|file| file.pages.values())
-            .map(|page| page.cardinality())
+            .map(|file| file.cardinality())
             .sum::<u64>(),
         1
     );

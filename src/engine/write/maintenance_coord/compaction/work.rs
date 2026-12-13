@@ -6,9 +6,10 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::task;
 
 use super::super::checkpoint_state::CheckpointState;
-use super::super::table_core::{Table, compaction_work, failed, mark_service_failed};
+use super::super::table_core::{Table, compaction_work, mark_service_failed};
 use super::{finish_active, finish_check};
 use crate::domain::error::EngineError;
+use crate::write::failed;
 use crate::{checkpoint, common};
 
 pub(super) fn complete_check(table: &Table, result: Result<(), EngineError>) {

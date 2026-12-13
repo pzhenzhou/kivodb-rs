@@ -10,7 +10,7 @@ use tokio::task;
 use tokio::time::Instant;
 
 use super::checkpoint_state::RemoteBounds;
-use super::table_core::{Table, failed};
+use super::table_core::Table;
 use crate::checkpoint;
 use crate::common::config::ArtifactCaps;
 use crate::directory::bbtree::{BbtreeDirectory, local, persist, recover};
@@ -19,6 +19,7 @@ use crate::object_store::{self, ObjectBytes, ReadTarget, control};
 use crate::resources::{Claim, Lease};
 use crate::storage::analytics::{ObjectRef, references};
 use crate::visibility::ReadView;
+use crate::write::failed;
 
 /// Durable local bookkeeping runs outside the publication lock.
 pub(super) async fn install_local(table: &Arc<Table>, view: &ReadView) -> Result<(), EngineError> {

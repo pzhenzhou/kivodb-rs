@@ -9,7 +9,7 @@ use super::runs::RunStore;
 #[cfg(test)]
 pub(super) use super::table_core::admission_sample;
 use super::table_core::{
-    Table, available, compaction_lock, compaction_work, failed, index_metadata_requested,
+    Table, available, compaction_lock, compaction_work, index_metadata_requested,
     mark_service_failed,
 };
 use super::{checkpointing, compaction, garbage, indexing, input, publication};
@@ -18,6 +18,7 @@ use crate::common::identity::RevisionToken;
 use crate::domain::error::{EngineError, RetryClass};
 use crate::visibility::ReadView;
 use crate::wal::ReclaimBoundary;
+use crate::write::failed;
 
 /// An additional WAL consumer, distinct from a memory ReadView. The inclusive
 /// safe boundary can only advance. Drop releases this runtime consumer. Durable
@@ -238,6 +239,10 @@ pub(super) async fn turn(table: &Arc<Table>) {
         .unwrap_or_else(|e| e.into_inner())
         .pending_id_and_active();
     if let Some((id, active)) = pending {
+        if publication::retry_cleanup(table).await.is_err() {
+            super::table_core::mark_service_failed(&table.service);
+            return;
+        }
         if !active
             && table
                 .maintenance
@@ -377,6 +382,15 @@ pub(super) async fn turn(table: &Arc<Table>) {
         }
         return;
     }
+    if super::suffix::excess(table)
+        && (c == q
+            || !super::suffix::can_drain(table).unwrap_or_else(|_| {
+                mark_service_failed(&table.service);
+                false
+            }))
+    {
+        return;
+    }
     let (busy, ready, has_readers) = match compaction_work(table)
         .and_then(|work| Ok(work.lock().map_err(|_| failed())?.status()))
     {
@@ -426,20 +440,23 @@ pub(super) async fn turn(table: &Arc<Table>) {
     }
     if let Some(error) = failure {
         // These permits are known temporary competition, not a static capacity failure.
-        let quota = matches!(&error, EngineError::ReservationRejected(e)
-            if matches!(e.dimension, "index handoff" | "exact memory layers"));
-        if quota {
-            let available = match &error {
-                EngineError::ReservationRejected(e) if e.dimension == "exact memory layers" => {
-                    e.history.as_ref().is_some_and(|history| {
-                        table
-                            .service
-                            .exact_maintenance
-                            .requested(history)
-                            .is_ok_and(|requested| !requested)
-                    })
-                }
-                EngineError::ReservationRejected(e) if e.dimension == "index handoff" => {
+        use crate::write::checkpoint_dispatch::{HandoffCapacity, handoff_capacity};
+        let quota = handoff_capacity(&error);
+        if let Some(ref quota) = quota {
+            let available = match quota {
+                HandoffCapacity::Exact(e) => e.history.as_ref().is_some_and(|history| {
+                    table
+                        .service
+                        .exact_maintenance
+                        .requested(history)
+                        .is_ok_and(|requested| !requested)
+                }),
+                HandoffCapacity::Workspace => table
+                    .service
+                    .handoff_workspace
+                    .available_bytes()
+                    .is_ok_and(|bytes| bytes >= table.service.config.write.index_workspace_bytes),
+                HandoffCapacity::Index => {
                     let pool = crate::resources::Pool::new(
                         table.service.resources.clone(),
                         "index handoff",
@@ -448,7 +465,6 @@ pub(super) async fn turn(table: &Arc<Table>) {
                     pool.available_permits() as u64
                         >= table.service.config.write.index_handoff_bytes
                 }
-                _ => false,
             };
             if !available {
                 table
@@ -477,7 +493,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear_round_failure();
-                if !quota && !matches!(error, EngineError::PublicationExcluded { .. }) {
+                if quota.is_none() && !matches!(error, EngineError::PublicationExcluded { .. }) {
                     table
                         .maintenance
                         .lock()

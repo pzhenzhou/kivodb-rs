@@ -269,15 +269,8 @@ async fn analytics_q_lookup_overlay_atomicity_retries_and_old_pins() {
     source.release.add_permits(1);
     table.await_queryable(second.revision()).await.unwrap();
     let current = table.read_view().unwrap();
-    assert_eq!(
-        current.roots().base_overlay()[&file_key].pages[&0].cardinality(),
-        1
-    );
-    assert!(
-        current.roots().base_overlay()[&file_key].pages[&0]
-            .contains(0)
-            .unwrap()
-    );
+    assert_eq!(current.roots().base_overlay()[&file_key].cardinality(), 1);
+    assert!(current.roots().base_overlay()[&file_key].page_mask(0)(0).unwrap());
     assert_eq!(
         current
             .roots()
@@ -337,10 +330,7 @@ async fn analytics_q_lookup_overlay_atomicity_retries_and_old_pins() {
     until(|| table.read_view().unwrap().queryable() == 5).await;
     table.await_queryable(fifth.revision()).await.unwrap();
     table.close().await.unwrap();
-    assert_eq!(
-        current.roots().base_overlay()[&file_key].pages[&0].cardinality(),
-        1
-    );
+    assert_eq!(current.roots().base_overlay()[&file_key].cardinality(), 1);
     service.wal.close().await.unwrap();
 }
 
@@ -414,6 +404,12 @@ async fn analytics_q_failure_interval_model_stale_capture_and_close() {
     let old = table.read_view().unwrap();
     table.put(batch(vec![100])).await.unwrap();
     source.entered.acquire().await.unwrap().forget();
+    let reserved = table.inner.service.resources.used("Q retained");
+    let pending = table
+        .inner
+        .service
+        .resources
+        .used(crate::write::suffix::KEYS);
     {
         let mut p = table.inner.publication.lock().unwrap();
         let mut view = (*p.index.view).clone();
@@ -425,6 +421,15 @@ async fn analytics_q_failure_interval_model_stale_capture_and_close() {
     source.entered.acquire().await.unwrap().forget();
     assert_eq!(table.read_view().unwrap().queryable(), old.queryable());
     assert!(table.index_sample().stale_builds > 0);
+    assert_eq!(table.inner.service.resources.used("Q retained"), reserved);
+    assert_eq!(
+        table
+            .inner
+            .service
+            .resources
+            .used(crate::write::suffix::KEYS),
+        pending
+    );
     let closing = table.clone();
     let close = tokio::spawn(async move { closing.close().await });
     tokio::task::yield_now().await;
@@ -531,12 +536,39 @@ async fn t_resolve_base_looks_up_only_new_keys_and_rebased_resolves_all() {
         "resolve_base must look up only the 5 keys absent from previous.primary()"
     );
 
-    // Verify Built::from_rebased sets new_keys = None so anchor overlay rebuilds resolve all keys.
+    // A new base resolves all distinct winners, even those unchanged by the last turn.
+    source.requests.lock().unwrap().clear();
     let view = table.read_view().unwrap();
-    let rebased =
-        crate::index::snapshot::Built::from_rebased((*view.roots).clone(), view.queryable());
-    assert!(rebased.new_keys.is_none());
-    assert_eq!(rebased.roots.primary().len(), 55);
+    let mut roots = view.roots.rebase_survivors(view.checkpoint());
+    let workspace = table
+        .inner
+        .service
+        .handoff_workspace
+        .borrow(table.inner.service.config.write.index_workspace_bytes)
+        .await
+        .unwrap();
+    crate::write::indexing::resolve_base(
+        &table.inner,
+        crate::index::snapshot::BaseInput::Rebased,
+        view.directories.clone().unwrap(),
+        &mut roots,
+        std::sync::Arc::new(workspace),
+        std::time::Instant::now() + std::time::Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        source
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(Vec::len)
+            .sum::<usize>(),
+        55
+    );
+    drop(view);
+    drop(roots);
 
     table.close().await.unwrap();
     service.wal.close().await.unwrap();

@@ -20,7 +20,7 @@ use super::lanes::{
 };
 use super::maintenance_state::{MaintenanceSample, MaintenanceState};
 use super::runs::{self, RunPin, RunStore};
-use super::{backlog, input, operation_id};
+use super::{backlog, failed, input, operation_id};
 #[cfg(test)]
 use super::{checkpoint_tests, index_tests, publication_tests, tests};
 use crate::admission::PutAdmission;
@@ -240,6 +240,7 @@ pub(in crate::write) type Gate = GenericGate<Work>;
 
 /// Shared service runtime context with no upward orchestration dependencies.
 pub(crate) struct ServiceCore {
+    pub(in crate::write) recovery_drain: Mutex<Option<LogIdentity>>,
     pub(in crate::write) executors: crate::runtime::Executors,
     /// Query registration, memory and the read-runtime entry of all tables.
     pub(in crate::write) queries: Arc<QueryService>,
@@ -731,13 +732,6 @@ pub(in crate::write) fn check_available(table: &Table, gate: &Gate) -> Result<()
 pub(in crate::write) fn available(table: &Table) -> Result<(), EngineError> {
     let gate = table.gate.lock().unwrap_or_else(|e| e.into_inner());
     check_available(table, &gate)
-}
-
-pub(in crate::write) fn failed() -> EngineError {
-    EngineError::ComponentFailed {
-        component: "write",
-        reason: "service requires recovery".into(),
-    }
 }
 
 pub(in crate::write) fn wal_rejected(e: WalError) -> EngineError {

@@ -27,7 +27,7 @@ pub use bounds::{
 pub use compaction::{CompactionConfig, GcConfig, GcPersistenceConfig};
 pub use config::ConfigError;
 pub use derived::{MaintenanceLimits, WalExecutionLimits};
-pub(crate) use derived::{WriteShape, index_revision_cost};
+pub(crate) use derived::{WriteShape, handoff_bytes, index_revision_cost};
 pub use dynamic::DynamicLimits;
 pub use exact::{
     EXACT_L0_BATCH_ENTRIES, EXACT_L0_LAYERS, EXACT_MIN_MEMORY_BYTES, EXACT_SHARD_ENTRIES,

@@ -5,109 +5,123 @@ use std::sync::Arc;
 
 use tokio::time::Instant;
 
-use super::super::checkpoint_state::Step;
-use super::super::table_core::{Table, compaction_update, failed, mark_service_failed};
-use super::{Pending, block, error, finish, phase};
+use super::{PendingPublication, block, error, finish};
 use crate::api::CheckpointPhase;
-use crate::authority::Head;
 use crate::common::identity::RevisionToken;
 use crate::domain::error::EngineError;
+use crate::write::failed;
+use crate::write::table_core::{Table, compaction_update, mark_service_failed};
 
-pub(super) async fn install(
+pub(super) fn owns_parent(
+    index: &crate::write::lanes::IndexState,
+    pending: &PendingPublication,
+) -> bool {
+    let view = &index.view;
+    let original = &pending.original.current;
+    view.base.as_ref() == Some(&original.manifest)
+        && view.identity() == &original.history
+        && view.schema == pending.prepared.schema
+        && view.checkpoint() == original.checkpoint
+        && pending.current.checkpoint == pending.prepared.checkpoint()
+        && match pending.mode.pause() {
+            Some(id) => {
+                index.pause.as_ref().is_some_and(|p| p.id == id)
+                    && view.queryable == pending.prepared.queryable
+                    && view.epoch.checked_add(1) == Some(pending.prepared.epoch)
+            }
+            None => index.pause.is_none() && pending.current.checkpoint > original.checkpoint,
+        }
+}
+
+pub(super) enum Attempt {
+    Busy,
+    Race,
+    Done(RevisionToken),
+}
+
+pub(super) struct Candidate {
+    pub view: Arc<crate::visibility::ReadView>,
+    pub anchors: super::anchors::Prepared,
+    pub lease_bytes: u64,
+}
+
+/// All fallible checks precede the swap. Return retired owners to the
+/// async caller. Destruction can re-enter protection or the resource ledger.
+pub(super) async fn switch(
     table: &Arc<Table>,
-    pending: &Pending,
-    anchors: &super::anchors::PreparedAnchors,
-    head: Head,
-) -> Result<RevisionToken, EngineError> {
+    pending: &PendingPublication,
+    candidate: Candidate,
+) -> Result<Attempt, EngineError> {
     #[cfg(test)]
-    super::super::recovery_crashpoint("after_cas");
-    phase(table, Step::Install);
-    hook(table, CheckpointPhase::Install).await;
-    // Upload attempt bytes of this compaction publication; the writer resets
-    // them when each build starts.
-    let uploaded = table
-        .checkpoint
-        .lock()
-        .map_err(|_| failed())?
-        .compaction_uploaded_bytes();
-    if let Some(directory) = pending.prepared.directories() {
-        directory.validate_pk_coverage()?;
+    if table
+        .publication_hooks
+        .busy
+        .fetch_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |n| n.checked_sub(1),
+        )
+        .is_ok()
+    {
+        return Ok(Attempt::Busy);
     }
-    super::super::exact::install_local(table, &pending.prepared).await?;
-    let mut retired = Vec::new();
-    let old = {
-        let mut publication = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-        if publication.index.pause.as_ref() != Some(&pending.pause)
-            || publication.index.view.base.as_ref() != Some(&pending.original.current.manifest)
-            || publication.index.view.queryable != pending.prepared.queryable
-            || publication.index.view.epoch.checked_add(1) != Some(pending.prepared.epoch)
+    let local = pending.confirmed.get().ok_or_else(failed)?;
+    let head = local.head.clone();
+    let prepared = candidate.view;
+    let mut anchors = candidate.anchors;
+    let (old, retired, released_keys, uploaded, previous_head) = {
+        let mut p = match table.publication.try_lock() {
+            Ok(p) => p,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(Attempt::Busy),
+            Err(_) => return Err(failed()),
+        };
+        if !owns_parent(&p.index, pending) {
+            return Err(crate::checkpoint::corrupt(
+                "confirmed publication lost parent",
+            ));
+        }
+        if p.index.view.queryable != prepared.queryable
+            || p.index.view.epoch.checked_add(1) != Some(prepared.epoch)
+            || p.index.anchor_epoch != anchors.epoch
         {
-            drop(publication);
-            let e =
-                error("confirmed checkpoint lost installation ownership; fenced recovery required");
-            block(table, e.clone());
-            return Err(e);
+            return Ok(Attempt::Race);
         }
-        let mut checkpoint_state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        publication.index.checkpoint_raw_bytes =
-            publication.runs.prefix_bytes(pending.current.checkpoint);
-        if head.current.index_format.is_some() {
-            let root = pending
-                .prepared
-                .protection
-                .as_ref()
-                .ok_or_else(|| error("prepared analytics root capability missing"))?;
-            if !root.matches_manifest(&head.current.manifest) {
-                return Err(error("prepared root differs from confirmed head"));
-            }
-            table
-                .service
-                .protection
-                .authority(&head.current.history, root)?;
-        } else {
-            table.service.protection.legacy_authority(&head)?;
+        let mut state = table.checkpoint.lock().map_err(|_| failed())?;
+        if !state.owns(pending) || state.publication_failure().is_some() {
+            return Err(crate::checkpoint::corrupt(
+                "confirmed publication lost owner",
+            ));
         }
-        let old = mem::replace(&mut publication.index.view, pending.prepared.clone());
-        let new_checkpoint = pending.current.checkpoint;
-        while publication
+        let uploaded = state.compaction_uploaded_bytes();
+        let mut maintenance = table.maintenance.lock().map_err(|_| failed())?;
+        let checkpoint_bytes = p.runs.prefix_bytes(pending.current.checkpoint);
+        let removed = p
             .index
-            .anchors
-            .front()
-            .is_some_and(|anchor| anchor.queryable <= new_checkpoint)
-        {
-            retired.extend(publication.index.anchors.pop_front().map(|a| a.roots));
-        }
-        for anchor in &mut publication.index.anchors {
-            if let Some(ready) = anchors.get(anchor) {
-                retired.push(mem::replace(&mut anchor.roots, ready));
-            } else {
-                // Preserve the original one-at-a-time memory bound when the
-                // optional shadow reservation was unavailable.
-                anchor.roots = Arc::new(anchor.roots.rebase_survivors(new_checkpoint));
-            }
-        }
-        let cp_cfg = &table.service.config.checkpoint;
-        while let Some(front) = publication.index.anchors.front() {
-            let span_bytes = publication
-                .runs
-                .prefix_bytes(front.queryable)
-                .saturating_sub(publication.index.checkpoint_raw_bytes);
-            let span_rows = front.roots.primary().len() as u64;
-            if span_bytes < cp_cfg.batch_bytes && span_rows < cp_cfg.batch_rows {
-                retired.extend(publication.index.anchors.pop_front().map(|a| a.roots));
-            } else {
-                break;
-            }
-        }
-        if publication.index.anchors.is_empty() {
-            publication.index.anchor_raw_bytes = publication
-                .index
-                .queryable_raw_bytes
-                .saturating_sub(publication.index.checkpoint_raw_bytes);
-            publication.index.anchor_rows = publication.index.view.roots.primary().len() as u64;
-        }
-        publication.index.pause = None;
-        checkpoint_state.complete_install(
+            .view
+            .roots
+            .primary()
+            .len()
+            .checked_sub(prepared.roots.primary().len())
+            .ok_or_else(failed)? as u64;
+        let (retired, old) = table.service.protection.transfer(
+            &pending.authority,
+            &pending.original.current.manifest,
+            || {
+                let index = &mut p.index;
+                index.checkpoint_raw_bytes = checkpoint_bytes;
+                mem::swap(&mut index.anchors, &mut anchors.remaining);
+                index.anchor_epoch = index.anchor_epoch.wrapping_add(1);
+                if index.anchors.is_empty() {
+                    index.anchor_raw_bytes =
+                        index.queryable_raw_bytes.saturating_sub(checkpoint_bytes);
+                    index.anchor_rows = prepared.roots.primary().len() as u64;
+                }
+                index.pause = None;
+                mem::replace(&mut index.view, prepared.clone())
+            },
+        )?;
+        let released = crate::write::suffix::installed(&mut p.index, removed);
+        let previous_head = state.complete_install(
             head,
             #[cfg(test)]
             uploaded,
@@ -116,56 +130,70 @@ pub(super) async fn install(
             #[cfg(test)]
             &old,
         );
-        // Charge retired owners atomically with the new visible base.
-        table
-            .maintenance
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_installed(&old, pending.current.checkpoint);
-        // I, the complete result root, and accepted membership are untouched.
-        old
+        maintenance.record_installed(&old, pending.current.checkpoint);
+        (old, retired, released, uploaded, previous_head)
     };
-    table
-        .service
-        .exact_maintenance
-        .installed(&pending.prepared)?;
-    // Catalog is advisory: a capacity failure pauses compaction, never flush.
+    table.service.protection.notify_transfer();
+    table.index_changed.send_modify(|n| *n = n.wrapping_add(1));
+    table.service.index_lane.request(table);
+    table.service.maintenance_lane.request(table);
+    drop((released_keys, retired, previous_head));
+    if pending.mode.pause().is_none() {
+        prepared.roots.commit_handoff(candidate.lease_bytes);
+    }
+    if prepared.queryable() == pending.current.checkpoint || !crate::write::suffix::excess(table) {
+        crate::write::suffix::release_drain(table);
+    }
+    #[cfg(test)]
+    crate::write::recovery_crashpoint("after_install");
     let flushed = pending.current.checkpoint > old.checkpoint();
-    let catalog = pending.catalog.clone();
-    compaction_update(table, |state| {
+    let exact = table.service.exact_maintenance.installed(&prepared);
+    #[cfg(test)]
+    let exact = exact.and_then(|()| {
+        if table
+            .publication_hooks
+            .advisory
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Err(failed());
+        }
+        Ok(())
+    });
+    let policy = compaction_update(table, |state| {
         state.record_installed(
-            &catalog,
+            &pending.catalog,
             flushed,
             uploaded,
             &table.service.config.compaction,
         )
-    })?;
-    #[cfg(test)]
-    super::super::recovery_crashpoint("after_install");
-    table.service.index_lane.request(table);
-    table.index_changed.send_modify(|n| *n = n.wrapping_add(1));
-    // The service-owned publication joins reclamation before its ticket resolves.
-    // The next Q can publish while retired trees release their nodes.
-    super::release_roots(table, (old, retired)).await;
-    Ok(RevisionToken {
+    });
+    for error in [exact, policy].into_iter().filter_map(Result::err) {
+        crate::common::log::failure(
+            "kivodb::write",
+            "publication::install",
+            table.definition.identity(),
+            "installed checkpoint advisory",
+            &error,
+        );
+        if let Ok(mut state) = table.checkpoint.lock() {
+            state.record_advisory_failure(error);
+        }
+    }
+    super::release_roots(table, (old, anchors)).await;
+    Ok(Attempt::Done(RevisionToken {
         identity: pending.current.history.clone(),
         revision: pending.current.checkpoint,
-    })
+    }))
 }
 
 pub(super) fn unpause(table: &Arc<Table>, pause: &str) {
     {
         let mut p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-        if p.index.pause.as_deref() != Some(pause) {
+        if p.index.pause.as_ref().map(|owner| owner.id.as_str()) != Some(pause) {
             return;
         }
         p.index.pause = None;
     }
-    table
-        .checkpoint
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear_paused();
     table.service.index_lane.request(table);
 }
 
@@ -218,6 +246,6 @@ pub(super) fn spawn_publication(
                     Ok(())
                 });
             }
-            finish(&table, result);
+            finish(&table, result).await;
         });
 }

@@ -27,6 +27,40 @@ pub(crate) struct Row {
     pub mutation: u64,
     pub payload_row: u64,
 }
+/// A historical overlay hit names a position in the captured file directory.
+/// Only this spill codec maps the ordered position to the numeric IPC columns.
+/// Empty key columns distinguish hits from winner rows.
+pub(crate) struct CutHit {
+    pub position: crate::format::zonemap::FilePosition,
+    pub ordinal: u64,
+}
+impl From<CutHit> for Row {
+    fn from(hit: CutHit) -> Self {
+        Self {
+            cluster: Vec::new(),
+            primary: Vec::new(),
+            revision: hit.position.shard as u64,
+            mutation: hit.position.row as u64,
+            payload_row: hit.ordinal,
+        }
+    }
+}
+impl TryFrom<Row> for CutHit {
+    type Error = EngineError;
+
+    fn try_from(row: Row) -> Result<Self, Self::Error> {
+        if !row.primary.is_empty() || !row.cluster.is_empty() {
+            return Err(corrupt("winner in cut hit stream"));
+        }
+        Ok(Self {
+            position: crate::format::zonemap::FilePosition {
+                shard: usize::try_from(row.revision).map_err(|_| corrupt("cut shard"))?,
+                row: usize::try_from(row.mutation).map_err(|_| corrupt("cut row"))?,
+            },
+            ordinal: row.payload_row,
+        })
+    }
+}
 impl Row {
     fn bytes(&self) -> u64 {
         (self.cluster.len() + self.primary.len()) as u64 + 128
@@ -44,6 +78,16 @@ pub(crate) struct Reader {
     chunk_bytes: u64,
 }
 impl Run {
+    pub(crate) fn remove(
+        self,
+        dir: &mut super::super::build::Directory,
+    ) -> Result<(), EngineError> {
+        let length = std::fs::metadata(&self.path).map_err(io)?.len();
+        std::fs::remove_file(self.path).map_err(io)?;
+        dir.bytes = dir.bytes.saturating_sub(length);
+        Ok(())
+    }
+
     pub(crate) fn dir(&self) -> PathBuf {
         self.path
             .parent()
@@ -298,10 +342,7 @@ pub(crate) fn winners(
         .history_format()
         .ok_or_else(|| corrupt("missing analytics format"))?;
     let codec = KeyCodec::new(view.schema().limits());
-    let chunk = config.analytics_sort_chunk_bytes();
-    let mut runs = VecDeque::new();
-    let mut rows = Vec::new();
-    let mut bytes = 0;
+    let mut sorter = Sorter::default();
     std::fs::create_dir_all(&directory.path).map_err(io)?;
     for (primary, winner) in view.roots().primary() {
         if winner.stamp.revision <= view.checkpoint() || winner.stamp.revision > view.queryable() {
@@ -344,52 +385,88 @@ pub(crate) fn winners(
             mutation: winner.stamp.mutation_ordinal,
             payload_row: location.row,
         };
-        bound("sort single reference", row.bytes(), chunk)?;
-        if !rows.is_empty() && bytes + row.bytes() > chunk {
-            rows.sort_unstable();
-            let mut iter = rows.drain(..);
-            runs.push_back(emit(directory, config, chunk, || Ok(iter.next()))?);
-            bound("sort run descriptors", runs.len() as u64 * 256, chunk)?;
-            bytes = 0;
-        }
-        bytes += row.bytes();
-        rows.push(row);
+        sorter.push(row, directory, config)?;
     }
-    rows.sort_unstable();
-    if !rows.is_empty() || runs.is_empty() {
-        let mut iter = rows.into_iter();
-        runs.push_back(emit(directory, config, chunk, || Ok(iter.next()))?);
-    }
-    while runs.len() > 1 {
-        let left = runs.pop_front().ok_or_else(|| corrupt("sort left run"))?;
-        let right = runs.pop_front().ok_or_else(|| corrupt("sort right run"))?;
-        let mut a = left.open(chunk)?;
-        let mut b = right.open(chunk)?;
-        let mut x = a.next()?;
-        let mut y = b.next()?;
-        let merged = emit(directory, config, chunk, || {
-            if y.is_none() || x.as_ref().zip(y.as_ref()).is_some_and(|(x, y)| x <= y) {
-                let next = x.take();
-                x = a.next()?;
-                Ok(next)
-            } else {
-                let next = y.take();
-                y = b.next()?;
-                Ok(next)
-            }
-        })?;
-        drop((a, b));
-        for run in [left, right] {
-            let length = std::fs::metadata(&run.path).map_err(io)?.len();
-            std::fs::remove_file(&run.path).map_err(io)?;
-            directory.bytes = directory.bytes.saturating_sub(length);
-        }
-        runs.push_back(merged);
-    }
-    runs.pop_front()
-        .ok_or_else(|| corrupt("missing sorted run"))
+    sorter.finish(directory, config)
 }
 
+#[derive(Default)]
+pub(crate) struct Sorter {
+    runs: VecDeque<Run>,
+    rows: Vec<Row>,
+    bytes: u64,
+}
+impl Sorter {
+    fn flush(
+        &mut self,
+        directory: &mut super::super::build::Directory,
+        config: &CheckpointConfig,
+    ) -> Result<(), EngineError> {
+        let chunk = config.analytics_sort_chunk_bytes();
+        self.rows.sort_unstable();
+        let mut iter = self.rows.drain(..);
+        self.runs
+            .push_back(emit(directory, config, chunk, || Ok(iter.next()))?);
+        self.bytes = 0;
+        bound("sort run descriptors", self.runs.len() as u64 * 256, chunk)
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        row: Row,
+        directory: &mut super::super::build::Directory,
+        config: &CheckpointConfig,
+    ) -> Result<(), EngineError> {
+        let chunk = config.analytics_sort_chunk_bytes();
+        bound("sort single reference", row.bytes(), chunk)?;
+        if self.bytes + row.bytes() > chunk {
+            self.flush(directory, config)?;
+        }
+        self.bytes += row.bytes();
+        self.rows.push(row);
+        Ok(())
+    }
+
+    pub(crate) fn finish(
+        mut self,
+        directory: &mut super::super::build::Directory,
+        config: &CheckpointConfig,
+    ) -> Result<Run, EngineError> {
+        if !self.rows.is_empty() || self.runs.is_empty() {
+            self.flush(directory, config)?;
+        }
+        let mut runs = self.runs;
+        let chunk = config.analytics_sort_chunk_bytes();
+        while runs.len() > 1 {
+            let left = runs.pop_front().ok_or_else(|| corrupt("sort left run"))?;
+            let right = runs.pop_front().ok_or_else(|| corrupt("sort right run"))?;
+            let mut a = left.open(chunk)?;
+            let mut b = right.open(chunk)?;
+            let mut x = a.next()?;
+            let mut y = b.next()?;
+            let merged = emit(directory, config, chunk, || {
+                if y.is_none() || x.as_ref().zip(y.as_ref()).is_some_and(|(x, y)| x <= y) {
+                    let next = x.take();
+                    x = a.next()?;
+                    Ok(next)
+                } else {
+                    let next = y.take();
+                    y = b.next()?;
+                    Ok(next)
+                }
+            })?;
+            drop((a, b));
+            for run in [left, right] {
+                let length = std::fs::metadata(&run.path).map_err(io)?.len();
+                std::fs::remove_file(&run.path).map_err(io)?;
+                directory.bytes = directory.bytes.saturating_sub(length);
+            }
+            runs.push_back(merged);
+        }
+        runs.pop_front()
+            .ok_or_else(|| corrupt("missing sorted run"))
+    }
+}
 fn ipc_error(error: arrow_schema::ArrowError) -> EngineError {
     if let arrow_schema::ArrowError::IoError(_, ref source) = error
         && source.kind() == std::io::ErrorKind::StorageFull
@@ -483,3 +560,30 @@ mod tests {
 #[cfg(test)]
 #[path = "sort_tests.rs"]
 mod async_tests;
+
+#[test]
+fn single_rep_cut_hit_order_and_identity() {
+    use crate::format::zonemap::FilePosition;
+    let mut records = [(1, 0, 2), (0, 3, 1), (0, 3, 0)].map(|(shard, row, ordinal)| {
+        Row::from(CutHit {
+            position: FilePosition { shard, row },
+            ordinal,
+        })
+    });
+    records.sort();
+    let positions = records.map(|record| {
+        let hit = CutHit::try_from(record).unwrap();
+        (hit.position.shard, hit.position.row, hit.ordinal)
+    });
+    assert_eq!(positions, [(0, 3, 0), (0, 3, 1), (1, 0, 2)]);
+    assert!(
+        CutHit::try_from(Row {
+            cluster: vec![],
+            primary: vec![1],
+            revision: 1,
+            mutation: 0,
+            payload_row: 0
+        })
+        .is_err()
+    );
+}

@@ -7,11 +7,9 @@ use tokio::sync::OwnedSemaphorePermit;
 
 pub(in crate::write) use super::checkpoint_state::remote_error;
 use super::checkpoint_state::{
-    FenceAttempt, FinishPublication, Pending, PreparedPublish, PublicationTicket, Remote,
-    RemoteBounds, ResolutionStart, Step,
+    FenceAttempt, FinishPublication, PendingPublication, PreparedPublish, PublicationTicket,
+    Remote, RemoteBounds, ResolutionStart, Step,
 };
-use super::table_core::{Table, compaction_update, failed, mark_service_failed};
-use super::{checkpointing, compaction};
 use crate::authority::Head;
 use crate::common::identity::RevisionToken;
 use crate::common::metrics;
@@ -19,8 +17,11 @@ use crate::domain::error::{EngineError, RemotePhase};
 use crate::object_store::control::ControlError;
 use crate::object_store::{MetadataObjects, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey};
 use crate::resources::WorkLimit;
+use crate::write::checkpoint_state::UploadEvent;
+use crate::write::table_core::{Table, compaction_update, mark_service_failed};
+use crate::write::{checkpointing, compaction, failed};
 
-pub(super) fn bind_remote<O: MetadataObjects>(
+pub(in crate::write) fn bind_remote<O: MetadataObjects>(
     table: &Table,
     objects: Arc<O>,
     bounds: RemoteBounds,
@@ -44,7 +45,7 @@ pub(super) fn bind_remote<O: MetadataObjects>(
 
 /// Publish the already frozen LocalReady proposal. No new target is captured.
 /// This is explicit maintenance; it does not enable automatic checkpoints.
-pub(super) fn publish(table: &Arc<Table>) -> Result<PublicationTicket, EngineError> {
+pub(in crate::write) fn publish(table: &Arc<Table>) -> Result<PublicationTicket, EngineError> {
     let gate = table.gate.lock().unwrap_or_else(|e| e.into_inner());
     if gate.dropped {
         return Err(EngineError::Dropped);
@@ -72,12 +73,12 @@ pub(super) fn publish(table: &Arc<Table>) -> Result<PublicationTicket, EngineErr
     drop(checkpoint_state);
     let owner = table.clone();
     spawn_publication(table.clone(), async move {
-        start_analytics(&owner, &remote, head, id, analytics.ok_or_else(failed)?).await
+        start_analytics(&owner, &remote, head, id, analytics).await
     });
     Ok(ticket)
 }
 
-pub(super) fn resume(
+pub(in crate::write) fn resume(
     table: &Arc<Table>,
     id: &str,
     fence: bool,
@@ -104,7 +105,11 @@ pub(super) fn resume(
         .prepare_resolution(id, &table.checkpoint_idle)?;
     let (remote, pending, ticket) = match started {
         ResolutionStart::AlreadyActive(ticket) => return Ok(ticket),
-        ResolutionStart::Started {
+        ResolutionStart::Local { pending, ticket } => {
+            start_local(table, pending);
+            return Ok(ticket);
+        }
+        ResolutionStart::Remote {
             remote,
             pending,
             ticket,
@@ -120,7 +125,6 @@ pub(super) fn resume(
                 &remote,
                 pending,
                 true,
-                &anchors::PreparedAnchors::default(),
                 tokio::time::Instant::now() + owner.service.config.checkpoint.retry_round_timeout,
                 owner.service.config.checkpoint.retry_attempts,
             )
@@ -128,6 +132,34 @@ pub(super) fn resume(
         }
     });
     Ok(ticket)
+}
+
+fn start_local(table: &Arc<Table>, pending: Arc<PendingPublication>) {
+    let owner = table.clone();
+    spawn_publication(table.clone(), async move {
+        continuation::drive(&owner, &pending, tokio::time::Instant::now()).await
+    });
+}
+
+/// Close joins an active owner first. Only confirmed idle work may be
+/// claimed here, even though the gate no longer admits foreground writes.
+pub(in crate::write) async fn drain_confirmed(table: &Arc<Table>) -> Result<(), EngineError> {
+    let start = {
+        let mut state = table.checkpoint.lock().map_err(|_| failed())?;
+        let Some(id) = state.local_id() else {
+            return Ok(());
+        };
+        state.prepare_resolution(&id, &table.checkpoint_idle)?
+    };
+    let ticket = match start {
+        ResolutionStart::AlreadyActive(ticket) => ticket,
+        ResolutionStart::Local { pending, ticket } => {
+            start_local(table, pending);
+            ticket
+        }
+        ResolutionStart::Remote { .. } => return Err(failed()),
+    };
+    ticket.wait().await.map(|_| ())
 }
 
 /// Record the step of the running publication task.
@@ -163,7 +195,7 @@ fn block(table: &Table, e: EngineError) {
         .block_publication(e, &table.index_changed);
 }
 
-fn finish(table: &Arc<Table>, result: Result<RevisionToken, EngineError>) {
+async fn finish(table: &Arc<Table>, result: Result<RevisionToken, EngineError>) {
     let FinishPublication {
         compaction_failure,
         cleanup,
@@ -210,26 +242,30 @@ fn finish(table: &Arc<Table>, result: Result<RevisionToken, EngineError>) {
             error,
         ),
     }
-    published.send_replace(Some(result));
-    if let Some(cleanup) = cleanup {
-        let table = table.clone();
-        table
-            .service
-            .executors
+    if cleanup.as_ref().is_some_and(|c| !c.compacting()) {
+        // Pre-dispatch quota refusal releases the build slot before backoff.
+        let target = table
             .checkpoint
-            .clone()
-            .spawn(async move {
-                if let Err(error) = checkpointing::finish_cleanup(&table, cleanup).await {
-                    crate::common::log::failure(
-                        "kivodb::write",
-                        "publication::finish -> finish_cleanup",
-                        table.definition.identity(),
-                        "checkpoint cleanup",
-                        &error,
-                    );
-                }
-            });
+            .lock()
+            .ok()
+            .and_then(|c| c.sample().target)
+            .map_or(0, |t| t.revision);
+        if let Ok(mut maintenance) = table.maintenance.lock() {
+            maintenance.request_drive(target, std::time::Instant::now());
+        }
     }
+    if let Some(cleanup) = cleanup
+        && let Err(error) = checkpointing::finish_cleanup(table, cleanup).await
+    {
+        crate::common::log::failure(
+            "kivodb::write",
+            "publication::finish",
+            table.definition.identity(),
+            "checkpoint cleanup",
+            &error,
+        );
+    }
+    published.send_replace(Some(result));
     if let Some((orphan, evicted)) = diagnostic {
         use std::io::Write;
         let logged = writeln!(
@@ -310,7 +346,7 @@ async fn upload(
         .checkpoint
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .record_upload_object(key.as_str(), bytes.len() as u64);
+        .record_upload(UploadEvent::Object(key.as_str(), bytes.len() as u64));
     let mut last = ControlError::OutcomeUnknown {
         key: key.as_str().into(),
     };
@@ -322,7 +358,7 @@ async fn upload(
             .checkpoint
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record_upload_attempt_bytes(bytes.len() as u64);
+            .record_upload(UploadEvent::Attempt(bytes.len() as u64));
         match remote
             .put_immutable(key.clone(), bytes.clone(), deadline)
             .await
@@ -333,7 +369,7 @@ async fn upload(
                     .checkpoint
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .record_failed_upload_attempt();
+                    .record_remote_attempt();
                 *remaining -= 1;
                 let retryable = matches!(
                     e,
@@ -369,10 +405,12 @@ async fn upload(
 /// legacy writer. A new base is never authoritative before `install` succeeds.
 mod analytics;
 mod anchors;
-
+mod catch_up;
+mod continuation;
 use analytics::start_analytics;
+pub(in crate::write) use continuation::retry_cleanup;
 use current::{fenced, resolve};
-use install::{install, spawn_publication};
+use install::spawn_publication;
 
 mod current;
 mod install;
