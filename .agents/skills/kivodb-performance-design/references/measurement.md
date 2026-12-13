@@ -17,6 +17,7 @@ defines the coding practices.
 9. Tests that guard a fix
 10. System-level claims and `kivodb-bench`
 11. Report checklist
+12. Performance review format
 
 ## 1. Measurement levels
 
@@ -344,9 +345,22 @@ model-level report. Every performance report must include:
 - `before → after` tables with directional ratios, stage/resource counters next
   to times, and baselines stored under `tmp/<task-name>/`.
 - Every regression listed separately with its number and cause (`M10`).
-- Verification gates actually run (`cargo build --locked`, `cargo fmt --check`,
-  `deslop-please --allow .agents/deslop-allow`, `cargo test --locked`,
-  `cargo clippy --locked --all-targets -- -D warnings`, and `make e2e` when
-  object-store paths changed), plus cleanup of disposable fixtures.
+- [Repository gates](../../../repository-guide.md#verification-gates) actually run and cleanup of disposable fixtures.
 - Explicit scope statement naming what the measurement level does not prove and
   any unrun target-environment checks.
+
+## 12. Performance review format
+
+Use this template so findings stay comparable and hypotheses stay distinct from confirmed causes:
+
+```markdown
+Conclusion: <2–5 lines: bottleneck, confirmed or hypothesized cause, and expected effect>
+
+| Practice | Trigger (code location) | Consequence | Status (confirmed probe / hypothesis) | Evidence (counter, profile, or model) |
+| --- | --- | --- | --- | --- |
+
+Required probes: <minimal probe or reproducer needed for each unverified hypothesis; omit if all findings are confirmed>
+Proposals: <ordered by expected gain; label each effect as measured fact or analytic estimate>
+Measurement plan: <analytic model (M1), isolated and mixed workloads, stage/resource counters, tmp/<task-name>/ baselines, A/B variants, and M9 structural guard tests>
+Trade-offs and scope: <metrics or workloads that may regress, how they will be measured, and what environment checks remain unrun>
+```

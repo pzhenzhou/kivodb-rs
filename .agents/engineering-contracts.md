@@ -1,13 +1,7 @@
 # KivoDB engineering contracts
 
-Status: binding project contracts, moved verbatim from `AGENTS.md` on
-2026-10-31. `AGENTS.md` gives this file the same authority as itself. A
-reference to an `AGENTS.md` contract in a skill or design means the matching
-section here. Current code and tests establish implementation status.
-
-Read this file before you change `src/`, `test/`, `Cargo.toml` or a design that
-these contracts govern. A change to a contract is a design decision: propose
-it with evidence before you implement it.
+These contracts have the same authority as [AGENTS.md](../AGENTS.md).
+Propose changes with evidence before implementation.
 
 ## Project scope
 
@@ -17,13 +11,11 @@ Analysis with time-range filters is a priority workload. Queries without time fi
 
 Writes retain ordered batch upsert semantics and batch atomicity. An analytical workload, including an insert-heavy event stream, does not imply append-only semantics or permission to omit duplicate-PK handling. Support performance claims with measured workloads; this positioning does not establish an unmeasured latency or throughput guarantee.
 
-Use the [architecture](../docs/architecture.md), [write path](../docs/write-path.md) and [read path](../docs/read-path.md) designs with the applicable task acceptance criteria.
-
 Keep the single-crate source layout below. Do not introduce a multi-crate workspace to match historical designs.
 
 ## Design priorities
 
-- Every change must satisfy correctness first. After a design satisfies correctness, prioritize performance and maintainability. When two options require a trade-off, choose the simpler option.
+- Every change must satisfy correctness first. After a design satisfies correctness, prioritize performance and maintainability. Prefer simpler implementations when correctness and measured performance are equivalent. Surface material trade-offs before changing targets.
 - Do not write excessive defensive code. Validate untrusted data at system boundaries (user input, remote objects, local storage I/O, and recovery). Inside internal paths, rely on established types and invariants instead of adding redundant checks or speculative fallbacks.
 - Work within adopted frameworks (such as DataFusion, Arrow, Vortex, foyer, and Tokio) rather than around them. Use their standard extension interfaces, built-in algorithms, and resource hooks according to upstream invariants and best practices instead of duplicating parallel mechanisms outside the framework.
 
@@ -39,7 +31,7 @@ Keep the single-crate source layout below. Do not introduce a multi-crate worksp
 | `src/common/`       | `log`, `metrics`, `config`, and explicitly scoped shared domain values such as identities and schema definitions. Do not turn it into a miscellaneous utility collection.                                                                             |
 | `src/object_store/` | Backend-neutral object values, conditional writes, bounded object I/O, and concrete object-store adapters.                                                                                                                                            |
 
-`Cargo.toml` explicitly sets the `kivodb` library entry to `src/engine/lib.rs` and binary entry to `src/cmd/main.rs`. The library root declares sibling modules using `#[path = "..."]`. Directories are responsibility boundaries, not separate crates or a requirement to expose every module publicly.
+Directories separate responsibilities. They do not imply separate crates or public visibility. See the [repository guide](repository-guide.md) for entry points.
 
 - Define behavioral traits at their consumers when they express a meaningful boundary. Composition constructs adapters and injects them; business logic must not construct concrete backends.
 - Keep dependencies acyclic. Shared domain values must not depend on catalog management, engine runtime state, DataFusion, or S3 clients.
@@ -68,7 +60,7 @@ Do not implement general-purpose data structures (such as LRU or S3-FIFO caches,
 
 ## Rust conventions, ownership, and dependencies
 
-- Follow the Rust coding style in [`.agents/skills/kivodb-rust-style/SKILL.md`](skills/kivodb-rust-style/SKILL.md). Read it before you write, review, or refactor Rust code. The Google Rust Style Guide is the default; the skill records every deviation, the concurrency rules (correctness, readability, performance, testing), and the procedure to migrate existing code. The contracts in this file take precedence over the skill.
+- Follow [KivoDB Rust style](skills/kivodb-rust-style/SKILL.md) for coding, concurrency, review, and migration. These contracts take precedence.
 - Use idiomatic Rust and the toolchain pinned in `rust-toolchain.toml`. Respect `rustfmt.toml`. Do not change global toolchain settings as part of ordinary implementation work.
 - Document public APIs and non-obvious invariants, ownership, and failure semantics. Keep visibility narrow. Prefer `Result` and domain error enums over panic-based business outcomes; never `unwrap` or `expect` external data or fallible I/O.
 - Keep code comments focused on component purpose, design intent, and lasting contracts. Put milestone labels, implementation progress, and temporary development notes in task or progress documents.

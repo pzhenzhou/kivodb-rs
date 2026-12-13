@@ -61,6 +61,7 @@ BOUNDARY_COMPATIBILITY = {
 DOC_GLOBS = (
     "AGENTS.md",
     "CLAUDE.md",
+    "GEMINI.md",
     "README.md",
     ".agents/**/*.md",
     ".claude/**/*.md",
@@ -178,42 +179,65 @@ def check_src_layout(root: Path) -> list[str]:
     return failures
 
 
+def check_skill_header(skill: Path) -> list[str]:
+    """Check the two single-line discovery fields used by KivoDB skills."""
+    path = skill / "SKILL.md"
+    if not path.is_file():
+        return [f"skill-header: missing {path}"]
+    lines = path.read_text().splitlines()
+    if not lines or lines[0] != "---" or "---" not in lines[1:]:
+        return [f"skill-header: missing frontmatter in {path}"]
+    header = lines[1:lines.index("---", 1)]
+    errors = []
+    for key in ("name", "description"):
+        values = [line.split(":", 1)[1].strip() for line in header if line.startswith(key + ":")]
+        if len(values) != 1 or not values[0].strip("\"' "):
+            errors.append(f"skill-header: expected one nonempty {key} in {path}")
+            continue
+        value = values[0].strip("\"'")
+        if key == "name" and (value != skill.name or len(value) > 64
+                              or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", value)):
+            errors.append(f"skill-header: invalid or mismatched name in {path}")
+        if key == "description" and (len(value) > 1024 or value in ("|", ">") or value.startswith("#")):
+            errors.append(f"skill-header: expected a single-line description of at most 1024 characters in {path}")
+    return errors
+
+
 def check_skill_parity(root: Path) -> list[str]:
     failures = []
+    for entry in ("CLAUDE.md", "GEMINI.md"):
+        path = root / entry
+        if not path.is_file() or "@AGENTS.md" not in path.read_text().splitlines():
+            failures.append(f"skill-parity: {entry} must import @AGENTS.md")
     skills_dir = root / ".agents/skills"
     claude_skills = root / ".claude/skills"
     agents_md = root / "AGENTS.md"
-    if not skills_dir.exists():
-        return []
-    declared = sorted(
-        entry.name
-        for entry in skills_dir.iterdir()
-        if entry.is_dir() and (entry / "SKILL.md").is_file()
-    )
-    if claude_skills.exists():
-        actual_links = {entry.name: entry for entry in claude_skills.iterdir()}
-        for name in declared:
-            expected_target = f"../../.agents/skills/{name}"
-            link = actual_links.get(name)
-            if link is None:
-                failures.append(f"skill-parity: missing .claude/skills/{name} symlink")
-            elif not link.is_symlink():
-                failures.append(f"skill-parity: .claude/skills/{name} is not a symlink")
-            elif link.readlink().as_posix() != expected_target:
-                failures.append(
-                    f"skill-parity: .claude/skills/{name} points to {link.readlink().as_posix()}, "
-                    f"expected {expected_target}"
-                )
-            elif not link.exists():
-                failures.append(f"skill-parity: broken symlink .claude/skills/{name}")
-        for name in sorted(set(actual_links) - set(declared)):
-            failures.append(f"skill-parity: extra entry .claude/skills/{name} has no .agents/skills/{name}/SKILL.md")
-    if agents_md.exists():
-        agents_text = agents_md.read_text()
-        for name in declared:
-            expected_ref = f".agents/skills/{name}/SKILL.md"
-            if expected_ref not in agents_text:
-                failures.append(f"skill-parity: AGENTS.md does not list {expected_ref}")
+    if not skills_dir.is_dir() or not agents_md.is_file():
+        return failures + ["skill-parity: missing .agents/skills or AGENTS.md"]
+    declared = sorted(entry.name for entry in skills_dir.iterdir() if entry.is_dir())
+    agents_text = agents_md.read_text()
+    for name in declared:
+        failures.extend(check_skill_header(skills_dir / name))
+        expected_ref = f".agents/skills/{name}/SKILL.md"
+        if expected_ref not in agents_text:
+            failures.append(f"skill-parity: AGENTS.md does not list {expected_ref}")
+    actual_links = {entry.name: entry for entry in claude_skills.iterdir()} if claude_skills.is_dir() else {}
+    for name in declared:
+        expected_target = f"../../.agents/skills/{name}"
+        link = actual_links.get(name)
+        if link is None:
+            failures.append(f"skill-parity: missing .claude/skills/{name} symlink")
+        elif not link.is_symlink():
+            failures.append(f"skill-parity: .claude/skills/{name} is not a symlink")
+        elif link.readlink().as_posix() != expected_target:
+            failures.append(
+                f"skill-parity: .claude/skills/{name} points to {link.readlink().as_posix()}, "
+                f"expected {expected_target}"
+            )
+        elif not link.exists():
+            failures.append(f"skill-parity: broken symlink .claude/skills/{name}")
+    for name in sorted(set(actual_links) - set(declared)):
+        failures.append(f"skill-parity: extra entry .claude/skills/{name} has no .agents/skills/{name}/SKILL.md")
     return failures
 
 

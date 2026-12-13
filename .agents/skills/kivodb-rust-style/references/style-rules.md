@@ -1,5 +1,7 @@
 # Style rules
 
+Project rules refer to the [engineering contracts](../../../engineering-contracts.md).
+
 Source: [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.html).
 Each rule follows Google unless [deviations.md](deviations.md) records a
 deviation. Concurrency rules are in [concurrency.md](concurrency.md).
@@ -32,7 +34,7 @@ deviation. Concurrency rules are in [concurrency.md](concurrency.md).
 | Qualify calls to functions in other modules | Import the module and call `mem::replace(...)`. Do not import the function itself. Call functions of the same module directly. |
 | Use type names unqualified | Write `use crate::object_store::ObjectKey;` and then `ObjectKey`. For a common name that conflicts, keep one module level (`io::Error`) or rename with `as`. Do not write multi-level paths such as `crate::storage::analytics::page::FileKey` in function bodies. |
 
-KivoDB keeps one crate and the five top-level directories that AGENTS.md
+KivoDB keeps one crate and the five top-level directories that `engineering-contracts.md`
 defines. Google's small-crate and flat-layout rules do not apply (see
 [deviations.md](deviations.md)).
 
@@ -53,7 +55,7 @@ repository pins a nightly toolchain.
 
 | Rule | KivoDB requirement |
 |---|---|
-| Prefer unique ownership and borrowing; avoid `Rc` and `Arc` | Use `Arc` only when borrowing or unique ownership would be unreasonably complex, and say why in review. Typical KivoDB cases: published immutable state that several Tokio tasks read at the same time (ReadView, index roots, `DirectorySnapshot`); resource leases and pins whose lifetime ends with the last user; adapters that composition injects and that stay shared. Do not use `Arc` to get around the borrow checker. `Arc` does not make a multi-field publication atomic (AGENTS.md). |
+| Prefer unique ownership and borrowing; avoid `Rc` and `Arc` | Use `Arc` only when borrowing or unique ownership would be unreasonably complex, and say why in review. Typical KivoDB cases: published immutable state that several Tokio tasks read at the same time (ReadView, index roots, `DirectorySnapshot`); resource leases and pins whose lifetime ends with the last user; adapters that composition injects and that stay shared. Do not use `Arc` to get around the borrow checker. `Arc` does not make a multi-field publication atomic (`engineering-contracts.md`). |
 | Prefer borrows over deep copies | Deep-copy only when you need an independent copy. Cloning an `Arc`, an Arrow array or a `RecordBatch` only increments reference counts. Cloning a `Vec`, a `String` or key bytes copies data; on a hot path, say why. |
 
 ## 4 Function inputs and outputs
@@ -70,7 +72,7 @@ repository pins a nightly toolchain.
 
 Google chooses `Option`, `Result` or `panic!` by failure type. It also allows a
 codebase to avoid panics and to report broken invariants with `Result`. KivoDB
-uses this option. AGENTS.md defines the error categories.
+uses this option. `engineering-contracts.md` defines the error categories.
 
 | Mechanism | Use in KivoDB |
 |---|---|
@@ -80,7 +82,7 @@ uses this option. AGENTS.md defines the error categories.
 
 Exceptions: tests panic for assertions. `#[ignore]` profile and measurement code
 can panic to report an environment error. A panic policy that a dependency keeps
-(for example the raft-engine fsync panic) follows AGENTS.md and the WAL design.
+(for example the raft-engine fsync panic) follows the engineering contracts and the WAL design.
 Kivo code does not catch it and turn it into success or an unknown outcome.
 
 Each outcome of an operation uses exactly one of these mechanisms; see
@@ -90,7 +92,7 @@ Each outcome of an operation uses exactly one of these mechanisms; see
 
 | Rule | KivoDB requirement |
 |---|---|
-| Newtypes instead of type aliases when semantics differ | Integers and strings that are easy to mix up get a newtype: revision, generation, ordinal, file ID, history identity, publication ID. AGENTS.md forbids comparing revision tokens across histories and mixing memory and persisted row identities; newtypes let the compiler check these rules. Use a type alias only to shorten a complex type, for example `type PkResults = Vec<(EncodedKey, Option<BaseLocation>)>`. |
+| Newtypes instead of type aliases when semantics differ | Integers and strings that are easy to mix up get a newtype: revision, generation, ordinal, file ID, history identity, publication ID. `engineering-contracts.md` forbids comparing revision tokens across histories and mixing memory and persisted row identities; newtypes let the compiler check these rules. Use a type alias only to shorten a complex type, for example `type PkResults = Vec<(EncodedKey, Option<BaseLocation>)>`. |
 | Named fields instead of tuples | When a struct, the value in a `Mutex`, or a return value has two or more fields with different meanings, use a struct with named fields. A one-field newtype and a very local temporary value can be tuples. |
 
 ## 7 Traits
@@ -101,7 +103,7 @@ Each outcome of an operation uses exactly one of these mechanisms; see
 | Implement standard traits instead of custom methods | Implement `FromStr`, `Display`, `From`, `TryFrom`, `Default`, `Ord` instead of methods with the same meaning. |
 | Derive when possible | Do not hand-write an impl that `#[derive]` produces. |
 | Generics or `dyn Trait` | Function parameters prefer generics (`T: Trait` or `impl Trait`). Hot-path algorithm components (codecs, trees, merges, comparators) must use generics. One deviation: a dependency that composition injects and that a struct stores uses `Arc<dyn Trait>` ([deviations.md](deviations.md)). |
-| Define a trait for three purposes only | A generic bound; an `impl Trait` or `dyn Trait` input or output; an extension trait. Do not use traits to organize code. This matches the AGENTS.md rule against forwarding traits. |
+| Define a trait for three purposes only | A generic bound; an `impl Trait` or `dyn Trait` input or output; an extension trait. Do not use traits to organize code. This matches the `engineering-contracts.md` rule against forwarding traits. |
 | Extension traits end in `Ext` | For example `RecordBatchExt`. |
 | Pair an important `From` impl with a constructor | Add `new()` or `from_foo()` when `From` is a main way to build the type. |
 | Options structs implement `Default` | Config types and parameter bags implement `Default` so callers can write `..Default::default()`. |
@@ -144,18 +146,18 @@ dialect, and large changes get harder.
 
 | Rule | KivoDB requirement |
 |---|---|
-| Document public APIs | Library `pub` items use `///`. Modules and the crate use `//!` at the top of the file. `pub(crate)` items get documentation when they have non-obvious invariants, ownership or failure semantics (AGENTS.md). |
+| Document public APIs | Library `pub` items use `///`. Modules and the crate use `//!` at the top of the file. `pub(crate)` items get documentation when they have non-obvious invariants, ownership or failure semantics (`engineering-contracts.md`). |
 | Content | Write what the code does not say: invariants, ownership, when a resource lease is released, failure semantics, cancellation semantics. Document the panic conditions of any function that can panic. Do not repeat the function name or explain the language. Self-explanatory enum variants need no docs. |
 | Form | Markdown, full sentences, capitalization and punctuation. |
 | Implementation comments | Use `//`. Combine `///` for callers and `//` for maintainers on the same item when both are useful. |
-| Language and scope | Code comments are in English. They describe component purpose, design intent and lasting contracts. Milestones, progress and temporary notes go in task or progress documents (AGENTS.md). |
+| Language and scope | Code comments are in English. They describe component purpose, design intent and lasting contracts. Milestones, progress and temporary notes go in task or progress documents (`engineering-contracts.md`). |
 | No generated docs | Write documentation in the source, not through macros. |
 
 ## 11 Other language features and implementation details
 
 | Rule | KivoDB requirement |
 |---|---|
-| Unsafe code | Only when no safe equivalent exists. Wrap it in a small safe abstraction, separate from business logic. Put a `// SAFETY:` comment before each `unsafe` block that explains why it is correct. State why safe code cannot do the job; if the reason is performance, attach a benchmark. Verify unsafe code as AGENTS.md requires, with Miri where warranted. |
+| Unsafe code | Only when no safe equivalent exists. Wrap it in a small safe abstraction, separate from business logic. Put a `// SAFETY:` comment before each `unsafe` block that explains why it is correct. State why safe code cannot do the job; if the reason is performance, attach a benchmark. Verify unsafe code as `engineering-contracts.md` requires, with Miri where warranted. |
 | No unstable features | The repository pins nightly, but the source enables no `#![feature(...)]`. Any feature gate needs its own review and a stabilization path. |
 | Implement expected API sets together | `len()` comes with `is_empty()`. |
 | `#[doc(hidden)]` | Do not use `#[doc(hidden)]` items that this repository does not own. |

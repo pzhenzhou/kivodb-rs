@@ -1,5 +1,7 @@
 # Module and interface design
 
+Project rules refer to the [engineering contracts](../../../engineering-contracts.md).
+
 The other reference files set rules for syntax and signatures. This file sets
 rules for the level above them: what a module hides, how wide its interface
 is, where a module boundary goes, and how many entities represent one
@@ -30,11 +32,10 @@ The rules in §1 adapt ideas from John Ousterhout, *A Philosophy of Software Des
 method) are the book's concepts. They are not chapter titles, except
 "General-Purpose Modules are Deeper" (chapter 6).
 
-AGENTS.md takes precedence over the book. Where they conflict, follow the
-AGENTS.md error contracts (matchable errors, unknown outcomes), the owner rules
+`engineering-contracts.md` takes precedence over the book. Where they conflict, follow the
+`engineering-contracts.md` error contracts (matchable errors, unknown outcomes), the owner rules
 (commit, visibility and publication policy stay with their business owner),
-and "use the simplest sufficient solution". Each rule below states its relation
-to AGENTS.md.
+and the simplicity rule in AGENTS.md.
 
 The book's rules are heuristics. A finding under this file names the
 knowledge that leaks or the cost that the caller pays; "the module is shallow"
@@ -76,8 +77,8 @@ checked" inside one type; only the verifying constructor can make it.
 `object_store` holds no publication policy (its module comment says so); the
 Catalog and the checkpoint owner hold it.
 
-Relation to AGENTS.md: AGENTS.md applies this rule to specific decisions:
-configuration lives in `common::config`, Vortex encoding and row-domain logic
+The engineering contracts assign specific decisions.
+Configuration lives in `common::config`, Vortex encoding and row-domain logic
 live under engine storage, and object I/O adapters do not own publication
 protocols. This rule extends it to every design decision.
 
@@ -105,8 +106,7 @@ that exists in the change. Remove an item when its last caller goes. Prefer an
 operation that does the whole job ("apply this batch") over several steps the
 caller must order correctly ("open", "add" for each item, "seal").
 
-Relation to AGENTS.md: "Add abstractions, dependencies, and tests for concrete
-requirements" and "Do not freeze a stable SDK without a concrete need".
+AGENTS.md requires concrete needs. The engineering contracts also restrict premature SDK commitments.
 
 ### 1.4 No pass-through methods or pass-through variables
 
@@ -121,10 +121,9 @@ in the object that the lower layer already owns, or in a context struct that
 the layers already share.
 
 A forwarding method is acceptable when it exists to make a boundary, for
-example a trait that the consumer defines (AGENTS.md "define behavioral traits
-at their consumers"), and an adapter that implements it.
+example a trait that the consumer defines, and an adapter that implements it.
 
-Relation to AGENTS.md: "Do not add forwarding traits".
+The engineering contracts prohibit forwarding traits.
 
 ### 1.5 Adjacent layers have different abstractions
 
@@ -148,7 +147,7 @@ budget), derive it.
 
 Limit: do not pull a decision down past its owner. Commit, visibility,
 publication and retry policy stay with their business owners; a codec or an
-object-store adapter does not decide them (AGENTS.md "Keep commit, visibility,
+object-store adapter does not decide them (`engineering-contracts.md` "Keep commit, visibility,
 operation resolution, and maintenance policies with their business owners").
 
 ### 1.7 Make an interface only as general as its callers need
@@ -190,7 +189,7 @@ This is the only form of the book's "define errors out of existence" that
 KivoDB uses. Never hide a failure to make an interface simpler: an I/O or
 decoding error does not become an empty result, a default value or a
 successful end of stream, and an uncertain outcome does not become success or
-failure (AGENTS.md correctness contracts; style-rules §5).
+failure (`engineering-contracts.md` correctness contracts; style-rules §5).
 
 ## 2 One concept, one entity
 
@@ -201,7 +200,7 @@ some interleaving, retry or failure path that the tests did not cover.
 
 The rule also works in the other direction: two different concepts never share
 one entity. A memory row identity and a persisted row identity are different
-concepts and need different types, even if both are integers (AGENTS.md;
+concepts and need different types, even if both are integers (`engineering-contracts.md`;
 style-rules §6 newtypes).
 
 The problem has several forms. Each form has its own correction.
@@ -218,7 +217,7 @@ hold a reference to the owner, ask it, or receive its changes through a
 update themselves.
 
 Relation to other rules: concurrency P11 (one owner for a complex state
-machine) and AGENTS.md "Give logical retries one owner".
+machine) and `engineering-contracts.md` "Give logical retries one owner".
 
 ### 2.2 Compute derived values; cache them only inside the owner type
 
@@ -314,7 +313,7 @@ values must not mean the same thing.
 | A flag that repeats an enum variant | `state == Closed` and `closed: bool` | Remove the flag and use the enum. |
 | Two variants with one meaning | `Done` and `Completed` | Merge them into one variant. |
 | Two values that mean "nothing" | `None` and `Some(Vec::new())` | Use one of them, or give them different documented meanings. |
-| Two error variants for one cause | `Timeout` and `DeadlineExceeded` for the same deadline | Merge them. Keep separate variants only for causes that AGENTS.md requires callers to distinguish. |
+| Two error variants for one cause | `Timeout` and `DeadlineExceeded` for the same deadline | Merge them. Keep separate variants only for causes that `engineering-contracts.md` requires callers to distinguish. |
 
 Signals in code: a condition written as `a || b` where `a` and `b` mean the
 same, a write such as `a |= b` that keeps two fields in step, or a comment
@@ -340,7 +339,7 @@ fn find(key: &Key) -> Result<Option<Row>, EngineError>; // absence is only Ok(No
 
 Choose the channel by the outcome category: a normal result is in `Ok`,
 including absence that is a normal answer (style-rules §5 `Option`); a failure
-that AGENTS.md defines (invalid input, resource exhaustion, conflict,
+that `engineering-contracts.md` defines (invalid input, resource exhaustion, conflict,
 corruption, unknown outcome and the others) is in `Err`, including absence of
 something that the operation requires. Document the choice on the function
 when a caller could expect the other channel.
@@ -404,7 +403,7 @@ representation is a violation of §2, not one of these cases.
 
 For a change that adds or changes a module boundary:
 
-1. Run `deslop-please --allow .agents/deslop-allow` (see
+1. Run the repository `deslop-please` gate (see
    [tooling.md](tooling.md)) to detect new cycles, tangles, field leaks,
    shallow modules, wide directories, or long files. Evaluate every diagnostic
    against `engineering-contracts.md` and the semantic rules below before

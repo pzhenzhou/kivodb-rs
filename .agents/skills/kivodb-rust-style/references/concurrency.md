@@ -1,5 +1,7 @@
 # Concurrency rules
 
+Project rules refer to the [engineering contracts](../../../engineering-contracts.md).
+
 ## Contents
 
 1. Lock choice and poison handling
@@ -9,13 +11,13 @@
 5. Cancellation safety
 
 Concurrent code in KivoDB has three goals in this order: correct, readable, then
-fast. A faster design that a reader cannot verify is not acceptable. AGENTS.md
+fast. A faster design that a reader cannot verify is not acceptable. `engineering-contracts.md`
 holds the binding resource and ownership contracts; this file adds coding,
 performance and testing rules on top of them.
 
 Google's concurrency section has one general rule (do not read a poisoned
 mutex). Its other rules apply only to Chromium or Fuchsia (see
-[deviations.md](deviations.md)). The rest of this file comes from AGENTS.md,
+[deviations.md](deviations.md)). The rest of this file comes from `engineering-contracts.md`,
 from the [Tokio documentation](https://docs.rs/tokio/latest/tokio/sync/struct.Mutex.html),
 and from the measurement method in the `kivodb-performance-design` skill.
 
@@ -26,13 +28,13 @@ and from the measurement method in the `kivodb-performance-design` skill.
 | Do not read a poisoned mutex | A poisoned `std::sync::Mutex` means a panic interrupted a critical section, so the protected state can break its invariants. Do not continue with `PoisonError::into_inner`. The component enters the failed state, returns an error, and publishes or changes no further state. Use one crate-internal helper that maps poison to the failed error, so each call site stays short. |
 | Default lock: `std::sync::Mutex` | Use it for every critical section that contains no `.await`, also in async code. It is cheaper than the async mutex, and sync code (`Drop`, `spawn_blocking` closures, ordinary functions) can take it. Tokio's documentation gives the same advice. |
 | No non-poisoning lock as a direct dependency | Do not add `parking_lot` or a similar lock to avoid poison handling. A lock that does not poison removes the signal that a critical section panicked; the effect equals reading a poisoned mutex. A non-poisoning lock is safe only when a panic cannot leave broken state, for example with `panic = "abort"`. KivoDB is an embedded library; the final binary chooses the panic strategy, so the library cannot assume abort. |
-| When to use `tokio::sync::Mutex` | One of three stated reasons: the guard must be held across `.await` (never for publication or cache guards, which must not cross I/O or `.await`, see AGENTS.md); the code needs an `OwnedMutexGuard` as a `'static` ownership token that moves into a spawned task; waiters need FIFO fairness. |
+| When to use `tokio::sync::Mutex` | One of three stated reasons: the guard must be held across `.await` (never for publication or cache guards, which must not cross I/O or `.await`, see `engineering-contracts.md`); the code needs an `OwnedMutexGuard` as a `'static` ownership token that moves into a spawned task; waiters need FIFO fairness. |
 | `blocking_lock()` | Do not call it from sync code that can run inside an async execution context. It panics there. |
 | Panic under `tokio::sync::Mutex` | It does not poison. After a holder panics, the next waiter gets the lock. The protected state must therefore be consistent after a panic (for example a `()` token, or a value that is only replaced as a whole), or readers must check the component's failed flag before they use the state. |
 | `RwLock` | Use only after a measurement shows read contention on a critical section long enough to matter. `std::sync::RwLock` fairness depends on the platform, and writers can starve. A `Mutex` that guards an `Arc` snapshot is usually simpler and faster (§3 P1). |
 | Atomics | Use for single-word state that a hot path reads, such as a flag or a gauge published at install. Never build a multi-field invariant from several atomics. |
-| Threads | Do not call `std::thread::spawn` for a thread without an owner. Blocking work goes through `spawn_blocking` under a permit. A loop that blocks for the life of a component gets a dedicated named thread instead; the component owns its `JoinHandle` and joins it at close. Such a loop must not hold a `spawn_blocking` slot, because it reduces the pool for all other blocking work ([Tokio `spawn_blocking`](https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html)). Count dependency-owned thread pools in resource accounting (AGENTS.md). |
-| Async runtime | Tokio. Do not create a runtime per request. Keep fsync and long CPU work off async workers (AGENTS.md). |
+| Threads | Do not call `std::thread::spawn` for a thread without an owner. Blocking work goes through `spawn_blocking` under a permit. A loop that blocks for the life of a component gets a dedicated named thread instead; the component owns its `JoinHandle` and joins it at close. Such a loop must not hold a `spawn_blocking` slot, because it reduces the pool for all other blocking work ([Tokio `spawn_blocking`](https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html)). Count dependency-owned thread pools in resource accounting (`engineering-contracts.md`). |
+| Async runtime | Tokio. Do not create a runtime per request. Keep fsync and long CPU work off async workers (`engineering-contracts.md`). |
 
 ## 2 Readable lock code
 
@@ -61,7 +63,7 @@ read. The lock protects a pointer swap, not the work.
 out of it: I/O, `.await`, encoding, hashing, sorting, compression, allocation
 proportional to data size, formatting of large values for logs, callbacks,
 quota or permit acquisition, channel sends that can wait, and drops of large
-values. AGENTS.md makes the publication and cache cases binding.
+values. `engineering-contracts.md` makes the publication and cache cases binding.
 
 **P3 Drop outside the lock.** Move the old value out with `mem::replace` or
 `mem::take`, release the guard, then drop the value. Dropping a large tree or a
@@ -98,7 +100,7 @@ stop it or release what it holds.
 **P8 Bound all concurrency.** Every fan-out has a limit: a `Semaphore`, a
 `JoinSet` with a cap, or `buffer_unordered(n)`. Never spawn one task per item
 without a bound. Acquire permits and byte budgets before work starts. Hold them
-until the work completes, not until a future is dropped (AGENTS.md).
+until the work completes, not until a future is dropped (`engineering-contracts.md`).
 
 **P9 Overlap independent remote requests.** Independent object reads, uploads
 and deletes run with a bounded number in flight. Keep result order where the
@@ -140,7 +142,7 @@ say why in the test.
 **T4 Assert completion, not only results.** After close, cancel or drop, check
 that the resource ledger returns to zero, owners are joined, permits are
 released and leases follow the last user. Dropping a future is not proof that
-work stopped (AGENTS.md).
+work stopped (`engineering-contracts.md`).
 
 **T5 Test panic paths.** Inject a panic inside a critical section through a
 test hook. Check that the component reports the failed state and publishes
@@ -179,7 +181,7 @@ ends.
 drops its future at the deadline. A caller can drop any future. Tokio defines
 the rule in its [`select!` documentation](https://docs.rs/tokio/latest/tokio/macro.select.html):
 a future is cancellation safe when dropping it and creating it again loses no
-progress. AGENTS.md adds the KivoDB contract: request cancellation does not
+progress. `engineering-contracts.md` adds the KivoDB contract: request cancellation does not
 revoke accepted work, and an uncertain completion stays distinguishable from a
 rejection.
 
@@ -189,5 +191,5 @@ rejection.
 | Waiting in a queue is state | `Mutex::lock`, `RwLock::read` and `write`, `Semaphore::acquire` and `Notify::notified` lose their place in the fair queue when dropped. Do not put them in a `select!` loop that restarts often; acquire once, outside the loop, or pin the future across iterations. |
 | Accepted work has an owner | When an operation must finish after the caller stops waiting (a WAL append, a CAS publication, an upload), hand it to an owner task or `spawn` it with its permits and leases moved in. The caller waits on a `oneshot` or `watch`. Dropping that receiver must not stop the work. |
 | Cancel at a step boundary | Put the cancellation check (`select!` on a shutdown signal) between steps that leave the state consistent, not inside a step that changes durable state. |
-| Report the unknown outcome | If a cancelled or timed-out remote write may have taken effect, the result is "unknown outcome", not "failed". The retry owner resolves it before it retries (AGENTS.md). |
+| Report the unknown outcome | If a cancelled or timed-out remote write may have taken effect, the result is "unknown outcome", not "failed". The retry owner resolves it before it retries (`engineering-contracts.md`). |
 | Shutdown may cancel | Cancelling a future that is not cancellation safe is acceptable during close, after the owner has stopped accepting work and has drained or recorded the accepted work. |

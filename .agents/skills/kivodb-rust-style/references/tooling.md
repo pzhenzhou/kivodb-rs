@@ -7,13 +7,11 @@ check to a written rule wherever one exists.
 
 `rustfmt.toml` enforces import granularity (`Module`), import grouping
 (`StdExternalCrate`), comment normalization, macro formatting, and lowercase hex
-literals (`hex_literal_case = "Lower"`, [style-rules.md](style-rules.md) §2). CI
-runs `cargo fmt --check`.
+literals (`hex_literal_case = "Lower"`, [style-rules.md](style-rules.md) §2). The [repository gates](../../../repository-guide.md#verification-gates) define when to check formatting and lints.
 
 ## Lints already enforced
 
-CI runs `cargo clippy --locked --all-targets -- -D warnings`. These default
-lints therefore already fail the build:
+The Clippy gate treats these diagnostics as errors.
 
 | Lint | Rule |
 |---|---|
@@ -29,7 +27,7 @@ lints therefore already fail the build:
 ## Lints to enable after migration
 
 These lints are not enabled yet. Enabling one before the matching
-migration fails CI on existing code. Enable each in `Cargo.toml` `[lints]`
+migration fails the lint gate on existing code. Enable each in `Cargo.toml` `[lints]`
 after the refactoring procedure in SKILL.md removes the last violation of its
 rule.
 
@@ -58,11 +56,7 @@ No lint checks these rules. Reviews must check them:
 
 `deslop-please` enforces architectural structure rules automatically. Run it
 against the tracked baseline allowlist so ordinary changes introduce zero new
-structural debt:
-
-```sh
-deslop-please --allow .agents/deslop-allow
-```
+structural debt.
 
 | Lint | Matching KivoDB rule |
 |---|---|
@@ -70,7 +64,7 @@ deslop-please --allow .agents/deslop-allow
 | `field-leak` | Private mutable state, narrow interfaces, and one owner per decision (`engineering-contracts.md`, `module-design.md` §1.1, §2.2) |
 | `shallow-module` | Deep modules, no pass-through methods, distinct adjacent layers (`module-design.md` §1.4, §1.5) |
 | `wide-directory` | Split modules by responsibility (`module-design.md` §1.8) |
-| `long-file` | Keep each Rust file within about 1,000 lines (`style-rules.md` §1, `SKILL.md` checklist #16) |
+| `long-file` | Keep each Rust file within about 1,000 lines (`style-rules.md` §1) |
 
 Run it for every code change. Allowlist and remediation rules:
 
@@ -97,14 +91,12 @@ Run it for every code change. Allowlist and remediation rules:
 
 ## `scripts/check-repo-invariants.py`
 
-Run `python3 scripts/check-repo-invariants.py` on every code or documentation
-change. It enforces deterministic repository invariants without requiring prose
-reminders:
+The invariant checker covers these rules.
 
 - No `#![feature(...)]` attributes under `src/` or `test/` (style-rules §11).
 - Exact version alignment across all `arrow-*` and `parquet-variant*` crates in `Cargo.toml`.
 - Declared top-level `src/` layout with no loose `.rs` files and `#[cfg(test)]`-only `src/golden/`.
 - Top-level architectural dependency redlines (`common` isolated from other layers, DataFusion, and S3 clients; `object_store` limited to `common`; `catalog` isolated from engine runtime layers; `storage` isolated from upper execution and directory layers).
-- Parity between `.agents/skills/`, `.claude/skills/` symlinks, and `AGENTS.md`.
+- Shared imports in CLAUDE.md and GEMINI.md, single-line skill names and descriptions, and parity between `.agents/skills/`, `.claude/skills/` symlinks, and `AGENTS.md`.
 - Valid local Markdown links and concrete repo paths in agent and design docs.
 - No production `thread::spawn` and no unreviewed `catch_unwind` under `src/` (concurrency §1, style-rules §11).
