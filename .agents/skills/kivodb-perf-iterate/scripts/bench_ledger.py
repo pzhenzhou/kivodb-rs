@@ -12,7 +12,6 @@ import argparse
 from collections import Counter
 import json
 from pathlib import Path
-import re
 import subprocess
 import sys
 
@@ -376,23 +375,56 @@ def print_unit_work_and_stages(round_obj, summary):
             print(f'  {label} lag/debt: zero backlog (drain_ms={summary["drain_ms"]})')
 
 
-def check_contract_mismatches(baseline, candidate):
-    mismatches = []
+def contract_errors(report):
+    errors = []
     for key in TOP_LOCK_KEYS:
-        if baseline.get(key) != candidate.get(key):
-            mismatches.append(f'{key}: {baseline.get(key)!r} != {candidate.get(key)!r}')
-    b_settings = baseline.get('settings') or {}
-    c_settings = candidate.get('settings') or {}
+        value = report.get(key)
+        if not isinstance(value, str) or not value.strip():
+            errors.append(f'missing {key}')
+    settings = report.get('settings')
+    if not isinstance(settings, dict):
+        return errors + ['missing settings']
     for key in SETTINGS_LOCK_KEYS:
-        if b_settings.get(key) != c_settings.get(key):
-            mismatches.append(f'settings.{key}: {b_settings.get(key)!r} != {c_settings.get(key)!r}')
-    b_rounds = {r.get('round_id'): r for r in baseline.get('rounds') or []}
-    c_rounds = {r.get('round_id'): r for r in candidate.get('rounds') or []}
-    for rid in sorted(set(b_rounds) & set(c_rounds)):
-        bt = b_rounds[rid].get('planned_trace_sha256')
-        ct = c_rounds[rid].get('planned_trace_sha256')
-        if bt != ct:
-            mismatches.append(f'round {rid} planned_trace_sha256: {bt!r} != {ct!r}')
+        if settings.get(key) is None:
+            errors.append(f'missing settings.{key}')
+    rounds = report.get('rounds') or []
+    if not isinstance(rounds, list) or not rounds:
+        return errors + ['no measured rounds']
+    seen = set()
+    for entry in rounds:
+        if not isinstance(entry, dict):
+            return errors + ['invalid round']
+        rid = entry.get('round_id')
+        if type(rid) is not int or rid < 1 or rid in seen:
+            errors.append(f'invalid or duplicate round_id: {rid!r}')
+            continue
+        seen.add(rid)
+        trace = entry.get('planned_trace_sha256')
+        if not isinstance(trace, str) or not trace.strip():
+            errors.append(f'round {rid} missing planned_trace_sha256')
+    return errors
+
+
+def check_contract_mismatches(baseline, candidate):
+    mismatches = [f'{label}: {error}' for label, report in
+                  (('baseline', baseline), ('candidate', candidate))
+                  for error in contract_errors(report)]
+    if mismatches:
+        return mismatches
+    for key in TOP_LOCK_KEYS:
+        if baseline[key] != candidate[key]:
+            mismatches.append(f'{key}: {baseline[key]!r} != {candidate[key]!r}')
+    b_settings, c_settings = baseline['settings'], candidate['settings']
+    for key in SETTINGS_LOCK_KEYS:
+        if b_settings[key] != c_settings[key]:
+            mismatches.append(f'settings.{key}: {b_settings[key]!r} != {c_settings[key]!r}')
+    # A capacity failure can truncate a run. Compare the full common prefix.
+    for before, after in zip(baseline['rounds'], candidate['rounds']):
+        rid = before['round_id']
+        if rid != after['round_id']:
+            mismatches.append(f"round_id: {rid} != {after['round_id']}")
+        elif before['planned_trace_sha256'] != after['planned_trace_sha256']:
+            mismatches.append(f'round {rid} planned_trace_sha256 differs')
     return mismatches
 
 
@@ -552,18 +584,20 @@ def changed_repo_files(repo, base_ref=None):
     return sorted(files)
 
 
-def cargo_default_features_changed(repo, base_ref=None):
-    if base_ref:
-        diff_text = run_git(repo, 'diff', base_ref, '--', 'Cargo.toml')
-    else:
-        diff_text = run_git(repo, 'diff', '--', 'Cargo.toml') + '\n' + run_git(
-            repo, 'diff', '--cached', '--', 'Cargo.toml'
-        )
-    for line in diff_text.splitlines():
-        if line.startswith(('+', '-')) and not line.startswith(('+++', '---')):
-            if re.match(r'^[+-]\s*default\s*=\s*\[', line):
-                return True
-    return False
+def cargo_contract_changed(repo, base_ref):
+    # Parse whole manifests so multiline arrays and inline dependency tables count.
+    import tomllib
+
+    def locked_values(source):
+        manifest = tomllib.loads(source)
+        features = manifest.get('features', {})
+        return (features.get('default'), features.get('mimalloc'),
+                manifest.get('dependencies', {}).get('mimalloc'))
+
+    original = locked_values(run_git(repo, 'show', f'{base_ref or "HEAD"}:Cargo.toml'))
+    if not base_ref and locked_values(run_git(repo, 'show', ':Cargo.toml')) != original:
+        return True
+    return locked_values((repo / 'Cargo.toml').read_text()) != original
 
 
 def find_probe_markers(repo):
@@ -587,8 +621,12 @@ def check_preflight(repo, mode='optimize', base_ref=None):
     for rel in changed:
         if rel in IMMUTABLE_FILES or rel.startswith(IMMUTABLE_PREFIXES):
             failures.append(f'immutable evaluator file modified: {rel}')
-    if 'Cargo.toml' in changed and cargo_default_features_changed(repo, base_ref=base_ref):
-        failures.append('immutable Cargo.toml [features] default modified')
+    if 'Cargo.toml' in changed:
+        try:
+            if cargo_contract_changed(repo, base_ref):
+                failures.append('immutable Cargo.toml default features or allocator modified')
+        except (OSError, ValueError, ImportError) as error:
+            failures.append(f'cannot verify Cargo.toml (requires Python 3.11+): {error}')
     probes = find_probe_markers(repo)
     if mode == 'optimize' and probes:
         for hit in probes:
@@ -609,20 +647,41 @@ def cmd_preflight(args):
         print('PREFLIGHT OK (optimize mode; immutable files intact, 0 leftover probe markers)')
 
 
-def cmd_record(args):
+def report_columns(args):
+    if not args.report:
+        if args.status not in ('discard', 'invalid', 'crash') or args.round is not None:
+            raise SystemExit('a measured report is required for this record')
+        # A preflight failure has no measured values. Zero would imply success.
+        return ['-'] * (LEDGER_COLUMNS.index('layer') - LEDGER_COLUMNS.index('run_id'))
+
     _, candidate = load_report(args.report)
+    if args.status == 'keep':
+        if not args.baseline:
+            raise SystemExit('keep requires --baseline')
+        if (candidate.get('checks') or {}).get('status') != 'pass':
+            raise SystemExit('keep requires passing correctness checks')
     if args.baseline:
         _, baseline = load_report(args.baseline)
-        mismatches = check_contract_mismatches(baseline, candidate)
-        if mismatches:
-            print('CONTRACT MISMATCH (refusing to record as comparable):', file=sys.stderr)
-            for item in mismatches:
-                print(f'  - {item}', file=sys.stderr)
-            raise SystemExit(1)
+        errors = check_contract_mismatches(baseline, candidate)
+    else:
+        errors = contract_errors(candidate)
+    if errors:
+        raise SystemExit('CONTRACT MISMATCH: ' + '; '.join(errors))
 
-    target = select_target_round(candidate, args.round)
-    s = summarize_round(target)
+    s = summarize_round(select_target_round(candidate, args.round))
     pass_round = candidate.get('highest_passing_round')
+    return [
+        candidate.get('run_id', '-'),
+        candidate.get('capacity_verdict') or candidate.get('status') or '-',
+        0 if pass_round is None else pass_round,
+        s['round_id'],
+        f'{s["worst_p99_us"] / 1000.0:.1f}',
+        s['drain_ms'], s['errors'], s['timeouts'], s['unsent'],
+        f'{s["rss_mib"]:.1f}', f'{s["cpu_s"]:.1f}',
+    ]
+
+
+def cmd_record(args):
     layer = resolve_layer(args.layer, args.status)
 
     if args.status == 'keep' and layer in ('-', 'baseline', 'probe'):
@@ -639,23 +698,13 @@ def cmd_record(args):
             raise SystemExit(
                 f'refusing to record status={args.status} without --evidence <measured-artifact-path>'
             )
-        if not Path(evidence).exists():
-            raise SystemExit(f'evidence artifact does not exist: {evidence}')
+        if not Path(evidence).is_file():
+            raise SystemExit(f'expected an evidence file: {evidence}')
 
     row = [
         args.iter,
         args.ref,
-        candidate.get('run_id', '-'),
-        candidate.get('capacity_verdict') or candidate.get('status') or '-',
-        0 if pass_round is None else pass_round,
-        '-' if s['round_id'] is None else s['round_id'],
-        f'{s["worst_p99_us"] / 1000.0:.1f}',
-        s['drain_ms'],
-        s['errors'],
-        s['timeouts'],
-        s['unsent'],
-        f'{s["rss_mib"]:.1f}',
-        f'{s["cpu_s"]:.1f}',
+        *report_columns(args),
         layer,
         args.status,
         evidence,
@@ -715,7 +764,7 @@ def main():
 
     p_rec = sub.add_parser('record', help='append one iteration row to results.tsv')
     p_rec.add_argument('tsv', help='path to tmp/<task-name>/results.tsv')
-    p_rec.add_argument('report', help='report.json file or run output directory')
+    p_rec.add_argument('report', nargs='?', help='report.json or run directory. Omit only for unmeasured discard, invalid or crash.')
     p_rec.add_argument('--baseline', default=None, help='baseline report.json to enforce contract lock')
     p_rec.add_argument('--iter', required=True, help='iteration number (0 for baseline)')
     p_rec.add_argument('--ref', required=True, help='git commit hash, branch, or patch tag')

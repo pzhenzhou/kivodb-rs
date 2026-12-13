@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use super::super::checkpoint_state::CheckpointTicket;
 use super::super::compaction_state::{BeginCheck, Queued};
 use super::super::table_core::{
-    ServiceCore, Table, check_available, check_compaction_enabled, compaction_work, failed,
+    ServiceCore, Table, check_available, check_compaction_enabled, compaction_work,
     mark_service_failed,
 };
 use super::prepare_selection;
@@ -14,6 +14,7 @@ use crate::checkpoint;
 use crate::common::identity::RevisionToken;
 use crate::domain::error::EngineError;
 use crate::index::IndexSnapshot;
+use crate::write::failed;
 
 pub(in crate::write) fn request(table: &Arc<Table>) -> Result<CheckpointTicket, EngineError> {
     if check_compaction_enabled(table).is_err() {
@@ -38,15 +39,15 @@ pub(in crate::write) fn request(table: &Arc<Table>) -> Result<CheckpointTicket, 
             view.checkpoint(),
         )?;
         view.roots = Arc::new(IndexSnapshot::empty(&table.definition));
-        checkpoint::build::Input::new(Arc::new(view))
+        checkpoint::build::Input::IndexedView(Arc::new(view))
     };
     let work = compaction_work(table)?;
     let ticket = match work
         .lock()
         .map_err(|_| failed())?
         .begin_check(RevisionToken {
-            identity: input.view.identity().clone(),
-            revision: input.view.checkpoint(),
+            identity: input.capture().identity().clone(),
+            revision: input.capture().checkpoint(),
         })? {
         BeginCheck::Existing(ticket) => return Ok(ticket),
         BeginCheck::Started(ticket) => ticket,
@@ -82,7 +83,7 @@ async fn check_and_queue(table: Arc<Table>, input: checkpoint::build::Input) {
             return;
         }
     };
-    let selected = match (input.view.directories(), readers) {
+    let selected = match (input.capture().directories(), readers) {
         (Some(snapshot), Some(readers)) => {
             prepare_selection(&table, snapshot.clone(), &readers).await
         }

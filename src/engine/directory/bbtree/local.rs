@@ -81,11 +81,21 @@ impl BbtreeDirectory {
             .map_err(io)?;
         file.write_all(&bytes).map_err(io)?;
         file.sync_all().map_err(io)?;
+        #[cfg(test)]
+        crate::common::test_support::recovery_crashpoint("before_marker");
         fs::rename(&temporary, self.directory.join(INSTALLED)).map_err(io)?;
+        #[cfg(test)]
+        crate::common::test_support::recovery_crashpoint("after_marker");
         File::open(&self.directory)
             .and_then(|file| file.sync_all())
             .map_err(io)?;
-        self.resources.install_shards(&self.directory, &self.shards)
+        #[cfg(test)]
+        crate::common::test_support::recovery_crashpoint("after_directory_sync");
+        self.resources
+            .install_shards(&self.directory, &self.shards)?;
+        #[cfg(test)]
+        crate::common::test_support::recovery_crashpoint("after_shard_registration");
+        Ok(())
     }
 }
 

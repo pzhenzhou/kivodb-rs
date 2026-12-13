@@ -56,6 +56,9 @@ impl PkSnapshot for ExactPkSource {
         Box::pin(async move {
             let mut request = request;
             let deadline = request.deadline;
+            // Keep room for physical keys, merged results and one active page.
+            let checks =
+                (request.output_bytes.saturating_sub(32 << 20) / (80 << 20)).clamp(1, 8) as usize;
             let uncovered = request
                 .snapshot
                 .files
@@ -246,12 +249,11 @@ impl PkSnapshot for ExactPkSource {
                     reason: error.to_string(),
                 })??;
             let partial = partial_locations(&results, remaining)?;
-            const MAX_CONCURRENT_DELETION_CHECKS: usize = 8;
             let groups: Vec<&[&BaseLocation]> = partial
                 .chunk_by(|a, b| page_key(a) == page_key(b))
                 .collect();
             stream::iter(groups.into_iter().map(Ok::<_, EngineError>))
-                .try_for_each_concurrent(MAX_CONCURRENT_DELETION_CHECKS, |group| {
+                .try_for_each_concurrent(checks, |group| {
                     let snapshot = snapshot.clone();
                     let lease = lease.clone();
                     let deletions = self.deletions.clone();

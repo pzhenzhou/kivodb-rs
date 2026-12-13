@@ -185,7 +185,8 @@ fn t7_covered_deletion_and_overlay_union_matches_model() {
                     pages.insert(number, page);
                 }
             }
-            let mut roots = IndexSnapshot::empty(&definition);
+            let prior = IndexSnapshot::empty(&definition);
+            let mut roots = prior.clone();
             for &ordinal in &sets[1] {
                 roots
                     .hide_base(
@@ -199,6 +200,7 @@ fn t7_covered_deletion_and_overlay_union_matches_model() {
                             state: state.clone(),
                             ordinal,
                         },
+                        &prior,
                     )
                     .unwrap();
             }

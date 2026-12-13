@@ -362,6 +362,19 @@ impl Shard {
         Ok(value)
     }
 
+    fn pk_covered(&self, row: usize) -> Result<bool, FormatError> {
+        let flags = self
+            .batch
+            .column(PK_COVERED)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .ok_or_else(bad)?;
+        if flags.is_null(row) {
+            return Err(bad());
+        }
+        Ok(flags.value(row))
+    }
+
     pub fn entry(&self, layout: &Layout, row: usize, key_cap: usize) -> Result<Entry, FormatError> {
         if row >= self.len() || self.batch.schema() != layout.shard {
             return Err(bad());
@@ -389,15 +402,7 @@ impl Shard {
                 blooms.insert(*key, value);
             }
         }
-        let covered = self
-            .batch
-            .column(PK_COVERED)
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .ok_or_else(bad)?;
-        if covered.is_null(row) {
-            return Err(bad());
-        }
+        let covered = self.pk_covered(row)?;
         let statistics = RecordBatch::try_new(
             layout.statistics.clone(),
             self.batch.columns()[BLOOMS + layout.bloom_keys.len()..]
@@ -422,7 +427,7 @@ impl Shard {
             file,
             sparse,
             blooms,
-            pk_covered: covered.value(row),
+            pk_covered: covered,
             statistics,
         })
     }
@@ -432,7 +437,7 @@ pub struct StoredShard {
     pub object: Arc<ObjectRef>,
     pub shard: Arc<Shard>,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct FilePosition {
     pub shard: usize,
     pub row: usize,
@@ -442,10 +447,13 @@ pub struct Directory {
     pub(crate) materialized: std::sync::atomic::AtomicUsize,
     pub shards: Vec<StoredShard>,
     positions: HashMap<String, FilePosition>,
+    // Derived only from immutable uncovered shard rows. Replace with the directory.
+    uncovered: HashMap<String, crate::format::page::FileKey>,
 }
 impl Directory {
     pub fn new(shards: Vec<StoredShard>) -> Result<Self, FormatError> {
         let mut positions = HashMap::new();
+        let mut uncovered = HashMap::new();
         let mut previous: Option<(Vec<u8>, String)> = None;
         for (index, shard) in shards.iter().enumerate() {
             for row in 0..shard.shard.len() {
@@ -458,12 +466,19 @@ impl Directory {
                 {
                     return Err(bad());
                 }
+                if !shard.shard.pk_covered(row)? {
+                    uncovered.insert(
+                        id.to_owned(),
+                        crate::format::page::FileKey::new(key.0.clone(), key.1.clone())?,
+                    );
+                }
                 previous = Some(key);
             }
         }
         Ok(Self {
             shards,
             positions,
+            uncovered,
             #[cfg(test)]
             materialized: Default::default(),
         })
@@ -480,9 +495,19 @@ impl Directory {
     /// Resident array and lookup allocations. Shared shards retain their charge
     /// with the owner; callers must not charge the same Arc twice.
     pub fn lookup_bytes(&self) -> usize {
-        self.positions.capacity()
-            * (std::mem::size_of::<String>() + std::mem::size_of::<FilePosition>() + 1)
+        self.uncovered.capacity() * 40
+            + self
+                .uncovered
+                .values()
+                .map(|key| 64 + key.file_id().len() * 2 + key.cluster_min().len())
+                .sum::<usize>()
+            + self.positions.capacity()
+                * (std::mem::size_of::<String>() + std::mem::size_of::<FilePosition>() + 1)
             + self.positions.keys().map(String::capacity).sum::<usize>()
+    }
+
+    pub(crate) fn uncovered_key(&self, file: &str) -> Option<&crate::format::page::FileKey> {
+        self.uncovered.get(file)
     }
 
     pub fn position(&self, file: &str) -> Option<&FilePosition> {

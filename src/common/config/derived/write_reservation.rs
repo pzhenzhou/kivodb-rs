@@ -1,5 +1,13 @@
 //! Input-dependent memory bounds for the Arrow/IPC write and indexing pipeline.
 
+impl crate::common::config::WriteConfig {
+    /// ExactPkSource splits the output loan between covered and fallback
+    /// results when the directory covers only part of the snapshot.
+    pub(in crate::common::config) fn lookup_result_capacity(&self, result_bytes: u64) -> usize {
+        (self.index_workspace_bytes / 2 / result_bytes) as usize
+    }
+}
+
 // A full live page has 65,536 bits (8,192 B) plus 256 B of dirty-page metadata.
 const LIVE_PAGE_WORK_BYTES: u64 = 8192 + 256;
 // Fixed per-page metadata plus minimum 8-byte bitmap word for any touched LivePage.

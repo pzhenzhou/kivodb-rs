@@ -34,15 +34,8 @@
 
 <!-- Report only checks actually run; include before/after metrics for performance or stability changes. -->
 
-- **Automated gates:**
-  - [ ] `cargo fmt --check`
-  - [ ] `cargo build --locked`
-  - [ ] `cargo clippy --locked --all-targets -- -D warnings`
-  - [ ] `cargo test --locked`
-  - [ ] Golden workload tests (`cargo test --locked --lib golden:: -- --test-threads=4`)
-  - [ ] S3 E2E tests (`make e2e`)
-  - [ ] `deslop-please --allow .agents/deslop-allow` (zero new findings)
-  - [ ] `python3 scripts/check-repo-invariants.py`
+- **[Applicable verification gates](../.agents/repository-guide.md#verification-gates):** <!-- Record each command, result and evidence. Identify blocked checks. -->
+- **Golden workloads:** <!-- If applicable, report cargo test --locked --lib golden:: -- --test-threads=4. -->
 - **New / updated tests:** <!-- Unit, integration, failure-path, and structural guard tests added. -->
 - **Benchmark / measurement evidence (if applicable):** <!-- Environment, workload contract, baseline vs candidate deltas, and any regressions. -->
 

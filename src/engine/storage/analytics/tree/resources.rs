@@ -98,7 +98,7 @@ impl NodeReservation {
             }
             Capacity::Retained(lease) => lease,
         };
-        let mut lease = retained.lock().map_err(|_| poisoned())?;
+        let lease = retained.lock().map_err(|_| poisoned())?;
         let available = lease.amount("Q retained");
         if required > available {
             return Err(EngineError::ReservationRejected(Arc::new(

@@ -7,13 +7,13 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 use super::table::WriteTable;
-use super::table_core::{Accepted, check_available, failed};
+use super::table_core::{Accepted, check_available};
 use crate::api::{CommitResult, Put, PutTicket, Writer};
 use crate::common::config;
 use crate::common::schema::ValueMode;
 use crate::domain::error::{EngineError, ResourceRejection};
 use crate::resources::{Claim, Lease, write_credit};
-use crate::write::{input, worker};
+use crate::write::{failed, input, worker};
 
 impl Writer for WriteTable {
     fn try_submit_put(&self, input: Put) -> Result<PutTicket, EngineError> {
@@ -156,6 +156,8 @@ impl WriteTable {
             self.inner.service.config.write.index_retained_bytes,
             self.inner.service.config.write.retained_bytes,
         );
+        let masks = crate::index::snapshot::FileOverlay::reservation(records.num_rows() as u64);
+        let q_state = q_state.saturating_add(masks);
         let q_work = q_work.saturating_add((records.num_rows() as u64).saturating_mul(64));
         let mut global = Claim::global(
             "Q retained",
@@ -189,6 +191,7 @@ impl WriteTable {
                 config.write.index_retained_bytes,
                 config.write.retained_bytes,
             )
+            .map(|(state, work)| (state.saturating_add(masks), work))
             .unwrap_or((q_state, q_work));
             global.amount = state;
             history.amount = state;

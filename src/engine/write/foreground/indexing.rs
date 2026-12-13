@@ -4,12 +4,20 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::table_core::Table;
+use crate::common::config::KivoConfig;
 use crate::common::metrics::ElapsedMicros;
 use crate::domain::error::EngineError;
+use crate::index::IndexSnapshot;
+use crate::index::snapshot::BaseInput;
 use crate::resources::Retained;
 pub use crate::visibility::ReadView;
 
-pub(super) async fn turn(table: &Arc<Table>) {
+pub(super) enum Mode {
+    Foreground,
+    Recovery,
+}
+
+pub(super) async fn turn(table: &Arc<Table>, mode: Mode) {
     if table.index_stopped.load(Ordering::Acquire) {
         return;
     }
@@ -34,7 +42,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
     let pin = match pin {
         Ok(p) => p,
         Err(e) => {
-            fail(table, e);
+            fail_at(table, e, Some(&previous), "Q build");
             return;
         }
     };
@@ -54,7 +62,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
     {
         Ok(lease) => Arc::new(lease),
         Err(error) => {
-            fail(table, error);
+            fail_at(table, error, Some(&previous), "Q workspace");
             return;
         }
     };
@@ -106,7 +114,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
         Ok(Ok(b)) => b,
         Ok(Err(EngineError::Closed)) if table.index_stopped.load(Ordering::Acquire) => return,
         Ok(Err(e)) => {
-            fail(table, e);
+            fail_at(table, e, Some(&previous), "Q build");
             return;
         }
         Err(e) => {
@@ -125,16 +133,19 @@ pub(super) async fn turn(table: &Arc<Table>) {
             let _timer = ElapsedMicros::start(&table.index_base_lookup_us);
             resolve_base(
                 table,
-                &previous,
+                BaseInput::Foreground {
+                    previous: &previous.roots,
+                    new_keys: &built.new_keys,
+                },
                 directories.clone(),
-                built,
+                &mut built.roots,
                 workspace,
                 deadline,
             )
             .await
         };
         match resolved {
-            Ok(resolved) => built = resolved,
+            Ok(bytes) => built.overlay_bytes = bytes,
             Err(EngineError::Closed) if table.index_stopped.load(Ordering::Acquire) => return,
             Err(error) => {
                 fail_at(table, error, Some(&previous), "Q lookup");
@@ -154,18 +165,54 @@ pub(super) async fn turn(table: &Arc<Table>) {
         return;
     }
     let shrinks = std::mem::take(&mut built.shrinks);
-    let overlay_bytes = built.overlay_bytes;
+    let mut needed = built.overlay_bytes;
+    let generation = Arc::new(std::sync::OnceLock::new());
+    if needed > 0 && !shrinks.is_empty() {
+        needed += 16384;
+        let spare = shrinks
+            .iter()
+            .map(|(claim, cost)| claim.amount("Q retained").saturating_sub(*cost))
+            .sum::<u64>();
+        if spare < needed {
+            fail_at(
+                table,
+                EngineError::ResourceExhausted {
+                    resource: "Q mask generation",
+                },
+                Some(&previous),
+                "Q build",
+            );
+            return;
+        }
+        built.roots.retain_generation(generation.clone());
+    }
     match publish(table, &previous, captured_i, built, dispatch) {
         Ok(replaced) => {
-            if let Some((last, others)) = shrinks.split_last() {
-                for (lease, actual) in others {
-                    lease.shrink("Q retained", *actual);
+            // Publication accepted this input. Until now a stale build could
+            // still need every byte for a retry against a different base.
+            let mut masks: Option<crate::resources::Lease> = None;
+            for (lease, actual) in shrinks {
+                if needed > 0 {
+                    let bytes = needed.min(lease.amount("Q retained").saturating_sub(actual));
+                    if bytes > 0 {
+                        let part = lease.split_amount("Q retained", bytes);
+                        if let Some(owner) = &mut masks {
+                            owner.merge(part)
+                        } else {
+                            masks = Some(part);
+                        }
+                        needed -= bytes;
+                    }
                 }
-                last.0
-                    .shrink("Q retained", last.1.saturating_add(overlay_bytes));
+                lease.shrink("Q retained", actual);
             }
-            table.index_changed.send_modify(|n| *n = n.wrapping_add(1));
-            table.service.maintenance_lane.request(table);
+            if let Some(owner) = masks {
+                assert!(generation.set(owner).is_ok());
+            }
+            if matches!(mode, Mode::Foreground) {
+                table.index_changed.send_modify(|n| *n = n.wrapping_add(1));
+                table.service.maintenance_lane.request(table);
+            }
             let _ = tokio::task::spawn_blocking(move || drop((replaced, previous))).await;
         }
         Err(rejected) => {
@@ -177,127 +224,212 @@ pub(super) async fn turn(table: &Arc<Table>) {
         }
     }
 }
+
+/// One exact lookup slice. The output buffers can coexist even when the
+/// primary is short and its predecessor has maximum-length cluster bounds.
+#[derive(Clone, Copy)]
+pub(super) struct LookupBudget {
+    keys_left: usize,
+    bytes_left: u64,
+}
+
+impl LookupBudget {
+    const COVERED: u64 = 17_488;
+    const UNCOVERED: u64 = 1_280;
+
+    fn cost(len: usize) -> u64 {
+        (len as u64)
+            .saturating_mul(7)
+            .saturating_add(Self::COVERED + Self::UNCOVERED)
+    }
+
+    pub(super) fn new(config: &KivoConfig, max_key_bytes: usize) -> Option<Self> {
+        let workspace = config.write.index_workspace_bytes;
+        let bytes_left = (workspace / 8).min(8 << 20);
+        if Self::cost(max_key_bytes) > bytes_left {
+            return None;
+        }
+        // The covered result (4K + fixed) dominates the fallback (3K + fixed).
+        let max_result = 4 * max_key_bytes as u64 + Self::COVERED;
+        let keys_left = config.lookup_key_limit(max_result);
+        (keys_left > 0).then_some(Self {
+            keys_left,
+            bytes_left,
+        })
+    }
+
+    pub(super) fn keys_left(&self) -> usize {
+        self.keys_left
+    }
+
+    pub(super) fn try_add(&mut self, encoded_len: usize) -> bool {
+        let bytes = Self::cost(encoded_len);
+        if self.keys_left == 0 || self.bytes_left < bytes {
+            return false;
+        }
+        self.keys_left -= 1;
+        self.bytes_left -= bytes;
+        true
+    }
+}
+
+pub(super) fn lookup_budget(table: &Table) -> Result<LookupBudget, EngineError> {
+    LookupBudget::new(
+        &table.service.config,
+        table.definition.limits().max_key_bytes,
+    )
+    .ok_or(EngineError::ResourceExhausted {
+        resource: "Q lookup slice",
+    })
+}
+
 pub(super) async fn resolve_base(
     table: &Arc<Table>,
-    previous: &ReadView,
+    input: BaseInput<'_>,
     snapshot: Arc<crate::directory::DirectorySnapshot>,
-    mut built: crate::index::snapshot::Built,
+    roots: &mut IndexSnapshot,
     workspace: Arc<crate::resources::Loan>,
     deadline: Instant,
-) -> Result<crate::index::snapshot::Built, EngineError> {
-    use crate::index::base::PkRequest;
-    snapshot.validate(&previous.schema)?;
+) -> Result<u64, EngineError> {
+    snapshot.validate(&table.definition)?;
     let source = table
         .pk_source
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     if snapshot.checkpoint == 0 && !source.available() {
-        return Ok(built);
+        return Ok(0);
     }
-    let limit = table.service.config.write.index_workspace_bytes;
-    let schema = previous.schema.clone();
-    let prior = previous.roots.clone();
-    let layout = snapshot.format.layout().clone();
-    let lease = workspace.clone();
-    let new_keys = built.new_keys.take();
-    let roots_for_rebase = new_keys.is_none().then(|| built.roots.clone());
-    let requests = tokio::task::spawn_blocking(move || {
-        let _lease = lease;
-        let codec = crate::index::KeyCodec::new(schema.limits());
-        let mut requests = Vec::with_capacity(new_keys.as_ref().map_or(0, Vec::len));
-        let mut bytes = 0u64;
-        let mut push_key = |key: &crate::index::EncodedKey| -> Result<(), EngineError> {
-            bytes = bytes
-                .checked_add(key.as_bytes().len() as u64 + 64)
-                .filter(|n| *n <= limit)
-                .ok_or(EngineError::ResourceExhausted {
-                    resource: "Q lookup requests",
-                })?;
-            let physical = codec.physical_primary(&schema, &layout, key).map_err(|e| {
+    let schema = &table.definition;
+    let layout = snapshot.format.layout();
+    let mut bytes = 0_u64;
+    let empty = IndexSnapshot::default();
+    let (prior, keys, rebased) = match input {
+        BaseInput::Foreground { previous, new_keys } => (previous, new_keys, None),
+        BaseInput::Rebased => (&empty, &[][..], Some(roots.primary().clone())),
+    };
+    roots.begin_coverage(&snapshot, prior.primary().is_empty());
+    let mut keys_left = keys
+        .iter()
+        .chain(rebased.as_ref().unwrap_or(empty.primary()).keys());
+    let mut next = keys_left.next();
+    let budget = lookup_budget(table)?;
+    let codec = crate::index::KeyCodec::new(schema.limits());
+    while next.is_some() {
+        let mut slice = budget;
+        let mut keys = Vec::new();
+        // The physical permutation preserves the encoded length.
+        while let Some(key) = next
+            && slice.try_add(key.as_bytes().len())
+        {
+            keys.push(codec.physical_primary(schema, layout, key).map_err(|e| {
                 EngineError::Corruption {
                     reason: e.to_string(),
                 }
-            })?;
-            requests.push(physical);
-            Ok(())
-        };
-        if let Some(keys) = &new_keys {
-            for key in keys {
-                push_key(key)?;
-            }
-        } else if let Some(roots) = &roots_for_rebase {
-            for (key, _) in roots.primary().iter() {
-                if !prior.primary().contains_key(key) {
-                    push_key(key)?;
-                }
-            }
+            })?);
+            next = keys_left.next();
         }
-        requests.sort();
-        Ok::<_, EngineError>(requests)
-    })
-    .await
-    .map_err(|e| EngineError::ComponentFailed {
-        component: "Q lookup requests",
-        reason: e.to_string(),
-    })??;
-    if requests.is_empty() {
-        return Ok(built);
-    }
-    for keys in requests.chunks(table.service.config.analytics_tree.keys_per_chunk) {
-        if table.index_stopped.load(Ordering::Acquire) {
+        if keys.is_empty() {
+            return Err(crate::checkpoint::corrupt("oversized indexed key"));
+        }
+        keys.sort_unstable();
+        if rebased.is_none() && table.index_stopped.load(Ordering::Acquire) {
             return Err(EngineError::Closed);
         }
         if Instant::now() >= deadline {
             return Err(EngineError::MaintenanceDeadline { phase: "Q lookup" });
         }
-        let results = source
-            .lookup_batch(PkRequest {
-                snapshot: snapshot.clone(),
-                keys: keys.to_vec(),
-                output_bytes: limit,
-                deadline: tokio::time::Instant::from_std(deadline),
-                lease: Retained::from_arc(workspace.clone()),
-            })
-            .await?;
-        if results.len() != keys.len()
-            || results
-                .iter()
-                .zip(keys)
-                .any(|((key, _), wanted)| key != wanted)
-        {
-            return Err(EngineError::Corruption {
-                reason: "PK lookup result association".into(),
-            });
+        let results = lookup(
+            table,
+            &source,
+            snapshot.clone(),
+            &keys,
+            workspace.clone(),
+            deadline,
+        )
+        .await?;
+        let mut masks = 0;
+        for location in results.iter().filter_map(|(_, hit)| hit.as_ref()) {
+            masks += if rebased.is_some() {
+                roots.hide_survivor(schema, location)?
+            } else {
+                roots.hide_base(schema, location, prior)?
+            };
         }
-        if Instant::now() >= deadline {
-            return Err(EngineError::MaintenanceDeadline { phase: "Q lookup" });
-        }
-        let schema = previous.schema.clone();
-        let checkpoint = snapshot.checkpoint;
-        let lease = workspace.clone();
-        {
-            let _lease = lease;
-            for (_, value) in results {
-                if let Some(location) = value {
-                    if location.stamp.revision > checkpoint
-                        || location.state.data().schema() != schema.fingerprint()
-                        || matches!(
-                            location.state.deleted().mode(),
-                            crate::storage::analytics::SelectionMode::All
-                        )
-                    {
-                        return Err(EngineError::Corruption {
-                            reason: "PK lookup stamp/schema/deletion".into(),
-                        });
-                    }
-                    built.roots.hide_base(&schema, &location)?;
-                    built.overlay_bytes = built.overlay_bytes.saturating_add(8192 + 256 + 2048);
-                }
-            }
+        let evidence = roots.remember_batch(&snapshot, results, masks);
+        bytes += masks;
+        if rebased.is_some() {
+            roots.bound_coverage(bytes);
+        } else {
+            bytes += evidence;
         }
     }
-    Ok(built)
+    Ok(bytes)
+}
+
+/// A confirmed owner drains even when foreground indexing has stopped.
+pub(super) async fn resolve_base_for_handoff(
+    table: &Table,
+    snapshot: Arc<crate::directory::DirectorySnapshot>,
+    keys: &[crate::index::EncodedKey],
+    workspace: Arc<crate::resources::Loan>,
+    deadline: Instant,
+) -> Result<crate::index::base::PkResults, EngineError> {
+    let source = table
+        .pk_source
+        .lock()
+        .map_err(|_| crate::write::failed())?
+        .clone();
+    lookup(table, &source, snapshot, keys, workspace, deadline).await
+}
+
+async fn lookup(
+    table: &Table,
+    source: &Arc<dyn crate::index::base::PkSnapshot>,
+    snapshot: Arc<crate::directory::DirectorySnapshot>,
+    keys: &[crate::index::EncodedKey],
+    workspace: Arc<crate::resources::Loan>,
+    deadline: Instant,
+) -> Result<crate::index::base::PkResults, EngineError> {
+    let checkpoint = snapshot.checkpoint;
+    let deadline = tokio::time::Instant::from_std(deadline);
+    let results = tokio::time::timeout_at(
+        deadline,
+        source.lookup_batch(crate::index::base::PkRequest {
+            snapshot,
+            keys: keys.to_vec(),
+            output_bytes: table.service.config.write.index_workspace_bytes,
+            deadline,
+            lease: Retained::from_arc(workspace),
+        }),
+    )
+    .await
+    .map_err(|_| EngineError::MaintenanceDeadline { phase: "Q lookup" })??;
+    if results.len() != keys.len() || results.iter().zip(keys).any(|((key, _), want)| key != want) {
+        return Err(crate::checkpoint::corrupt("PK lookup result association"));
+    }
+    for (_, value) in &results {
+        if let Some(location) = value
+            && (location.stamp.revision == 0
+                || location.stamp.revision > checkpoint
+                || location.ordinal >= location.state.data().row_count()
+                || location.file_key.file_id() != location.state.data().file_id()
+                || location.file_key.cluster_min() != location.state.data().cluster_bounds().0
+                || location.state.data().schema() != table.definition.fingerprint()
+                || matches!(
+                    location.state.deleted().mode(),
+                    crate::storage::analytics::SelectionMode::All
+                ))
+        {
+            return Err(crate::checkpoint::corrupt(
+                "PK lookup stamp/schema/deletion",
+            ));
+        }
+    }
+    if tokio::time::Instant::now() >= deadline {
+        return Err(EngineError::MaintenanceDeadline { phase: "Q lookup" });
+    }
+    Ok(results)
 }
 
 // Return all rejected owners to the caller for release outside the publication
@@ -374,10 +506,9 @@ fn publish(
                 .back()
                 .is_none_or(|last| last.queryable < view.queryable())
         {
+            p.index.anchor_epoch += 1;
             p.index.anchors.push_back(super::lanes::CheckpointAnchor {
                 queryable: view.queryable(),
-                overlay_checkpoint: view.checkpoint(),
-                roots: view.roots.clone(),
             });
             p.index.anchor_raw_bytes = 0;
             p.index.anchor_rows = 0;
@@ -409,7 +540,12 @@ fn fail(table: &Table, error: EngineError) {
 #[track_caller]
 fn fail_at(table: &Table, error: EngineError, expected: Option<&ReadView>, phase: &'static str) {
     let mut p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-    if expected.is_some_and(|view| !same_input(&p.index.view, view)) {
+    if !matches!(
+        error,
+        EngineError::Corruption { .. } | EngineError::ComponentFailed { .. }
+    ) && error.retry_class() != crate::api::RetryClass::Lifecycle
+        && expected.is_some_and(|view| !same_input(&p.index.view, view))
+    {
         p.index.sample.stale_builds += 1;
         return;
     }

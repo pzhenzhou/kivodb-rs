@@ -62,8 +62,12 @@ impl Default for KivoConfig {
 }
 
 impl KivoConfig {
-    /// Load defaults, an optional explicit TOML file, then environment overrides.
-    /// An explicitly supplied missing file is an error; `None` loads without a file.
+    pub(crate) fn lookup_key_limit(&self, result_bytes: u64) -> usize {
+        let capacity = self.write.lookup_result_capacity(result_bytes);
+        self.analytics_tree.keys_per_chunk.min(capacity)
+    }
+
+    /// Load defaults, a required file if specified, then environment overrides.
     pub fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
         Self::load_with_environment(path, environment())
     }

@@ -214,6 +214,10 @@ impl MaintenanceState {
         self.consumers.is_empty()
     }
 
+    pub(in crate::write) fn resume_interrupted(&mut self) {
+        self.checkpoint_retry.resume_interrupted();
+    }
+
     pub(in crate::write) fn request_drive(&mut self, ingested: u64, now: Instant) {
         self.requested = self.requested.max(ingested);
         self.driving = true;

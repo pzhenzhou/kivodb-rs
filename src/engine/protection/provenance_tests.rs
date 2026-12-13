@@ -83,3 +83,67 @@ fn all_output_edges_are_checked_even_when_manifest_does_not_use_output() {
         .unwrap();
     assert!(output.seal(manifest(&schema), vec![]).is_err());
 }
+
+#[test]
+fn prepared_authority_rechecks_slot_and_releases_the_last_pin_after_commit() {
+    let r = Arc::new(Registry::default());
+    let output = Output::open(&r).unwrap();
+    let current = crate::authority::Current {
+        format: 1,
+        index_format: Some("analytics-1".into()),
+        history: crate::common::identity::LogIdentity {
+            table_id: "table".into(),
+            history_epoch: "epoch".into(),
+        },
+        generation: 2,
+        checkpoint: 8,
+        publication: output.publication().into(),
+        fence: "confirmed".into(),
+        manifest: object(&output, "new"),
+    };
+    let parent = r
+        .constructed_for_test(object(&output, "parent"), vec![])
+        .unwrap();
+    let next = r
+        .constructed_for_test(current.manifest.clone(), vec![])
+        .unwrap();
+    assert!(r.prepare_authority(&current, Some(&next)).is_err());
+    r.authority(&current.history, &parent).unwrap();
+    assert!(r.prepare_authority(&current, Some(&parent)).is_err());
+    let foreign = Arc::new(Registry::default());
+    let forged = foreign
+        .constructed_for_test(current.manifest.clone(), vec![])
+        .unwrap();
+    assert!(r.prepare_authority(&current, Some(&forged)).is_err());
+    let prepared = r.prepare_authority(&current, Some(&next)).unwrap();
+    let old = parent.object.clone();
+    assert!(
+        r.transfer(&prepared, &current.manifest, || panic!("parent mismatch"))
+            .is_err()
+    );
+    r.retired(&current.history);
+    assert!(
+        r.transfer(&prepared, &old, || panic!("missing slot"))
+            .is_err()
+    );
+    r.authority(&current.history, &parent).unwrap();
+    let before = r.state.lock().unwrap().pins.len();
+    let retired = r.transfer(&prepared, &old, || parent).unwrap();
+    assert_eq!(retired.0.as_ref(), &old);
+    assert_eq!(r.state.try_lock().unwrap().pins.len(), before);
+    drop(retired);
+    assert_eq!(r.state.lock().unwrap().pins.len() + 1, before);
+    let poisoned = r.clone();
+    assert!(
+        std::thread::spawn(move || {
+            let _guard = poisoned.state.lock().unwrap();
+            panic!("injected protection poison");
+        })
+        .join()
+        .is_err()
+    );
+    assert!(matches!(
+        r.transfer(&prepared, &current.manifest, || panic!("poisoned slot")),
+        Err(crate::domain::error::EngineError::ComponentFailed { .. })
+    ));
+}

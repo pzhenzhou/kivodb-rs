@@ -159,11 +159,48 @@ async fn recovery_crash_child() {
     tokio::time::sleep(Duration::from_secs(20)).await;
     panic!("crash hook not reached");
 }
+pub(in crate::write) async fn crash_on_open(
+    dir: &tempfile::TempDir,
+    c: &KivoConfig,
+    id: &LogIdentity,
+    point: &'static str,
+) {
+    std::fs::write(
+        dir.path().join("config.json"),
+        serde_json::to_vec(c).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("identity.json"),
+        serde_json::to_vec(id).unwrap(),
+    )
+    .unwrap();
+    let root = dir.path().to_owned();
+    let status = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "write::recovery_tests::recovery_crash_child",
+                "--nocapture",
+            ])
+            .env("KIVO_RECOVERY_CHILD", root)
+            .env("KIVO_RECOVERY_CRASH", point)
+            .status()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(status.code(), Some(86), "{point}");
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn process_restart_windows_preserve_remote_baseline_full_results_and_tail() {
     for point in [
         "before_cas",
         "after_cas",
+        "before_marker",
+        "after_marker",
+        "after_directory_sync",
+        "after_shard_registration",
         "after_install",
         "before_reclaim",
         "after_reclaim",
@@ -191,32 +228,7 @@ async fn process_restart_windows_preserve_remote_baseline_full_results_and_tail(
         }
         let id = t.identity().clone();
         db.close().await.unwrap();
-        std::fs::write(
-            dir.path().join("config.json"),
-            serde_json::to_vec(&c).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("identity.json"),
-            serde_json::to_vec(&id).unwrap(),
-        )
-        .unwrap();
-        let root = dir.path().to_owned();
-        let status = tokio::task::spawn_blocking(move || {
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "write::recovery_tests::recovery_crash_child",
-                    "--nocapture",
-                ])
-                .env("KIVO_RECOVERY_CHILD", root)
-                .env("KIVO_RECOVERY_CRASH", point)
-                .status()
-                .unwrap()
-        })
-        .await
-        .unwrap();
-        assert_eq!(status.code(), Some(86), "{point}");
+        crash_on_open(&dir, &c, &id, point).await;
         let reopened = Database::open(objects, c, "db".into()).await.unwrap();
         let t = reopened.writer(&id).unwrap();
         let p = t.progress().unwrap();

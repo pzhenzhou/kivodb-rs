@@ -1,5 +1,8 @@
 use std::sync::Mutex;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+#[path = "publication_tests/nonblocking.rs"]
+mod nonblocking;
 
 use bytes::Bytes;
 
@@ -16,14 +19,30 @@ use crate::domain::error::EngineError;
 use crate::lifecycle;
 use crate::object_store::{MetadataObjects, *};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::write) enum Hold {
+    Phase(CheckpointPhase),
+    Switch,
+}
+impl From<CheckpointPhase> for Hold {
+    fn from(phase: CheckpointPhase) -> Self {
+        Self::Phase(phase)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Hooks {
-    phase: Mutex<Option<CheckpointPhase>>,
+    phase: Mutex<Option<Hold>>,
+    pub(super) busy: AtomicUsize,
+    pub(super) advisory: AtomicBool,
+    pub(super) expire: AtomicBool,
+    pub(super) interrupts: AtomicUsize,
     pub(super) entered: AtomicBool,
     pub(super) release: Notify,
 }
 impl Hooks {
-    pub async fn at(&self, phase: CheckpointPhase) {
+    pub async fn at(&self, phase: impl Into<Hold>) {
+        let phase = phase.into();
         let held = {
             let mut target = self.phase.lock().unwrap();
             if *target == Some(phase) {
@@ -39,13 +58,15 @@ impl Hooks {
         }
     }
 
-    pub(super) fn arm(&self, phase: CheckpointPhase) {
+    pub(super) fn arm(&self, phase: impl Into<Hold>) {
+        let phase = phase.into();
         *self.phase.lock().unwrap() = Some(phase);
         self.entered.store(false, Ordering::Release);
     }
 }
 #[derive(Default)]
 pub(crate) struct Memory {
+    response: Hooks,
     pub(super) upload_hold: Mutex<Option<Arc<UploadHold>>>,
     pub(super) delay_ms: std::sync::atomic::AtomicU64,
     pub(crate) objects: Mutex<HashMap<ObjectKey, Object>>,
@@ -242,6 +263,9 @@ impl MetadataObjects for Memory {
                 }
                 _ => {}
             }
+            let response = self.write(key, bytes, condition);
+            self.response.at(CheckpointPhase::Publish).await;
+            return response;
         }
         self.write(key, bytes, condition)
     }
@@ -353,6 +377,7 @@ async fn unknown_keeps_original_and_accepted_results_then_installs_survivors() {
         t.discard_local_checkpoint().await,
         Err(EngineError::PublicationUnknown { .. })
     ));
+    t.hold_index_builds();
     t.inner.hooks.release();
     let accepted = accepted.wait().await.unwrap();
     assert_eq!(t.progress().unwrap().ingested().revision, 3);
@@ -373,6 +398,14 @@ async fn unknown_keeps_original_and_accepted_results_then_installs_survivors() {
         Err(EngineError::PublicationUnknown { .. })
     ));
     t.await_queryable(second.revision()).await.unwrap();
+    t.release_index_builds();
+    until(|| t.progress().unwrap().queryable().revision == 3).await;
+    t.await_queryable(accepted.revision()).await.unwrap();
+    assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
+    assert!(matches!(
+        t.try_submit_put(batch(vec![13])),
+        Err(EngineError::PublicationUnknown { .. })
+    ));
     assert!(t.resume_publication("wrong-id").is_err());
     let id = ready.publication.unwrap();
     memory.mode.store(3, Ordering::Release);
@@ -466,7 +499,8 @@ async fn old_current_and_retry_precondition_are_unknown_until_confirmed_fence() 
             .await,
         Err(EngineError::PublicationUnknown { .. })
     ));
-    assert!(t.inner.publication.lock().unwrap().index.pause.is_some());
+    assert!(t.inner.publication.lock().unwrap().index.pause.is_none());
+    assert!(t.inner.checkpoint.lock().unwrap().test_has_pending());
     memory.mode.store(0, Ordering::Release);
     assert!(matches!(
         t.recover_publication(local.publication.as_ref().unwrap())
@@ -491,10 +525,11 @@ async fn old_current_and_retry_precondition_are_unknown_until_confirmed_fence() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn publication_phases_are_service_owned_through_observer_cancellation_and_close() {
     for phase in [
-        CheckpointPhase::Upload,
-        CheckpointPhase::PrepareInstall,
-        CheckpointPhase::Publish,
-        CheckpointPhase::Install,
+        Hold::Phase(CheckpointPhase::Upload),
+        Hold::Phase(CheckpointPhase::PrepareInstall),
+        Hold::Phase(CheckpointPhase::Publish),
+        Hold::Phase(CheckpointPhase::Install),
+        Hold::Switch,
     ] {
         let dir = tempfile::tempdir().unwrap();
         let c = configured(&dir);
@@ -552,7 +587,7 @@ async fn close_retains_unknown_sources_and_reports_original_identity() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pre_cas_handoff_failure_never_publishes_and_stale_install_blocks() {
+async fn pre_cas_handoff_failure_never_publishes_and_epoch_advance_retries() {
     let dir = tempfile::tempdir().unwrap();
     let c = configured(&dir);
     let (_, service, tables) = fixture(&c, &["handoff"]).await;
@@ -606,17 +641,15 @@ async fn pre_cas_handoff_failure_never_publishes_and_stale_install_blocks() {
         p.index.view = Arc::new(view);
     }
     t.inner.publication_hooks.release.notify_one();
-    assert!(matches!(
-        ticket.wait().await,
-        Err(EngineError::ComponentFailed { .. })
-    ));
-    assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
-    assert!(t.try_submit_put(batch(vec![2])).is_err());
+    assert_eq!(ticket.wait().await.unwrap(), put.revision());
+    assert_eq!(t.progress().unwrap().checkpoint().revision, 1);
+    assert_eq!(memory.attempts.lock().unwrap().len(), 1);
+    t.put(batch(vec![2])).await.unwrap();
     assert!(matches!(
         t.resolve_operation(put.operation).await.unwrap().state,
         OperationState::Committed(_)
     ));
-    assert!(!t.close().await.unwrap().failures.is_empty());
+    assert!(t.close().await.unwrap().failures.is_empty());
     service.wal.close().await.unwrap();
 }
 
@@ -688,7 +721,8 @@ async fn automatic_resolution_rejects_divergence_and_lost_install_owner() {
         ));
         let attempts = memory.attempts.lock().unwrap().len();
         if lost_owner {
-            t.inner.publication.lock().unwrap().index.pause = None;
+            let mut publication = t.inner.publication.lock().unwrap();
+            Arc::make_mut(&mut publication.index.view).base = None;
         } else {
             let key = crate::authority::current_key(t.identity()).unwrap();
             let object = memory.objects.lock().unwrap()[&key].clone();
@@ -775,7 +809,7 @@ async fn automatic_cleanup_failure_keeps_debt_and_stops_new_rounds() {
     t.await_queryable(put.revision()).await.unwrap();
     t.request_checkpoint().unwrap().wait().await.unwrap();
     let path = t.checkpoint_sample().local_directory.unwrap();
-    t.inner.publication_hooks.arm(CheckpointPhase::Install);
+    t.inner.publication_hooks.arm(CheckpointPhase::Publish);
     let ticket = t.publish_checkpoint().unwrap();
     until(|| t.inner.publication_hooks.entered.load(Ordering::Acquire)).await;
     let saved = path.with_extension("saved");

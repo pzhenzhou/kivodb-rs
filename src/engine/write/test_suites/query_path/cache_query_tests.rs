@@ -284,10 +284,18 @@ async fn c1_disk_hits_preserve_schema_alignment_and_metrics() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn c5_checkpoint_warms_read_cache_for_first_query() {
-    let fixture = populated_with_cache(FLOOR_CACHE_BYTES, 256 << 20).await;
-    // Do NOT read or prime the cache before this check: checkpoint write-through
-    // warm-up must populate footer, segments, and deletion objects immediately
-    // after confirmed S3 upload.
+    let mut fixture = populated_with_cache(FLOOR_CACHE_BYTES, 256 << 20).await;
+    check_warm_scan(&fixture).await;
+    // Replace two rows and insert one. Carried files must stay warm and
+    // the next scan must see the new values and deletion masks.
+    fixture.put(vec![9, 19, 301], 2).await;
+    fixture.checkpoint().await;
+    check_warm_scan(&fixture).await;
+    fixture.db.close().await.unwrap();
+}
+
+// Read only once after each checkpoint. A second query could hide a miss.
+async fn check_warm_scan(fixture: &Fixture) {
     fixture.reset_reads();
     let cache_before = fixture.db.cache_sample();
     let scan_before = fixture.table.read_sample();
@@ -314,5 +322,4 @@ async fn c5_checkpoint_warms_read_cache_for_first_query() {
         .map(|(a, b)| a - b)
         .sum();
     assert_eq!(hits, scan_after.scan_bytes - scan_before.scan_bytes);
-    fixture.db.close().await.unwrap();
 }

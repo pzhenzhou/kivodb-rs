@@ -133,9 +133,9 @@ impl SelectionPage {
             return Err(FormatError::ResourceExhausted("selection page"));
         }
         let cells = vec![
-            T(self.domain.table.clone()),
-            T(self.domain.history.clone()),
-            T(file.clone()),
+            T(self.domain.table.to_string()),
+            T(self.domain.history.to_string()),
+            T(file.to_string()),
             U(self.domain.rows),
             U(self.number),
             U(start),
@@ -257,7 +257,7 @@ impl SelectionPage {
         let cardinality = c[7].u()?;
         payload.validate(end - start, cardinality)?;
         Ok(Self {
-            domain: actual,
+            domain: domain.clone(),
             number,
             payload,
             cardinality,

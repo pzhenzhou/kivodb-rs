@@ -15,7 +15,6 @@ use crate::common::config::FileWriteConfig;
 use crate::common::identity::VersionStamp;
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
-use crate::format::page::FileKey;
 use crate::object_store::{MetadataObjects, ObjectIdentity, ObjectKey, ObjectVersion, ReadTarget};
 use crate::resources::{Claim, Ledger};
 use crate::storage::analytics::SELECTION_PAGE_ROWS;
@@ -125,7 +124,11 @@ async fn scan<S: MetadataObjects>(
             if entry.pk_covered {
                 continue;
             }
-            let key = FileKey::from_file(&entry.file);
+            let key = files
+                .directory
+                .uncovered_key(entry.file.file_id())
+                .ok_or_else(|| corrupt("uncovered PK key"))?
+                .clone();
             let state = files
                 .file(&key)
                 .map_err(corrupt)?

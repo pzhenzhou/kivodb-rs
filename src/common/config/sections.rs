@@ -479,6 +479,17 @@ impl Default for WriteConfig {
 }
 
 impl WriteConfig {
+    /// A complete first revision can exceed the soft input and CPU budgets.
+    pub(crate) fn index_turn_full(&self, revisions: usize, bytes: u64, elapsed: Duration) -> bool {
+        revisions >= self.index_max_revisions
+            || bytes > self.index_max_input_bytes
+            || elapsed >= self.index_cpu_budget
+    }
+
+    pub(crate) fn index_overrun(&self, bytes: u64, cpu: Duration) -> bool {
+        bytes > self.index_max_input_bytes || cpu > self.index_cpu_budget
+    }
+
     /// Derive the batch rate before constructing a limiter. Zero disables it.
     pub fn batch_rate(&self) -> Result<Option<NonZeroU32>, ConfigError> {
         ensure(

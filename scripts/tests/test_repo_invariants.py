@@ -24,9 +24,11 @@ def make_minimal_repo(root: Path) -> None:
         'parquet-variant = { version = "=59.3.0" }\n'
     )
     (root / ".agents/skills/demo").mkdir(parents=True)
-    (root / ".agents/skills/demo/SKILL.md").write_text("# Demo\n")
+    (root / ".agents/skills/demo/SKILL.md").write_text("---\nname: demo\ndescription: Review a demo.\n---\n# Demo\n")
     (root / ".claude/skills").mkdir(parents=True)
     (root / ".claude/skills/demo").symlink_to("../../.agents/skills/demo")
+    for entry in ("CLAUDE.md", "GEMINI.md"):
+        (root / entry).write_text("@AGENTS.md\n")
     (root / "AGENTS.md").write_text("[demo](.agents/skills/demo/SKILL.md)\n")
 
 
@@ -74,6 +76,30 @@ class RepoInvariantsTest(unittest.TestCase):
             failures = INVARIANTS.check(root)
             self.assertTrue(any("missing .claude/skills/extra" in f for f in failures), failures)
             self.assertTrue(any("AGENTS.md does not list" in f for f in failures), failures)
+
+    def test_rejects_missing_or_inconsistent_skill_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_minimal_repo(root)
+            skill = root / ".agents/skills/demo/SKILL.md"
+            for header in ("", "name: wrong\ndescription: Example", "name: demo\ndescription: ",
+                           "name: demo\nname: demo\ndescription: Example",
+                           "name: demo\ndescription: " + "x" * 1025):
+                skill.write_text(f"---\n{header}\n---\n# Demo\n")
+                with self.subTest(header=header):
+                    self.assertTrue(INVARIANTS.check_skill_parity(root))
+            skill.unlink()
+            self.assertTrue(INVARIANTS.check_skill_parity(root))
+
+    def test_rejects_missing_imports_and_broken_gemini_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_minimal_repo(root)
+            (root / "GEMINI.md").write_text("[gone](gone.md)\n")
+            (root / "CLAUDE.md").unlink()
+            failures = INVARIANTS.check(root)
+            for message in ("GEMINI.md", "CLAUDE.md", "gone.md"):
+                self.assertTrue(any(message in f for f in failures), failures)
 
     def test_rejects_broken_doc_links_and_scratch_tmp_refs(self):
         with tempfile.TemporaryDirectory() as tmp:

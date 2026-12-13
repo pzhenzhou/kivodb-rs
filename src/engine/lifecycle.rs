@@ -390,7 +390,7 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                     })
                     .map_err(wal_error)?;
                 while let Some(record) = reader.next().map_err(wal_error)? {
-                    writer.replay(record).map_err(|e| match e {
+                    writer.replay_private(record).map_err(|e| match e {
                         crate::domain::error::EngineError::Unsupported { operation } => {
                             CatalogError::Unsupported(operation.into())
                         }
@@ -403,6 +403,7 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                     #[cfg(test)]
                     crate::write::recovery_crashpoint("during_replay");
                 }
+                writer.index_recovery().map_err(recovery_error)?;
                 #[cfg(test)]
                 crate::write::recovery_crashpoint("before_finish");
                 wal.finish_recovery(reader).map_err(wal_error)?;

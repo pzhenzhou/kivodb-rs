@@ -279,7 +279,7 @@ impl WriteService {
             "service completion capacity",
         )?;
         let index_lane = IndexLane::new(Arc::new(|table| {
-            Box::pin(async move { indexing::turn(&table).await })
+            Box::pin(async move { indexing::turn(&table, indexing::Mode::Foreground).await })
         }));
         let checkpoint_lane = CheckpointLane::new(Arc::new(|table, input, permit| {
             Box::pin(async move { checkpointing::turn(&table, input, permit).await })

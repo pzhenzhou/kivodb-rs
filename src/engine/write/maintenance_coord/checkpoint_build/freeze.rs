@@ -153,7 +153,9 @@ impl<S: DataObjects + 'static> Ready<S> {
         let mut pk_writer = crate::directory::change_run::PkChangeWriter::new(
             state.data.sorted.dir(),
             self.config.analytics_sort_chunk_bytes(),
-            self.config.temp_bytes,
+            self.config
+                .temp_bytes
+                .saturating_sub(self.cut.as_ref().map_or(0, |c| c.spill_bytes)),
         );
         let sorted = state
             .data
@@ -379,6 +381,15 @@ impl<S: DataObjects + 'static> Ready<S> {
             return Err(corrupt("unassigned final row"));
         }
         let codec = KeyCodec::new(self.view.schema().limits());
+        if let Some(cut) = &self.cut {
+            let mut deletes = cut
+                .deletes
+                .open_async(self.config.analytics_sort_chunk_bytes())
+                .await?;
+            while let Some(row) = deletes.next_async().await? {
+                pk_writer.push(row.primary, None)?;
+            }
+        }
         for (key, winner) in self.view.roots().primary() {
             if winner.location.is_none() {
                 let physical = codec
@@ -408,7 +419,23 @@ impl<S: DataObjects + 'static> Ready<S> {
                 .ok_or_else(|| corrupt("retired input absent from head"))?;
             self.retire_file(state, &file, &mut retired).await?;
         }
-        for (key, overlay) in self.view.roots().base_overlay() {
+        let mut hits = match &self.cut {
+            Some(cut) => Some(cut.open(self.config.analytics_sort_chunk_bytes()).await?),
+            None => None,
+        };
+        let mut live = self.view.roots().base_overlay().iter();
+        loop {
+            let entry;
+            let (key, overlay) = if let Some(hits) = &mut hits {
+                let Some(next) = hits.next(&previous, &self.config).await? else {
+                    break;
+                };
+                entry = next;
+                (&entry.0, &entry.1)
+            } else {
+                let Some(next) = live.next() else { break };
+                next
+            };
             let file = previous
                 .files
                 .as_ref()
@@ -421,16 +448,16 @@ impl<S: DataObjects + 'static> Ready<S> {
             }
             bound(
                 "selection directory mutations",
-                overlay.pages.len() as u64 * 512 + mutation_bytes,
+                overlay.page_numbers().len() as u64 * 512 + mutation_bytes,
                 self.config.memory_bytes,
             )?;
             let mut changes = BTreeMap::new();
-            for (number, overlay_page) in &overlay.pages {
+            for number in overlay.page_numbers() {
                 let (start, end) =
-                    selection_span(file.data().row_count(), *number).map_err(format_error)?;
+                    selection_span(file.data().row_count(), number).map_err(format_error)?;
                 let prior = if matches!(file.deleted().mode(), SelectionMode::None) {
                     row_selection::RowSelection::new(
-                        overlay.domain.clone(),
+                        overlay.domain().clone(),
                         row_selection::Membership::None,
                     )
                     .map_err(format_error)?
@@ -439,7 +466,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                         .page(DeletionRequest {
                             snapshot: previous.clone(),
                             file: file.clone(),
-                            number: *number,
+                            number,
                             output_bytes: format.limits().selection_page.decoded,
                             deadline: state
                                 .deadline
@@ -450,19 +477,16 @@ impl<S: DataObjects + 'static> Ready<S> {
                         })
                         .await?
                 };
-                if prior.domain() != &overlay.domain || prior.cardinality() > end - start {
+                if !prior.belongs_to(overlay.domain()) || prior.cardinality() > end - start {
                     return Err(corrupt("deletion source domain"));
                 }
                 let mut positions = Vec::new();
                 let mut prior_count = 0;
+                let hidden = overlay.page_mask(number);
                 for ordinal in start..end {
                     let deleted = prior.contains(ordinal).map_err(format_error)?;
                     prior_count += u64::from(deleted);
-                    if deleted
-                        || overlay_page
-                            .contains(ordinal - start)
-                            .map_err(format_error)?
-                    {
+                    if deleted || hidden(ordinal - start).map_err(format_error)? {
                         positions.push(ordinal);
                     }
                 }
@@ -470,25 +494,25 @@ impl<S: DataObjects + 'static> Ready<S> {
                     return Err(corrupt("deletion source page extent"));
                 }
                 let merged = row_selection::RowSelection::new(
-                    overlay.domain.clone(),
+                    overlay.domain().clone(),
                     row_selection::Membership::Positions(Arc::new(positions)),
                 )
                 .map_err(format_error)?;
                 let page = row_selection::SelectionPage::from_selection(
                     &merged,
-                    *number,
+                    number,
                     format.limits().selection_page,
                 )
                 .map_err(format_error)?
                 .ok_or_else(|| corrupt("empty changed deletion page"))?;
-                changes.insert(*number, page);
+                changes.insert(number, page);
             }
             let (object, cardinality) = self.selection_object(state, &file, changes).await?;
             if cardinality == file.data().row_count() {
                 self.retire_selection(state, &file, None, &mut retired)
                     .await?;
             } else {
-                let numbers: Vec<_> = overlay.pages.keys().copied().collect();
+                let numbers: Vec<_> = overlay.page_numbers().collect();
                 self.retire_selection(state, &file, Some(&numbers), &mut retired)
                     .await?;
             }

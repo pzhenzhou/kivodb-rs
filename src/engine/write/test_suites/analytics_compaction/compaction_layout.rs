@@ -205,10 +205,8 @@ async fn analytics_compaction_actual_no_benefit_cleans_output_and_is_not_rebuilt
         }),
         rows: reader,
     };
-    table
-        .bind_analytics_compaction(readers.clone())
-        .await
-        .unwrap();
+    // This test owns selection and passes readers directly to the backend.
+    // Binding them would let automatic selection borrow the same workspace.
     let plan = super::super::compaction::prepare(&table.inner, snapshot.clone(), &readers)
         .await
         .unwrap()
@@ -232,7 +230,7 @@ async fn analytics_compaction_actual_no_benefit_cleans_output_and_is_not_rebuilt
     let local = Directory::reserved(path.clone(), permit);
     let mut actual = config.checkpoint.clone();
     actual.rows_per_file = 4; // Force an encoding split that the estimate did not predict.
-    let input = Input::new(view);
+    let input = Input::IndexedView(view);
     let result = backend
         .compact(input, local, actual, Some(readers.clone()))
         .await;
@@ -240,7 +238,11 @@ async fn analytics_compaction_actual_no_benefit_cleans_output_and_is_not_rebuilt
         Err(failure) => failure,
         Ok(_) => panic!("no-progress rewrite published"),
     };
-    assert!(matches!(failure.error, EngineError::CompactionNoBenefit));
+    assert!(
+        matches!(failure.error, EngineError::CompactionNoBenefit),
+        "expected no benefit, got {:?}",
+        failure.error
+    );
     assert!(failure.debt.is_none() && failure.cleanup_failure.is_none());
     assert!(!path.exists());
     super::super::compaction::finished(

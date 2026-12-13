@@ -2,32 +2,31 @@
 
 Use the code, tests and build configuration to check current repository facts.
 
-## Commands
+## Verification gates
 
-The toolchain is pinned in `rust-toolchain.toml` (nightly). Always pass `--locked`.
+Apply every matching row. The pinned nightly toolchain is in `rust-toolchain.toml`.
+Use `--locked` for Cargo commands that resolve dependencies.
 
-```sh
-cargo build --locked
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked                                  # unit tests; S3 e2e and opt-in profiles are #[ignore]d
-cargo test --locked --lib write::                    # one module's tests (path filter)
-cargo test --locked --lib <test_name> -- --exact     # one test
-cargo bench --locked --bench wal_prepare             # WAL preparation profile (see test/bench/README.md)
-F3_ROWS=10000000 cargo test --release --locked --lib f3_directory_cost -- --ignored --nocapture  # F3 directory profile
-deslop-please --allow .agents/deslop-allow          # structure check; rules in the kivodb-rust-style tooling reference
-python3 scripts/check-repo-invariants.py            # deterministic layout, version, skill-parity, doc-link, and guard checks
-```
+| Change | Required checks |
+| --- | --- |
+| Any code or prose | `python3 scripts/check-repo-invariants.py`. Check terminology and consistency with the contracts for prose. |
+| Any code | `cargo build --locked`, `cargo fmt --check`, `deslop-please --allow .agents/deslop-allow`, and focused tests for affected behavior, contracts, and failure paths. Fix new findings at their cause. Never move code mechanically to hide them. |
+| Rust edits, broad code changes, or final performance campaigns | `cargo clippy --locked --all-targets -- -D warnings`. Run `cargo test --locked` for broad changes, affected shared behavior, and final campaigns. |
+| Refactoring | Compare functional tests and basic performance against the baseline. |
+| Object store or uploads | `make e2e` with Docker and the isolated SeaweedFS fixture. |
+| Agent rule checker | `python3 -B -m unittest discover -s scripts/tests` |
+| Benchmark ledger | `python3 -B .agents/skills/kivodb-perf-iterate/scripts/test_bench_ledger.py`. Use Python 3.11+ for Cargo manifest checks. |
 
-Select the Cargo feature combinations that the change affects. Do not assume
-that every feature must be enabled.
+Select affected Cargo features. Functional, performance, and stress or longevity
+tests support separate claims. Run the applicable performance skill gates.
+Report unavailable checks explicitly. The normal test suite excludes ignored
+S3 tests and opt-in profiles.
 
-S3/Catalog acceptance tests (`test/e2e/s3_catalog.rs`) need Docker. They run
-against a SeaweedFS fixture. Run `make e2e` when a change touches
-`src/object_store/` or the upload path.
+## Focused commands
 
 ```sh
-make e2e            # isolated fixture, runs the ignored Rust tests, then cleans up (logs in tmp/s3-e2e/s3-e2e-*/)
+cargo test --locked --lib write::
+cargo test --locked --lib <test_name> -- --exact
 make e2e-up         # persistent fixture on 127.0.0.1:18334; stop with make e2e-down / e2e-clean
 KIVODB_E2E_S3_ADDR=127.0.0.1:18334 cargo test --locked --test s3_catalog -- --ignored --test-threads=1
 ```
@@ -47,7 +46,7 @@ KIVODB_E2E_S3_ADDR=127.0.0.1:18334 cargo test --locked --test s3_catalog -- --ig
 - Unit tests live in sibling files such as `src/engine/write/*_tests.rs` and
   `src/engine/wal/*_tests.rs`, declared as `#[cfg(test)] mod` from the parent
   `mod.rs`. Some write-path code has `#[cfg(test)]` fault-injection hooks.
-  `write/recovery_tests.rs` uses abrupt child-process exits to test restarts.
+  Recovery tests under `src/engine/write/test_suites/recovery/` use abrupt child-process exits to test restarts.
 - `Cargo.toml` pins the Arrow crates and Vortex to exact versions. Keep all
   Arrow crates on the same version.
 - Configuration: `config/kivodb.toml` documents every key with its default.
@@ -60,6 +59,7 @@ KIVODB_E2E_S3_ADDR=127.0.0.1:18334 cargo test --locked --test s3_catalog -- --ig
 - [Architecture](../docs/architecture.md) defines product scope, authority, watermarks and resource ownership.
 - [Write path](../docs/write-path.md) covers ordered mutations, WAL, indexing, checkpoint publication and recovery.
 - [Read path](../docs/read-path.md) covers snapshot visibility, pruning, exact key lookup and caching.
+- Use the [measurement guide](skills/kivodb-performance-design/references/measurement.md) for benchmark commands.
 - `.agents/skills/` holds reusable agent workflows (see the authoritative skill
   table in [AGENTS.md](../AGENTS.md)). Link each skill from `.claude/skills/`
   so that Claude Code discovers it (`scripts/check-repo-invariants.py` verifies

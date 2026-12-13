@@ -349,8 +349,51 @@ impl WriteTable {
             .record_recovered(through);
     }
 
+    #[cfg(test)]
     pub(crate) fn replay(&self, record: DecidedRecord) -> Result<(), EngineError> {
-        // Called only on a private, inactive table during blocking recovery.
+        self.append_recovery(record, false)
+    }
+
+    /// Only the restore owner drives the inactive table. It can release
+    /// excess credit on earlier records before reserving the next record.
+    pub(crate) fn replay_private(&self, record: DecidedRecord) -> Result<(), EngineError> {
+        if self.replay_pending()?
+            >= self.inner.service.config.write.index_max_revisions.min(64) as u64
+        {
+            self.index_recovery()?;
+        }
+        self.append_recovery(record, true)
+    }
+
+    fn replay_pending(&self) -> Result<u64, EngineError> {
+        let state = self
+            .inner
+            .publication
+            .lock()
+            .map_err(|_| crate::write::failed())?;
+        if let Some(error) = &state.index.failure {
+            return Err(error.clone());
+        }
+        Ok(state.runs.ingested_revision() - state.index.view.queryable())
+    }
+
+    /// Called on the blocking WAL reader. Never schedule maintenance or
+    /// expose a partially replayed table to normal admission.
+    pub(crate) fn index_recovery(&self) -> Result<(), EngineError> {
+        let mut remaining = self.replay_pending()?;
+        while remaining > 0 {
+            tokio::runtime::Handle::current()
+                .block_on(indexing::turn(&self.inner, indexing::Mode::Recovery));
+            let next = self.replay_pending()?;
+            if next >= remaining {
+                return Err(crate::write::failed());
+            }
+            remaining = next;
+        }
+        Ok(())
+    }
+
+    fn append_recovery(&self, record: DecidedRecord, private: bool) -> Result<(), EngineError> {
         if let RecordBody::Data {
             payload: Some(batch),
             mutations,
@@ -410,15 +453,7 @@ impl WriteTable {
             RecordBody::Data {
                 payload, mutations, ..
             } => {
-                let raw = payload
-                    .as_ref()
-                    .map_or(0, input::input_bytes)
-                    .saturating_add(2048)
-                    .saturating_add(mutations.iter().fold(0_u64, |bytes, mutation| {
-                        bytes
-                            .saturating_add(mutation.primary_key.capacity() as u64)
-                            .saturating_add(128)
-                    }));
+                let raw = runs::raw_bytes(payload.as_ref(), mutations);
                 let (state, scratch) = if let Some(batch) = payload {
                     input::index_cost(
                         &self.inner.definition,
@@ -442,9 +477,47 @@ impl WriteTable {
                 resource: "replay Q workspace",
             });
         }
-        let mut lease = self.inner.service.resources.reserve(
-            &mut self.inner.service.resources.lock(),
-            vec![
+        let reserve = || {
+            // Recovery knows its winning base. At C=0 no key can mask a
+            // predecessor. Already indexed keys also keep their original mask.
+            let roots = self
+                .inner
+                .publication
+                .lock()
+                .map_err(|_| crate::write::failed())?
+                .index
+                .view
+                .clone();
+            let mut state = state;
+            if roots.checkpoint() > 0
+                && let RecordBody::Data { mutations, .. } = &record.body
+            {
+                let mut fresh = 0;
+                for m in mutations {
+                    if !roots
+                        .roots()
+                        .primary()
+                        .contains_key(m.primary_key.as_slice())
+                    {
+                        fresh += 1;
+                    }
+                }
+                // A small winning base cannot hide more rows than it owns.
+                // Stop at the admitted revision size even for a large base.
+                if let Some(files) = roots.directories().and_then(|d| d.files.as_ref()) {
+                    let mut rows = 0u64;
+                    for root in files.roots.values() {
+                        if rows >= fresh {
+                            break;
+                        }
+                        rows = rows.saturating_add(root.domain().3);
+                    }
+                    fresh = fresh.min(rows);
+                }
+                state =
+                    state.saturating_add(crate::index::snapshot::FileOverlay::reservation(fresh));
+            }
+            let claims = vec![
                 Claim::history(
                     "raw retained",
                     self.identity(),
@@ -462,9 +535,20 @@ impl WriteTable {
                     state,
                     config.write.index_retained_global_bytes,
                 ),
-            ],
-            "replay",
-        )?;
+            ];
+            self.inner.service.resources.reserve(
+                &mut self.inner.service.resources.lock(),
+                claims,
+                "replay",
+            )
+        };
+        let mut lease = match reserve() {
+            Err(EngineError::ReservationRejected(_)) if private && self.replay_pending()? > 0 => {
+                self.index_recovery()?;
+                reserve()?
+            }
+            result => result?,
+        };
         let reservation = runs::RevisionReservation {
             raw: Some(lease.take("raw retained")),
             q: Some(Arc::new(lease.take("Q retained"))),

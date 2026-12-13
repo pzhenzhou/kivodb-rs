@@ -21,7 +21,7 @@ use crate::directory::{DirectorySnapshot, Generation};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::format::page::FileKey;
-use crate::format::row_selection::{Domain, DomainKind, Membership, RowSelection, SelectionPage};
+use crate::format::row_selection::{Domain, SelectionPage};
 use crate::format::{self, SelectionPayload};
 #[cfg(test)]
 use crate::index::snapshot;
@@ -246,7 +246,7 @@ impl QuerySnapshot {
                 &view,
                 &roots,
                 after,
-                built.new_keys.as_deref().unwrap_or(&[]),
+                &built.new_keys,
                 workspace,
                 &cancelled,
             )?;
@@ -494,9 +494,9 @@ impl VisibleRows<'_> {
                     .base_overlay()
                     .get(&FileKey::from_file(file.data()))
                 {
-                    for page in overlay.pages.values() {
+                    {
                         visible = visible
-                            .checked_sub(page.cardinality())
+                            .checked_sub(overlay.cardinality())
                             .ok_or_else(|| failure::corrupt("visible row count underflow"))?;
                     }
                 }
@@ -743,7 +743,7 @@ fn walk_deleted(
     let mut persistent = deleted.iter().peekable();
     let mut recent = overlay
         .into_iter()
-        .flat_map(|overlay| overlay.pages.iter())
+        .flat_map(|overlay| overlay.page_numbers())
         .peekable();
     if covered.last().is_some_and(|ordinal| *ordinal >= rows)
         || covered.windows(2).any(|pair| pair[0] >= pair[1])
@@ -754,7 +754,7 @@ fn walk_deleted(
     loop {
         let number = [
             persistent.peek().map(|(number, _)| **number),
-            recent.peek().map(|(number, _)| **number),
+            recent.peek().copied(),
             covered.peek().map(|row| row / SELECTION_PAGE_ROWS as u64),
         ]
         .into_iter()
@@ -763,10 +763,10 @@ fn walk_deleted(
         let Some(number) = number else { break };
         let (start, end) = format::selection_span(rows, number).map_err(failure::corrupt)?;
         let mut words = [0u64; SELECTION_PAGE_ROWS / 64];
-        let mut set = |offset: u64| {
-            words[offset as usize / 64] |= 1 << (offset % 64);
-        };
         if persistent.peek().is_some_and(|(page, _)| **page == number) {
+            let mut set = |offset: u64| {
+                words[offset as usize / 64] |= 1 << (offset % 64);
+            };
             let (_, page) = persistent.next().expect("peeked persistent page");
             page.payload()
                 .validate(end - start, page.cardinality())
@@ -800,24 +800,15 @@ fn walk_deleted(
                 }
             }
         }
-        if recent.peek().is_some_and(|(page, _)| **page == number) {
-            let (_, page) = recent.next().expect("peeked overlay page");
-            let domain = &overlay.expect("overlay page has an overlay").domain;
-            let expected = RowSelection::new(domain.clone(), Membership::None)
-                .and_then(|selection| selection.page(number))
-                .map_err(failure::corrupt)?;
-            if page.domain() != expected.domain() {
-                return Err(failure::corrupt("overlay page domain"));
-            }
-            let Membership::Bitmap(bits) = page.membership() else {
-                return Err(failure::corrupt("overlay page is not a bitmap"));
-            };
-            for offset in bits.set_indices() {
-                set(offset as u64);
+        if recent.peek() == Some(&number) {
+            recent.next();
+            if let Some(file) = overlay {
+                file.merge_page(number, 0, &mut words);
             }
         }
         while covered.peek().is_some_and(|ordinal| *ordinal < end) {
-            set(covered.next().expect("peeked covered ordinal") - start);
+            let offset = covered.next().expect("peeked covered ordinal") - start;
+            words[offset as usize / 64] |= 1 << (offset % 64);
         }
         for (index, mut word) in words.into_iter().enumerate() {
             while word != 0 {

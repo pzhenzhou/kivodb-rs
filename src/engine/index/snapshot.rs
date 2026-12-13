@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use arrow_buffer::{BooleanBufferBuilder, bit_util};
 use imbl::OrdMap;
 
+use super::overlay::OverlayPage;
 use super::{EncodedKey, KeyCodec, LivePage, RowKeys};
 use crate::common::config::WriteConfig;
 use crate::common::identity::VersionStamp;
@@ -14,6 +15,8 @@ use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
 use crate::domain::record::{MutationKind, RecordBody};
 use crate::storage::runs::RunPin;
+
+const PAGE_ROWS: u64 = crate::format::SELECTION_PAGE_ROWS as u64;
 
 /// A memory location, meaningful only in the containing history. Never a file ordinal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,37 +51,130 @@ pub struct TailVersion {
     rows: u64,
     cost: u64,
 }
-/// Sparse file-domain deletion pages added after C. Each page owns its buffers;
-/// the containing generation retains the accepted revision's resource lease.
+/// This generation owns the incremental mask over its installed base.
+/// Freeze derives persistent deletion pages. A pinned reader always uses
+/// the mask with its original base, including after a newer base installs.
 #[derive(Clone)]
 pub struct FileOverlay {
     remap_lease: Option<Arc<crate::resources::Lease>>,
-    pub domain: crate::format::row_selection::Domain,
-    pub pages: OrdMap<u64, Arc<crate::format::row_selection::RowSelection>>,
+    domain: crate::format::row_selection::Domain,
+    pages: OrdMap<u64, OverlayPage>,
+}
+
+impl FileOverlay {
+    const FILE_ENTRY: u64 = 524 + Self::PAGE_ROOT;
+    const MUTATION_BYTES: u64 = 4096;
+    // Min occupancy of the imbl page map bounds its path cost by
+    // 448 + 101 per page. The outer file map adds at most 524 per file.
+    const PAGE_ENTRY: u64 = 101;
+    const PAGE_ROOT: u64 = 448;
+
+    /// Reserve room for a copied map path and tile. A no-match decision
+    /// needs no file or page storage.
+    pub(crate) fn reservation(rows: u64) -> u64 {
+        if rows == 0 {
+            return 0;
+        }
+        16384u64.saturating_add(rows.saturating_mul(Self::MUTATION_BYTES))
+    }
+
+    pub(crate) fn domain(&self) -> &crate::format::row_selection::Domain {
+        &self.domain
+    }
+
+    pub(crate) fn validate_domain(
+        &self,
+        domain: &crate::format::row_selection::Domain,
+    ) -> Result<(), EngineError> {
+        if &self.domain != domain
+            || self
+                .pages
+                .get_max()
+                .is_some_and(|(n, _)| *n >= domain.rows().div_ceil(PAGE_ROWS))
+        {
+            return Err(corrupt("overlay file or page domain"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn insert(&mut self, ordinal: u64) -> Result<(), EngineError> {
+        if ordinal >= self.domain.rows() {
+            return Err(corrupt("overlay file ordinal"));
+        }
+        self.pages
+            .entry(ordinal / PAGE_ROWS)
+            .or_default()
+            .insert((ordinal % PAGE_ROWS) as u16);
+        Ok(())
+    }
+
+    pub(crate) fn cardinality(&self) -> u64 {
+        self.pages.values().map(OverlayPage::cardinality).sum()
+    }
+
+    pub(crate) fn page_numbers(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
+        self.pages.keys().copied()
+    }
+
+    pub(crate) fn has_page(&self, n: u64) -> bool {
+        self.pages.contains_key(&n)
+    }
+
+    pub(crate) fn merge_page(&self, n: u64, off: usize, words: &mut [u64]) {
+        if let Some(page) = self.pages.get(&n) {
+            page.merge(off, words);
+        }
+    }
+
+    pub(crate) fn page_mask(
+        &self,
+        number: u64,
+    ) -> impl Fn(u64) -> Result<bool, crate::format::FormatError> + '_ {
+        let page = self.pages.get(&number);
+        move |offset| match page {
+            Some(page) => page.contains(offset),
+            None => Ok(false),
+        }
+    }
+
+    /// Root and sparse entries, capped at a full directory of dense tiles.
+    pub(crate) fn mask_bound(pages: usize, hits: u64) -> u64 {
+        let sparse = hits.saturating_mul(Self::PAGE_ENTRY);
+        let dense = (pages as u64).saturating_mul(12_288);
+        Self::PAGE_ROOT.saturating_add(sparse.min(dense))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn duplicate_page_for_corruption_test(&mut self) {
+        self.pages.insert(1, self.pages[&0].clone());
+    }
+
+    pub(crate) fn empty(root: &crate::format::SelectionRoot) -> Self {
+        Self {
+            remap_lease: None,
+            domain: crate::format::row_selection::Domain::from_root(root),
+            pages: OrdMap::new(),
+        }
+    }
 }
 
 /// Immutable roots. All access paths describe the same complete revision prefix.
 #[derive(Clone, Default)]
 pub struct IndexSnapshot {
+    generations: imbl::Vector<Arc<std::sync::OnceLock<crate::resources::Lease>>>,
     charges: imbl::Vector<(u64, Arc<crate::resources::Lease>)>,
-    pub(crate) handoff: Option<Arc<crate::resources::Lease>>,
+    handoff: Option<Arc<crate::resources::Lease>>,
+    predecessors: Option<super::base::Predecessors>,
     pub(crate) primary: OrdMap<EncodedKey, Arc<TailVersion>>,
     live: OrdMap<MemPageId, Arc<LivePage>>,
     pub(crate) overlay: OrdMap<crate::format::page::FileKey, FileOverlay>,
     pub(crate) estimated_bytes: u64,
 }
 impl IndexSnapshot {
+    const ROOT_BYTES: u64 = 64 << 10;
+
     pub(crate) fn empty(_def: &TableDef) -> Self {
         Self::default()
-    }
-
-    /// Space for new map/vector nodes during speculative anchor preparation.
-    /// Keys, versions, bitmaps, and revision leases are shared. Allow for
-    /// partially occupied nodes and fixed root allocations on small trees.
-    pub(crate) fn rebase_workspace_bytes(&self) -> u64 {
-        let entries =
-            self.primary.len() as u64 + self.live.len() as u64 + self.charges.len() as u64;
-        entries.saturating_mul(192).saturating_add(16 << 10)
     }
 
     /// Filter this snapshot down to revisions strictly above `checkpoint`
@@ -111,8 +207,10 @@ impl IndexSnapshot {
             }
         }
         Self {
+            generations: Default::default(),
             charges,
             handoff: None,
+            predecessors: None,
             primary,
             live,
             overlay: OrdMap::new(),
@@ -120,56 +218,30 @@ impl IndexSnapshot {
         }
     }
 
-    /// Advance roots already resolved against the new base through a bounded
-    /// indexed suffix. The paused view owns the final versions and live pages.
-    pub(crate) fn advance_survivors(
-        &self,
-        paused: &Self,
-        delta: &RunPin,
-        workspace_bytes: u64,
-    ) -> Result<Option<Built>, EngineError> {
-        let mut remaining = workspace_bytes;
-        for raw in delta.records() {
-            let Some(rest) = remaining.checked_sub(raw.q_workspace) else {
-                return Ok(None);
-            };
-            remaining = rest;
+    /// The captured endpoint owns the final versions and live bitmaps.
+    pub(crate) fn copy_winner(&mut self, source: &Self, primary: &[u8]) -> Result<(), EngineError> {
+        let (key, final_version) = source
+            .primary
+            .get_key_value(primary)
+            .ok_or_else(|| corrupt("indexed suffix key missing from source roots"))?;
+        let old = self.primary.get(key).cloned();
+        if old.as_ref().is_some_and(|v| Arc::ptr_eq(v, final_version)) {
+            return Ok(());
         }
+        if let Some(old) = old {
+            self.estimated_bytes -= old.cost;
+            self.copy_live_page(old.location, source);
+        }
+        self.primary.insert(key.clone(), final_version.clone());
+        self.estimated_bytes += final_version.cost;
+        self.copy_live_page(final_version.location, source);
+        Ok(())
+    }
 
-        let mut roots = self.clone();
-        let mut new_keys = Vec::new();
-        for raw in delta.records() {
-            if let Some(lease) = &raw.q_lease {
-                roots
-                    .charges
-                    .push_back((raw.record.revision, lease.clone()));
-            }
-            let RecordBody::Data { mutations, .. } = &raw.record.body else {
-                continue;
-            };
-            for mutation in mutations {
-                let (key, final_version) = paused
-                    .primary
-                    .get_key_value(mutation.primary_key.as_slice())
-                    .ok_or_else(|| corrupt("indexed suffix key missing from paused roots"))?;
-                let old = roots.primary.get(key).cloned();
-                if old.as_ref().is_some_and(|v| Arc::ptr_eq(v, final_version)) {
-                    continue;
-                }
-                if let Some(old) = old {
-                    roots.estimated_bytes -= old.cost;
-                    roots.copy_live_page(old.location, paused);
-                } else {
-                    new_keys.push(key.clone());
-                }
-                roots.primary.insert(key.clone(), final_version.clone());
-                roots.estimated_bytes += final_version.cost;
-                roots.copy_live_page(final_version.location, paused);
-            }
+    pub(crate) fn retain_revision(&mut self, raw: &crate::storage::runs::RawRecord) {
+        if let Some(lease) = &raw.q_lease {
+            self.charges.push_back((raw.record.revision, lease.clone()));
         }
-        let mut built = Built::from_rebased(roots, delta.interval().1);
-        built.new_keys = Some(new_keys);
-        Ok(Some(built))
     }
 
     fn copy_live_page(&mut self, location: Option<MemRef>, paused: &Self) {
@@ -184,26 +256,139 @@ impl IndexSnapshot {
         }
     }
 
-    /// Carry forward already-resolved base overlay pages for keys that were
-    /// pre-resolved against the same immutable target checkpoint snapshot.
-    pub(crate) fn inherit_overlay(&mut self, from: &Self) {
-        self.overlay = from.overlay.clone();
+    pub(crate) fn begin_coverage(
+        &mut self,
+        directory: &Arc<super::base::DirectorySnapshot>,
+        from_empty: bool,
+    ) {
+        if from_empty {
+            self.predecessors = Some(super::base::Predecessors::new(directory));
+        } else if self.predecessors(directory).is_none() {
+            self.predecessors = None;
+        }
     }
 
-    /// Charge only newly constructed base-overlay bitmaps to `index handoff`.
-    /// Surviving revisions retain their original `Q retained` leases.
-    pub(crate) fn adopt_overlay_handoff(
+    pub(crate) fn predecessors(
+        &self,
+        directory: &Arc<super::base::DirectorySnapshot>,
+    ) -> Option<&super::base::Predecessors> {
+        self.predecessors.as_ref().filter(|p| p.matches(directory))
+    }
+
+    /// A lookup slice shares its reservation. A first hit can copy a full
+    /// tile. Charge required masks first, then use only the remaining bytes.
+    pub(crate) fn remember_batch(
         &mut self,
-        mut lease: crate::resources::Lease,
-        overlay_bytes: u64,
+        directory: &super::base::DirectorySnapshot,
+        results: super::base::PkResults,
+        mask_bytes: u64,
+    ) -> u64 {
+        let Some(hits) = &mut self.predecessors else {
+            return 0;
+        };
+        let room = (FileOverlay::MUTATION_BYTES * results.len() as u64).saturating_sub(mask_bytes);
+        let mut used = 0;
+        for (key, value) in results {
+            let Some(location) = value else { continue };
+            let Some(cost) = hits.record(directory, key, &location, room - used) else {
+                self.predecessors = None;
+                return 0;
+            };
+            used += cost;
+        }
+        used
+    }
+
+    /// Cache only within the unused share of the protected sparse mask.
+    /// Dropping optional evidence must never prevent installation.
+    pub(crate) fn bound_coverage(&mut self, masks: u64) {
+        if self
+            .predecessors
+            .as_ref()
+            .is_some_and(|p| p.bytes + masks > self.primary.len() as u64 * FileOverlay::PAGE_ENTRY)
+        {
+            self.predecessors = None;
+        }
+    }
+
+    /// Protect one mutable candidate before dispatch. Each survivor has
+    /// at least 224 retained bytes. Its primary path and worst sparse mask need
+    /// <=66+101 bytes. A revision costs <=226 per >=4096 retained bytes.
+    /// Three quarters covers both. Only the frozen files can acquire masks.
+    pub(crate) fn completion_bytes(write: &WriteConfig, files: usize) -> Result<u64, EngineError> {
+        let retained = write.index_retained_bytes;
+        let charge = Self::ROOT_BYTES
+            .saturating_add(retained - retained / 4)
+            .saturating_add(FileOverlay::FILE_ENTRY.saturating_mul(files as u64));
+        if charge > write.index_handoff_bytes {
+            return Err(EngineError::ResourceExhausted {
+                resource: "checkpoint completion",
+            });
+        }
+        Ok(charge)
+    }
+
+    /// Transfer protection to the actual private shape. Only this owner
+    /// can grow it. Readers share its final lease after the equal-Q swap.
+    pub(crate) fn fund_handoff(
+        &mut self,
+        available: &mut crate::resources::Lease,
+        masks: u64,
     ) -> Result<(), EngineError> {
-        if overlay_bytes == 0 {
-            self.handoff = None;
+        if self.charges.is_empty() && self.primary.is_empty() {
             return Ok(());
         }
-        lease.resize("index handoff", overlay_bytes, "prepared survivor overlay")?;
-        self.handoff = Some(Arc::new(lease));
+        self.bound_coverage(masks);
+        let bytes = Self::ROOT_BYTES
+            + self.predecessors.as_ref().map_or(0, |p| p.bytes)
+            + self.primary.len() as u64 * 66
+            + self.charges.len() as u64 * 226
+            + self.overlay.len() as u64 * FileOverlay::FILE_ENTRY
+            + masks;
+        let paid = self
+            .handoff
+            .as_ref()
+            .map_or(0, |l| l.amount("index handoff"));
+        if bytes <= paid {
+            // A large or invalidated evidence set can disappear mid-round.
+            if let Some(lease) = &self.handoff
+                && paid > bytes
+            {
+                available.merge(lease.split_amount("index handoff", paid - bytes));
+            }
+            return Ok(());
+        }
+        let delta = bytes - paid;
+        if delta > available.amount("index handoff") {
+            return Err(corrupt("handoff exceeds protected capacity"));
+        }
+        let part = available.split_amount("index handoff", delta);
+        match &mut self.handoff {
+            Some(lease) => Arc::get_mut(lease)
+                .ok_or_else(|| corrupt("shared private handoff"))?
+                .merge(part),
+            None => self.handoff = Some(Arc::new(part)),
+        }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn charged_revisions(&self) -> Vec<u64> {
+        self.charges.iter().map(|(revision, _)| *revision).collect()
+    }
+
+    pub(crate) fn retain_generation(
+        &mut self,
+        generation: Arc<std::sync::OnceLock<crate::resources::Lease>>,
+    ) {
+        self.generations.push_back(generation);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn generations(
+        &self,
+    ) -> &imbl::Vector<Arc<std::sync::OnceLock<crate::resources::Lease>>> {
+        &self.generations
     }
 
     pub fn primary(&self) -> &OrdMap<EncodedKey, Arc<TailVersion>> {
@@ -214,14 +399,69 @@ impl IndexSnapshot {
         &self.overlay
     }
 
+    /// Count paths and tile storage once per generation, even when logical
+    /// key order alternates between files. The base root remains pinned.
+    fn mask_cost(&self, base: &Self, location: &super::base::BaseLocation) -> u64 {
+        let key = &location.file_key;
+        let number = location.ordinal / PAGE_ROWS;
+        let Some(file) = self.overlay.get(key) else {
+            return 3072;
+        };
+        let prior = base.overlay.get(key);
+        let file_bytes = if prior.is_some_and(|old| file.pages.ptr_eq(&old.pages)) {
+            2560
+        } else {
+            0
+        };
+        let page_bytes = file.pages.get(&number).map_or(512, |page| {
+            page.copy_cost(
+                prior.and_then(|old| old.pages.get(&number)),
+                location.ordinal as u16,
+            )
+        });
+        file_bytes + page_bytes
+    }
+
+    /// The private candidate has no shared page paths. Count only the
+    /// changed page, including promotions, once per successful insertion.
+    pub(crate) fn hide_survivor(
+        &mut self,
+        schema: &TableDef,
+        location: &super::base::BaseLocation,
+    ) -> Result<u64, EngineError> {
+        let page = location.ordinal / PAGE_ROWS;
+        let prior = self
+            .overlay
+            .get(&location.file_key)
+            .and_then(|f| f.pages.get(&page))
+            .map_or(0, |p| FileOverlay::PAGE_ENTRY + p.heap_bytes());
+        let file = self.validated_mask(schema, location)?;
+        let mask = file.pages.entry(page).or_default();
+        mask.insert(location.ordinal as u16);
+        Ok(FileOverlay::PAGE_ENTRY + mask.heap_bytes() - prior)
+    }
+
     pub(crate) fn hide_base(
         &mut self,
         schema: &TableDef,
         location: &super::base::BaseLocation,
-    ) -> Result<(), EngineError> {
-        use crate::format::row_selection::{Domain, DomainKind, Membership, RowSelection};
+        prior: &Self,
+    ) -> Result<u64, EngineError> {
+        let cost = self.mask_cost(prior, location);
+        self.validated_mask(schema, location)?
+            .insert(location.ordinal)?;
+        Ok(cost)
+    }
+
+    fn validated_mask(
+        &mut self,
+        schema: &TableDef,
+        location: &super::base::BaseLocation,
+    ) -> Result<&mut FileOverlay, EngineError> {
+        use crate::format::row_selection::Domain;
         let file = location.state.data();
-        if location.file_key != crate::format::page::FileKey::from_file(file)
+        if location.file_key.cluster_min() != file.cluster_bounds().0
+            || location.file_key.file_id() != file.file_id()
             || location.ordinal >= file.row_count()
             || location.stamp.revision == 0
         {
@@ -234,18 +474,11 @@ impl IndexSnapshot {
             location.state.deleted().clone(),
         )
         .map_err(index_error)?;
-        let domain = Domain::new(
-            schema.identity().table_id.clone(),
-            schema.identity().history_epoch.clone(),
-            DomainKind::File(file.file_id().into()),
-            file.row_count(),
-        )
-        .map_err(index_error)?;
-        let mut overlay = self
+        let domain = Domain::from_root(location.state.deleted());
+        let overlay = self
             .overlay
-            .get(&location.file_key)
-            .cloned()
-            .unwrap_or(FileOverlay {
+            .entry(location.file_key.clone())
+            .or_insert_with(|| FileOverlay {
                 remap_lease: None,
                 domain: domain.clone(),
                 pages: OrdMap::new(),
@@ -253,24 +486,7 @@ impl IndexSnapshot {
         if overlay.domain != domain {
             return Err(corrupt("base overlay domain changed"));
         }
-        let number = location.ordinal / 65536;
-        let empty = RowSelection::new(domain, Membership::None)
-            .map_err(index_error)?
-            .page(number)
-            .map_err(index_error)?;
-        let page = overlay.pages.get(&number).map_or(&empty, |p| p.as_ref());
-        let mut bits = BooleanBufferBuilder::new(page.domain().rows() as usize);
-        match page.membership() {
-            Membership::Bitmap(previous) => bits.append_buffer(previous),
-            Membership::None => bits.append_n(page.domain().rows() as usize, false),
-            _ => return Err(corrupt("overlay page encoding")),
-        }
-        bits.set_bit((location.ordinal % 65536) as usize, true);
-        let next = RowSelection::new(page.domain().clone(), Membership::Bitmap(bits.finish()))
-            .map_err(index_error)?;
-        overlay.pages.insert(number, Arc::new(next));
-        self.overlay.insert(location.file_key.clone(), overlay);
-        Ok(())
+        Ok(overlay)
     }
 
     /// Remap only overlays of replaced input files. Other roots and their leases
@@ -285,7 +501,7 @@ impl IndexSnapshot {
         limit: u64,
     ) -> Result<(Self, u64), EngineError> {
         use crate::format::page::FileKey;
-        use crate::format::row_selection::{Domain, DomainKind, Membership, RowSelection};
+        use crate::format::row_selection::Domain;
         let mut roots = self.clone();
         let mut changed = std::collections::BTreeMap::<(usize, u64), BooleanBufferBuilder>::new();
         let mut rows = 0u64;
@@ -295,47 +511,36 @@ impl IndexSnapshot {
             let Some(overlay) = self.overlay.get(&key) else {
                 continue;
             };
-            let domain = Domain::new(
-                schema.identity().table_id.clone(),
-                schema.identity().history_epoch.clone(),
-                DomainKind::File(input.data().file_id().into()),
-                input.data().row_count(),
-            )
-            .map_err(index_error)?;
+            let domain = Domain::from_root(input.deleted());
+            if input.deleted().domain().0 != schema.identity().table_id
+                || input.deleted().domain().1 != schema.identity().history_epoch
+            {
+                return Err(corrupt("compaction overlay history"));
+            }
             if overlay.domain != domain {
                 return Err(corrupt("compaction input overlay domain"));
             }
             cost = cost.saturating_add(4096);
             for (number, page) in &overlay.pages {
-                let expected = RowSelection::new(domain.clone(), Membership::None)
-                    .map_err(index_error)?
-                    .page(*number)
-                    .map_err(index_error)?;
-                if page.domain() != expected.domain() {
-                    return Err(corrupt("compaction overlay page domain"));
-                }
-                let Membership::Bitmap(bits) = page.membership() else {
-                    return Err(corrupt("compaction overlay encoding"));
-                };
-                for local in bits.set_indices() {
+                for local in page.offsets() {
                     cost = cost.saturating_add(256);
                     if cost > limit {
                         return Err(EngineError::ResourceExhausted {
                             resource: "compaction overlay work",
                         });
                     }
-                    let (output, ordinal) = lookup(index, number * 65536 + local as u64)?;
+                    let (output, ordinal) = lookup(index, number * PAGE_ROWS + local as u64)?;
                     let file = outputs
                         .get(output)
                         .ok_or_else(|| corrupt("compaction overlay output"))?;
                     if ordinal >= file.data().row_count() {
                         return Err(corrupt("compaction overlay output ordinal"));
                     }
-                    let bits = match changed.entry((output, ordinal / 65536)) {
+                    let bits = match changed.entry((output, ordinal / PAGE_ROWS)) {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => {
-                            let span = (file.data().row_count() - ordinal / 65536 * 65536)
-                                .min(65536) as usize;
+                            let span = (file.data().row_count() - ordinal / PAGE_ROWS * PAGE_ROWS)
+                                .min(PAGE_ROWS) as usize;
                             // Arrow rounds buffer capacity to 64 bytes. Charge
                             // each new output page before allocating its bits.
                             let bytes = bit_util::round_upto_multiple_of_64(span.div_ceil(8));
@@ -350,7 +555,7 @@ impl IndexSnapshot {
                             entry.insert(bits)
                         }
                     };
-                    bits.set_bit((ordinal % 65536) as usize, true);
+                    bits.set_bit((ordinal % PAGE_ROWS) as usize, true);
                     rows += 1;
                 }
             }
@@ -361,26 +566,18 @@ impl IndexSnapshot {
         for ((output, number), mut bits) in changed {
             let file = outputs[output].data();
             let key = FileKey::from_file(file);
-            let domain = Domain::new(
-                schema.identity().table_id.clone(),
-                schema.identity().history_epoch.clone(),
-                DomainKind::File(file.file_id().into()),
-                file.row_count(),
-            )
-            .map_err(index_error)?;
-            let empty = RowSelection::new(domain.clone(), Membership::None)
-                .map_err(index_error)?
-                .page(number)
-                .map_err(index_error)?;
-            let page = RowSelection::new(empty.domain().clone(), Membership::Bitmap(bits.finish()))
-                .map_err(index_error)?;
+            let domain = Domain::from_root(outputs[output].deleted());
+            let mut page = OverlayPage::default();
+            for bit in bits.finish().set_indices() {
+                page.insert(bit as u16);
+            }
             let mut overlay = roots.overlay.get(&key).cloned().unwrap_or(FileOverlay {
                 remap_lease: None,
                 domain,
                 pages: OrdMap::new(),
             });
             overlay.remap_lease = Some(lease.clone());
-            overlay.pages.insert(number, Arc::new(page));
+            overlay.pages.insert(number, page);
             roots.overlay.insert(key, overlay);
         }
         Ok((roots, rows))
@@ -463,29 +660,18 @@ pub(crate) struct Built {
     pub shrinks: Vec<(Arc<crate::resources::Lease>, u64)>,
     pub retained_bytes: u64,
     pub overlay_bytes: u64,
-    /// Keys absent from `previous.primary()` inserted during this build.
-    /// `None` means the snapshot was rebased and all keys in `roots.primary()`
-    /// must be resolved against the base directory.
-    pub new_keys: Option<Vec<EncodedKey>>,
+    /// New logical keys in this foreground build.
+    pub new_keys: Vec<EncodedKey>,
 }
-impl Built {
-    pub(crate) fn from_rebased(roots: IndexSnapshot, through: u64) -> Self {
-        Self {
-            #[cfg(test)]
-            edits: 0,
-            roots,
-            through,
-            revisions: 0,
-            rows: 0,
-            bytes: 0,
-            cpu: Duration::ZERO,
-            overrun: false,
-            shrinks: Vec::new(),
-            retained_bytes: 0,
-            overlay_bytes: 0,
-            new_keys: None,
-        }
-    }
+
+/// A rebase resolves every surviving key. A foreground turn only resolves
+/// the keys that were absent from the prior generation.
+pub(crate) enum BaseInput<'a> {
+    Foreground {
+        previous: &'a IndexSnapshot,
+        new_keys: &'a [EncodedKey],
+    },
+    Rebased,
 }
 pub(crate) fn build(
     previous: &IndexSnapshot,
@@ -547,9 +733,7 @@ fn build_mode(
             });
         }
         if revisions > 0
-            && (revisions >= config.index_max_revisions
-                || bytes.saturating_add(size) > config.index_max_input_bytes
-                || start.elapsed() >= config.index_cpu_budget)
+            && config.index_turn_full(revisions, bytes.saturating_add(size), start.elapsed())
         {
             break;
         }
@@ -713,11 +897,11 @@ fn build_mode(
         rows,
         bytes,
         cpu,
-        overrun: bytes > config.index_max_input_bytes || cpu > config.index_cpu_budget,
+        overrun: config.index_overrun(bytes, cpu),
         shrinks,
         retained_bytes,
         overlay_bytes: 0,
-        new_keys: Some(new_keys),
+        new_keys,
     })
 }
 fn corrupt(reason: &str) -> EngineError {

@@ -304,14 +304,19 @@ async fn deleted(
                 lease: lease.clone(),
             })
             .await?;
-        let domain = crate::format::row_selection::Domain::new(
-            snapshot.identity.table_id.clone(),
-            snapshot.identity.history_epoch.clone(),
-            crate::format::row_selection::DomainKind::File(file.data().file_id().into()),
-            rows,
-        )
-        .map_err(checkpoint::corrupt)?;
-        if page.domain() != &domain {
+        let root = file.deleted();
+        if root.domain()
+            != (
+                snapshot.identity.table_id.as_str(),
+                snapshot.identity.history_epoch.as_str(),
+                file.data().file_id(),
+                rows,
+            )
+        {
+            return Err(checkpoint::corrupt("compaction file domain"));
+        }
+        let domain = crate::format::row_selection::Domain::from_root(root);
+        if !page.belongs_to(&domain) {
             return Err(checkpoint::corrupt("compaction deletion domain"));
         }
         for ordinal in number * 65536..((number + 1) * 65536).min(rows) {

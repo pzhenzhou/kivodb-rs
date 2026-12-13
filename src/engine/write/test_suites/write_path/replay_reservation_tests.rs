@@ -414,3 +414,249 @@ async fn replay_checks_materialized_effect_digest_for_updates_and_deletes() {
         recovered.close().await;
     }
 }
+
+async fn append_suffix(table: &WriteTable, record: DecidedRecord) {
+    table
+        .inner
+        .service
+        .wal
+        .submit(AppendGroup {
+            identity: table.identity().clone(),
+            records: vec![record],
+        })
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn private_replay_shrinks_before_the_next_reservation() {
+    use crate::api::{OperationState, OperationTracker, Writer};
+    use crate::database::Database;
+    use crate::write::analytics_checkpoint_tests::availability;
+    use crate::write::publication_tests;
+    for base in [0, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = publication_tests::configured(&dir);
+        c.checkpoint.interval = Duration::ZERO;
+        c.checkpoint.trigger_bytes = u64::MAX;
+        c.write.index_retained_bytes = 288 * 5120;
+        c.write.index_retained_global_bytes = c.write.index_retained_bytes;
+        let store = crate::write::recovery_tests::Disk::new(dir.path());
+        let db = Database::initialize(store.clone(), c.clone(), "db".into())
+            .await
+            .unwrap();
+        let t = availability::create(&db, "pressure").await;
+        if base > 0 {
+            let put = t.put(tests::batch(vec![11])).await.unwrap();
+            t.await_queryable(put.revision()).await.unwrap();
+            t.request_checkpoint().unwrap().wait().await.unwrap();
+            t.publish_checkpoint().unwrap().wait().await.unwrap();
+        }
+        let id = t.identity().clone();
+        for revision in base + 1..=base + 256 {
+            append_suffix(&t, delete(&t.inner.definition, revision, vec![])).await;
+        }
+        db.close().await.unwrap();
+        drop(t);
+        crate::write::recovery_tests::crash_on_open(&dir, &c, &id, "before_finish").await;
+        let started = std::time::Instant::now();
+        let db = Database::open(store, c, "db".into()).await.unwrap();
+        let t = db.writer(&id).unwrap();
+        let view = t.read_view().unwrap();
+        assert_eq!((view.checkpoint(), view.queryable()), (base, base + 256));
+        let suffix: u64 = view
+            .tail()
+            .records()
+            .map(|r| r.q_lease.as_ref().unwrap().amount("Q retained"))
+            .sum();
+        assert_eq!(suffix, 256 * 5120);
+        let total = t.inner.service.resources.used("Q retained");
+        assert!((suffix..=288 * 5120).contains(&total));
+        assert_eq!(total == suffix, base == 0);
+        eprintln!(
+            "zero-row base={base} Q={} elapsed={:?}",
+            view.queryable(),
+            started.elapsed()
+        );
+        for revision in [base + 1, base + 256] {
+            let op =
+                crate::common::identity::OperationId::new(format!("delete-{revision}")).unwrap();
+            assert!(
+                matches!(t.resolve_operation(op).await.unwrap().state,OperationState::Committed(r) if r.result.original.affected_rows==0 && r.result.original.revision==revision)
+            );
+        }
+        drop(view);
+        db.close().await.unwrap();
+    }
+}
+
+fn bounded_history(dir: &tempfile::TempDir) -> KivoConfig {
+    let mut c = tests::config(dir);
+    c.s3.bucket = "checkpoint-test".into();
+    c.wal.max_open_logs = 32;
+    c.wal.max_mutations = 65536;
+    c.dynamic.max_input_bytes = 64 << 20;
+    c.dynamic.max_output_bytes = 64 << 20;
+    c.write.accepted_bytes = 256 << 20;
+    c.write.index_retained_bytes = 480 << 20;
+    c.write.index_retained_global_bytes = 480 << 20;
+    c.write.retained_bytes = 480 << 20;
+    c.write.index_workspace_bytes = 128 << 20;
+    c.write.maintenance_bytes = 1 << 30;
+    c.write.index_handoff_bytes = 503382016;
+    c.write.index_handoff_pool_bytes = 1008795648;
+    c.write.index_max_revisions = 64;
+    c.checkpoint.max_rows = 131072;
+    c.checkpoint.rows_per_file = 65536;
+    c.checkpoint.memory_bytes = 162179754;
+    c.checkpoint.temp_bytes = 1374389535;
+    c.checkpoint.interval = Duration::ZERO;
+    c.checkpoint.trigger_bytes = u64::MAX;
+    c.checkpoint.retry_round_timeout = Duration::from_secs(60);
+    c
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn full_revision_admits_put_then_delete() {
+    use crate::api::{Delete, Writer};
+    let dir = tempfile::tempdir().unwrap();
+    let c = bounded_history(&dir);
+    let (_, service, tables) = tests::fixture(&c, &["shape"]).await;
+    let t = &tables[0];
+    let put = tests::batch((0..65536).collect());
+    let keys = put.records.project(&[0]).unwrap();
+    let first = t.put(put).await.unwrap();
+    t.await_queryable(first.revision()).await.unwrap();
+    let next = t
+        .delete(Delete {
+            keys,
+            timeout: None,
+        })
+        .await
+        .unwrap();
+    t.await_queryable(next.revision()).await.unwrap();
+    assert_eq!(t.read_view().unwrap().roots().primary().len(), 65536);
+    assert_eq!(
+        t.read_view()
+            .unwrap()
+            .roots()
+            .live()
+            .values()
+            .map(|p| p.cardinality())
+            .sum::<u64>(),
+        0
+    );
+    tests::close(&service, &tables).await;
+}
+
+/// Run explicitly in release mode. Exercise large legacy suffixes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "large legacy WAL and automatic drain"]
+async fn legacy_wal_partial_drain() {
+    use crate::api::{CheckpointTracker, Writer};
+    use crate::database::Database;
+    use crate::write::analytics_checkpoint_tests::availability;
+    for (base, count, disjoint) in [
+        (0, 9, true),
+        (1, 20, false),
+        (1, 19, true),
+        (0, 20, false),
+        (1, 9, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let c = bounded_history(&dir);
+        let store = crate::write::recovery_tests::Disk::new(dir.path());
+        let db = Database::initialize(store.clone(), c.clone(), "db".into())
+            .await
+            .unwrap();
+        let t = availability::create(&db, "legacy").await;
+        if base == 1 {
+            let receipt = t.put(tests::batch(vec![0])).await.unwrap();
+            t.await_queryable(receipt.revision()).await.unwrap();
+            t.request_checkpoint().unwrap().wait().await.unwrap();
+            t.publish_checkpoint().unwrap().wait().await.unwrap();
+        }
+        let id = t.identity().clone();
+        for i in 0..count {
+            let start = if disjoint { i as i64 * 65536 } else { 0 };
+            let record = put_record(
+                &c,
+                &t.inner.definition,
+                base + i + 1,
+                (start..start + 65536).collect(),
+            );
+            append_suffix(&t, record).await;
+        }
+        db.close().await.unwrap();
+        drop(t);
+        crate::write::recovery_tests::crash_on_open(&dir, &c, &id, "before_finish").await;
+        let start = std::time::Instant::now();
+        let db = Database::open(store, c, "db".into()).await.unwrap();
+        let t = db.writer(&id).unwrap();
+        let progress = t.progress().unwrap();
+        let end = progress.ingested();
+        assert_eq!(end.revision, base + count);
+        assert_eq!(progress.queryable(), end);
+        eprintln!(
+            "base={base} revisions={count} recovery={:?} Q retained={} keys={}",
+            start.elapsed(),
+            t.inner.service.resources.used("Q retained"),
+            t.read_view().unwrap().roots().primary().len()
+        );
+        assert_eq!(
+            t.read_view().unwrap().roots().primary().len(),
+            if disjoint {
+                count as usize * 65536
+            } else {
+                65536
+            }
+        );
+        t.request_maintenance().unwrap();
+        tokio::time::timeout(Duration::from_secs(300), t.await_checkpoint(end.clone()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.progress().unwrap().ingested(), end);
+        assert_eq!(t.progress().unwrap().checkpoint(), end);
+        eprintln!("base={base} through first drain={:?}", start.elapsed());
+        db.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn low_fanout_admits_over_four_hundred_thousand_distinct_keys() {
+    use crate::api::Writer;
+    let dir = tempfile::tempdir().unwrap();
+    let c = bounded_history(&dir);
+    let (_, service, tables) = tests::fixture(&c, &["credit"]).await;
+    let t = &tables[0];
+    // No publisher is attached. The base stays empty until all writes reach Q.
+    for start in (0..400000).step_by(10000) {
+        let put = t
+            .put(tests::batch((start..start + 10000).collect()))
+            .await
+            .unwrap();
+        t.await_queryable(put.revision()).await.unwrap();
+    }
+    let held = t.inner.service.resources.used("Q retained");
+    let raw = t.inner.publication.lock().unwrap().runs.bytes;
+    let view = t.read_view().unwrap();
+    eprintln!(
+        "checkpoint={} Q={} keys={} Q retained={held} raw={raw}",
+        view.checkpoint(),
+        view.queryable(),
+        view.roots().primary().len()
+    );
+    assert_eq!(view.checkpoint(), 0);
+    assert_eq!(view.roots().primary().len(), 400000);
+    assert!(held < 480 << 20 && raw < 256 << 20);
+    let ticket = t
+        .try_submit_put(tests::batch((400000..400100).collect()))
+        .unwrap();
+    let last = ticket.wait().await.unwrap();
+    t.await_queryable(last.revision()).await.unwrap();
+    assert_eq!(t.read_view().unwrap().roots().primary().len(), 400100);
+    tests::close(&service, &tables).await;
+}

@@ -90,20 +90,36 @@ pub struct IndexSample {
 }
 
 /// Zero-copy incremental checkpoint boundary captured at `batch_bytes` / `batch_rows`.
+#[derive(Clone)]
 pub(in crate::write) struct CheckpointAnchor {
     pub queryable: u64,
-    pub overlay_checkpoint: u64,
-    pub roots: Arc<IndexSnapshot>,
+}
+
+/// A paused view fixes the cut sequence through the remote outcome.
+#[derive(Clone)]
+pub(in crate::write) struct IndexPause {
+    pub started_at: Instant,
+    pub id: String,
+}
+#[cfg(test)]
+impl From<&str> for IndexPause {
+    fn from(id: &str) -> Self {
+        Self {
+            started_at: Instant::now(),
+            id: id.to_owned(),
+        }
+    }
 }
 
 pub(in crate::write) struct IndexState {
     pub queryable_raw_bytes: u64,
     pub checkpoint_raw_bytes: u64,
     pub view: Arc<ReadView>,
+    pub anchor_epoch: u64,
     pub anchors: VecDeque<CheckpointAnchor>,
     pub anchor_raw_bytes: u64,
     pub anchor_rows: u64,
-    pub pause: Option<String>,
+    pub pause: Option<IndexPause>,
     pub failure: Option<EngineError>,
     pub retry: Retry,
     pub sample: IndexSample,
@@ -144,6 +160,7 @@ impl IndexState {
                 roots,
                 tail,
             }),
+            anchor_epoch: 0,
             anchors: VecDeque::new(),
             anchor_raw_bytes: 0,
             anchor_rows: 0,

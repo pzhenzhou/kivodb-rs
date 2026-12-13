@@ -6,13 +6,13 @@ use tokio::task;
 
 use super::lanes::IndexState;
 use super::table::WriteTable;
-use super::table_core::{PublicationState, WriteSample, execute_query, failed, stop_table_queries};
+use super::table_core::{PublicationState, WriteSample, execute_query, stop_table_queries};
 use crate::api::{CloseReport, Reader, ServiceLifecycle, TableHandle};
 use crate::common::identity::LogIdentity;
 use crate::domain::error::EngineError;
 use crate::query::{QueryCursor, QueryRequest};
 use crate::write::runs::RunStore;
-use crate::write::{checkpointing, compaction, input};
+use crate::write::{checkpointing, compaction, failed, input};
 
 impl Reader for WriteTable {
     type Output = QueryCursor;
@@ -128,6 +128,9 @@ impl ServiceLifecycle for WriteTable {
                         file_failures.push(error);
                     }
                 }
+                if let Err(e) = super::publication::drain_confirmed(&table).await {
+                    file_failures.push(e);
+                }
                 let cleanup_failure = checkpointing::cleanup(&table).await.err();
                 if let Err(error) = crate::write::exact::close(&table).await {
                     file_failures.push(error);
@@ -226,6 +229,10 @@ impl WriteTable {
                 .service
                 .resources
                 .register_write_table(self.identity().clone());
+            if let Ok(mut m) = self.inner.maintenance.lock() {
+                m.resume_interrupted();
+            }
+            self.inner.service.maintenance_lane.request(&self.inner);
         }
     }
 

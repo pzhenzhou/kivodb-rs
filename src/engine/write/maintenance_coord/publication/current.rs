@@ -3,24 +3,48 @@ use std::sync::Arc;
 
 use tokio::time::Instant;
 
-use super::super::checkpoint_state::{Step, remote_error};
-use super::super::table_core::{Table, compaction_update, failed};
-use super::install::unpause;
-use super::{FenceAttempt, Pending, Remote, block, error, install, phase, unknown};
+use super::install::{owns_parent, unpause};
+use super::{FenceAttempt, PendingPublication, Remote, block, error, phase, unknown};
 use crate::api::CheckpointPhase;
 use crate::authority::{Current, Head};
 use crate::common::config::CURRENT_POINTER_BYTES;
 use crate::common::identity::RevisionToken;
 use crate::domain::error::{EngineError, RetryClass};
 use crate::object_store::{ObjectError, ObjectKey, WriteCondition, control};
+use crate::write::checkpoint_state::{Step, remote_error};
+use crate::write::failed;
+use crate::write::table_core::{Table, compaction_update};
 use crate::{checkpoint, common};
+
+async fn install(
+    table: &Arc<Table>,
+    pending: &PendingPublication,
+    head: Head,
+) -> Result<RevisionToken, EngineError> {
+    let bundle = {
+        let _gate = table.gate.lock().map_err(|_| failed())?;
+        let mut state = table.checkpoint.lock().map_err(|_| failed())?;
+        state.confirm(pending, head)?
+    };
+    table.index_changed.send_modify(|n| *n = n.wrapping_add(1));
+    #[cfg(test)]
+    crate::write::recovery_crashpoint("after_cas");
+    if let Some(bundle) = bundle {
+        super::continuation::release_build(table, bundle).await?;
+    }
+    super::continuation::drive(
+        table,
+        pending,
+        pending.confirmed.get().ok_or_else(failed)?.confirmed_at,
+    )
+    .await
+}
 
 pub(super) async fn resolve(
     table: &Arc<Table>,
     remote: &Remote,
-    pending: Arc<Pending>,
+    pending: Arc<PendingPublication>,
     mut uncertain: bool,
-    anchors: &super::anchors::PreparedAnchors,
     deadline: Instant,
     attempts: usize,
 ) -> Result<RevisionToken, EngineError> {
@@ -31,16 +55,22 @@ pub(super) async fn resolve(
         }
         // The gate orders first dispatch against DROP. Once admitted here, a
         // later DROP must drain the original CAS and its resolution responsibility.
+        if table.service.health.is_failed() || pending.confirmed.get().is_some() {
+            return Err(failed());
+        }
         let admission = {
             let gate = table.gate.lock().map_err(|_| failed())?;
-            table
-                .checkpoint
-                .lock()
-                .map_err(|_| failed())?
-                .admit_cas_attempt(gate.dropped, gate.drop_pending.as_deref())
+            let publication = table.publication.lock().map_err(|_| failed())?;
+            let mut state = table.checkpoint.lock().map_err(|_| failed())?;
+            if !state.owns(&pending) || !owns_parent(&publication.index, &pending) {
+                return Err(checkpoint::corrupt("lost CURRENT dispatch owner"));
+            }
+            state.admit_cas_attempt(gate.dropped, gate.drop_pending.as_deref())
         };
         if let Err((error, discarded)) = admission {
-            unpause(table, &pending.pause);
+            if let Some(pause) = pending.mode.pause() {
+                unpause(table, pause);
+            }
             drop(discarded);
             return Err(error);
         }
@@ -60,7 +90,6 @@ pub(super) async fn resolve(
                 return install(
                     table,
                     &pending,
-                    anchors,
                     Head {
                         bootstrap: None,
                         current: pending.current.clone(),
@@ -82,7 +111,7 @@ pub(super) async fn resolve(
                 }
                 uncertain = true;
                 phase(table, Step::Resolve);
-                block(table, unknown(table, &pending.id));
+                block(table, unknown(table, &pending.current.publication));
             }
             Err(e @ ObjectError::Unclassified { writing: true, .. }) => {
                 let e = EngineError::Object(e);
@@ -103,7 +132,9 @@ pub(super) async fn resolve(
                             &table.index_changed,
                         )
                 };
-                unpause(table, &pending.pause);
+                if let Some(pause) = pending.mode.pause() {
+                    unpause(table, pause);
+                }
                 drop(discarded);
                 return Err(failure);
             }
@@ -113,11 +144,14 @@ pub(super) async fn resolve(
             .read_latest(key.clone(), CURRENT_POINTER_BYTES, deadline)
             .await
             && object.bytes.as_slice() == pending.bytes.as_slice()
+            && matches!(
+                observe(object.bytes.as_slice(), &pending.current, &pending.bytes)?,
+                Observation::Proposal
+            )
         {
             return install(
                 table,
                 &pending,
-                anchors,
                 Head {
                     bootstrap: None,
                     current: pending.current.clone(),
@@ -137,13 +171,15 @@ pub(super) async fn resolve(
         .unwrap_or_else(|e| e.into_inner())
         .discard_if_never_dispatched(uncertain);
     if let Some(discarded) = discarded {
-        unpause(table, &pending.pause);
+        if let Some(pause) = pending.mode.pause() {
+            unpause(table, pause);
+        }
         drop(discarded);
         return Err(EngineError::MaintenanceDeadline {
             phase: "CURRENT CAS",
         });
     }
-    let e = unknown(table, &pending.id);
+    let e = unknown(table, &pending.current.publication);
     block(table, e.clone());
     phase(table, Step::Resolve);
     Err(e)
@@ -152,7 +188,7 @@ pub(super) async fn resolve(
 pub(super) async fn fenced(
     table: &Arc<Table>,
     remote: &Remote,
-    pending: Arc<Pending>,
+    pending: Arc<PendingPublication>,
 ) -> Result<RevisionToken, EngineError> {
     super::install::hook(table, CheckpointPhase::Resolve).await;
     let deadline = Instant::now() + table.service.config.checkpoint.retry_round_timeout;
@@ -166,7 +202,7 @@ pub(super) async fn fenced(
             .checkpoint
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record_fence_attempt();
+            .record_remote_attempt();
         // Non-fenced resolution is first, and uses the same round as the fence.
         let observed = match remote
             .read_latest(key.clone(), CURRENT_POINTER_BYTES, deadline)
@@ -182,24 +218,21 @@ pub(super) async fn fenced(
                 continue;
             }
         };
-        let current: Current = control::decode(observed.bytes.as_slice(), CURRENT_POINTER_BYTES)
-            .map_err(remote_error)?;
-        if current.fence.is_empty() {
-            return Err(checkpoint::corrupt("empty CURRENT fence"));
-        }
-        if current == pending.current {
-            return install(
-                table,
-                &pending,
-                &super::anchors::PreparedAnchors::default(),
-                Head {
-                    bootstrap: None,
-                    current,
-                    version: observed.identity.version,
-                },
-            )
-            .await;
-        }
+        let current = match observe(observed.bytes.as_slice(), &pending.current, &pending.bytes)? {
+            Observation::Other(current) => *current,
+            Observation::Proposal => {
+                return install(
+                    table,
+                    &pending,
+                    Head {
+                        bootstrap: None,
+                        current: pending.current.clone(),
+                        version: observed.identity.version,
+                    },
+                )
+                .await;
+            }
+        };
         if !same_pointer(&current, &pending.original.current) {
             let e = checkpoint::corrupt("divergent CURRENT requires database recovery");
             block(table, e.clone());
@@ -280,14 +313,14 @@ pub(super) async fn fenced(
             }
         }
     }
-    let e = unknown(table, &pending.id);
+    let e = unknown(table, &pending.current.publication);
     block(table, e.clone());
     Err(e)
 }
 
 pub(super) fn remember_current_error(
     table: &Table,
-    pending: &Pending,
+    pending: &PendingPublication,
     key: &ObjectKey,
     source: ObjectError,
 ) {
@@ -298,7 +331,28 @@ pub(super) fn remember_current_error(
         .record_current_error(pending, key, source);
 }
 
-pub(super) fn fence_owner(table: &Table, pending: &Pending) -> Result<(), EngineError> {
+enum Observation {
+    Proposal,
+    Other(Box<Current>),
+}
+
+fn observe(
+    bytes: &[u8],
+    proposed: &Current,
+    encoded: &crate::object_store::ObjectBytes,
+) -> Result<Observation, EngineError> {
+    let current: Current = control::decode(bytes, CURRENT_POINTER_BYTES).map_err(remote_error)?;
+    if current.fence.is_empty() {
+        return Err(checkpoint::corrupt("empty CURRENT fence"));
+    }
+    Ok(if bytes == encoded.as_slice() && current == *proposed {
+        Observation::Proposal
+    } else {
+        Observation::Other(Box::new(current))
+    })
+}
+
+pub(super) fn fence_owner(table: &Table, pending: &PendingPublication) -> Result<(), EngineError> {
     if table.service.health.is_failed() {
         return Err(failed());
     }
@@ -315,10 +369,9 @@ pub(super) fn fence_owner(table: &Table, pending: &Pending) -> Result<(), Engine
         });
     }
     let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-    if p.index.pause.as_ref() != Some(&pending.pause)
-        || p.index.view.base.as_ref() != Some(&pending.original.current.manifest)
-        || p.index.view.queryable != pending.prepared.queryable
-        || p.index.view.epoch.checked_add(1) != Some(pending.prepared.epoch)
+    if !owns_parent(&p.index, pending)
+        || pending.confirmed.get().is_some()
+        || !table.checkpoint.lock().map_err(|_| failed())?.owns(pending)
     {
         return Err(checkpoint::corrupt(
             "pending publication lost installation ownership",
@@ -329,7 +382,7 @@ pub(super) fn fence_owner(table: &Table, pending: &Pending) -> Result<(), Engine
 
 pub(super) fn excluded(
     table: &Arc<Table>,
-    pending: &Pending,
+    pending: &PendingPublication,
     head: Head,
 ) -> Result<RevisionToken, EngineError> {
     fence_owner(table, pending)?;
@@ -338,9 +391,11 @@ pub(super) fn excluded(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .record_excluded(head);
-    unpause(table, &pending.pause);
+    if let Some(pause) = pending.mode.pause() {
+        unpause(table, pause);
+    }
     Err(EngineError::PublicationExcluded {
-        publication_id: pending.id.clone(),
+        publication_id: pending.current.publication.clone(),
     })
 }
 
@@ -352,4 +407,52 @@ pub(super) fn same_pointer(a: &Current, b: &Current) -> bool {
         && a.checkpoint == b.checkpoint
         && a.publication == b.publication
         && a.manifest == b.manifest
+}
+
+#[test]
+fn single_rep_current_requires_exact_wire_identity_and_valid_fence() {
+    use crate::object_store::{ObjectIdentity, ObjectVersion};
+    let mut current = Current {
+        format: 1,
+        index_format: None,
+        history: crate::common::identity::LogIdentity {
+            table_id: "table".into(),
+            history_epoch: "epoch".into(),
+        },
+        generation: 1,
+        checkpoint: 2,
+        publication: "publication".into(),
+        fence: "fence".into(),
+        manifest: ObjectIdentity {
+            key: ObjectKey::new("manifest").unwrap(),
+            version: ObjectVersion("v".into()),
+            length: 1,
+            sha256: [0; 32],
+        },
+    };
+    let wire = control::encode(&current, CURRENT_POINTER_BYTES).unwrap();
+    assert!(matches!(
+        observe(wire.as_slice(), &current, &wire),
+        Ok(Observation::Proposal)
+    ));
+    let mut different = wire.as_slice().to_vec();
+    different.push(b' ');
+    assert!(matches!(
+        observe(&different, &current, &wire),
+        Ok(Observation::Other(_))
+    ));
+    assert!(observe(b"{", &current, &wire).is_err());
+    let proposed = current.clone();
+    current.generation += 1;
+    let other = control::encode(&current, CURRENT_POINTER_BYTES).unwrap();
+    assert!(matches!(
+        observe(other.as_slice(), &proposed, &wire),
+        Ok(Observation::Other(_))
+    ));
+    current.fence.clear();
+    let empty = control::encode(&current, CURRENT_POINTER_BYTES).unwrap();
+    assert!(matches!(
+        observe(empty.as_slice(), &current, &empty),
+        Err(EngineError::Corruption { .. })
+    ));
 }

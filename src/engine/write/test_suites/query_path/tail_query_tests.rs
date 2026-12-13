@@ -806,6 +806,13 @@ async fn sealed_tail_block_caches_virtual_dynamic_columns_and_respects_updates_d
     // Insert 140 microbatches of 10 rows each: revisions 1..=128 form 2 sealed 64-revision
     // blocks (1,280 rows), while revisions 129..=140 remain unsealed (120 rows).
     for batch_idx in 0..140_i64 {
+        if batch_idx == 32 {
+            table
+                .await_queryable(table.progress().unwrap().ingested())
+                .await
+                .unwrap();
+            table.request_checkpoint().unwrap().wait().await.unwrap();
+        }
         let mut event_ids = Vec::with_capacity(10);
         let mut timestamps = Vec::with_capacity(10);
         let mut faults = Vec::with_capacity(10);
@@ -961,6 +968,19 @@ async fn sealed_tail_block_caches_virtual_dynamic_columns_and_respects_updates_d
         realtime_rows <= 150,
         "realtime query must reuse sealed virtual cache, got {realtime_rows}"
     );
+
+    // Publishing T=32 splits the first sealed block. The second block
+    // stays cached. Only the 320 surviving rows of block zero and the tip
+    // need extraction. Both visibility modes must keep the same aggregate.
+    let installed = table.publish_checkpoint().unwrap().wait().await.unwrap();
+    assert_eq!(installed.revision, 32);
+    assert_eq!(table.read_view().unwrap().queryable(), 142);
+    for request in [indexed(sql), QueryRequest::new(sql)] {
+        crate::query::reset_tail_counters(&identity);
+        assert_eq!(read(&table, request).await, first);
+        let (_, _, rows) = crate::query::tail_counters(&identity);
+        assert!((320..=470).contains(&rows), "extracted {rows} rows");
+    }
 
     db.close().await.unwrap();
 }

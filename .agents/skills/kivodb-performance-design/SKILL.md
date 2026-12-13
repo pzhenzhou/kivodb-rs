@@ -1,6 +1,6 @@
 ---
 name: kivodb-performance-design
-description: Design, review, or measure changes to KivoDB query, ingestion, maintenance, and shared-resource costs. Use for hot paths, C/Q/I watermark lag, RealTime and Indexed visibility costs, Vortex and DataFusion scan pruning and column projection, Dynamic shredding, BbtreeDirectory, write-credit backpressure and AdmissionTimeout, read or write amplification, caching, CPU or byte budgets, object I/O, algorithm ports, performance regressions, and kivodb-bench or profile analysis.
+description: Design, review, measure, or optimize KivoDB performance. Analyze workload costs, hot paths, contention, watermarks, resource budgets, amplification, and benchmark evidence.
 ---
 
 # KivoDB performance design
@@ -8,7 +8,9 @@ description: Design, review, or measure changes to KivoDB query, ingestion, main
 ## Workflow
 
 Follow these five steps in order. Keep facts, analytic estimates, and proposals
-separate (`AGENTS.md`).
+separate. Reviewers identify missing evidence and required probes. Implementers
+must run them. For repeated experiments also follow the
+[iteration protocol](../kivodb-perf-iterate/SKILL.md).
 
 1. **Define the outcome and workload.** State the target metric, the observable
    completion point — ingested (`I`), indexed (`Q`), checkpointed (`C`), first
@@ -33,7 +35,7 @@ separate (`AGENTS.md`).
    work (prune ranges, candidate files, columns, rows, and duplicate passes).
    Next reduce the cost per unit (process vectorized batches, decode directly,
    and choose matching data structures). Add bounded parallelism or offload
-   blocking work last (`kivodb-rust-style`, `references/concurrency.md` §3).
+   blocking work last ([concurrency rules](../kivodb-rust-style/references/concurrency.md) §3).
    Never weaken correctness or boundary verification
    (`.agents/engineering-contracts.md`) to save cost.
 5. **Guard structure and verify in layers.** Add a deterministic structural
@@ -41,7 +43,7 @@ separate (`AGENTS.md`).
    relevant entries in the
    [measurement guide](references/measurement.md#2-select-evidence-by-operation).
    Run each affected path in isolation first. Run concurrent or mixed workloads
-   (`cargo bench --locked --bench kivodb-bench` in `test/bench/mixed/`, or
+   (`kivodb-bench` per the measurement guide, or
    integrated profiles) when paths share resources or watermarks. When cloud
    hardware or AWS S3 is unavailable, report local probe and smoke results and
    list unrun system checks explicitly.
@@ -60,8 +62,6 @@ Read only the reference files that your task needs:
 | [scripts/compare_bench.py](scripts/compare_bench.py) | 2 | Comparing round throughput, operation percentiles, failures, and stage deltas across two `kivodb-bench` `report.json` runs. |
 | [scripts/compare_logs.py](scripts/compare_logs.py) | 2 | Comparing matching rows in space-separated `KIND key=value` profile logs. |
 | [scripts/compare_matrix.py](scripts/compare_matrix.py) | 2 | Checking deterministic `MATRIX,...` compaction logs against a baseline. |
-
-Lock, async, and concurrency performance rules live in the `kivodb-rust-style` skill (`references/concurrency.md` §3). This skill does not repeat them.
 
 ## Part 1: Performance coding practices
 
@@ -86,8 +86,7 @@ installation rebases only surviving tail entries above the checkpoint target `T`
 Ask: does any internal layer re-hash, re-encode, or re-validate bytes that an
 earlier boundary already checked?
 
-Wrap verified data in a type that only the verifying constructor creates
-(`VerifiedPage`, `VerifiedBytes`). Downstream code accepts that type and trusts
+Wrap verified data in a type that only the verifying constructor creates. Downstream code accepts that type and trusts
 it. Keep every check that protects a real trust boundary: untrusted remote
 reads, segment CRC32C or whole-object SHA-256 checks, reread local files, and
 upload receipts. Count digest passes per byte explicitly in designs, and move
@@ -124,10 +123,10 @@ unavoidable copies instead of assuming zero-copy.
 Ask: does a capacity or fanout calculation substitute a worst-case format cap
 where actual value lengths are known?
 
-Format caps (such as `OBJECT_STRING_CAP` and key caps) validate untrusted input
+Format caps validate untrusted input
 and guarantee representability. Sizing every entry at the format cap inflates
 derived bounds, shrinks fanout, triggers early page splits, and wastes memory
-reservations. Record actual maxima (`PageShape`) in persisted metadata and use
+reservations. Record actual maxima in persisted metadata and use
 per-value caps only at admission. When a value does not exist yet (such as a
 child pack version token), use an explicit planning bound (`ReferenceBound`)
 from the owner and recheck the actual length at freeze.
@@ -142,7 +141,7 @@ push execution into shrink, retry, or `EngineError::AdmissionTimeout` paths.
 Mismatched formulas between preflight estimation and actual scratch claims also
 cause silent feature skips (for example, skipping `Dynamic` shredding when
 scratch estimation diverges from encoder claims). Derive each charge from live
-state using one shared constant or helper (`DECODED_COPIES`). Avoid
+state using one shared constant or helper. Avoid
 double-charging shared `Arrow` buffers across slices.
 
 ### 7. Keep completed work across retries and optimistic conflict checks
@@ -253,16 +252,6 @@ provides a complete example report.
 
 ## Output when this skill is used for a review
 
-Use this template so findings stay comparable and hypotheses stay distinct from confirmed causes:
-
-```markdown
-Conclusion: <2–5 lines: bottleneck, confirmed or hypothesized cause, and expected effect>
-
-| Practice | Trigger (code location) | Consequence | Status (confirmed probe / hypothesis) | Evidence (counter, profile, or model) |
-| --- | --- | --- | --- | --- |
-
-Required probes: <minimal probe or reproducer needed for each unverified hypothesis; omit if all findings are confirmed>
-Proposals: <ordered by expected gain; label each effect as measured fact or analytic estimate>
-Measurement plan: <analytic model (M1), isolated and mixed workloads, stage/resource counters, tmp/<task-name>/ baselines, A/B variants, and M9 structural guard tests>
-Trade-offs and scope: <metrics or workloads that may regress, how they will be measured, and what environment checks remain unrun>
-```
+Use the [review format](references/measurement.md#12-performance-review-format).
+Include each trigger, consequence, evidence, and confirmation status.
+Give required probes, ranked proposals, the measurement plan, and trade-offs.

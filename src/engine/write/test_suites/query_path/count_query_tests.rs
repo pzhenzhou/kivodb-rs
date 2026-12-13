@@ -538,8 +538,6 @@ async fn t18_increment_filters_limit_and_nullable_count_use_rows() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t16_count_pins_its_snapshot_and_rejects_overlay_underflow() {
-    use crate::format::row_selection::{Membership, RowSelection};
-
     let dir = tempfile::tempdir().unwrap();
     let db = query_tests::database(&dir).await;
     let table = maintenance_tests::create(&db, "pinned_count").await;
@@ -559,9 +557,10 @@ async fn t16_count_pins_its_snapshot_and_rejects_overlay_underflow() {
     let roots = Arc::make_mut(&mut view.roots);
     let key = roots.overlay.keys().next().unwrap().clone();
     let overlay = roots.overlay.get_mut(&key).unwrap();
-    let all = Arc::new(RowSelection::new(overlay.domain.clone(), Membership::All).unwrap());
-    overlay.pages.insert(0, all.clone());
-    overlay.pages.insert(1, all);
+    for i in 0..3 {
+        overlay.insert(i).unwrap();
+    }
+    overlay.duplicate_page_for_corruption_test();
     let invalid = QuerySnapshot::new(Arc::new(view), None);
     assert!(matches!(
         invalid.visible_rows().count(),
@@ -570,5 +569,136 @@ async fn t16_count_pins_its_snapshot_and_rejects_overlay_underflow() {
     drop(invalid);
     released(&db, &table).await;
     assert!(db.queries().unwrap().is_empty());
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn historical_cut_projects_only_cluster_and_primary() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = publication_tests::configured(&dir);
+    cfg.checkpoint.memory_bytes = 162_179_754;
+    cfg.checkpoint.temp_bytes = 1_374_389_535;
+    cfg.checkpoint.max_rows = 131072;
+    cfg.checkpoint.rows_per_file = 65536;
+    cfg.checkpoint.interval = std::time::Duration::ZERO;
+    cfg.checkpoint.trigger_bytes = u64::MAX;
+    cfg.checkpoint.retry_round_timeout = std::time::Duration::from_secs(60);
+    cfg.write.index_workspace_bytes = 128 << 20;
+    cfg.write.index_retained_bytes = 480 << 20;
+    cfg.write.index_retained_global_bytes = 480 << 20;
+    cfg.write.index_handoff_bytes = (480 << 20) + 65536;
+    cfg.write.index_handoff_pool_bytes = 1_008_795_648;
+    cfg.write.maintenance_bytes = 1 << 30;
+    let db = Database::initialize(Arc::new(Memory::default()), cfg, "cut".into())
+        .await
+        .unwrap();
+    let mut spec = serde_json::json!({"name":"cuts","columns":{"id":{"type":"int64"}},"keys":{},"primary_key":"k00","value":{"nullable":true}});
+    for k in 0..40 {
+        spec["keys"][format!("k{k:02}")] = serde_json::json!(["id"]);
+    }
+    let receipt = db
+        .catalog()
+        .create_table(
+            serde_json::from_value(spec).unwrap(),
+            crate::catalog::CreateOptions {
+                operation_id: "create-cuts".into(),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap();
+    let table = db.writer(&receipt.identity).unwrap();
+    let mut model = BTreeSet::new();
+    for i in 0..33 {
+        let ids: Vec<_> = (i * 4096..(i + 1) * 4096).collect();
+        model.extend(ids.iter().copied());
+        let rev = table.put(tests::batch(ids)).await.unwrap().revision();
+        table.await_queryable(rev).await.unwrap();
+    }
+    assert_eq!(table.read_view().unwrap().queryable(), 33);
+    let ready = table.request_checkpoint().unwrap().wait().await.unwrap();
+    assert_eq!(ready.target.revision, 32);
+    assert_eq!(ready.utilization.winners, 131072);
+    assert_eq!(
+        table
+            .publish_checkpoint()
+            .unwrap()
+            .wait()
+            .await
+            .unwrap()
+            .revision,
+        32
+    );
+    table.discard_local_checkpoint().await.unwrap();
+    check(&table, &model, "historical cut and indexed suffix").await;
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scattered_storage_masks_retain_the_pinned_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = publication_tests::configured(&dir);
+    cfg.checkpoint.rows_per_file = 64;
+    cfg.checkpoint.max_files = 128;
+    cfg.checkpoint.interval = std::time::Duration::ZERO;
+    cfg.checkpoint.trigger_bytes = u64::MAX;
+    cfg.checkpoint.retry_round_timeout = std::time::Duration::from_secs(60);
+    let db = Database::initialize(Arc::new(Memory::default()), cfg, "scatter".into())
+        .await
+        .unwrap();
+    let table = maintenance_tests::create(&db, "scatter").await;
+    let mut model = BTreeSet::new();
+    put(&table, &mut model, (0..6400).collect()).await;
+    checkpoint(&table).await;
+    for group in [
+        (0..100).map(|i| i * 64).collect::<Vec<_>>(),
+        vec![1],
+        (2..63).collect(),
+        vec![63],
+    ] {
+        let pinned = table.read_view().unwrap();
+        let count = pinned
+            .roots()
+            .base_overlay()
+            .values()
+            .map(|file| file.cardinality())
+            .sum::<u64>();
+        let keys = tests::batch(group.clone()).records.project(&[0]).unwrap();
+        let receipt = table
+            .delete(crate::api::Delete {
+                keys,
+                timeout: None,
+            })
+            .await
+            .unwrap();
+        table.await_queryable(receipt.revision()).await.unwrap();
+        for key in group {
+            assert!(model.remove(&key));
+        }
+        assert_eq!(
+            pinned
+                .roots()
+                .base_overlay()
+                .values()
+                .map(|file| file.cardinality())
+                .sum::<u64>(),
+            count
+        );
+        let view = table.read_view().unwrap();
+        assert_eq!(view.roots().base_overlay().len(), 100);
+        assert!(view.roots().generations().iter().all(|owner| {
+            owner
+                .get()
+                .is_some_and(|lease| lease.amount("Q retained") > 0)
+        }));
+        check(&table, &model, "scattered masks").await;
+    }
+    let old = table.read_view().unwrap();
+    let held = Arc::downgrade(old.roots().generations().front().unwrap());
+    checkpoint(&table).await;
+    assert!(held.upgrade().is_some());
+    check(&table, &model, "frozen masks").await;
+    drop(old);
+    tests::until(|| held.upgrade().is_none()).await;
     db.close().await.unwrap();
 }

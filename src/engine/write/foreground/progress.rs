@@ -4,7 +4,6 @@ use std::sync::atomic::Ordering;
 use tokio::time::Instant;
 
 use super::table::WriteTable;
-use super::table_core::failed;
 use crate::api::{
     CheckpointTracker, CommitResult, HealthSnapshot, OperationResolution, OperationState,
     OperationTracker, Progress, QueryableTracker, RetainedResult,
@@ -14,7 +13,7 @@ use crate::domain::error::EngineError;
 use crate::index::base::OperationRequest;
 use crate::resources::{Claim, Retained};
 use crate::storage::analytics::OriginalResult;
-use crate::write::input;
+use crate::write::{failed, input};
 
 impl OperationTracker for WriteTable {
     async fn resolve_operation(&self, id: OperationId) -> Result<OperationResolution, EngineError> {
@@ -208,6 +207,7 @@ impl QueryableTracker for WriteTable {
                     .publication
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
+                // A remote publication barrier only affects unreached Q targets.
                 if publication.index.view.queryable >= target.revision {
                     return Ok(target);
                 }

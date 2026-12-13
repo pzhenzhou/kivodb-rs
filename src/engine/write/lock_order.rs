@@ -24,11 +24,15 @@
 //! Rank 10: TableGarbage       Table::garbage (optional GC turn state)
 //! Rank 11: ExactMaintenance   WriteService::exact_maintenance (exact PK rewrite requests)
 //! Rank 12: TableLeaf          Leaf mutexes that NEVER acquire another write mutex:
-//!                             TableRegistry::tables, Table::{pk_source, operation_source,
+//!                             protection registry state, TableRegistry::tables, Table::{pk_source, operation_source,
 //!                             file_writers, checkpoint_writers}, Accepted::lease,
-//!                             checkpoint_state::Pending::fence, checkpoint_build::Ready::state,
-//!                             operation_id::State
+//!                             checkpoint_state::PendingPublication::fence, checkpoint_build::Ready::state,
+//!                             operation_id::State, Lease::claims
 //! ```
+//!
+//! Suffix credit moves use only the claim lists. Merge drains its owned
+//! input. Drop nonempty leases and shrink reservations after releasing
+//! TablePublication and TableCheckpoint. Both operations take ResourcesLedger.
 //!
 //! # Cross-Subsystem Resource-Wait Invariants
 //!
@@ -76,6 +80,11 @@ pub(super) enum LockRank {
 /// rank here first.
 #[cfg(test)]
 const DOCUMENTED_NESTINGS: &[(LockRank, LockRank, &str)] = &[
+    (
+        LockRank::TableMaintenance,
+        LockRank::TableLeaf,
+        "publication::install authority swap",
+    ),
     (
         LockRank::ResourcesLedger,
         LockRank::TableGate,
@@ -139,7 +148,12 @@ const DOCUMENTED_NESTINGS: &[(LockRank, LockRank, &str)] = &[
     (
         LockRank::TablePublication,
         LockRank::TableLeaf,
-        "progress::resolve_operation / indexing::resume / recovery",
+        "progress::resolve_operation / indexing::resume / indexing::publish / recovery",
+    ),
+    (
+        LockRank::TableCheckpoint,
+        LockRank::TableLeaf,
+        "publication::install splits suffix credit",
     ),
     (
         LockRank::TableCheckpoint,
@@ -211,6 +225,12 @@ mod tests {
         // Valid multi-subsystem chains observed in production.
         let valid_chains: &[&[LockRank]] = &[
             &[LockRank::ResourcesLedger, LockRank::TableGate],
+            &[
+                LockRank::TablePublication,
+                LockRank::TableCheckpoint,
+                LockRank::TableMaintenance,
+                LockRank::TableLeaf,
+            ],
             &[LockRank::SchedulerQueue, LockRank::TablePublication],
             &[
                 LockRank::TableGate,

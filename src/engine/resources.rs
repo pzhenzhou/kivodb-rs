@@ -394,7 +394,7 @@ impl Lease {
     }
 
     /// Divide an existing reservation without an intervening release.
-    pub fn split_amount(&mut self, dimension: &'static str, amount: u64) -> Self {
+    pub fn split_amount(&self, dimension: &'static str, amount: u64) -> Self {
         let mut mine = self.claims.lock().unwrap_or_else(|e| e.into_inner());
         let mut claims = Vec::new();
         for claim in mine.iter_mut().filter(|c| c.key.dimension == dimension) {
@@ -426,7 +426,7 @@ impl Lease {
         self.take_many(&[dimension])
     }
 
-    pub fn take_many(&mut self, dimensions: &[&'static str]) -> Self {
+    pub fn take_many(&self, dimensions: &[&'static str]) -> Self {
         let mut mine = self.claims.lock().unwrap_or_else(|e| e.into_inner());
         let mut taken = Vec::new();
         let mut kept = Vec::new();
@@ -573,6 +573,9 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         let mine = self.claims.get_mut().unwrap_or_else(|e| e.into_inner());
+        if mine.is_empty() {
+            return;
+        }
         let mut transaction = self.ledger.lock();
         let state = &mut *transaction.state;
         let mut released_table: Option<LogIdentity> = None;
@@ -659,7 +662,7 @@ impl ReservedPool {
     }
 
     pub fn try_borrow(self: &Arc<Self>, bytes: u64) -> Result<Loan, EngineError> {
-        let mut lease = self.lease.lock().unwrap_or_else(|e| e.into_inner());
+        let lease = self.lease.lock().unwrap_or_else(|e| e.into_inner());
         if lease.amount(self.dimension) < bytes {
             return Err(EngineError::ResourceExhausted {
                 resource: self.dimension,
@@ -689,7 +692,7 @@ impl ReservedPool {
         let mut changed = self.changed.subscribe();
         loop {
             {
-                let mut lease = self.lease.lock().unwrap_or_else(|e| e.into_inner());
+                let lease = self.lease.lock().unwrap_or_else(|e| e.into_inner());
                 if lease.amount(self.dimension) >= bytes {
                     return Ok(Loan {
                         lease: Some(lease.split_amount(self.dimension, bytes)),
@@ -719,7 +722,7 @@ mod tests {
     #[test]
     fn split_zero_resize_and_concurrent_reservations_conserve_capacity() {
         let ledger = Arc::new(Ledger::default());
-        let mut first = ledger
+        let first = ledger
             .reserve(
                 &mut ledger.lock(),
                 vec![Claim::global("bytes", 8, 8)],

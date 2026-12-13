@@ -6,11 +6,12 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use super::checkpoint_state::{CheckpointSample, CheckpointTicket, Cleanup, EnqueueBuild};
 use super::table_core::{
-    Table, check_available, compaction_update, compaction_work, failed, index_metadata_requested,
+    Table, check_available, compaction_update, compaction_work, index_metadata_requested,
     mark_service_failed,
 };
 use crate::checkpoint;
 use crate::domain::error::EngineError;
+use crate::write::failed;
 
 fn capture_build_input(table: &Table) -> Result<checkpoint::build::Input, EngineError> {
     let publication = table.publication.lock().map_err(|_| failed())?;
@@ -43,16 +44,12 @@ fn capture_build_input(table: &Table) -> Result<checkpoint::build::Input, Engine
             directories: view.directories.clone(),
             epoch: view.epoch,
             queryable: anchor.queryable,
-            roots: anchor.roots.clone(),
+            roots: Arc::default(),
             tail,
         });
-        let needs_overlay = anchor.overlay_checkpoint != c && view.directories.is_some();
-        return Ok(checkpoint::build::Input {
-            view: bounded,
-            needs_overlay,
-        });
+        return Ok(checkpoint::build::Input::HistoricalCut(bounded));
     }
-    Ok(checkpoint::build::Input::new(view.clone()))
+    Ok(checkpoint::build::Input::IndexedView(view.clone()))
 }
 
 pub(super) fn request_build(
@@ -62,7 +59,7 @@ pub(super) fn request_build(
     let gate = table.gate.lock().map_err(|_| failed())?;
     check_available(table, &gate)?;
     let input = capture_build_input(table)?;
-    let metadata_requested = index_metadata_requested(table, &input.view)?;
+    let metadata_requested = index_metadata_requested(table, input.capture())?;
     let mut state = table.checkpoint.lock().map_err(|_| failed())?;
     let ticket = match state.enqueue_build(
         input,
@@ -85,11 +82,18 @@ pub(super) fn request_build(
 }
 
 pub(super) fn sample(table: &Table) -> CheckpointSample {
+    let publication = table.publication.lock().unwrap_or_else(|e| e.into_inner());
     let mut sample = table
         .checkpoint
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .sample();
+    sample.pause_age = publication
+        .index
+        .pause
+        .as_ref()
+        .map(|p| p.started_at.elapsed());
+    drop(publication);
     table.checkpoint_timings.apply(&mut sample);
     sample
 }
@@ -148,7 +152,7 @@ pub(super) async fn discard_local(table: &Arc<Table>) -> Result<(), EngineError>
 
 pub(super) async fn turn(
     table: &Arc<Table>,
-    mut input: checkpoint::build::Input,
+    input: checkpoint::build::Input,
     permit: OwnedSemaphorePermit,
 ) {
     #[cfg(test)]
@@ -166,7 +170,7 @@ pub(super) async fn turn(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .record_build_started();
-    let mut directory = checkpoint::build::Directory::reserved(
+    let directory = checkpoint::build::Directory::reserved(
         std::path::PathBuf::from(&config.directory).join(crate::common::identity::fresh_id()),
         permit,
     );
@@ -178,79 +182,6 @@ pub(super) async fn turn(
             .expect("checkpoint test hook");
     }
     drop(cpu);
-    if input.needs_overlay
-        && let Some(directories) = input.view.directories().cloned()
-    {
-        let resolved = {
-            let _timer = crate::common::metrics::ElapsedMicros::start(
-                &table.checkpoint_timings.overlay_rebase_us,
-            );
-            async {
-                let workspace = Arc::new(
-                    tokio::time::timeout_at(
-                        deadline,
-                        table
-                            .service
-                            .handoff_workspace
-                            .borrow(table.service.config.write.index_workspace_bytes),
-                    )
-                    .await
-                    .map_err(|_| EngineError::MaintenanceDeadline {
-                        phase: "checkpoint anchor overlay",
-                    })??,
-                );
-                let prior = crate::visibility::ReadView {
-                    protection: input.view.protection.clone(),
-                    reader: None,
-                    schema: input.view.schema.clone(),
-                    history_format: input.view.history_format.clone(),
-                    base: input.view.base.clone(),
-                    directories: Some(directories.clone()),
-                    epoch: input.view.epoch,
-                    queryable: input.view.checkpoint(),
-                    roots: Arc::new(crate::index::IndexSnapshot::empty(&table.definition)),
-                    tail: input.view.tail.clone(),
-                };
-                let built = crate::index::snapshot::Built::from_rebased(
-                    (*input.view.roots).clone(),
-                    input.view.queryable(),
-                );
-                super::indexing::resolve_base(
-                    table,
-                    &prior,
-                    directories,
-                    built,
-                    workspace,
-                    deadline.into_std(),
-                )
-                .await
-            }
-            .await
-        };
-        match resolved {
-            Ok(resolved) => {
-                let mut view = (*input.view).clone();
-                view.roots = Arc::new(resolved.roots);
-                input.view = Arc::new(view);
-                input.needs_overlay = false;
-            }
-            Err(error) => {
-                let cleanup_failure = directory.blocking(|d| d.cleanup()).await.err();
-                let failure = checkpoint::build::Failure {
-                    error,
-                    debt: cleanup_failure.as_ref().map(|_| directory),
-                    cleanup_failure,
-                    utilization: checkpoint::Utilization::default(),
-                };
-                table
-                    .checkpoint
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .complete_build(&table.checkpoint_idle, Err(failure));
-                return;
-            }
-        }
-    }
     let built = backend.build(input, directory, config, deadline).await;
     table
         .checkpoint
@@ -276,18 +207,27 @@ pub(super) async fn finish_cleanup(
     table: &Arc<Table>,
     cleanup: Cleanup,
 ) -> Result<(), EngineError> {
-    let Cleanup {
-        mut directory,
-        proposal,
-        compacting,
-    } = cleanup;
-    let cleanup_bytes = directory.as_ref().map_or(0, |d| d.bytes);
+    let compacting = cleanup.compacting();
+    let cleanup_bytes = match &cleanup {
+        Cleanup::Empty => 0,
+        Cleanup::Directory(d) | Cleanup::Bundle { directory: d, .. } => d.bytes,
+    };
     #[cfg(test)]
     let hooks = table.clone();
     let result = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         hooks.cleanup_hooks.enter();
-        drop(proposal);
+        let mut directory = match cleanup {
+            Cleanup::Empty => None,
+            Cleanup::Directory(directory) => Some(directory),
+            Cleanup::Bundle {
+                directory,
+                proposal,
+            } => {
+                drop(proposal);
+                Some(directory)
+            }
+        };
         let outcome = directory.as_mut().map_or(Ok(()), |d| d.cleanup());
         (outcome, directory)
     })

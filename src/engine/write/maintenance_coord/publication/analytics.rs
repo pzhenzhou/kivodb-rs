@@ -6,13 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use tokio::task;
 
-use super::super::checkpoint_state::remote_error;
-use super::super::indexing;
-use super::super::proposal::{Proposal, Relocation};
-use super::super::table_core::{Table, failed};
 use super::current::resolve;
 use super::install::{hook, unpause};
-use super::{Pending, Remote, cpu, error, upload};
+use super::{PendingPublication, Remote, cpu, error, upload};
 use crate::api::CheckpointPhase;
 use crate::authority::{Current, Head};
 use crate::common::config::CURRENT_POINTER_BYTES;
@@ -25,6 +21,10 @@ use crate::object_store::{ObjectIdentity, ObjectKey, control};
 use crate::resources::{Claim, Lease, Loan, Retained};
 use crate::storage::analytics::{ObjectKind, ObjectRef};
 use crate::visibility::ReadView;
+use crate::write::checkpoint_state::{CatchUp, InstallMode, Step, UploadEvent, remote_error};
+use crate::write::proposal::{Proposal, Relocation};
+use crate::write::table_core::Table;
+use crate::write::{failed, indexing};
 use crate::{checkpoint, common};
 
 pub(super) async fn start_analytics(
@@ -34,7 +34,7 @@ pub(super) async fn start_analytics(
     id: String,
     proposal: Arc<dyn Proposal>,
 ) -> Result<RevisionToken, EngineError> {
-    let capture = proposal.view();
+    let capture = proposal.view().clone();
     if (!proposal.physical_rewrite()
         && (capture.base_manifest() != Some(&head.current.manifest)
             || capture.checkpoint() != head.current.checkpoint))
@@ -54,12 +54,7 @@ pub(super) async fn start_analytics(
     {
         return Err(checkpoint::corrupt("analytics publication parent"));
     }
-    if !table
-        .pk_source
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .available()
-    {
+    if !table.pk_source.lock().map_err(|_| failed())?.available() {
         return Err(EngineError::Unsupported {
             operation: "analytics PK reader",
         });
@@ -68,7 +63,7 @@ pub(super) async fn start_analytics(
     let deadline = table
         .checkpoint
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .map_err(|_| failed())?
         .require_round_deadline()?;
     hook(table, CheckpointPhase::Upload).await;
     let permit = cpu(table).await?;
@@ -95,8 +90,8 @@ pub(super) async fn start_analytics(
     table
         .checkpoint
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .record_freeze_stats(&stats, &head.current.history, &id);
+        .map_err(|_| failed())?
+        .record_upload(UploadEvent::Frozen(&stats, &head.current.history, &id));
     let mut frozen = result.map_err(|failure| match failure {
         EngineError::Object(source) => EngineError::RemotePublication {
             identity: Arc::new(head.current.history.clone()),
@@ -153,7 +148,9 @@ pub(super) async fn start_analytics(
     frozen.snapshot.validate(&table.definition)?;
     let pin = frozen.construction.adopt(manifest.clone())?;
     frozen.snapshot.lease = Some(Retained::new((frozen.snapshot.lease.take(), pin.clone())));
-    // The index turn must be able to finish while this publication waits for idle.
+    drop(frozen.construction);
+    drop(proposal);
+    // Handoff work borrows only the reserved maintenance workspace.
     let workspace = Arc::new(
         tokio::time::timeout_at(
             deadline,
@@ -172,82 +169,125 @@ pub(super) async fn start_analytics(
             phase: "analytics prepare",
         });
     }
-    // The fixed reservation covers every admitted survivor, including work
-    // accepted while artifact upload ran. Configuration proves R <= this cap.
-    let handoff = table.service.resources.reserve(
+    let snapshot = Arc::new(frozen.snapshot);
+    let advancing = snapshot.checkpoint > head.current.checkpoint;
+    let write = &table.service.config.write;
+    // Compaction owns its relocation estimate. For advancing checkpoints,
+    // protect the frozen shape before any irreversible remote operation.
+    let completion = if advancing {
+        IndexSnapshot::completion_bytes(
+            write,
+            snapshot.files.as_ref().map_or(0, |f| f.directory.len()),
+        )?
+    } else {
+        write.index_handoff_bytes
+    };
+    let mut handoff = table.service.resources.reserve(
         &mut table.service.resources.lock(),
         vec![Claim::global(
             "index handoff",
-            table.service.config.write.index_handoff_bytes,
-            table.service.config.write.index_handoff_pool_bytes,
+            completion,
+            write.index_handoff_pool_bytes,
         )],
-        "before analytics Q pause",
+        "before analytics handoff",
     )?;
-    let snapshot = Arc::new(frozen.snapshot);
-    let mut anchors = super::anchors::PreparedAnchors::default();
-    anchors.prepare(table, snapshot.checkpoint).await?;
-    let pre_resolved = if frozen.relocation.is_none() {
-        pre_resolve_survivors(table, &head, &snapshot, &manifest, &workspace, deadline).await?
+    let (prepared, mode) = if advancing {
+        table
+            .checkpoint
+            .lock()
+            .map_err(|_| failed())?
+            .set_step(Step::PrepareInstall);
+        hook(table, CheckpointPhase::PrepareInstall).await;
+        let seed = pre_resolve_survivors(table, &head, &snapshot, &workspace, deadline).await?;
+        let target = snapshot.checkpoint;
+        let (completed_h, mut roots, mask_bytes) = seed.map_or_else(
+            || (target, IndexSnapshot::empty(&table.definition), 0),
+            |s| (s.queryable, s.resolved, s.mask_bytes),
+        );
+        let tail = capture.tail().subinterval(target, target)?;
+        let template = ReadView {
+            protection: Some(pin),
+            reader: None,
+            schema: capture.schema.clone(),
+            history_format: capture.history_format.clone(),
+            base: Some(manifest.clone()),
+            directories: Some(snapshot),
+            epoch: 0,
+            queryable: target,
+            roots: Arc::new(IndexSnapshot::empty(&table.definition)),
+            tail,
+        };
+        drop(workspace);
+        roots.fund_handoff(&mut handoff, mask_bytes)?;
+        let state = CatchUp {
+            completed_h,
+            roots: Arc::new(roots),
+            work: None,
+            handoff,
+            mask_bytes,
+        };
+        (
+            Arc::new(template),
+            InstallMode::Advancing(Box::new(Mutex::new(Some(state)))),
+        )
     } else {
-        None
-    };
-    if tokio::time::Instant::now() >= deadline {
-        return Err(EngineError::MaintenanceDeadline {
-            phase: "analytics prepare",
-        });
-    }
-    let pause = common::identity::fresh_id();
-    let (previous, old) = {
-        let mut publication = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-        if publication.index.pause.is_some()
-            || publication.index.view.base.as_ref() != Some(&head.current.manifest)
+        let pause = common::identity::fresh_id();
+        let (previous, old) = {
+            let mut publication = table.publication.lock().map_err(|_| failed())?;
+            if publication.index.pause.is_some()
+                || publication.index.view.base.as_ref() != Some(&head.current.manifest)
+            {
+                return Err(checkpoint::corrupt("stale analytics parent"));
+            }
+            let mut checkpoint = table.checkpoint.lock().map_err(|_| failed())?;
+            let mut view = (*publication.index.view).clone();
+            view.epoch = view.epoch.checked_add(1).ok_or_else(failed)?;
+            let previous = Arc::new(view);
+            let old = mem::replace(&mut publication.index.view, previous.clone());
+            publication.index.pause = Some(crate::write::lanes::IndexPause {
+                started_at: std::time::Instant::now(),
+                id: pause.clone(),
+            });
+            checkpoint.set_step(Step::PrepareInstall);
+            (previous, old)
+        };
+        drop(old);
+        hook(table, CheckpointPhase::PrepareInstall).await;
+        let prepared = match prepare_analytics(
+            table,
+            previous,
+            snapshot,
+            manifest.clone(),
+            &pause,
+            handoff,
+            workspace,
+            deadline,
+            frozen.relocation,
+        )
+        .await
         {
-            return Err(checkpoint::corrupt("stale analytics parent"));
-        }
-        let mut view = (*publication.index.view).clone();
-        view.epoch += 1;
-        let previous = Arc::new(view);
-        let old = mem::replace(&mut publication.index.view, previous.clone());
-        publication.index.pause = Some(pause.clone());
-        (previous, old)
-    };
-    drop(old);
-    table
-        .checkpoint
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .mark_paused();
-    hook(table, CheckpointPhase::PrepareInstall).await;
-    let prepared = match prepare_analytics(
-        table,
-        previous,
-        snapshot,
-        manifest.clone(),
-        &pause,
-        handoff,
-        workspace,
-        deadline,
-        frozen.relocation,
-        pre_resolved,
-    )
-    .await
-    {
-        Ok(view) => {
-            let mut view = (*view).clone();
-            view.protection = Some(pin);
-            Arc::new(view)
-        }
-        Err(error) => {
+            Ok(mut view) => {
+                view.protection = Some(pin);
+                Arc::new(view)
+            }
+            Err(error) => {
+                unpause(table, &pause);
+                return Err(error);
+            }
+        };
+        if tokio::time::Instant::now() >= deadline {
             unpause(table, &pause);
-            return Err(error);
+            return Err(EngineError::MaintenanceDeadline {
+                phase: "analytics prepare",
+            });
         }
+        (prepared, InstallMode::Paused(pause))
     };
-    if let Err(error) = anchors.prepare(table, prepared.checkpoint()).await {
-        unpause(table, &pause);
-        return Err(error);
-    }
+    drop(capture);
     if tokio::time::Instant::now() >= deadline {
-        unpause(table, &pause);
+        if let Some(owner) = mode.pause() {
+            unpause(table, owner);
+        }
         return Err(EngineError::MaintenanceDeadline {
             phase: "analytics prepare",
         });
@@ -265,54 +305,58 @@ pub(super) async fn start_analytics(
     let bytes = match control::encode(&current, CURRENT_POINTER_BYTES) {
         Ok(bytes) => bytes,
         Err(error) => {
-            unpause(table, &pause);
+            if let Some(owner) = mode.pause() {
+                unpause(table, owner);
+            }
             return Err(remote_error(error));
         }
     };
-    let pending = Arc::new(Pending {
+    let authority = table
+        .service
+        .protection
+        .prepare_authority(&current, prepared.protection.as_deref())
+        .inspect_err(|_| {
+            if let Some(owner) = mode.pause() {
+                unpause(table, owner);
+            }
+        })?;
+    let pending = Arc::new(PendingPublication {
+        confirmed: Default::default(),
+        authority,
+        mode,
         catalog: frozen.catalog,
-        id,
         original: head,
         current,
         bytes,
         prepared,
-        pause,
         fence: Mutex::new(None),
     });
     table
         .checkpoint
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .map_err(|_| failed())?
         .set_pending_and_publish(pending.clone());
     hook(table, CheckpointPhase::Publish).await;
     #[cfg(test)]
-    super::super::recovery_crashpoint("before_cas");
-    let result = resolve(table, remote, pending, false, &anchors, deadline, remaining).await;
-    if !anchors.is_empty() {
-        super::release_roots(table, anchors).await;
-    }
-    result
+    crate::write::recovery_crashpoint("before_cas");
+    resolve(table, remote, pending, false, deadline, remaining).await
 }
-pub(super) struct PreResolvedSurvivors {
+struct PreResolvedSurvivors {
     queryable: u64,
-    source_roots: Arc<IndexSnapshot>,
     resolved: IndexSnapshot,
-    overlay_bytes: u64,
+    mask_bytes: u64,
 }
 
-/// Phase 1 of survivor rebase: resolve all currently-indexed survivors above
-/// `snapshot.checkpoint` against the immutable new base BEFORE setting
-/// `publication.index.pause`, so `Q` continues advancing uninterrupted.
+/// Seed one private endpoint against the new base before CAS. Q stays live.
 async fn pre_resolve_survivors(
     table: &Arc<Table>,
     head: &Head,
     snapshot: &Arc<DirectorySnapshot>,
-    manifest: &ObjectIdentity,
     workspace: &Arc<Loan>,
     deadline: tokio::time::Instant,
 ) -> Result<Option<PreResolvedSurvivors>, EngineError> {
-    let (pre_view, pre_pin) = {
-        let publication = table.publication.lock().unwrap_or_else(|e| e.into_inner());
+    let pre_view = {
+        let publication = table.publication.lock().map_err(|_| failed())?;
         if publication.index.pause.is_some()
             || publication.index.view.base.as_ref() != Some(&head.current.manifest)
         {
@@ -322,51 +366,32 @@ async fn pre_resolve_survivors(
         if view.queryable <= snapshot.checkpoint {
             return Ok(None);
         }
-        let pin = publication.runs.pin(
-            table.definition.identity().clone(),
-            snapshot.checkpoint,
-            view.queryable,
-        )?;
-        (view, pin)
+        view
     };
     let source = pre_view.roots.clone();
     let checkpoint = snapshot.checkpoint;
-    let rebased = super::on_cpu(table, move || source.rebase_survivors(checkpoint)).await?;
+    let mut rebased = super::on_cpu(table, move || source.rebase_survivors(checkpoint)).await?;
     if rebased.primary().is_empty() {
         return Ok(None);
     }
-    let prior = ReadView {
-        protection: pre_view.protection.clone(),
-        reader: None,
-        schema: pre_view.schema.clone(),
-        history_format: pre_view.history_format.clone(),
-        base: Some(manifest.clone()),
-        directories: Some(snapshot.clone()),
-        epoch: pre_view.epoch,
-        queryable: snapshot.checkpoint,
-        roots: Arc::new(IndexSnapshot::empty(&table.definition)),
-        tail: pre_pin,
-    };
-    let built = crate::index::snapshot::Built::from_rebased(rebased, pre_view.queryable);
-    let resolved = indexing::resolve_base(
+    let mask_bytes = indexing::resolve_base(
         table,
-        &prior,
+        crate::index::snapshot::BaseInput::Rebased,
         snapshot.clone(),
-        built,
+        &mut rebased,
         workspace.clone(),
         deadline.into_std(),
     )
     .await?;
     Ok(Some(PreResolvedSurvivors {
         queryable: pre_view.queryable,
-        source_roots: pre_view.roots.clone(),
-        resolved: resolved.roots,
-        overlay_bytes: resolved.overlay_bytes,
+        resolved: rebased,
+        mask_bytes,
     }))
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn prepare_analytics(
+async fn prepare_analytics(
     table: &Arc<Table>,
     previous: Arc<ReadView>,
     snapshot: Arc<DirectorySnapshot>,
@@ -376,15 +401,14 @@ pub(super) async fn prepare_analytics(
     workspace: Arc<Loan>,
     deadline: tokio::time::Instant,
     relocation: Option<Relocation>,
-    pre_resolved: Option<PreResolvedSurvivors>,
-) -> Result<Arc<ReadView>, EngineError> {
+) -> Result<ReadView, EngineError> {
     let mut idle = table.index_idle.subscribe();
     while !*idle.borrow_and_update() {
         idle.changed().await.map_err(error)?;
     }
     let pin = {
-        let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-        if p.index.pause.as_deref() != Some(pause) {
+        let p = table.publication.lock().map_err(|_| failed())?;
+        if p.index.pause.as_ref().map(|owner| owner.id.as_str()) != Some(pause) {
             return Err(checkpoint::corrupt("lost analytics pause"));
         }
         p.runs.pin(
@@ -393,7 +417,7 @@ pub(super) async fn prepare_analytics(
             previous.queryable,
         )?
     };
-    if let Some(relocation) = relocation {
+    let roots = if let Some(relocation) = relocation {
         let roots = previous.roots.clone();
         let schema = previous.schema.clone();
         let permit = cpu(table).await?;
@@ -451,134 +475,23 @@ pub(super) async fn prepare_analytics(
             .fetch_add(rows, Ordering::Relaxed);
         #[cfg(not(test))]
         let _ = rows;
-        return Ok(Arc::new(ReadView {
-            protection: previous.protection.clone(),
-            reader: None,
-            schema: previous.schema.clone(),
-            history_format: previous.history_format.clone(),
-            base: Some(manifest),
-            directories: Some(snapshot),
-            epoch: previous.epoch + 1,
-            queryable: previous.queryable,
-            roots: Arc::new(roots),
-            tail: pin,
-        }));
-    }
-    #[cfg(test)]
-    table.analytics_full_rebases.fetch_add(1, Ordering::Relaxed);
-    let (mut roots, overlay_bytes) = match pre_resolved {
-        Some(pre)
-            if previous.queryable == pre.queryable
-                && Arc::ptr_eq(&previous.roots, &pre.source_roots) =>
-        {
-            (pre.resolved, pre.overlay_bytes)
-        }
-        Some(pre) => {
-            let change = if previous.queryable > pre.queryable
-                && previous.queryable - pre.queryable
-                    <= table.service.config.write.index_max_revisions as u64
-            {
-                Some(pin.subinterval(pre.queryable, previous.queryable)?)
-            } else {
-                None
-            };
-            let source = previous.roots.clone();
-            let through = previous.queryable;
-            let checkpoint = snapshot.checkpoint;
-            let limit = table.service.config.write.index_workspace_bytes;
-            let (built, prepared) = super::on_cpu(table, move || {
-                let advanced = match change {
-                    Some(delta) => pre.resolved.advance_survivors(&source, &delta, limit)?,
-                    None => None,
-                };
-                let built = advanced.unwrap_or_else(|| {
-                    let mut roots = source.rebase_survivors(checkpoint);
-                    roots.inherit_overlay(&pre.resolved);
-                    crate::index::snapshot::Built::from_rebased(roots, through)
-                });
-                Ok::<_, EngineError>((built, pre.resolved))
-            })
-            .await??;
-            if built.roots.primary().is_empty() {
-                (built.roots, 0)
-            } else {
-                let prior = ReadView {
-                    protection: previous.protection.clone(),
-                    reader: None,
-                    schema: previous.schema.clone(),
-                    history_format: previous.history_format.clone(),
-                    base: Some(manifest.clone()),
-                    directories: Some(snapshot.clone()),
-                    epoch: previous.epoch,
-                    queryable: pre.queryable,
-                    roots: Arc::new(prepared),
-                    tail: pin.clone(),
-                };
-                let resolved = indexing::resolve_base(
-                    table,
-                    &prior,
-                    snapshot.clone(),
-                    built,
-                    workspace.clone(),
-                    deadline.into_std(),
-                )
-                .await?;
-                (
-                    resolved.roots,
-                    pre.overlay_bytes.saturating_add(resolved.overlay_bytes),
-                )
-            }
-        }
-        None => {
-            let source = previous.roots.clone();
-            let checkpoint = snapshot.checkpoint;
-            let rebased = super::on_cpu(table, move || source.rebase_survivors(checkpoint)).await?;
-            if rebased.primary().is_empty() {
-                (rebased, 0)
-            } else {
-                let prior = ReadView {
-                    protection: previous.protection.clone(),
-                    reader: None,
-                    schema: previous.schema.clone(),
-                    history_format: previous.history_format.clone(),
-                    base: Some(manifest.clone()),
-                    directories: Some(snapshot.clone()),
-                    epoch: previous.epoch,
-                    queryable: snapshot.checkpoint,
-                    roots: Arc::new(IndexSnapshot::empty(&table.definition)),
-                    tail: pin.clone(),
-                };
-                let built =
-                    crate::index::snapshot::Built::from_rebased(rebased, previous.queryable);
-                let resolved = indexing::resolve_base(
-                    table,
-                    &prior,
-                    snapshot.clone(),
-                    built,
-                    workspace.clone(),
-                    deadline.into_std(),
-                )
-                .await?;
-                (resolved.roots, resolved.overlay_bytes)
-            }
-        }
+        Arc::new(roots)
+    } else {
+        // Same-C coverage preserves physical positions and tail ownership.
+        #[cfg(test)]
+        table.analytics_full_rebases.fetch_add(1, Ordering::Relaxed);
+        previous.roots.clone()
     };
-    roots.adopt_overlay_handoff(handoff, overlay_bytes)?;
-    if tokio::time::Instant::now() >= deadline {
-        return Err(EngineError::MaintenanceDeadline {
-            phase: "analytics survivor rebase",
-        });
-    }
-    Ok(Arc::new(ReadView {
-        protection: previous.protection.clone(),
+    Ok(ReadView {
+        protection: None,
         reader: None,
         schema: previous.schema.clone(),
         history_format: previous.history_format.clone(),
         base: Some(manifest),
         directories: Some(snapshot),
-        epoch: previous.epoch + 1,
+        epoch: previous.epoch.checked_add(1).ok_or_else(failed)?,
         queryable: previous.queryable,
-        roots: Arc::new(roots),
+        roots,
         tail: pin,
-    }))
+    })
 }

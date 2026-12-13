@@ -17,6 +17,7 @@ use crate::checkpoint;
 use crate::common::config::CheckpointConfig;
 use crate::domain::error::EngineError;
 use crate::index::KeyCodec;
+use crate::index::base::CutHit;
 use crate::visibility::ReadView;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -27,14 +28,46 @@ pub(crate) struct Row {
     pub mutation: u64,
     pub payload_row: u64,
 }
+// Only the spill codec maps the directory position to numeric IPC columns.
+impl From<CutHit> for Row {
+    fn from(hit: CutHit) -> Self {
+        Self {
+            cluster: Vec::new(),
+            primary: Vec::new(),
+            revision: hit.position.shard as u64,
+            mutation: hit.position.row as u64,
+            payload_row: hit.ordinal,
+        }
+    }
+}
 impl Row {
+    pub(crate) fn into_hit(self) -> Result<CutHit, EngineError> {
+        if !self.primary.is_empty() || !self.cluster.is_empty() {
+            return Err(corrupt("winner in cut hit stream"));
+        }
+        Ok(CutHit {
+            position: crate::format::zonemap::FilePosition {
+                shard: usize::try_from(self.revision).map_err(|_| corrupt("cut shard"))?,
+                row: usize::try_from(self.mutation).map_err(|_| corrupt("cut row"))?,
+            },
+            ordinal: self.payload_row,
+        })
+    }
+
     fn bytes(&self) -> u64 {
         (self.cluster.len() + self.primary.len()) as u64 + 128
     }
 }
-pub(crate) struct Run {
-    path: PathBuf,
-    rows: u64,
+#[derive(Clone)]
+pub(crate) enum Run {
+    Resident {
+        directory: PathBuf,
+        batch: RecordBatch,
+    },
+    Spill {
+        path: PathBuf,
+        rows: u64,
+    },
 }
 pub(crate) struct Reader {
     reader: Option<StreamReader<File>>,
@@ -44,16 +77,43 @@ pub(crate) struct Reader {
     chunk_bytes: u64,
 }
 impl Run {
+    pub(crate) fn remove(
+        self,
+        dir: &mut super::super::build::Directory,
+    ) -> Result<(), EngineError> {
+        let Self::Spill { path, .. } = self else {
+            return Ok(());
+        };
+        let length = std::fs::metadata(&path).map_err(io)?.len();
+        std::fs::remove_file(path).map_err(io)?;
+        dir.bytes = dir.bytes.saturating_sub(length);
+        Ok(())
+    }
+
     pub(crate) fn dir(&self) -> PathBuf {
-        self.path
-            .parent()
-            .expect("sort run has parent directory")
-            .to_path_buf()
+        match self {
+            Self::Resident { directory, .. } => directory.clone(),
+            Self::Spill { path, .. } => path
+                .parent()
+                .expect("sort run has parent directory")
+                .to_path_buf(),
+        }
     }
 
     pub(crate) fn open(&self, chunk_bytes: u64) -> Result<Reader, EngineError> {
-        let reader =
-            StreamReader::try_new(File::open(&self.path).map_err(io)?, None).map_err(corrupt)?;
+        let (path, rows) = match self {
+            Self::Spill { path, rows } => (path, *rows),
+            Self::Resident { batch, .. } => {
+                return Ok(Reader {
+                    reader: None,
+                    batch: Some(batch.clone()),
+                    index: 0,
+                    remaining: batch.num_rows() as u64,
+                    chunk_bytes,
+                });
+            }
+        };
+        let reader = StreamReader::try_new(File::open(path).map_err(io)?, None).map_err(corrupt)?;
         if reader.schema() != schema() {
             return Err(corrupt("checkpoint sort schema"));
         }
@@ -61,17 +121,17 @@ impl Run {
             reader: Some(reader),
             batch: None,
             index: 0,
-            remaining: self.rows,
+            remaining: rows,
             chunk_bytes,
         })
     }
 
     /// Open the spill file without blocking the publication worker.
     pub(crate) async fn open_async(&self, chunk_bytes: u64) -> Result<Reader, EngineError> {
-        let run = Self {
-            path: self.path.clone(),
-            rows: self.rows,
-        };
+        if matches!(self, Self::Resident { .. }) {
+            return self.open(chunk_bytes);
+        }
+        let run = self.clone();
         task::spawn_blocking(move || run.open(chunk_bytes))
             .await
             .map_err(checkpoint::worker_error)?
@@ -119,6 +179,9 @@ impl Reader {
     }
 
     pub(crate) fn next(&mut self) -> Result<Option<Row>, EngineError> {
+        if self.reader.is_none() && self.remaining == 0 {
+            return Ok(None);
+        }
         if self.needs_batch() {
             let batch = self
                 .reader
@@ -136,6 +199,9 @@ impl Reader {
     /// consumes that bounded batch on the owning runtime worker. The caller
     /// owns completion; cancelling a batch read leaves this reader unusable.
     pub(crate) async fn next_async(&mut self) -> Result<Option<Row>, EngineError> {
+        if self.reader.is_none() && self.remaining == 0 {
+            return Ok(None);
+        }
         if self.needs_batch() {
             let mut reader = self
                 .reader
@@ -284,7 +350,7 @@ pub(crate) fn emit(
         writer.write(&batch(&rows)?).map_err(ipc_error)?;
     }
     writer.finish().map_err(ipc_error)?;
-    Ok(Run { path, rows: count })
+    Ok(Run::Spill { path, rows: count })
 }
 
 /// Select only final Tail winners at captured Q, then sort their references.
@@ -298,10 +364,7 @@ pub(crate) fn winners(
         .history_format()
         .ok_or_else(|| corrupt("missing analytics format"))?;
     let codec = KeyCodec::new(view.schema().limits());
-    let chunk = config.analytics_sort_chunk_bytes();
-    let mut runs = VecDeque::new();
-    let mut rows = Vec::new();
-    let mut bytes = 0;
+    let mut sorter = Sorter::default();
     std::fs::create_dir_all(&directory.path).map_err(io)?;
     for (primary, winner) in view.roots().primary() {
         if winner.stamp.revision <= view.checkpoint() || winner.stamp.revision > view.queryable() {
@@ -344,52 +407,103 @@ pub(crate) fn winners(
             mutation: winner.stamp.mutation_ordinal,
             payload_row: location.row,
         };
-        bound("sort single reference", row.bytes(), chunk)?;
-        if !rows.is_empty() && bytes + row.bytes() > chunk {
-            rows.sort_unstable();
-            let mut iter = rows.drain(..);
-            runs.push_back(emit(directory, config, chunk, || Ok(iter.next()))?);
-            bound("sort run descriptors", runs.len() as u64 * 256, chunk)?;
-            bytes = 0;
-        }
-        bytes += row.bytes();
-        rows.push(row);
+        sorter.push(row, directory, config)?;
     }
-    rows.sort_unstable();
-    if !rows.is_empty() || runs.is_empty() {
-        let mut iter = rows.into_iter();
-        runs.push_back(emit(directory, config, chunk, || Ok(iter.next()))?);
-    }
-    while runs.len() > 1 {
-        let left = runs.pop_front().ok_or_else(|| corrupt("sort left run"))?;
-        let right = runs.pop_front().ok_or_else(|| corrupt("sort right run"))?;
-        let mut a = left.open(chunk)?;
-        let mut b = right.open(chunk)?;
-        let mut x = a.next()?;
-        let mut y = b.next()?;
-        let merged = emit(directory, config, chunk, || {
-            if y.is_none() || x.as_ref().zip(y.as_ref()).is_some_and(|(x, y)| x <= y) {
-                let next = x.take();
-                x = a.next()?;
-                Ok(next)
-            } else {
-                let next = y.take();
-                y = b.next()?;
-                Ok(next)
-            }
-        })?;
-        drop((a, b));
-        for run in [left, right] {
-            let length = std::fs::metadata(&run.path).map_err(io)?.len();
-            std::fs::remove_file(&run.path).map_err(io)?;
-            directory.bytes = directory.bytes.saturating_sub(length);
-        }
-        runs.push_back(merged);
-    }
-    runs.pop_front()
-        .ok_or_else(|| corrupt("missing sorted run"))
+    sorter.finish_external(directory, config)
 }
 
+#[derive(Default)]
+pub(crate) struct Sorter {
+    runs: VecDeque<Run>,
+    rows: Vec<Row>,
+    bytes: u64,
+}
+impl Sorter {
+    fn flush(
+        &mut self,
+        directory: &mut super::super::build::Directory,
+        config: &CheckpointConfig,
+    ) -> Result<(), EngineError> {
+        let chunk = config.analytics_sort_chunk_bytes();
+        self.rows.sort_unstable();
+        let mut iter = self.rows.drain(..);
+        self.runs
+            .push_back(emit(directory, config, chunk, || Ok(iter.next()))?);
+        self.bytes = 0;
+        bound("sort run descriptors", self.runs.len() as u64 * 256, chunk)
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        row: Row,
+        directory: &mut super::super::build::Directory,
+        config: &CheckpointConfig,
+    ) -> Result<(), EngineError> {
+        let chunk = config.analytics_sort_chunk_bytes();
+        bound("sort single reference", row.bytes(), chunk)?;
+        if self.bytes + row.bytes() > chunk {
+            self.flush(directory, config)?;
+        }
+        self.bytes += row.bytes();
+        self.rows.push(row);
+        Ok(())
+    }
+
+    /// Cuts consume a bounded chunk in each stream. Reopen the same
+    /// immutable Arrow batch on retry. Once a spill starts, merge on disk.
+    pub(crate) fn finish(
+        mut self,
+        directory: &mut super::super::build::Directory,
+        config: &CheckpointConfig,
+    ) -> Result<Run, EngineError> {
+        if self.runs.is_empty() {
+            self.rows.sort_unstable();
+            return Ok(Run::Resident {
+                directory: directory.path.clone(),
+                batch: batch(&self.rows)?,
+            });
+        }
+        self.finish_external(directory, config)
+    }
+
+    fn finish_external(
+        mut self,
+        directory: &mut super::super::build::Directory,
+        config: &CheckpointConfig,
+    ) -> Result<Run, EngineError> {
+        if !self.rows.is_empty() || self.runs.is_empty() {
+            self.flush(directory, config)?;
+        }
+        let mut runs = self.runs;
+        let chunk = config.analytics_sort_chunk_bytes();
+        while runs.len() > 1 {
+            let left = runs.pop_front().ok_or_else(|| corrupt("sort left run"))?;
+            let right = runs.pop_front().ok_or_else(|| corrupt("sort right run"))?;
+            let mut a = left.open(chunk)?;
+            let mut b = right.open(chunk)?;
+            let mut x = a.next()?;
+            let mut y = b.next()?;
+            let merged = emit(directory, config, chunk, || {
+                if y.is_none() || x.as_ref().zip(y.as_ref()).is_some_and(|(x, y)| x <= y) {
+                    let next = x.take();
+                    x = a.next()?;
+                    Ok(next)
+                } else {
+                    let next = y.take();
+                    y = b.next()?;
+                    Ok(next)
+                }
+            })?;
+            drop((a, b));
+            for run in [left, right] {
+                run.remove(directory)?;
+            }
+            runs.push_back(merged);
+        }
+        runs.pop_front()
+            .ok_or_else(|| corrupt("missing sorted run"))
+    }
+}
 fn ipc_error(error: arrow_schema::ArrowError) -> EngineError {
     if let arrow_schema::ArrowError::IoError(_, ref source) = error
         && source.kind() == std::io::ErrorKind::StorageFull
@@ -429,6 +543,48 @@ pub(crate) fn concatenate(
 mod tests {
     use super::*;
     #[test]
+    fn fitting_cut_run_reopens_without_disk_and_overflow_matches() {
+        let temp = tempfile::tempdir().unwrap();
+        let permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .unwrap();
+        let mut dir =
+            super::super::super::build::Directory::reserved(temp.path().to_owned(), permit);
+        let mut cfg = CheckpointConfig::default();
+        let input: Vec<_> = (0..4096)
+            .map(|i| Row {
+                cluster: vec![],
+                primary: vec![i as u8; 192],
+                revision: i,
+                mutation: 0,
+                payload_row: 0,
+            })
+            .collect();
+        let mut expected = input.clone();
+        expected.sort_unstable();
+        for spill in [false, true] {
+            if spill {
+                cfg.memory_bytes = 8 << 20;
+            }
+            let mut sorter = Sorter::default();
+            for row in input.iter().rev() {
+                sorter.push(row.clone(), &mut dir, &cfg).unwrap();
+            }
+            let run = sorter.finish(&mut dir, &cfg).unwrap();
+            assert_eq!(dir.bytes > 0, spill);
+            for _ in 0..2 {
+                let mut reader = run.open(cfg.analytics_sort_chunk_bytes()).unwrap();
+                for row in &expected {
+                    assert_eq!(reader.next().unwrap().as_ref(), Some(row));
+                }
+                assert!(reader.next().unwrap().is_none());
+            }
+            run.remove(&mut dir).unwrap();
+            assert_eq!(dir.bytes, 0);
+        }
+    }
+
+    #[test]
     fn ipc_spill_is_bounded_and_truncated_runs_are_errors() {
         let dir = tempfile::tempdir().unwrap();
         let permit = Arc::new(tokio::sync::Semaphore::new(1))
@@ -455,10 +611,13 @@ mod tests {
             actual.push(row);
         }
         assert_eq!(expected, actual);
-        let length = std::fs::metadata(&run.path).unwrap().len();
+        let Run::Spill { path, .. } = &run else {
+            unreachable!()
+        };
+        let length = std::fs::metadata(path).unwrap().len();
         std::fs::OpenOptions::new()
             .write(true)
-            .open(&run.path)
+            .open(path)
             .unwrap()
             .set_len(length / 2)
             .unwrap();
@@ -483,3 +642,31 @@ mod tests {
 #[cfg(test)]
 #[path = "sort_tests.rs"]
 mod async_tests;
+
+#[test]
+fn single_rep_cut_hit_order_and_identity() {
+    use crate::format::zonemap::FilePosition;
+    let mut records = [(1, 0, 2), (0, 3, 1), (0, 3, 0)].map(|(shard, row, ordinal)| {
+        Row::from(CutHit {
+            position: FilePosition { shard, row },
+            ordinal,
+        })
+    });
+    records.sort();
+    let positions = records.map(|record| {
+        let hit = record.into_hit().unwrap();
+        (hit.position.shard, hit.position.row, hit.ordinal)
+    });
+    assert_eq!(positions, [(0, 3, 0), (0, 3, 1), (1, 0, 2)]);
+    assert!(
+        Row {
+            cluster: vec![],
+            primary: vec![1],
+            revision: 1,
+            mutation: 0,
+            payload_row: 0
+        }
+        .into_hit()
+        .is_err()
+    );
+}
