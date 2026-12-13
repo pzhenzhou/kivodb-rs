@@ -523,7 +523,6 @@ async fn full_revision_admits_put_then_delete() {
     use crate::api::{Delete, Writer};
     let dir = tempfile::tempdir().unwrap();
     let c = bounded_history(&dir);
-    assert_eq!(c.suffix_limits().global, 400000);
     let (_, service, tables) = tests::fixture(&c, &["shape"]).await;
     let t = &tables[0];
     let put = tests::batch((0..65536).collect());
@@ -538,11 +537,17 @@ async fn full_revision_admits_put_then_delete() {
         .await
         .unwrap();
     t.await_queryable(next.revision()).await.unwrap();
-    assert_eq!(
-        t.inner.service.resources.used(crate::write::suffix::KEYS),
-        65536
-    );
     assert_eq!(t.read_view().unwrap().roots().primary().len(), 65536);
+    assert_eq!(
+        t.read_view()
+            .unwrap()
+            .roots()
+            .live()
+            .values()
+            .map(|p| p.cardinality())
+            .sum::<u64>(),
+        0
+    );
     tests::close(&service, &tables).await;
 }
 
@@ -598,31 +603,60 @@ async fn legacy_wal_partial_drain() {
             "base={base} revisions={count} recovery={:?} Q retained={} keys={}",
             start.elapsed(),
             t.inner.service.resources.used("Q retained"),
-            t.inner.service.resources.used(crate::write::suffix::KEYS)
+            t.read_view().unwrap().roots().primary().len()
         );
-        if disjoint {
-            assert!(matches!(
-                t.try_submit_put(tests::batch(vec![0])),
-                Err(EngineError::ReservationRejected(_))
-            ));
-            tokio::time::timeout(Duration::from_secs(300), t.await_checkpoint(end.clone()))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(t.progress().unwrap().ingested(), end);
-            assert_eq!(
-                t.inner.service.resources.used(crate::write::suffix::KEYS),
-                0
-            );
-        } else {
-            assert_eq!(
-                t.inner.service.resources.used(crate::write::suffix::KEYS),
+        assert_eq!(
+            t.read_view().unwrap().roots().primary().len(),
+            if disjoint {
+                count as usize * 65536
+            } else {
                 65536
-            );
-            t.request_checkpoint().unwrap().wait().await.unwrap();
-            t.publish_checkpoint().unwrap().wait().await.unwrap();
-        }
+            }
+        );
+        t.request_maintenance().unwrap();
+        tokio::time::timeout(Duration::from_secs(300), t.await_checkpoint(end.clone()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.progress().unwrap().ingested(), end);
+        assert_eq!(t.progress().unwrap().checkpoint(), end);
         eprintln!("base={base} through first drain={:?}", start.elapsed());
         db.close().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn low_fanout_admits_over_four_hundred_thousand_distinct_keys() {
+    use crate::api::Writer;
+    let dir = tempfile::tempdir().unwrap();
+    let c = bounded_history(&dir);
+    let (_, service, tables) = tests::fixture(&c, &["credit"]).await;
+    let t = &tables[0];
+    // No publisher is attached. The base stays empty until all writes reach Q.
+    for start in (0..400000).step_by(10000) {
+        let put = t
+            .put(tests::batch((start..start + 10000).collect()))
+            .await
+            .unwrap();
+        t.await_queryable(put.revision()).await.unwrap();
+    }
+    let held = t.inner.service.resources.used("Q retained");
+    let raw = t.inner.publication.lock().unwrap().runs.bytes;
+    let view = t.read_view().unwrap();
+    eprintln!(
+        "checkpoint={} Q={} keys={} Q retained={held} raw={raw}",
+        view.checkpoint(),
+        view.queryable(),
+        view.roots().primary().len()
+    );
+    assert_eq!(view.checkpoint(), 0);
+    assert_eq!(view.roots().primary().len(), 400000);
+    assert!(held < 480 << 20 && raw < 256 << 20);
+    let ticket = t
+        .try_submit_put(tests::batch((400000..400100).collect()))
+        .unwrap();
+    let last = ticket.wait().await.unwrap();
+    t.await_queryable(last.revision()).await.unwrap();
+    assert_eq!(t.read_view().unwrap().roots().primary().len(), 400100);
+    tests::close(&service, &tables).await;
 }

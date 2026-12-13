@@ -382,15 +382,6 @@ pub(super) async fn turn(table: &Arc<Table>) {
         }
         return;
     }
-    if super::suffix::excess(table)
-        && (c == q
-            || !super::suffix::can_drain(table).unwrap_or_else(|_| {
-                mark_service_failed(&table.service);
-                false
-            }))
-    {
-        return;
-    }
     let (busy, ready, has_readers) = match compaction_work(table)
         .and_then(|work| Ok(work.lock().map_err(|_| failed())?.status()))
     {
@@ -456,14 +447,13 @@ pub(super) async fn turn(table: &Arc<Table>) {
                     .handoff_workspace
                     .available_bytes()
                     .is_ok_and(|bytes| bytes >= table.service.config.write.index_workspace_bytes),
-                HandoffCapacity::Index => {
+                HandoffCapacity::Index(required) => {
                     let pool = crate::resources::Pool::new(
                         table.service.resources.clone(),
                         "index handoff",
                         table.service.config.write.index_handoff_pool_bytes,
                     );
-                    pool.available_permits() as u64
-                        >= table.service.config.write.index_handoff_bytes
+                    pool.available_permits() as u64 >= *required
                 }
             };
             if !available {

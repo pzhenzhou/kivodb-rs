@@ -63,8 +63,6 @@ mod registry;
 mod runs;
 #[path = "foreground/service.rs"]
 mod service;
-#[path = "foreground/suffix.rs"]
-mod suffix;
 #[path = "foreground/table.rs"]
 mod table;
 #[path = "foreground/worker.rs"]

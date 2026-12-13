@@ -1,4 +1,5 @@
 //! Private endpoint reduction. A retry never changes the source of a partial revision.
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use tokio::time::Instant;
@@ -7,12 +8,14 @@ use super::{Table, failed};
 use crate::checkpoint::corrupt;
 use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
-use crate::index::KeyCodec;
+use crate::index::{EncodedKey, KeyCodec};
 use crate::resources::Loan;
+use crate::storage::runs::RawRecord;
 use crate::visibility::ReadView;
-use crate::wal::RecordBody;
+use crate::wal::{Mutation, RecordBody};
+use crate::write::checkpoint_local::LocalProgress;
 use crate::write::checkpoint_state::{CatchUp, CatchUpCursor, InProgress};
-use crate::write::indexing;
+use crate::write::indexing::{self, LookupBudget};
 
 pub(super) fn deadline() -> EngineError {
     EngineError::MaintenanceDeadline {
@@ -27,7 +30,7 @@ pub(super) async fn advance(
     snapshot: &Arc<DirectorySnapshot>,
     workspace: &Arc<Loan>,
     until: Instant,
-    progress: &mut crate::write::checkpoint_local::LocalProgress,
+    progress: &mut LocalProgress,
 ) -> Result<(), EngineError> {
     if state.completed_h > endpoint.queryable() {
         return Err(corrupt("regressing Q"));
@@ -45,121 +48,176 @@ pub(super) async fn advance(
                 ..Default::default()
             },
             source: endpoint,
-            working: (*state.roots).clone(),
         });
     }
-    let cfg = &table.service.config.write;
-    let width = indexing::lookup_width(table)?;
-    let mut started = Instant::now();
-    let mut revisions = 0;
-    let mut bytes = 0u64;
+    let budget = indexing::lookup_budget(table)?;
     loop {
-        let work = state.work.as_mut().ok_or_else(failed)?;
+        let work = state.work.as_ref().ok_or_else(failed)?;
         if work.cursor.completed_rev == work.source.queryable() {
             break;
         }
         if Instant::now() >= until {
             return Err(deadline());
         }
-        let cursor = &mut work.cursor;
-        let raw = work
-            .delta
-            .record(cursor.completed_rev + 1)
-            .cloned()
-            .ok_or_else(|| corrupt("missing handoff revision"))?;
-        let rows = match &raw.record.body {
-            RecordBody::Data { mutations, .. } => mutations.as_slice(),
-            RecordBody::Schema { .. } => &[],
-        };
-        let end = rows
-            .len()
-            .min(cursor.in_rev_mutation_offset.saturating_add(width));
-        let slice = &rows[cursor.in_rev_mutation_offset..end];
-        let mut keys = Vec::with_capacity(slice.len());
-        let schema = &table.definition;
-        let codec = KeyCodec::new(schema.limits());
-        for m in slice {
-            let logical = m.primary_key.as_slice();
-            let (key, _) = work
-                .source
-                .roots
-                .primary()
-                .get_key_value(logical)
-                .ok_or_else(|| corrupt("handoff source key absent"))?;
-            if !work.working.primary().contains_key(logical) {
-                keys.push(
-                    codec
-                        .physical_primary(schema, snapshot.format.layout(), key)
-                        .map_err(crate::checkpoint::key_error)?,
-                );
-            }
-        }
-        if !keys.is_empty() {
-            keys.sort_unstable();
-            keys.dedup();
+        let batch = stage(table, snapshot, work, &state.roots, budget)?;
+        if !batch.keys.is_empty() {
             table
                 .checkpoint
                 .lock()
                 .map_err(|_| failed())?
                 .record_local(progress.sample(Some(state)));
-            let work = state.work.as_mut().ok_or_else(failed)?;
             let results = indexing::resolve_base_for_handoff(
                 table,
                 snapshot.clone(),
-                &keys,
+                &batch.keys,
                 workspace.clone(),
                 until.into_std(),
             )
             .await?;
-            for (_, location) in results {
-                if let Some(location) = location {
-                    work.working.hide_base(schema, &location, &state.roots)?;
-                }
+            let roots = Arc::get_mut(&mut state.roots).ok_or_else(failed)?;
+            roots.begin_coverage(snapshot, roots.primary().is_empty());
+            let mut masks = 0;
+            for location in results.iter().filter_map(|(_, hit)| hit.as_ref()) {
+                masks += roots.hide_survivor(&table.definition, location)?;
             }
+            roots.remember_batch(snapshot, results, masks);
+            state.mask_bytes += masks;
         }
         let work = state.work.as_mut().ok_or_else(failed)?;
-        let cursor = &mut work.cursor;
-        // All keys exist in the fixed endpoint and all masks have succeeded.
-        for m in slice {
-            work.working
-                .copy_winner(&work.source.roots, &m.primary_key)?;
-        }
-        if cursor.in_rev_mutation_offset == 0 {
-            work.working.retain_revision(&raw);
-        }
-        cursor.in_rev_mutation_offset = end;
-        if end == rows.len() {
-            cursor.completed_rev = raw.record.revision;
-            cursor.in_rev_mutation_offset = 0;
-            revisions += 1;
-            bytes = bytes.saturating_add(raw.logical_bytes);
-        }
-        progress.slices += 1;
-        if end < rows.len() || cfg.index_turn_full(revisions, bytes, started.elapsed()) {
+        let roots = Arc::get_mut(&mut state.roots).ok_or_else(failed)?;
+        commit(work, roots, batch.end, progress)?;
+        roots.fund_handoff(&mut state.handoff, state.mask_bytes)?;
+        if work.cursor.completed_rev < work.source.queryable() {
             tokio::task::yield_now().await;
-            started = Instant::now();
-            revisions = 0;
-            bytes = 0;
         }
     }
     let done = state.work.take().ok_or_else(failed)?;
     state.completed_h = done.source.queryable();
-    let old = std::mem::replace(&mut state.roots, Arc::new(done.working));
-    super::release_roots(table, (old, done.source, done.delta)).await;
+    super::release_roots(table, done).await;
     Ok(())
 }
 
-pub(super) struct PreparedView {
-    pub view: Arc<ReadView>,
-    pub lease_bytes: u64,
+/// The end cursor is tentative until every predecessor mask succeeds.
+struct Batch {
+    end: CatchUpCursor,
+    keys: Vec<EncodedKey>,
+}
+
+fn mutations(raw: &RawRecord) -> &[Mutation] {
+    match &raw.record.body {
+        RecordBody::Data { mutations, .. } => mutations,
+        RecordBody::Schema { .. } => &[],
+    }
+}
+
+fn stage(
+    table: &Table,
+    snapshot: &DirectorySnapshot,
+    work: &InProgress,
+    roots: &crate::index::IndexSnapshot,
+    mut budget: LookupBudget,
+) -> Result<Batch, EngineError> {
+    let cfg = &table.service.config;
+    let started = Instant::now();
+    let mut bytes = 0u64;
+    let fragment_limit = budget.keys_left();
+    let mut end = work.cursor;
+    let mut keys = Vec::new();
+    let mut seen = BTreeSet::new();
+    let codec = KeyCodec::new(table.definition.limits());
+    'batch: while end.completed_rev < work.source.queryable() {
+        let raw = work
+            .delta
+            .record(end.completed_rev + 1)
+            .ok_or_else(|| corrupt("missing handoff revision"))?;
+        let revisions = (end.completed_rev - work.cursor.completed_rev) as usize;
+        bytes = bytes.saturating_add(raw.logical_bytes);
+        if revisions > 0
+            && cfg
+                .write
+                .index_turn_full(revisions, bytes, started.elapsed())
+        {
+            break;
+        }
+        let rows = mutations(raw);
+        // Also bound a single revision made entirely of repeated or known keys.
+        let limit = rows
+            .len()
+            .min(end.in_rev_mutation_offset.saturating_add(fragment_limit));
+        for row in &rows[end.in_rev_mutation_offset..limit] {
+            let logical = row.primary_key.as_slice();
+            if !roots.primary().contains_key(logical) && seen.insert(logical) {
+                if !budget.try_add(logical.len()) {
+                    break 'batch;
+                }
+                let (key, _) = work
+                    .source
+                    .roots
+                    .primary()
+                    .get_key_value(logical)
+                    .ok_or_else(|| corrupt("handoff source key absent"))?;
+                keys.push(
+                    codec
+                        .physical_primary(&table.definition, snapshot.format.layout(), key)
+                        .map_err(crate::checkpoint::key_error)?,
+                );
+            }
+            end.in_rev_mutation_offset += 1;
+        }
+        if end.in_rev_mutation_offset < rows.len() {
+            break;
+        }
+        end.completed_rev += 1;
+        end.in_rev_mutation_offset = 0;
+    }
+    if end == work.cursor {
+        return Err(corrupt("oversized handoff key"));
+    }
+    keys.sort_unstable();
+    Ok(Batch { end, keys })
+}
+
+/// Replay only the admitted slices. A zero-row revision also owns one charge.
+fn commit(
+    work: &mut InProgress,
+    roots: &mut crate::index::IndexSnapshot,
+    end: CatchUpCursor,
+    progress: &mut LocalProgress,
+) -> Result<(), EngineError> {
+    let cursor = &mut work.cursor;
+    while *cursor != end {
+        let raw = work
+            .delta
+            .record(cursor.completed_rev + 1)
+            .ok_or_else(|| corrupt("missing handoff revision"))?;
+        let rows = mutations(raw);
+        let limit = if cursor.completed_rev == end.completed_rev {
+            end.in_rev_mutation_offset
+        } else {
+            rows.len()
+        };
+        for row in &rows[cursor.in_rev_mutation_offset..limit] {
+            roots.copy_winner(&work.source.roots, &row.primary_key)?;
+        }
+        if cursor.in_rev_mutation_offset == 0 {
+            roots.retain_revision(raw);
+        }
+        progress.slices += 1;
+        if limit == rows.len() {
+            cursor.completed_rev += 1;
+            cursor.in_rev_mutation_offset = 0;
+        } else {
+            cursor.in_rev_mutation_offset = limit;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn prepare(
-    state: &mut CatchUp,
+    state: &CatchUp,
     template: &ReadView,
     source: &ReadView,
-) -> Result<PreparedView, EngineError> {
-    let bytes = Arc::make_mut(&mut state.roots).adopt_overlay_handoff(&state.handoff)?;
+) -> Result<Arc<ReadView>, EngineError> {
     let mut next = template.clone();
     next.tail = source
         .tail()
@@ -170,8 +228,5 @@ pub(super) fn prepare(
         .epoch
         .checked_add(1)
         .ok_or_else(|| corrupt("index epoch overflow"))?;
-    Ok(PreparedView {
-        view: Arc::new(next),
-        lease_bytes: bytes,
-    })
+    Ok(Arc::new(next))
 }

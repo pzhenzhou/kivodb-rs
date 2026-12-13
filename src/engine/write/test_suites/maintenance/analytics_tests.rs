@@ -405,11 +405,6 @@ async fn analytics_q_failure_interval_model_stale_capture_and_close() {
     table.put(batch(vec![100])).await.unwrap();
     source.entered.acquire().await.unwrap().forget();
     let reserved = table.inner.service.resources.used("Q retained");
-    let pending = table
-        .inner
-        .service
-        .resources
-        .used(crate::write::suffix::KEYS);
     {
         let mut p = table.inner.publication.lock().unwrap();
         let mut view = (*p.index.view).clone();
@@ -422,14 +417,6 @@ async fn analytics_q_failure_interval_model_stale_capture_and_close() {
     assert_eq!(table.read_view().unwrap().queryable(), old.queryable());
     assert!(table.index_sample().stale_builds > 0);
     assert_eq!(table.inner.service.resources.used("Q retained"), reserved);
-    assert_eq!(
-        table
-            .inner
-            .service
-            .resources
-            .used(crate::write::suffix::KEYS),
-        pending
-    );
     let closing = table.clone();
     let close = tokio::spawn(async move { closing.close().await });
     tokio::task::yield_now().await;

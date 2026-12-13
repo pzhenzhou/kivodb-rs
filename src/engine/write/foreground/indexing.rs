@@ -4,11 +4,12 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::table_core::Table;
+use crate::common::config::KivoConfig;
 use crate::common::metrics::ElapsedMicros;
 use crate::domain::error::EngineError;
 use crate::index::IndexSnapshot;
 use crate::index::snapshot::BaseInput;
-use crate::resources::{Lease, Retained};
+use crate::resources::Retained;
 pub use crate::visibility::ReadView;
 
 pub(super) enum Mode {
@@ -185,7 +186,7 @@ pub(super) async fn turn(table: &Arc<Table>, mode: Mode) {
         }
         built.roots.retain_generation(generation.clone());
     }
-    match publish(table, &previous, captured_i, built, &shrinks, dispatch) {
+    match publish(table, &previous, captured_i, built, dispatch) {
         Ok(replaced) => {
             // Publication accepted this input. Until now a stale build could
             // still need every byte for a retry against a different base.
@@ -223,15 +224,63 @@ pub(super) async fn turn(table: &Arc<Table>, mode: Mode) {
         }
     }
 }
-pub(super) fn lookup_width(table: &Table) -> Result<usize, EngineError> {
-    let config = &table.service.config;
-    let width = config.lookup_width(table.definition.limits().max_key_bytes);
-    if width == 0 {
-        return Err(EngineError::ResourceExhausted {
-            resource: "Q lookup slice",
-        });
+
+/// One exact lookup slice. The output buffers can coexist even when the
+/// primary is short and its predecessor has maximum-length cluster bounds.
+#[derive(Clone, Copy)]
+pub(super) struct LookupBudget {
+    keys_left: usize,
+    bytes_left: u64,
+}
+
+impl LookupBudget {
+    const COVERED: u64 = 17_488;
+    const UNCOVERED: u64 = 1_280;
+
+    fn cost(len: usize) -> u64 {
+        (len as u64)
+            .saturating_mul(7)
+            .saturating_add(Self::COVERED + Self::UNCOVERED)
     }
-    Ok(width)
+
+    pub(super) fn new(config: &KivoConfig, max_key_bytes: usize) -> Option<Self> {
+        let workspace = config.write.index_workspace_bytes;
+        let bytes_left = (workspace / 8).min(8 << 20);
+        if Self::cost(max_key_bytes) > bytes_left {
+            return None;
+        }
+        // The covered result (4K + fixed) dominates the fallback (3K + fixed).
+        let max_result = 4 * max_key_bytes as u64 + Self::COVERED;
+        let keys_left = config.lookup_key_limit(max_result);
+        (keys_left > 0).then_some(Self {
+            keys_left,
+            bytes_left,
+        })
+    }
+
+    pub(super) fn keys_left(&self) -> usize {
+        self.keys_left
+    }
+
+    pub(super) fn try_add(&mut self, encoded_len: usize) -> bool {
+        let bytes = Self::cost(encoded_len);
+        if self.keys_left == 0 || self.bytes_left < bytes {
+            return false;
+        }
+        self.keys_left -= 1;
+        self.bytes_left -= bytes;
+        true
+    }
+}
+
+pub(super) fn lookup_budget(table: &Table) -> Result<LookupBudget, EngineError> {
+    LookupBudget::new(
+        &table.service.config,
+        table.definition.limits().max_key_bytes,
+    )
+    .ok_or(EngineError::ResourceExhausted {
+        resource: "Q lookup slice",
+    })
 }
 
 pub(super) async fn resolve_base(
@@ -259,20 +308,29 @@ pub(super) async fn resolve_base(
         BaseInput::Foreground { previous, new_keys } => (previous, new_keys, None),
         BaseInput::Rebased => (&empty, &[][..], Some(roots.primary().clone())),
     };
-    let mut keys_left = keys.iter().chain(rebased.iter().flat_map(|map| map.keys()));
-    let width = lookup_width(table)?;
+    roots.begin_coverage(&snapshot, prior.primary().is_empty());
+    let mut keys_left = keys
+        .iter()
+        .chain(rebased.as_ref().unwrap_or(empty.primary()).keys());
+    let mut next = keys_left.next();
+    let budget = lookup_budget(table)?;
     let codec = crate::index::KeyCodec::new(schema.limits());
-    loop {
-        let mut keys = Vec::with_capacity(width);
-        for key in keys_left.by_ref().take(width) {
+    while next.is_some() {
+        let mut slice = budget;
+        let mut keys = Vec::new();
+        // The physical permutation preserves the encoded length.
+        while let Some(key) = next
+            && slice.try_add(key.as_bytes().len())
+        {
             keys.push(codec.physical_primary(schema, layout, key).map_err(|e| {
                 EngineError::Corruption {
                     reason: e.to_string(),
                 }
             })?);
+            next = keys_left.next();
         }
         if keys.is_empty() {
-            break;
+            return Err(crate::checkpoint::corrupt("oversized indexed key"));
         }
         keys.sort_unstable();
         if rebased.is_none() && table.index_stopped.load(Ordering::Acquire) {
@@ -290,10 +348,20 @@ pub(super) async fn resolve_base(
             deadline,
         )
         .await?;
-        for (_, value) in results {
-            if let Some(location) = value {
-                bytes = bytes.saturating_add(roots.hide_base(schema, &location, prior)?);
-            }
+        let mut masks = 0;
+        for location in results.iter().filter_map(|(_, hit)| hit.as_ref()) {
+            masks += if rebased.is_some() {
+                roots.hide_survivor(schema, location)?
+            } else {
+                roots.hide_base(schema, location, prior)?
+            };
+        }
+        let evidence = roots.remember_batch(&snapshot, results, masks);
+        bytes += masks;
+        if rebased.is_some() {
+            roots.bound_coverage(bytes);
+        } else {
+            bytes += evidence;
         }
     }
     Ok(bytes)
@@ -371,11 +439,10 @@ fn publish(
     previous: &ReadView,
     captured_i: u64,
     built: crate::index::snapshot::Built,
-    shrinks: &[(Arc<Lease>, u64)],
     dispatch: Duration,
 ) -> Result<Arc<ReadView>, Box<(Option<EngineError>, crate::index::snapshot::Built)>> {
     let publish_start = Instant::now();
-    let (replaced, excess_keys) = {
+    let replaced = {
         let mut p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
         if table.index_stopped.load(Ordering::Acquire)
             || p.index.pause.is_some()
@@ -447,12 +514,9 @@ fn publish(
             p.index.anchor_rows = 0;
         }
         let old = std::mem::replace(&mut p.index.view, view);
-        let added = (p.index.view.roots.primary().len() - old.roots.primary().len()) as u64;
-        let excess_keys = super::suffix::indexed(&mut p.index, shrinks, added);
         p.index.sample.publication += publish_start.elapsed();
-        (old, excess_keys)
+        old
     };
-    drop(excess_keys);
     log::debug!(target: "kivodb::write", table:debug = table.definition.identity(),
         indexed = built.through; "published indexed prefix");
     Ok(replaced)

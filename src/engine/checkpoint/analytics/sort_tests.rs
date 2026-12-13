@@ -34,7 +34,7 @@ fn fixture() -> Fixture {
     writer.finish().unwrap();
     Fixture {
         _directory: directory,
-        run: Run { path, rows: 2 },
+        run: Run::Spill { path, rows: 2 },
         rows,
     }
 }
@@ -56,8 +56,11 @@ async fn async_spill_reads_match_synchronous_rows_across_batches() {
 async fn async_spill_reads_reject_both_missing_and_extra_rows() {
     let fixture = fixture();
     for advertised in [1, 3] {
-        let run = Run {
-            path: fixture.run.path.clone(),
+        let Run::Spill { path, .. } = &fixture.run else {
+            unreachable!()
+        };
+        let run = Run::Spill {
+            path: path.clone(),
             rows: advertised,
         };
         let mut reader = run.open_async(4096).await.unwrap();

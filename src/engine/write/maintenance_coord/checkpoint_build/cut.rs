@@ -1,20 +1,22 @@
-//! External reduction of a historical cut. Only the directory owns spill files.
+//! Reduce historical winners from pinned records. Only the directory owns spill files.
 //! Reopen both sorted streams for every freeze attempt.
 use std::sync::Arc;
 
 use tokio::time::Instant;
 
-use crate::checkpoint::analytics::sort::{CutHit, Reader, Row, Run, Sorter};
+use crate::checkpoint::analytics::sort::{Reader, Row, Run, Sorter};
 use crate::checkpoint::build::Directory;
 use crate::checkpoint::{corrupt, io, key_error};
 use crate::common::config::CheckpointConfig;
 use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
 use crate::format::page::FileKey;
+use crate::index::base::CutHit;
 use crate::index::{EncodedKey, KeyCodec};
 use crate::resources::Loan;
 use crate::visibility::ReadView;
 use crate::wal::{MutationKind, RecordBody};
+use crate::write::indexing::{self, LookupBudget};
 use crate::write::table_core::Table;
 
 pub(super) struct Cut {
@@ -26,6 +28,89 @@ pub(super) struct Cut {
 pub(super) struct Prepared {
     pub sorted: Run,
     pub cut: Option<Cut>,
+}
+
+// The primary pass borrows keys from the pinned records. Keep only row
+// references while they fit one sort chunk. Oversized cuts use the same
+// external ordering by logical key, revision and mutation ordinal.
+enum Winners<'a> {
+    Borrowed(std::vec::IntoIter<(&'a [u8], u64, usize)>),
+    External {
+        run: Run,
+        reader: Box<Reader>,
+        next: Option<Row>,
+    },
+}
+
+impl<'a> Winners<'a> {
+    fn open(
+        view: &'a ReadView,
+        dir: &mut Directory,
+        cfg: &CheckpointConfig,
+    ) -> Result<Self, EngineError> {
+        let chunk = cfg.analytics_sort_chunk_bytes();
+        let count = view
+            .tail()
+            .records()
+            .map(|raw| match &raw.record.body {
+                RecordBody::Data { mutations, .. } => mutations.len(),
+                _ => 0,
+            })
+            .sum::<usize>();
+        if count > chunk as usize / size_of::<(&[u8], u64, usize)>() {
+            let run = primary_run(view, dir, cfg)?;
+            let mut reader = Box::new(run.open(chunk)?);
+            let next = reader.next()?;
+            return Ok(Self::External { run, reader, next });
+        }
+        let mut refs = Vec::with_capacity(count);
+        for raw in view.tail().records() {
+            if let RecordBody::Data { mutations, .. } = &raw.record.body {
+                for (ordinal, m) in mutations.iter().enumerate() {
+                    refs.push((m.primary_key.as_slice(), raw.record.revision, ordinal));
+                }
+            }
+        }
+        refs.sort_unstable();
+        Ok(Self::Borrowed(refs.into_iter()))
+    }
+
+    fn next(&mut self) -> Result<Option<Row>, EngineError> {
+        match self {
+            Self::Borrowed(rows) => {
+                let Some((key, mut revision, mut ordinal)) = rows.next() else {
+                    return Ok(None);
+                };
+                while rows.as_slice().first().is_some_and(|row| row.0 == key) {
+                    (_, revision, ordinal) = rows.next().ok_or_else(|| corrupt("cut order"))?;
+                }
+                Ok(Some(Row {
+                    cluster: Vec::new(),
+                    primary: key.to_vec(),
+                    revision,
+                    mutation: ordinal as u64,
+                    payload_row: 0,
+                }))
+            }
+            Self::External { reader, next, .. } => {
+                while let Some(row) = next.take() {
+                    *next = reader.next()?;
+                    if next.as_ref().is_none_or(|n| n.primary != row.primary) {
+                        return Ok(Some(row));
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn remove(self, dir: &mut Directory) -> Result<(), EngineError> {
+        if let Self::External { run, reader, .. } = self {
+            drop(reader);
+            run.remove(dir)?;
+        }
+        Ok(())
+    }
 }
 
 fn primary_run(
@@ -62,10 +147,15 @@ struct Lookup<'a> {
     workspace: Arc<Loan>,
     deadline: Instant,
     keys: Vec<EncodedKey>,
-    hits: Sorter,
+    budget: LookupBudget,
 }
 impl Lookup<'_> {
-    fn flush(&mut self, dir: &mut Directory, cfg: &CheckpointConfig) -> Result<(), EngineError> {
+    fn flush(
+        &mut self,
+        hits: &mut Sorter,
+        dir: &mut Directory,
+        cfg: &CheckpointConfig,
+    ) -> Result<(), EngineError> {
         if self.keys.is_empty() {
             return Ok(());
         }
@@ -79,15 +169,14 @@ impl Lookup<'_> {
         let _timer = crate::common::metrics::ElapsedMicros::start(
             &self.table.checkpoint_timings.overlay_rebase_us,
         );
-        let results = tokio::runtime::Handle::current().block_on(
-            crate::write::indexing::resolve_base_for_handoff(
+        let results =
+            tokio::runtime::Handle::current().block_on(indexing::resolve_base_for_handoff(
                 self.table,
                 self.snapshot.clone(),
                 &keys,
                 self.workspace.clone(),
                 self.deadline.into_std(),
-            ),
-        )?;
+            ))?;
         for (_, value) in results {
             let Some(hit) = value else { continue };
             // A position in the captured immutable directory identifies the
@@ -96,7 +185,7 @@ impl Lookup<'_> {
                 .directory
                 .position(hit.file_key.file_id())
                 .ok_or_else(|| corrupt("cut file position"))?;
-            self.hits.push(
+            hits.push(
                 CutHit {
                     position: *pos,
                     ordinal: hit.ordinal,
@@ -124,14 +213,29 @@ pub(super) fn build(
         .directories()
         .ok_or_else(|| corrupt("cut directories"))?;
     let codec = KeyCodec::new(view.schema().limits());
-    let primary = primary_run(view, dir, cfg)?;
-    let mut rows = primary.open(cfg.analytics_sort_chunk_bytes())?;
+    std::fs::create_dir_all(&dir.path).map_err(io)?;
+    let mut rows = Winners::open(view, dir, cfg)?;
     let mut data = Sorter::default();
     let mut deletes = Sorter::default();
-    let mut lookup = if snapshot
-        .files
-        .as_ref()
-        .is_some_and(|f| !f.directory.is_empty())
+    // A captured cut is a subset of Q. A different installed directory
+    // invalidates both positive positions and negative evidence.
+    let indexed = table
+        .publication
+        .lock()
+        .map_err(|_| crate::write::failed())?
+        .index
+        .view
+        .clone();
+    let coverage = indexed
+        .roots()
+        .predecessors(snapshot)
+        .filter(|_| indexed.queryable() >= view.queryable());
+    let mut hits = Sorter::default();
+    let mut lookup = if coverage.is_none()
+        && snapshot
+            .files
+            .as_ref()
+            .is_some_and(|f| !f.directory.is_empty())
     {
         let workspace = tokio::runtime::Handle::current().block_on(async {
             tokio::time::timeout_at(
@@ -152,18 +256,13 @@ pub(super) fn build(
             workspace: Arc::new(workspace),
             deadline,
             keys: Vec::new(),
-            hits: Sorter::default(),
+            budget: indexing::lookup_budget(table)?,
         })
     } else {
         None
     };
     let mut bound = None;
-    let mut next = rows.next()?;
-    while let Some(mut winner) = next {
-        next = rows.next()?;
-        if next.as_ref().is_some_and(|n| n.primary == winner.primary) {
-            continue;
-        }
+    while let Some(mut winner) = rows.next()? {
         if Instant::now() >= deadline {
             return Err(EngineError::MaintenanceDeadline {
                 phase: "cut winners",
@@ -183,10 +282,12 @@ pub(super) fn build(
             .get(winner.mutation as usize)
             .ok_or_else(|| corrupt("cut mutation"))?;
         if mutation.primary_key != winner.primary
-            || mutation.payload_row.unwrap_or(u64::MAX) != winner.payload_row
+            || (matches!(rows, Winners::External { .. })
+                && mutation.payload_row.unwrap_or(u64::MAX) != winner.payload_row)
         {
             return Err(corrupt("cut identity"));
         }
+        winner.payload_row = mutation.payload_row.unwrap_or(u64::MAX);
         let key = codec
             .physical_primary(
                 view.schema(),
@@ -195,11 +296,19 @@ pub(super) fn build(
             )
             .map_err(key_error)?;
         winner.primary = key.as_bytes().to_vec();
-        if let Some(request) = &mut lookup {
-            request.keys.push(key);
-            if request.keys.len() == crate::write::indexing::lookup_width(table)? {
-                request.flush(dir, cfg)?;
+        if let Some(evidence) = coverage {
+            if let Some(hit) = evidence.hit(&key) {
+                hits.push(hit.into(), dir, cfg)?;
             }
+        } else if let Some(request) = &mut lookup {
+            if !request.budget.try_add(key.as_bytes().len()) {
+                request.flush(&mut hits, dir, cfg)?;
+                request.budget = indexing::lookup_budget(table)?;
+                if !request.budget.try_add(key.as_bytes().len()) {
+                    return Err(corrupt("oversized cut key"));
+                }
+            }
+            request.keys.push(key);
         }
         if mutation.kind == MutationKind::Delete {
             deletes.push(winner, dir, cfg)?;
@@ -223,14 +332,10 @@ pub(super) fn build(
             data.push(winner, dir, cfg)?;
         }
     }
-    drop(rows);
-    primary.remove(dir)?;
-    let hits = if let Some(mut request) = lookup {
-        request.flush(dir, cfg)?;
-        request.hits
-    } else {
-        Sorter::default()
-    };
+    rows.remove(dir)?;
+    if let Some(mut request) = lookup {
+        request.flush(&mut hits, dir, cfg)?;
+    }
     let hits = hits.finish(dir, cfg)?;
     let deletes = deletes.finish(dir, cfg)?;
     let sorted = data.finish(dir, cfg)?;
@@ -251,11 +356,7 @@ pub(super) struct Hits {
 impl Cut {
     pub(super) async fn open(&self, chunk: u64) -> Result<Hits, EngineError> {
         let mut reader = self.hits.open_async(chunk).await?;
-        let next = reader
-            .next_async()
-            .await?
-            .map(CutHit::try_from)
-            .transpose()?;
+        let next = reader.next_async().await?.map(Row::into_hit).transpose()?;
         Ok(Hits { reader, next })
     }
 }
@@ -303,7 +404,7 @@ impl Hits {
                 .reader
                 .next_async()
                 .await?
-                .map(CutHit::try_from)
+                .map(Row::into_hit)
                 .transpose()?;
         }
         Ok(Some((key, overlay)))

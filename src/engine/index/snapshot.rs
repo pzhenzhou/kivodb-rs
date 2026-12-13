@@ -62,6 +62,22 @@ pub struct FileOverlay {
 }
 
 impl FileOverlay {
+    const FILE_ENTRY: u64 = 524 + Self::PAGE_ROOT;
+    const MUTATION_BYTES: u64 = 4096;
+    // Min occupancy of the imbl page map bounds its path cost by
+    // 448 + 101 per page. The outer file map adds at most 524 per file.
+    const PAGE_ENTRY: u64 = 101;
+    const PAGE_ROOT: u64 = 448;
+
+    /// Reserve room for a copied map path and tile. A no-match decision
+    /// needs no file or page storage.
+    pub(crate) fn reservation(rows: u64) -> u64 {
+        if rows == 0 {
+            return 0;
+        }
+        16384u64.saturating_add(rows.saturating_mul(Self::MUTATION_BYTES))
+    }
+
     pub(crate) fn domain(&self) -> &crate::format::row_selection::Domain {
         &self.domain
     }
@@ -123,9 +139,9 @@ impl FileOverlay {
 
     /// Root and sparse entries, capped at a full directory of dense tiles.
     pub(crate) fn mask_bound(pages: usize, hits: u64) -> u64 {
-        let sparse = hits.saturating_mul(101);
+        let sparse = hits.saturating_mul(Self::PAGE_ENTRY);
         let dense = (pages as u64).saturating_mul(12_288);
-        448u64.saturating_add(sparse.min(dense))
+        Self::PAGE_ROOT.saturating_add(sparse.min(dense))
     }
 
     #[cfg(test)]
@@ -148,12 +164,15 @@ pub struct IndexSnapshot {
     generations: imbl::Vector<Arc<std::sync::OnceLock<crate::resources::Lease>>>,
     charges: imbl::Vector<(u64, Arc<crate::resources::Lease>)>,
     handoff: Option<Arc<crate::resources::Lease>>,
+    predecessors: Option<super::base::Predecessors>,
     pub(crate) primary: OrdMap<EncodedKey, Arc<TailVersion>>,
     live: OrdMap<MemPageId, Arc<LivePage>>,
     pub(crate) overlay: OrdMap<crate::format::page::FileKey, FileOverlay>,
     pub(crate) estimated_bytes: u64,
 }
 impl IndexSnapshot {
+    const ROOT_BYTES: u64 = 64 << 10;
+
     pub(crate) fn empty(_def: &TableDef) -> Self {
         Self::default()
     }
@@ -191,6 +210,7 @@ impl IndexSnapshot {
             generations: Default::default(),
             charges,
             handoff: None,
+            predecessors: None,
             primary,
             live,
             overlay: OrdMap::new(),
@@ -236,34 +256,120 @@ impl IndexSnapshot {
         }
     }
 
-    /// A racing switch keeps the full reservation. Only the installed
-    /// generation may shrink it, after dropping the table locks.
-    pub(crate) fn adopt_overlay_handoff(
+    pub(crate) fn begin_coverage(
         &mut self,
-        lease: &Arc<crate::resources::Lease>,
-    ) -> Result<u64, EngineError> {
-        if self.charges.is_empty() && self.primary.is_empty() {
-            self.handoff = None;
-            return Ok(0);
+        directory: &Arc<super::base::DirectorySnapshot>,
+        from_empty: bool,
+    ) {
+        if from_empty {
+            self.predecessors = Some(super::base::Predecessors::new(directory));
+        } else if self.predecessors(directory).is_none() {
+            self.predecessors = None;
         }
-        let bytes = crate::common::config::handoff_bytes(
-            self.primary.len() as u64,
-            self.overlay.len() as u64,
-            self.charges.len() as u64,
-        );
-        if bytes > lease.amount("index handoff") {
-            return Err(EngineError::ResourceExhausted {
-                resource: "prepared survivor overlay",
-            });
-        }
-        self.handoff = Some(lease.clone());
-        Ok(bytes)
     }
 
-    pub(crate) fn commit_handoff(&self, bytes: u64) {
-        if let Some(lease) = &self.handoff {
-            lease.shrink("index handoff", bytes);
+    pub(crate) fn predecessors(
+        &self,
+        directory: &Arc<super::base::DirectorySnapshot>,
+    ) -> Option<&super::base::Predecessors> {
+        self.predecessors.as_ref().filter(|p| p.matches(directory))
+    }
+
+    /// A lookup slice shares its reservation. A first hit can copy a full
+    /// tile. Charge required masks first, then use only the remaining bytes.
+    pub(crate) fn remember_batch(
+        &mut self,
+        directory: &super::base::DirectorySnapshot,
+        results: super::base::PkResults,
+        mask_bytes: u64,
+    ) -> u64 {
+        let Some(hits) = &mut self.predecessors else {
+            return 0;
+        };
+        let room = (FileOverlay::MUTATION_BYTES * results.len() as u64).saturating_sub(mask_bytes);
+        let mut used = 0;
+        for (key, value) in results {
+            let Some(location) = value else { continue };
+            let Some(cost) = hits.record(directory, key, &location, room - used) else {
+                self.predecessors = None;
+                return 0;
+            };
+            used += cost;
         }
+        used
+    }
+
+    /// Cache only within the unused share of the protected sparse mask.
+    /// Dropping optional evidence must never prevent installation.
+    pub(crate) fn bound_coverage(&mut self, masks: u64) {
+        if self
+            .predecessors
+            .as_ref()
+            .is_some_and(|p| p.bytes + masks > self.primary.len() as u64 * FileOverlay::PAGE_ENTRY)
+        {
+            self.predecessors = None;
+        }
+    }
+
+    /// Protect one mutable candidate before dispatch. Each survivor has
+    /// at least 224 retained bytes. Its primary path and worst sparse mask need
+    /// <=66+101 bytes. A revision costs <=226 per >=4096 retained bytes.
+    /// Three quarters covers both. Only the frozen files can acquire masks.
+    pub(crate) fn completion_bytes(write: &WriteConfig, files: usize) -> Result<u64, EngineError> {
+        let retained = write.index_retained_bytes;
+        let charge = Self::ROOT_BYTES
+            .saturating_add(retained - retained / 4)
+            .saturating_add(FileOverlay::FILE_ENTRY.saturating_mul(files as u64));
+        if charge > write.index_handoff_bytes {
+            return Err(EngineError::ResourceExhausted {
+                resource: "checkpoint completion",
+            });
+        }
+        Ok(charge)
+    }
+
+    /// Transfer protection to the actual private shape. Only this owner
+    /// can grow it. Readers share its final lease after the equal-Q swap.
+    pub(crate) fn fund_handoff(
+        &mut self,
+        available: &mut crate::resources::Lease,
+        masks: u64,
+    ) -> Result<(), EngineError> {
+        if self.charges.is_empty() && self.primary.is_empty() {
+            return Ok(());
+        }
+        self.bound_coverage(masks);
+        let bytes = Self::ROOT_BYTES
+            + self.predecessors.as_ref().map_or(0, |p| p.bytes)
+            + self.primary.len() as u64 * 66
+            + self.charges.len() as u64 * 226
+            + self.overlay.len() as u64 * FileOverlay::FILE_ENTRY
+            + masks;
+        let paid = self
+            .handoff
+            .as_ref()
+            .map_or(0, |l| l.amount("index handoff"));
+        if bytes <= paid {
+            // A large or invalidated evidence set can disappear mid-round.
+            if let Some(lease) = &self.handoff
+                && paid > bytes
+            {
+                available.merge(lease.split_amount("index handoff", paid - bytes));
+            }
+            return Ok(());
+        }
+        let delta = bytes - paid;
+        if delta > available.amount("index handoff") {
+            return Err(corrupt("handoff exceeds protected capacity"));
+        }
+        let part = available.split_amount("index handoff", delta);
+        match &mut self.handoff {
+            Some(lease) => Arc::get_mut(lease)
+                .ok_or_else(|| corrupt("shared private handoff"))?
+                .merge(part),
+            None => self.handoff = Some(Arc::new(part)),
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -316,12 +422,42 @@ impl IndexSnapshot {
         file_bytes + page_bytes
     }
 
+    /// The private candidate has no shared page paths. Count only the
+    /// changed page, including promotions, once per successful insertion.
+    pub(crate) fn hide_survivor(
+        &mut self,
+        schema: &TableDef,
+        location: &super::base::BaseLocation,
+    ) -> Result<u64, EngineError> {
+        let page = location.ordinal / PAGE_ROWS;
+        let prior = self
+            .overlay
+            .get(&location.file_key)
+            .and_then(|f| f.pages.get(&page))
+            .map_or(0, |p| FileOverlay::PAGE_ENTRY + p.heap_bytes());
+        let file = self.validated_mask(schema, location)?;
+        let mask = file.pages.entry(page).or_default();
+        mask.insert(location.ordinal as u16);
+        Ok(FileOverlay::PAGE_ENTRY + mask.heap_bytes() - prior)
+    }
+
     pub(crate) fn hide_base(
         &mut self,
         schema: &TableDef,
         location: &super::base::BaseLocation,
         prior: &Self,
     ) -> Result<u64, EngineError> {
+        let cost = self.mask_cost(prior, location);
+        self.validated_mask(schema, location)?
+            .insert(location.ordinal)?;
+        Ok(cost)
+    }
+
+    fn validated_mask(
+        &mut self,
+        schema: &TableDef,
+        location: &super::base::BaseLocation,
+    ) -> Result<&mut FileOverlay, EngineError> {
         use crate::format::row_selection::Domain;
         let file = location.state.data();
         if location.file_key.cluster_min() != file.cluster_bounds().0
@@ -338,7 +474,6 @@ impl IndexSnapshot {
             location.state.deleted().clone(),
         )
         .map_err(index_error)?;
-        let cost = self.mask_cost(prior, location);
         let domain = Domain::from_root(location.state.deleted());
         let overlay = self
             .overlay
@@ -351,8 +486,7 @@ impl IndexSnapshot {
         if overlay.domain != domain {
             return Err(corrupt("base overlay domain changed"));
         }
-        overlay.insert(location.ordinal)?;
-        Ok(cost)
+        Ok(overlay)
     }
 
     /// Remap only overlays of replaced input files. Other roots and their leases

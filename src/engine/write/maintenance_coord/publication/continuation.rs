@@ -209,6 +209,19 @@ fn retry_io(error: &EngineError) -> bool {
         || error.retry_class() == RetryClass::Transient
 }
 
+// A priority request is valid for one local attempt. The publication
+// lock arbitrates both an in-flight foreground commit and this request.
+// No lock is kept while resolving the final, fixed endpoint.
+struct Priority<'a> {
+    table: &'a Arc<Table>,
+    id: &'a str,
+}
+impl Drop for Priority<'_> {
+    fn drop(&mut self) {
+        super::install::unpause(self.table, self.id);
+    }
+}
+
 async fn attempt(
     table: &Arc<Table>,
     pending: &PendingPublication,
@@ -233,14 +246,8 @@ async fn attempt(
         progress.directory_staged = true;
     }
     let mut state = state;
-    let candidate = if let Some(state) = state.as_deref_mut() {
-        let live = table
-            .publication
-            .lock()
-            .map_err(|_| failed())?
-            .index
-            .view
-            .clone();
+    let _priority;
+    let prepared = if let Some(state) = state.as_deref_mut() {
         let workspace = Arc::new(
             tokio::time::timeout_at(
                 until,
@@ -252,6 +259,32 @@ async fn attempt(
             .await
             .map_err(|_| catch_up::deadline())??,
         );
+        let id = pending.current.publication.as_str();
+        // The initial attempt and its retry window are optimistic. If
+        // another round cannot start, yield the next boundary after a loss.
+        let priority = progress.switch_races > 0
+            && (progress.switch_races > table.service.config.checkpoint.retry_attempts as u64
+                || crate::resources::Pool::new(
+                    table.service.resources.clone(),
+                    "index handoff",
+                    table.service.config.write.index_handoff_pool_bytes,
+                )
+                .available_permits()
+                    < state.handoff.amount("index handoff") as usize);
+        let live = {
+            let mut p = table.publication.lock().map_err(|_| failed())?;
+            if priority {
+                if p.index.pause.is_some() {
+                    return Err(crate::checkpoint::corrupt("local priority conflict"));
+                }
+                p.index.pause = Some(crate::write::lanes::IndexPause {
+                    started_at: std::time::Instant::now(),
+                    id: id.to_owned(),
+                });
+            }
+            p.index.view.clone()
+        };
+        _priority = priority.then(|| Priority { table, id });
         let snapshot = pending.prepared.directories.as_ref().ok_or_else(failed)?;
         catch_up::advance(
             table,
@@ -263,31 +296,23 @@ async fn attempt(
             progress,
         )
         .await?;
-        if live.queryable() != state.completed_h {
-            return Ok(Attempt::Race);
-        }
-        let prepared = catch_up::prepare(state, &pending.prepared, &live)?;
-        let through = anchors::covered_prefix(table, &prepared.view, workspace).await?;
-        Candidate {
-            view: prepared.view,
-            anchors: anchors::capture(table, through)?,
-            lease_bytes: prepared.lease_bytes,
-        }
-    } else {
-        let through = table
+        let current_q = table
             .publication
             .lock()
             .map_err(|_| failed())?
             .index
-            .pause
-            .as_ref()
-            .ok_or_else(failed)?
-            .discard_through;
-        Candidate {
-            view: pending.prepared.clone(),
-            anchors: anchors::capture(table, through)?,
-            lease_bytes: 0,
+            .view
+            .queryable();
+        if current_q != state.completed_h {
+            return Ok(Attempt::Race);
         }
+        catch_up::prepare(state, &pending.prepared, &live)?
+    } else {
+        pending.prepared.clone()
+    };
+    let candidate = Candidate {
+        anchors: anchors::capture(table, &prepared)?,
+        view: prepared,
     };
     table
         .checkpoint

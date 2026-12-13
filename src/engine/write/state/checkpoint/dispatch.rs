@@ -10,14 +10,14 @@ use crate::write::checkpoint_round::PendingPublication;
 pub(in crate::write) enum HandoffCapacity<'a> {
     Exact(&'a crate::domain::error::ResourceRejection),
     Workspace,
-    Index,
+    Index(u64),
 }
 pub(in crate::write) fn handoff_capacity(error: &EngineError) -> Option<HandoffCapacity<'_>> {
     let EngineError::ReservationRejected(e) = error else {
         return None;
     };
     match e.dimension {
-        "index handoff" => Some(HandoffCapacity::Index),
+        "index handoff" => Some(HandoffCapacity::Index(e.required)),
         "handoff workspace" => Some(HandoffCapacity::Workspace),
         "exact memory layers" => Some(HandoffCapacity::Exact(e)),
         _ => None,

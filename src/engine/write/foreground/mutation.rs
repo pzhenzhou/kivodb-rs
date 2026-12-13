@@ -521,7 +521,9 @@ fn materialize(
             config.write.retained_bytes,
         ),
     };
-    let state = state.saturating_add(super::suffix::masks(mutations.len() as u64));
+    let state = state.saturating_add(crate::index::snapshot::FileOverlay::reservation(
+        mutations.len() as u64,
+    ));
     let workspace = scratch.saturating_add(raw);
     if workspace > config.write.index_workspace_bytes {
         return Err(EngineError::ResourceExhausted {

@@ -116,7 +116,9 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
                     .saturating_add(4096);
                 owner.tighten(cost)?;
                 let raw_cost = super::runs::raw_bytes(Some(batch.batch()), &mutations);
-                let state = state.saturating_add(super::suffix::masks(mutations.len() as u64));
+                let state = state.saturating_add(crate::index::snapshot::FileOverlay::reservation(
+                    mutations.len() as u64,
+                ));
                 let scratch = scratch.saturating_add(raw_cost);
                 let mut lease = owner.lease.lock().unwrap_or_else(|e| e.into_inner());
                 if raw_cost > lease.amount("raw retained") {
@@ -281,7 +283,7 @@ fn decide(
             let mut lease = p.accepted.lease.lock().unwrap_or_else(|e| e.into_inner());
             super::runs::RevisionReservation {
                 raw: Some(lease.take("raw retained")),
-                q: Some(super::suffix::take(&mut lease)),
+                q: Some(Arc::new(lease.take("Q retained"))),
                 workspace: p.accepted.q_workspace.load(Ordering::Acquire),
             }
         };

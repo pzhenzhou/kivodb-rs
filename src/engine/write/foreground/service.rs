@@ -288,7 +288,6 @@ impl WriteService {
             Box::pin(async move { maintenance::turn(&table).await })
         }));
         let core = Arc::new(ServiceCore {
-            recovery_drain: Mutex::new(None),
             exact_maintenance: Default::default(),
             exact_resources: ExactResources::new(config.exact.clone())?,
             exact_work: Arc::new(Semaphore::new(1)),

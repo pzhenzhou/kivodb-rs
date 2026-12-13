@@ -416,7 +416,10 @@ mod routing_tests {
         let mut config = crate::write::publication_tests::configured(&dir);
         config.write.index_workspace_bytes = 128 << 20;
         config.write.maintenance_bytes = 1 << 30;
-        assert_eq!(config.lookup_width(1 << 20), 1);
+        use crate::write::indexing::LookupBudget;
+        let mut budget = LookupBudget::new(&config, 1 << 20).unwrap();
+        assert!(budget.try_add(1 << 20));
+        assert!(!budget.try_add(1 << 20));
         config.compaction.enabled = false;
         let db = crate::database::Database::initialize(
             objects.clone(),

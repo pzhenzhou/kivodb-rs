@@ -56,11 +56,6 @@ pub(super) fn request_build(
     table: &Arc<Table>,
     ordinary: bool,
 ) -> Result<CheckpointTicket, EngineError> {
-    if !super::suffix::can_drain(table)? {
-        return Err(EngineError::ResourceExhausted {
-            resource: "recovery drain owner",
-        });
-    }
     let gate = table.gate.lock().map_err(|_| failed())?;
     check_available(table, &gate)?;
     let input = capture_build_input(table)?;

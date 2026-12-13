@@ -17,6 +17,7 @@ use crate::checkpoint;
 use crate::common::config::CheckpointConfig;
 use crate::domain::error::EngineError;
 use crate::index::KeyCodec;
+use crate::index::base::CutHit;
 use crate::visibility::ReadView;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -27,13 +28,7 @@ pub(crate) struct Row {
     pub mutation: u64,
     pub payload_row: u64,
 }
-/// A historical overlay hit names a position in the captured file directory.
-/// Only this spill codec maps the ordered position to the numeric IPC columns.
-/// Empty key columns distinguish hits from winner rows.
-pub(crate) struct CutHit {
-    pub position: crate::format::zonemap::FilePosition,
-    pub ordinal: u64,
-}
+// Only the spill codec maps the directory position to numeric IPC columns.
 impl From<CutHit> for Row {
     fn from(hit: CutHit) -> Self {
         Self {
@@ -45,30 +40,34 @@ impl From<CutHit> for Row {
         }
     }
 }
-impl TryFrom<Row> for CutHit {
-    type Error = EngineError;
-
-    fn try_from(row: Row) -> Result<Self, Self::Error> {
-        if !row.primary.is_empty() || !row.cluster.is_empty() {
+impl Row {
+    pub(crate) fn into_hit(self) -> Result<CutHit, EngineError> {
+        if !self.primary.is_empty() || !self.cluster.is_empty() {
             return Err(corrupt("winner in cut hit stream"));
         }
-        Ok(Self {
+        Ok(CutHit {
             position: crate::format::zonemap::FilePosition {
-                shard: usize::try_from(row.revision).map_err(|_| corrupt("cut shard"))?,
-                row: usize::try_from(row.mutation).map_err(|_| corrupt("cut row"))?,
+                shard: usize::try_from(self.revision).map_err(|_| corrupt("cut shard"))?,
+                row: usize::try_from(self.mutation).map_err(|_| corrupt("cut row"))?,
             },
-            ordinal: row.payload_row,
+            ordinal: self.payload_row,
         })
     }
-}
-impl Row {
+
     fn bytes(&self) -> u64 {
         (self.cluster.len() + self.primary.len()) as u64 + 128
     }
 }
-pub(crate) struct Run {
-    path: PathBuf,
-    rows: u64,
+#[derive(Clone)]
+pub(crate) enum Run {
+    Resident {
+        directory: PathBuf,
+        batch: RecordBatch,
+    },
+    Spill {
+        path: PathBuf,
+        rows: u64,
+    },
 }
 pub(crate) struct Reader {
     reader: Option<StreamReader<File>>,
@@ -82,22 +81,39 @@ impl Run {
         self,
         dir: &mut super::super::build::Directory,
     ) -> Result<(), EngineError> {
-        let length = std::fs::metadata(&self.path).map_err(io)?.len();
-        std::fs::remove_file(self.path).map_err(io)?;
+        let Self::Spill { path, .. } = self else {
+            return Ok(());
+        };
+        let length = std::fs::metadata(&path).map_err(io)?.len();
+        std::fs::remove_file(path).map_err(io)?;
         dir.bytes = dir.bytes.saturating_sub(length);
         Ok(())
     }
 
     pub(crate) fn dir(&self) -> PathBuf {
-        self.path
-            .parent()
-            .expect("sort run has parent directory")
-            .to_path_buf()
+        match self {
+            Self::Resident { directory, .. } => directory.clone(),
+            Self::Spill { path, .. } => path
+                .parent()
+                .expect("sort run has parent directory")
+                .to_path_buf(),
+        }
     }
 
     pub(crate) fn open(&self, chunk_bytes: u64) -> Result<Reader, EngineError> {
-        let reader =
-            StreamReader::try_new(File::open(&self.path).map_err(io)?, None).map_err(corrupt)?;
+        let (path, rows) = match self {
+            Self::Spill { path, rows } => (path, *rows),
+            Self::Resident { batch, .. } => {
+                return Ok(Reader {
+                    reader: None,
+                    batch: Some(batch.clone()),
+                    index: 0,
+                    remaining: batch.num_rows() as u64,
+                    chunk_bytes,
+                });
+            }
+        };
+        let reader = StreamReader::try_new(File::open(path).map_err(io)?, None).map_err(corrupt)?;
         if reader.schema() != schema() {
             return Err(corrupt("checkpoint sort schema"));
         }
@@ -105,17 +121,17 @@ impl Run {
             reader: Some(reader),
             batch: None,
             index: 0,
-            remaining: self.rows,
+            remaining: rows,
             chunk_bytes,
         })
     }
 
     /// Open the spill file without blocking the publication worker.
     pub(crate) async fn open_async(&self, chunk_bytes: u64) -> Result<Reader, EngineError> {
-        let run = Self {
-            path: self.path.clone(),
-            rows: self.rows,
-        };
+        if matches!(self, Self::Resident { .. }) {
+            return self.open(chunk_bytes);
+        }
+        let run = self.clone();
         task::spawn_blocking(move || run.open(chunk_bytes))
             .await
             .map_err(checkpoint::worker_error)?
@@ -163,6 +179,9 @@ impl Reader {
     }
 
     pub(crate) fn next(&mut self) -> Result<Option<Row>, EngineError> {
+        if self.reader.is_none() && self.remaining == 0 {
+            return Ok(None);
+        }
         if self.needs_batch() {
             let batch = self
                 .reader
@@ -180,6 +199,9 @@ impl Reader {
     /// consumes that bounded batch on the owning runtime worker. The caller
     /// owns completion; cancelling a batch read leaves this reader unusable.
     pub(crate) async fn next_async(&mut self) -> Result<Option<Row>, EngineError> {
+        if self.reader.is_none() && self.remaining == 0 {
+            return Ok(None);
+        }
         if self.needs_batch() {
             let mut reader = self
                 .reader
@@ -328,7 +350,7 @@ pub(crate) fn emit(
         writer.write(&batch(&rows)?).map_err(ipc_error)?;
     }
     writer.finish().map_err(ipc_error)?;
-    Ok(Run { path, rows: count })
+    Ok(Run::Spill { path, rows: count })
 }
 
 /// Select only final Tail winners at captured Q, then sort their references.
@@ -387,7 +409,7 @@ pub(crate) fn winners(
         };
         sorter.push(row, directory, config)?;
     }
-    sorter.finish(directory, config)
+    sorter.finish_external(directory, config)
 }
 
 #[derive(Default)]
@@ -427,7 +449,24 @@ impl Sorter {
         Ok(())
     }
 
+    /// Cuts consume a bounded chunk in each stream. Reopen the same
+    /// immutable Arrow batch on retry. Once a spill starts, merge on disk.
     pub(crate) fn finish(
+        mut self,
+        directory: &mut super::super::build::Directory,
+        config: &CheckpointConfig,
+    ) -> Result<Run, EngineError> {
+        if self.runs.is_empty() {
+            self.rows.sort_unstable();
+            return Ok(Run::Resident {
+                directory: directory.path.clone(),
+                batch: batch(&self.rows)?,
+            });
+        }
+        self.finish_external(directory, config)
+    }
+
+    fn finish_external(
         mut self,
         directory: &mut super::super::build::Directory,
         config: &CheckpointConfig,
@@ -457,9 +496,7 @@ impl Sorter {
             })?;
             drop((a, b));
             for run in [left, right] {
-                let length = std::fs::metadata(&run.path).map_err(io)?.len();
-                std::fs::remove_file(&run.path).map_err(io)?;
-                directory.bytes = directory.bytes.saturating_sub(length);
+                run.remove(directory)?;
             }
             runs.push_back(merged);
         }
@@ -506,6 +543,48 @@ pub(crate) fn concatenate(
 mod tests {
     use super::*;
     #[test]
+    fn fitting_cut_run_reopens_without_disk_and_overflow_matches() {
+        let temp = tempfile::tempdir().unwrap();
+        let permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .unwrap();
+        let mut dir =
+            super::super::super::build::Directory::reserved(temp.path().to_owned(), permit);
+        let mut cfg = CheckpointConfig::default();
+        let input: Vec<_> = (0..4096)
+            .map(|i| Row {
+                cluster: vec![],
+                primary: vec![i as u8; 192],
+                revision: i,
+                mutation: 0,
+                payload_row: 0,
+            })
+            .collect();
+        let mut expected = input.clone();
+        expected.sort_unstable();
+        for spill in [false, true] {
+            if spill {
+                cfg.memory_bytes = 8 << 20;
+            }
+            let mut sorter = Sorter::default();
+            for row in input.iter().rev() {
+                sorter.push(row.clone(), &mut dir, &cfg).unwrap();
+            }
+            let run = sorter.finish(&mut dir, &cfg).unwrap();
+            assert_eq!(dir.bytes > 0, spill);
+            for _ in 0..2 {
+                let mut reader = run.open(cfg.analytics_sort_chunk_bytes()).unwrap();
+                for row in &expected {
+                    assert_eq!(reader.next().unwrap().as_ref(), Some(row));
+                }
+                assert!(reader.next().unwrap().is_none());
+            }
+            run.remove(&mut dir).unwrap();
+            assert_eq!(dir.bytes, 0);
+        }
+    }
+
+    #[test]
     fn ipc_spill_is_bounded_and_truncated_runs_are_errors() {
         let dir = tempfile::tempdir().unwrap();
         let permit = Arc::new(tokio::sync::Semaphore::new(1))
@@ -532,10 +611,13 @@ mod tests {
             actual.push(row);
         }
         assert_eq!(expected, actual);
-        let length = std::fs::metadata(&run.path).unwrap().len();
+        let Run::Spill { path, .. } = &run else {
+            unreachable!()
+        };
+        let length = std::fs::metadata(path).unwrap().len();
         std::fs::OpenOptions::new()
             .write(true)
-            .open(&run.path)
+            .open(path)
             .unwrap()
             .set_len(length / 2)
             .unwrap();
@@ -572,18 +654,19 @@ fn single_rep_cut_hit_order_and_identity() {
     });
     records.sort();
     let positions = records.map(|record| {
-        let hit = CutHit::try_from(record).unwrap();
+        let hit = record.into_hit().unwrap();
         (hit.position.shard, hit.position.row, hit.ordinal)
     });
     assert_eq!(positions, [(0, 3, 0), (0, 3, 1), (1, 0, 2)]);
     assert!(
-        CutHit::try_from(Row {
+        Row {
             cluster: vec![],
             primary: vec![1],
             revision: 1,
             mutation: 0,
             payload_row: 0
-        })
+        }
+        .into_hit()
         .is_err()
     );
 }

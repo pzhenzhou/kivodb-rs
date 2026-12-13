@@ -67,17 +67,17 @@ pub(in crate::write) struct CatchUp {
     pub completed_h: u64,
     pub roots: Arc<IndexSnapshot>,
     pub work: Option<InProgress>,
-    pub handoff: Arc<Lease>,
+    pub handoff: Lease,
+    pub mask_bytes: u64,
 }
 
 pub(in crate::write) struct InProgress {
     pub source: Arc<ReadView>,
     pub delta: RunPin,
     pub cursor: CatchUpCursor,
-    pub working: IndexSnapshot,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(in crate::write) struct CatchUpCursor {
     pub completed_rev: u64,
     pub in_rev_mutation_offset: usize,

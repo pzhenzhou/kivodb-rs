@@ -151,9 +151,6 @@ impl WriteTable {
         self.inner.service.index_lane.request(&self.inner);
         if first {
             maintenance::start_timer(&self.inner);
-            if super::suffix::excess(&self.inner) {
-                request_maintenance(&self.inner)?;
-            }
         }
         Ok(())
     }
@@ -195,7 +192,6 @@ impl WriteTable {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .closed = true;
-        super::suffix::release_drain(&self.inner);
         self.tables.unregister(self.identity());
         self.inner
             .service
@@ -481,10 +477,6 @@ impl WriteTable {
                 resource: "replay Q workspace",
             });
         }
-        let count = match &record.body {
-            RecordBody::Data { mutations, .. } => mutations.len() as u64,
-            _ => 0,
-        };
         let reserve = || {
             // Recovery knows its winning base. At C=0 no key can mask a
             // predecessor. Already indexed keys also keep their original mask.
@@ -522,9 +514,10 @@ impl WriteTable {
                     }
                     fresh = fresh.min(rows);
                 }
-                state = state.saturating_add(super::suffix::masks(fresh));
+                state =
+                    state.saturating_add(crate::index::snapshot::FileOverlay::reservation(fresh));
             }
-            let mut claims = vec![
+            let claims = vec![
                 Claim::history(
                     "raw retained",
                     self.identity(),
@@ -543,7 +536,6 @@ impl WriteTable {
                     config.write.index_retained_global_bytes,
                 ),
             ];
-            claims.extend(super::suffix::claims(&self.inner, count, true)?);
             self.inner.service.resources.reserve(
                 &mut self.inner.service.resources.lock(),
                 claims,
@@ -559,7 +551,7 @@ impl WriteTable {
         };
         let reservation = runs::RevisionReservation {
             raw: Some(lease.take("raw retained")),
-            q: Some(super::suffix::take(&mut lease)),
+            q: Some(Arc::new(lease.take("Q retained"))),
             workspace,
         };
         self.inner

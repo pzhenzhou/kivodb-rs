@@ -27,7 +27,7 @@
 //!                             protection registry state, TableRegistry::tables, Table::{pk_source, operation_source,
 //!                             file_writers, checkpoint_writers}, Accepted::lease,
 //!                             checkpoint_state::PendingPublication::fence, checkpoint_build::Ready::state,
-//!                             operation_id::State, ServiceCore::recovery_drain, Lease::claims
+//!                             operation_id::State, Lease::claims
 //! ```
 //!
 //! Suffix credit moves use only the claim lists. Merge drains its owned

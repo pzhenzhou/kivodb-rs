@@ -107,6 +107,7 @@ pub struct RawRecord {
     pub run: crate::common::identity::RunId,
     pub(crate) logical_bytes: u64,
     pub(crate) cumulative_bytes: u64,
+    pub(crate) cumulative_mutations: u64,
     pub(crate) retention: Arc<crate::storage::Retention>,
     pub(crate) ingested_at: std::time::Instant,
     pub(crate) tail_bounds: OnceLock<TailBounds>,
@@ -115,6 +116,9 @@ pub struct RawRecord {
 /// This is an ingestion consumer interface, not a query ReadView at Q.
 #[derive(Clone)]
 pub struct RunPin {
+    /// Count full enumerations of this interval and its subintervals.
+    #[cfg(test)]
+    pub(crate) enumerations: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) reader: Option<Arc<ReaderLease>>,
     pub(crate) identity: LogIdentity,
     pub(crate) after: u64,
@@ -133,6 +137,8 @@ impl RunPin {
         let mut records = self.records.clone();
         records.append(next.records.clone());
         Ok(Self {
+            #[cfg(test)]
+            enumerations: self.enumerations.clone(),
             reader: self.reader.clone(),
             identity: self.identity.clone(),
             after: self.after,
@@ -155,6 +161,8 @@ impl RunPin {
             });
         }
         Ok(Self {
+            #[cfg(test)]
+            enumerations: self.enumerations.clone(),
             reader: self.reader.clone(),
             identity: self.identity.clone(),
             after,
@@ -172,6 +180,7 @@ impl RunPin {
         let records: Vector<_> = records.into_iter().collect();
         let through = after + records.len() as u64;
         Self {
+            enumerations: Default::default(),
             reader: None,
             identity,
             after,
@@ -192,6 +201,9 @@ impl RunPin {
 
     /// Enumerate complete raw records without holding a publication lock.
     pub fn records(&self) -> impl Iterator<Item = &Arc<RawRecord>> {
+        #[cfg(test)]
+        self.enumerations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.records.iter()
     }
 }

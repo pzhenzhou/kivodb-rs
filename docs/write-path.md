@@ -76,6 +76,11 @@ refreshes use `T = C`. The target applies only to this round.
 
 For an advancing checkpoint, the indexer keeps publishing `Q` against the
 installed base throughout preparation, remote confirmation and local staging.
+Write admission uses retained bytes and backlog limits. It does not reserve
+space for future checkpoint keys. Before CAS, the checkpoint owner protects
+enough pool capacity to complete one private candidate for the frozen file
+directory. If another owner or reader holds that capacity, the checkpoint
+defers before CAS. It keeps the demand for installation.
 Physical compaction and same-`C` directory or coverage refreshes pause `Q`
 during publication.
 
@@ -110,10 +115,17 @@ at or below `Q`. It returns `PublicationUnknown` for an unreached target through
 `await_checkpoint` requires installed coverage.
 
 Confirmation clears only the matching uncertainty barrier. The service
-stages the local directory and catches up a private index from `T` to a
-fixed `Q`. It reuses the indexed winners and live pages. If `Q` moves, it
-extends the candidate. At equal `Q` it switches the base, tail and index
-together and advances `C`. Existing readers keep their pinned generation.
+stages the local directory and extends one private index from `T` to a fixed
+`Q`. It transfers capacity to the live map paths, pages and tiles as it
+processes each slice. It reuses the indexed winners and live pages.
+If `Q` moves, the owner normally extends the candidate without stopping the
+indexer. After repeated switch losses, or a loss under pool pressure, it can
+defer the next index publication for one bounded local attempt. No table
+lock covers the final lookup. Each exit releases the priority request.
+
+At equal `Q` the owner switches the base, tail and index together and
+advances `C`. It releases unused capacity. Existing readers retain their
+generation and the associated memory charges until the last reference drops.
 A bounded local retry can end with `LocalInstallStalled`. Reads and writes
 can continue on the valid old base. Resume the same publication to finish
 local work, or reopen to recover the confirmed head. WAL reclamation waits

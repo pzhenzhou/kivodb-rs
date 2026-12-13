@@ -121,6 +121,24 @@ impl OverlayPage {
         }
     }
 
+    // Allocation classes include the Arc header. Inline offsets occupy the
+    // map entry itself. Empty tiles share one static allocation.
+    pub(super) fn heap_bytes(&self) -> u64 {
+        match self {
+            Self::Inline { .. } => 0,
+            Self::Tiles(tiles) => {
+                320 + tiles
+                    .iter()
+                    .map(|tile| match tile {
+                        Tile::Dense(_) => 640,
+                        Tile::Sparse(v) if v.is_empty() => 0,
+                        Tile::Sparse(v) => (16 + 2 * v.len() as u64).next_multiple_of(16) * 4 / 3,
+                    })
+                    .sum::<u64>()
+            }
+        }
+    }
+
     pub(super) fn cardinality(&self) -> u64 {
         match self {
             Self::Inline { len, .. } => u64::from(*len),
@@ -248,6 +266,8 @@ mod tests {
         }
         page.insert(u16::MAX);
         assert_eq!(old.cardinality(), u64::from(last_sparse));
+        assert!(old.heap_bytes() < page.heap_bytes());
+        assert_eq!(page.heap_bytes(), 320 + 640 * super::TILES as u64);
         assert!(!old.contains(u64::from(last_sparse)).unwrap());
         assert_eq!(page.cardinality(), SELECTION_PAGE_ROWS as u64);
         assert!(page.offsets().eq(0..SELECTION_PAGE_ROWS));

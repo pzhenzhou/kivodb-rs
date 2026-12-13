@@ -29,7 +29,13 @@ pub(super) fn owns_parent(
                     && view.queryable == pending.prepared.queryable
                     && view.epoch.checked_add(1) == Some(pending.prepared.epoch)
             }
-            None => index.pause.is_none() && pending.current.checkpoint > original.checkpoint,
+            None => {
+                index
+                    .pause
+                    .as_ref()
+                    .is_none_or(|pause| pause.id == pending.current.publication)
+                    && pending.current.checkpoint > original.checkpoint
+            }
         }
 }
 
@@ -42,7 +48,6 @@ pub(super) enum Attempt {
 pub(super) struct Candidate {
     pub view: Arc<crate::visibility::ReadView>,
     pub anchors: super::anchors::Prepared,
-    pub lease_bytes: u64,
 }
 
 /// All fallible checks precede the swap. Return retired owners to the
@@ -69,7 +74,7 @@ pub(super) async fn switch(
     let head = local.head.clone();
     let prepared = candidate.view;
     let mut anchors = candidate.anchors;
-    let (old, retired, released_keys, uploaded, previous_head) = {
+    let (old, retired, uploaded, previous_head) = {
         let mut p = match table.publication.try_lock() {
             Ok(p) => p,
             Err(std::sync::TryLockError::WouldBlock) => return Ok(Attempt::Busy),
@@ -95,14 +100,6 @@ pub(super) async fn switch(
         let uploaded = state.compaction_uploaded_bytes();
         let mut maintenance = table.maintenance.lock().map_err(|_| failed())?;
         let checkpoint_bytes = p.runs.prefix_bytes(pending.current.checkpoint);
-        let removed = p
-            .index
-            .view
-            .roots
-            .primary()
-            .len()
-            .checked_sub(prepared.roots.primary().len())
-            .ok_or_else(failed)? as u64;
         let (retired, old) = table.service.protection.transfer(
             &pending.authority,
             &pending.original.current.manifest,
@@ -120,7 +117,6 @@ pub(super) async fn switch(
                 mem::replace(&mut index.view, prepared.clone())
             },
         )?;
-        let released = crate::write::suffix::installed(&mut p.index, removed);
         let previous_head = state.complete_install(
             head,
             #[cfg(test)]
@@ -131,19 +127,13 @@ pub(super) async fn switch(
             &old,
         );
         maintenance.record_installed(&old, pending.current.checkpoint);
-        (old, retired, released, uploaded, previous_head)
+        (old, retired, uploaded, previous_head)
     };
     table.service.protection.notify_transfer();
     table.index_changed.send_modify(|n| *n = n.wrapping_add(1));
     table.service.index_lane.request(table);
     table.service.maintenance_lane.request(table);
-    drop((released_keys, retired, previous_head));
-    if pending.mode.pause().is_none() {
-        prepared.roots.commit_handoff(candidate.lease_bytes);
-    }
-    if prepared.queryable() == pending.current.checkpoint || !crate::write::suffix::excess(table) {
-        crate::write::suffix::release_drain(table);
-    }
+    drop((retired, previous_head));
     #[cfg(test)]
     crate::write::recovery_crashpoint("after_install");
     let flushed = pending.current.checkpoint > old.checkpoint();

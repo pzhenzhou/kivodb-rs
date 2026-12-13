@@ -169,19 +169,28 @@ pub(super) async fn start_analytics(
             phase: "analytics prepare",
         });
     }
-    // The fixed reservation covers every admitted survivor, including work
-    // accepted while artifact upload ran. Admission bounds the distinct keys.
-    let handoff = table.service.resources.reserve(
+    let snapshot = Arc::new(frozen.snapshot);
+    let advancing = snapshot.checkpoint > head.current.checkpoint;
+    let write = &table.service.config.write;
+    // Compaction owns its relocation estimate. For advancing checkpoints,
+    // protect the frozen shape before any irreversible remote operation.
+    let completion = if advancing {
+        IndexSnapshot::completion_bytes(
+            write,
+            snapshot.files.as_ref().map_or(0, |f| f.directory.len()),
+        )?
+    } else {
+        write.index_handoff_bytes
+    };
+    let mut handoff = table.service.resources.reserve(
         &mut table.service.resources.lock(),
         vec![Claim::global(
             "index handoff",
-            table.service.config.write.index_handoff_bytes,
-            table.service.config.write.index_handoff_pool_bytes,
+            completion,
+            write.index_handoff_pool_bytes,
         )],
         "before analytics handoff",
     )?;
-    let snapshot = Arc::new(frozen.snapshot);
-    let advancing = snapshot.checkpoint > head.current.checkpoint;
     let (prepared, mode) = if advancing {
         table
             .checkpoint
@@ -191,9 +200,9 @@ pub(super) async fn start_analytics(
         hook(table, CheckpointPhase::PrepareInstall).await;
         let seed = pre_resolve_survivors(table, &head, &snapshot, &workspace, deadline).await?;
         let target = snapshot.checkpoint;
-        let (completed_h, roots) = seed.map_or_else(
-            || (target, IndexSnapshot::empty(&table.definition)),
-            |s| (s.queryable, s.resolved),
+        let (completed_h, mut roots, mask_bytes) = seed.map_or_else(
+            || (target, IndexSnapshot::empty(&table.definition), 0),
+            |s| (s.queryable, s.resolved, s.mask_bytes),
         );
         let tail = capture.tail().subinterval(target, target)?;
         let template = ReadView {
@@ -209,11 +218,13 @@ pub(super) async fn start_analytics(
             tail,
         };
         drop(workspace);
+        roots.fund_handoff(&mut handoff, mask_bytes)?;
         let state = CatchUp {
             completed_h,
             roots: Arc::new(roots),
             work: None,
-            handoff: Arc::new(handoff),
+            handoff,
+            mask_bytes,
         };
         (
             Arc::new(template),
@@ -236,7 +247,6 @@ pub(super) async fn start_analytics(
             publication.index.pause = Some(crate::write::lanes::IndexPause {
                 started_at: std::time::Instant::now(),
                 id: pause.clone(),
-                discard_through: 0,
             });
             checkpoint.set_step(Step::PrepareInstall);
             (previous, old)
@@ -250,7 +260,7 @@ pub(super) async fn start_analytics(
             manifest.clone(),
             &pause,
             handoff,
-            workspace.clone(),
+            workspace,
             deadline,
             frozen.relocation,
         )
@@ -270,24 +280,6 @@ pub(super) async fn start_analytics(
             return Err(EngineError::MaintenanceDeadline {
                 phase: "analytics prepare",
             });
-        }
-        let discard_through =
-            match super::anchors::covered_prefix(table, &prepared, workspace).await {
-                Ok(through) => through,
-                Err(e) => {
-                    unpause(table, &pause);
-                    return Err(e);
-                }
-            };
-        {
-            let mut p = table.publication.lock().map_err(|_| super::failed())?;
-            let owner = p
-                .index
-                .pause
-                .as_mut()
-                .filter(|owner| owner.id == pause)
-                .ok_or_else(super::failed)?;
-            owner.discard_through = discard_through;
         }
         (prepared, InstallMode::Paused(pause))
     };
@@ -352,6 +344,7 @@ pub(super) async fn start_analytics(
 struct PreResolvedSurvivors {
     queryable: u64,
     resolved: IndexSnapshot,
+    mask_bytes: u64,
 }
 
 /// Seed one private endpoint against the new base before CAS. Q stays live.
@@ -381,7 +374,7 @@ async fn pre_resolve_survivors(
     if rebased.primary().is_empty() {
         return Ok(None);
     }
-    indexing::resolve_base(
+    let mask_bytes = indexing::resolve_base(
         table,
         crate::index::snapshot::BaseInput::Rebased,
         snapshot.clone(),
@@ -393,6 +386,7 @@ async fn pre_resolve_survivors(
     Ok(Some(PreResolvedSurvivors {
         queryable: pre_view.queryable,
         resolved: rebased,
+        mask_bytes,
     }))
 }
 

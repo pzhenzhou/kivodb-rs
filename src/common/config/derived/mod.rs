@@ -1,8 +1,6 @@
 //! Derived runtime capacity and reservation limits computed from process settings.
 
 mod maintenance;
-mod suffix;
-pub(crate) use suffix::{SuffixLimits, handoff_bytes};
 mod wal_execution;
 mod write_reservation;
 

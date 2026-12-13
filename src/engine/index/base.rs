@@ -18,6 +18,68 @@ pub struct BaseLocation {
     pub state: FileState,
     pub ordinal: u64,
 }
+/// A position is meaningful only in the immutable directory that returned it.
+#[derive(Clone, Copy)]
+pub(crate) struct CutHit {
+    pub position: crate::format::zonemap::FilePosition,
+    pub ordinal: u64,
+}
+
+/// Derived evidence for a historical subset of this indexed prefix.
+/// The exact directory remains authoritative. Only a complete set of
+/// positive results proves that an omitted key in that prefix was absent.
+#[derive(Clone)]
+pub(crate) struct Predecessors {
+    directory: std::sync::Weak<DirectorySnapshot>,
+    hits: imbl::OrdMap<EncodedKey, CutHit>,
+    pub(super) bytes: u64,
+}
+impl Predecessors {
+    pub(super) fn new(directory: &Arc<DirectorySnapshot>) -> Self {
+        Self {
+            directory: Arc::downgrade(directory),
+            hits: imbl::OrdMap::new(),
+            bytes: 0,
+        }
+    }
+
+    pub(super) fn matches(&self, directory: &Arc<DirectorySnapshot>) -> bool {
+        std::ptr::eq(self.directory.as_ptr(), Arc::as_ptr(directory))
+    }
+
+    pub(crate) fn hit(&self, key: &EncodedKey) -> Option<CutHit> {
+        self.hits.get(key).copied()
+    }
+
+    pub(super) fn record(
+        &mut self,
+        directory: &DirectorySnapshot,
+        key: EncodedKey,
+        location: &BaseLocation,
+        room: u64,
+    ) -> Option<u64> {
+        let position = *directory
+            .files
+            .as_ref()?
+            .directory
+            .position(location.file_key.file_id())?;
+        // Include the physical tuple and its Arc header plus persistent nodes.
+        let cost = 128 + (key.as_bytes().len() as u64).next_multiple_of(16);
+        if cost > room {
+            return None;
+        }
+        self.hits.insert(
+            key,
+            CutHit {
+                position,
+                ordinal: location.ordinal,
+            },
+        );
+        self.bytes += cost;
+        Some(cost)
+    }
+}
+
 pub struct PkRequest {
     pub snapshot: Arc<DirectorySnapshot>,
     pub keys: Vec<EncodedKey>,

@@ -77,6 +77,7 @@ async fn four_late_anchors_and_busy_locks_keep_the_completed_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = configured(&dir);
     c.checkpoint.batch_rows = 1;
+    c.checkpoint.retry_attempts = 3;
     let (_, service, tables) = fixture(&c, &["race"]).await;
     let t = &tables[0];
     let memory = bind(t, &c).await;
@@ -84,14 +85,30 @@ async fn four_late_anchors_and_busy_locks_keep_the_completed_prefix() {
     let hook = &t.inner.publication_hooks;
     hook.arm(Hold::Switch);
     let ticket = t.publish_checkpoint().unwrap();
+    let mut scans = Vec::new();
     for i in 0..4 {
         until(|| hook.entered.load(Ordering::Acquire)).await;
         assert_eq!(t.checkpoint_sample().local.completed_h, 1 + i);
         indexed(t, vec![3 + i as i64]).await;
+        // The lane takes the publication lock once more after notifying Q.
+        // Separate the four stale attempts from the six forced busy locks.
+        until(|| *t.inner.index_idle.borrow()).await;
+        scans.push(
+            t.inner
+                .publication
+                .lock()
+                .unwrap()
+                .index
+                .view
+                .tail()
+                .enumerations
+                .clone(),
+        );
         hook.arm(Hold::Switch);
         hook.release.notify_one();
     }
     until(|| hook.entered.load(Ordering::Acquire)).await;
+    assert!(t.inner.publication.lock().unwrap().index.pause.is_some());
     hook.busy.store(6, Ordering::Release);
     hook.advisory.store(true, Ordering::Release);
     hook.release.notify_one();
@@ -104,6 +121,13 @@ async fn four_late_anchors_and_busy_locks_keep_the_completed_prefix() {
         (5, 4, 0)
     );
     assert!(s.advisory_failure.is_some());
+    assert_eq!(
+        scans
+            .iter()
+            .map(|n| n.load(Ordering::Relaxed))
+            .sum::<usize>(),
+        0
+    );
     assert_eq!(memory.attempts.lock().unwrap().len(), 1);
     {
         let p = t.inner.publication.lock().unwrap();
@@ -517,6 +541,7 @@ async fn real_time_increment_rebuilds_on_equal_q_switch_with_ingested_only_appen
 }
 
 struct HeldLookup {
+    first_width: AtomicUsize,
     source: Arc<dyn PkSnapshot>,
     checkpoint: u64,
     entered: tokio::sync::Notify,
@@ -532,6 +557,8 @@ impl PkSnapshot for HeldLookup {
             if request.snapshot.checkpoint == self.checkpoint
                 && self.calls.fetch_add(1, Ordering::Relaxed) == 0
             {
+                self.first_width
+                    .store(request.keys.len(), Ordering::Relaxed);
                 self.entered.notify_one();
                 self.release.notified().await;
                 if self.checkpoint == 0 {
@@ -548,6 +575,7 @@ impl PkSnapshot for HeldLookup {
 fn hold_lookup(t: &WriteTable, checkpoint: u64) -> Arc<HeldLookup> {
     let mut owner = t.inner.pk_source.lock().unwrap();
     let hold = Arc::new(HeldLookup {
+        first_width: AtomicUsize::new(0),
         source: owner.clone(),
         checkpoint,
         entered: Default::default(),
@@ -686,22 +714,24 @@ async fn small_workspace_keeps_the_first_unproven_cut_after_confirmation() {
     let (service, table, source) = analytics_tests::fixture_with_limits(&c, limits).await;
     let memory = bind(&table, &c).await;
     build(&table).await;
-    // All suffix keys miss the two-row base. Keep lookup independent of object I/O.
+    // All tail keys miss the two-row base. Keep lookup independent of object I/O.
     *table.inner.pk_source.lock().unwrap() = source;
     for _ in 0..128 {
         indexed(&table, vec![3; 256]).await;
     }
-    // The first anchor has one distinct survivor. The next crosses the workspace
-    // threshold before the row threshold. A final key requires the full cut check.
+    // The overwrite prefix fits both budgets. Keep the next anchor by
+    // mutation count, without enumerating the distinct suffix.
     for start in (3..32_771).step_by(256) {
         indexed(&table, (start..start + 256).collect()).await;
     }
     indexed(&table, vec![4]).await;
     indexed(&table, vec![32_771]).await;
+    let scans = table.read_view().unwrap().tail().enumerations.clone();
     let ticket = table.publish_checkpoint().unwrap();
     let result = ticket.wait().await;
     assert_eq!(memory.attempts.lock().unwrap().len(), 1);
     assert_eq!(result.unwrap().revision, 1);
+    assert_eq!(scans.load(Ordering::Relaxed), 0);
     {
         let p = table.inner.publication.lock().unwrap();
         assert_eq!(p.index.view.roots.primary().len(), 32_769);
@@ -709,4 +739,220 @@ async fn small_workspace_keeps_the_first_unproven_cut_after_confirmation() {
         assert_eq!(p.index.anchors.front().unwrap().queryable, 258);
     }
     close(&service, &[table]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn catch_up_packs_distinct_keys_across_revisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = configured(&dir);
+    c.write.index_workspace_bytes = 128 << 20;
+    c.write.index_cpu_budget = Duration::from_secs(1);
+    c.analytics_tree.keys_per_chunk = 256;
+    let (service, t, _) =
+        analytics_tests::fixture_with_limits(&c, AnalyticsFormatLimits::correctness_profile())
+            .await;
+    let memory = bind(&t, &c).await;
+    build(&t).await;
+    memory.response.arm(CheckpointPhase::Publish);
+    let ticket = t.publish_checkpoint().unwrap();
+    until(|| memory.response.entered.load(Ordering::Acquire)).await;
+    indexed(&t, (1..=100).collect()).await;
+    let empty = t
+        .delete(Delete::new(batch(vec![999]).records.project(&[0]).unwrap()))
+        .await
+        .unwrap();
+    t.await_queryable(empty.revision()).await.unwrap();
+    indexed(&t, (100..=200).collect()).await;
+    indexed(&t, (201..=256).collect()).await;
+    let hold = hold_lookup(&t, 1);
+    memory.response.release.notify_one();
+    timeout(Duration::from_secs(5), hold.entered.notified())
+        .await
+        .unwrap();
+    hold.release.notify_one();
+    ticket.wait().await.unwrap();
+    let view = t.read_view().unwrap();
+    assert_eq!(view.roots().charged_revisions(), [2, 3, 4, 5]);
+    assert_eq!(view.roots().primary().len(), 256);
+    assert_eq!(memory.attempts.lock().unwrap().len(), 1);
+    let calls = hold.calls.load(Ordering::Relaxed);
+    let first = hold.first_width.load(Ordering::Relaxed);
+    close(&service, &[t]).await;
+    assert_eq!((calls, first), (1, 256));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn catch_up_splits_a_wide_revision_at_the_byte_limit() {
+    use arrow_array::{RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+
+    use crate::api::Put;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = configured(&dir);
+    c.checkpoint.interval = Duration::ZERO;
+    c.write.index_workspace_bytes = 8 << 20;
+    c.analytics_tree.keys_per_chunk = 256;
+    let db = Database::initialize(Arc::new(Memory::default()), c, "db".into())
+        .await
+        .unwrap();
+    let spec = serde_json::from_value(serde_json::json!({
+        "name":"wide", "columns":{"id":{"type":"utf8"}},
+        "keys":{"pk":["id"]}, "primary_key":"pk", "value":{"nullable":true}
+    }))
+    .unwrap();
+    let receipt = db
+        .catalog()
+        .create_table(
+            spec,
+            crate::catalog::CreateOptions {
+                operation_id: "create-wide".into(),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap();
+    let t = db.writer(&receipt.identity).unwrap();
+    let put = |ids: Vec<String>| {
+        let count = ids.len();
+        let value = format!(r#"{{"message":"{}"}}"#, "y".repeat(1024));
+        Put::new(
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Utf8, false),
+                    Field::new("value", DataType::Utf8, true),
+                ])),
+                vec![
+                    Arc::new(StringArray::from(ids)),
+                    Arc::new(StringArray::from(vec![value; count])),
+                ],
+            )
+            .unwrap(),
+        )
+    };
+    t.await_queryable(t.put(put(vec!["start".into()])).await.unwrap().revision())
+        .await
+        .unwrap();
+    t.request_checkpoint().unwrap().wait().await.unwrap();
+    let hook = &t.inner.publication_hooks;
+    hook.arm(CheckpointPhase::Install);
+    let ticket = t.publish_checkpoint().unwrap();
+    until(|| hook.entered.load(Ordering::Acquire)).await;
+    // The 1 MiB lookup slice holds 40 encoded keys, below the count cap.
+    let prefix = "x".repeat(1000);
+    let ids = (0..45).map(|i| format!("{prefix}{i:03}")).collect();
+    t.await_queryable(t.put(put(ids)).await.unwrap().revision())
+        .await
+        .unwrap();
+    let hold = hold_lookup(&t, 1);
+    hook.release.notify_one();
+    timeout(Duration::from_secs(5), hold.entered.notified())
+        .await
+        .unwrap();
+    hold.release.notify_one();
+    ticket.wait().await.unwrap();
+    assert_eq!(hold.first_width.load(Ordering::Relaxed), 40);
+    assert_eq!(hold.calls.load(Ordering::Relaxed), 2);
+    let view = t.read_view().unwrap();
+    assert_eq!(view.roots().charged_revisions(), [2]);
+    assert_eq!(view.roots().primary().len(), 45);
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn completion_credit_survives_pool_saturation_and_retires_with_the_reader() {
+    use crate::resources::Claim;
+    let dir = tempfile::tempdir().unwrap();
+    let c = configured(&dir);
+    let (_, service, tables) = fixture(&c, &["active", "sibling"]).await;
+    let [a, b] = &tables[..] else { unreachable!() };
+    let first = bind(a, &c).await;
+    let second = bind(b, &c).await;
+    build(a).await;
+    let hooks = &a.inner.publication_hooks;
+    hooks.arm(Hold::Switch);
+    let ticket = a.publish_checkpoint().unwrap();
+    until(|| hooks.entered.load(Ordering::Acquire)).await;
+    let pool = c.write.index_handoff_pool_bytes;
+    let used = || service.resources.used("index handoff");
+    let protected = used();
+    assert!(protected < c.write.index_handoff_bytes);
+    let rest = service
+        .resources
+        .reserve(
+            &mut service.resources.lock(),
+            vec![Claim::global("index handoff", pool - protected, pool)],
+            "external readers",
+        )
+        .unwrap();
+    build(b).await;
+    assert!(matches!(
+        b.publish_checkpoint().unwrap().wait().await,
+        Err(EngineError::ReservationRejected(_))
+    ));
+    assert!(second.attempts.lock().unwrap().is_empty());
+    indexed(a, vec![1, 3]).await;
+    hooks.arm(Hold::Switch);
+    hooks.release.notify_one();
+    until(|| hooks.entered.load(Ordering::Acquire)).await;
+    assert!(a.inner.publication.lock().unwrap().index.pause.is_some());
+    assert_eq!(used(), pool);
+    hooks.release.notify_one();
+    ticket.wait().await.unwrap();
+    assert_eq!(first.attempts.lock().unwrap().len(), 1);
+    assert!(a.inner.publication.lock().unwrap().index.pause.is_none());
+    let pinned = a.read_view().unwrap();
+    assert_eq!(pinned.queryable(), 2);
+    assert_eq!(pinned.roots().base_overlay().len(), 1);
+    drop(rest);
+    until(|| used() > 0 && used() < protected).await;
+    a.request_checkpoint().unwrap().wait().await.unwrap();
+    a.publish_checkpoint().unwrap().wait().await.unwrap();
+    assert_eq!(pinned.checkpoint(), 1);
+    assert!(used() > 0);
+    drop(pinned);
+    until(|| used() == 0).await;
+    close(&service, &tables).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn historical_cut_reuses_only_the_captured_directory() {
+    for replace in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = configured(&dir);
+        c.checkpoint.batch_rows = 64;
+        let (_, service, tables) = fixture(&c, &["history"]).await;
+        let t = &tables[0];
+        bind(t, &c).await;
+        indexed(t, (0..96).collect()).await;
+        t.request_checkpoint().unwrap().wait().await.unwrap();
+        t.publish_checkpoint().unwrap().wait().await.unwrap();
+        // The next batch must copy a shared dense tile. Its other rows
+        // still leave room for the complete predecessor evidence.
+        indexed(t, (0..64).collect()).await;
+        indexed(t, (64..96).chain([1, 100]).collect()).await;
+        if replace {
+            let mut p = t.inner.publication.lock().unwrap();
+            let view = Arc::make_mut(&mut p.index.view);
+            view.directories = Some(Arc::new((**view.directories.as_ref().unwrap()).clone()));
+        }
+        let count = hold_lookup(t, 1);
+        count.release.notify_one();
+        let cut = t.request_checkpoint().unwrap().wait().await.unwrap();
+        assert_eq!(cut.target.revision, 2);
+        assert_eq!(count.calls.load(Ordering::Relaxed), usize::from(replace));
+        t.publish_checkpoint().unwrap().wait().await.unwrap();
+        let view = t.read_view().unwrap();
+        assert_eq!(view.queryable(), 3);
+        assert_eq!(
+            view.roots()
+                .base_overlay()
+                .values()
+                .map(|f| f.cardinality())
+                .sum::<u64>(),
+            33
+        );
+        drop(view);
+        close(&service, &tables).await;
+    }
 }

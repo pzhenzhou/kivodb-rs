@@ -623,8 +623,7 @@ impl Drop for Lease {
 fn is_write_dimension(dimension: &str) -> bool {
     matches!(
         dimension,
-        "suffix keys"
-            | "accepted requests"
+        "accepted requests"
             | "accepted bytes"
             | write_credit::RAW_RETAINED
             | write_credit::Q_RETAINED

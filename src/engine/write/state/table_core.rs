@@ -240,7 +240,6 @@ pub(in crate::write) type Gate = GenericGate<Work>;
 
 /// Shared service runtime context with no upward orchestration dependencies.
 pub(crate) struct ServiceCore {
-    pub(in crate::write) recovery_drain: Mutex<Option<LogIdentity>>,
     pub(in crate::write) executors: crate::runtime::Executors,
     /// Query registration, memory and the read-runtime entry of all tables.
     pub(in crate::write) queries: Arc<QueryService>,

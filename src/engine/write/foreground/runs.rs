@@ -23,6 +23,7 @@ pub(super) struct RunStore {
     pub result_bytes: u64,
     pub(super) total_raw_bytes: u64,
     covered_raw_bytes: u64,
+    covered_mutations: u64,
 }
 pub(super) struct LagMetrics {
     pub queryable_lag: u64,
@@ -118,6 +119,7 @@ impl RunStore {
             let trimmed = std::mem::replace(&mut self.runs, remaining);
             for raw in trimmed {
                 self.covered_raw_bytes = raw.cumulative_bytes;
+                self.covered_mutations = raw.cumulative_mutations;
                 self.bytes = self.bytes.saturating_sub(raw.logical_bytes());
                 removed.push(raw);
             }
@@ -163,6 +165,8 @@ impl RunStore {
             });
         }
         Ok(RunPin {
+            #[cfg(test)]
+            enumerations: Default::default(),
             reader: None,
             identity,
             after,
@@ -194,6 +198,7 @@ impl RunStore {
             });
         }
         let mut charge = 1024_u64;
+        let mut cumulative_mutations = self.prefix_mutations(self.ingested);
         if let crate::wal::RecordBody::Data {
             operation_id,
             request_digest,
@@ -203,6 +208,12 @@ impl RunStore {
             ..
         } = &record.body
         {
+            // Each mutation already contributes at least 64 checked logical bytes.
+            cumulative_mutations = cumulative_mutations
+                .checked_add(mutations.len() as u64)
+                .ok_or(EngineError::ResourceExhausted {
+                    resource: "history mutation counter",
+                })?;
             let id =
                 OperationId::new(operation_id.clone()).map_err(|e| EngineError::Corruption {
                     reason: e.to_string(),
@@ -276,6 +287,7 @@ impl RunStore {
             q_workspace: reservation.workspace,
             logical_bytes: charge,
             cumulative_bytes: self.total_raw_bytes,
+            cumulative_mutations,
             retention,
             run: crate::common::identity::RunId::fresh(),
             ingested_at: std::time::Instant::now(),
@@ -305,6 +317,15 @@ pub(super) struct RevisionReservation {
 }
 
 impl RunStore {
+    /// The covered prefix survives trim even when no raw record remains.
+    pub(super) fn prefix_mutations(&self, revision: u64) -> u64 {
+        if revision <= self.base {
+            self.covered_mutations
+        } else {
+            self.runs[(revision - self.base - 1) as usize].cumulative_mutations
+        }
+    }
+
     /// Prefix sums live in immutable roots. Published counters exclude private preparation.
     pub(super) fn prefix_bytes(&self, revision: u64) -> u64 {
         if revision <= self.covered || revision <= self.base {
@@ -347,6 +368,28 @@ mod tests {
                 payload: None,
             },
         }
+    }
+
+    #[test]
+    fn mutation_prefix_survives_a_full_trim_and_empty_revision() {
+        let mut store = RunStore::recovered(9);
+        for (revision, count) in [(10, 3), (11, 0), (12, 2)] {
+            let mut next = record(revision);
+            if let RecordBody::Data { mutations, .. } = &mut next.body {
+                mutations.resize_with(count, || crate::wal::Mutation {
+                    primary_key: vec![1],
+                    kind: crate::wal::MutationKind::Delete,
+                    payload_row: None,
+                });
+            }
+            store.append(&identity(), next, u64::MAX).unwrap();
+            if revision == 10 {
+                store.trim(10);
+            }
+        }
+        assert_eq!(store.prefix_mutations(10), 3);
+        assert_eq!(store.prefix_mutations(11), 3);
+        assert_eq!(store.prefix_mutations(12), 5);
     }
 
     fn pin_revs(pin: &RunPin) -> Vec<u64> {

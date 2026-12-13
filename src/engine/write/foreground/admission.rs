@@ -156,7 +156,7 @@ impl WriteTable {
             self.inner.service.config.write.index_retained_bytes,
             self.inner.service.config.write.retained_bytes,
         );
-        let masks = super::suffix::masks(records.num_rows() as u64);
+        let masks = crate::index::snapshot::FileOverlay::reservation(records.num_rows() as u64);
         let q_state = q_state.saturating_add(masks);
         let q_work = q_work.saturating_add((records.num_rows() as u64).saturating_mul(64));
         let mut global = Claim::global(
@@ -213,7 +213,7 @@ impl WriteTable {
                 },
             )));
         }
-        let mut claims = vec![
+        let claims = vec![
             Claim::global(
                 "accepted requests",
                 1,
@@ -233,11 +233,6 @@ impl WriteTable {
             global,
             history,
         ];
-        claims.extend(super::suffix::claims(
-            &self.inner,
-            records.num_rows() as u64,
-            false,
-        )?);
         Ok(PreparedSubmit {
             columns,
             raw_bytes: retained,

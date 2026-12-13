@@ -4,7 +4,6 @@ use std::path::Path;
 use config::{Config, ConfigError, Environment, File, FileFormat, Map, Source, Value, ValueKind};
 use serde::{Deserialize, Serialize};
 
-use super::derived::SuffixLimits;
 use super::sections::{
     CatalogConfig, CheckpointConfig, FORMAT_VERSION, S3Config, WalConfig, WriteConfig, ensure,
 };
@@ -63,16 +62,12 @@ impl Default for KivoConfig {
 }
 
 impl KivoConfig {
-    pub(crate) fn suffix_limits(&self) -> SuffixLimits {
-        SuffixLimits::derive(&self.write, self.wal.max_open_logs)
+    pub(crate) fn lookup_key_limit(&self, result_bytes: u64) -> usize {
+        let capacity = self.write.lookup_result_capacity(result_bytes);
+        self.analytics_tree.keys_per_chunk.min(capacity)
     }
 
-    pub(crate) fn lookup_width(&self, key: usize) -> usize {
-        SuffixLimits::lookup_width(&self.write, &self.analytics_tree, key)
-    }
-
-    /// Load defaults, an optional explicit TOML file, then environment overrides.
-    /// An explicitly supplied missing file is an error; `None` loads without a file.
+    /// Load defaults, a required file if specified, then environment overrides.
     pub fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
         Self::load_with_environment(path, environment())
     }
