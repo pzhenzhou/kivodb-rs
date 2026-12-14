@@ -450,7 +450,7 @@ impl BaseScan {
             if count == 0 {
                 continue;
             }
-            let mut ctx = self.session.create_execution_ctx();
+            let mut ctx = self.executor.session().create_execution_ctx();
             let record = chunk
                 .execute::<StructArray>(&mut ctx)
                 .map_err(from_vortex)?;
@@ -464,8 +464,12 @@ impl BaseScan {
                 stage
                     .try_grow(count.saturating_mul(96) + 1024)
                     .map_err(from_datafusion)?;
-                let bytes =
-                    sizing::exact_payload(encoded, field.data_type(), &self.session, &mut ctx)?;
+                let bytes = sizing::exact_payload(
+                    encoded,
+                    field.data_type(),
+                    self.executor.session(),
+                    &mut ctx,
+                )?;
                 #[cfg(test)]
                 let bytes =
                     bytes.filter(|_| !crate::query::dynamic::probe::unknown_exact_size(_history));
@@ -476,7 +480,8 @@ impl BaseScan {
                     .try_grow(bytes.saturating_mul(4))
                     .map_err(from_datafusion)?;
                 physical.push(Some(
-                    self.session
+                    self.executor
+                        .session()
                         .arrow()
                         .execute_arrow(encoded.clone(), Some(field), &mut ctx)
                         .map_err(from_vortex)?,

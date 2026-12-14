@@ -34,13 +34,12 @@ use crate::common::schema::TableDef;
 use crate::database::Database;
 use crate::query::Visibility;
 use crate::query::cache::ReadCache;
-use crate::query::exec::executor::QueryExecutor;
 use crate::query::exec::scan::ScanContext;
 use crate::query::memory::QueryMemory;
 use crate::query::objects::{QueryReads, ReadRetry};
 use crate::query::registry::{Registering, Registry};
 use crate::query::snapshot::QuerySnapshot;
-use crate::query::source::{BaseScan, VisibleFileSource, conform};
+use crate::query::source::{BaseScan, QueryExecutor, VisibleFileSource, conform};
 use crate::storage::analytics::read::ObjectRangeSource;
 use crate::storage::relation;
 use crate::write::WriteTable;
@@ -744,8 +743,12 @@ impl Fixture {
             )
             .unwrap();
         let snapshot = Arc::new(QuerySnapshot::new(view, None));
-        let executor =
-            QueryExecutor::new(Handle::current(), registration.clone(), snapshot.clone());
+        let executor = QueryExecutor::new(
+            Handle::current(),
+            registration.clone(),
+            snapshot.clone(),
+            Arc::default(),
+        );
         let cache = Arc::new(ReadCache::new(&self.config, Handle::current()));
         cache.open().await.unwrap();
         cache.ready().await;
@@ -764,7 +767,8 @@ impl Fixture {
                     concurrency: self.config.objects.concurrent_requests,
                 },
                 cache,
-                session: executor.session(),
+                executor: executor.clone(),
+                schemas: Arc::default(),
             },
             tail_cache: Arc::new(crate::query::exec::tail_cache::TailCache::new(0).await),
             cpu_slots: crate::query::exec::cpu_slots::QueryCpuSlots::new(4),
@@ -848,27 +852,48 @@ mod scan_limit_tests;
 async fn detached_file_work_holds_snapshot_until_completion() {
     use vortex::io::session::RuntimeSessionExt;
     let fixture = Fixture::new(256).await;
-    let context = fixture.context(1).await;
-    let pin = Arc::downgrade(&context.snapshot);
-    let (release, gate) = tokio::sync::oneshot::channel::<()>();
-    let (done, ended) = tokio::sync::oneshot::channel();
-    context
-        .base
-        .session
+    let first = fixture.context(1).await;
+    let second = fixture.context(1).await;
+    let first_pin = Arc::downgrade(&first.snapshot);
+    let second_pin = Arc::downgrade(&second.snapshot);
+    let first_session = first.base.executor.session();
+    let second_session = second.base.executor.session();
+    // Read the first handle after creating the second session. Rebinding a
+    // shared runtime would make both tasks retain the same snapshot.
+    let (release_first, gate_first) = tokio::sync::oneshot::channel::<()>();
+    let (release_second, gate_second) = tokio::sync::oneshot::channel::<()>();
+    first_session
         .handle()
         .spawn(async move {
-            let _ = gate.await;
-            let _ = done.send(());
+            let _ = gate_first.await;
         })
         .detach();
-    drop(context);
+    second_session
+        .handle()
+        .spawn(async move {
+            let _ = gate_second.await;
+        })
+        .detach();
+    drop(first);
+    drop(second);
     assert!(
-        pin.upgrade().is_some(),
-        "accepted file work lost its snapshot"
+        first_pin.upgrade().is_some(),
+        "first task lost its snapshot"
     );
-    release.send(()).unwrap();
-    ended.await.unwrap();
-    while pin.upgrade().is_some() {
+    assert!(
+        second_pin.upgrade().is_some(),
+        "second task lost its snapshot"
+    );
+    release_first.send(()).unwrap();
+    while first_pin.upgrade().is_some() {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        second_pin.upgrade().is_some(),
+        "first task released the second pin"
+    );
+    release_second.send(()).unwrap();
+    while second_pin.upgrade().is_some() {
         tokio::task::yield_now().await;
     }
     fixture.db.close().await.unwrap();

@@ -471,6 +471,46 @@ mod plan_cache {
         (std::array::from_fn(|i| after[i] - before[i]), grant)
     }
 
+    #[tokio::test]
+    async fn m9_planning_defaults_and_catalogs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = configured(&dir);
+        cfg.threads.total = 10;
+        let db = Database::initialize(Arc::new(Memory::default()), cfg, "planning".into())
+            .await
+            .unwrap();
+        let table = create(&db, "events").await;
+        let token = table.put(batch(vec![1, 2, 3])).await.unwrap();
+        table.await_queryable(token.revision()).await.unwrap();
+        let work = &table.inner.service.queries.hooks.work;
+        let sql = "SELECT id FROM events WHERE id >= $1";
+        let before = work.counts()[0];
+        for parts in [1, 2, 4] {
+            let rows = collect(&table, request(sql, number(Some(2)), parts))
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+        }
+        assert_eq!(work.counts()[0] - before, 1, "one miss and two hits");
+        let registrations = work.table_registrations.load(Ordering::Relaxed);
+        let rows = collect(&table, QueryRequest::new("SELECT id FROM events"))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(work.counts()[0] - before, 2, "bypass parses");
+        assert_eq!(
+            work.table_registrations.load(Ordering::Relaxed),
+            registrations + 1
+        );
+        assert_eq!(
+            work.state_builds.load(Ordering::Relaxed),
+            1,
+            "one build per service"
+        );
+        assert_eq!(registrations, 1, "hits require no catalog");
+        db.close().await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn m9_query_planning_work_grants_and_fallbacks() {
         let dir = tempfile::tempdir().unwrap();

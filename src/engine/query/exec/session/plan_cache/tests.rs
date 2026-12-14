@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use datafusion::catalog::TableProvider;
 use datafusion::prelude::SessionContext;
 
-use super::{ENTRIES, Lookup, Miss, PlanCache, SQL_BYTES, Template};
+use super::{ENTRIES, Lookup, Miss, PlanCache, PlanningWork, SQL_BYTES, Template};
 use crate::catalog::TableSpec;
 use crate::common::config::SchemaLimits;
 use crate::common::identity::LogIdentity;
@@ -17,6 +17,10 @@ use crate::storage::relation;
 const CAPACITY: usize = 2 << 20;
 
 fn definition(kind: &str) -> TableDef {
+    history(kind, "1")
+}
+
+fn history(kind: &str, epoch: &str) -> TableDef {
     let spec: TableSpec = serde_json::from_value(serde_json::json!({
         "name":"events","columns":{"id":{"type":kind}},"keys":{"pk":["id"]},"primary_key":"pk"
     }))
@@ -24,7 +28,7 @@ fn definition(kind: &str) -> TableDef {
     spec.compile(
         LogIdentity {
             table_id: "events".into(),
-            history_epoch: "1".into(),
+            history_epoch: epoch.into(),
         },
         &SchemaLimits::default(),
     )
@@ -213,12 +217,13 @@ async fn m9_template_survives_session_partition_and_spill_changes() {
     use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
     use datafusion::execution::memory_pool::UnboundedMemoryPool;
 
-    use crate::query::exec::session::{CacheAccess, bind, config, operator_instances};
+    use crate::query::exec::session::{self, CacheAccess, PlanningDefaults};
 
     let table = Arc::new(definition("int64"));
     let cache = PlanCache::new(CAPACITY);
     let store = cache.store.as_ref().unwrap();
-    let work = Arc::new(super::PlanningWork::default());
+    let work = Arc::new(PlanningWork::default());
+    let defaults = PlanningDefaults::new(4, 1 << 20, &work).unwrap();
     let sql = "SELECT id,count(*) FROM events WHERE id >= $1 GROUP BY id ORDER BY id";
     let params = [Arc::new(Int64Array::from(vec![1])) as ArrayRef];
     for partitions in [1, 2, 4] {
@@ -229,13 +234,14 @@ async fn m9_template_survives_session_partition_and_spill_changes() {
                 let before = work.counts();
                 let provider =
                     KivoTable::unbound(relation::table_schema(&table)).with_work(work.clone());
-                let mut frame = bind(
+                let mut frame = session::bind(
+                    &defaults,
                     Arc::new(provider),
                     &table,
                     sql,
                     &params,
                     Arc::new(UnboundedMemoryPool::default()),
-                    config(partitions, minimum),
+                    session::config(partitions, minimum),
                     Arc::new(
                         DiskManagerBuilder::default()
                             .with_mode(DiskManagerMode::Disabled)
@@ -258,7 +264,11 @@ async fn m9_template_survives_session_partition_and_spill_changes() {
                         .sort_spill_reservation_bytes
                         <= minimum
                 );
-                grants.push(operator_instances(&mut frame, &table).await.unwrap());
+                grants.push(
+                    session::operator_instances(&mut frame, &table)
+                        .await
+                        .unwrap(),
+                );
                 let parses = work.counts()[0] - before[0];
                 assert_eq!(
                     parses,
@@ -274,5 +284,120 @@ async fn m9_template_survives_session_partition_and_spill_changes() {
             }
             assert_eq!(grants[0], grants[1]);
         }
+    }
+}
+
+#[tokio::test]
+async fn m9_same_name_misses_isolate_catalog_grant_and_spill() {
+    use std::io::Write;
+
+    use arrow_array::{ArrayRef, Int64Array};
+    use datafusion::common::TableReference;
+    use datafusion::execution::memory_pool::MemoryConsumer;
+
+    use crate::api::Visibility;
+    use crate::common::config::KivoConfig;
+    use crate::query::exec::session::{self, CacheAccess, PlanningDefaults};
+    use crate::query::memory::GrantedQueryPool;
+    use crate::query::memory::spill::Spill;
+    use crate::query::tests::{QueryMemory, Registering, Registry};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = KivoConfig::default();
+    config.wal.dir = dir.path().display().to_string();
+    let spill = Spill::open(&config).unwrap();
+    let registry = Arc::new(Registry::default());
+    let memory = QueryMemory::new(&config.query).unwrap();
+    let work = Arc::new(PlanningWork::default());
+    let defaults = PlanningDefaults::new(2, 1024, &work).unwrap();
+    let cache = PlanCache::new(CAPACITY);
+    let bind_history = async |epoch: &str| {
+        let table = history("int64", epoch);
+        let owner = registry
+            .register(
+                registry.next_id(),
+                Registering {
+                    table: table.identity().clone(),
+                    visibility: Visibility::Indexed,
+                    memory: memory.view(epoch.into(), 1 << 20),
+                    metrics: Arc::default(),
+                },
+            )
+            .unwrap();
+        let pool = Arc::new(GrantedQueryPool::new(owner.clone(), 1024));
+        let grant = MemoryConsumer::new("grant").register(owner.memory());
+        grant.try_grow(1024).unwrap();
+        pool.install(grant);
+        session::bind(
+            &defaults,
+            Arc::new(KivoTable::unbound(relation::table_schema(&table)).with_work(work.clone())),
+            &table,
+            SQL,
+            &[Arc::new(Int64Array::from(vec![1])) as ArrayRef],
+            pool,
+            session::config(2, 1024),
+            spill.for_query(owner).unwrap(),
+            Some(CacheAccess {
+                cache: &cache,
+                live: &|| Ok(()),
+            }),
+        )
+        .await
+        .unwrap()
+    };
+    let (first, second) = tokio::join!(bind_history("one"), bind_history("two"));
+    assert_eq!(work.counts()[0], 2);
+    assert_eq!(work.table_registrations.load(Ordering::Relaxed), 2);
+    assert!(!Arc::ptr_eq(
+        first.state.catalog_list(),
+        second.state.catalog_list()
+    ));
+    for frame in [&first, &second] {
+        let schema = frame
+            .state
+            .schema_for_ref(TableReference::bare("events"))
+            .unwrap();
+        let table = schema.table("events").await.unwrap().unwrap();
+        let expected: Arc<dyn TableProvider> = frame.provider.clone();
+        assert!(Arc::ptr_eq(&table, &expected));
+    }
+    let first_task = first.task_context();
+    let second_task = second.task_context();
+    assert_eq!(first_task.task_id(), None);
+    assert_eq!(second_task.task_id(), None);
+    assert!(!Arc::ptr_eq(
+        first_task.memory_pool(),
+        second_task.memory_pool()
+    ));
+    assert!(!Arc::ptr_eq(
+        &first_task.runtime_env().disk_manager,
+        &second_task.runtime_env().disk_manager,
+    ));
+    assert_eq!(registry.list().unwrap().len(), 2);
+    let reservation = MemoryConsumer::new("operator").register(first_task.memory_pool());
+    reservation.try_grow(1536).unwrap();
+    let file = second_task
+        .runtime_env()
+        .disk_manager
+        .create_tmp_file("test")
+        .unwrap();
+    let mut writer = file.open_writer().unwrap();
+    writer.write_all(b"spill").unwrap();
+    writer.finish().unwrap();
+    drop(writer);
+    for entry in registry.list().unwrap() {
+        if entry.table.history_epoch == "one" {
+            assert_eq!(entry.memory_bytes, 1536);
+            assert_eq!(entry.spill_bytes, 0);
+        } else {
+            assert_eq!(entry.memory_bytes, 1024);
+            assert_eq!(entry.spill_bytes, 5);
+        }
+    }
+    drop(file);
+    drop(reservation);
+    for entry in registry.list().unwrap() {
+        assert_eq!(entry.memory_bytes, 1024);
+        assert_eq!(entry.spill_bytes, 0);
     }
 }

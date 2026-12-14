@@ -166,6 +166,9 @@ mod wal_concurrency_tests;
 #[path = "test_suites/query_path/base_query_tests.rs"]
 mod base_query_tests;
 #[cfg(test)]
+#[path = "test_suites/analytics_measure/query_open_profile_tests.rs"]
+mod query_open_profile_tests;
+#[cfg(test)]
 #[path = "test_suites/query_path/query_plan_tests.rs"]
 mod query_plan_tests;
 #[cfg(test)]

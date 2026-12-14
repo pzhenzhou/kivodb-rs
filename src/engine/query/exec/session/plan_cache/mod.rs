@@ -250,6 +250,8 @@ impl PlanCache {
 #[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct PlanningWork {
+    pub(crate) state_builds: AtomicUsize,
+    pub(crate) table_registrations: AtomicUsize,
     counts: [AtomicUsize; 4],
     pub(crate) grant: AtomicUsize,
     pub(crate) trace_tree: std::sync::atomic::AtomicBool,

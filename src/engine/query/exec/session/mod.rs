@@ -1,28 +1,32 @@
-//! One DataFusion session per query.
+//! Request-local DataFusion planning and execution.
 //!
 //! DataFusion parses, plans, optimizes and executes SQL. KivoDB gives it one
 //! table at one snapshot, the query's memory view and its partition limit. The
 //! session registers nothing that reads files or URLs.
+mod defaults;
 pub(in crate::query) mod plan_cache;
+#[cfg(test)]
+mod tests;
 
 use std::sync::Arc;
 
 use arrow_array::ArrayRef;
 use arrow_schema::SchemaRef;
+use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{ScalarValue, TableReference};
 use datafusion::dataframe::DataFrame;
 use datafusion::execution::disk_manager::DiskManager;
 #[cfg(test)]
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
-use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::execution::{SessionState, SessionStateBuilder};
+use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+use datafusion::execution::{SessionState, TaskContext};
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::{ExecutionPlan, execute_stream};
-use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
+use datafusion::prelude::{SQLOptions, SessionConfig};
 use futures_util::StreamExt;
 
+pub(in crate::query) use self::defaults::PlanningDefaults;
 use self::plan_cache::{Borrow, Lookup, PlanCache, Template};
 #[cfg(test)]
 use super::scan::ScanContext;
@@ -40,6 +44,7 @@ pub(in crate::query) struct BoundFrame {
     // optimization. Keep its cache weight until executable planning finishes.
     _template: Option<Arc<Borrow>>,
     state: SessionState,
+    runtime: Arc<RuntimeEnv>,
     plan: LogicalPlan,
     provider: Arc<KivoTable>,
     physical: Option<Arc<dyn ExecutionPlan>>,
@@ -62,16 +67,16 @@ pub(in crate::query) async fn plan(
             .map_err(from_datafusion)?,
     );
     let table = Arc::new(KivoTable::new(context.clone()));
+    let minimum = QueryConfig::default().operator_min_bytes as usize;
+    let defaults = PlanningDefaults::new(1, minimum, &table.work)?;
     let mut frame = bind(
+        &defaults,
         table,
         context.snapshot.view().schema(),
         sql,
         &[],
         context.base.reads.registration.memory().clone(),
-        config(
-            context.partitions,
-            QueryConfig::default().operator_min_bytes as usize,
-        ),
+        config(context.partitions, minimum),
         disk,
         None,
     )
@@ -83,10 +88,11 @@ pub(in crate::query) async fn plan(
 }
 
 /// Keep the merge reservation within the admitted per-operator minimum.
-pub(in crate::query) fn config(partitions: usize, operator_minimum: usize) -> SessionConfig {
+fn config(partitions: usize, operator_minimum: usize) -> SessionConfig {
     let mut config = SessionConfig::new()
         .with_target_partitions(partitions)
-        .with_information_schema(false);
+        .with_information_schema(false)
+        .with_create_default_catalog_and_schema(false);
     let merge = &mut config.options_mut().execution.sort_spill_reservation_bytes;
     *merge = (*merge).min(operator_minimum);
     config
@@ -101,6 +107,7 @@ pub(in crate::query) struct CacheAccess<'a> {
 /// Bind SQL against the request-local table and function registry.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::query) async fn bind(
+    defaults: &PlanningDefaults,
     provider: Arc<KivoTable>,
     table_def: &TableDef,
     sql: &str,
@@ -113,19 +120,6 @@ pub(in crate::query) async fn bind(
     let mut builder = RuntimeEnvBuilder::new().with_memory_pool(memory);
     builder.disk_manager = Some(disk);
     let runtime = builder.build_arc().map_err(from_datafusion)?;
-    let state = SessionStateBuilder::new()
-        .with_config(config)
-        .with_runtime_env(runtime)
-        .with_default_features()
-        .build();
-    let session = SessionContext::new_with_state(state);
-    for function in dynamic::functions() {
-        session.register_udf(function);
-    }
-    let table = TableReference::bare(table_def.name());
-    session
-        .register_table(table, provider.clone())
-        .map_err(from_datafusion)?;
     // DDL, DML (`INSERT`, `COPY`) and statements (`SET`) are plan errors.
     let options = SQLOptions::new()
         .with_allow_ddl(false)
@@ -137,6 +131,7 @@ pub(in crate::query) async fn bind(
         Some(access) if !params.is_empty() => access.cache.lookup(table_def, sql)?,
         _ => Lookup::Bypass,
     };
+    let mut state = defaults.request(config);
     let (frame, names, direct_table, template) = match lookup {
         Lookup::Hit(borrow) => {
             let plan = borrow
@@ -144,7 +139,7 @@ pub(in crate::query) async fn bind(
                 .instantiate(provider.clone())
                 .map_err(from_datafusion)?;
             (
-                DataFrame::new(session.state(), plan),
+                DataFrame::new(state, plan),
                 borrow.template.names.clone(),
                 true,
                 Some(borrow),
@@ -155,15 +150,15 @@ pub(in crate::query) async fn bind(
             provider.work.parsed();
             // Use the public sql_with_options stages so the parsed FROM clause
             // can exclude derived tables before binding erases their boundary.
-            let state = session.state();
+            defaults::install_table(&mut state, table_def.name(), &provider)?;
             let statement = state
                 .sql_to_statement(sql, &state.config_options().sql_parser.dialect)
                 .map_err(from_sql)?;
             let direct_table = Template::direct_table(&statement);
             let plan = state.statement_to_plan(statement).await.map_err(from_sql)?;
-            drop(state);
             options.verify_plan(&plan).map_err(from_sql)?;
-            let frame = session.execute_logical_plan(plan).await.map_err(from_sql)?;
+            // Permission checks exclude DataFusion's statement handlers.
+            let frame = DataFrame::new(state, plan);
             let names = frame
                 .logical_plan()
                 .get_parameter_names()
@@ -238,6 +233,7 @@ pub(in crate::query) async fn bind(
     let single_scan = stateful && direct_table && single_scan(&plan, &provider)?;
     Ok(BoundFrame {
         _template: template,
+        runtime,
         state,
         plan,
         physical: None,
@@ -300,6 +296,12 @@ fn stateful(plan: &LogicalPlan) -> Result<bool, EngineError> {
 }
 
 impl BoundFrame {
+    fn task_context(&self) -> Arc<TaskContext> {
+        // Preserve DataFusion's full function registry. Every execution task
+        // uses the requesting query's pool and spill tracker.
+        Arc::new(TaskContext::from(&self.state).with_runtime(self.runtime.clone()))
+    }
+
     fn optimize(&mut self) -> Result<(), EngineError> {
         #[cfg(test)]
         {
@@ -398,7 +400,7 @@ pub(in crate::query) async fn execute(
     }
     #[cfg(test)]
     bound.provider.work.record_tree(plan.as_ref());
-    let stream = execute_stream(plan, bound.state.task_ctx()).map_err(from_sql)?;
+    let stream = execute_stream(plan, bound.task_context()).map_err(from_sql)?;
     let charge = MemoryConsumer::new("canonical query output").register(registration.memory());
     let provenance = memory::provenance(registration.memory()).expect("query memory view");
     Ok(stream
