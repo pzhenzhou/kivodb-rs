@@ -11,7 +11,7 @@ mod exec;
 mod memory;
 mod objects;
 mod ordering;
-use self::exec::session::plan_cache;
+use self::exec::session::{PlanningDefaults, plan_cache};
 mod registry;
 mod request;
 mod sample;
@@ -42,7 +42,7 @@ pub(crate) use self::exec::tail::{
     reset_test_counters as reset_tail_counters, test_counters as tail_counters,
 };
 use self::exec::tail_cache::TailCache;
-use self::exec::{Message, QueryExecutor, ScanContext, cursor, session, table};
+use self::exec::{Message, ScanContext, cursor, session, table};
 #[cfg(test)]
 pub(crate) use self::exec::{pk_tests, tail_tests};
 use self::memory::QueryMemory;
@@ -54,7 +54,7 @@ use self::request::QueryLimits;
 pub(crate) use self::sample::QueryMetrics;
 pub use self::sample::{CacheSample, QueryErrorCounts, ReadSample};
 pub(crate) use self::snapshot::{Increment, IncrementCache, QuerySnapshot};
-use self::source::BaseScan;
+use self::source::{BaseScan, QueryExecutor, SchemaInference};
 #[cfg(test)]
 pub(crate) use self::source::{covered_calls, reset_covered_calls};
 pub use crate::api::{QueryRequest, Visibility};
@@ -95,11 +95,13 @@ pub(crate) struct QueryService {
     pending: Arc<Semaphore>,
     planning: Semaphore,
     plans: plan_cache::PlanCache,
+    defaults: PlanningDefaults,
     memory: QueryMemory,
     read: Handle,
     source: Arc<dyn RangeSource>,
     retry: Arc<ReadRetry>,
     cache: Arc<ReadCache>,
+    schemas: Arc<SchemaInference>,
     tail_cache: Arc<TailCache>,
     increments: Arc<IncrementCache>,
     cpu_slots: Arc<QueryCpuSlots>,
@@ -124,12 +126,21 @@ impl QueryService {
             })?
             .read;
         let cache = Arc::new(ReadCache::new(config, executors.read.clone()));
+        #[cfg(test)]
+        let hooks = tests::Hooks::default();
+        let defaults = PlanningDefaults::new(
+            read_workers,
+            config.query.operator_min_bytes as usize,
+            #[cfg(test)]
+            &hooks.work,
+        )?;
         Ok(Self {
             config: config.clone(),
             registry: Arc::default(),
             pending: Arc::new(Semaphore::new(config.query.queue_limit)),
             planning: Semaphore::new(config.query.queue_limit.min(read_workers)),
             spill: OnceLock::new(),
+            defaults,
             plans: plan_cache::PlanCache::new(config.cache_limits().plan_bytes),
             memory: QueryMemory::new(&config.query)?,
             read: executors.read.clone(),
@@ -139,13 +150,14 @@ impl QueryService {
                 objects.retry_quota,
             )),
             tail_cache: Arc::new(TailCache::shared(cache.store.clone())),
+            schemas: Arc::default(),
             cache,
             increments: Arc::new(IncrementCache::default()),
             cpu_slots: QueryCpuSlots::new(read_workers.saturating_mul(2).max(4)),
             #[cfg(test)]
             probe: executors.probe.clone(),
             #[cfg(test)]
-            hooks: tests::Hooks::default(),
+            hooks,
         })
     }
 
@@ -292,15 +304,13 @@ impl QueryService {
             self.config.query.operator_min_bytes as usize,
         ));
         let mut frame = session::bind(
+            &self.defaults,
             provider.clone(),
             table,
             &request.sql,
             &request.params,
             memory.clone(),
-            session::config(
-                limits.threads.get(),
-                self.config.query.operator_min_bytes as usize,
-            ),
+            self.defaults.config(limits.threads),
             self.spill_for_query(owner.clone())?,
             Some(session::CacheAccess {
                 cache: &self.plans,
@@ -581,8 +591,13 @@ impl QueryService {
         snapshot: &Arc<QuerySnapshot>,
         limits: QueryLimits,
     ) -> Arc<ScanContext> {
-        let executor =
-            QueryExecutor::new(self.read.clone(), registration.clone(), snapshot.clone());
+        let executor = QueryExecutor::new(
+            self.read.clone(),
+            registration.clone(),
+            snapshot.clone(),
+            #[cfg(test)]
+            self.hooks.vortex_sessions.clone(),
+        );
         Arc::new(ScanContext {
             snapshot: snapshot.clone(),
             schema: relation::table_schema(snapshot.view().schema()),
@@ -594,7 +609,8 @@ impl QueryService {
                     concurrency: self.config.objects.concurrent_requests,
                 },
                 cache: self.cache.clone(),
-                session: executor.session(),
+                executor: executor.clone(),
+                schemas: self.schemas.clone(),
             },
             tail_cache: self.tail_cache.clone(),
             cpu_slots: self.cpu_slots.clone(),
@@ -715,6 +731,7 @@ pub(crate) mod tests {
         pub mutation: Mutex<MutationProbe>,
         pub planners: Mutex<std::collections::VecDeque<Hold>>,
         pub sessions: AtomicUsize,
+        pub vortex_sessions: Arc<AtomicUsize>,
         pub hold: Mutex<Option<Hold>>,
         pub panic: AtomicBool,
         pub resolution: Mutex<Option<ResolutionHold>>,

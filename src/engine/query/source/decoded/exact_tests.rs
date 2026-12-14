@@ -4,6 +4,7 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, StringArray, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::execution::memory_pool::MemoryConsumer;
+use tokio::runtime::Handle;
 use vortex::array::arrays::{DictArray, PrimitiveArray, StructArray, VarBinViewArray};
 use vortex::array::expr::col;
 use vortex::array::{IntoArray, VortexSessionExecute};
@@ -18,17 +19,27 @@ use super::{BaseScan, ExactRows, FieldRead, ReadCache, WINDOW, sizing};
 use crate::common::config::KivoConfig;
 use crate::common::identity::LogIdentity;
 use crate::query::cache::columns::{ColumnCache, ColumnKey, ColumnRead, PhysicalColumn};
-use crate::query::memory;
 use crate::query::objects::{QueryReads, ReadRetry};
+use crate::query::source::QueryExecutor;
+use crate::query::{memory, snapshot, tests};
 use crate::storage::analytics::read::ObjectRangeSource;
+use crate::storage::segment_checksum;
 use crate::write::publication_tests::Memory;
 
 #[tokio::test]
 async fn sparse_exact_rows_with_large_string_dictionary() {
     let config = KivoConfig::default();
-    let registration = crate::query::tests::registration();
+    let registration = tests::registration();
+    let session = segment_checksum::vortex_session(TokioRuntime::current());
     let pool = registration.memory().clone();
     let base = BaseScan {
+        executor: QueryExecutor::new(
+            Handle::current(),
+            registration.clone(),
+            Arc::new(snapshot::empty_snapshot()),
+            Arc::default(),
+        ),
+        schemas: Arc::default(),
         reads: QueryReads {
             registration,
             retry: Arc::new(ReadRetry::new(
@@ -38,8 +49,7 @@ async fn sparse_exact_rows_with_large_string_dictionary() {
             source: Arc::new(ObjectRangeSource::new(Arc::new(Memory::default()))),
             concurrency: 1,
         },
-        cache: Arc::new(ReadCache::new(&config, tokio::runtime::Handle::current())),
-        session: crate::storage::segment_checksum::vortex_session(TokioRuntime::current()),
+        cache: Arc::new(ReadCache::new(&config, Handle::current())),
     };
     let count = WINDOW + 1;
     let rows = 2 * WINDOW;
@@ -50,14 +60,14 @@ async fn sparse_exact_rows_with_large_string_dictionary() {
         PrimitiveArray::from_iter(ids.iter().map(|i| (i % count as u64) as u32)).into_array()
     };
     let sparse = DictArray::new(codes(&selected), values.clone()).into_array();
-    let ctx = &mut base.session.create_execution_ctx();
+    let ctx = &mut session.create_execution_ctx();
     assert!(
-        sizing::payload(&sparse, &DataType::Utf8, &base.session, ctx)
+        sizing::payload(&sparse, &DataType::Utf8, &session, ctx)
             .unwrap()
             .is_none()
     );
     assert!(
-        sizing::exact_payload(&sparse, &DataType::Utf8, &base.session, ctx)
+        sizing::exact_payload(&sparse, &DataType::Utf8, &session, ctx)
             .unwrap()
             .is_some()
     );
@@ -67,14 +77,14 @@ async fn sparse_exact_rows_with_large_string_dictionary() {
         .unwrap()
         .into_array();
     let mut bytes = Vec::new();
-    base.session
+    session
         .write_options()
         .with_file_statistics(Vec::new())
         .with_strategy(Arc::new(FlatLayoutStrategy::default()))
         .write(&mut bytes, root.to_array_stream())
         .await
         .unwrap();
-    let opened = base.session.open_options().open_buffer(bytes).unwrap();
+    let opened = session.open_options().open_buffer(bytes).unwrap();
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::UInt64, false),
         Field::new("name", DataType::Utf8, false),

@@ -116,7 +116,13 @@ fn pin(definition: &TableDef) -> RunPin {
     RunPin::from_records(definition.identity().clone(), 0, records)
 }
 
-fn query(definition: Arc<TableDef>, pin: RunPin) -> QuerySnapshot {
+pub(in crate::query) fn empty_snapshot() -> QuerySnapshot {
+    let definition = definition();
+    let tail = RunPin::from_records(definition.identity().clone(), 0, []);
+    QuerySnapshot::new(view(definition, tail), None)
+}
+
+fn view(definition: Arc<TableDef>, tail: RunPin) -> Arc<ReadView> {
     let view = ReadView {
         reader: None,
         schema: definition.clone(),
@@ -127,9 +133,14 @@ fn query(definition: Arc<TableDef>, pin: RunPin) -> QuerySnapshot {
         epoch: 0,
         queryable: 0,
         roots: Arc::new(IndexSnapshot::empty(&definition)),
-        tail: pin.subinterval(0, 0).unwrap(),
+        tail,
     };
-    QuerySnapshot::new(Arc::new(view), Some(Increment::new(pin)))
+    Arc::new(view)
+}
+
+fn query(definition: Arc<TableDef>, pin: RunPin) -> QuerySnapshot {
+    let view = view(definition, pin.subinterval(0, 0).unwrap());
+    QuerySnapshot::new(view, Some(Increment::new(pin)))
 }
 
 #[tokio::test]

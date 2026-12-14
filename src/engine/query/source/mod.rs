@@ -18,9 +18,11 @@ use datafusion::physical_plan::filter::batch_filter;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures_util::{StreamExt, stream};
 use tokio::sync::{OnceCell, oneshot};
+use vortex::VortexSessionDefault;
 use vortex::array::expr::transform::replace;
 use vortex::array::expr::{Expression, col, get_item, pack, root};
 use vortex::array::stats::StatsSet;
+use vortex::arrow::{ArrowSession, ArrowSessionExt};
 use vortex::buffer::Buffer;
 use vortex::dtype::{DType, FieldPath, Nullability};
 use vortex::error::VortexResult;
@@ -50,6 +52,8 @@ use super::access::{FileProjection, ProjectionSlot};
 use super::cache::{CachedFooter, FileDeletions, FileSegments, ReadCache};
 use super::dynamic::extract::{self as dynamic_extract, ColumnExtraction, VirtualDynamicColumn};
 use super::error::{from_datafusion, from_vortex, to_datafusion};
+mod executor;
+pub(super) use self::executor::QueryExecutor;
 use super::objects::{FileReader, QueryReads};
 use super::snapshot::{BlockVisibility, DeltaCoverage, FileVisibility, Visible, VisibleSelection};
 use crate::domain::error::EngineError;
@@ -60,13 +64,28 @@ use crate::storage::segment_checksum;
 /// at multiples of 8192 rows, and a default file has at most 16384 rows.
 const TASK_SPLITS: usize = 2;
 
+/// Schema inference retains only the default Arrow plugins. The temporary
+/// Vortex session, including its runtime, never escapes initialization.
+pub(super) struct SchemaInference {
+    arrow: ArrowSession,
+}
+
+impl Default for SchemaInference {
+    fn default() -> Self {
+        let defaults = VortexSession::default();
+        Self {
+            arrow: defaults.arrow().clone(),
+        }
+    }
+}
+
 /// What every base task of one query shares.
 #[derive(Clone)]
 pub(super) struct BaseScan {
     pub reads: QueryReads,
     pub cache: Arc<ReadCache>,
-    /// Bound to the query's `QueryExecutor`, which the scan context keeps.
-    pub session: VortexSession,
+    pub executor: Arc<QueryExecutor>,
+    pub schemas: Arc<SchemaInference>,
 }
 
 /// Adapter inputs for one base range, including the current remaining fetch.
@@ -164,7 +183,7 @@ impl BaseScan {
                         let opened = self.open(file, segments).await?;
                         covered::ordinals(
                             &opened,
-                            &self.session,
+                            self.executor.session(),
                             &file.visibility,
                             hidden,
                             &self.reads.registration,
@@ -288,7 +307,8 @@ impl BaseScan {
         future: impl Future<Output = Result<T, EngineError>> + Send + 'static,
     ) -> oneshot::Receiver<Result<T, EngineError>> {
         let (send, receive) = oneshot::channel();
-        self.session
+        self.executor
+            .session()
             .handle()
             .spawn(async move {
                 let _ = send.send(future.await);
@@ -364,9 +384,9 @@ impl BaseScan {
             rows,
             charge,
         } = prepared;
-        use vortex::arrow::ArrowSessionExt;
         let inferred = self
-            .session
+            .executor
+            .session()
             .arrow()
             .to_arrow_schema(opened.dtype())
             .map_err(from_vortex)?;
@@ -383,7 +403,8 @@ impl BaseScan {
                 .map_err(from_vortex)?;
             let inferred = match &dtype {
                 Some(dtype) => self
-                    .session
+                    .executor
+                    .session()
                     .arrow()
                     .to_arrow_schema(dtype)
                     .map_err(from_vortex)?,
@@ -408,7 +429,7 @@ impl BaseScan {
                 selection,
                 row_range: rows,
             });
-            let adapter = VortexDataSource::builder(source, self.session.clone())
+            let adapter = VortexDataSource::builder(source, self.executor.session().clone())
                 .with_arrow_schema(stored)
                 .with_some_projection(options.projection.for_file(file.visibility.file()))
                 .build()
@@ -486,7 +507,8 @@ impl BaseScan {
             .map_err(from_vortex)?;
         let projected_inferred = match &dtype {
             Some(dtype) => self
-                .session
+                .executor
+                .session()
                 .arrow()
                 .to_arrow_schema(dtype)
                 .map_err(from_vortex)?,
@@ -515,7 +537,7 @@ impl BaseScan {
             selection,
             row_range: rows,
         });
-        let adapter = VortexDataSource::builder(source, self.session.clone())
+        let adapter = VortexDataSource::builder(source, self.executor.session().clone())
             .with_arrow_schema(stored)
             .with_some_projection(Some(plan.vortex_projection))
             .build()
@@ -595,7 +617,8 @@ impl BaseScan {
                     .cache
                     .open_footer(object, &self.reads.registration, || async {
                         let opened = self
-                            .session
+                            .executor
+                            .session()
                             .open_options()
                             .with_file_size(object.length())
                             .open_read(FileReader::new(object.clone(), self.reads.clone()))
@@ -619,7 +642,8 @@ impl BaseScan {
             .await?;
         let direct = FileReader::segment(object.clone(), self.reads.clone());
         let opened = self
-            .session
+            .executor
+            .session()
             .open_options()
             .with_file_size(object.length())
             .with_footer(footer.footer.clone())

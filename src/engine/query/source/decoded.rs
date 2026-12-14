@@ -11,7 +11,6 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures_util::stream;
 use tokio::sync::OnceCell;
 use vortex::array::expr::{Expression, col, pack};
-use vortex::arrow::ArrowSessionExt;
 use vortex::dtype::Nullability;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 
@@ -83,6 +82,7 @@ fn variant_export_uses_compact_children_within_fill_budget() {
     use arrow_array::{BinaryViewArray, StringViewArray, StructArray};
     use vortex::VortexSessionDefault;
     use vortex::array::VortexSessionExecute;
+    use vortex::arrow::ArrowSessionExt;
     use vortex::session::VortexSession;
 
     let binary: ArrayRef = Arc::new(BinaryViewArray::from_iter(
@@ -143,8 +143,8 @@ impl BaseScan {
             return Ok(None);
         };
         let schema = self
-            .session
-            .arrow()
+            .schemas
+            .arrow
             .to_arrow_schema(footer.footer.dtype())
             .map_err(from_vortex)?;
         // A strict or untyped path can have a narrower lossless physical
@@ -199,8 +199,8 @@ impl BaseScan {
                                 .return_dtype(footer.footer.dtype())
                                 .map_err(from_vortex)?;
                             let field = self
-                                .session
-                                .arrow()
+                                .schemas
+                                .arrow
                                 .to_arrow_field("partial", &dtype)
                                 .map_err(from_vortex)?;
                             (

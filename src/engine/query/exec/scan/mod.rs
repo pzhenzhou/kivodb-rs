@@ -28,7 +28,6 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 
 use self::description::ScanDescription;
 use super::cpu_slots::QueryCpuSlots;
-use super::executor::QueryExecutor;
 use super::tail;
 use super::tail_cache::TailCache;
 use crate::domain::error::EngineError;
@@ -36,7 +35,7 @@ use crate::query::access::FileProjection;
 use crate::query::error::{self, to_datafusion};
 use crate::query::snapshot::{QuerySnapshot, TailPage, VisibleCount};
 use crate::query::source::filter::ScanFilter;
-use crate::query::source::{BaseScan, FileScan, Pushdown, ScanOptions, conform};
+use crate::query::source::{BaseScan, FileScan, Pushdown, QueryExecutor, ScanOptions, conform};
 
 /// What every operator of one query shares.
 pub(in crate::query) struct ScanContext {
@@ -46,7 +45,7 @@ pub(in crate::query) struct ScanContext {
     pub base: BaseScan,
     pub tail_cache: Arc<TailCache>,
     pub cpu_slots: Arc<QueryCpuSlots>,
-    /// Keeps the executor of `base.session` alive while a plan exists.
+    /// Keeps the Vortex runtime alive while a plan exists.
     pub _executor: Arc<QueryExecutor>,
     /// Maximum number of scan partitions for this query.
     pub partitions: usize,

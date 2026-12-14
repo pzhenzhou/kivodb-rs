@@ -825,6 +825,8 @@ mod tests;
 
 #[cfg(test)]
 mod increment_tests;
+#[cfg(test)]
+pub(in crate::query) use increment_tests::empty_snapshot;
 
 impl crate::query::memory::QueryMemory {
     /// Reserve the captured increment together with all executing operator minima.

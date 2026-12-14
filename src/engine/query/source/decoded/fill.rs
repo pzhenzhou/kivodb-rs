@@ -158,7 +158,7 @@ impl BaseScan {
             if count > WINDOW || count > total - pos {
                 return Err(failure::corrupt("ordered block fill row count"));
             }
-            let mut ctx = self.session.create_execution_ctx();
+            let mut ctx = self.executor.session().create_execution_ctx();
             let record = chunk
                 .execute::<StructArray>(&mut ctx)
                 .map_err(from_vortex)?;
@@ -167,8 +167,12 @@ impl BaseScan {
                 if work.try_grow(count * 96 + 1024).is_err() {
                     return Ok(None);
                 }
-                let Some(bytes) =
-                    sizing::payload(input, read.field.data_type(), &self.session, &mut ctx)?
+                let Some(bytes) = sizing::payload(
+                    input,
+                    read.field.data_type(),
+                    self.executor.session(),
+                    &mut ctx,
+                )?
                 else {
                     return Ok(None);
                 };
@@ -196,7 +200,8 @@ impl BaseScan {
                     return Ok(None);
                 }
                 let a = self
-                    .session
+                    .executor
+                    .session()
                     .arrow()
                     .execute_arrow(input.clone(), Some(&read.field), &mut ctx)
                     .map_err(from_vortex)?;
