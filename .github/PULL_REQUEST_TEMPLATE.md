@@ -42,12 +42,17 @@
 ## Human + AI Collaboration & Quality Assurance
 
 ### 1. AI Collaboration Setup
-<!-- State the tools/agents and role separation used (or write "None — human-authored"). -->
-- **Architecture / roles:** <!-- e.g., Architect (read-only design & rulings), Worker (probing, implementation & verification), Supervisor (scope & closure tracking) -->
-- **Models / tools:**
+<!-- Fill in the AI agent collaboration architecture table below (or replace with "None — human-authored"). -->
+- **Workflow & tools:** <!-- e.g., Paseo three-agent workflow; kivodb-bench, bench_ledger.py, compare_bench.py, deslop-please -->
+
+| Role | Model | Reasoning effort | Responsibility |
+| --- | --- | --- | --- |
+| Architect (`kivodb-architect`) | | | Read-only design, independent cross-review, live-diff review, and technical decisions. |
+| Worker (`kivodb-worker`) | | | Probing, measurement, implementation, and local verification gates. |
+| Supervisor (`kivodb-supervisor`) | | | Scope check, constraint protection, and exit-criteria verification. |
 
 ### 2. Human Intervention & Role
-<!-- List the specific stages where a human intervened and what decision or course-correction they provided. -->
+<!-- Cite the PR author by GitHub ID (@pzhenzhou) at every stage. Describe each decision or course correction. Avoid generic terms such as "the human author", "the PR author", or "the author". -->
 - **Problem framing & constraints:**
 - **Design / architecture review:**
 - **Scope / ROI gating & course corrections:**
@@ -57,7 +62,7 @@
 - [ ] **Evidence before edit:** Root cause or performance ROI was confirmed with primary evidence (reproducer, profile, or probe) before changing production code.
 - [ ] **Independent cross-review:** Design, invariants, and live diff were challenged across distinct roles or review passes (no unchallenged self-approval).
 - [ ] **Mechanical & anti-slop hygiene:** All required tests, lints, invariant checks, and `deslop-please` passed with zero leftover diagnostic probes.
-- [ ] **Human accountability:** The human author reviewed the full diff and verification evidence, understands every changed file, and takes full responsibility for this PR.
+- [ ] **Human accountability:** @pzhenzhou has a clear and complete understanding of the design rationale, reviewed the verification evidence, and takes full responsibility for this PR.
 
 ## Follow-ups
 
