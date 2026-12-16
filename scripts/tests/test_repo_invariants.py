@@ -2,6 +2,7 @@
 
 import importlib.util
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 
@@ -30,9 +31,28 @@ def make_minimal_repo(root: Path) -> None:
     for entry in ("CLAUDE.md", "GEMINI.md"):
         (root / entry).write_text("@AGENTS.md\n")
     (root / "AGENTS.md").write_text("[demo](.agents/skills/demo/SKILL.md)\n")
+    for path in (".agents/hooks/cargo-gc.py", ".agents/bin/cargo", ".codex/hooks.json",
+                 ".claude/settings.json", ".gemini/settings.json"):
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(INVARIANTS.ROOT / path, root / path)
 
 
 class RepoInvariantsTest(unittest.TestCase):
+    def test_rejects_broken_cargo_hook_registrations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_minimal_repo(root)
+            (root / ".codex/hooks.json").write_text("{")
+            (root / ".claude/settings.json").unlink()
+            gemini = root / ".gemini/settings.json"
+            gemini.write_text(gemini.read_text().replace("run_shell_command", "read_file"))
+            (root / ".agents/bin/cargo").chmod(0o644)
+            (root / ".agents/hooks/cargo-gc.py").unlink()
+            errors = INVARIANTS.check(root)
+            for path in (".codex/hooks.json", ".claude/settings.json", ".gemini/settings.json",
+                         ".agents/bin/cargo", ".agents/hooks/cargo-gc.py"):
+                self.assertTrue(any(path in error for error in errors), errors)
+
     def test_clean_minimal_repo_passes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

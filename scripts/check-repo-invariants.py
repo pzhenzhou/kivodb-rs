@@ -7,10 +7,13 @@ This script replaces prose-only checks with executable verification:
 - Declared `src/` top-level layout (no loose `.rs` files; `src/golden` is `#[cfg(test)]`-only).
 - Top-level architectural dependency redlines (`common`, `object_store`, `catalog`, `storage`).
 - Skill parity between `.agents/skills/`, `.claude/skills/`, and `AGENTS.md`.
+- Shared Cargo hook registration for Codex, Claude Code, and Gemini CLI.
 - Valid local file links and concrete repo path references in agent/design Markdown docs.
 - No production `thread::spawn` and no unreviewed `catch_unwind` in `src/`.
 """
 
+import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -241,6 +244,38 @@ def check_skill_parity(root: Path) -> list[str]:
     return failures
 
 
+def check_cargo_hooks(root: Path) -> list[str]:
+    failures = []
+    wrapper = root / ".agents/bin/cargo"
+    if not wrapper.is_file() or not os.access(wrapper, os.X_OK):
+        failures.append("cargo-hook: missing or non-executable .agents/bin/cargo")
+    script = ".agents/hooks/cargo-gc.py"
+    if not (root / script).is_file():
+        failures.append(f"cargo-hook: missing {script}")
+
+    git_root = "$(git rev-parse --show-toplevel)"
+    registrations = [
+        (".codex/hooks.json", "PreToolUse", "^Bash$", git_root),
+        (".claude/settings.json", "SessionStart", None, "$CLAUDE_PROJECT_DIR"),
+        (".gemini/settings.json", "BeforeTool", "^run_shell_command$", git_root),
+    ]
+    for path, event, matcher, directory in registrations:
+        expected = f'python3 "{directory}/{script}"'
+        try:
+            groups = json.loads((root / path).read_text())["hooks"][event]
+            matches = [
+                hook for group in groups if group.get("matcher") == matcher
+                for hook in group["hooks"]
+                if hook.get("type") == "command" and hook.get("command") == expected
+            ]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            failures.append(f"cargo-hook: cannot read {path} for {event}: {error}")
+            continue
+        if len(matches) != 1:
+            failures.append(f"cargo-hook: {path} must register {script} once for {event}")
+    return failures
+
+
 def check_doc_references(root: Path) -> list[str]:
     failures = []
     seen: set[Path] = set()
@@ -364,6 +399,7 @@ def check(root: Path = ROOT) -> list[str]:
     failures.extend(check_src_layout(root))
     failures.extend(check_top_level_boundaries(root))
     failures.extend(check_skill_parity(root))
+    failures.extend(check_cargo_hooks(root))
     failures.extend(check_doc_references(root))
     failures.extend(check_production_concurrency_guards(root))
     return failures
