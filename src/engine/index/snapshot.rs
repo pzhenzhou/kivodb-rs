@@ -16,6 +16,9 @@ use crate::domain::error::EngineError;
 use crate::domain::record::{MutationKind, RecordBody};
 use crate::storage::runs::RunPin;
 
+#[path = "update_segment.rs"]
+pub(crate) mod update_segment;
+
 const PAGE_ROWS: u64 = crate::format::SELECTION_PAGE_ROWS as u64;
 
 /// A memory location, meaningful only in the containing history. Never a file ordinal.
@@ -161,6 +164,7 @@ impl FileOverlay {
 /// Immutable roots. All access paths describe the same complete revision prefix.
 #[derive(Clone, Default)]
 pub struct IndexSnapshot {
+    updates: Arc<super::UpdateSegment>,
     generations: imbl::Vector<Arc<std::sync::OnceLock<crate::resources::Lease>>>,
     charges: imbl::Vector<(u64, Arc<crate::resources::Lease>)>,
     handoff: Option<Arc<crate::resources::Lease>>,
@@ -172,6 +176,10 @@ pub struct IndexSnapshot {
 }
 impl IndexSnapshot {
     const ROOT_BYTES: u64 = 64 << 10;
+
+    pub(crate) fn updates(&self) -> Arc<super::UpdateSegment> {
+        Arc::clone(&self.updates)
+    }
 
     pub(crate) fn empty(_def: &TableDef) -> Self {
         Self::default()
@@ -207,6 +215,7 @@ impl IndexSnapshot {
             }
         }
         Self {
+            updates: Default::default(),
             generations: Default::default(),
             charges,
             handoff: None,
@@ -232,7 +241,7 @@ impl IndexSnapshot {
             self.estimated_bytes -= old.cost;
             self.copy_live_page(old.location, source);
         }
-        self.primary.insert(key.clone(), final_version.clone());
+        self.replace_primary(key.clone(), final_version.clone());
         self.estimated_bytes += final_version.cost;
         self.copy_live_page(final_version.location, source);
         Ok(())
@@ -391,8 +400,19 @@ impl IndexSnapshot {
         &self.generations
     }
 
+    fn replace_primary(&mut self, key: EncodedKey, version: Arc<TailVersion>) {
+        self.updates.invalidate(&key);
+        self.primary.insert(key, version);
+    }
+
     pub fn primary(&self) -> &OrdMap<EncodedKey, Arc<TailVersion>> {
         &self.primary
+    }
+
+    pub(crate) fn hidden_at(&self, file: &crate::format::page::FileKey, ordinal: u64) -> bool {
+        self.overlay.get(file).is_some_and(|h| {
+            h.page_mask(ordinal / PAGE_ROWS)(ordinal % PAGE_ROWS).expect("in-page ordinal")
+        })
     }
 
     pub fn base_overlay(&self) -> &OrdMap<crate::format::page::FileKey, FileOverlay> {
@@ -508,6 +528,15 @@ impl IndexSnapshot {
         let mut cost = 0u64;
         for (index, input) in inputs.iter().enumerate() {
             let key = FileKey::from_file(input.data());
+            if self.updates.contains(&super::Container::Base(key.clone())) {
+                cost += Arc::make_mut(&mut roots.updates).remap(
+                    schema,
+                    &key,
+                    outputs,
+                    |ord| lookup(index, ord),
+                    limit.saturating_sub(cost),
+                )?;
+            }
             let Some(overlay) = self.overlay.get(&key) else {
                 continue;
             };
@@ -673,6 +702,7 @@ pub(crate) enum BaseInput<'a> {
     },
     Rebased,
 }
+#[cfg(test)]
 pub(crate) fn build(
     previous: &IndexSnapshot,
     def: &TableDef,
@@ -680,7 +710,17 @@ pub(crate) fn build(
     config: &WriteConfig,
     stopped: impl Fn() -> bool,
 ) -> Result<Built, EngineError> {
-    build_mode(previous, def, pin, config, stopped, true)
+    build_at(previous, def, None, pin, config, stopped)
+}
+pub(crate) fn build_at(
+    previous: &IndexSnapshot,
+    def: &TableDef,
+    dirs: Option<&crate::directory::DirectorySnapshot>,
+    pin: &RunPin,
+    config: &WriteConfig,
+    stopped: impl Fn() -> bool,
+) -> Result<Built, EngineError> {
+    build_mode(previous, def, dirs, pin, config, stopped, true)
 }
 #[cfg(test)]
 pub(crate) fn build_sequential(
@@ -689,11 +729,12 @@ pub(crate) fn build_sequential(
     pin: &RunPin,
     config: &WriteConfig,
 ) -> Result<Built, EngineError> {
-    build_mode(previous, def, pin, config, || false, false)
+    build_mode(previous, def, None, pin, config, || false, false)
 }
 fn build_mode(
     previous: &IndexSnapshot,
     def: &TableDef,
+    dirs: Option<&crate::directory::DirectorySnapshot>,
     pin: &RunPin,
     config: &WriteConfig,
     stopped: impl Fn() -> bool,
@@ -756,115 +797,131 @@ fn build_mode(
             RecordBody::Data {
                 mutations, payload, ..
             } => {
-                let bound = payload
-                    .as_ref()
-                    .map(|b| codec.bind(def, b))
-                    .transpose()
-                    .map_err(key_error)?;
-                // Strictly ordered keys are unique. Other revisions retain one
-                // final position per PK while validation still visits every row.
-                let reduce = reduce
-                    && mutations.len() > 1
-                    && !mutations
-                        .windows(2)
-                        .all(|pair| pair[0].primary_key < pair[1].primary_key);
-                let mut finals = HashMap::new();
-                if reduce {
-                    for (ordinal, mutation) in mutations.iter().enumerate() {
-                        builder.charge(mutation.primary_key.len() as u64 + 64)?;
-                        finals.insert(mutation.primary_key.as_slice(), ordinal);
-                    }
-                }
-                let has_duplicates = reduce && finals.len() < mutations.len();
-                for (ordinal, mutation) in mutations.iter().enumerate() {
-                    if ordinal % 256 == 0 && stopped() {
-                        return Err(EngineError::Closed);
-                    }
-                    let stamp = VersionStamp {
-                        revision: record.revision,
-                        mutation_ordinal: ordinal as u64,
-                    };
-                    let primary = EncodedKey::from_record(&mutation.primary_key)?;
-                    let keys = if mutation.kind == MutationKind::Put {
-                        let key = bound
-                            .as_ref()
-                            .ok_or_else(|| corrupt("missing index payload"))?
-                            .encode_row_bounded(
-                                mutation
-                                    .payload_row
-                                    .ok_or_else(|| corrupt("missing payload ordinal"))?,
-                                usize::try_from(builder.limit.saturating_sub(builder.work) / 2)
-                                    .unwrap_or(usize::MAX),
-                            )
-                            .map_err(key_error)?;
-                        if key.primary != primary {
-                            return Err(corrupt("index PK differs from decided mutation"));
-                        }
-                        Some(Arc::new(key))
-                    } else {
-                        None
-                    };
-                    if builder
+                if let Some(batch) = payload
+                    && mutations
+                        .first()
+                        .is_some_and(|m| m.kind == MutationKind::Assign)
+                {
+                    builder
                         .roots
-                        .primary
-                        .get(&primary)
-                        .is_some_and(|old| stamp <= old.stamp)
-                    {
-                        return Err(corrupt("non-increasing mutation stamp"));
+                        .assign(def, dirs, mutations, batch, builder.limit, None)?;
+                    rows += mutations.len() as u64;
+                    rev_rows = mutations.len() as u64;
+                    rev_entry_cost = builder.roots.charge_assignment(batch);
+                } else {
+                    if let Some(batch) = payload {
+                        builder.roots.establish(def, record.revision, batch);
                     }
-                    rows += 1;
-                    if has_duplicates
-                        && finals.get(mutation.primary_key.as_slice()) != Some(&ordinal)
-                    {
-                        continue;
+                    let bound = payload
+                        .as_ref()
+                        .map(|b| codec.bind(def, b))
+                        .transpose()
+                        .map_err(key_error)?;
+                    // Strictly ordered keys are unique. Other revisions retain one
+                    // final position per PK while validation still visits every row.
+                    let reduce = reduce
+                        && mutations.len() > 1
+                        && !mutations
+                            .windows(2)
+                            .all(|pair| pair[0].primary_key < pair[1].primary_key);
+                    let mut finals = HashMap::new();
+                    if reduce {
+                        for (ordinal, mutation) in mutations.iter().enumerate() {
+                            builder.charge(mutation.primary_key.len() as u64 + 64)?;
+                            finals.insert(mutation.primary_key.as_slice(), ordinal);
+                        }
                     }
-                    let cost = 128
-                        + mutation.primary_key.len() as u64
-                        + keys.as_ref().map_or(0, |k| {
-                            k.named
-                                .iter()
-                                .map(|(_, k)| k.as_bytes().len() as u64 + 48)
-                                .sum::<u64>()
-                                + k.fields
+                    let has_duplicates = reduce && finals.len() < mutations.len();
+                    for (ordinal, mutation) in mutations.iter().enumerate() {
+                        if ordinal % 256 == 0 && stopped() {
+                            return Err(EngineError::Closed);
+                        }
+                        let stamp = VersionStamp {
+                            revision: record.revision,
+                            mutation_ordinal: ordinal as u64,
+                        };
+                        let primary = EncodedKey::from_record(&mutation.primary_key)?;
+                        let keys = if mutation.kind == MutationKind::Put {
+                            let key = bound
+                                .as_ref()
+                                .ok_or_else(|| corrupt("missing index payload"))?
+                                .encode_row_bounded(
+                                    mutation
+                                        .payload_row
+                                        .ok_or_else(|| corrupt("missing payload ordinal"))?,
+                                    usize::try_from(builder.limit.saturating_sub(builder.work) / 2)
+                                        .unwrap_or(usize::MAX),
+                                )
+                                .map_err(key_error)?;
+                            if key.primary != primary {
+                                return Err(corrupt("index PK differs from decided mutation"));
+                            }
+                            Some(Arc::new(key))
+                        } else {
+                            None
+                        };
+                        if builder
+                            .roots
+                            .primary
+                            .get(&primary)
+                            .is_some_and(|old| stamp <= old.stamp)
+                        {
+                            return Err(corrupt("non-increasing mutation stamp"));
+                        }
+                        rows += 1;
+                        if has_duplicates
+                            && finals.get(mutation.primary_key.as_slice()) != Some(&ordinal)
+                        {
+                            continue;
+                        }
+                        let cost = 128
+                            + mutation.primary_key.len() as u64
+                            + keys.as_ref().map_or(0, |k| {
+                                k.named
                                     .iter()
                                     .map(|(_, k)| k.as_bytes().len() as u64 + 48)
                                     .sum::<u64>()
-                        });
-                    // Persistent path allocations consume the revision lease.
-                    // Temporary key and bitmap buffers remain in workspace.
-                    builder.charge(mutation.primary_key.len() as u64)?;
-                    if let Some(old) = builder.roots.primary.get(&primary).cloned() {
-                        if stamp <= old.stamp {
-                            return Err(corrupt("non-increasing mutation stamp"));
+                                    + k.fields
+                                        .iter()
+                                        .map(|(_, k)| k.as_bytes().len() as u64 + 48)
+                                        .sum::<u64>()
+                            });
+                        // Persistent path allocations consume the revision lease.
+                        // Temporary key and bitmap buffers remain in workspace.
+                        builder.charge(mutation.primary_key.len() as u64)?;
+                        if let Some(old) = builder.roots.primary.get(&primary).cloned() {
+                            if stamp <= old.stamp {
+                                return Err(corrupt("non-increasing mutation stamp"));
+                            }
+                            builder.memberships(&old, false)?;
+                            builder.roots.estimated_bytes =
+                                builder.roots.estimated_bytes.saturating_sub(old.cost);
+                        } else {
+                            builder.charge(size_of::<EncodedKey>() as u64)?;
+                            new_keys.push(primary.clone());
                         }
-                        builder.memberships(&old, false)?;
                         builder.roots.estimated_bytes =
-                            builder.roots.estimated_bytes.saturating_sub(old.cost);
-                    } else {
-                        builder.charge(size_of::<EncodedKey>() as u64)?;
-                        new_keys.push(primary.clone());
-                    }
-                    builder.roots.estimated_bytes =
-                        builder.roots.estimated_bytes.saturating_add(cost);
-                    rev_rows = rev_rows.saturating_add(1);
-                    rev_entry_cost = rev_entry_cost.saturating_add(cost);
-                    let version = Arc::new(TailVersion {
-                        stamp,
-                        kind: mutation.kind,
-                        location: mutation.payload_row.map(|row| MemRef {
-                            run: raw.run,
-                            revision: record.revision,
-                            row,
-                        }),
-                        keys,
-                        rows: payload.as_ref().map_or(0, |b| b.num_rows() as u64),
-                        cost,
-                    });
-                    builder.memberships(&version, true)?;
-                    builder.roots.primary.insert(primary, version);
-                    #[cfg(test)]
-                    {
-                        edits += 1;
+                            builder.roots.estimated_bytes.saturating_add(cost);
+                        rev_rows = rev_rows.saturating_add(1);
+                        rev_entry_cost = rev_entry_cost.saturating_add(cost);
+                        let version = Arc::new(TailVersion {
+                            stamp,
+                            kind: mutation.kind,
+                            location: mutation.payload_row.map(|row| MemRef {
+                                run: raw.run,
+                                revision: record.revision,
+                                row,
+                            }),
+                            keys,
+                            rows: payload.as_ref().map_or(0, |b| b.num_rows() as u64),
+                            cost,
+                        });
+                        builder.memberships(&version, true)?;
+                        builder.roots.replace_primary(primary, version);
+                        #[cfg(test)]
+                        {
+                            edits += 1;
+                        }
                     }
                 }
             }

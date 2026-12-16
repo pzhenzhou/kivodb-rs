@@ -26,9 +26,25 @@ impl<S: DataObjects + 'static> Ready<S> {
         file: &FileState,
         retired: &mut RetirementCandidates,
     ) -> Result<(), EngineError> {
-        for reference in [file.data().data(), file.data().metadata()] {
+        for reference in [file.data().data(), file.data().metadata()]
+            .into_iter()
+            .chain(file.overrides().objects())
+        {
             retired.push(self.writer.as_ref(), reference)?;
         }
+        let snapshot = self
+            .view
+            .directories()
+            .and_then(|d| d.files.as_ref())
+            .ok_or_else(|| corrupt("retirement directory"))?;
+        let pos = snapshot
+            .directory
+            .position(file.data().file_id())
+            .ok_or_else(|| corrupt("retirement file"))?;
+        let current = snapshot.directory.shards[pos.shard]
+            .shard
+            .entry(&snapshot.layout, pos.row, usize::MAX)
+            .map_err(format_error)?;
         let metadata = file.data().metadata();
         let caps = self
             .view
@@ -85,7 +101,13 @@ impl<S: DataObjects + 'static> Ready<S> {
                 kind,
             )
             .map_err(format_error)?;
-            retired.push(self.writer.as_ref(), &reference)?;
+            if let Some(id) = key
+                && let Some(bloom) = current.blooms.get(&id)
+            {
+                retired.push(self.writer.as_ref(), bloom)?;
+            } else {
+                retired.push(self.writer.as_ref(), &reference)?;
+            }
         }
         if !sparse || blooms.len() != expected_blooms.len() {
             return Err(corrupt("incomplete retired file attachments"));

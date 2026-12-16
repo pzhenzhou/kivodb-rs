@@ -62,8 +62,13 @@ impl SealedTailBlock {
         self.columns
     }
 
-    pub(in crate::query) fn may_match(&self, filter: &ScanFilter) -> bool {
-        !filter.has_bound_checks() || filter.may_match_bounds(&self.bounds)
+    pub(in crate::query) fn may_match(
+        &self,
+        filter: &ScanFilter,
+        view: &crate::visibility::ReadView,
+    ) -> bool {
+        !filter.has_bound_checks()
+            || filter.may_match_bounds(&self.bounds, view, self.spans.iter().map(|s| s.revision))
     }
 
     pub(in crate::query) fn span_for(&self, revision: u64) -> Option<RevisionSpan> {
@@ -148,7 +153,7 @@ impl SealedRead<'_> {
             .ok_or_else(|| failure::corrupt("empty sealed Tail"))?;
         let target = array(first)?.data_type().clone();
         let slot = self.slot(index, Vec::new(), target);
-        self.cache.field(slot, self.pool, || {
+        let physical = self.cache.field(slot, self.pool, || {
             let parts = self
                 .block
                 .spans
@@ -167,6 +172,37 @@ impl SealedRead<'_> {
             } else {
                 self.mem.detach(&combined)
             }
+        })?;
+        let view = self.snapshot.view();
+        let updates = view.roots().updates();
+        let field = view.schema().fields()[index].id;
+        if !self.patched(index) {
+            return Ok(physical);
+        }
+        let mut parts = Vec::with_capacity(self.block.spans.len());
+        for span in &self.block.spans {
+            let part = physical
+                .part()
+                .slice(span.start_row as usize, span.len as usize);
+            parts.push(updates.overlay_range(
+                field,
+                &crate::index::Container::Tail(span.revision),
+                part,
+                span.source_start..span.source_start + u64::from(span.len),
+            )?);
+        }
+        Ok(SealedColumn::Owned(
+            self.mem.detach(&stage_memory::concat(&parts)?)?,
+        ))
+    }
+
+    fn patched(&self, index: usize) -> bool {
+        let view = self.snapshot.view();
+        self.block.spans.iter().any(|s| {
+            view.roots().updates().touches(
+                &crate::index::Container::Tail(s.revision),
+                view.schema().fields()[index].id,
+            )
         })
     }
 
@@ -181,6 +217,11 @@ impl SealedRead<'_> {
             spec.field_names.clone(),
             spec.target_type.clone(),
         );
+        if self.patched(spec.source_index) {
+            let source = self.column(spec.source_index)?;
+            let input = rows.gather(source.part(), false)?;
+            return Ok((self.mem.extract(&input, spec)?, needed as u64));
+        }
         if let Some(hit) = self.cache.hit(&slot, self.pool)? {
             return Ok((rows.cached(&hit, self.mem, true)?, 0));
         }
@@ -277,8 +318,12 @@ impl TailCache {
             };
             if let RecordBody::Data {
                 payload: Some(payload),
+                mutations,
                 ..
             } = &raw.record.body
+                && !mutations
+                    .first()
+                    .is_some_and(|m| m.kind == crate::domain::record::MutationKind::Assign)
             {
                 position = position
                     .checked_add(payload.num_rows() as u64)
@@ -441,6 +486,13 @@ fn build_block(
             return Ok(None);
         };
         let payload = match &raw.record.body {
+            RecordBody::Data { mutations, .. }
+                if mutations
+                    .first()
+                    .is_some_and(|m| m.kind == crate::domain::record::MutationKind::Assign) =>
+            {
+                None
+            }
             RecordBody::Data { payload, .. } => payload.as_ref(),
             RecordBody::Schema { .. } => None,
         };

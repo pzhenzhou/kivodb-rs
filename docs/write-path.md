@@ -10,7 +10,7 @@ design rationale.
 | --- | --- | --- |
 | **Admission** | Reserve write memory before WAL append and revision assignment; queue in bounded wait memory or reject on timeout. | Rejecting before WAL append prevents unaccepted batches from polluting commit order. Once admitted, completion belongs to the engine: caller cancellation stops waiting, not accepted work. |
 | **Commit order** | Prepare batches concurrently; serialize commit decisions through one commit owner per history. | Keeps schema validation and prefetch parallel while guaranteeing one linear revision sequence and deterministic within-batch tie-breaking. |
-| **Read-modify-write** | For `Update` and `Delete`, prefetch matching rows concurrently outside the commit loop up to `I`, then revalidate only the concurrent interval committed since prefetch. | Prevents object-store or cache lookups from blocking all writes, while re-running lookup on overlapping key changes preserves serializable order. |
+| **Mutation lookup** | Resolve presence at captured `I` outside the commit loop. Fetch only required dependencies. Revalidate the concurrent interval before deciding. | Prevents object-store or cache lookups from blocking all writes, while re-running lookup on overlapping key changes preserves serializable order. |
 | **Durability (`I`)** | Append decided effects and original results together to local WAL; group-commit concurrent `Put` batches and non-conflicting `Update`/`Delete` batches together. | Decided effects let recovery replay partial updates without re-reading old rows; original results preserve operation-ID lookup after WAL reclamation. |
 | **Uncertain WAL write** | Halt write progression across the entire write service until recovery confirms the durable sequence. | Assigning revisions on top of an unknown WAL tail risks silent data loss or divergent history across restarts. |
 
@@ -31,12 +31,23 @@ including rows superseded later in the same batch.
 
 ## Publish an indexed prefix (`Q`)
 
-The indexer is the in-memory Merge-on-Write boundary. It takes a consecutive
-interval above `Q`, selects each typed primary key's last mutation by
-`(revision, input_order)`, removes superseded in-memory rows from the live
-selection, and resolves checkpointed predecessors in batches against the exact
-primary-key directory to mark their file positions as hidden in an in-memory
-overlay. A delete hides an old row without supplying a new one.
+An independent Update needs only presence. An assignment to part of a
+variable-width composite key also needs omitted components of unknown size.
+A change to a clustering field requires relocation. If the sum of supplied
+and omitted column ceilings cannot establish single-row admission for every
+hit, the entire batch uses full-row replacement and exact admission.
+
+WAL v4 carries one sparse Assign batch with stable field IDs, encoded keys
+and a separate logical effect digest. Matching occurrences reference their
+own rows in request order. A zero-hit decision has no payload. Legacy
+envelopes remain readable. Recovery verifies the envelope and effect at
+append. Private indexing verifies every predecessor before reducing winners.
+
+Ordered Version Reduction applies effects by revision and input ordinal.
+Put establishes the row and Delete clears it. Both hide a Base predecessor.
+Assign requires a live row and replaces only supplied values, including a
+whole Dynamic document. It preserves the establishing address. UpdateSegment
+groups assigned arrays by field, container and 8192-row window.
 
 **Why publication is atomic**: The indexer publishes new keys, live rows, and
 hidden base positions together in one immutable view. Publishing a replacement
@@ -83,6 +94,24 @@ directory. If another owner or reader holds that capacity, the checkpoint
 defers before CAS. It keeps the demand for installation.
 Physical compaction and same-`C` directory or coverage refreshes pause `Q`
 during publication.
+
+Patch Consolidation combines winning assignments with each establishing Tail
+row. For a Base file, shard version 3 can reference two Vortex objects.
+The dense object stores complete overridden Fixed columns in original
+ordinal order. Rebuild their statistics and affected Bloom filters over all
+physical ordinals. The sparse object stores ordered unique ordinals and
+nullable whole Dynamic values. Ignore old path statistics. Publish both
+references with the shard and protect them through its object graph.
+
+Reuse Base addresses and masks for these changes. If either object exceeds
+the file or workspace limit, or Dynamic replacements exceed one eighth
+of the rows, materialize changed rows in bounded groups. Write sorted
+replacements and update masks and exact PK locations together. Compaction
+checks input override identities and can remove overrides without increasing
+overlap or file count. During installation
+replay surviving effects in `(T,Q]` against the new directory, including
+keys with assignments alone. Same-C compaction remaps later Base assignments
+and deletion positions through the input-to-output ordinal mapping.
 
 **Why compaction is separate**: Compaction rewrites physical files
 asynchronously at the same `C` (new generation with relocated PK entries and

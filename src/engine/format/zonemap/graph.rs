@@ -92,8 +92,17 @@ pub(crate) fn children(
     let kind = get("kivodb.format")?.as_str();
     let mut stats = Vec::new();
     let mut blooms = Vec::new();
-    if kind == "analytics-zonemap-shard/1" {
+    if matches!(
+        kind,
+        "analytics-zonemap-shard/1" | "analytics-zonemap-shard/2" | "analytics-zonemap-shard/3"
+    ) {
         for field in actual.fields().iter().skip(super::BLOOMS) {
+            if matches!(
+                field.name().as_str(),
+                "fixed_override" | "dynamic_override" | "fixed_ids"
+            ) {
+                continue;
+            }
             if let Some(key) = field.name().strip_prefix("bloom_") {
                 if !stats.is_empty() {
                     return Err(failure::corrupt("zonemap graph field order"));
@@ -113,7 +122,9 @@ pub(crate) fn children(
     .map_err(failure::corrupt)?;
     let expected = match kind {
         "analytics-zonemap-index/1" => layout.index,
-        "analytics-zonemap-shard/1" => layout.shard,
+        "analytics-zonemap-shard/1" | "analytics-zonemap-shard/2" | "analytics-zonemap-shard/3" => {
+            layout.shard
+        }
         "analytics-deletions/1" => layout.deletions,
         "analytics-pk-index/1" => crate::format::exact::snapshot_schema(metadata.clone()),
         _ => return Err(failure::corrupt("zonemap graph format")),

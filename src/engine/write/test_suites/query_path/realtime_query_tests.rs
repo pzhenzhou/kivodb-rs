@@ -511,6 +511,7 @@ async fn compound_primary_model(kind: MutationKind) {
         let at_q = model.clone();
         table.inner.publication.lock().unwrap().index.pause = Some("PK order model".into());
         match kind {
+            MutationKind::Assign => unreachable!("model enumerates Put and Delete"),
             MutationKind::Put => {
                 table
                     .put(Put {

@@ -266,8 +266,22 @@ impl Candidates {
         else {
             return selected(files, 0);
         };
+        let updates = snapshot.view().roots().updates();
+        let containers = updates
+            .base_files()
+            .collect::<std::collections::HashMap<_, _>>();
+        let dynamic = snapshot
+            .view()
+            .schema()
+            .fields()
+            .iter()
+            .find(|f| f.logical_type == crate::common::schema::LogicalType::Dynamic)
+            .map(|f| f.id);
         let mut keep = pruning
             .prune(&ZonemapStatistics {
+                updates: &updates,
+                containers: &containers,
+                dynamic,
                 snapshot: zonemap,
                 files: &files,
                 columns: &columns,
@@ -292,6 +306,9 @@ impl Candidates {
         );
         let mut keep = pruning
             .prune(&ZonemapStatistics {
+                updates: &updates,
+                containers: &containers,
+                dynamic,
                 snapshot: zonemap,
                 files: &files,
                 columns: &columns,

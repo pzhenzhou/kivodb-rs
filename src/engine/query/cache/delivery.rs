@@ -3,7 +3,10 @@ use std::future::Future;
 use std::sync::Arc;
 
 use tokio::time::Instant;
+use vortex::array::buffer::BufferHandle;
 use vortex::buffer::{Alignment, ByteBuffer};
+use vortex::file::Footer;
+use vortex::layout::segments::SegmentId;
 
 use super::store::{CacheValue, StoreKey};
 use super::verified::VerifiedBytes;
@@ -14,6 +17,31 @@ use crate::query::objects::QueryReads;
 use crate::storage::analytics::ObjectRef;
 
 impl ReadCache {
+    /// Maintenance owns its workspace. A miss never starts a query cache load.
+    pub(crate) fn peek_footer(&self, object: &ObjectRef) -> Option<(Footer, Arc<[u32]>)> {
+        match self.store.memory(&CacheKey::Footer { object }.stored())? {
+            CacheValue::Footer(cached) => Some((cached.footer, cached.checksums)),
+            _ => None,
+        }
+    }
+
+    /// Copy verified bytes before releasing the resident backing. No query pin escapes.
+    pub(crate) fn peek_verified_segment(
+        &self,
+        object: &ObjectRef,
+        segment: SegmentId,
+        alignment: Alignment,
+    ) -> Option<ByteBuffer> {
+        let key = CacheKey::Segment { object, segment }.stored();
+        match self.store.memory(&key)? {
+            CacheValue::Verified(value) => Some(ByteBuffer::copy_from_aligned(
+                value.bytes().as_slice(),
+                alignment,
+            )),
+            _ => None,
+        }
+    }
+
     /// Only the supplied decoder authenticates whole-object bytes.
     pub(in crate::query) async fn object<T, F: Future<Output = Result<ByteBuffer, EngineError>>>(
         &self,
@@ -182,5 +210,45 @@ impl ReadCache {
                 )),
             );
         }
+    }
+}
+
+/// In-memory `VortexReadAt` adapter that copies every requested range into an
+/// independent aligned `ByteBuffer` so the parsed `Footer` never pins the
+/// caller's full upload buffer.
+#[derive(Clone)]
+pub(super) struct CopyingReadAt(pub(super) crate::object_store::ObjectBytes);
+
+impl vortex::io::VortexReadAt for CopyingReadAt {
+    fn concurrency(&self) -> usize {
+        1
+    }
+
+    fn size(&self) -> futures_util::future::BoxFuture<'static, vortex::error::VortexResult<u64>> {
+        let len = self.0.len() as u64;
+        Box::pin(async move { Ok(len) })
+    }
+
+    fn read_at(
+        &self,
+        offset: u64,
+        length: usize,
+        alignment: Alignment,
+    ) -> futures_util::future::BoxFuture<'static, vortex::error::VortexResult<BufferHandle>> {
+        let bytes = self.0.clone();
+        Box::pin(async move {
+            let start = usize::try_from(offset)
+                .map_err(|_| vortex::error::vortex_err!("footer offset overflow"))?;
+            let end = start
+                .checked_add(length)
+                .ok_or_else(|| vortex::error::vortex_err!("footer range overflow"))?;
+            let slice = bytes
+                .as_slice()
+                .get(start..end)
+                .ok_or_else(|| vortex::error::vortex_err!("footer range out of bounds"))?;
+            Ok(BufferHandle::new_host(ByteBuffer::copy_from_aligned(
+                slice, alignment,
+            )))
+        })
     }
 }

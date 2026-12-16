@@ -19,6 +19,28 @@ pub(super) fn invalid(reason: impl ToString) -> EngineError {
     }
 }
 
+pub(super) fn input_bytes(batch: &RecordBatch) -> u64 {
+    retained_input_bytes(std::slice::from_ref(batch))
+}
+
+/// Source batches from a lookup can share an IPC allocation.
+pub(super) fn retained_input_bytes(batches: &[RecordBatch]) -> u64 {
+    let buffers = crate::resources::arrow_memory::retained_bytes(
+        batches.iter().flat_map(RecordBatch::columns),
+    );
+    batches.iter().fold(buffers as u64, |bytes, batch| {
+        let schema = batch.schema_ref();
+        schema.metadata().iter().fold(
+            bytes.saturating_add(schema.fields().size() as u64),
+            |n, (k, v)| {
+                n.saturating_add(k.capacity() as u64)
+                    .saturating_add(v.capacity() as u64)
+                    .saturating_add(64)
+            },
+        )
+    })
+}
+
 pub(super) fn shape(
     def: &TableDef,
     batch: &RecordBatch,

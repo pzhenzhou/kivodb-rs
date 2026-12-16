@@ -302,6 +302,21 @@ impl BaseScan {
                 }
             });
         }
+        let refs = file.visibility.file().overrides();
+        if refs.dynamic().is_some()
+            && slots.iter().any(|slot| {
+                let src = match slot {
+                    ProjectionSlot::Real(i) => *i,
+                    ProjectionSlot::Virtual(v) => v.source_index,
+                };
+                matches!(
+                    file.visibility.schema.fields()[src].logical_type,
+                    crate::common::schema::LogicalType::Dynamic
+                )
+            })
+        {
+            return Ok(None);
+        }
         let object = file.visibility.file().data().data();
         let slot_keys = slots
             .iter()
@@ -319,6 +334,11 @@ impl BaseScan {
                     }
                     _ => Vec::new(),
                 };
+                let id = file.visibility.schema.fields()[src].id;
+                let object = refs
+                    .fixed()
+                    .filter(|_| refs.fields().contains(&id))
+                    .unwrap_or(object);
                 Ok(ColumnKey {
                     nested,
                     digest: *object.digest(),
@@ -387,7 +407,7 @@ impl BaseScan {
             .map_err(from_datafusion)?;
         if let Some(ids) = exact {
             return self
-                .exact_columns(file, cache, ids, reads, options.output, plan)
+                .exact_columns(file, cache, ids, reads, options, plan)
                 .await;
         }
         let blocks: Vec<_> = (rows.start / WINDOW as u64..=(stop - 1) / WINDOW as u64).collect();
@@ -462,7 +482,7 @@ impl BaseScan {
             };
             let mut mask = BooleanBufferBuilder::new(range.len());
             for r in windows.ranges(range.clone()) {
-                let keep = windows.mask(&r, &reads, &charge, &self.cache)?;
+                let keep = windows.mask(&r, &reads, &charge, &self.cache, &file.visibility)?;
                 mask.append_buffer(&keep);
             }
             let mask = mask.finish();
@@ -535,7 +555,7 @@ impl BaseScan {
                         .as_ref()
                         .ok_or_else(|| failure::corrupt("missing decoded output column"))?;
                     let (part, offset, _) = column.data.locate(r.start - column.origin);
-                    arrays.push(materialize::cached(
+                    let array = materialize::cached(
                         &column.data,
                         part,
                         offset,
@@ -545,6 +565,11 @@ impl BaseScan {
                         &charge,
                         &self.cache,
                         provenance.as_ref(),
+                    )?;
+                    arrays.push(file.visibility.replace(
+                        &slots[arrays.len()],
+                        array,
+                        selected.ordinals(r.start),
                     )?);
                 }
                 let batch = canonical_batch(arrays, options.output, &charge, provenance.as_ref())?;
@@ -631,6 +656,7 @@ impl Windows<'_> {
         reads: &[FieldRead],
         charge: &MemoryReservation,
         work: &ReadCache,
+        visibility: &super::FileVisibility,
     ) -> Result<BooleanBuffer, EngineError> {
         let keep = self.selection.mask(rows.clone())?;
         if keep.count_set_bits() == 0 {
@@ -641,7 +667,12 @@ impl Windows<'_> {
             let array = match column {
                 Some(column) => {
                     let array = column.slice(rows.clone());
-                    Some(materialize::predicate(array, read, charge, work)?)
+                    let value = materialize::predicate(array, read, charge, work)?;
+                    Some(visibility.replace_range(
+                        &self.slots[arrays.len()],
+                        value,
+                        rows.start as u64..rows.end as u64,
+                    )?)
                 }
                 None => None,
             };

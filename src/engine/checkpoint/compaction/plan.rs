@@ -11,6 +11,7 @@ use crate::format::page::FileKey;
 pub(crate) enum Reason {
     OpenFiles,
     DeadRows,
+    Overrides,
 }
 /// The first selection check that one evaluated input set failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,7 +324,14 @@ impl Candidate {
             return Err(reject());
         }
         let dead = self.inputs.iter().map(|f| f.deleted()).sum();
-        if dead == 0 && outputs.len() == self.inputs.len() && overlap.is_none() {
+        if dead == 0
+            && outputs.len() == self.inputs.len()
+            && overlap.is_none()
+            && !self
+                .inputs
+                .iter()
+                .any(|i| i.state.overrides().objects().next().is_some())
+        {
             return Err(reject());
         }
         let inputs: Vec<_> = self

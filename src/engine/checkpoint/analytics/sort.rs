@@ -311,6 +311,110 @@ impl Write for Output<'_> {
         self.file.flush()
     }
 }
+/// Private compact rows for the winner stream. Only the resident prefix
+/// consumes checkpoint RAM. Other chunks use the existing temporary lease.
+#[derive(Default)]
+pub(crate) struct Assignments {
+    rows: usize,
+    next: u64,
+    resident: Vec<RecordBatch>,
+    used: u64,
+    directory: PathBuf,
+}
+impl Assignments {
+    pub(crate) fn new(view: &ReadView, cfg: &CheckpointConfig) -> Self {
+        use crate::storage::analytics::ceiling;
+        let updates = view.roots().updates();
+        let files = view.directories().and_then(|dirs| dirs.files.as_ref());
+        let width = view.schema().fields().iter().fold(128u64, |sum, field| {
+            let bytes = if ceiling::variable(&field.logical_type) {
+                let stored = files.map_or(0, |f| f.directory.maximum(field.id, None));
+                stored.max(updates.maximum(field.id, None))
+            } else {
+                ceiling::fixed(&field.logical_type)
+            };
+            sum.saturating_add(bytes)
+        });
+        // The existing single-row admission proof covers an indivisible row.
+        let rows = (cfg.analytics_materialize_bytes() / 2 / width).max(1) as usize;
+        Self {
+            rows,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn chunk_rows(&self) -> usize {
+        self.rows
+    }
+
+    pub(crate) fn next_offset(&self) -> u64 {
+        self.next
+    }
+
+    pub(crate) fn append(
+        &mut self,
+        batch: RecordBatch,
+        dir: &mut super::super::build::Directory,
+        cfg: &CheckpointConfig,
+    ) -> Result<(), EngineError> {
+        let chunk = self.next as usize / self.rows;
+        self.next += batch.num_rows() as u64;
+        let bytes = batch.get_array_memory_size() as u64;
+        if chunk == self.resident.len()
+            && self.used.saturating_add(bytes) <= cfg.analytics_materialize_bytes() / 2
+        {
+            self.used += bytes;
+            self.resident.push(batch);
+        } else {
+            self.directory.clone_from(&dir.path);
+            let file = File::options()
+                .write(true)
+                .create_new(true)
+                .open(self.path(chunk))
+                .map_err(io)?;
+            let output = Output {
+                file,
+                charged: &mut dir.bytes,
+                limit: cfg.temp_bytes,
+            };
+            let mut writer =
+                StreamWriter::try_new(output, batch.schema_ref()).map_err(ipc_error)?;
+            writer.write(&batch).map_err(ipc_error)?;
+            writer.finish().map_err(ipc_error)?;
+        }
+        Ok(())
+    }
+
+    fn path(&self, chunk: usize) -> PathBuf {
+        self.directory.join(format!("assign-{chunk}.arrow"))
+    }
+
+    pub(super) async fn gather(
+        &self,
+        chunk: usize,
+        indices: Vec<u64>,
+    ) -> Result<RecordBatch, EngineError> {
+        let take = move |batch: &RecordBatch| {
+            arrow_select::take::take_record_batch(batch, &UInt64Array::from(indices))
+                .map_err(corrupt)
+        };
+        if let Some(batch) = self.resident.get(chunk) {
+            return take(batch);
+        }
+        let path = self.path(chunk);
+        task::spawn_blocking(move || {
+            let mut reader =
+                StreamReader::try_new(File::open(path).map_err(io)?, None).map_err(ipc_error)?;
+            let batch = reader
+                .next()
+                .ok_or_else(|| corrupt("missing assignment chunk"))?
+                .map_err(ipc_error)?;
+            take(&batch)
+        })
+        .await
+        .map_err(checkpoint::worker_error)?
+    }
+}
 pub(crate) fn emit(
     directory: &mut super::super::build::Directory,
     config: &CheckpointConfig,

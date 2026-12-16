@@ -8,7 +8,7 @@ use arrow_schema::{DataType, Field as ArrowField, Schema};
 use parquet_variant::Variant;
 use sha2::{Digest, Sha256};
 
-pub(super) use super::input_shape::invalid;
+pub(super) use super::input_shape::{input_bytes, invalid, retained_input_bytes, shape};
 use crate::common::config::DynamicLimits;
 use crate::common::schema::{Field, LogicalType, TableDef, ValueMode};
 use crate::domain::error::EngineError;
@@ -16,6 +16,9 @@ use crate::domain::key::{EncodedKey, PreparationError, PreparedKeys};
 use crate::index::KeyCodec;
 use crate::storage::{ColumnCast, ValidatedBatch, relation};
 use crate::wal::{Mutation, MutationKind};
+
+#[path = "assignment.rs"]
+pub(super) mod assignment;
 
 fn dynamic_error(e: crate::storage::StorageError) -> EngineError {
     match e {
@@ -27,28 +30,6 @@ fn dynamic_error(e: crate::storage::StorageError) -> EngineError {
         },
         e => invalid(e),
     }
-}
-
-pub(super) fn input_bytes(batch: &RecordBatch) -> u64 {
-    retained_input_bytes(std::slice::from_ref(batch))
-}
-
-/// Source batches from a lookup can share an IPC allocation.
-pub(super) fn retained_input_bytes(batches: &[RecordBatch]) -> u64 {
-    let buffers = crate::resources::arrow_memory::retained_bytes(
-        batches.iter().flat_map(RecordBatch::columns),
-    );
-    batches.iter().fold(buffers as u64, |bytes, batch| {
-        let schema = batch.schema_ref();
-        schema.metadata().iter().fold(
-            bytes.saturating_add(schema.fields().size() as u64),
-            |n, (k, v)| {
-                n.saturating_add(k.capacity() as u64)
-                    .saturating_add(v.capacity() as u64)
-                    .saturating_add(64)
-            },
-        )
-    })
 }
 
 /// A payload-free effect indexes only encoded primary keys and tombstones.
@@ -398,7 +379,7 @@ pub(super) fn prepare_bound(
     let batch = validated
         .with_schema(Arc::new(Schema::new(fields)))
         .map_err(invalid)?;
-    let digest = effect_digest(def, batch.batch(), timestamps)?;
+    let digest = effect_digest(def, batch.batch(), timestamps, None)?;
     Ok(PreparedInput { batch, digest })
 }
 
@@ -431,10 +412,11 @@ pub(super) fn recovered_effects(
     effects(def, batch, &LogicalType::STORED_TIMESTAMP_MICROS)
 }
 
-fn effect_digest(
+pub(super) fn effect_digest(
     def: &TableDef,
     batch: &RecordBatch,
     timestamps: &RangeInclusive<i64>,
+    gathered: Option<&DynamicLimits>,
 ) -> Result<[u8; 32], EngineError> {
     let mut hash = BufferedSha256::new();
     hash.update(b"kivodb.logical-put/1");
@@ -452,9 +434,21 @@ fn effect_digest(
         .zip(batch.columns())
         .map(|((f, p), a)| bind(&f.logical_type, f.nullable, p, a, &f.name))
         .collect::<Result<Vec<_>, _>>()?;
+    let mut budget = gathered
+        .filter(|_| def.value_mode() == ValueMode::Dynamic)
+        .map(|limits| crate::storage::DynamicBudget::new(limits, batch.num_rows()))
+        .transpose()
+        .map_err(dynamic_error)?;
     for row in 0..batch.num_rows() {
         for node in &nodes {
-            node.hash(row, &mut hash, timestamps)?;
+            let count = node.hash(row, &mut hash, timestamps)?;
+            if matches!(node.kind, Kind::Dynamic)
+                && let Some(budget) = &mut budget
+            {
+                budget
+                    .gathered(node.array.as_struct(), row, count)
+                    .map_err(dynamic_error)?;
+            }
         }
     }
     Ok(hash.finalize())
@@ -465,7 +459,7 @@ fn effects(
     batch: &RecordBatch,
     timestamps: &RangeInclusive<i64>,
 ) -> Result<(Vec<Mutation>, [u8; 32]), EngineError> {
-    let digest = effect_digest(def, batch, timestamps)?;
+    let digest = effect_digest(def, batch, timestamps, None)?;
     let codec = KeyCodec::new(def.limits());
     let bound = codec.bind(def, batch).map_err(key_error)?;
     bound.check_secondary().map_err(key_error)?;
@@ -488,7 +482,7 @@ pub(super) fn prepared_key_error(error: PreparationError) -> EngineError {
     }
 }
 
-fn key_error(error: crate::index::KeyError) -> EngineError {
+pub(super) fn key_error(error: crate::index::KeyError) -> EngineError {
     match error {
         crate::index::KeyError::ResourceExhausted { .. } => EngineError::ResourceExhausted {
             resource: "encoded key bytes",
@@ -672,13 +666,13 @@ impl Node<'_> {
         row: usize,
         hash: &mut BufferedSha256,
         timestamps: &RangeInclusive<i64>,
-    ) -> Result<(), EngineError> {
+    ) -> Result<usize, EngineError> {
         if self.array.is_null(row) {
             if !self.nullable {
                 return Err(invalid("NULL in nonnullable field"));
             }
             hash.update([0]);
-            return Ok(());
+            return Ok(0);
         }
         // Dictionary wrappers are not part of logical identity.
         if let Kind::Dictionary(keys, value) = &self.kind {
@@ -704,7 +698,7 @@ impl Node<'_> {
                 let value = a.column(1).as_binary::<i32>().value(row);
                 // Dynamic is a root field only. Put and Update normalized these
                 // immutable bytes. Replay checked them with validate_stored_variant.
-                variant(Variant::new(metadata, value), hash)?;
+                return variant(Variant::new(metadata, value), hash);
             }
             Kind::Json => {
                 let text = self.array.as_string::<i32>().value(row);
@@ -757,11 +751,11 @@ impl Node<'_> {
             }
             Kind::Dictionary(..) => unreachable!(),
         }
-        Ok(())
+        Ok(0)
     }
 }
 
-fn variant(value: Variant<'_, '_>, hash: &mut BufferedSha256) -> Result<(), EngineError> {
+fn variant(value: Variant<'_, '_>, hash: &mut BufferedSha256) -> Result<usize, EngineError> {
     use parquet_variant::Variant as V;
     macro_rules! number {
         ($tag:expr, $v:expr) => {{
@@ -769,6 +763,7 @@ fn variant(value: Variant<'_, '_>, hash: &mut BufferedSha256) -> Result<(), Engi
             hash.update($v.to_le_bytes());
         }};
     }
+    let mut nodes = 1;
     match value {
         V::Null => hash.update([0]),
         V::BooleanFalse => hash.update([1]),
@@ -839,7 +834,7 @@ fn variant(value: Variant<'_, '_>, hash: &mut BufferedSha256) -> Result<(), Engi
             hash.update([21]);
             hash.update((v.len() as u64).to_le_bytes());
             for child in v.iter_try() {
-                variant(child.map_err(invalid)?, hash)?;
+                nodes += variant(child.map_err(invalid)?, hash)?;
             }
         }
         V::Object(v) => {
@@ -853,30 +848,37 @@ fn variant(value: Variant<'_, '_>, hash: &mut BufferedSha256) -> Result<(), Engi
                 }
                 previous = Some(name);
                 bytes(hash, name.as_bytes());
-                variant(value, hash)?;
+                nodes += variant(value, hash)?;
             }
         }
     }
-    Ok(())
+    Ok(nodes)
 }
-
-pub(super) use super::input_shape::shape;
 
 /// Normalize and hash the ordered request, including keys that may not match
 /// any row. Declaration order makes the digest independent of Arrow column order.
 pub(super) fn partial(
     definition: &TableDef,
-    batch: &RecordBatch,
+    batch: RecordBatch,
     limits: &DynamicLimits,
     kind: super::input_shape::MutationKind,
     bindings: Columns,
-) -> Result<(RecordBatch, Vec<crate::index::EncodedKey>, [u8; 32]), EngineError> {
+) -> Result<(ValidatedBatch, Vec<EncodedKey>, [u8; 32]), EngineError> {
     if batch.num_rows() == 0
         || batch.num_rows() > limits.max_rows
-        || input_bytes(batch) > limits.max_input_bytes as u64
+        || input_bytes(&batch) > limits.max_input_bytes as u64
     {
         return Err(invalid("empty or oversized mutation input"));
     }
+    let validated = ValidatedBatch::try_new(batch).map_err(invalid)?;
+    let dynamic =
+        |&(i, _): &(usize, usize)| definition.fields()[i].logical_type == LogicalType::Dynamic;
+    let validated = if bindings.0.iter().any(dynamic) {
+        validated.normalize_dynamic(limits).map_err(dynamic_error)?
+    } else {
+        validated
+    };
+    let batch = validated.batch();
     let mut fields = Vec::new();
     let mut columns = Vec::new();
     let mut hash = BufferedSha256::new();
@@ -896,7 +898,6 @@ pub(super) fn partial(
         let field = &definition.fields()[declared];
         let source = batch.schema_ref().field(index);
         let array = batch.column(index);
-        array.to_data().validate_full().map_err(invalid)?;
         if source
             .metadata()
             .get("kivodb.field_id")
@@ -904,19 +905,16 @@ pub(super) fn partial(
         {
             return Err(invalid("mutation field identity"));
         }
-        let (physical, array) = if field.logical_type == LogicalType::Dynamic {
-            crate::storage::convert_dynamic(source, array, limits).map_err(dynamic_error)?
-        } else {
-            if source.metadata().contains_key("ARROW:extension:name") {
-                return Err(invalid("unexpected extension on mutation column"));
-            }
-            (source.clone(), array.clone())
-        };
+        if field.logical_type != LogicalType::Dynamic
+            && source.metadata().contains_key("ARROW:extension:name")
+        {
+            return Err(invalid("unexpected extension on mutation column"));
+        }
         let node = bind(
             &field.logical_type,
             field.nullable,
-            &physical,
-            &array,
+            source,
+            array,
             &field.name,
         )?;
         // A primary key identifies an existing row. A patch introduces new values.
@@ -930,19 +928,20 @@ pub(super) fn partial(
             node.hash(row, &mut hash, timestamps)?;
         }
         let target = relation::arrow_field(field);
-        let array = if array.data_type() != target.data_type() {
-            arrow_cast::cast(&array, target.data_type()).map_err(invalid)?
-        } else {
-            array
-        };
-        columns.push(array);
+        columns.push(ColumnCast {
+            index,
+            target: (array.data_type() != target.data_type()).then(|| target.data_type().clone()),
+        });
         fields.push(target);
     }
-    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).map_err(invalid)?;
+    let batch = validated
+        .select_cast(&columns)
+        .and_then(|b| b.with_schema(Arc::new(Schema::new(fields))))
+        .map_err(invalid)?;
     let codec = KeyCodec::new(definition.limits());
-    let mut keys = Vec::with_capacity(batch.num_rows());
+    let mut keys = Vec::with_capacity(batch.batch().num_rows());
     codec
-        .visit_partial_primary(definition, &batch, |key| keys.push(key))
+        .visit_partial_primary(definition, batch.batch(), |key| keys.push(key))
         .map_err(key_error)?;
     Ok((batch, keys, hash.finalize()))
 }

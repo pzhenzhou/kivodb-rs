@@ -4,9 +4,9 @@ use std::sync::Arc;
 use arrow_array::{RecordBatch, RecordBatchOptions, UInt64Array};
 use arrow_schema::SchemaRef;
 use arrow_select::take;
+use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
-use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use futures_util::stream::BoxStream;
 use futures_util::{StreamExt, TryStreamExt, stream};
 
 use super::scan::ScanContext;
@@ -36,11 +36,15 @@ pub(in crate::query) struct RowFetch<'a> {
 impl RowFetch<'_> {
     /// Group hits by raw revision or data file. Each base stream reads one
     /// selection and only projected columns. The query's partition limit bounds concurrent files.
-    pub(in crate::query) async fn fetch(
+    /// Mutations carry the original input slot through each permutation.
+    /// SQL uses a zero-sized tag and pays no slot allocation.
+    pub(in crate::query) async fn fetch<S: Copy + Send + 'static>(
         &self,
         hits: Vec<KeyHit>,
         task: Arc<TaskContext>,
-    ) -> Result<SendableRecordBatchStream, EngineError> {
+        tag: impl Fn(usize) -> S,
+    ) -> Result<BoxStream<'static, datafusion::error::Result<(RecordBatch, Vec<S>)>>, EngineError>
+    {
         let pool: Arc<dyn MemoryPool> = self.context.base.reads.registration.memory().clone();
         let charge = Arc::new(MemoryConsumer::new("PK row groups").register(&pool));
         let tail_count = hits
@@ -60,15 +64,16 @@ impl RowFetch<'_> {
             .sum();
         charge
             .try_grow(
-                tail_count * size_of::<MemRef>()
-                    + base_count * size_of::<ExactLocation>()
+                tail_count * size_of::<(MemRef, S)>()
+                    + base_count * size_of::<(ExactLocation, S)>()
+                    + (tail_count + 2 * base_count) * size_of::<S>()
                     + key_bytes,
             )
             .map_err(from_datafusion)?;
         let view = self.context.snapshot.view();
         let mut tail = Vec::with_capacity(tail_count);
         let mut base = Vec::with_capacity(base_count);
-        for hit in hits {
+        for (slot, hit) in hits.into_iter().enumerate() {
             match hit {
                 KeyHit::Absent => {}
                 KeyHit::Tail(version) => {
@@ -78,34 +83,36 @@ impl RowFetch<'_> {
                     if version.stamp.revision != location.revision {
                         return Err(failure::corrupt("Tail PK revision differs from location"));
                     }
-                    tail.push(location);
+                    tail.push((location, tag(slot)));
                 }
                 KeyHit::Base(location) => {
                     if location.stamp.revision > view.checkpoint() {
                         return Err(failure::corrupt("exact PK revision exceeds checkpoint"));
                     }
-                    base.push(location);
+                    base.push((location, tag(slot)));
                 }
             }
         }
-        tail.sort_unstable_by_key(|location| location.revision);
-        base.sort_unstable_by(|left, right| {
+        tail.sort_unstable_by_key(|(location, _)| location.revision);
+        base.sort_unstable_by(|(left, _), (right, _)| {
             (&left.file, left.ordinal).cmp(&(&right.file, right.ordinal))
         });
         let tail_groups = tail
-            .chunk_by(|left, right| left.revision == right.revision)
+            .chunk_by(|(left, _), (right, _)| left.revision == right.revision)
             .count();
-        let base_groups = base.chunk_by(|left, right| left.file == right.file).count();
+        let base_groups = base
+            .chunk_by(|(left, _), (right, _)| left.file == right.file)
+            .count();
         charge
             .try_grow(
-                tail_groups * size_of::<Result<RecordBatch, datafusion::error::DataFusionError>>()
-                    + base_groups * size_of::<(FileScan, Vec<u64>)>()
+                tail_groups * size_of::<datafusion::error::Result<(RecordBatch, Vec<S>)>>()
+                    + base_groups * size_of::<(FileScan, Vec<u64>, Vec<S>)>()
                     + base_count * size_of::<u64>(),
             )
             .map_err(from_datafusion)?;
         let mut batches = Vec::with_capacity(tail_groups);
-        for locations in tail.chunk_by(|left, right| left.revision == right.revision) {
-            let revision = locations[0].revision;
+        for locations in tail.chunk_by(|(left, _), (right, _)| left.revision == right.revision) {
+            let revision = locations[0].0.revision;
             if self.context.base.reads.registration.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
@@ -120,13 +127,23 @@ impl RowFetch<'_> {
             else {
                 return Err(failure::corrupt("Tail PK hit without payload"));
             };
-            if locations.iter().any(|location| {
+            if locations.iter().any(|(location, _)| {
                 location.run != raw.run || location.row >= payload.num_rows() as u64
             }) {
                 return Err(failure::corrupt("Tail PK location outside raw record"));
             }
             let indices =
-                UInt64Array::from_iter_values(locations.iter().map(|location| location.row));
+                UInt64Array::from_iter_values(locations.iter().map(|(location, _)| location.row));
+            let take_column = |index: usize, column: &arrow_array::ArrayRef| {
+                let values =
+                    take::take(column.as_ref(), &indices, None).map_err(failure::corrupt)?;
+                view.roots().updates().overlay(
+                    view.schema().fields()[index].id,
+                    &crate::index::Container::Tail(raw.record.revision),
+                    values,
+                    indices.values().iter().copied(),
+                )
+            };
             let batch = if self.output.fields().is_empty() {
                 RecordBatch::try_new_with_options(
                     self.output.clone(),
@@ -144,10 +161,7 @@ impl RowFetch<'_> {
                             let column = payload.columns().get(*index).ok_or_else(|| {
                                 failure::corrupt("Tail PK projection outside payload")
                             })?;
-                            columns.push(
-                                take::take(column.as_ref(), &indices, None)
-                                    .map_err(failure::corrupt)?,
-                            );
+                            columns.push(take_column(*index, column)?);
                         }
                         ProjectionSlot::Virtual(spec) => {
                             let raw_value = match &taken_dynamic {
@@ -165,8 +179,7 @@ impl RowFetch<'_> {
                                                 "Tail PK virtual source outside payload",
                                             )
                                         })?;
-                                    let array = take::take(column.as_ref(), &indices, None)
-                                        .map_err(failure::corrupt)?;
+                                    let array = take_column(spec.source_index, column)?;
                                     taken_dynamic = Some((spec.source_index, array.clone()));
                                     array
                                 }
@@ -181,12 +194,18 @@ impl RowFetch<'_> {
             charge
                 .try_grow(batch.get_array_memory_size())
                 .map_err(from_datafusion)?;
-            batches.push(Ok(batch));
+            batches.push(Ok((
+                batch,
+                locations.iter().map(|(_, slot)| *slot).collect(),
+            )));
         }
         let mut files = Vec::with_capacity(base_groups);
-        for locations in base.chunk_by(|left, right| left.file == right.file) {
-            let key = &locations[0].file;
-            let ordinals: Vec<_> = locations.iter().map(|location| location.ordinal).collect();
+        for locations in base.chunk_by(|(left, _), (right, _)| left.file == right.file) {
+            let key = &locations[0].0.file;
+            let ordinals: Vec<_> = locations
+                .iter()
+                .map(|(location, _)| location.ordinal)
+                .collect();
             let state = view
                 .directories()
                 .and_then(|directories| directories.files.as_ref())
@@ -205,6 +224,7 @@ impl RowFetch<'_> {
             files.push((
                 FileScan::new(self.context.snapshot.visible_rows().file_for_key(state)),
                 ordinals,
+                locations.iter().map(|(_, slot)| *slot).collect::<Vec<_>>(),
             ));
         }
         let base = self.context.base.clone();
@@ -212,7 +232,7 @@ impl RowFetch<'_> {
         let projection = self.projection.clone();
         let output = self.output.clone();
         let reads = stream::iter(files)
-            .map(move |(file, ordinals)| {
+            .map(move |(file, ordinals, slots)| {
                 let base = base.clone();
                 let stored = stored.clone();
                 let projection = projection.clone();
@@ -237,9 +257,17 @@ impl RowFetch<'_> {
                         .await
                         .map_err(to_datafusion)?;
                     let mut batches = Vec::new();
+                    let mut slots = slots.into_iter();
                     while let Some(batch) = stream.try_next().await? {
                         buffers.try_grow(batch.get_array_memory_size())?;
-                        batches.push(batch);
+                        let selected = slots.by_ref().take(batch.num_rows()).collect::<Vec<_>>();
+                        if selected.len() != batch.num_rows() {
+                            return Err(to_datafusion(failure::corrupt("extra exact PK row")));
+                        }
+                        batches.push((batch, selected));
+                    }
+                    if slots.next().is_some() {
+                        return Err(to_datafusion(failure::corrupt("missing exact PK row")));
                     }
                     Ok::<_, datafusion::error::DataFusionError>(stream::iter(
                         batches.into_iter().map(move |batch| {
@@ -255,9 +283,6 @@ impl RowFetch<'_> {
             let _charge = &charge;
             batch
         });
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            self.output.clone(),
-            stream,
-        )))
+        Ok(stream.boxed())
     }
 }

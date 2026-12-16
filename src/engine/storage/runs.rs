@@ -237,6 +237,15 @@ fn compute_tail_bounds(batch: &RecordBatch) -> TailBounds {
     TailBounds { columns }
 }
 
+impl ColumnBounds {
+    pub(crate) fn include(&mut self, array: &dyn Array, index: usize) {
+        if let Some(other) = compute_column_bounds(array.slice(index, 1).as_ref()) {
+            self.min = merge_bound_opt(self.min, other.min, true);
+            self.max = merge_bound_opt(self.max, other.max, false);
+        }
+    }
+}
+
 fn compute_column_bounds(array: &dyn Array) -> Option<ColumnBounds> {
     match array.data_type() {
         DataType::Int32 => {

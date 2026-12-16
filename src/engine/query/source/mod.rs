@@ -34,6 +34,8 @@ use vortex::scan::{DataSource, DataSourceRef, DataSourceScanRef, ScanRequest};
 use vortex::session::VortexSession;
 use vortex_datafusion::v2::VortexDataSource;
 
+mod assigned;
+use assigned::columns;
 pub(super) mod conform;
 #[cfg(test)]
 mod conform_tests;
@@ -103,7 +105,14 @@ pub(super) struct FileScan {
     pub(super) visibility: FileVisibility,
     visible: Arc<OnceCell<Arc<VisibleSelection>>>,
     blocks: Arc<OnceCell<Arc<BlockVisibility>>>,
-    footer: Arc<OnceCell<Arc<CachedFooter>>>,
+    footers: Arc<FileFooters>,
+}
+
+#[derive(Default)]
+struct FileFooters {
+    base: OnceCell<Arc<CachedFooter>>,
+    fixed: OnceCell<Arc<CachedFooter>>,
+    dynamic: OnceCell<Arc<CachedFooter>>,
 }
 
 struct PreparedRows {
@@ -119,7 +128,7 @@ impl FileScan {
             visibility,
             visible: Arc::new(OnceCell::new()),
             blocks: Arc::default(),
-            footer: Arc::new(OnceCell::new()),
+            footers: Arc::default(),
         }
     }
 }
@@ -371,247 +380,28 @@ impl BaseScan {
         )))
     }
 
-    async fn project_inner(
-        &self,
-        file: &FileScan,
-        prepared: PreparedRows,
-        options: ScanOptions<'_>,
-        context: Arc<TaskContext>,
-    ) -> Result<SendableRecordBatchStream, EngineError> {
-        let PreparedRows {
-            opened,
-            selection,
-            rows,
-            charge,
-        } = prepared;
-        let inferred = self
-            .executor
-            .session()
-            .arrow()
-            .to_arrow_schema(opened.dtype())
-            .map_err(from_vortex)?;
-        let path_filter = options.pushdown.path_filter(&file.visibility);
-        if !options.projection.has_virtuals() {
-            let projection =
-                options
-                    .projection
-                    .path_projection(options.stored, &inferred, &file.visibility);
-            let dtype = projection
-                .as_ref()
-                .map(|p| p.return_dtype(opened.dtype()))
-                .transpose()
-                .map_err(from_vortex)?;
-            let inferred = match &dtype {
-                Some(dtype) => self
-                    .executor
-                    .session()
-                    .arrow()
-                    .to_arrow_schema(dtype)
-                    .map_err(from_vortex)?,
-                None => inferred,
-            };
-            let stored = crate::storage::shredding::file_schema(options.stored, &inferred);
-            let output = options.output;
-            #[cfg(test)]
-            super::dynamic::probe::record(
-                file.visibility.schema.identity(),
-                file.visibility.file().data().file_id(),
-                projection.as_ref(),
-                path_filter.is_some(),
-            );
-            let source = Arc::new(VisibleFileSource {
-                #[cfg(test)]
-                history: Some(file.visibility.schema.identity().clone()),
-                path_filter,
-                projection,
-                dtype,
-                inner: opened.data_source().map_err(from_vortex)?,
-                selection,
-                row_range: rows,
-            });
-            let adapter = VortexDataSource::builder(source, self.executor.session().clone())
-                .with_arrow_schema(stored)
-                .with_some_projection(options.projection.for_file(file.visibility.file()))
-                .build()
-                .await
-                .map_err(from_vortex)?;
-            let applied = options
-                .pushdown
-                .apply(Arc::new(adapter), context.session_config().options())
-                .map_err(from_datafusion)?;
-            let residual = applied.residual_for(output).map_err(from_datafusion)?;
-            let adapter = applied.source;
-            let adapter =
-                match options.fetch {
-                    Some(fetch) => adapter.with_fetch(Some(fetch)).ok_or_else(|| {
-                        EngineError::ComponentFailed {
-                            component: "query file scan",
-                            reason: "the Vortex adapter rejected its fetch bound".into(),
-                        }
-                    })?,
-                    None => adapter,
-                };
-            let adapter = adapter
-                .repartitioned(TASK_SPLITS, 0, None)
-                .map_err(from_datafusion)?
-                .ok_or_else(|| EngineError::ComponentFailed {
-                    component: "query file scan",
-                    reason: "the Vortex adapter rejected its split bound".into(),
-                })?;
-            let batches = adapter.open(0, context).map_err(from_datafusion)?;
-            let schema = output.clone();
-            #[cfg(test)]
-            let history = file.visibility.schema.identity().clone();
-            let batches = batches.map(move |batch| {
-                let _charge = &charge;
-                // Classify file errors before the PK or scan stream reaches SQL evaluation.
-                let batch = batch.map_err(|error| to_datafusion(from_datafusion(error)))?;
-                if schema.fields().is_empty() {
-                    return RecordBatch::try_new_with_options(
-                        schema.clone(),
-                        Vec::new(),
-                        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
-                    )
-                    .map_err(Into::into);
-                }
-                #[cfg(test)]
-                for (column, field) in batch.columns().iter().zip(schema.fields()) {
-                    if crate::storage::shredding::is_shredded(field, column.data_type()) {
-                        super::dynamic::probe::record_unshred(&history);
-                    }
-                }
-                let batch =
-                    conform::conform(batch.columns().to_vec(), &schema).map_err(to_datafusion)?;
-                match &residual {
-                    Some(predicate) => batch_filter(&batch, predicate),
-                    None => Ok(batch),
-                }
-            });
-            return Ok(Box::pin(RecordBatchStreamAdapter::new(
-                output.clone(),
-                batches,
-            )));
-        }
-
-        // Virtual Dynamic projection: emit complete-shredded paths directly from Vortex
-        // as native typed Arrow columns without calling `unshred_variant`.
-        let slots = options
-            .projection
-            .slots_or_all(options.stored.fields().len());
-        let plan = build_virtual_vortex_plan(&slots, options.stored, &inferred, &file.visibility)?;
-        let projection = Some(plan.pack_expr);
-        let dtype = projection
-            .as_ref()
-            .map(|p| p.return_dtype(opened.dtype()))
-            .transpose()
-            .map_err(from_vortex)?;
-        let projected_inferred = match &dtype {
-            Some(dtype) => self
-                .executor
-                .session()
-                .arrow()
-                .to_arrow_schema(dtype)
-                .map_err(from_vortex)?,
-            None => inferred,
-        };
-        let stored = build_virtual_arrow_schema(
-            options.stored,
-            &projected_inferred,
-            &plan.appended_arrow_overrides,
-        );
-        let output = options.output;
-        #[cfg(test)]
-        super::dynamic::probe::record(
-            file.visibility.schema.identity(),
-            file.visibility.file().data().file_id(),
-            projection.as_ref(),
-            path_filter.is_some(),
-        );
-        let source = Arc::new(VisibleFileSource {
-            #[cfg(test)]
-            history: Some(file.visibility.schema.identity().clone()),
-            path_filter,
-            projection,
-            dtype,
-            inner: opened.data_source().map_err(from_vortex)?,
-            selection,
-            row_range: rows,
-        });
-        let adapter = VortexDataSource::builder(source, self.executor.session().clone())
-            .with_arrow_schema(stored)
-            .with_some_projection(Some(plan.vortex_projection))
-            .build()
-            .await
-            .map_err(from_vortex)?;
-        let applied = options
-            .pushdown
-            .apply(Arc::new(adapter), context.session_config().options())
-            .map_err(from_datafusion)?;
-        let residual = applied.residual_for(output).map_err(from_datafusion)?;
-        let adapter = applied.source;
-        let adapter = match options.fetch {
-            Some(fetch) => {
-                adapter
-                    .with_fetch(Some(fetch))
-                    .ok_or_else(|| EngineError::ComponentFailed {
-                        component: "query file scan",
-                        reason: "the Vortex adapter rejected its fetch bound".into(),
-                    })?
-            }
-            None => adapter,
-        };
-        let adapter = adapter
-            .repartitioned(TASK_SPLITS, 0, None)
-            .map_err(from_datafusion)?
-            .ok_or_else(|| EngineError::ComponentFailed {
-                component: "query file scan",
-                reason: "the Vortex adapter rejected its split bound".into(),
-            })?;
-        let batches = adapter.open(0, context).map_err(from_datafusion)?;
-        let schema = output.clone();
-        let output_builds = plan.output_builds;
-        #[cfg(test)]
-        let history = file.visibility.schema.identity().clone();
-        let batches = batches.map(move |batch| {
-            let _charge = &charge;
-            let batch = batch.map_err(|error| to_datafusion(from_datafusion(error)))?;
-            if schema.fields().is_empty() {
-                return RecordBatch::try_new_with_options(
-                    schema.clone(),
-                    Vec::new(),
-                    &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
-                )
-                .map_err(Into::into);
-            }
-            let batch = materialize_virtual_batch(
-                &batch,
-                &output_builds,
-                &schema,
-                #[cfg(test)]
-                &history,
-            )
-            .map_err(to_datafusion)?;
-            match &residual {
-                Some(predicate) => batch_filter(&batch, predicate),
-                None => Ok(batch),
-            }
-        });
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            output.clone(),
-            batches,
-        )))
-    }
-
     /// Share the footer, checksums and charged segment source with PK pre-reads.
     pub(super) async fn open(
         &self,
         file: &FileScan,
         charge: Arc<MemoryReservation>,
     ) -> Result<VortexFile, EngineError> {
+        self.open_object(
+            file.visibility.file().data().data(),
+            &file.footers.base,
+            charge,
+        )
+        .await
+    }
+
+    async fn open_object(
+        &self,
+        object: &Arc<crate::format::ObjectRef>,
+        footer: &OnceCell<Arc<CachedFooter>>,
+        charge: Arc<MemoryReservation>,
+    ) -> Result<VortexFile, EngineError> {
         self.reads.registration.record_scan_open();
-        let object = file.visibility.file().data().data();
-        let footer = file
-            .footer
+        let footer = footer
             .get_or_try_init(|| async {
                 let cached = self
                     .cache
@@ -739,6 +529,8 @@ impl DataSource for VisibleFileSource {
 }
 
 enum OutputBuild {
+    Dense(u64, Option<VirtualDynamicColumn>),
+    Sparse(usize, Option<VirtualDynamicColumn>, Arc<Field>),
     Direct(usize),
     Widen {
         pos: usize,
@@ -757,6 +549,7 @@ enum OutputBuild {
 }
 
 struct VirtualVortexPlan {
+    ordinal: Option<usize>,
     pack_expr: Expression,
     vortex_projection: Vec<usize>,
     appended_arrow_overrides: Vec<(usize, Arc<Field>)>,
@@ -789,6 +582,27 @@ fn build_virtual_vortex_plan(
     let mut metadata_positions: Vec<(usize, usize)> = Vec::new();
 
     for (slot_index, slot) in slots.iter().enumerate() {
+        let (src, path) = match slot {
+            ProjectionSlot::Real(i) => (*i, None),
+            ProjectionSlot::Virtual(v) => (v.source_index, Some(v)),
+        };
+        let f = &visibility.schema.fields()[src];
+        let refs = visibility.file().overrides();
+        if refs.fields().contains(&f.id) {
+            output_builds.push(OutputBuild::Dense(f.id, path.cloned()));
+            continue;
+        }
+        if refs.dynamic().is_some()
+            && matches!(f.logical_type, crate::common::schema::LogicalType::Dynamic)
+        {
+            let pos = select_vortex_column(&mut vortex_projection, src);
+            output_builds.push(OutputBuild::Sparse(
+                pos,
+                path.cloned(),
+                stored.fields()[src].clone(),
+            ));
+            continue;
+        }
         match slot {
             ProjectionSlot::Real(real_index) => {
                 let pos = select_vortex_column(&mut vortex_projection, *real_index);
@@ -863,6 +677,14 @@ fn build_virtual_vortex_plan(
         }
     }
 
+    let ordinal = slots.iter().any(|s| visibility.assigned(s)).then(|| {
+        let index = pack_fields.len();
+        pack_fields.push((
+            "__kivo_ordinal".into(),
+            vortex::layout::layouts::row_idx::row_idx(),
+        ));
+        select_vortex_column(&mut vortex_projection, index)
+    });
     let pack_expr = pack(
         pack_fields
             .iter()
@@ -870,6 +692,7 @@ fn build_virtual_vortex_plan(
         Nullability::NonNullable,
     );
     Ok(VirtualVortexPlan {
+        ordinal,
         pack_expr,
         vortex_projection,
         appended_arrow_overrides,
@@ -899,6 +722,8 @@ fn build_virtual_arrow_schema(
 fn materialize_virtual_batch(
     batch: &RecordBatch,
     output_builds: &[OutputBuild],
+    persisted: &columns::Persisted,
+    ordinals: Option<&ArrayRef>,
     schema: &SchemaRef,
     #[cfg(test)] history: &crate::common::identity::LogIdentity,
 ) -> Result<RecordBatch, EngineError> {
@@ -906,6 +731,23 @@ fn materialize_virtual_batch(
     let mut columns = Vec::with_capacity(output_builds.len());
     for build in output_builds {
         match build {
+            OutputBuild::Dense(id, path) => {
+                columns.push(persisted.dense(
+                    *id,
+                    path.as_ref(),
+                    ordinals,
+                    schema.field(columns.len()),
+                )?);
+            }
+            OutputBuild::Sparse(pos, path, field) => {
+                columns.push(persisted.sparse(
+                    batch.column(*pos),
+                    field,
+                    path.as_ref(),
+                    ordinals,
+                    schema.field(columns.len()),
+                )?);
+            }
             OutputBuild::Direct(pos) => {
                 let column = batch
                     .columns()

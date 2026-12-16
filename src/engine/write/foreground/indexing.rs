@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use super::table_core::Table;
+use super::table_core::{Table, poisoned};
 use crate::common::config::KivoConfig;
 use crate::common::metrics::ElapsedMicros;
 use crate::domain::error::EngineError;
@@ -22,7 +22,9 @@ pub(super) async fn turn(table: &Arc<Table>, mode: Mode) {
         return;
     }
     let captured = {
-        let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(p) = table.publication.lock().map_err(|_| poisoned(table)) else {
+            return;
+        };
         let ingested = p.runs.ingested_revision();
         if p.index.pause.is_some()
             || (p.index.failure.is_some() && !p.index.retry.ready(Instant::now()))
@@ -88,9 +90,10 @@ pub(super) async fn turn(table: &Arc<Table>, mode: Mode) {
         }
         let result = tokio::task::spawn_blocking(move || {
             let _workspace = work_lease;
-            let result = crate::index::snapshot::build(
+            let result = crate::index::snapshot::build_at(
                 &old.roots,
                 &old.schema,
+                old.directories().map(AsRef::as_ref),
                 &pin,
                 &owner.service.config.write,
                 || owner.index_stopped.load(Ordering::Acquire) || Instant::now() >= deadline,
@@ -292,11 +295,7 @@ pub(super) async fn resolve_base(
     deadline: Instant,
 ) -> Result<u64, EngineError> {
     snapshot.validate(&table.definition)?;
-    let source = table
-        .pk_source
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let source = table.pk_source.lock().map_err(|_| poisoned(table))?.clone();
     if snapshot.checkpoint == 0 && !source.available() {
         return Ok(0);
     }
@@ -443,7 +442,9 @@ fn publish(
 ) -> Result<Arc<ReadView>, Box<(Option<EngineError>, crate::index::snapshot::Built)>> {
     let publish_start = Instant::now();
     let replaced = {
-        let mut p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut p) = table.publication.lock() else {
+            return Err(Box::new((Some(poisoned(table)), built)));
+        };
         if table.index_stopped.load(Ordering::Acquire)
             || p.index.pause.is_some()
             || !same_input(&p.index.view, previous)
@@ -539,7 +540,9 @@ fn fail(table: &Table, error: EngineError) {
 }
 #[track_caller]
 fn fail_at(table: &Table, error: EngineError, expected: Option<&ReadView>, phase: &'static str) {
-    let mut p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mut p) = table.publication.lock().map_err(|_| poisoned(table)) else {
+        return;
+    };
     if !matches!(
         error,
         EngineError::Corruption { .. } | EngineError::ComponentFailed { .. }
@@ -572,7 +575,9 @@ fn fail_at(table: &Table, error: EngineError, expected: Option<&ReadView>, phase
 
 /// Timer entry: a failure keeps admission closed until a complete Q publication.
 pub(super) fn retry_due(table: &Table) -> bool {
-    let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(p) = table.publication.lock().map_err(|_| poisoned(table)) else {
+        return false;
+    };
     p.index.pause.is_none() && p.index.failure.is_some() && p.index.retry.ready(Instant::now())
 }
 
@@ -583,14 +588,14 @@ pub(super) fn resume_indexing_at(
     expected_failure_epoch: u64,
 ) -> Result<(), EngineError> {
     {
-        let gate = table.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = table.gate.lock().map_err(|_| poisoned(table))?;
         if gate.closed {
             return Err(EngineError::Closed);
         }
         if gate.dropped {
             return Err(EngineError::Dropped);
         }
-        let mut p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = table.publication.lock().map_err(|_| poisoned(table))?;
         if p.index.sample.failure_epoch != expected_failure_epoch {
             return Err(EngineError::Conflict {
                 reason: "stale indexing failure epoch".into(),
@@ -607,7 +612,7 @@ pub(super) fn resume_indexing_at(
                 && !table
                     .pk_source
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .map_err(|_| poisoned(table))?
                     .available()
             {
                 return Err(error.clone());

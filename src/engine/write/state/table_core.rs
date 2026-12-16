@@ -1,11 +1,10 @@
 //! Shared core table/service state and request ownership.
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use arrow_array::RecordBatch;
 use futures_util::future::BoxFuture;
 use governor::clock;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
@@ -282,6 +281,11 @@ pub(crate) struct ServiceCore {
     pub(in crate::write) wal: WalExecutor,
 }
 
+pub(in crate::write) fn poisoned(table: &Table) -> EngineError {
+    mark_service_failed(&table.service);
+    failed()
+}
+
 pub(in crate::write) fn mark_service_failed(service: &ServiceCore) {
     service.health.mark_failed();
 }
@@ -306,19 +310,6 @@ pub(in crate::write) fn stop_table_queries(
     error: &EngineError,
 ) {
     service.queries.stop_table(identity, error);
-}
-
-pub(in crate::write) async fn lookup_mutation_rows(
-    service: &ServiceCore,
-    table: LogIdentity,
-    capture: impl FnMut() -> Result<QuerySnapshot, EngineError> + Send + 'static,
-    keys: Vec<crate::index::EncodedKey>,
-    fields: Option<Arc<[crate::query::MutationField]>>,
-) -> Result<crate::query::MutationRows, EngineError> {
-    service
-        .queries
-        .mutation_rows(table, capture, keys, fields)
-        .await
 }
 
 /// Put-only totals are separate from the public whole-group sample.
@@ -367,34 +358,19 @@ pub(in crate::write) enum Work {
 /// Partial mutation rows read at `observed` = I0 outside the commit owner.
 pub(in crate::write) struct PrefetchedMutation {
     pub(in crate::write) accepted: Arc<Accepted>,
-    pub(in crate::write) patch: RecordBatch,
-    pub(in crate::write) keys: Vec<crate::index::EncodedKey>,
-    pub(in crate::write) distinct: BTreeSet<crate::index::EncodedKey>,
+    pub(in crate::write) distinct: Arc<BTreeMap<crate::index::EncodedKey, usize>>,
     pub(in crate::write) digest: [u8; 32],
-    /// Delete only needs presence. Update needs these stored fields on both lookup attempts.
-    pub(in crate::write) fields: Option<Arc<[crate::query::MutationField]>>,
     pub(in crate::write) found: crate::query::MutationRows,
-    pub(in crate::write) observed: u64,
     pub(in crate::write) lookup_elapsed: Duration,
     pub(in crate::write) timing: MutationTiming,
 }
 
 pub(in crate::write) struct Prepared {
     pub(in crate::write) accepted: Arc<Accepted>,
-    pub(in crate::write) batch: Option<RecordBatch>,
-    pub(in crate::write) effect_digest: Option<[u8; 32]>,
-    pub(in crate::write) mutations: Vec<crate::wal::Mutation>,
-    pub(in crate::write) digest: [u8; 32],
     pub(in crate::write) size_hint: u64,
     pub(in crate::write) payload: PutPayload,
     pub(in crate::write) ready: tokio::time::Instant,
     pub(in crate::write) sample: WriteSample,
-}
-
-impl Prepared {
-    pub(in crate::write) fn is_mutation(&self) -> bool {
-        self.effect_digest.is_some()
-    }
 }
 
 pub(in crate::write) struct PublicationState {

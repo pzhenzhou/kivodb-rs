@@ -53,6 +53,7 @@ fn entry(id: u64, lo: u64, hi: u64) -> Entry {
         ),
         sparse: object("sparse", ObjectKind::Sparse),
         blooms: BTreeMap::new(),
+        overrides: Default::default(),
         pk_covered: true,
         statistics: RecordBatch::try_new(
             layout().statistics,
@@ -398,4 +399,30 @@ fn single_file_selection_round_trip_rejects_wrong_domain_and_preserves_shards() 
         reference.length(),
         object.length()
     );
+}
+
+#[test]
+fn legacy_shard_marks_omitted_width_unknown() {
+    let old = layout();
+    let batch = Shard::build(&old, &[entry(1, 2, 10)]).unwrap().batch;
+    let mut meta = batch.schema().metadata().clone();
+    meta.insert("kivodb.format".into(), "analytics-zonemap-shard/1".into());
+    let n = batch.num_columns() - 3;
+    let schema = Arc::new(Schema::new_with_metadata(
+        batch.schema().fields()[..n].to_vec(),
+        meta,
+    ));
+    let saved = stored(
+        Shard::checked(RecordBatch::try_new(schema, batch.columns()[..n].to_vec()).unwrap())
+            .unwrap(),
+        1,
+    );
+    let mut fields = old.statistics.fields().to_vec();
+    fields.push(Arc::new(Field::new("max_bytes_2", DataType::UInt64, false)));
+    let current = Layout::new("t", "h", Arc::new(Schema::new(fields)), vec![]).unwrap();
+    let bytes = Bytes::from(saved.shard.encode(caps()).unwrap());
+    let decoded = Shard::decode(bytes, &saved.object, &current, caps(), 1).unwrap();
+    let directory = Directory::new(vec![stored(decoded, 2)]).unwrap();
+    assert_eq!(directory.maximum(2, None), u64::MAX);
+    assert_eq!(directory.maximum(2, Some("1")), u64::MAX);
 }

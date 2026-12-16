@@ -454,6 +454,8 @@ pub(in crate::write) use freeze::{UncoveredFixture, register_uncovered_fixture};
 
 mod attachments;
 mod build;
+mod columns;
+mod consolidate;
 mod cut;
 mod directory;
 mod freeze;

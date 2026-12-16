@@ -177,17 +177,37 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                 )
             });
             let owner = table_ref.clone();
+            let encoder = writer.clone();
             let result = task::spawn_blocking(move || {
                 let mut directory = directory;
-                let sorted = match input {
-                    Input::HistoricalCut(view) => {
-                        owner.as_ref().ok_or(EngineError::Closed).and_then(|table| {
-                            super::cut::build(table, &view, &mut directory, &work_config, deadline)
+                let sorted = owner.as_ref().ok_or(EngineError::Closed).and_then(|table| {
+                    let endpoint = super::consolidate::endpoint(table, &input, deadline)?;
+                    let physical = endpoint.as_ref().unwrap_or_else(|| input.capture());
+                    if endpoint.is_some() || matches!(input, Input::HistoricalCut(_)) {
+                        let columns =
+                            tokio::runtime::Handle::current().block_on(super::columns::prepare(
+                                table,
+                                physical,
+                                &encoder,
+                                &work_config,
+                                deadline,
+                            ))?;
+                        super::cut::build(
+                            table,
+                            physical,
+                            &mut directory,
+                            &work_config,
+                            deadline,
+                            columns,
+                        )
+                    } else {
+                        Ok(super::cut::Prepared {
+                            sorted: sort::winners(physical, &mut directory, &work_config)?,
+                            cut: None,
+                            assignments: Default::default(),
                         })
                     }
-                    Input::IndexedView(view) => sort::winners(&view, &mut directory, &work_config)
-                        .map(|sorted| super::cut::Prepared { sorted, cut: None }),
-                };
+                });
                 (directory, sorted)
             })
             .await;
@@ -216,6 +236,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                     let res = crate::checkpoint::analytics::data::encode(
                         view.clone(),
                         sorted,
+                        prepared.assignments,
                         writer.clone(),
                         config.clone(),
                     )
@@ -232,6 +253,18 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
             match encoded {
                 Ok((data, output)) => {
                     let id = output.publication().to_owned();
+                    let mut artifact_count = data.files.len();
+                    let mut artifact_bytes = data.files.iter().map(|f| f.length).sum::<u64>();
+                    if let Some(cut) = &cut {
+                        for n in cut
+                            .columns
+                            .values()
+                            .flat_map(super::columns::Replacement::lengths)
+                        {
+                            artifact_count += 1;
+                            artifact_bytes += n;
+                        }
+                    }
                     let report = LocalReady {
                         compaction: None,
                         target: RevisionToken {
@@ -242,8 +275,8 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                         utilization: Utilization {
                             winners: data.files.iter().map(|f| f.rows).sum(),
                             result_records: view.queryable() - view.checkpoint(),
-                            artifact_bytes: data.files.iter().map(|f| f.length).sum(),
-                            artifact_count: data.files.len(),
+                            artifact_bytes,
+                            artifact_count,
                             workspace_bytes: config.memory_bytes,
                             build_time: started.elapsed(),
                             ..Default::default()

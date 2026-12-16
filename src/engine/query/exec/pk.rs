@@ -63,6 +63,7 @@ impl<'a> KeyLookup<'a> {
         keys: &[EncodedKey],
     ) -> Result<Vec<KeyHit>, EngineError> {
         let view = self.snapshot.view();
+        let updates = view.roots().updates();
         let mut hits: Vec<Option<KeyHit>> = keys
             .iter()
             .map(|key| {
@@ -71,7 +72,14 @@ impl<'a> KeyLookup<'a> {
                     .get(key)
                     .map(|version| match version.kind {
                         MutationKind::Delete => KeyHit::Absent,
+                        MutationKind::Assign => unreachable!("assignments keep their predecessor"),
                         MutationKind::Put => KeyHit::Tail(version.clone()),
+                    })
+                    .or_else(|| {
+                        updates
+                            .base_location(key.as_bytes())
+                            .cloned()
+                            .map(KeyHit::Base)
                     })
             })
             .collect();
@@ -252,8 +260,10 @@ impl ExecutionPlan for PkLookupExec {
                 projection: &projection,
                 output: &schema,
             }
-            .fetch(hits, task_context)
-            .await?;
+            .fetch(hits, task_context, |_| ())
+            .await?
+            .map_ok(|(batch, _)| batch);
+            let stream = Box::pin(RecordBatchStreamAdapter::new(schema.clone(), stream));
             let stream = context
                 .cpu_slots
                 .gate_stream(stream, context.base.reads.registration.clone());

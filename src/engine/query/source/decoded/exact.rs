@@ -66,9 +66,13 @@ impl BaseScan {
         cache: &Arc<ColumnCache>,
         ordinals: &StrictSortedBuffer<u64>,
         reads: Vec<FieldRead>,
-        schema: &SchemaRef,
+        options: &super::ScanOptions<'_>,
         charge: MemoryReservation,
     ) -> Result<Option<SendableRecordBatchStream>, EngineError> {
+        let schema = options.output;
+        let slots = options
+            .projection
+            .slots_or_all(options.stored.fields().len());
         let mut exact = ExactRows {
             schema: schema.clone(),
             reads,
@@ -97,6 +101,16 @@ impl BaseScan {
                 read.key.block = block;
                 let column = if i == aliases[i] {
                     let mut resident = cache.lookup(&read.key, self.reads.registration.memory())?;
+                    if resident.is_none()
+                        && file
+                            .visibility
+                            .file()
+                            .overrides()
+                            .fields()
+                            .contains(&read.key.field)
+                    {
+                        return Ok(None);
+                    }
                     if resident.is_none()
                         && let Some(owner) = cache.exact_miss(&read.key, !elected)?
                     {
@@ -171,6 +185,16 @@ impl BaseScan {
         let Some(batches) = batches else {
             return Ok(None);
         };
+        let mut offset = 0;
+        let batches = batches
+            .into_iter()
+            .map(|batch| {
+                let first = offset;
+                offset += batch.num_rows();
+                file.visibility
+                    .assign_batch(batch, &slots, &ordinals[first..offset])
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Some(Box::pin(RecordBatchStreamAdapter::new(
             schema.clone(),
             stream::iter(batches.into_iter().map(Ok)),

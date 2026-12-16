@@ -91,6 +91,25 @@ pub(super) async fn advance(
             tokio::task::yield_now().await;
         }
     }
+    let work = state.work.as_ref().ok_or_else(failed)?;
+    let delta = work.delta.clone();
+    let source = work.source.clone();
+    let dirs = snapshot.clone();
+    let def = table.definition.clone();
+    let limit = table.service.config.write.index_workspace_bytes;
+    let mut roots = state.roots.as_ref().clone();
+    state.roots = super::on_cpu(table, move || {
+        roots.rebind(
+            &def,
+            &dirs,
+            &delta,
+            source.roots(),
+            source.directories().map(AsRef::as_ref),
+            limit,
+        )?;
+        Ok::<_, EngineError>(Arc::new(roots))
+    })
+    .await??;
     let done = state.work.take().ok_or_else(failed)?;
     state.completed_h = done.source.queryable();
     super::release_roots(table, done).await;
@@ -104,6 +123,9 @@ struct Batch {
 }
 
 fn mutations(raw: &RawRecord) -> &[Mutation] {
+    if raw.record.is_assignment() {
+        return &[];
+    }
     match &raw.record.body {
         RecordBody::Data { mutations, .. } => mutations,
         RecordBody::Schema { .. } => &[],

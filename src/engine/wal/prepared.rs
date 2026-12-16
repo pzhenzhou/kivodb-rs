@@ -7,8 +7,6 @@ use crate::storage::ValidatedBatch;
 
 pub(crate) struct PutPayload {
     data: PreparedData,
-    identity: LogIdentity,
-    schema_version: u64,
 }
 pub(crate) struct EncodedPut {
     identity: LogIdentity,
@@ -48,28 +46,50 @@ impl PutPayload {
 
     #[cfg(test)]
     pub(crate) fn materialized(input: DataInput, config: &WalConfig) -> Result<Self, WalError> {
-        let identity = input.identity.clone();
-        let schema_version = input.schema_version;
         let data = PreparedData::new(input, config)?;
-        Ok(Self {
-            data,
-            identity,
-            schema_version,
-        })
+        Ok(Self { data })
     }
 
     pub(crate) fn validated(
         input: DataInput<ValidatedBatch>,
         config: &WalConfig,
     ) -> Result<Self, WalError> {
-        let identity = input.identity.clone();
-        let schema_version = input.schema_version;
         let data = PreparedData::validated(input, config)?;
+        Ok(Self { data })
+    }
+
+    pub(crate) fn assignment(
+        input: DataInput<ValidatedBatch>,
+        config: &WalConfig,
+    ) -> Result<Self, WalError> {
         Ok(Self {
-            data,
-            identity,
-            schema_version,
+            data: PreparedData::checked(input, config, true)?,
         })
+    }
+
+    pub(crate) fn primary_keys(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        self.data
+            .mutations()
+            .iter()
+            .map(|mutation| mutation.primary_key.as_slice())
+    }
+
+    /// Only a selected envelope transfers its checked effects to the run.
+    /// A deferred suffix still owns the input for revision reassignment.
+    pub(crate) fn into_record(self, result: OperationResult) -> DecidedRecord {
+        let input = self.data.into_input();
+        DecidedRecord {
+            revision: result.revision,
+            schema_version: input.schema_version,
+            body: RecordBody::Data {
+                operation_id: input.operation_id,
+                request_digest: input.request_digest,
+                effect_digest: input.effect_digest,
+                mutations: input.mutations,
+                payload: input.payload,
+                result,
+            },
+        }
     }
 
     pub(crate) fn retained_bytes(&self) -> u64 {
@@ -82,9 +102,10 @@ impl PutPayload {
 
     // Borrowing permits FIFO suffix reassignment without reencoding IPC.
     pub(crate) fn finalize(&self, result: OperationResult) -> Result<EncodedPut, WalError> {
+        let (identity, schema_version) = self.data.binding();
         Ok(EncodedPut {
-            identity: self.identity.clone(),
-            schema_version: self.schema_version,
+            identity,
+            schema_version,
             revision: result.revision,
             bytes: self.data.finalize(result)?,
         })

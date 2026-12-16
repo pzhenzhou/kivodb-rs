@@ -10,8 +10,8 @@ use super::{Index, Layout, Shard, Snapshot};
 use crate::common::config::ArtifactCaps;
 use crate::domain::error::EngineError;
 use crate::domain::failure::{bound, corrupt};
+use crate::format::format_error;
 use crate::format::zonemap::codec;
-use crate::format::{format_error, page};
 use crate::object_store::{MetadataObjects, ReadTarget, digest};
 use crate::resources::Retained;
 use crate::storage::analytics::{ObjectRef, references};
@@ -90,10 +90,10 @@ async fn read_wave(
         {
             return Err(corrupt("file metadata identity"));
         }
-        let (range, decoded) =
-            codec::inspect(bytes, r.schema, caps, r.max_rows).map_err(format_error)?;
-        let retained = scratch(decoded)?;
-        let batch = page::decode_batch(Bytes::copy_from_slice(&bytes[range]), r.schema.clone())
+        let page = codec::stored_page(bytes, r.schema, caps, r.max_rows).map_err(format_error)?;
+        let retained = scratch(page.reservation())?;
+        let batch = page
+            .decode(Bytes::copy_from_slice(bytes), r.schema.clone())
             .map_err(format_error)?;
         Ok((batch, retained))
     }))

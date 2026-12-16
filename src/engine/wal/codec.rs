@@ -2,11 +2,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fmt::Formatter;
-use std::io::{self, Cursor, Write};
+use std::io::{self, Write};
 
 use arrow_array::RecordBatch;
-use arrow_ipc::MessageHeader;
-use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use serde::de::{DeserializeOwned, MapAccess, SeqAccess};
 use serde::ser::SerializeSeq;
@@ -19,12 +17,17 @@ use super::{
 use crate::common::config::WalConfig;
 use crate::storage::ValidatedBatch;
 
+#[path = "codec/decode.rs"]
+mod decode;
+use decode::{check_ipc, decode_inner};
+
 /// The envelope version changes mutation semantics, not metadata or IPC layout.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum EnvelopeVersion {
     DistinctKeys = 1,
     OrderedMutations = 2,
     MaterializedEffect = 3,
+    Assignment = 4,
 }
 
 impl TryFrom<u16> for EnvelopeVersion {
@@ -35,6 +38,7 @@ impl TryFrom<u16> for EnvelopeVersion {
             1 => Ok(Self::DistinctKeys),
             2 => Ok(Self::OrderedMutations),
             3 => Ok(Self::MaterializedEffect),
+            4 => Ok(Self::Assignment),
             _ => Err(WalError::UnsupportedVersion {
                 format: "envelope",
                 version: version.into(),
@@ -229,23 +233,6 @@ impl Serialize for MutationSequence<'_> {
     }
 }
 
-fn unhex(text: &str) -> Result<Vec<u8>, WalError> {
-    fn digit(byte: u8) -> Result<u8, WalError> {
-        match byte {
-            b'0'..=b'9' => Ok(byte - b'0'),
-            b'a'..=b'f' => Ok(byte - b'a' + 10),
-            _ => Err(corrupt("invalid lowercase hexadecimal value")),
-        }
-    }
-    if !text.len().is_multiple_of(2) {
-        return Err(corrupt("odd hexadecimal length"));
-    }
-    text.as_bytes()
-        .chunks_exact(2)
-        .map(|pair| Ok(digit(pair[0])? * 16 + digit(pair[1])?))
-        .collect()
-}
-
 /// A bounded sink stops output growth during serialization, not after allocation.
 struct Bounded {
     bytes: Vec<u8>,
@@ -376,7 +363,13 @@ fn validate(
             payload,
             ..
         } => {
-            validate_result(record.revision, result, mutations, payload.as_ref())?;
+            validate_result(
+                version,
+                record.revision,
+                result,
+                mutations,
+                payload.as_ref(),
+            )?;
             validate_data(operation_id, mutations, payload.as_ref(), config, version)?;
         }
     }
@@ -384,6 +377,7 @@ fn validate(
 }
 
 fn validate_result(
+    version: EnvelopeVersion,
     revision: u64,
     result: &OperationResult,
     mutations: &[Mutation],
@@ -391,6 +385,9 @@ fn validate_result(
 ) -> Result<(), WalError> {
     if revision == 0 || result.revision != revision || result.observed_checkpoint > revision {
         return Err(invalid("invalid result revision"));
+    }
+    if version == EnvelopeVersion::Assignment && result.affected_rows != mutations.len() as u64 {
+        return Err(invalid("assignment result count"));
     }
     if result.status == OperationStatus::ConditionNotMet
         && (!mutations.is_empty() || payload.is_some() || result.affected_rows != 0)
@@ -429,6 +426,32 @@ fn validate_data_shape(
     let rows = payload.map_or(0, RecordBatch::num_rows);
     if payload.is_some() && rows == 0 {
         return Err(invalid("empty payload must be absent"));
+    }
+    if version == EnvelopeVersion::Assignment {
+        if rows != mutations.len()
+            || mutations.iter().enumerate().any(|(i, m)| {
+                m.kind != MutationKind::Assign
+                    || m.primary_key.is_empty()
+                    || m.payload_row != Some(i as u64)
+            })
+        {
+            return Err(invalid("assignment payload order"));
+        }
+        if let Some(batch) = payload {
+            let mut ids = HashSet::new();
+            if batch.num_columns() == 0
+                || batch.schema_ref().fields().iter().any(|field| {
+                    field
+                        .metadata()
+                        .get("kivodb.field_id")
+                        .and_then(|id| id.parse::<u64>().ok())
+                        .is_none_or(|id| !ids.insert(id))
+                })
+            {
+                return Err(invalid("assignment field identity"));
+            }
+        }
+        return Ok(());
     }
     // Ordered records need no foreground duplicate-key index.
     let mut keys = (version == EnvelopeVersion::DistinctKeys).then(HashSet::new);
@@ -491,6 +514,18 @@ pub(super) struct PreparedData {
 }
 
 impl PreparedData {
+    pub(super) fn mutations(&self) -> &[Mutation] {
+        &self.input.mutations
+    }
+
+    pub(super) fn binding(&self) -> (LogIdentity, u64) {
+        (self.input.identity.clone(), self.input.schema_version)
+    }
+
+    pub(super) fn into_input(self) -> DataInput {
+        self.input
+    }
+
     pub(super) fn retained_bytes(&self) -> u64 {
         self.ipc.capacity() as u64
             + self
@@ -546,7 +581,13 @@ impl PreparedData {
     }
 
     pub(super) fn new(input: DataInput, config: &WalConfig) -> Result<Self, WalError> {
-        let version = if input.effect_digest.is_some() {
+        let version = if input
+            .mutations
+            .first()
+            .is_some_and(|m| m.kind == MutationKind::Assign)
+        {
+            EnvelopeVersion::Assignment
+        } else if input.effect_digest.is_some() {
             EnvelopeVersion::MaterializedEffect
         } else {
             EnvelopeVersion::OrderedMutations
@@ -568,7 +609,17 @@ impl PreparedData {
         input: DataInput<ValidatedBatch>,
         config: &WalConfig,
     ) -> Result<Self, WalError> {
-        let version = if input.effect_digest.is_some() {
+        Self::checked(input, config, false)
+    }
+
+    pub(super) fn checked(
+        input: DataInput<ValidatedBatch>,
+        config: &WalConfig,
+        assign: bool,
+    ) -> Result<Self, WalError> {
+        let version = if assign {
+            EnvelopeVersion::Assignment
+        } else if input.effect_digest.is_some() {
             EnvelopeVersion::MaterializedEffect
         } else {
             EnvelopeVersion::OrderedMutations
@@ -592,7 +643,12 @@ impl PreparedData {
         version: EnvelopeVersion,
     ) -> Result<(), WalError> {
         identity(&input.identity)?;
-        if input.effect_digest.is_some() != (version == EnvelopeVersion::MaterializedEffect) {
+        if input.effect_digest.is_some()
+            != matches!(
+                version,
+                EnvelopeVersion::MaterializedEffect | EnvelopeVersion::Assignment
+            )
+        {
             return Err(invalid("effect digest and envelope version differ"));
         }
         if input.schema_version == 0 {
@@ -656,6 +712,7 @@ impl PreparedData {
     pub(super) fn finalize(&self, result: OperationResult) -> Result<Vec<u8>, WalError> {
         let input = &self.input;
         validate_result(
+            self.version,
             result.revision,
             &result,
             &input.mutations,
@@ -808,7 +865,13 @@ fn encode_version(
             mutations,
             payload,
         } => {
-            validate_result(record.revision, &result, &mutations, payload.as_ref())?;
+            validate_result(
+                version,
+                record.revision,
+                &result,
+                &mutations,
+                payload.as_ref(),
+            )?;
             let input = DataInput {
                 identity: id,
                 schema_version: record.schema_version,
@@ -819,9 +882,9 @@ fn encode_version(
                 payload,
             };
             let prepared = match version {
-                EnvelopeVersion::OrderedMutations | EnvelopeVersion::MaterializedEffect => {
-                    PreparedData::new(input, config)?
-                }
+                EnvelopeVersion::OrderedMutations
+                | EnvelopeVersion::MaterializedEffect
+                | EnvelopeVersion::Assignment => PreparedData::new(input, config)?,
                 EnvelopeVersion::DistinctKeys => {
                     PreparedData::with_version(input, config, version)?
                 }
@@ -868,103 +931,6 @@ pub(super) fn encode_v1(
     )
 }
 
-/// Validate framing and body sizes before Arrow allocates from encoded lengths.
-fn check_ipc(
-    bytes: &[u8],
-    rows: u64,
-    envelope_bytes: u64,
-    config: &WalConfig,
-) -> Result<u64, WalError> {
-    let mut rest = bytes;
-    let mut messages = 0;
-    let mut batches = 0;
-    let mut decode_work = envelope_bytes;
-    loop {
-        if rest.len() < 8 || rest[..4] != [255; 4] {
-            return Err(corrupt("incomplete IPC stream"));
-        }
-        let len =
-            u32::from_le_bytes(rest[4..8].try_into().map_err(|_| corrupt("IPC length"))?) as usize;
-        rest = &rest[8..];
-        if len == 0 {
-            if !rest.is_empty() || batches != 1 {
-                return Err(corrupt("IPC must contain one batch and a final end marker"));
-            }
-            return Ok(decode_work);
-        }
-        let meta = rest
-            .get(..len)
-            .ok_or_else(|| corrupt("truncated IPC metadata"))?;
-        let msg = arrow_ipc::root_as_message(meta).map_err(|_| corrupt("invalid IPC message"))?;
-        let body_len =
-            usize::try_from(msg.bodyLength()).map_err(|_| corrupt("negative IPC body length"))?;
-        rest = rest
-            .get(len..)
-            .and_then(|r| r.get(body_len..))
-            .ok_or_else(|| corrupt("truncated IPC body"))?;
-        let batch = match msg.header_type() {
-            MessageHeader::Schema if messages == 0 && body_len == 0 => None,
-            MessageHeader::DictionaryBatch if messages > 0 && batches == 0 => {
-                let dict = msg
-                    .header_as_dictionary_batch()
-                    .ok_or_else(|| corrupt("invalid IPC dictionary"))?;
-                if dict.isDelta() {
-                    return Err(corrupt("delta dictionary is not independent"));
-                }
-                Some(
-                    dict.data()
-                        .ok_or_else(|| corrupt("missing IPC dictionary data"))?,
-                )
-            }
-            MessageHeader::RecordBatch if messages > 0 && batches == 0 => {
-                batches += 1;
-                let batch = msg
-                    .header_as_record_batch()
-                    .ok_or_else(|| corrupt("invalid IPC batch"))?;
-                if batch.length() < 0 || batch.length() as u64 != rows {
-                    return Err(corrupt("IPC row count mismatch"));
-                }
-                Some(batch)
-            }
-            _ => return Err(corrupt("unexpected IPC message")),
-        };
-        if let Some(batch) = batch {
-            let rows =
-                u64::try_from(batch.length()).map_err(|_| corrupt("negative IPC batch length"))?;
-            limit("IPC array length", rows, config.max_decode_bytes / 8)?;
-            if batch.compression().is_some() {
-                return Err(corrupt("compressed IPC is unsupported"));
-            }
-            if let Some(nodes) = batch.nodes() {
-                for node in nodes {
-                    let n = u64::try_from(node.length())
-                        .map_err(|_| corrupt("negative IPC node length"))?;
-                    // Include element work even for zero-buffer arrays (for example Null).
-                    decode_work = decode_work
-                        .checked_add(
-                            n.checked_mul(8)
-                                .ok_or_else(|| corrupt("decode size overflow"))?,
-                        )
-                        .ok_or_else(|| corrupt("decode size overflow"))?;
-                }
-            }
-            limit("decode bytes", decode_work, config.max_decode_bytes)?;
-            if let Some(buffers) = batch.buffers() {
-                for buffer in buffers {
-                    let end = buffer
-                        .offset()
-                        .checked_add(buffer.length())
-                        .ok_or_else(|| corrupt("IPC buffer overflow"))?;
-                    if buffer.offset() < 0 || buffer.length() < 0 || end > body_len as i64 {
-                        return Err(corrupt("invalid IPC buffer range"));
-                    }
-                }
-            }
-        }
-        messages += 1;
-    }
-}
-
 pub(super) fn decode(
     id: &LogIdentity,
     revision: u64,
@@ -982,162 +948,4 @@ pub(super) fn decode(
         }
         other => other,
     })
-}
-
-fn decode_inner(
-    id: &LogIdentity,
-    revision: u64,
-    bytes: &[u8],
-    config: &WalConfig,
-) -> Result<DecidedRecord, WalError> {
-    limit("record bytes", bytes.len() as u64, config.max_record_bytes)?;
-    limit("decode bytes", bytes.len() as u64, config.max_decode_bytes)?;
-    if bytes.len() < 28 || &bytes[..8] != b"KIVOWAL1" {
-        return Err(corrupt("invalid envelope header"));
-    }
-    let u16_at = |i| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
-    let u32_at =
-        |i| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize;
-    let version = EnvelopeVersion::try_from(u16_at(8))?;
-    let (total, meta, payload_len) = (u32_at(12), u32_at(16), u32_at(20));
-    if total != bytes.len()
-        || meta
-            .checked_add(payload_len)
-            .and_then(|n| n.checked_add(28))
-            != Some(total)
-    {
-        return Err(corrupt("envelope lengths disagree"));
-    }
-    if u32_at(total - 4) as u32 != crc32c::crc32c(&bytes[..total - 4]) {
-        return Err(corrupt("envelope CRC32C mismatch"));
-    }
-    let metadata = &bytes[24..24 + meta];
-    let payload_bytes = &bytes[24 + meta..total - 4];
-    let (actual_id, record) = match u16_at(10) {
-        1 => {
-            let data_metadata: DataMetadata = parse_json(metadata, config)?;
-            limit(
-                "mutations",
-                data_metadata.mutations.len() as u64,
-                config.max_mutations as u64,
-            )?;
-            limit(
-                "payload rows",
-                data_metadata.payload_rows,
-                config.max_mutations as u64,
-            )?;
-            let digest: [u8; 32] = unhex(&data_metadata.request_digest)?
-                .try_into()
-                .map_err(|_| corrupt("invalid digest size"))?;
-            if data_metadata.effect_digest.is_some()
-                != (version == EnvelopeVersion::MaterializedEffect)
-            {
-                return Err(corrupt("effect digest and envelope version differ"));
-            }
-            let effect_digest = data_metadata
-                .effect_digest
-                .as_deref()
-                .map(|d| -> Result<[u8; 32], WalError> {
-                    unhex(d)?
-                        .try_into()
-                        .map_err(|_| corrupt("effect digest size"))
-                })
-                .transpose()?;
-            let payload = if payload_len == 0 {
-                if data_metadata.payload_rows != 0 {
-                    return Err(corrupt("missing payload rows"));
-                }
-                None
-            } else {
-                check_ipc(
-                    payload_bytes,
-                    data_metadata.payload_rows,
-                    bytes.len() as u64,
-                    config,
-                )?;
-                let mut reader = StreamReader::try_new(Cursor::new(payload_bytes), None)
-                    .map_err(|_| corrupt("invalid IPC schema"))?;
-                let batch = reader
-                    .next()
-                    .ok_or_else(|| corrupt("missing IPC batch"))?
-                    .map_err(|_| corrupt("invalid IPC data"))?;
-                if reader
-                    .next()
-                    .transpose()
-                    .map_err(|_| corrupt("invalid IPC end"))?
-                    .is_some()
-                {
-                    return Err(corrupt("extra IPC batch"));
-                }
-                Some(batch)
-            };
-            let mutations = data_metadata
-                .mutations
-                .into_iter()
-                .map(|m| {
-                    Ok(Mutation {
-                        primary_key: unhex(&m.primary_key)?,
-                        kind: m.kind,
-                        payload_row: m.payload_row,
-                    })
-                })
-                .collect::<Result<_, WalError>>()?;
-            (
-                LogIdentity {
-                    table_id: data_metadata.table_id,
-                    history_epoch: data_metadata.history_epoch,
-                },
-                DecidedRecord {
-                    revision: data_metadata.revision,
-                    schema_version: data_metadata.schema_version,
-                    body: RecordBody::Data {
-                        operation_id: data_metadata.operation_id,
-                        effect_digest,
-                        request_digest: digest,
-                        result: data_metadata.result,
-                        mutations,
-                        payload,
-                    },
-                },
-            )
-        }
-        2 => {
-            if version == EnvelopeVersion::MaterializedEffect {
-                return Err(corrupt("unexpected schema record version"));
-            }
-            if payload_len != 0 {
-                return Err(corrupt("Schema record has payload"));
-            }
-            let schema_metadata: SchemaMetadata = parse_json(metadata, config)?;
-            (
-                LogIdentity {
-                    table_id: schema_metadata.table_id,
-                    history_epoch: schema_metadata.history_epoch,
-                },
-                DecidedRecord {
-                    revision: schema_metadata.revision,
-                    schema_version: schema_metadata.schema_version,
-                    body: RecordBody::Schema {
-                        definition: schema_metadata.schema_definition,
-                    },
-                },
-            )
-        }
-        _ => return Err(corrupt("unknown record kind")),
-    };
-    if actual_id != *id {
-        return Err(WalError::IdentityMismatch {
-            expected: id.clone(),
-            actual: actual_id,
-        });
-    }
-    if record.revision != revision {
-        return Err(WalError::RevisionMismatch {
-            identity: id.clone(),
-            expected: revision,
-            actual: record.revision,
-        });
-    }
-    validate(&record, config, version)?;
-    Ok(record)
 }

@@ -1,0 +1,743 @@
+//! Immutable column replacements over physical rows in a single pinned view.
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use arrow_array::{ArrayRef, RecordBatch};
+use arrow_select::interleave::interleave;
+use imbl::OrdMap;
+
+use super::{IndexSnapshot, KeyCodec, MemRef};
+use crate::common::schema::{FieldId, TableDef};
+use crate::directory::{DirectorySnapshot, ExactLocation};
+use crate::domain::error::EngineError;
+use crate::domain::failure::corrupt;
+use crate::domain::record::Mutation;
+use crate::format::page::FileKey;
+use crate::index::EncodedKey;
+
+const WINDOW: u64 = 8192;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Container {
+    Base(FileKey),
+    Tail(u64),
+}
+type Window = (Container, u64);
+type Changes = BTreeMap<Window, BTreeMap<u16, usize>>;
+
+impl Container {
+    fn locate(self, row: u64) -> (Window, u16) {
+        ((self, row / WINDOW), (row % WINDOW) as u16)
+    }
+}
+
+struct Tile {
+    ordinals: Arc<[u16]>,
+    values: ArrayRef,
+    extrema: Option<(usize, usize)>,
+    row_hashes: Option<Arc<[u64]>>,
+}
+impl Tile {
+    fn physical_rows(&self, window: u64) -> impl Iterator<Item = (usize, u64)> {
+        self.ordinals
+            .iter()
+            .enumerate()
+            .map(move |(i, &offset)| (i, window * WINDOW + u64::from(offset)))
+    }
+
+    fn replace(
+        def: &TableDef,
+        field: FieldId,
+        old: Option<&Self>,
+        values: &ArrayRef,
+        changes: &BTreeMap<u16, usize>,
+    ) -> Result<Self, EngineError> {
+        let prior = old.map_or(&[][..], |t| t.ordinals.as_ref());
+        let mut offsets = Vec::with_capacity(prior.len() + changes.len());
+        let mut rows = Vec::with_capacity(offsets.capacity());
+        let mut changed = Vec::with_capacity(changes.len());
+        let mut next = 0;
+        for (&offset, &row) in changes {
+            while next < prior.len() && prior[next] < offset {
+                offsets.push(prior[next]);
+                rows.push((1, next));
+                next += 1;
+            }
+            if prior.get(next) == Some(&offset) {
+                next += 1;
+            }
+            changed.push(rows.len());
+            offsets.push(offset);
+            rows.push((0, row));
+        }
+        offsets.extend_from_slice(&prior[next..]);
+        rows.extend((next..prior.len()).map(|i| (1, i)));
+        let mut inputs = vec![values.as_ref()];
+        if let Some(tile) = old {
+            inputs.push(tile.values.as_ref());
+        }
+        let values = interleave(&inputs, &rows).map_err(corrupt)?;
+        let declared = def
+            .fields()
+            .iter()
+            .find(|f| f.id == field)
+            .expect("declared field");
+        let mut extrema = None;
+        if declared.logical_type.is_key_type() {
+            let compare = datafusion::arrow::array::make_comparator(
+                values.as_ref(),
+                values.as_ref(),
+                Default::default(),
+            )
+            .map_err(corrupt)?;
+            let retained = old
+                .and_then(|t| t.extrema)
+                .map(|(lo, hi)| (prior[lo], prior[hi]));
+            let rescan = retained
+                .is_some_and(|(lo, hi)| changes.contains_key(&lo) || changes.contains_key(&hi));
+            let mut include = |i: usize| {
+                if values.is_null(i) {
+                    return;
+                }
+                let (lo, hi) = extrema.unwrap_or((i, i));
+                extrema = Some((
+                    if compare(i, lo).is_lt() { i } else { lo },
+                    if compare(i, hi).is_gt() { i } else { hi },
+                ));
+            };
+            if rescan {
+                (0..values.len()).for_each(include);
+            } else {
+                changed.into_iter().for_each(&mut include);
+                if let Some((lo, hi)) = retained {
+                    let a = offsets.binary_search(&lo).expect("retained minimum");
+                    let b = offsets.binary_search(&hi).expect("retained maximum");
+                    let (l, h) = extrema.unwrap_or((a, b));
+                    extrema = Some((
+                        if compare(l, a).is_lt() { l } else { a },
+                        if compare(h, b).is_gt() { h } else { b },
+                    ));
+                }
+            }
+        }
+        let named = def
+            .keys()
+            .iter()
+            .any(|key| key.fields.len() == 1 && key.fields[0].0 == [field]);
+        let row_hashes = if named {
+            let codec = KeyCodec::new(def.limits());
+            let mut hashes = Vec::with_capacity(rows.len());
+            for (i, &(source, row)) in rows.iter().enumerate() {
+                let hash = if source == 1 {
+                    old.and_then(|t| t.row_hashes.as_ref())
+                        .expect("named key hashes")[row]
+                } else {
+                    let key = codec
+                        .field_tuple(values.as_ref(), &declared.logical_type, i)
+                        .map_err(corrupt)?;
+                    crate::format::zonemap::bloom::Bloom::hash_key(key.as_bytes())
+                };
+                hashes.push(hash);
+            }
+            Some(hashes.into())
+        } else {
+            None
+        };
+        Ok(Self {
+            ordinals: offsets.into(),
+            values,
+            extrema,
+            row_hashes,
+        })
+    }
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct UpdateSegment {
+    columns: OrdMap<FieldId, OrdMap<Window, Arc<Tile>>>,
+    base_locations: OrdMap<EncodedKey, ExactLocation>,
+    tail_maxima: OrdMap<FieldId, u64>,
+    maxima: OrdMap<(FieldId, Container), u64>,
+    ceiling: OrdMap<FieldId, u64>,
+}
+
+impl UpdateSegment {
+    pub(crate) fn retained(batch: &RecordBatch) -> u64 {
+        let entries = (batch.num_columns() as u64).saturating_mul(batch.num_rows() as u64);
+        (batch.get_array_memory_size() as u64).saturating_add(entries.saturating_mul(1024))
+    }
+
+    pub(crate) fn touches(&self, container: &Container, field: FieldId) -> bool {
+        self.columns.get(&field).is_some_and(|windows| {
+            windows
+                .range((container.clone(), 0)..=(container.clone(), u64::MAX))
+                .next()
+                .is_some()
+        })
+    }
+
+    pub(crate) fn contains(&self, container: &Container) -> bool {
+        self.columns
+            .keys()
+            .any(|&field| self.touches(container, field))
+    }
+
+    pub(crate) fn base_files(&self) -> impl Iterator<Item = (&str, &Container)> {
+        self.columns
+            .values()
+            .flat_map(|map| map.keys())
+            .filter_map(|(c, _)| match c {
+                Container::Base(file) => Some((file.file_id(), c)),
+                _ => None,
+            })
+    }
+
+    fn tiles(&self, id: FieldId, container: &Container) -> impl Iterator<Item = &Tile> {
+        self.columns
+            .get(&id)
+            .into_iter()
+            .flat_map(move |windows| {
+                windows.range((container.clone(), 0)..=(container.clone(), u64::MAX))
+            })
+            .map(|(_, tile)| tile.as_ref())
+    }
+
+    pub(crate) fn bounds(
+        &self,
+        id: FieldId,
+        container: &Container,
+        minimum: bool,
+    ) -> impl Iterator<Item = (&ArrayRef, usize)> {
+        self.tiles(id, container).filter_map(move |tile| {
+            tile.extrema
+                .map(|(lo, hi)| (&tile.values, if minimum { lo } else { hi }))
+        })
+    }
+
+    pub(crate) fn may_contain(&self, id: FieldId, container: &Container, hash: u64) -> bool {
+        self.tiles(id, container).any(|tile| {
+            tile.row_hashes
+                .as_ref()
+                .is_none_or(|values| values.contains(&hash))
+        })
+    }
+
+    pub(crate) fn assigned_rows(
+        &self,
+        field: FieldId,
+        container: &Container,
+    ) -> impl Iterator<Item = (u64, &ArrayRef, usize)> {
+        self.columns
+            .get(&field)
+            .into_iter()
+            .flat_map(move |windows| {
+                windows.range((container.clone(), 0)..=(container.clone(), u64::MAX))
+            })
+            .flat_map(|((_, window), tile)| {
+                tile.physical_rows(*window)
+                    .map(move |(i, ord)| (ord, &tile.values, i))
+            })
+    }
+
+    pub(crate) fn base_location(&self, key: &[u8]) -> Option<&ExactLocation> {
+        self.base_locations.get(key)
+    }
+
+    pub(crate) fn maximum(&self, id: FieldId, container: Option<&Container>) -> u64 {
+        let tail = self.tail_maxima.get(&id).copied().unwrap_or_default();
+        match container {
+            Some(Container::Tail(_)) => tail,
+            Some(c) => self
+                .maxima
+                .get(&(id, c.clone()))
+                .copied()
+                .unwrap_or_default(),
+            None => tail.max(self.ceiling.get(&id).copied().unwrap_or_default()),
+        }
+    }
+
+    fn observe(&mut self, field: FieldId, container: Container, bytes: u64) {
+        if matches!(container, Container::Tail(_)) {
+            if self.tail_maxima.get(&field).is_none_or(|&old| old < bytes) {
+                self.tail_maxima.insert(field, bytes);
+            }
+            return;
+        }
+        if self.maximum(field, Some(&container)) < bytes {
+            self.maxima.insert((field, container), bytes);
+            let max = self.ceiling.entry(field).or_default();
+            *max = (*max).max(bytes);
+        }
+    }
+
+    pub(super) fn establish(&mut self, def: &TableDef, revision: u64, batch: &RecordBatch) {
+        for (field, array) in def.fields().iter().zip(batch.columns()) {
+            if crate::storage::analytics::ceiling::variable(&field.logical_type) {
+                self.observe(
+                    field.id,
+                    Container::Tail(revision),
+                    crate::storage::analytics::ceiling::maximum(array),
+                );
+            }
+        }
+    }
+
+    /// Physical ordinals are absolute within the pinned file or revision.
+    pub(crate) fn overlay_range(
+        &self,
+        field: FieldId,
+        container: &Container,
+        base: ArrayRef,
+        rows: std::ops::Range<u64>,
+    ) -> Result<ArrayRef, EngineError> {
+        let Some(windows) = self.columns.get(&field) else {
+            return Ok(base);
+        };
+        let mut hits = Vec::new();
+        let mut inputs = Vec::new();
+        for number in rows.start / WINDOW..rows.end.div_ceil(WINDOW) {
+            let Some(tile) = windows.get(&(container.clone(), number)) else {
+                continue;
+            };
+            let start = number * WINDOW;
+            let left = tile
+                .ordinals
+                .partition_point(|&n| start + u64::from(n) < rows.start);
+            let right = tile
+                .ordinals
+                .partition_point(|&n| start + u64::from(n) < rows.end);
+            if left == right {
+                continue;
+            }
+            let src = inputs.len();
+            inputs.push(tile.values.clone());
+            hits.extend((left..right).map(|i| {
+                (
+                    (start + u64::from(tile.ordinals[i]) - rows.start) as usize,
+                    src,
+                    i,
+                )
+            }));
+        }
+        scatter(base, inputs, hits)
+    }
+
+    pub(crate) fn overlay(
+        &self,
+        field: FieldId,
+        container: &Container,
+        base: ArrayRef,
+        rows: impl Iterator<Item = u64>,
+    ) -> Result<ArrayRef, EngineError> {
+        self.overlay_with(field, container, base, rows, None)
+    }
+
+    pub(crate) fn overlay_with(
+        &self,
+        field: FieldId,
+        container: &Container,
+        base: ArrayRef,
+        rows: impl Iterator<Item = u64>,
+        transform: Option<&Extract<'_>>,
+    ) -> Result<ArrayRef, EngineError> {
+        let Some(windows) = self.columns.get(&field) else {
+            return Ok(base);
+        };
+        let mut inputs = Vec::new();
+        let mut hits = Vec::new();
+        let mut rows = rows.enumerate().peekable();
+        while let Some(&(_, first)) = rows.peek() {
+            let window = first / WINDOW;
+            let tile = windows.get(&(container.clone(), window));
+            let begin = hits.len();
+            let mut offset = 0;
+            let mut last = None;
+            while let Some(&(i, row)) = rows.peek() {
+                if row / WINDOW != window {
+                    break;
+                }
+                rows.next();
+                let Some(tile) = tile else { continue };
+                let ordinal = (row % WINDOW) as u16;
+                // A Tail PK group may arrive in key order instead of payload order.
+                if last.is_none_or(|prev| prev > ordinal) {
+                    offset = tile.ordinals.partition_point(|&x| x < ordinal);
+                } else {
+                    while tile.ordinals.get(offset).is_some_and(|&x| x < ordinal) {
+                        offset += 1;
+                    }
+                }
+                last = Some(ordinal);
+                if tile.ordinals.get(offset) == Some(&ordinal) {
+                    hits.push((i, inputs.len(), offset));
+                }
+            }
+            if begin == hits.len() {
+                continue;
+            }
+            let values = &tile.expect("matched tile").values;
+            let source = if let Some(extract) = transform {
+                let indices = arrow_array::UInt32Array::from_iter_values(
+                    hits[begin..]
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(i, hit)| std::mem::replace(&mut hit.2, i) as u32),
+                );
+                let selected =
+                    arrow_select::take::take(values.as_ref(), &indices, None).map_err(corrupt)?;
+                extract(&selected)?
+            } else {
+                values.clone()
+            };
+            inputs.push(source);
+        }
+        scatter(base, inputs, hits)
+    }
+
+    fn assign(
+        &mut self,
+        def: &TableDef,
+        batch: &RecordBatch,
+        changes: Changes,
+    ) -> Result<(), EngineError> {
+        for (field, array) in batch.schema_ref().fields().iter().zip(batch.columns()) {
+            let declared = def
+                .fields()
+                .iter()
+                .find(|f| f.name == *field.name())
+                .ok_or_else(|| corrupt("unknown assignment field"))?;
+            let maximum = crate::storage::analytics::ceiling::variable(&declared.logical_type)
+                .then(|| crate::storage::analytics::ceiling::maximum(array));
+            for (window, rows) in &changes {
+                let windows = self.columns.entry(declared.id).or_default();
+                let tile = Tile::replace(
+                    def,
+                    declared.id,
+                    windows.get(window).map(AsRef::as_ref),
+                    array,
+                    rows,
+                )?;
+                windows.insert(window.clone(), Arc::new(tile));
+                if let Some(bytes) = maximum {
+                    self.observe(declared.id, window.0.clone(), bytes)
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl IndexSnapshot {
+    /// Assign keeps the establishing Put live. A tombstone is decisive, even
+    /// when the same key still has an older entry in the exact directory.
+    pub(super) fn assign(
+        &mut self,
+        def: &TableDef,
+        dirs: Option<&DirectorySnapshot>,
+        mutations: &[Mutation],
+        batch: &RecordBatch,
+        limit: u64,
+        replay: Option<u64>,
+    ) -> Result<(), EngineError> {
+        let mut changes = Changes::new();
+        let mut missing = BTreeMap::new();
+        for (i, m) in mutations.iter().enumerate() {
+            if let Some(version) = self.primary().get(m.primary_key.as_slice()) {
+                if replay.is_some_and(|rev| version.stamp.revision > rev) {
+                    continue;
+                }
+                let MemRef { revision, row, .. } = version
+                    .location
+                    .ok_or_else(|| corrupt("assignment after deletion"))?;
+                let (window, offset) = Container::Tail(revision).locate(row);
+                changes.entry(window).or_default().insert(offset, i);
+            } else if let Some(hit) = self.updates.base_location(&m.primary_key) {
+                let (window, offset) = Container::Base(hit.file.clone()).locate(hit.ordinal);
+                changes.entry(window).or_default().insert(offset, i);
+            } else {
+                missing.insert(m.primary_key.as_slice(), i);
+            }
+        }
+        if !missing.is_empty() {
+            let dirs = dirs.ok_or_else(|| corrupt("assignment without predecessor"))?;
+            let exact = dirs
+                .exact
+                .as_ref()
+                .ok_or_else(|| corrupt("assignment without directory"))?;
+            let codec = KeyCodec::new(def.limits());
+            let keys = missing
+                .keys()
+                .map(|key| {
+                    codec
+                        .physical_primary(def, dirs.format.layout(), &EncodedKey::from_record(key)?)
+                        .map_err(corrupt)
+                })
+                .collect::<Result<Vec<_>, EngineError>>()?;
+            let hits = exact.lookup_batch(&keys, limit)?;
+            if hits.len() != missing.len() {
+                return Err(corrupt("assignment lookup count"));
+            }
+            let segment = Arc::make_mut(&mut self.updates);
+            for ((key, i), hit) in missing.into_iter().zip(hits) {
+                let location = hit.ok_or_else(|| corrupt("assignment without live row"))?;
+                let (window, offset) =
+                    Container::Base(location.file.clone()).locate(location.ordinal);
+                segment
+                    .base_locations
+                    .insert(EncodedKey::from_record(key)?, location);
+                changes.entry(window).or_default().insert(offset, i);
+            }
+        }
+        Arc::make_mut(&mut self.updates).assign(def, batch, changes)
+    }
+
+    /// Only a fresh index turn charges a revision. Rebinding reuses its lease.
+    pub(super) fn charge_assignment(&mut self, batch: &RecordBatch) -> u64 {
+        let bytes = UpdateSegment::retained(batch);
+        self.estimated_bytes = self.estimated_bytes.saturating_add(bytes);
+        bytes
+    }
+}
+impl UpdateSegment {
+    pub(super) fn invalidate(self: &mut Arc<Self>, key: &EncodedKey) {
+        if self.base_locations.contains_key(key) {
+            Arc::make_mut(self).base_locations.remove(key);
+        }
+    }
+}
+
+impl IndexSnapshot {
+    pub(super) fn establish(&mut self, def: &TableDef, revision: u64, batch: &RecordBatch) {
+        if def
+            .fields()
+            .iter()
+            .any(|f| crate::storage::analytics::ceiling::variable(&f.logical_type))
+        {
+            Arc::make_mut(&mut self.updates).establish(def, revision, batch);
+        }
+    }
+
+    /// Replay the suffix against the new directory. Primary already contains
+    /// the endpoint winners, so a newer Put or Delete supersedes this delta.
+    pub(crate) fn rebind(
+        &mut self,
+        def: &TableDef,
+        dirs: &DirectorySnapshot,
+        pin: &crate::storage::runs::RunPin,
+        source: &Self,
+        previous: Option<&DirectorySnapshot>,
+        limit: u64,
+    ) -> Result<(), EngineError> {
+        let prior = source.updates();
+        let before = previous.and_then(|d| d.files.as_ref());
+        for raw in &pin.records {
+            let crate::domain::record::RecordBody::Data {
+                payload: Some(batch),
+                mutations,
+                ..
+            } = &raw.record.body
+            else {
+                continue;
+            };
+            if raw.record.is_assignment() {
+                if let (Some(old), Some(new)) = (before, &dirs.files) {
+                    Arc::make_mut(&mut self.updates).reuse_unmoved(&prior, old, new, mutations);
+                }
+                self.assign(
+                    def,
+                    Some(dirs),
+                    mutations,
+                    batch,
+                    limit,
+                    Some(raw.record.revision),
+                )?;
+            } else {
+                self.establish(def, raw.record.revision, batch);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl UpdateSegment {
+    // A moved Base row necessarily changes its original file's deletion root.
+    fn reuse_unmoved(
+        &mut self,
+        prior: &Self,
+        old: &crate::format::zonemap::Snapshot,
+        new: &crate::format::zonemap::Snapshot,
+        mutations: &[Mutation],
+    ) {
+        for m in mutations {
+            let key = m.primary_key.as_slice();
+            if let Some((key, location)) = prior.base_locations.get_key_value(key) {
+                let id = location.file.file_id();
+                if new
+                    .roots
+                    .get(id)
+                    .is_some_and(|r| Some(r) == old.roots.get(id))
+                {
+                    self.base_locations.insert(key.clone(), location.clone());
+                }
+            }
+        }
+    }
+
+    fn remap_locations(
+        &mut self,
+        input: &FileKey,
+        outputs: &[crate::storage::analytics::FileState],
+        lookup: &mut impl FnMut(u64) -> Result<(usize, u64), EngineError>,
+    ) -> Result<(), EngineError> {
+        let pinned = self.base_locations.clone();
+        for (key, _) in pinned.iter().filter(|(_, loc)| &loc.file == input) {
+            let loc = self
+                .base_locations
+                .get_mut(key)
+                .expect("cached predecessor");
+            let (target, ordinal) = lookup(loc.ordinal)?;
+            let file = outputs
+                .get(target)
+                .filter(|f| ordinal < f.data().row_count())
+                .ok_or_else(|| corrupt("invalid remap location"))?;
+            loc.file = FileKey::from_file(file.data());
+            loc.ordinal = ordinal;
+        }
+        Ok(())
+    }
+
+    /// Same-C compaction changes coordinates only. The replacement file has
+    /// the same logical predecessor as the input at the installed checkpoint.
+    pub(super) fn remap(
+        &mut self,
+        def: &TableDef,
+        input: &FileKey,
+        outputs: &[crate::storage::analytics::FileState],
+        mut lookup: impl FnMut(u64) -> Result<(usize, u64), EngineError>,
+        limit: u64,
+    ) -> Result<u64, EngineError> {
+        self.remap_locations(input, outputs, &mut lookup)?;
+        let source = Container::Base(input.clone());
+        let mut work = 0u64;
+        for id in self.columns.keys().copied().collect::<Vec<_>>() {
+            let windows = self.columns.get_mut(&id).expect("existing field");
+            let keys = windows
+                .range((source.clone(), 0)..=(source.clone(), u64::MAX))
+                .map(|(k, _)| k.clone())
+                .collect::<Vec<_>>();
+            let max = self.maxima.remove(&(id, source.clone()));
+            for key in keys {
+                let tile = windows.remove(&key).expect("existing window");
+                let mut changes = Changes::new();
+                work = work.saturating_add(
+                    tile.values.get_array_memory_size() as u64 + 256 * tile.ordinals.len() as u64,
+                );
+                if work > limit {
+                    return Err(EngineError::ResourceExhausted {
+                        resource: "compaction patch remap",
+                    });
+                }
+                for (row, ordinal) in tile.physical_rows(key.1) {
+                    let (target, ord) = lookup(ordinal)?;
+                    let output = outputs
+                        .get(target)
+                        .filter(|o| ord < o.data().row_count())
+                        .ok_or_else(|| corrupt("assignment mapping outside output"))?;
+                    let (window, offset) =
+                        Container::Base(FileKey::from_file(output.data())).locate(ord);
+                    changes.entry(window).or_default().insert(offset, row);
+                }
+                for (dest, rows) in changes {
+                    let next = Tile::replace(
+                        def,
+                        id,
+                        windows.get(&dest).map(AsRef::as_ref),
+                        &tile.values,
+                        &rows,
+                    )?;
+                    if let Some(max) = max {
+                        let bound = self.maxima.entry((id, dest.0.clone())).or_default();
+                        *bound = (*bound).max(max);
+                    }
+                    windows.insert(dest, Arc::new(next));
+                }
+            }
+        }
+        Ok(work)
+    }
+}
+
+type Extract<'a> = dyn Fn(&ArrayRef) -> Result<ArrayRef, EngineError> + 'a;
+type Hit = (usize, usize, usize);
+
+fn scatter(
+    base: ArrayRef,
+    mut inputs: Vec<ArrayRef>,
+    hits: Vec<Hit>,
+) -> Result<ArrayRef, EngineError> {
+    use arrow_array::cast::AsArray;
+    use arrow_buffer::{BooleanBufferBuilder, NullBuffer};
+    use arrow_schema::DataType;
+    if hits.is_empty() {
+        return Ok(base);
+    }
+    for values in &mut inputs {
+        if values.data_type() != base.data_type() {
+            *values = arrow_cast::cast(values, base.data_type()).map_err(corrupt)?;
+        }
+    }
+    let validity = || {
+        if base.null_count() == 0 && inputs.iter().all(|a| a.null_count() == 0) {
+            return None;
+        }
+        let mut b = BooleanBufferBuilder::new(base.len());
+        if let Some(nulls) = base.nulls() {
+            b.append_buffer(nulls.inner());
+        } else {
+            b.append_n(base.len(), true);
+        }
+        for &(dst, src, i) in &hits {
+            b.set_bit(dst, inputs[src].is_valid(i));
+        }
+        Some(NullBuffer::new(b.finish()))
+    };
+    let array = base.as_ref();
+    arrow_array::downcast_primitive_array!(array => {
+        Ok(primitive(array, &inputs, &hits, validity()))
+    }
+    DataType::Boolean => {
+        let mut b = BooleanBufferBuilder::new(base.len());
+        b.append_buffer(base.as_boolean().values());
+        for &(dst, src, i) in &hits {
+            b.set_bit(dst, inputs[src].as_boolean().value(i));
+        }
+        Ok(Arc::new(arrow_array::BooleanArray::new(b.finish(), validity())))
+    }
+    _ => {
+        let mut indices: Vec<_> = (0..base.len()).map(|row| (0, row)).collect();
+        for (dst, src, i) in hits {
+            indices[dst] = (1 + src, i);
+        }
+        inputs.insert(0, base);
+        interleave(&inputs.iter().map(AsRef::as_ref).collect::<Vec<_>>(), &indices)
+            .map_err(corrupt)
+    })
+}
+
+fn primitive<T: arrow_array::ArrowPrimitiveType>(
+    array: &arrow_array::PrimitiveArray<T>,
+    inputs: &[ArrayRef],
+    hits: &[Hit],
+    validity: Option<arrow_buffer::NullBuffer>,
+) -> ArrayRef {
+    use arrow_array::Array;
+    use arrow_array::cast::AsArray;
+    let mut values = array.values().to_vec();
+    for &(dst, src, i) in hits {
+        values[dst] = inputs[src].as_primitive::<T>().value(i);
+    }
+    Arc::new(
+        arrow_array::PrimitiveArray::<T>::new(values.into(), validity)
+            .with_data_type(array.data_type().clone()),
+    )
+}

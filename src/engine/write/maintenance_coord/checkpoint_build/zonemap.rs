@@ -107,7 +107,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                         for object in [entry.file.data(), entry.file.metadata(), &entry.sparse] {
                             children.push(references::identity(object)?);
                         }
-                        for bloom in entry.blooms.values() {
+                        for bloom in entry.blooms.values().chain(entry.overrides.objects()) {
                             children.push(references::identity(bloom)?);
                         }
                     }

@@ -1,9 +1,11 @@
 //! Exact committed row lookup for the table commit owner. Its lifetime belongs
 //! to the accepted write, even when the public query registry is sealed.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
+use arrow_array::cast::AsArray;
+use arrow_array::{ArrayRef, RecordBatch};
+use datafusion::arrow::array::make_comparator;
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use futures_util::TryStreamExt;
@@ -11,6 +13,7 @@ use futures_util::TryStreamExt;
 use super::pk::{KeyHit, KeyLookup};
 use super::pk_fetch::RowFetch;
 use crate::common::identity::LogIdentity;
+use crate::common::schema::{LogicalType, TableDef};
 use crate::domain::error::EngineError;
 use crate::index::EncodedKey;
 use crate::query::access::FileProjection;
@@ -19,14 +22,48 @@ use crate::query::memory::GrantedQueryPool;
 use crate::query::registry::{Registering, Registry};
 use crate::query::request::QueryLimits;
 use crate::query::{MutationField, QueryMetrics, QueryService, QuerySnapshot, Visibility};
+use crate::storage::ValidatedBatch;
+
+/// Input ordinals identify distinct keys even after physical fetch grouping.
+pub(crate) struct MutationProjection {
+    pub fields: Vec<MutationField>,
+    pub patch: ValidatedBatch,
+    pub slots: Vec<usize>,
+}
+
+pub(crate) enum MutationMatches {
+    Delete(Vec<EncodedKey>),
+    Assign {
+        update: MutationProjection,
+        present: Vec<Option<EncodedKey>>,
+        positions: Vec<Option<(usize, usize)>>,
+        batches: Vec<RecordBatch>,
+    },
+    Update {
+        update: MutationProjection,
+        batches: Vec<RecordBatch>,
+        positions: Vec<Option<(usize, usize)>>,
+    },
+}
 
 pub(crate) struct MutationRows {
-    pub present: BTreeSet<EncodedKey>,
-    pub batches: Vec<RecordBatch>,
+    pub matches: MutationMatches,
     pub observed: u64,
     pub base_files: u64,
     pub base_rows: u64,
     _charge: Option<MemoryReservation>,
+}
+
+impl MutationRows {
+    /// Release the old rows and their memory charge before a conflict retry.
+    pub(crate) fn into_projection(self) -> Option<MutationProjection> {
+        match self.matches {
+            MutationMatches::Assign { update, .. } | MutationMatches::Update { update, .. } => {
+                Some(update)
+            }
+            MutationMatches::Delete(_) => None,
+        }
+    }
 }
 
 impl QueryService {
@@ -34,8 +71,8 @@ impl QueryService {
         self: &Arc<Self>,
         table: LogIdentity,
         capture: impl FnMut() -> Result<QuerySnapshot, EngineError> + Send + 'static,
-        keys: Vec<EncodedKey>,
-        fields: Option<Arc<[MutationField]>>,
+        distinct: Arc<BTreeMap<EncodedKey, usize>>,
+        update: Option<MutationProjection>,
     ) -> Result<MutationRows, EngineError> {
         let service = self.clone();
         self.read
@@ -74,6 +111,7 @@ impl QueryService {
                 ));
                 operators.install(grant.operators);
                 let pool: Arc<dyn MemoryPool> = operators.clone();
+                let keys: Vec<_> = distinct.keys().cloned().collect();
                 let charge = Arc::new(MemoryConsumer::new("mutation row lookup").register(&pool));
                 charge
                     .try_grow(
@@ -95,48 +133,139 @@ impl QueryService {
                 }
                 let base_files = distinct_base_files.len() as u64;
                 drop(distinct_base_files);
-                let present = keys
-                    .into_iter()
-                    .zip(&hits)
-                    .filter(|(_, hit)| !matches!(hit, KeyHit::Absent))
-                    .map(|(key, _)| key)
-                    .collect();
-                let mut batches = Vec::new();
-                if let Some(fields) = fields {
-                    let context = service.context(
-                        &registration,
-                        &snapshot,
-                        QueryLimits {
-                            memory_bytes: budget,
-                            threads: std::num::NonZeroUsize::MIN,
-                        },
-                    );
-                    let indices = bind_fields(&fields, snapshot.view().schema(), &context.schema)?;
-                    let output = Arc::new(
-                        context
-                            .schema
-                            .project(&indices)
-                            .map_err(crate::checkpoint::corrupt)?,
-                    );
-                    let projection = FileProjection::from_indices(Some(&indices), None);
-                    #[cfg(test)]
-                    let hits = service.hooks.mutation.lock().unwrap().apply(&output, hits);
-                    let mut rows = RowFetch {
-                        context: &context,
-                        projection: &projection,
-                        output: &output,
+                let (matches, retained_bytes) = if let Some(update) = update {
+                    let slots: Vec<_> = distinct.values().copied().collect();
+                    let assign = assignment(&snapshot, &update, &service.config, &hits);
+                    if matches!(&assign,Some(fields) if fields.is_empty()) {
+                        let mut present = vec![None; update.slots.len()];
+                        for ((slot, key), hit) in slots.into_iter().zip(keys).zip(hits) {
+                            if !matches!(hit, KeyHit::Absent) {
+                                present[slot] = Some(key);
+                            }
+                        }
+
+                        (
+                            MutationMatches::Assign {
+                                update,
+                                present,
+                                positions: vec![],
+                                batches: vec![],
+                            },
+                            0,
+                        )
+                    } else {
+                        let expected = hits.iter().filter(|h| !matches!(h, KeyHit::Absent)).count();
+                        let count = update.patch.batch().num_rows();
+                        let mut retained = count * size_of::<Option<(usize, usize)>>();
+                        charge.try_grow(retained).map_err(from_datafusion)?;
+                        let mut positions = vec![None; count];
+                        let mut batches = Vec::new();
+                        let context = service.context(
+                            &registration,
+                            &snapshot,
+                            QueryLimits {
+                                memory_bytes: budget,
+                                threads: std::num::NonZeroUsize::MIN,
+                            },
+                        );
+                        let indices = bind_fields(
+                            assign.as_deref().unwrap_or(&update.fields),
+                            snapshot.view().schema(),
+                            &context.schema,
+                        )?;
+                        let output = Arc::new(
+                            context
+                                .schema
+                                .project(&indices)
+                                .map_err(crate::checkpoint::corrupt)?,
+                        );
+                        let projection = FileProjection::from_indices(Some(&indices), None);
+                        #[cfg(test)]
+                        let hits = service.hooks.mutation.lock().unwrap().apply(&output, hits);
+                        if hits.len() != slots.len() {
+                            return Err(crate::checkpoint::corrupt("mutation lookup hit count"));
+                        }
+                        let mut rows = RowFetch {
+                            context: &context,
+                            projection: &projection,
+                            output: &output,
+                        }
+                        .fetch(hits, Arc::new(TaskContext::default()), |i| slots[i])
+                        .await?;
+                        let mut fetched = 0;
+                        while let Some((batch, ordinals)) =
+                            rows.try_next().await.map_err(from_datafusion)?
+                        {
+                            charge
+                                .try_grow(batch.get_array_memory_size())
+                                .map_err(from_datafusion)?;
+                            if assign.is_none() {
+                                verify_locators(
+                                    snapshot.view().schema(),
+                                    update.patch.batch(),
+                                    &batch,
+                                    &ordinals,
+                                )?;
+                            }
+                            for (row, slot) in ordinals.into_iter().enumerate() {
+                                if positions[slot].replace((batches.len(), row)).is_some() {
+                                    return Err(crate::checkpoint::corrupt(
+                                        "duplicate mutation lookup row",
+                                    ));
+                                }
+                            }
+                            fetched += batch.num_rows();
+                            retained += batch.get_array_memory_size();
+                            batches.push(batch);
+                        }
+                        if fetched != expected {
+                            return Err(crate::checkpoint::corrupt("mutation lookup missing row"));
+                        }
+                        if assign.is_some() {
+                            let mut present = vec![None; count];
+                            for (slot, key) in slots.into_iter().zip(keys) {
+                                if positions[slot].is_some() {
+                                    present[slot] = Some(key);
+                                }
+                            }
+
+                            (
+                                MutationMatches::Assign {
+                                    update,
+                                    present,
+                                    positions,
+                                    batches,
+                                },
+                                retained,
+                            )
+                        } else {
+                            (
+                                MutationMatches::Update {
+                                    update,
+                                    batches,
+                                    positions,
+                                },
+                                retained,
+                            )
+                        }
                     }
-                    .fetch(hits, Arc::new(TaskContext::default()))
-                    .await?;
-                    while let Some(batch) = rows.try_next().await.map_err(from_datafusion)? {
-                        charge
-                            .try_grow(batch.get_array_memory_size())
-                            .map_err(from_datafusion)?;
-                        batches.push(batch);
-                    }
-                }
-                let retained_bytes: usize =
-                    batches.iter().map(RecordBatch::get_array_memory_size).sum();
+                } else {
+                    // Delete reports each hit once in first-request order.
+                    let mut present: Vec<_> = distinct
+                        .values()
+                        .copied()
+                        .zip(keys)
+                        .zip(hits)
+                        .filter_map(|(entry, hit)| {
+                            (!matches!(hit, KeyHit::Absent)).then_some(entry)
+                        })
+                        .collect();
+                    present.sort_unstable_by_key(|(slot, _)| *slot);
+                    (
+                        MutationMatches::Delete(present.into_iter().map(|(_, key)| key).collect()),
+                        0,
+                    )
+                };
                 drop(charge);
                 drop(snapshot);
                 let retained = if retained_bytes == 0 {
@@ -156,8 +285,7 @@ impl QueryService {
                 };
                 drop(operators);
                 Ok(MutationRows {
-                    present,
-                    batches,
+                    matches,
                     observed,
                     base_files,
                     base_rows,
@@ -167,6 +295,51 @@ impl QueryService {
             .await
             .map_err(crate::checkpoint::worker_error)?
     }
+}
+
+/// Compare canonical scalar leaves only. A locator's other struct children
+/// are stored values and may differ from the caller's placeholder values.
+fn verify_locators(
+    def: &TableDef,
+    patch: &RecordBatch,
+    stored: &RecordBatch,
+    slots: &[usize],
+) -> Result<(), EngineError> {
+    fn leaf<'a>(def: &TableDef, batch: &'a RecordBatch, path: &[u64]) -> Option<&'a ArrayRef> {
+        let mut fields = def.fields();
+        let mut parent: Option<&ArrayRef> = None;
+        for id in path {
+            let field = fields.iter().find(|f| f.id == *id)?;
+            let column = match parent {
+                None => batch.column_by_name(&field.name)?,
+                Some(p) => p.as_struct().column_by_name(&field.name)?,
+            };
+            if column.null_count() != 0 {
+                return None;
+            }
+            if let LogicalType::Struct { fields: children } = &field.logical_type {
+                fields = children;
+            }
+            parent = Some(column);
+        }
+        parent
+    }
+    let mismatch = || crate::checkpoint::corrupt("mutation lookup key mismatch");
+    let primary = def.key(def.primary_key()).expect("validated primary key");
+    for path in &primary.fields {
+        let left = leaf(def, patch, &path.0).ok_or_else(mismatch)?;
+        let right = leaf(def, stored, &path.0).ok_or_else(mismatch)?;
+        let compare = make_comparator(left.as_ref(), right.as_ref(), Default::default())
+            .map_err(crate::checkpoint::corrupt)?;
+        if slots
+            .iter()
+            .enumerate()
+            .any(|(row, &slot)| !compare(slot, row).is_eq())
+        {
+            return Err(mismatch());
+        }
+    }
+    Ok(())
 }
 
 fn bind_fields(
@@ -226,6 +399,181 @@ impl crate::query::tests::MutationProbe {
         hits
     }
 }
+/// None requests a full relocation. An empty projection needs presence only.
+fn assignment(
+    snapshot: &QuerySnapshot,
+    update: &MutationProjection,
+    config: &crate::common::config::KivoConfig,
+    hits: &[KeyHit],
+) -> Option<Vec<MutationField>> {
+    use crate::index::Container;
+    let view = snapshot.view();
+    let def = view.schema();
+    let pk = def.key(def.primary_key())?;
+    let supplied = |id| !update.fields.iter().any(|field| field.id == id);
+    let dirs = view.directories();
+    if dirs.is_some_and(|d| {
+        d.format
+            .layout()
+            .cluster_fields()
+            .iter()
+            .any(|p| supplied(p.0[0]))
+    }) {
+        return None;
+    }
+    let updates = view.roots().updates();
+    let files = dirs.and_then(|d| d.files.as_ref());
+    let fits = |container: Option<&Container>| {
+        crate::storage::analytics::ceiling::admit_sparse_assign(
+            def,
+            update.patch.batch(),
+            config,
+            |id| {
+                let base = match container {
+                    Some(Container::Tail(_)) => 0,
+                    Some(Container::Base(file)) => {
+                        files.map_or(u64::MAX, |s| s.directory.maximum(id, Some(file.file_id())))
+                    }
+                    None => files.map_or(0, |s| s.directory.maximum(id, None)),
+                };
+                base.max(updates.maximum(id, container))
+            },
+        )
+    };
+    if !fits(None) {
+        let mut containers = BTreeSet::new();
+        for hit in hits {
+            let container = match hit {
+                KeyHit::Tail(v) => Container::Tail(v.location?.revision),
+                KeyHit::Base(l) => Container::Base(l.file.clone()),
+                KeyHit::Absent => continue,
+            };
+            if !containers.contains(&container) && !fits(Some(&container)) {
+                return None;
+            }
+            containers.insert(container);
+        }
+    }
+    let mut missing = BTreeSet::new();
+    for key in def
+        .keys()
+        .iter()
+        .filter(|k| k.fields.iter().any(|p| supplied(p.0[0])))
+    {
+        for path in &key.fields {
+            let id = path.0[0];
+            if !supplied(id)
+                && !pk.fields.contains(path)
+                && crate::storage::analytics::ceiling::variable(
+                    &def.resolve(path).ok()?.0.logical_type,
+                )
+            {
+                missing.insert(id);
+            }
+        }
+    }
+    Some(
+        update
+            .fields
+            .iter()
+            .filter(|f| missing.contains(&f.id))
+            .map(|f| MutationField {
+                index: f.index,
+                id: f.id,
+            })
+            .collect(),
+    )
+}
+
+impl QueryService {
+    /// A cut reads each winning key at its pinned endpoint. The caller keeps
+    /// the grant with the materialization until the sorted writer consumes it.
+    pub(crate) async fn consolidate(
+        self: &Arc<Self>,
+        view: Arc<crate::visibility::ReadView>,
+        keys: Vec<EncodedKey>,
+    ) -> Result<(RecordBatch, MemoryReservation), EngineError> {
+        let service = self.clone();
+        self.read
+            .spawn(async move {
+                let budget = service.config.query.max_query_memory_bytes;
+                let registry = Arc::new(Registry::default());
+                let registration = registry.register(
+                    registry.next_id(),
+                    Registering {
+                        table: view.identity().clone(),
+                        visibility: Visibility::Indexed,
+                        metrics: Arc::new(QueryMetrics::mutation()),
+                        memory: service
+                            .memory
+                            .view("checkpoint consolidation".into(), budget),
+                    },
+                )?;
+                let (snapshot, grant) = service
+                    .memory
+                    .admit(registration.memory(), &registration, 1, || {
+                        Ok(QuerySnapshot::new(view.clone(), None))
+                    })
+                    .await?;
+                let snapshot = Arc::new(snapshot.with_grant(grant.delta));
+                let operators = Arc::new(GrantedQueryPool::new(
+                    registration.clone(),
+                    service.config.query.operator_min_bytes as usize,
+                ));
+                operators.install(grant.operators);
+                let pool: Arc<dyn MemoryPool> = operators;
+                let charge = Arc::new(MemoryConsumer::new("assigned rows").register(&pool));
+                let hits = KeyLookup::new(&snapshot, budget, registration.clone(), charge.clone())
+                    .lookup(&keys)
+                    .await?;
+                let context = service.context(
+                    &registration,
+                    &snapshot,
+                    QueryLimits {
+                        memory_bytes: budget,
+                        threads: std::num::NonZeroUsize::MIN,
+                    },
+                );
+                let projection = FileProjection::from_indices(None, None);
+                let mut rows = RowFetch {
+                    context: &context,
+                    projection: &projection,
+                    output: &context.schema,
+                }
+                .fetch(hits, Arc::new(TaskContext::default()), |slot| slot)
+                .await?;
+                let mut positions = vec![None; keys.len()];
+                let mut batches = Vec::new();
+                while let Some((batch, slots)) = rows.try_next().await.map_err(from_datafusion)? {
+                    charge
+                        .try_grow(batch.get_array_memory_size().saturating_mul(2))
+                        .map_err(from_datafusion)?;
+                    for (row, slot) in slots.into_iter().enumerate() {
+                        positions[slot] = Some((batches.len(), row));
+                    }
+                    batches.push(batch);
+                }
+                let positions = positions
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| crate::checkpoint::corrupt("missing consolidation row"))?;
+                let batch = arrow_select::interleave::interleave_record_batch(
+                    &batches.iter().collect::<Vec<_>>(),
+                    &positions,
+                )
+                .map_err(crate::checkpoint::corrupt)?;
+                let grant =
+                    MemoryConsumer::new("consolidated rows").register(registration.memory());
+                grant
+                    .try_grow(batch.get_array_memory_size())
+                    .map_err(from_datafusion)?;
+                Ok((batch, grant))
+            })
+            .await
+            .map_err(crate::checkpoint::worker_error)?
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

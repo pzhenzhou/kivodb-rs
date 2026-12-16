@@ -74,6 +74,7 @@ fn snapshot() -> zonemap::Snapshot {
                         ),
                         sparse: object("sparse", ObjectKind::Sparse),
                         blooms: BTreeMap::new(),
+                        overrides: Default::default(),
                         pk_covered: true,
                         statistics: RecordBatch::try_new(
                             statistics.clone(),
@@ -125,6 +126,9 @@ fn statistics_follow_files_across_shards_and_validate_types() {
     };
     let column = LogicalColumn::from_name("id");
     let stats = ZonemapStatistics {
+        updates: &Default::default(),
+        containers: &Default::default(),
+        dynamic: None,
         snapshot: &snapshot,
         files: &files,
         columns: &columns,
@@ -162,6 +166,9 @@ fn statistics_follow_files_across_shards_and_validate_types() {
         .paths
         .insert("id".into(), (FieldPath(vec![1]), DataType::Int64));
     let stats = ZonemapStatistics {
+        updates: &Default::default(),
+        containers: &Default::default(),
+        dynamic: None,
         snapshot: &snapshot,
         files: &files,
         columns: &columns,
@@ -179,6 +186,9 @@ fn statistics_follow_files_across_shards_and_validate_types() {
         .paths
         .insert("id".into(), (FieldPath(vec![99]), DataType::UInt64));
     let stats = ZonemapStatistics {
+        updates: &Default::default(),
+        containers: &Default::default(),
+        dynamic: None,
         snapshot: &snapshot,
         files: &files,
         columns: &columns,
@@ -318,6 +328,9 @@ fn bloom_contained_is_false_or_unknown_and_requires_exact_types() {
         charges: Vec::new(),
     };
     let stats = ZonemapStatistics {
+        updates: &Default::default(),
+        containers: &Default::default(),
+        dynamic: None,
         snapshot: &snapshot,
         files: &files,
         columns: &columns,

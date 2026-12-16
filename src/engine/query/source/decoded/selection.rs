@@ -97,6 +97,10 @@ impl Selection {
         })
     }
 
+    pub(super) fn ordinals(&self, start: usize) -> impl Iterator<Item = u64> {
+        self.mask.set_indices().map(move |i| (start + i) as u64)
+    }
+
     #[cfg(test)]
     pub(super) fn mask(&self) -> &BooleanBuffer {
         &self.mask

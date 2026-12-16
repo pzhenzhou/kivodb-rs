@@ -19,8 +19,8 @@ use crate::api::CommitResult;
 use crate::domain::error::{EngineError, UnknownCause};
 use crate::domain::key::KeyCodec;
 use crate::wal::{
-    AppendError, DataInput, DecidedRecord, EncodedPut, ExecutionError, OperationResult,
-    OperationStatus, PutPayload, RecordBody,
+    AppendError, DataInput, EncodedPut, ExecutionError, OperationResult, OperationStatus,
+    PutPayload, RecordBody,
 };
 use crate::write::failed;
 
@@ -96,6 +96,12 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
                 let mutations = input::prepared_mutations(keys);
                 sample.validation_digest = now.elapsed().saturating_sub(sizing_elapsed);
                 let now = Instant::now();
+                let raw_cost = super::runs::raw_bytes(Some(batch.batch()), &mutations);
+                let state = state.saturating_add(crate::index::snapshot::FileOverlay::reservation(
+                    mutations.len() as u64,
+                ));
+                let scratch = scratch.saturating_add(raw_cost);
+                let input_bytes = input::input_bytes(batch.batch());
                 let payload = PutPayload::validated(
                     DataInput {
                         identity: owner.table.definition.identity().clone(),
@@ -103,23 +109,18 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
                         operation_id: owner.operation().as_str().into(),
                         request_digest: digest,
                         effect_digest: None,
-                        mutations: mutations.clone(),
-                        payload: Some(batch.clone()),
+                        mutations,
+                        payload: Some(batch),
                     },
                     &owner.table.service.config.wal,
                 )
                 .map_err(wal_rejected)?;
                 let size_hint = payload.size_hint().map_err(wal_rejected)?;
-                let cost = input::input_bytes(batch.batch())
+                let cost = input_bytes
                     .saturating_add(payload.retained_bytes())
                     .saturating_add(size_hint.saturating_add(20).saturating_mul(2))
                     .saturating_add(4096);
                 owner.tighten(cost)?;
-                let raw_cost = super::runs::raw_bytes(Some(batch.batch()), &mutations);
-                let state = state.saturating_add(crate::index::snapshot::FileOverlay::reservation(
-                    mutations.len() as u64,
-                ));
-                let scratch = scratch.saturating_add(raw_cost);
                 let mut lease = owner.lease.lock().unwrap_or_else(|e| e.into_inner());
                 if raw_cost > lease.amount("raw retained") {
                     return Err(input::invalid("raw reservation model bound exceeded"));
@@ -136,10 +137,6 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
                 sample.ipc = now.elapsed().saturating_add(sizing_elapsed);
                 Ok::<_, EngineError>(Prepared {
                     accepted: owner,
-                    batch: Some(batch.into_batch()),
-                    effect_digest: None,
-                    mutations,
-                    digest,
                     size_hint,
                     payload,
                     ready: tokio::time::Instant::now(),
@@ -187,7 +184,7 @@ pub(super) fn prepare(accepted: Arc<Accepted>, batch: RecordBatch, columns: inpu
         });
 }
 struct Decision {
-    selected: Vec<Prepared>,
+    selected: Vec<Arc<Accepted>>,
     suffix: VecDeque<Prepared>,
     encoded: Vec<EncodedPut>,
     publication: RunStore,
@@ -228,7 +225,7 @@ fn decide(
             status: OperationStatus::Succeeded,
             revision,
             observed_checkpoint: checkpoint,
-            affected_rows: p.mutations.len() as u64,
+            affected_rows: p.payload.primary_keys().len() as u64,
         };
         let envelope = match p.payload.finalize(original.clone()) {
             Ok(e) => e,
@@ -264,18 +261,14 @@ fn decide(
             operation: p.accepted.operation().clone(),
             original: original.clone(),
         };
-        let record = DecidedRecord {
-            revision,
-            schema_version: table.definition.schema_version(),
-            body: RecordBody::Data {
-                operation_id: p.accepted.operation().as_str().into(),
-                effect_digest: p.effect_digest,
-                request_digest: p.digest,
-                result: original,
-                mutations: p.mutations.clone(),
-                payload: p.batch.clone(),
-            },
-        };
+        let record = p.payload.into_record(original);
+        let is_put = matches!(
+            record.body,
+            RecordBody::Data {
+                effect_digest: None,
+                ..
+            }
+        );
         // Persistent roots are staged privately. No fallible construction remains
         // on the successful WAL-to-I publication path.
         let mut next = publication.clone();
@@ -309,7 +302,7 @@ fn decide(
             continue;
         }
         publication = next;
-        if !p.is_mutation() {
+        if is_put {
             puts.requests += 1;
             puts.preparation_queue += p.sample.preparation_queue;
             puts.preparation += p.sample.validation_digest.saturating_add(p.sample.ipc);
@@ -319,9 +312,9 @@ fn decide(
         sample.validation_digest += p.sample.validation_digest;
         sample.ipc += p.sample.ipc;
         sample.group_wait += decided_at.saturating_duration_since(p.ready);
-        sample.rows += p.mutations.len() as u64;
+        sample.rows += result.original.affected_rows;
         bytes += size;
-        selected.push(p);
+        selected.push(p.accepted);
         encoded.push(envelope);
         results.push(result);
         if selected.len() == table.service.config.write.max_group_records {
@@ -423,11 +416,10 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
                 Work::Mutation(mut prefetched) => {
                     let started = Instant::now();
                     let conflict = pending.iter().any(|prepared| {
-                        prepared.mutations.iter().any(|mutation| {
-                            prefetched
-                                .distinct
-                                .contains(mutation.primary_key.as_slice())
-                        })
+                        prepared
+                            .payload
+                            .primary_keys()
+                            .any(|key| prefetched.distinct.contains_key(key))
                     });
                     if conflict {
                         prefetched.timing.record_checks(started.elapsed());
@@ -504,7 +496,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
         let started: Vec<_> = decision
             .selected
             .iter()
-            .map(|p| p.accepted.wal_started.clone())
+            .map(|p| p.wal_started.clone())
             .collect();
         #[cfg(test)]
         if table.hooks.group.reject_next.swap(false, Ordering::AcqRel) {
@@ -566,7 +558,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
                     "published durable write group");
                 table.service.index_lane.request(&table);
                 for (p, result) in decision.selected.iter().zip(decision.results) {
-                    p.accepted.finish(Ok(result));
+                    p.finish(Ok(result));
                 }
             }
             result => {
@@ -578,7 +570,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
                         mark_service_failed(&table.service);
                         EngineError::OutcomeUnknown {
                             identity: table.definition.identity().clone(),
-                            operation: decision.selected[0].accepted.operation().clone(),
+                            operation: decision.selected[0].operation().clone(),
                             cause: UnknownCause::Wal(Arc::from(source)),
                         }
                     }
@@ -586,7 +578,7 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
                         mark_service_failed(&table.service);
                         EngineError::OutcomeUnknown {
                             identity: table.definition.identity().clone(),
-                            operation: decision.selected[0].accepted.operation().clone(),
+                            operation: decision.selected[0].operation().clone(),
                             cause: UnknownCause::CompletionLost,
                         }
                     }
@@ -600,12 +592,12 @@ pub(super) async fn run(table: Arc<Table>, mut receiver: mpsc::Receiver<Work>) {
                             identity, cause, ..
                         } => EngineError::OutcomeUnknown {
                             identity: identity.clone(),
-                            operation: p.accepted.operation().clone(),
+                            operation: p.operation().clone(),
                             cause: cause.clone(),
                         },
                         e => e.clone(),
                     };
-                    p.accepted.fail("worker::run", error);
+                    p.fail("worker::run", error);
                 }
             }
         }

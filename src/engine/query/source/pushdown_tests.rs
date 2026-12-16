@@ -901,3 +901,55 @@ async fn detached_file_work_holds_snapshot_until_completion() {
 
 #[path = "pushdown_residual_tests.rs"]
 mod residual;
+
+#[tokio::test]
+async fn projected_row_index_survives_selection_ranges_splits_and_filters() {
+    use vortex::array::expr::{col, gt, lit, pack};
+    use vortex::layout::layouts::row_idx::row_idx;
+    let session = VortexSession::default().with_handle(TokioRuntime::current());
+    let batch = RecordBatch::try_from_iter([(
+        "value",
+        Arc::new(UInt64Array::from_iter_values(0..25000)) as ArrayRef,
+    )])
+    .unwrap();
+    let schema = batch.schema();
+    let array = session
+        .arrow()
+        .from_arrow_record_batch(batch, &schema)
+        .unwrap();
+    let mut bytes = Vec::new();
+    session
+        .write_options()
+        .write(&mut bytes, array.to_array_stream())
+        .await
+        .unwrap();
+    let file = session.open_options().open_buffer(bytes).unwrap();
+    let projection = pack([("idx", row_idx()), ("value", col("value"))], false.into());
+    let dtype = projection.return_dtype(file.dtype()).unwrap();
+    let schema = session.arrow().to_arrow_schema(&dtype).unwrap();
+    let source = Arc::new(VisibleFileSource {
+        history: None,
+        path_filter: Some(gt(col("value"), lit(8000u64))),
+        dtype: Some(dtype),
+        projection: Some(projection),
+        inner: file.data_source().unwrap(),
+        selection: Selection::ExcludeRoaring([8001, 8192, 16386, 22000].into_iter().collect()),
+        row_range: 567..23000,
+    });
+    let adapter = VortexDataSource::builder(source, session)
+        .with_arrow_schema(Arc::new(schema))
+        .build()
+        .await
+        .unwrap();
+    let adapter = adapter
+        .repartitioned(crate::query::source::TASK_SPLITS, 0, None)
+        .unwrap()
+        .unwrap();
+    let mut actual = scan(adapter.as_ref()).await;
+    actual.sort_unstable();
+    let expected = (8001..23000)
+        .filter(|i| ![8001, 8192, 16386, 22000].contains(i))
+        .collect::<Vec<u64>>();
+    assert_eq!(actual.len(), expected.len());
+    assert_eq!(actual, expected);
+}

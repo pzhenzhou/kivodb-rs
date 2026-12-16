@@ -20,6 +20,7 @@ use crate::write::indexing::{self, LookupBudget};
 use crate::write::table_core::Table;
 
 pub(super) struct Cut {
+    pub columns: super::columns::Changes,
     pub deletes: Run,
     hits: Run,
     pub spill_bytes: u64,
@@ -27,6 +28,7 @@ pub(super) struct Cut {
 
 pub(super) struct Prepared {
     pub sorted: Run,
+    pub assignments: crate::checkpoint::analytics::sort::Assignments,
     pub cut: Option<Cut>,
 }
 
@@ -203,10 +205,11 @@ impl Lookup<'_> {
 /// immutable until all winners and predecessor locations have been emitted.
 pub(super) fn build(
     table: &Table,
-    view: &ReadView,
+    view: &Arc<ReadView>,
     dir: &mut Directory,
     cfg: &CheckpointConfig,
     deadline: Instant,
+    columns: super::columns::Changes,
 ) -> Result<Prepared, EngineError> {
     let format = view.history_format().ok_or_else(|| corrupt("cut format"))?;
     let snapshot = view
@@ -226,10 +229,10 @@ pub(super) fn build(
         .index
         .view
         .clone();
-    let coverage = indexed
-        .roots()
-        .predecessors(snapshot)
-        .filter(|_| indexed.queryable() >= view.queryable());
+    let coverage = indexed.roots().predecessors(snapshot).filter(|_| {
+        indexed.queryable() >= view.queryable()
+            && !view.tail().records.iter().any(|r| r.record.is_assignment())
+    });
     let mut hits = Sorter::default();
     let mut lookup = if coverage.is_none()
         && snapshot
@@ -261,6 +264,8 @@ pub(super) fn build(
     } else {
         None
     };
+    let mut pending = super::consolidate::Pending::new(table, view, cfg, deadline);
+    let updates = view.roots().updates();
     let mut bound = None;
     while let Some(mut winner) = rows.next()? {
         if Instant::now() >= deadline {
@@ -288,15 +293,36 @@ pub(super) fn build(
             return Err(corrupt("cut identity"));
         }
         winner.payload_row = mutation.payload_row.unwrap_or(u64::MAX);
+        let logical = EncodedKey::from_record(&winner.primary)?;
+        if mutation.kind == MutationKind::Assign
+            && updates
+                .base_location(logical.as_bytes())
+                .is_some_and(|loc| columns.contains_key(&loc.file))
+        {
+            continue;
+        }
         let key = codec
-            .physical_primary(
-                view.schema(),
-                format.layout(),
-                &EncodedKey::from_record(&winner.primary)?,
-            )
+            .physical_primary(view.schema(), format.layout(), &logical)
             .map_err(key_error)?;
         winner.primary = key.as_bytes().to_vec();
-        if let Some(evidence) = coverage {
+        if mutation.kind == MutationKind::Assign
+            && let Some(location) = updates.base_location(logical.as_bytes())
+        {
+            let position = *snapshot
+                .files
+                .as_ref()
+                .and_then(|files| files.directory.position(location.file.file_id()))
+                .ok_or_else(|| corrupt("assignment cut file"))?;
+            hits.push(
+                CutHit {
+                    position,
+                    ordinal: location.ordinal,
+                }
+                .into(),
+                dir,
+                cfg,
+            )?;
+        } else if let Some(evidence) = coverage {
             if let Some(hit) = evidence.hit(&key) {
                 hits.push(hit.into(), dir, cfg)?;
             }
@@ -310,7 +336,9 @@ pub(super) fn build(
             }
             request.keys.push(key);
         }
-        if mutation.kind == MutationKind::Delete {
+        if mutation.kind == MutationKind::Assign {
+            pending.push(logical, winner, &mut data, dir, cfg)?;
+        } else if mutation.kind == MutationKind::Delete {
             deletes.push(winner, dir, cfg)?;
         } else {
             let batch = payload.as_ref().ok_or_else(|| corrupt("cut payload"))?;
@@ -333,6 +361,7 @@ pub(super) fn build(
         }
     }
     rows.remove(dir)?;
+    let assignments = pending.finish(&mut data, dir, cfg)?;
     if let Some(mut request) = lookup {
         request.flush(&mut hits, dir, cfg)?;
     }
@@ -341,7 +370,9 @@ pub(super) fn build(
     let sorted = data.finish(dir, cfg)?;
     Ok(Prepared {
         sorted,
+        assignments,
         cut: Some(Cut {
+            columns,
             hits,
             deletes,
             spill_bytes: dir.bytes,

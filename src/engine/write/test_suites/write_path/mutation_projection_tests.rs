@@ -216,15 +216,7 @@ async fn complete_patch_preserves_composite_locator_siblings() {
             w.update(patch).await.unwrap()
         };
         assert_eq!(r.original.affected_rows, 1);
-        let expected = w
-            .inner
-            .definition
-            .fields()
-            .iter()
-            .filter(|f| f.name != "value")
-            .map(|f| f.name.clone())
-            .collect::<Vec<_>>();
-        assert_eq!(
+        assert!(
             w.inner
                 .service
                 .queries
@@ -233,11 +225,9 @@ async fn complete_patch_preserves_composite_locator_siblings() {
                 .lock()
                 .unwrap()
                 .projections
-                .as_mut()
+                .as_ref()
                 .unwrap()
-                .pop()
-                .unwrap(),
-            expected
+                .is_empty()
         );
         let mut cursor = w
             .query(QueryRequest::new(
@@ -251,7 +241,7 @@ async fn complete_patch_preserves_composite_locator_siblings() {
             label.try_as_str().unwrap(),
             Some(if base { "concurrent" } else { "stored" })
         );
-        assert_eq!(w.write_totals().mutation_relookups, u64::from(base));
+        assert_eq!(w.write_totals().mutation_relookups, 0);
         assert!(cursor.next().await.unwrap().is_none());
     }
     w.close().await.unwrap();
@@ -410,15 +400,7 @@ async fn overwritten_value_stays_cold_and_delete_only_checks_presence() {
         .projections
         .take()
         .unwrap();
-    let expected = w
-        .inner
-        .definition
-        .fields()
-        .iter()
-        .filter(|f| f.name != "value")
-        .map(|f| f.name.clone())
-        .collect::<Vec<_>>();
-    assert_eq!(observed, vec![expected; 8]);
+    assert!(observed.is_empty());
     assert_eq!(rows(&w, "WHERE id=1").await, [(1, 1, None)]);
     db.close().await.unwrap();
 }
@@ -463,3 +445,547 @@ async fn dropping_update_ticket_preserves_prefetched_rows_until_completion() {
     assert_eq!(rows(&w, "").await, [(1, 11, Some("kept".into()))]);
     db.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_materialization_reuses_checked_columns_and_hit_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let objects = Arc::new(Memory::default());
+    let config = configured(&dir);
+    let db = Database::initialize(objects.clone(), config.clone(), "db".into())
+        .await
+        .unwrap();
+    let id = events(&db).await;
+    let w = db.writer(&id).unwrap();
+    w.put(Put::new(cols(
+        &[1, 2],
+        Some(&[1, 2]),
+        Some(&[Some("old"), None]),
+    )))
+    .await
+    .unwrap();
+    checkpoint(&w).await;
+    w.put(Put::new(cols(&[3], Some(&[3]), Some(&[Some("tail")]))))
+        .await
+        .unwrap();
+    let result = w
+        .update(Update::new(cols(
+            &[3, 1, 99, 2, 1],
+            Some(&[30, 10, 0, 20, 11]),
+            None,
+        )))
+        .await
+        .unwrap();
+    assert_eq!(result.original.affected_rows, 4);
+    let work = w.inner.hooks.mutation_work.lock().unwrap().take().unwrap();
+    // Four decided full-row PK tuples. No extra tuple per fetched hit.
+    assert_eq!((work.validations, work.conversions, work.tuples), (0, 0, 4));
+    db.close().await.unwrap();
+    let db = Database::open(objects, config, "db".into()).await.unwrap();
+    let w = db.writer(&id).unwrap();
+    assert_eq!(
+        rows(&w, "").await,
+        [
+            (1, 11, Some("old".into())),
+            (2, 20, None),
+            (3, 30, Some("tail".into()))
+        ]
+    );
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_hits_still_obey_the_gathered_dynamic_budget() {
+    use crate::domain::error::EngineError;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = configured(&dir);
+    config.dynamic.max_nodes = 1;
+    let db = Database::initialize(Arc::new(Memory::default()), config, "db".into())
+        .await
+        .unwrap();
+    let id = events(&db).await;
+    let w = db.writer(&id).unwrap();
+    let initial = w
+        .put(Put::new(cols(&[1], Some(&[10]), Some(&[Some("one")]))))
+        .await
+        .unwrap()
+        .revision();
+    let result = w
+        .update(Update::new(cols(&[1, 1], Some(&[11, 12]), None)))
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(EngineError::ResourceExhausted {
+                resource: "Dynamic conversion"
+            })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(w.progress().unwrap().ingested(), initial);
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poisoned_publication_fails_prefetched_update_before_wal() {
+    use std::sync::atomic::Ordering;
+
+    use crate::domain::error::EngineError;
+    let dir = tempfile::tempdir().unwrap();
+    let config = configured(&dir);
+    let objects = Arc::new(Memory::default());
+    let db = Database::initialize(objects.clone(), config.clone(), "db".into())
+        .await
+        .unwrap();
+    let id = events(&db).await;
+    let w = db.writer(&id).unwrap();
+    let initial = w
+        .put(Put::new(cols(&[1], Some(&[10]), Some(&[None]))))
+        .await
+        .unwrap()
+        .revision();
+    w.await_queryable(initial.clone()).await.unwrap();
+    w.inner
+        .hooks
+        .pause_mutation_lookup
+        .store(true, Ordering::Release);
+    let ticket = w
+        .try_submit_update(Update::new(cols(&[1], Some(&[11]), None)))
+        .unwrap();
+    crate::write::tests::until(|| {
+        w.inner
+            .hooks
+            .mutation_lookup_entered
+            .load(Ordering::Acquire)
+    })
+    .await;
+    let table = w.inner.clone();
+    assert!(
+        std::thread::spawn(move || {
+            let _guard = table.publication.lock().unwrap();
+            panic!("injected publication poison");
+        })
+        .join()
+        .is_err()
+    );
+    w.inner.hooks.mutation_lookup_resume.notify_one();
+    assert!(matches!(
+        ticket.wait().await,
+        Err(EngineError::ComponentFailed { .. })
+    ));
+    assert!(w.inner.service.health.is_failed());
+    let _report = db.close().await;
+    let db = Database::open(objects, config, "db".into()).await.unwrap();
+    assert_eq!(
+        db.writer(&id).unwrap().progress().unwrap().ingested(),
+        initial
+    );
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn independent_assignment_resolves_presence_without_fetching_payloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = configured(&dir);
+    let objects = Arc::new(Memory::default());
+    let db = Database::initialize(objects.clone(), config.clone(), "db".into())
+        .await
+        .unwrap();
+    let id = events(&db).await;
+    let w = db.writer(&id).unwrap();
+    w.put(Put::new(cols(
+        &[1, 2],
+        Some(&[10, 20]),
+        Some(&[Some("one"), Some("two")]),
+    )))
+    .await
+    .unwrap();
+    checkpoint(&w).await;
+    w.put(Put::new(cols(&[3], Some(&[30]), Some(&[Some("three")]))))
+        .await
+        .unwrap();
+    w.inner
+        .service
+        .queries
+        .hooks
+        .mutation
+        .lock()
+        .unwrap()
+        .projections = Some(Vec::new());
+    let result = w
+        .update(Update::new(cols(
+            &[1, 3, 99, 1],
+            None,
+            Some(&[Some("first"), None, Some("miss"), Some("last")]),
+        )))
+        .await
+        .unwrap();
+    assert_eq!(result.original.affected_rows, 3);
+    assert_eq!(
+        w.inner
+            .service
+            .queries
+            .hooks
+            .mutation
+            .lock()
+            .unwrap()
+            .projections
+            .take()
+            .unwrap(),
+        Vec::<Vec<String>>::new()
+    );
+    let expected = [
+        (1, 10, Some("last".to_string())),
+        (2, 20, Some("two".to_string())),
+        (3, 30, None),
+    ];
+    assert_eq!(rows(&w, "").await, expected);
+    w.await_queryable(result.revision()).await.unwrap();
+    assert_eq!(rows(&w, "").await, expected);
+    db.close().await.unwrap();
+    let db = Database::open(objects, config, "db".into()).await.unwrap();
+    let w = db.writer(&id).unwrap();
+    assert_eq!(rows(&w, "").await, expected);
+    checkpoint(&w).await;
+    assert_eq!(rows(&w, "").await, expected);
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn advancing_cut_rebinds_assignment_only_suffix_and_preserves_pinned_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = configured(&dir);
+    let objects = Arc::new(Memory::default());
+    let db = Database::initialize(objects.clone(), config.clone(), "db".into())
+        .await
+        .unwrap();
+    let id = events(&db).await;
+    let w = db.writer(&id).unwrap();
+    w.put(Put::new(cols(&[1], Some(&[9]), Some(&[Some("base")]))))
+        .await
+        .unwrap();
+    checkpoint(&w).await;
+    let update = |s| Update::new(cols(&[1], None, Some(&[Some(s)])));
+    let cut = w.update(update("at-cut")).await.unwrap();
+    w.await_queryable(cut.revision()).await.unwrap();
+    w.request_checkpoint().unwrap().wait().await.unwrap();
+    let old = w.read_view().unwrap();
+    let last = w.update(update("survivor")).await.unwrap();
+    w.await_queryable(last.revision()).await.unwrap();
+    w.publish_checkpoint().unwrap().wait().await.unwrap();
+    let latest = w.read_view().unwrap();
+    assert_eq!(latest.checkpoint(), cut.original.revision);
+    assert_eq!(latest.queryable(), last.original.revision);
+    assert!(latest.roots().primary().is_empty());
+    assert_ne!(
+        old.roots().updates().base_files().next().unwrap().0,
+        latest.roots().updates().base_files().next().unwrap().0
+    );
+    drop(old);
+    drop(latest);
+    assert_eq!(
+        rows(&w, "WHERE id=1").await,
+        [(1, 9, Some("survivor".into()))]
+    );
+    db.close().await.unwrap();
+    let db = Database::open(objects, config, "db".into()).await.unwrap();
+    assert_eq!(
+        rows(&db.writer(&id).unwrap(), "").await,
+        [(1, 9, Some("survivor".into()))]
+    );
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bloom_assignment_prunes_absent_values_and_limit_reaches_the_second_window() {
+    use crate::catalog::{AnalyticsSpec, PhysicalLayoutSpec};
+    let dir = tempfile::tempdir().unwrap();
+    let objects = Arc::new(Memory::default());
+    let db = Database::initialize(objects.clone(), configured(&dir), "db".into())
+        .await
+        .unwrap();
+    let mut spec: TableSpec = serde_json::from_value(serde_json::json!({
+        "name":"scores","columns":{"id":{"type":"int64"},"score":{"type":"int64"}},
+        "keys":{"pk":["id"],"by_score":["score"]},"primary_key":"pk"
+    }))
+    .unwrap();
+    let def = spec
+        .clone()
+        .compile(
+            crate::common::identity::LogIdentity {
+                table_id: "scores".into(),
+                history_epoch: "h".into(),
+            },
+            &Default::default(),
+        )
+        .unwrap();
+    let key = def.keys().iter().find(|k| k.name == "by_score").unwrap().id;
+    spec.analytics = Some(AnalyticsSpec {
+        layout: PhysicalLayoutSpec {
+            bloom_keys: vec![key],
+            ..Default::default()
+        },
+        limits: crate::common::config::AnalyticsFormatLimits::correctness_profile(),
+    });
+    let id = db
+        .catalog()
+        .create_table(
+            spec,
+            CreateOptions {
+                operation_id: "scores".into(),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap()
+        .identity;
+    let w = db.writer(&id).unwrap();
+    let _scan = crate::query::pk_tests::ScanOnly::new(w.identity());
+    crate::query::cache_tests::ready(&w.inner.service.queries).await;
+    let count = 8300;
+    for start in (0..count).step_by(500) {
+        let ids = (start..count.min(start + 500)).collect::<Vec<i64>>();
+        let n = ids.len();
+        let batch = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(ids)) as ArrayRef),
+            ("score", Arc::new(Int64Array::from(vec![0; n]))),
+            ("value", Arc::new(StringArray::from(vec!["payload"; n]))),
+        ])
+        .unwrap();
+        w.put(Put::new(batch)).await.unwrap();
+    }
+    checkpoint(&w).await;
+    for value in [35, 88] {
+        let patch = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(vec![8299])) as ArrayRef),
+            ("score", Arc::new(Int64Array::from(vec![value]))),
+        ])
+        .unwrap();
+        let result = w.update(Update::new(patch)).await.unwrap();
+        w.await_queryable(result.revision()).await.unwrap();
+    }
+    assert!(w.read_view().unwrap().roots().primary().is_empty());
+    let base = || {
+        let v = w.read_view().unwrap();
+        v.directories()
+            .unwrap()
+            .files
+            .as_ref()
+            .unwrap()
+            .files()
+            .unwrap()
+            .iter()
+            .map(|f| (f.data().clone(), f.deleted().clone()))
+            .collect::<Vec<_>>()
+    };
+    let directory = || {
+        let view = w.read_view().unwrap();
+        view.directories()
+            .unwrap()
+            .exact
+            .as_ref()
+            .unwrap()
+            .scan_prefix(&[], 8 << 20)
+            .map(|e| {
+                let e = e.unwrap();
+                (e.key, e.value)
+            })
+            .collect::<Vec<_>>()
+    };
+    let locations = directory();
+    assert_eq!(locations.len(), count as usize);
+    let before = base();
+    let shredded = w.checkpoint_sample().shredded_data_files;
+    for persisted in [false, true] {
+        if persisted {
+            let built = w.request_checkpoint().unwrap().wait().await.unwrap();
+            assert_eq!(built.utilization.winners, 0);
+            assert_eq!(built.utilization.artifact_count, 1);
+            w.publish_checkpoint().unwrap().wait().await.unwrap();
+            w.discard_local_checkpoint().await.unwrap();
+            assert_eq!(locations, directory());
+            assert_eq!(before, base(), "Fixed update wrote a Base file");
+            assert_eq!(shredded, w.checkpoint_sample().shredded_data_files);
+            assert!(
+                w.read_view()
+                    .unwrap()
+                    .directories()
+                    .unwrap()
+                    .files
+                    .as_ref()
+                    .unwrap()
+                    .files()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f.overrides().fixed().is_some())
+            );
+        }
+        if persisted {
+            objects.ranges.lock().unwrap().requests.clear();
+            let mut cursor = w
+                .query(QueryRequest::new("SELECT id FROM scores WHERE id >= 8290"))
+                .await
+                .unwrap();
+            let mut count = 0;
+            while let Some(batch) = cursor.next().await.unwrap() {
+                count += batch.num_rows();
+            }
+            assert_eq!(count, 10);
+            assert!(
+                !objects
+                    .ranges
+                    .lock()
+                    .unwrap()
+                    .requests
+                    .iter()
+                    .any(|r| r.key.as_str().contains("/data-fixed-"))
+            );
+        }
+        for score in [88, 88, 88, 88, 53, 35] {
+            let before = w.read_sample();
+            let mut cursor = w
+                .query(QueryRequest::new(format!(
+                    "SELECT id FROM scores WHERE score={score} LIMIT 1"
+                )))
+                .await
+                .unwrap();
+            let batch = cursor.next().await.unwrap();
+            if score == 88 {
+                let batch = batch.unwrap();
+                assert_eq!(
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .values()
+                        .as_ref(),
+                    [8299]
+                );
+                assert!(cursor.next().await.unwrap().is_none());
+            } else {
+                assert!(batch.is_none());
+                drop(cursor);
+                assert_eq!(w.read_sample().scan_files, before.scan_files);
+            }
+        }
+    }
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn composite_miss_recaptures_sibling_and_large_omission_relocates_whole_batch() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = configured(&dir);
+    config.dynamic.max_input_bytes = 5 << 20;
+    let db = Database::initialize(Arc::new(Memory::default()), config, "db".into())
+        .await
+        .unwrap();
+    let spec: TableSpec = serde_json::from_value(serde_json::json!({
+        "name":"pairs","columns":{"id":{"type":"int64"},"a":{"type":"utf8"},
+        "b":{"type":"utf8"},"extra":{"type":"utf8"}},
+        "keys":{"pk":["id"],"pair":["a","b"]},"primary_key":"pk"
+    }))
+    .unwrap();
+    let id = db
+        .catalog()
+        .create_table(
+            spec,
+            CreateOptions {
+                operation_id: "pairs".into(),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap()
+        .identity;
+    let w = db.writer(&id).unwrap();
+    crate::query::cache_tests::ready(&w.inner.service.queries).await;
+    let put = |id: i64, extra: &str| {
+        Put::new(
+            RecordBatch::try_from_iter([
+                ("id", Arc::new(Int64Array::from(vec![id])) as ArrayRef),
+                ("a", Arc::new(StringArray::from(vec!["initial"]))),
+                ("b", Arc::new(StringArray::from(vec!["old"]))),
+                ("extra", Arc::new(StringArray::from(vec![extra]))),
+                ("value", Arc::new(StringArray::from(vec!["doc"]))),
+            ])
+            .unwrap(),
+        )
+    };
+    let assign = |ids: Vec<i64>, name: &str, value: &str| {
+        let n = ids.len();
+        Update::new(
+            RecordBatch::try_from_iter([
+                ("id", Arc::new(Int64Array::from(ids)) as ArrayRef),
+                (name, Arc::new(StringArray::from(vec![value; n]))),
+            ])
+            .unwrap(),
+        )
+    };
+    w.inner
+        .service
+        .queries
+        .hooks
+        .mutation
+        .lock()
+        .unwrap()
+        .projections = Some(Vec::new());
+    w.inner
+        .hooks
+        .pause_mutation_lookup
+        .store(true, Ordering::Release);
+    let pending = w.try_submit_update(assign(vec![1], "a", "latest")).unwrap();
+    crate::write::tests::until(|| {
+        w.inner
+            .hooks
+            .mutation_lookup_entered
+            .load(Ordering::Acquire)
+    })
+    .await;
+    w.put(put(1, "tiny")).await.unwrap();
+    w.update(assign(vec![1], "b", "new")).await.unwrap();
+    w.inner.hooks.mutation_lookup_resume.notify_one();
+    assert_eq!(pending.wait().await.unwrap().original.affected_rows, 1);
+    let log = w
+        .inner
+        .service
+        .queries
+        .hooks
+        .mutation
+        .lock()
+        .unwrap()
+        .projections
+        .take()
+        .unwrap();
+    assert_eq!(log.last().unwrap(), &["b"]);
+    assert_eq!(w.write_totals().mutation_relookups, 1);
+    let mut cursor = w
+        .query(QueryRequest::new(
+            "SELECT id FROM pairs WHERE a='latest' AND b='new'".to_owned(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(cursor.next().await.unwrap().unwrap().num_rows(), 1);
+    drop(cursor);
+    w.put(put(2, &"x".repeat(4090 * 1024))).await.unwrap();
+    checkpoint(&w).await;
+    let result = w.update(assign(vec![1, 2], "a", "both")).await.unwrap();
+    assert_eq!(result.original.affected_rows, 2);
+    w.await_queryable(result.revision()).await.unwrap();
+    let view = w.read_view().unwrap();
+    assert!(
+        !view
+            .tail()
+            .record(view.queryable())
+            .unwrap()
+            .record
+            .is_assignment()
+    );
+    drop(view);
+    checkpoint(&w).await;
+    db.close().await.unwrap();
+}
+
+#[path = "tests/assignment_cut_tests.rs"]
+mod cuts;
