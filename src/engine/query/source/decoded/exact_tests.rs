@@ -143,7 +143,7 @@ async fn sparse_exact_rows_with_large_string_dictionary() {
         history_epoch: "large-dict-exact".into(),
     };
     let output = base
-        .finish_exact(&exact, Some((&opened, &ids)), &history)
+        .finish_exact(&exact, &history, &ids, Some(&opened), None)
         .await
         .unwrap()
         .unwrap();
@@ -172,4 +172,42 @@ async fn sparse_exact_rows_with_large_string_dictionary() {
     );
     drop(exact);
     assert_eq!(pool.reserved(), 0);
+}
+
+#[tokio::test]
+async fn exact_fixed_endpoints_project_only_two_rows() {
+    let session = segment_checksum::vortex_session(TokioRuntime::current());
+    let values = PrimitiveArray::from_iter(0..65536u64).into_array();
+    let root = StructArray::from_fields(&[("f_3", values)])
+        .unwrap()
+        .into_array();
+    let mut bytes = Vec::new();
+    session
+        .write_options()
+        .write(&mut bytes, root.to_array_stream())
+        .await
+        .unwrap();
+    let file = session.open_options().open_buffer(bytes).unwrap();
+    let ids = StrictSortedBuffer::try_new(Buffer::from(vec![0u64, 65535])).unwrap();
+    let schema = Schema::new(vec![Field::new("f_3", DataType::UInt64, false)]);
+    let batch = crate::storage::analytics::columns::project(
+        &file,
+        &session,
+        schema,
+        0..65536,
+        Some(&ids),
+        4096,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap()
+            .values()
+            .as_ref(),
+        [0, 65535]
+    );
 }

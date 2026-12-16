@@ -116,6 +116,7 @@ struct FileFooters {
 }
 
 struct PreparedRows {
+    ordered: bool,
     opened: VortexFile,
     selection: Selection,
     rows: Range<u64>,
@@ -168,6 +169,7 @@ impl BaseScan {
         self.project(
             file,
             PreparedRows {
+                ordered: false,
                 opened,
                 selection,
                 rows,
@@ -298,6 +300,7 @@ impl BaseScan {
         self.project(
             file,
             PreparedRows {
+                ordered: true,
                 opened,
                 selection: Selection::IncludeByIndex(sorted),
                 rows: first..end,
@@ -461,6 +464,7 @@ fn empty(schema: &SchemaRef) -> SendableRecordBatchStream {
 
 /// One file's Vortex source with its visible-row selection.
 struct VisibleFileSource {
+    ordered: bool,
     #[cfg(test)]
     history: Option<crate::common::identity::LogIdentity>,
     path_filter: Option<Expression>,
@@ -506,7 +510,10 @@ impl DataSource for VisibleFileSource {
         if let Some(history) = &self.history {
             super::dynamic::probe::physical_projection(history, &request.projection);
         }
+        // Exact fetch consumes slots in file order. LayoutReaderDataSource has
+        // one outer partition and can execute its internal splits concurrently.
         self.inner.scan(ScanRequest {
+            ordered: self.ordered || request.ordered,
             selection: self.selection.clone(),
             row_range: Some(self.row_range.clone()),
             ..request

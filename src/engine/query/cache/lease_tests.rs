@@ -632,3 +632,43 @@ pub(crate) async fn reload_displaced(service: &QueryService, cold: &[Arc<ObjectR
     assert_eq!(crate::object_store::digest(&bytes), *object.digest());
     assert!(cache.sample().work.device_read_bytes.unwrap() > before);
 }
+
+#[tokio::test]
+async fn ordered_subsplits_share_one_segment_crc() {
+    use crate::storage::segment_checksum;
+
+    let SegmentFixture {
+        cache,
+        memory,
+        object,
+        model,
+    } = segment_fixture().await;
+    let reader = segment_reader(&cache, &memory, &object, &model, None);
+    let origin = segment_checksum::verifying_source(reader.inner.clone(), reader.checksums.clone());
+    segment_checksum::VERIFIED_BYTES
+        .scope(std::cell::Cell::new(0), async {
+            // Vortex registers a request for each sub-split before polling them.
+            let pages = (0..16)
+                .map(|_| origin.request(0.into()))
+                .collect::<Vec<_>>();
+            for page in pages {
+                let data = page.await.unwrap();
+                assert_eq!(data.as_host_opt().unwrap().as_slice(), model.as_slice());
+            }
+            assert_eq!(
+                segment_checksum::VERIFIED_BYTES.with(std::cell::Cell::get),
+                model.len() as u64
+            );
+            memory.ranges.lock().unwrap().flip_next = 1;
+            assert!(
+                origin
+                    .request(0.into())
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("checksum mismatch")
+            );
+        })
+        .await;
+    cache.close().await;
+}

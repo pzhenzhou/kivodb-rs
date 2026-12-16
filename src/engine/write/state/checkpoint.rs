@@ -324,6 +324,7 @@ impl CheckpointState {
     pub(in crate::write) fn maintenance_capture(&self) -> MaintenanceCapture {
         MaintenanceCapture {
             round: self.snapshot(),
+            target: self.target.as_ref().map(|t| t.revision),
             pending: self.dispatch.pending.is_some(),
             blocked: self.dispatch.blocked.is_some(),
             bound: self.remote.is_some(),

@@ -426,3 +426,36 @@ fn legacy_shard_marks_omitted_width_unknown() {
     assert_eq!(directory.maximum(2, None), u64::MAX);
     assert_eq!(directory.maximum(2, Some("1")), u64::MAX);
 }
+
+#[test]
+fn split_wide_shard_by_bytes_keeps_original_order() {
+    let layout = layout();
+    let entries = (0..16).map(|n| entry(n, n, n + 1)).collect::<Vec<_>>();
+    let shard = Shard::build(&layout, &entries).unwrap();
+    let [left, right] = shard.bisect(&layout, usize::MAX).unwrap();
+    let mut budget = caps();
+    let bound = |s: &Shard| {
+        let schema = s.batch.schema_ref();
+        let bytes = crate::format::page::encode_batch(&s.batch).unwrap();
+        let shape = crate::format::preflight::observe_shape(&bytes, schema).unwrap();
+        crate::format::IpcBounds::for_schema(schema, shape)
+            .unwrap()
+            .encoded
+    };
+    budget.encoded = bound(&left).max(bound(&right));
+    assert!(matches!(
+        shard.encode(budget),
+        Err(FormatError::ResourceExhausted(_))
+    ));
+    let mut ids = Vec::new();
+    for part in [left, right] {
+        part.encode(budget).unwrap();
+        for i in 0..part.len() {
+            ids.push(part.ids().unwrap().value(i).to_owned());
+        }
+    }
+    assert_eq!(
+        ids,
+        entries.iter().map(|e| e.file.file_id()).collect::<Vec<_>>()
+    );
+}

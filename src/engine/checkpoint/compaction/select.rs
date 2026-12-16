@@ -260,7 +260,9 @@ pub(crate) fn choose(
                     .filter(|(i, _)| !omit || *i != largest)
                     .map(|(_, f)| f.clone())
                     .collect();
-                if inputs.iter().map(|f| f.live()).sum::<u64>() > moved_rows {
+                let live = inputs.iter().map(|f| f.live()).sum::<u64>();
+                if live > moved_rows || plan::commit_bytes(live, inputs.len()) > config.memory_bytes
+                {
                     result.examined += 1;
                     result.rejections.add(Rejection::MovedRows);
                     continue;

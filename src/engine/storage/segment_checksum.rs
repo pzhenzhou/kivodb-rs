@@ -22,7 +22,7 @@ use vortex::file::VortexFile;
 use vortex::io::runtime::Handle;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::layout::segments::{
-    SegmentFuture, SegmentId, SegmentSink, SegmentSinkRef, SegmentSource,
+    SegmentFuture, SegmentId, SegmentSink, SegmentSinkRef, SegmentSource, SharedSegmentSource,
 };
 use vortex::layout::sequence::{SendableSequentialStream, SequenceId, SequencePointer};
 use vortex::layout::session::LayoutSessionExt;
@@ -354,7 +354,12 @@ pub(crate) fn verifying_source(
     inner: Arc<dyn SegmentSource>,
     checksums: Arc<[u32]>,
 ) -> Arc<dyn SegmentSource> {
-    Arc::new(VerifyingSource { inner, checksums })
+    // Vortex shares origin reads below this layer. Share verification too
+    // while ordered sub-splits await the same physical segment.
+    Arc::new(SharedSegmentSource::new(VerifyingSource {
+        inner,
+        checksums,
+    }))
 }
 
 /// Verifies the CRC32C of each requested segment before returning it.

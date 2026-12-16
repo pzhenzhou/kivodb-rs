@@ -106,51 +106,67 @@ impl<'a> Pending<'a> {
         if self.rows.is_empty() {
             return Ok(());
         }
-        let (keys, rows): (Vec<_>, Vec<_>) = self.rows.drain(..).unzip();
-        let (batch, _grant) = tokio::runtime::Handle::current().block_on(async {
-            tokio::time::timeout_at(
-                self.deadline,
-                self.table
-                    .service
-                    .queries
-                    .consolidate(self.view.clone(), keys),
-            )
-            .await
-            .map_err(|_| EngineError::MaintenanceDeadline {
-                phase: "patch consolidation",
-            })?
-        })?;
-        let def = self.view.schema();
-        let layout = self
-            .view
-            .history_format()
-            .ok_or_else(|| corrupt("assignment layout"))?
-            .layout();
-        let codec = KeyCodec::new(def.limits());
-        let keys = codec.bind(def, &batch).map_err(key_error)?;
-        let slots = keys.cluster_slots(layout).map_err(key_error)?;
-        for (i, mut winner) in rows.into_iter().enumerate() {
-            let original = self
-                .view
-                .tail()
-                .record(winner.revision)
-                .expect("winner revision");
-            let crate::wal::RecordBody::Data { mutations, .. } = &original.record.body else {
-                return Err(corrupt("assignment winner"));
+        let mut pending = self.rows.drain(..);
+        let mut width = pending.len();
+        while !pending.as_slice().is_empty() {
+            let count = width.min(pending.len());
+            let keys = pending.as_slice()[..count]
+                .iter()
+                .map(|(key, _)| key.clone())
+                .collect();
+            let fetched = tokio::runtime::Handle::current().block_on(async {
+                tokio::time::timeout_at(
+                    self.deadline,
+                    self.table
+                        .service
+                        .queries
+                        .consolidate(self.view.clone(), keys),
+                )
+                .await
+                .map_err(|_| EngineError::MaintenanceDeadline {
+                    phase: "patch consolidation",
+                })?
+            });
+            let (batch, _grant) = match fetched {
+                Err(EngineError::ResourceExhausted { .. }) if count > 1 => {
+                    width = count / 2;
+                    continue;
+                }
+                result => result?,
             };
-            if keys.logical_primary_at(i).map_err(key_error)?.as_bytes()
-                != mutations[winner.mutation as usize].primary_key
-            {
-                return Err(corrupt("assignment cut primary"));
+            let def = self.view.schema();
+            let layout = self
+                .view
+                .history_format()
+                .ok_or_else(|| corrupt("assignment layout"))?
+                .layout();
+            let codec = KeyCodec::new(def.limits());
+            let keys = codec.bind(def, &batch).map_err(key_error)?;
+            let slots = keys.cluster_slots(layout).map_err(key_error)?;
+            for (i, mut winner) in pending.by_ref().take(count).map(|(_, row)| row).enumerate() {
+                let original = self
+                    .view
+                    .tail()
+                    .record(winner.revision)
+                    .expect("winner revision");
+                let crate::wal::RecordBody::Data { mutations, .. } = &original.record.body else {
+                    return Err(corrupt("assignment winner"));
+                };
+                if keys.logical_primary_at(i).map_err(key_error)?.as_bytes()
+                    != mutations[winner.mutation as usize].primary_key
+                {
+                    return Err(corrupt("assignment cut primary"));
+                }
+                winner.cluster = keys
+                    .cluster_at(&slots, i)
+                    .map_err(key_error)?
+                    .as_bytes()
+                    .to_vec();
+                winner.payload_row = self.values.next_offset() + i as u64;
+                data.push(winner, dir, cfg)?;
             }
-            winner.cluster = keys
-                .cluster_at(&slots, i)
-                .map_err(key_error)?
-                .as_bytes()
-                .to_vec();
-            winner.payload_row = self.values.next_offset() + i as u64;
-            data.push(winner, dir, cfg)?;
+            self.values.append(batch, dir, cfg)?;
         }
-        self.values.append(batch, dir, cfg)
+        Ok(())
     }
 }

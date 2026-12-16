@@ -23,7 +23,7 @@ pub(crate) fn variable(ty: &LogicalType) -> bool {
 const NODE: u64 = 512;
 const ELEMENT: u64 = 48;
 
-fn contribution(array: &ArrayRef, start: usize, end: usize) -> u64 {
+pub(crate) fn contribution(array: &ArrayRef, start: usize, end: usize) -> u64 {
     let span = |offsets: &[i32]| (offsets[end] - offsets[start]) as u64;
     let children = match array.data_type() {
         DataType::Struct(_) => array

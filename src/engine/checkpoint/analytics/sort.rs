@@ -113,7 +113,8 @@ impl Run {
                 });
             }
         };
-        let reader = StreamReader::try_new(File::open(path).map_err(io)?, None).map_err(corrupt)?;
+        let reader =
+            StreamReader::try_new(File::open(path).map_err(io)?, None).map_err(ipc_error)?;
         if reader.schema() != schema() {
             return Err(corrupt("checkpoint sort schema"));
         }
@@ -189,7 +190,7 @@ impl Reader {
                 .ok_or_else(|| corrupt("sort reader has no file"))?
                 .next()
                 .transpose()
-                .map_err(corrupt)?;
+                .map_err(ipc_error)?;
             self.install_batch(batch)?;
         }
         self.row()
@@ -208,7 +209,7 @@ impl Reader {
                 .take()
                 .ok_or_else(|| corrupt("sort reader has no file"))?;
             let ReadBatch { reader, batch } = task::spawn_blocking(move || {
-                let batch = reader.next().transpose().map_err(corrupt);
+                let batch = reader.next().transpose().map_err(ipc_error);
                 ReadBatch { reader, batch }
             })
             .await
@@ -315,6 +316,7 @@ impl Write for Output<'_> {
 /// consumes checkpoint RAM. Other chunks use the existing temporary lease.
 #[derive(Default)]
 pub(crate) struct Assignments {
+    starts: Vec<u64>,
     rows: usize,
     next: u64,
     resident: Vec<RecordBatch>,
@@ -357,7 +359,8 @@ impl Assignments {
         dir: &mut super::super::build::Directory,
         cfg: &CheckpointConfig,
     ) -> Result<(), EngineError> {
-        let chunk = self.next as usize / self.rows;
+        let chunk = self.starts.len();
+        self.starts.push(self.next);
         self.next += batch.num_rows() as u64;
         let bytes = batch.get_array_memory_size() as u64;
         if chunk == self.resident.len()
@@ -608,10 +611,17 @@ impl Sorter {
             .ok_or_else(|| corrupt("missing sorted run"))
     }
 }
+impl Assignments {
+    pub(super) fn locate(&self, row: u64) -> (usize, u64) {
+        let chunk = self.starts.partition_point(|&start| start <= row) - 1;
+        (chunk, row - self.starts[chunk])
+    }
+}
 fn ipc_error(error: arrow_schema::ArrowError) -> EngineError {
-    if let arrow_schema::ArrowError::IoError(_, ref source) = error
-        && source.kind() == std::io::ErrorKind::StorageFull
-    {
+    if let arrow_schema::ArrowError::IoError(_, source) = error {
+        if source.kind() != std::io::ErrorKind::StorageFull {
+            return io(source);
+        }
         return EngineError::ResourceExhausted {
             resource: "checkpoint sort temporary capacity",
         };
@@ -773,4 +783,29 @@ fn single_rep_cut_hit_order_and_identity() {
         .into_hit()
         .is_err()
     );
+}
+
+#[test]
+fn variable_assignment_coordinates_and_spill_io() {
+    let chunks = Assignments {
+        starts: vec![0, 4, 6, 7],
+        ..Default::default()
+    };
+    assert_eq!(
+        (0..10).map(|n| chunks.locate(n)).collect::<Vec<_>>(),
+        [
+            (0, 0),
+            (0, 1),
+            (0, 2),
+            (0, 3),
+            (1, 0),
+            (1, 1),
+            (2, 0),
+            (3, 0),
+            (3, 1),
+            (3, 2)
+        ]
+    );
+    let io = std::io::Error::other("spill volume");
+    assert!(matches!(ipc_error(io.into()), EngineError::LocalIo(_)));
 }

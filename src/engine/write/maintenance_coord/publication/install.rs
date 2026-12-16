@@ -100,18 +100,23 @@ pub(super) async fn switch(
         let uploaded = state.compaction_uploaded_bytes();
         let mut maintenance = table.maintenance.lock().map_err(|_| failed())?;
         let checkpoint_bytes = p.runs.prefix_bytes(pending.current.checkpoint);
+        let remaining_rows = p.runs.prefix_mutations(prepared.queryable())
+            - p.runs.prefix_mutations(pending.current.checkpoint);
         let (retired, old) = table.service.protection.transfer(
             &pending.authority,
             &pending.original.current.manifest,
             || {
                 let index = &mut p.index;
+                if pending.current.checkpoint > index.view.checkpoint() {
+                    index.retry_cut = None;
+                }
                 index.checkpoint_raw_bytes = checkpoint_bytes;
                 mem::swap(&mut index.anchors, &mut anchors.remaining);
                 index.anchor_epoch = index.anchor_epoch.wrapping_add(1);
                 if index.anchors.is_empty() {
                     index.anchor_raw_bytes =
                         index.queryable_raw_bytes.saturating_sub(checkpoint_bytes);
-                    index.anchor_rows = prepared.roots.primary().len() as u64;
+                    index.anchor_rows = remaining_rows;
                 }
                 index.pause = None;
                 mem::replace(&mut index.view, prepared.clone())

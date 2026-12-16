@@ -83,7 +83,8 @@ refreshes use `T = C`. The target applies only to this round.
 5. **Upload and freeze one manifest under pre-reserved budgets**: Upload
    immutable artifacts with bounded concurrency and freeze one manifest with
    one publication identity. Budget exhaustion leaves the installed generation
-   intact.
+   intact. Shared temporary file, metadata or manifest pressure before CAS
+   shrinks the unpublished revision prefix. A single revision can use row consolidation.
 
 For an advancing checkpoint, the indexer keeps publishing `Q` against the
 installed base throughout preparation, remote confirmation and local staging.

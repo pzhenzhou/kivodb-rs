@@ -41,6 +41,7 @@ impl Cursor {
                 file: request.file.clone(),
                 schema: request.schema.clone(),
                 output_bytes: request.output_bytes,
+                workspace_bytes: request.workspace_bytes,
                 deadline: request.deadline,
                 lease: request.lease.clone(),
             }),
@@ -112,7 +113,11 @@ impl Cursor {
                 crate::checkpoint::bound(
                     "compaction input batch",
                     batch.rows.get_array_memory_size() as u64 + n as u64 * 32,
-                    self.request.output_bytes,
+                    if n == 1 {
+                        self.request.workspace_bytes
+                    } else {
+                        self.request.output_bytes
+                    },
                 )?;
                 self.head(batch, 0).map(Some)
             }
@@ -127,7 +132,11 @@ impl Cursor {
             + (batch.ordinals.capacity() * size_of::<u64>()
                 + batch.stamps.capacity() * size_of::<crate::common::identity::VersionStamp>())
                 as u64;
-        let limit = self.request.output_bytes;
+        let limit = if total == 1 {
+            self.request.workspace_bytes
+        } else {
+            self.request.output_bytes
+        };
         let free = limit.saturating_sub(source_bytes);
         let codec = crate::index::KeyCodec::new(self.request.schema.limits());
         let mut rows = Vec::new();

@@ -16,19 +16,17 @@ pub(super) fn capture(table: &Table, view: &ReadView) -> Result<Prepared, Engine
     let cfg = &table.service.config.checkpoint;
     let mut remaining = VecDeque::with_capacity(cfg.max_anchors);
     let target = view.checkpoint();
-    let small_tail = (view.roots().primary().len() as u64) < cfg.batch_rows;
     let publication = table.publication.lock().map_err(|_| failed())?;
     let runs = &publication.runs;
     let bytes = runs.prefix_bytes(target);
     let mutations = runs.prefix_mutations(target);
-    // A prefix cannot contain more distinct keys than its mutations or
-    // the whole tail. Keep byte-full cuts even for hot-key overwrites.
+    // Base assignments do not enter the primary map. Count all WAL mutations.
     let kept = publication.index.anchors.iter().skip_while(|cut| {
         let q = cut.queryable;
         q <= target
             || (q <= view.queryable()
                 && runs.prefix_bytes(q) - bytes < cfg.batch_bytes
-                && (small_tail || runs.prefix_mutations(q) - mutations < cfg.batch_rows))
+                && runs.prefix_mutations(q) - mutations < cfg.batch_rows)
     });
     remaining.extend(kept.cloned());
     Ok(Prepared {

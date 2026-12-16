@@ -8,6 +8,8 @@ use arrow_array::types::UInt64Type;
 use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::Field;
 use datafusion::execution::memory_pool::MemoryReservation;
+use vortex::scan::selection::Selection;
+use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 
 use crate::domain::error::EngineError;
 use crate::domain::failure;
@@ -19,6 +21,7 @@ use crate::storage::analytics::columns::{Sparse, fixed_schema, sparse_schema};
 #[derive(Default)]
 pub(in crate::query::source) struct Persisted {
     start: u64,
+    selected: Option<StrictSortedBuffer<u64>>,
     fixed: Option<RecordBatch>,
     dynamic: Option<Sparse>,
 }
@@ -29,6 +32,7 @@ impl BaseScan {
         file: &FileScan,
         builds: &[OutputBuild],
         range: Range<u64>,
+        exact: Option<&Selection>,
         charge: &Arc<MemoryReservation>,
     ) -> Result<Persisted, EngineError> {
         let state = file.visibility.file();
@@ -36,6 +40,12 @@ impl BaseScan {
         let def = &file.visibility.schema;
         let mut result = Persisted {
             start: range.start,
+            // A range scan may also have an inclusion mask. Pushdown can
+            // remove arbitrary visible rows there, so preserve physical ordinals.
+            selected: match exact {
+                Some(Selection::IncludeByIndex(ids)) => Some(ids.clone()),
+                _ => None,
+            },
             ..Default::default()
         };
         let ids = builds
@@ -83,6 +93,7 @@ impl BaseScan {
                 self.executor.session(),
                 schema,
                 rows,
+                span.as_ref().and(result.selected.as_ref()),
                 crate::common::config::ANALYTICS_DATA_MAX_BYTES,
             )
             .await?;
@@ -131,7 +142,17 @@ impl Persisted {
             .as_ref()
             .and_then(|b| b.column_by_name(&format!("f_{id}")))
             .ok_or_else(|| failure::corrupt("dense field"))?;
-        let local = UInt64Array::from_iter_values(ids.values().iter().map(|n| n - self.start));
+        let local = if let Some(selected) = &self.selected {
+            // Exact scans have no residual predicate. Each output chunk is
+            // contiguous in the selection, even across physical split boundaries.
+            let first = ids
+                .values()
+                .first()
+                .map_or(0, |n| selected.partition_point(|i| i < n));
+            return output(array.slice(first, ids.values().len()), path, target);
+        } else {
+            UInt64Array::from_iter_values(ids.values().iter().map(|n| n - self.start))
+        };
         output(
             arrow_select::take::take(array, &local, None).map_err(failure::corrupt)?,
             path,
@@ -159,4 +180,26 @@ impl Persisted {
             .apply(decoded, ids.values())?;
         output(values, path, target)
     }
+}
+
+#[test]
+fn filtered_range_uses_physical_dense_positions() {
+    use arrow_schema::{DataType, Schema};
+    let field = Field::new("f_7", DataType::UInt64, false);
+    let fixed = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![field.clone()])),
+        vec![Arc::new(UInt64Array::from_iter_values(100..110))],
+    )
+    .unwrap();
+    let dense = Persisted {
+        start: 100,
+        fixed: Some(fixed),
+        ..Default::default()
+    };
+    // Visibility includes 100, 103, 105, 107. A pushed predicate removes 103.
+    let ids: ArrayRef = Arc::new(UInt64Array::from(vec![100, 105, 107]));
+    assert_eq!(
+        dense.dense(7, None, Some(&ids), &field).unwrap().as_ref(),
+        ids.as_ref()
+    );
 }

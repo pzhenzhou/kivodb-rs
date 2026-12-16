@@ -121,3 +121,22 @@ fn split(
     split(layout, &entries[..middle], max_rows, result)?;
     split(layout, &entries[middle..], max_rows, result)
 }
+
+impl Shard {
+    /// Split only on an actual wire-size refusal. Rebuild compact children
+    /// so neither persistent lease retains the original oversized buffers.
+    pub(crate) fn bisect(
+        &self,
+        layout: &Layout,
+        key_cap: usize,
+    ) -> Result<[Shard; 2], FormatError> {
+        let mid = self.len() / 2;
+        let child = |range: std::ops::Range<usize>| {
+            let entries = range
+                .map(|n| self.entry(layout, n, key_cap))
+                .collect::<Result<Vec<_>, _>>()?;
+            Self::build(layout, &entries)
+        };
+        Ok([child(0..mid)?, child(mid..self.len())?])
+    }
+}

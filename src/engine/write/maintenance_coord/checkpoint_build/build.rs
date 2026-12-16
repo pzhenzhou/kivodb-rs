@@ -114,6 +114,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                         state: Mutex::new(Some(FreezeState {
                             exact: None,
                             data,
+                            columns: BTreeMap::new(),
                             artifacts: BTreeMap::new(),
                             objects: BTreeMap::new(),
                             packs: BTreeMap::new(),
@@ -255,16 +256,14 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                     let id = output.publication().to_owned();
                     let mut artifact_count = data.files.len();
                     let mut artifact_bytes = data.files.iter().map(|f| f.length).sum::<u64>();
-                    if let Some(cut) = &cut {
-                        for n in cut
-                            .columns
-                            .values()
-                            .flat_map(super::columns::Replacement::lengths)
-                        {
-                            artifact_count += 1;
-                            artifact_bytes += n;
+                    let mut columns = BTreeMap::new();
+                    if let Some(cut) = &mut cut {
+                        for (key, change) in &mut cut.columns {
+                            change.stage(key.file_id(), &mut columns);
                         }
                     }
+                    artifact_count += columns.len();
+                    artifact_bytes += columns.values().map(|f| f.length()).sum::<u64>();
                     let report = LocalReady {
                         compaction: None,
                         target: RevisionToken {
@@ -305,6 +304,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                             state: Mutex::new(Some(FreezeState {
                                 exact: None,
                                 data,
+                                columns,
                                 artifacts: BTreeMap::new(),
                                 objects: BTreeMap::new(),
                                 packs: BTreeMap::new(),

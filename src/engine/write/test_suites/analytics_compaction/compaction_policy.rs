@@ -255,6 +255,7 @@ async fn analytics_compaction_full_delete_requires_exact_eof() {
         file: dead,
         schema: old.schema().clone(),
         output_bytes: 4 << 20,
+        workspace_bytes: 4 << 20,
         deadline: Instant::now() + Duration::from_secs(30),
         lease: Retained::new(()),
     };
@@ -339,6 +340,7 @@ async fn analytics_compaction_rejects_repeated_ordinal_across_batches() {
             file,
             schema: view.schema().clone(),
             output_bytes: 4 << 20,
+            workspace_bytes: 4 << 20,
             deadline: Instant::now() + Duration::from_secs(30),
             lease: Retained::new(()),
         },

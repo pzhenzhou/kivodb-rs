@@ -13,7 +13,7 @@ pub(crate) struct Position {
     pub output: usize,
     pub ordinal: u64,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Record {
     pub old_ordinal: u64,
     pub position: Position,
@@ -72,6 +72,7 @@ impl Mapping {
             work: None,
             file: BufReader::with_capacity(24 * 1024, file),
             next: 0,
+            last: None,
             count: self.counts[index],
         })
     }
@@ -80,6 +81,7 @@ pub(crate) struct MappingReader<R: Read + Seek = File> {
     pub work: Option<std::sync::Arc<crate::resources::WorkLimit>>,
     file: BufReader<R>,
     next: u64,
+    last: Option<Record>,
     pub count: u64,
 }
 impl<R: Read + Seek> MappingReader<R> {
@@ -108,18 +110,38 @@ impl<R: Read + Seek> MappingReader<R> {
                     .expect("fixed record field"),
             )
         };
-        Ok(Record {
+        let record = Record {
             old_ordinal: number(0),
             position: Position {
                 output: usize::try_from(number(8)).map_err(checkpoint::corrupt)?,
                 ordinal: number(16),
             },
-        })
+        };
+        self.last = Some(record);
+        Ok(record)
     }
 
     pub fn lookup(&mut self, ordinal: u64) -> Result<Position, EngineError> {
+        // Both remap passes visit ascending ordinals. Only a new pass or
+        // an arbitrary directory lookup needs a backwards seek.
+        if let Some(last) = self.last
+            && last.old_ordinal == ordinal
+        {
+            return Ok(last.position);
+        }
+        if self.last.is_none_or(|last| last.old_ordinal < ordinal) {
+            while self.next < self.count {
+                let record = self.record(self.next)?;
+                match record.old_ordinal.cmp(&ordinal) {
+                    std::cmp::Ordering::Less => continue,
+                    std::cmp::Ordering::Equal => return Ok(record.position),
+                    std::cmp::Ordering::Greater => break,
+                }
+            }
+            return Err(checkpoint::corrupt("missing compaction mapping"));
+        }
         let mut start = 0;
-        let mut end = self.count;
+        let mut end = self.next - 1;
         while start < end {
             let middle = start + (end - start) / 2;
             let record = self.record(middle)?;
@@ -156,6 +178,37 @@ mod tests {
         }
     }
     #[test]
+    fn ascending_lookup_reads_each_mapping_page_once() {
+        let count = 16385_u64;
+        let bytes = (0..count)
+            .flat_map(|i| [i * 2, 0, i])
+            .flat_map(u64::to_le_bytes)
+            .collect::<Vec<_>>();
+        let pages = count.div_ceil(1024);
+        let mut reader = MappingReader {
+            work: Some(std::sync::Arc::new(crate::resources::WorkLimit::new(
+                "mapping", pages,
+            ))),
+            file: BufReader::with_capacity(
+                24 * 1024,
+                Counted {
+                    data: Cursor::new(bytes),
+                    reads: 0,
+                    seeks: 0,
+                },
+            ),
+            next: 0,
+            last: None,
+            count,
+        };
+        for index in (0..count).step_by(4) {
+            assert_eq!(reader.lookup(index * 2).unwrap().ordinal, index);
+        }
+        assert_eq!(reader.file.get_ref().reads as u64, pages);
+        assert_eq!(reader.file.get_ref().seeks, 0);
+    }
+
+    #[test]
     fn mapping_sequential_and_nearby_lookup_reuse_one_buffer() {
         let mut bytes = Vec::new();
         for ordinal in 0..1024u64 {
@@ -174,6 +227,7 @@ mod tests {
                 },
             ),
             next: 0,
+            last: None,
             count: 1024,
         };
         for index in 0..1024 {

@@ -956,3 +956,42 @@ async fn historical_cut_reuses_only_the_captured_directory() {
         close(&service, &tables).await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn aggregate_metadata_pressure_shrinks_an_unpublished_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = configured(&dir);
+    c.checkpoint.retry_interval = Duration::from_millis(25);
+    let (_, service, tables) = fixture(&c, &["pressure"]).await;
+    let t = &tables[0];
+    let memory = bind(t, &c).await;
+    for i in 0..4 {
+        indexed(t, vec![i]).await;
+    }
+    let pool = c.analytics_write.footer_bytes * c.analytics_write.jobs as u64;
+    let reservation = service
+        .resources
+        .reserve(
+            &mut service.resources.lock(),
+            vec![crate::resources::Claim::global("file metadata", pool, pool)],
+            "test saturation",
+        )
+        .unwrap();
+    let error = t.request_checkpoint().unwrap().wait().await.unwrap_err();
+    assert!(
+        matches!(error,EngineError::ReservationRejected(ref r) if r.dimension=="file metadata"),
+        "{error:?}"
+    );
+    t.request_maintenance().unwrap();
+    until(|| {
+        let p = t.inner.publication.lock().unwrap();
+        p.index.retry_cut.is_some_and(|(end, _)| end < 4)
+    })
+    .await;
+    assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
+    assert!(memory.attempts.lock().unwrap().is_empty());
+    drop(reservation);
+    until(|| t.progress().unwrap().checkpoint().revision > 0).await;
+    assert!(t.checkpoint_sample().builds >= 2);
+    close(&service, &tables).await;
+}

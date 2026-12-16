@@ -531,7 +531,7 @@ impl IndexSnapshot {
             if self.updates.contains(&super::Container::Base(key.clone())) {
                 cost += Arc::make_mut(&mut roots.updates).remap(
                     schema,
-                    &key,
+                    input,
                     outputs,
                     |ord| lookup(index, ord),
                     limit.saturating_sub(cost),

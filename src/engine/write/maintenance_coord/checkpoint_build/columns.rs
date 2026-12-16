@@ -10,7 +10,7 @@ use tokio::time::Instant;
 use super::{DataObjects, EncodedFile, FileWriter, FreezeState, Ready, RetirementCandidates};
 use crate::checkpoint::analytics::{format_error, metadata};
 use crate::checkpoint::compaction::catalog::FileChange;
-use crate::checkpoint::{bound, corrupt, key_error};
+use crate::checkpoint::{corrupt, key_error};
 use crate::common::config::CheckpointConfig;
 use crate::common::schema::LogicalType;
 use crate::directory::DirectorySnapshot;
@@ -26,7 +26,8 @@ use crate::write::table_core::Table;
 pub(super) type Changes = BTreeMap<FileKey, Replacement>;
 pub(super) struct Replacement {
     prior: ColumnOverrides,
-    dense: Option<(Arc<EncodedFile>, Arc<[u64]>)>,
+    dense: Option<Arc<EncodedFile>>,
+    fields: Arc<[u64]>,
     sparse: Option<Arc<EncodedFile>>,
     statistics: RecordBatch,
     blooms: BTreeMap<u64, Vec<u8>>,
@@ -34,11 +35,12 @@ pub(super) struct Replacement {
 }
 
 impl Replacement {
-    pub(super) fn lengths(&self) -> impl Iterator<Item = u64> {
-        self.dense
-            .iter()
-            .map(|(file, _)| file.length())
-            .chain(self.sparse.iter().map(|file| file.length()))
+    pub(super) fn stage(&mut self, id: &str, pending: &mut BTreeMap<String, Arc<EncodedFile>>) {
+        for (tag, slot) in [("fixed", &mut self.dense), ("dynamic", &mut self.sparse)] {
+            if let Some(file) = slot.take() {
+                pending.insert(format!("data-{tag}-{id}"), file);
+            }
+        }
     }
 }
 
@@ -57,6 +59,16 @@ pub(super) async fn prepare<S: DataObjects>(
     deadline: Instant,
 ) -> Result<Changes, EngineError> {
     let mut result = Changes::new();
+    if table
+        .publication
+        .lock()
+        .map_err(|_| crate::write::failed())?
+        .index
+        .retry_cut
+        == Some((view.queryable(), true))
+    {
+        return Ok(result);
+    }
     let updates = view.roots().updates();
     let Some(files) = view.directories().and_then(|d| d.files.as_ref()) else {
         return Ok(result);
@@ -77,7 +89,7 @@ pub(super) async fn prepare<S: DataObjects>(
     let mut seen = BTreeSet::new();
     for (id, c) in updates.base_files() {
         let Container::Base(key) = c else { continue };
-        if !seen.insert(id) || result.len() >= cfg.max_files {
+        if !seen.insert(id) {
             continue;
         }
         let pos = files
@@ -89,10 +101,22 @@ pub(super) async fn prepare<S: DataObjects>(
             .entry(&files.layout, pos.row, usize::MAX)
             .map_err(format_error)?;
         match builder.file(c, &entry).await {
-            Ok(change) => {
+            Ok(Some(change)) => {
                 result.insert(key.clone(), change);
             }
-            Err(EngineError::ResourceExhausted { .. }) => continue,
+            Ok(None)
+            | Err(EngineError::ResourceExhausted {
+                resource:
+                    "analytics encoding shape"
+                    | "analytics file count"
+                    | "single analytics row"
+                    | "analytics file limit"
+                    | "data file footer",
+            })
+            | Err(EngineError::CheckpointCapacity {
+                resource: "override projection" | "analytics range",
+                ..
+            }) => continue,
             Err(e) => return Err(e),
         }
     }
@@ -100,26 +124,22 @@ pub(super) async fn prepare<S: DataObjects>(
 }
 
 impl<S: DataObjects> Builder<'_, S> {
-    async fn encode(&self, batch: RecordBatch) -> Result<Arc<EncodedFile>, EngineError> {
-        bound(
-            "override input",
-            batch.get_array_memory_size() as u64,
-            self.budget,
-        )?;
+    async fn encode(&self, batch: RecordBatch) -> Result<Option<Arc<EncodedFile>>, EngineError> {
+        if batch.get_array_memory_size() as u64 > self.budget {
+            return Ok(None);
+        }
         let files = self.writer.encode(batch)?.wait().await?;
-        let [file] = files.as_slice() else {
-            return Err(EngineError::ResourceExhausted {
-                resource: "split override",
-            });
-        };
-        Ok(file.clone())
+        Ok(match files.as_slice() {
+            [file] => Some(file.clone()),
+            _ => None,
+        })
     }
 
     async fn file(
         &self,
         c: &Container,
         entry: &zonemap::Entry,
-    ) -> Result<Replacement, EngineError> {
+    ) -> Result<Option<Replacement>, EngineError> {
         let def = self.view.schema();
         let format = self.view.history_format().unwrap();
         let caps = format.limits().file_descriptor;
@@ -138,6 +158,7 @@ impl<S: DataObjects> Builder<'_, S> {
         let mut statistics = entry.statistics.clone();
         let mut blooms = BTreeMap::new();
         let mut dense = None;
+        let mut dense_fields = Arc::from(prior.fields());
         if !fixed.is_empty() {
             let mut needed = fixed.clone();
             let mut affected = Vec::new();
@@ -160,11 +181,10 @@ impl<S: DataObjects> Builder<'_, S> {
                 .copied()
                 .collect();
             let mut physical = BTreeMap::new();
-            bound(
-                "dense row workspace",
-                count.saturating_mul(16 * needed.len() as u64),
-                self.budget,
-            )?;
+            let mut available = self.budget;
+            if count.saturating_mul(16 * needed.len() as u64) > self.budget {
+                return Ok(None);
+            }
             for (source, fields) in [
                 (Some(entry.file.data()), base.as_slice()),
                 (prior.fixed(), prior.fields()),
@@ -177,12 +197,19 @@ impl<S: DataObjects> Builder<'_, S> {
                     source.unwrap(),
                     columns::fixed_schema(def, fields)?,
                     Some(count),
-                    self.budget,
+                    available,
                     self.deadline,
                 )
                 .await?;
                 for (&id, a) in fields.iter().zip(batch.columns()) {
-                    physical.insert(id, updates.overlay_range(id, c, a.clone(), 0..count)?);
+                    let value = updates.overlay_range(id, c, a.clone(), 0..count)?;
+                    let Some(remaining) =
+                        available.checked_sub(value.get_array_memory_size() as u64)
+                    else {
+                        return Ok(None);
+                    };
+                    available = remaining;
+                    physical.insert(id, value);
                 }
             }
             let mut fields = vec![];
@@ -210,11 +237,16 @@ impl<S: DataObjects> Builder<'_, S> {
                 ids.iter().map(|id| physical[id].clone()).collect(),
             )
             .map_err(corrupt)?;
-            dense = Some((self.encode(output).await?, ids));
+            let Some(file) = self.encode(output).await? else {
+                return Ok(None);
+            };
+            dense = Some(file);
+            dense_fields = ids;
         }
         let sparse = if let Some(id) = dynamic {
             let mut values: Vec<ArrayRef> = Vec::new();
             let mut positions = BTreeMap::new();
+            let mut remaining = self.budget;
             let schema = columns::sparse_schema(def)?;
             if let Some(object) = prior.dynamic() {
                 let saved = crate::write::readers::project_columns(
@@ -227,6 +259,12 @@ impl<S: DataObjects> Builder<'_, S> {
                 )
                 .await?;
                 columns::Sparse::decode(&saved, count)?;
+                let Some(rest) = remaining.checked_sub(
+                    saved.get_array_memory_size() as u64 + saved.num_rows() as u64 * 96,
+                ) else {
+                    return Ok(None);
+                };
+                remaining = rest;
                 values.push(saved.column(1).clone());
                 for (i, &ord) in saved
                     .column(0)
@@ -239,6 +277,11 @@ impl<S: DataObjects> Builder<'_, S> {
                 }
             }
             for (ord, a, i) in updates.assigned_rows(id, c) {
+                let Some(rest) = remaining.checked_sub(ceiling::contribution(a, i, i + 1) + 96)
+                else {
+                    return Ok(None);
+                };
+                remaining = rest;
                 if values.last().is_none_or(|last| !Arc::ptr_eq(last, a)) {
                     values.push(a.clone());
                 }
@@ -249,9 +292,7 @@ impl<S: DataObjects> Builder<'_, S> {
             }
             // Above one eighth, let the bounded replacement path reclaim these rows.
             if positions.is_empty() || positions.len() as u64 > count / 8 {
-                return Err(EngineError::ResourceExhausted {
-                    resource: "sparse override density",
-                });
+                return Ok(None);
             }
             let ord = UInt64Array::from_iter_values(positions.keys().copied());
             let array = arrow_select::interleave::interleave(
@@ -277,20 +318,24 @@ impl<S: DataObjects> Builder<'_, S> {
             statistics = RecordBatch::try_new(statistics.schema(), stats).map_err(corrupt)?;
             let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(ord), array])
                 .map_err(corrupt)?;
-            Some(self.encode(batch).await?)
+            let Some(file) = self.encode(batch).await? else {
+                return Ok(None);
+            };
+            Some(file)
         } else {
             None
         };
         let bytes =
             statistics.get_array_memory_size() + blooms.values().map(Vec::len).sum::<usize>();
-        Ok(Replacement {
+        Ok(Some(Replacement {
+            fields: dense_fields,
             prior: prior.clone(),
             statistics,
             dense,
             sparse,
             blooms,
             _lease: self.writer.reserve_artifact_metadata(bytes as u64)?,
-        })
+        }))
     }
 }
 
@@ -307,14 +352,17 @@ impl<S: DataObjects> Ready<S> {
         state: &mut FreezeState,
         file: &crate::format::FileState,
         overlay: &crate::index::snapshot::FileOverlay,
-        replacement: Option<&Replacement>,
+
         retired: &mut RetirementCandidates,
     ) -> Result<Option<zonemap::Entry>, EngineError> {
         let Some(object) = file.overrides().dynamic() else {
             return Ok(None);
         };
         let key = FileKey::from_file(file.data());
-        if replacement.is_some_and(|c| c.sparse.is_some()) {
+        if state
+            .objects
+            .contains_key(&format!("data-dynamic-{}", key.file_id()))
+        {
             return Ok(None);
         }
         let dirs = self
@@ -337,32 +385,56 @@ impl<S: DataObjects> Ready<S> {
             selection_cache: Some(self.table()?.service.queries.read_cache()),
         }
         .object_reader();
-        let saved = crate::write::readers::project_columns(
+        let limit = self.config.analytics_materialize_bytes() / 2;
+        let dynamic = self
+            .view
+            .schema()
+            .fields()
+            .iter()
+            .find(|f| matches!(f.logical_type, LogicalType::Dynamic))
+            .ok_or_else(|| corrupt("missing Dynamic field"))?;
+        let maximum = dirs.directory.maximum(dynamic.id, Some(key.file_id()));
+        let mut cursor = crate::write::readers::SparseCursor::open(
             &reader,
             object,
-            columns::sparse_schema(self.view.schema())?,
-            None,
-            self.config.analytics_materialize_bytes() / 2,
+            file.data().row_count(),
+            (limit / maximum.max(1)).clamp(1, crate::format::SELECTION_PAGE_ROWS as u64),
+            self.config.memory_bytes,
             state.deadline.ok_or_else(|| corrupt("sparse deadline"))?,
         )
         .await?;
-        columns::Sparse::decode(&saved, file.data().row_count())?;
-        let keep = arrow_array::BooleanArray::from_iter(
-            saved
+        let mut kept = Vec::new();
+        let mut changed = false;
+        let mut bytes = 0;
+        while let Some(saved) = cursor.next().await? {
+            let ords = saved
                 .column(0)
-                .as_primitive::<arrow_array::types::UInt64Type>()
-                .values()
-                .iter()
-                .map(|&n| Some(visible(overlay, n))),
-        );
-        if keep.true_count() == saved.num_rows() {
+                .as_primitive::<arrow_array::types::UInt64Type>();
+            let keep = arrow_array::BooleanArray::from_iter(
+                ords.values().iter().map(|&n| Some(visible(overlay, n))),
+            );
+            changed |= keep.true_count() != saved.num_rows();
+            if keep.true_count() > 0 {
+                let part =
+                    arrow_select::filter::filter_record_batch(&saved, &keep).map_err(corrupt)?;
+                bytes += part.get_array_memory_size() as u64;
+                // The deletion mask remains authoritative if the replacement
+                // cannot be encoded in this workspace. Compaction removes it.
+                if bytes > limit {
+                    return Ok(None);
+                }
+                kept.push(part);
+            }
+        }
+        if !changed {
             return Ok(None);
         }
-        let dynamic = if keep.true_count() == 0 {
+        let dynamic = if kept.is_empty() {
             None
         } else {
             let batch =
-                arrow_select::filter::filter_record_batch(&saved, &keep).map_err(corrupt)?;
+                arrow_select::concat::concat_batches(&kept[0].schema(), &kept).map_err(corrupt)?;
+            drop(kept);
             let files = self.writer.encode(batch)?.wait().await?;
             let [one] = files.as_slice() else {
                 return Ok(None);
@@ -419,6 +491,16 @@ impl<S: DataObjects> Ready<S> {
         let table = self.table()?;
         let _upload =
             crate::common::metrics::ElapsedMicros::start(&table.checkpoint_timings.upload_files_us);
+        let trimmed: BTreeMap<_, _> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.file.file_id().to_owned(), i))
+            .collect();
+        let changed: BTreeMap<_, _> = changes
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.key.clone(), i))
+            .collect();
         for (key, change) in staged {
             let id = key.file_id();
             let pos = files
@@ -433,30 +515,18 @@ impl<S: DataObjects> Ready<S> {
                 return Err(corrupt("override head changed"));
             }
             let mut fixed = change.prior.fixed().cloned();
-            let mut fields = Arc::from(change.prior.fields());
-            let mut dynamic = if let Some(i) = entries.iter().position(|e| e.file.file_id() == id) {
-                entries.swap_remove(i).overrides.dynamic().cloned()
-            } else {
-                change.prior.dynamic().cloned()
+            let fields = change.fields.clone();
+            let trim = trimmed.get(id).copied();
+            let mut dynamic = match trim {
+                Some(i) => entries[i].overrides.dynamic().cloned(),
+                None => change.prior.dynamic().cloned(),
             };
-            if let Some((file, ids)) = &change.dense {
-                if let Some(old) = &fixed {
-                    retired.push(&self.writer, old)?;
+            for (tag, slot) in [("fixed", &mut fixed), ("dynamic", &mut dynamic)] {
+                if let Some(object) = state.objects.get(&format!("data-{tag}-{id}"))
+                    && let Some(old) = slot.replace(object.clone())
+                {
+                    retired.push(&self.writer, &old)?;
                 }
-                fixed = Some(
-                    self.upload_column(state, format!("data-fixed-{id}"), file)
-                        .await?,
-                );
-                fields = ids.clone();
-            }
-            if let Some(file) = &change.sparse {
-                if let Some(old) = &dynamic {
-                    retired.push(&self.writer, old)?;
-                }
-                dynamic = Some(
-                    self.upload_column(state, format!("data-dynamic-{id}"), file)
-                        .await?,
-                );
             }
             for (&key, bytes) in &change.blooms {
                 let object = self
@@ -474,7 +544,8 @@ impl<S: DataObjects> Ready<S> {
             }
             entry.overrides = ColumnOverrides::new(fixed, fields, dynamic).map_err(format_error)?;
             entry.statistics = change.statistics.clone();
-            if let Some(update) = changes.iter_mut().find(|item| &item.key == key) {
+            if let Some(&i) = changed.get(key) {
+                let update = &mut changes[i];
                 update.value = update
                     .value
                     .take()
@@ -489,7 +560,11 @@ impl<S: DataObjects> Ready<S> {
                     value: Some(file.with_overrides(entry.overrides.clone())),
                 });
             }
-            entries.push(entry);
+            if let Some(i) = trim {
+                entries[i] = entry;
+            } else {
+                entries.push(entry);
+            }
         }
         Ok(())
     }

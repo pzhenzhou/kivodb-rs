@@ -217,12 +217,11 @@ impl Materializer {
                 .record(row.revision)
                 .ok_or_else(|| super::super::corrupt("missing captured winner revision"))?;
             if raw.record.is_assignment() {
-                let width = self.assignments.chunk_rows();
-                let n = row.payload_row as usize;
+                let (chunk, offset) = self.assignments.locate(row.payload_row);
                 groups
-                    .entry(n / width)
+                    .entry(chunk)
                     .or_default()
-                    .push((indices.len(), (n % width) as u64));
+                    .push((indices.len(), offset));
                 indices.push((0, 0));
                 continue;
             }

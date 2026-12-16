@@ -272,6 +272,7 @@ pub(in crate::write) struct RoundSnapshot {
 /// One capture of the checkpoint owner for automatic maintenance decisions.
 pub(in crate::write) struct MaintenanceCapture {
     pub(in crate::write) round: RoundSnapshot,
+    pub(in crate::write) target: Option<u64>,
     pub(in crate::write) pending: bool,
     pub(in crate::write) blocked: bool,
     /// Checkpoint objects are bound.

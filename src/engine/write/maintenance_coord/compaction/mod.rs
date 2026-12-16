@@ -122,6 +122,10 @@ async fn prepare_selection(
         moved_rows,
         excluded,
     } = update(table, |state| state.begin_selection(config, now))?;
+    let writer = &table.service.config.analytics_write;
+    settings.memory_bytes = settings
+        .memory_bytes
+        .min(writer.footer_bytes * writer.jobs as u64);
     // Keep the configured policy identity stable while the adaptive input budget changes.
     settings.min_budget_bytes = settings.min_budget_bytes.min(settings.input_bytes);
     let deadline = now + table.service.config.checkpoint.retry_round_timeout;

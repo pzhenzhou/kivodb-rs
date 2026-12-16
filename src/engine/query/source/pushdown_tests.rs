@@ -69,6 +69,7 @@ async fn adapter(batch: RecordBatch, visible: &[u64]) -> VortexDataSource {
     assert_eq!(file.footer().layout().nchildren(), 0);
     let excluded = (0..rows).filter(|row| !visible.contains(row)).collect();
     let source = Arc::new(VisibleFileSource {
+        ordered: false,
         history: None,
         path_filter: None,
         dtype: None,
@@ -928,6 +929,7 @@ async fn projected_row_index_survives_selection_ranges_splits_and_filters() {
     let dtype = projection.return_dtype(file.dtype()).unwrap();
     let schema = session.arrow().to_arrow_schema(&dtype).unwrap();
     let source = Arc::new(VisibleFileSource {
+        ordered: false,
         history: None,
         path_filter: Some(gt(col("value"), lit(8000u64))),
         dtype: Some(dtype),

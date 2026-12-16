@@ -82,14 +82,29 @@ impl<S: DataObjects + 'static> Ready<S> {
             }
         }
         let mut shards = Vec::new();
-        for (index, update) in updates.into_iter().enumerate() {
+        let mut pending = updates;
+        pending.reverse();
+        while let Some(update) = pending.pop() {
+            let index = shards.len();
             match update {
                 zonemap::Change::Reuse(shard) => shards.push(shard),
                 zonemap::Change::Build(shard) => {
                     let retention = self
                         .writer
                         .reserve_file_metadata(shard.memory_bytes() as u64)?;
-                    let bytes = shard.encode(caps).map_err(format_error)?;
+                    let bytes = match shard.encode(caps) {
+                        Err(crate::format::FormatError::ResourceExhausted(_))
+                            if shard.len() > 1 =>
+                        {
+                            let [left, right] = shard
+                                .bisect(&layout, self.view.schema().limits().max_key_bytes)
+                                .map_err(format_error)?;
+                            pending.push(zonemap::Change::Build(right));
+                            pending.push(zonemap::Change::Build(left));
+                            continue;
+                        }
+                        result => result.map_err(format_error)?,
+                    };
                     let object = self
                         .object(
                             state,

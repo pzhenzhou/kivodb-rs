@@ -535,13 +535,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 .map_err(format_error)?,
             );
             let overrides = if let Some(trimmed) = self
-                .trim_sparse(
-                    state,
-                    &file,
-                    overlay,
-                    self.cut.as_ref().and_then(|c| c.columns.get(key)),
-                    &mut retired,
-                )
+                .trim_sparse(state, &file, overlay, &mut retired)
                 .await?
             {
                 let refs = trimmed.overrides.clone();

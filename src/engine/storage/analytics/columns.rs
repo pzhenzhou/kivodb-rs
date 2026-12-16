@@ -10,13 +10,26 @@ use vortex::array::VortexSessionExecute;
 use vortex::array::expr::{col, pack};
 use vortex::arrow::ArrowSessionExt;
 use vortex::dtype::Nullability;
+use vortex::error::VortexError;
 use vortex::file::VortexFile;
+use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex::session::VortexSession;
 
 use crate::common::schema::{LogicalType, TableDef};
 use crate::domain::error::EngineError;
 use crate::domain::failure::corrupt;
 use crate::storage::relation::arrow_field;
+
+pub(crate) fn scan_error(error: VortexError) -> EngineError {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    while let Some(current) = cause {
+        if let Some(engine) = current.downcast_ref::<EngineError>() {
+            return engine.clone();
+        }
+        cause = current.source();
+    }
+    corrupt(error)
+}
 
 pub(crate) fn fixed_schema(def: &TableDef, ids: &[u64]) -> Result<Schema, EngineError> {
     let fields = ids
@@ -45,13 +58,10 @@ pub(crate) fn sparse_schema(def: &TableDef) -> Result<Schema, EngineError> {
     ]))
 }
 
-pub(crate) async fn project(
+pub(crate) fn scan(
     file: &VortexFile,
-    session: &VortexSession,
-    schema: Schema,
-    range: Range<u64>,
-    limit: u64,
-) -> Result<RecordBatch, EngineError> {
+    schema: &Schema,
+) -> Result<vortex::layout::scan::scan_builder::ScanBuilder<vortex::array::ArrayRef>, EngineError> {
     let projection = pack(
         schema
             .fields()
@@ -59,15 +69,30 @@ pub(crate) async fn project(
             .map(|f| (f.name().as_str(), col(f.name().as_str()))),
         Nullability::NonNullable,
     );
-    let mut stream = file
+    Ok(file
         .scan()
-        .map_err(corrupt)?
-        .with_row_range(range.clone())
-        .with_projection(projection.bind(file.dtype()).map_err(corrupt)?)
+        .map_err(scan_error)?
+        .with_projection(projection.bind(file.dtype()).map_err(scan_error)?))
+}
+
+pub(crate) async fn project(
+    file: &VortexFile,
+    session: &VortexSession,
+    schema: Schema,
+    range: Range<u64>,
+    indices: Option<&StrictSortedBuffer<u64>>,
+    limit: u64,
+) -> Result<RecordBatch, EngineError> {
+    let scan = scan(file, &schema)?;
+    let (scan, expected) = match indices {
+        Some(ids) => (scan.with_row_indices(ids.clone()), ids.len() as u64),
+        None => (scan.with_row_range(range.clone()), range.end - range.start),
+    };
+    let mut stream = scan
         .with_concurrency(1)
         .with_ordered(true)
         .into_array_stream()
-        .map_err(corrupt)?;
+        .map_err(scan_error)?;
     let target = Field::new("", DataType::Struct(schema.fields().clone()), false);
     let mut chunks = Vec::new();
     let mut bytes = 0u64;
@@ -75,18 +100,21 @@ pub(crate) async fn project(
         let a = session
             .arrow()
             .execute_arrow(
-                chunk.map_err(corrupt)?,
+                chunk.map_err(scan_error)?,
                 Some(&target),
                 &mut session.create_execution_ctx(),
             )
-            .map_err(corrupt)?;
+            .map_err(scan_error)?;
         bytes = bytes.saturating_add(a.get_array_memory_size() as u64);
         crate::domain::failure::bound("override projection", bytes, limit)?;
         chunks.push(RecordBatch::from(a.as_struct()));
     }
-    let batch =
-        arrow_select::concat::concat_batches(&Arc::new(schema), &chunks).map_err(corrupt)?;
-    if batch.num_rows() as u64 != range.end - range.start {
+    let batch = if chunks.len() == 1 {
+        chunks.pop().unwrap()
+    } else {
+        arrow_select::concat::concat_batches(&Arc::new(schema), &chunks).map_err(corrupt)?
+    };
+    if batch.num_rows() as u64 != expected {
         return Err(corrupt("short column projection"));
     }
     Ok(batch)
@@ -137,4 +165,21 @@ impl Sparse {
         arrow_select::interleave::interleave(&[base.as_ref(), self.values.as_ref()], &rows)
             .map_err(corrupt)
     }
+}
+
+#[test]
+fn projection_keeps_the_origin_failure() {
+    let err = EngineError::MaintenanceDeadline {
+        phase: "analytics reader",
+    };
+    let external = VortexError::External(
+        Box::new(err),
+        Box::new(std::backtrace::Backtrace::disabled()),
+    );
+    assert!(matches!(
+        scan_error(external),
+        EngineError::MaintenanceDeadline {
+            phase: "analytics reader"
+        }
+    ));
 }

@@ -85,6 +85,7 @@ async fn live_keys(table: &WriteTable, reader: &Reader<Memory>) -> Vec<u64> {
                 file,
                 schema: view.schema().clone(),
                 output_bytes: 4 << 20,
+                workspace_bytes: 4 << 20,
                 deadline: Instant::now() + Duration::from_secs(30),
                 lease: Retained::new(()),
             },

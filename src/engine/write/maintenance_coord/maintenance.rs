@@ -333,6 +333,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
         round,
         pending,
         blocked,
+        target,
         bound,
         attempts,
         failure,
@@ -432,6 +433,10 @@ pub(super) async fn turn(table: &Arc<Table>) {
     if let Some(error) = failure {
         // These permits are known temporary competition, not a static capacity failure.
         use crate::write::checkpoint_dispatch::{HandoffCapacity, handoff_capacity};
+        // No pending CAS, no active owner. Only unpublished aggregate
+        // pressure may change the next complete-revision prefix.
+        let retry =
+            target.filter(|&end| !round.compacting && end > c && aggregate_pressure(&error));
         let quota = handoff_capacity(&error);
         if let Some(ref quota) = quota {
             let available = match quota {
@@ -464,7 +469,8 @@ pub(super) async fn turn(table: &Arc<Table>) {
                     .defer_checkpoint_capacity(error, cfg, Instant::now());
                 return;
             }
-        } else if !matches!(error, EngineError::PublicationExcluded { .. })
+        } else if retry.is_none()
+            && !matches!(error, EngineError::PublicationExcluded { .. })
             && !matches!(error.retry_class(), RetryClass::Transient)
         {
             table
@@ -483,7 +489,23 @@ pub(super) async fn turn(table: &Arc<Table>) {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear_round_failure();
-                if quota.is_none() && !matches!(error, EngineError::PublicationExcluded { .. }) {
+                if let Some(end) = retry {
+                    let Ok(mut p) = table.publication.lock() else {
+                        mark_service_failed(&table.service);
+                        return;
+                    };
+                    p.index.retry_cut = Some((c + ((end - c) / 2).max(1), end == c + 1));
+                    drop(p);
+                    if end == c + 1 {
+                        table
+                            .maintenance
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .defer_checkpoint_capacity(error, cfg, Instant::now());
+                    }
+                } else if quota.is_none()
+                    && !matches!(error, EngineError::PublicationExcluded { .. })
+                {
                     table
                         .maintenance
                         .lock()
@@ -538,4 +560,21 @@ fn result_records(runs: &RunStore, view: &ReadView) -> usize {
             _ => 0,
         });
     persisted.saturating_add(runs.uncheckpointed_result_count(view.checkpoint()))
+}
+
+fn aggregate_pressure(e: &EngineError) -> bool {
+    match e {
+        EngineError::ReservationRejected(r) => {
+            matches!(r.dimension, "file metadata" | "file temporary")
+        }
+        EngineError::ResourceExhausted {
+            resource: "analytics temporary files" | "checkpoint sort temporary capacity",
+        }
+        | EngineError::CheckpointCapacity {
+            resource:
+                "analytics manifest retirement candidates" | "analytics manifest" | "cut file masks",
+            ..
+        } => true,
+        _ => false,
+    }
 }

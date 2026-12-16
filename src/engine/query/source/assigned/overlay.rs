@@ -85,6 +85,7 @@ impl BaseScan {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream, EngineError> {
         let PreparedRows {
+            ordered,
             opened,
             selection,
             rows,
@@ -131,6 +132,7 @@ impl BaseScan {
                 path_filter.is_some(),
             );
             let source = Arc::new(VisibleFileSource {
+                ordered,
                 #[cfg(test)]
                 history: Some(file.visibility.schema.identity().clone()),
                 path_filter,
@@ -215,7 +217,13 @@ impl BaseScan {
             .slots_or_all(options.stored.fields().len());
         let plan = build_virtual_vortex_plan(&slots, options.stored, &inferred, &file.visibility)?;
         let persisted = self
-            .persisted(file, &plan.output_builds, rows.clone(), &charge)
+            .persisted(
+                file,
+                &plan.output_builds,
+                rows.clone(),
+                ordered.then_some(&selection),
+                &charge,
+            )
             .await?;
         let projection = Some(plan.pack_expr);
         let dtype = projection
@@ -246,6 +254,7 @@ impl BaseScan {
             path_filter.is_some(),
         );
         let source = Arc::new(VisibleFileSource {
+            ordered,
             #[cfg(test)]
             history: Some(file.visibility.schema.identity().clone()),
             path_filter,

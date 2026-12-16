@@ -583,27 +583,45 @@ impl UpdateSegment {
         }
     }
 
-    fn remap_locations(
-        &mut self,
-        input: &FileKey,
-        outputs: &[crate::storage::analytics::FileState],
-        lookup: &mut impl FnMut(u64) -> Result<(usize, u64), EngineError>,
-    ) -> Result<(), EngineError> {
-        let pinned = self.base_locations.clone();
-        for (key, _) in pinned.iter().filter(|(_, loc)| &loc.file == input) {
-            let loc = self
-                .base_locations
-                .get_mut(key)
-                .expect("cached predecessor");
-            let (target, ordinal) = lookup(loc.ordinal)?;
-            let file = outputs
-                .get(target)
-                .filter(|f| ordinal < f.data().row_count())
-                .ok_or_else(|| corrupt("invalid remap location"))?;
-            loc.file = FileKey::from_file(file.data());
-            loc.ordinal = ordinal;
+    // Base locations are keyed by PK. Column tiles can also contain
+    // assignments hidden by later deletes. Visit their union in file order.
+    fn relocation(
+        &self,
+        file: &FileKey,
+        rows: usize,
+        mut lookup: impl FnMut(u64) -> Result<(usize, u64), EngineError>,
+        limit: u64,
+    ) -> Result<Vec<(u64, usize, u64)>, EngineError> {
+        use arrow_buffer::{BooleanBufferBuilder, bit_util};
+        let mask = bit_util::round_upto_multiple_of_64(rows.div_ceil(8)) as u64;
+        let pressure = || EngineError::ResourceExhausted {
+            resource: "compaction patch remap",
+        };
+        if mask > limit {
+            return Err(pressure());
         }
-        Ok(())
+        let mut seen = BooleanBufferBuilder::new(rows);
+        seen.advance(rows);
+        for loc in self.base_locations.values().filter(|loc| &loc.file == file) {
+            seen.set_bit(loc.ordinal as usize, true);
+        }
+        let source = Container::Base(file.clone());
+        for id in self.columns.keys() {
+            for (ordinal, _, _) in self.assigned_rows(*id, &source) {
+                seen.set_bit(ordinal as usize, true);
+            }
+        }
+        let selected = seen.finish();
+        let count = selected.count_set_bits();
+        if count as u64 * 24 > limit - mask {
+            return Err(pressure());
+        }
+        let mut positions = Vec::with_capacity(count);
+        for ordinal in selected.set_indices() {
+            let (target, row) = lookup(ordinal as u64)?;
+            positions.push((ordinal as u64, target, row));
+        }
+        Ok(positions)
     }
 
     /// Same-C compaction changes coordinates only. The replacement file has
@@ -611,13 +629,35 @@ impl UpdateSegment {
     pub(super) fn remap(
         &mut self,
         def: &TableDef,
-        input: &FileKey,
+        state: &crate::storage::analytics::FileState,
         outputs: &[crate::storage::analytics::FileState],
-        mut lookup: impl FnMut(u64) -> Result<(usize, u64), EngineError>,
+        lookup: impl FnMut(u64) -> Result<(usize, u64), EngineError>,
         limit: u64,
     ) -> Result<u64, EngineError> {
-        self.remap_locations(input, outputs, &mut lookup)?;
-        let source = Container::Base(input.clone());
+        let input = FileKey::from_file(state.data());
+        let positions =
+            self.relocation(&input, state.data().row_count() as usize, lookup, limit)?;
+        let limit = limit - positions.len() as u64 * 24;
+        let resolve = |ordinal| {
+            let i = positions
+                .binary_search_by_key(&ordinal, |p| p.0)
+                .expect("collected input ordinal");
+            let (_, target, row) = positions[i];
+            let file = outputs
+                .get(target)
+                .filter(|f| row < f.data().row_count())
+                .ok_or_else(|| corrupt("assignment mapping outside output"))?;
+            Ok::<_, EngineError>((FileKey::from_file(file.data()), row))
+        };
+        let pinned = self.base_locations.clone();
+        for (key, old) in pinned.iter().filter(|(_, loc)| loc.file == input) {
+            let loc = self
+                .base_locations
+                .get_mut(key)
+                .expect("cached predecessor");
+            (loc.file, loc.ordinal) = resolve(old.ordinal)?;
+        }
+        let source = Container::Base(input);
         let mut work = 0u64;
         for id in self.columns.keys().copied().collect::<Vec<_>>() {
             let windows = self.columns.get_mut(&id).expect("existing field");
@@ -638,13 +678,8 @@ impl UpdateSegment {
                     });
                 }
                 for (row, ordinal) in tile.physical_rows(key.1) {
-                    let (target, ord) = lookup(ordinal)?;
-                    let output = outputs
-                        .get(target)
-                        .filter(|o| ord < o.data().row_count())
-                        .ok_or_else(|| corrupt("assignment mapping outside output"))?;
-                    let (window, offset) =
-                        Container::Base(FileKey::from_file(output.data())).locate(ord);
+                    let (file, ord) = resolve(ordinal)?;
+                    let (window, offset) = Container::Base(file).locate(ord);
                     changes.entry(window).or_default().insert(offset, row);
                 }
                 for (dest, rows) in changes {

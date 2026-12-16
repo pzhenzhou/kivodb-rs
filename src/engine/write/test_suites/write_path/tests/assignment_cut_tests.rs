@@ -367,3 +367,230 @@ async fn sparse_override_gc_keeps_pins_and_sweeps_last_deletion() {
     assert!(!objects.objects.lock().unwrap().contains_key(&key));
     db.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assignment_only_checkpoint_cuts_complete_mutation_prefixes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = configured(&dir);
+    cfg.checkpoint.batch_rows = 2;
+    let db = Database::initialize(Arc::new(Memory::default()), cfg, "db".into())
+        .await
+        .unwrap();
+    let id = events(&db).await;
+    let w = db.writer(&id).unwrap();
+    w.put(Put::new(cols(&[1], Some(&[9]), Some(&[Some("zero")]))))
+        .await
+        .unwrap();
+    checkpoint(&w).await;
+    for value in ["a", "b", "c", "d", "e"] {
+        let done = w
+            .update(Update::new(cols(&[1], None, Some(&[Some(value)]))))
+            .await
+            .unwrap();
+        w.await_queryable(done.revision()).await.unwrap();
+    }
+    assert!(w.read_view().unwrap().roots().primary().is_empty());
+    for target in [3, 5, 6] {
+        checkpoint(&w).await;
+        assert_eq!(w.progress().unwrap().checkpoint().revision, target);
+        assert_eq!(rows(&w, "").await, [(1, 9, Some("e".into()))]);
+    }
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_split_reversed_assignment_reads_only_the_missing_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = configured(&dir);
+    cfg.checkpoint.rows_per_file = 16384;
+    cfg.checkpoint.memory_bytes = 64 << 20;
+    cfg.write.maintenance_bytes = 1 << 30;
+    let db = Database::initialize(Arc::new(Memory::default()), cfg, "db".into())
+        .await
+        .unwrap();
+    let spec: TableSpec = serde_json::from_value(serde_json::json!({
+        "name":"siblings","columns":{"id":{"type":"int64"},"a":{"type":"utf8"},"b":{"type":"utf8"}},
+        "keys":{"pk":["id"],"pair":["a","b"]},"primary_key":"pk"
+    }))
+    .unwrap();
+    let id = db
+        .catalog()
+        .create_table(
+            spec,
+            CreateOptions {
+                operation_id: "siblings".into(),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap()
+        .identity;
+    let w = db.writer(&id).unwrap();
+    for n in 0..12 {
+        let keys = n * 1024..(n + 1) * 1024;
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int64Array::from_iter_values(keys.clone())) as ArrayRef,
+            ),
+            ("a", Arc::new(StringArray::from(vec!["a"; 1024]))),
+            (
+                "b",
+                Arc::new(StringArray::from_iter_values(
+                    keys.map(|k| format!("{k:0160}")),
+                )),
+            ),
+            ("value", Arc::new(StringArray::from(vec!["doc"; 1024]))),
+        ])
+        .unwrap();
+        w.put(Put::new(batch)).await.unwrap();
+    }
+    checkpoint(&w).await;
+    let long = "x".repeat(w.read_view().unwrap().schema().limits().max_key_bytes * 3 / 5);
+    let update = |field, values: Vec<&str>| {
+        Update::new(
+            RecordBatch::try_from_iter([
+                ("id", Arc::new(Int64Array::from(vec![12287, 0])) as ArrayRef),
+                (field, Arc::new(StringArray::from(values))),
+            ])
+            .unwrap(),
+        )
+    };
+    w.update(update("b", vec![&long, "b"])).await.unwrap();
+    checkpoint(&w).await;
+    let files = w
+        .read_view()
+        .unwrap()
+        .directories()
+        .unwrap()
+        .files
+        .as_ref()
+        .unwrap()
+        .files()
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(files[0].overrides().fixed().is_some());
+    let hooks = &w.inner.service.queries.hooks.mutation;
+    hooks.lock().unwrap().projections = Some(Vec::new());
+    // The two long components fit only on different keys. Swapping the
+    // fetched sibling slots reverses both decisions.
+    w.update(update("a", vec!["a", &long])).await.unwrap();
+    let before = w.progress().unwrap().ingested();
+    assert!(w.update(update("a", vec![&long, "a"])).await.is_err());
+    assert_eq!(w.progress().unwrap().ingested(), before);
+    let seen = hooks.lock().unwrap().projections.take().unwrap();
+    assert_eq!(seen, [["b"], ["b"]]);
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compaction_streams_and_remaps_multi_column_assignments() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = configured(&dir);
+    c.checkpoint.rows_per_file = 16384;
+    c.checkpoint.memory_bytes = 64 << 20;
+    c.write.maintenance_bytes = 1 << 30;
+    let objects = Arc::new(Memory::default());
+    let db = Database::initialize(objects.clone(), c, "db".into())
+        .await
+        .unwrap();
+    let spec: TableSpec = serde_json::from_value(serde_json::json!({
+        "name":"metrics","columns":{"id":{"type":"int64"},"x":{"type":"int64"},
+        "y":{"type":"int64"},"z":{"type":"int64"}},"keys":{"pk":["id"]},"primary_key":"pk"
+    }))
+    .unwrap();
+    let id = db
+        .catalog()
+        .create_table(
+            spec,
+            CreateOptions {
+                operation_id: "metrics".into(),
+                if_not_exists: false,
+            },
+        )
+        .await
+        .unwrap()
+        .identity;
+    let w = db.writer(&id).unwrap();
+    let keys = (0..8192i64).collect::<Vec<_>>();
+    let batch = |ids: &[i64], delta: i64| {
+        let ints =
+            |n| Arc::new(Int64Array::from_iter_values(ids.iter().map(|i| i + n))) as ArrayRef;
+        let mut cols = vec![
+            ("id", ints(0)),
+            ("x", ints(delta)),
+            ("y", ints(delta + 1)),
+            ("z", ints(delta + 2)),
+        ];
+        if delta == 0 {
+            cols.push(("value", Arc::new(StringArray::from(vec!["old"; ids.len()]))));
+        }
+        RecordBatch::try_from_iter(cols).unwrap()
+    };
+    w.put(Put::new(batch(&keys, 0))).await.unwrap();
+    checkpoint(&w).await;
+    w.update(Update::new(batch(&keys[..1], 1))).await.unwrap();
+    checkpoint(&w).await;
+    let view = w.read_view().unwrap();
+    let files = view
+        .directories()
+        .unwrap()
+        .files
+        .as_ref()
+        .unwrap()
+        .files()
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(files[0].overrides().fixed().is_some());
+    use crate::write::lanes::MaintenanceHost;
+    crate::write::tests::until(|| w.inner.try_claim_maintenance()).await;
+    w.inner.begin_maintenance_turn();
+    objects.ranges.lock().unwrap().requests.clear();
+    w.set_compaction_enabled(true).unwrap();
+    w.request_compaction().unwrap().wait().await.unwrap();
+    let mut ranges = objects
+        .ranges
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|r| r.key.as_str() == files[0].data().data().key())
+        .map(|r| (r.range.start, r.range.end))
+        .collect::<Vec<_>>();
+    ranges.sort_unstable();
+    assert!(!ranges.is_empty());
+    let repeats = ranges
+        .windows(2)
+        .filter(|pair| pair[0].1 > pair[1].0)
+        .count();
+    for part in keys.chunks(1024) {
+        w.update(Update::new(batch(part, 3))).await.unwrap();
+    }
+    w.await_queryable(w.progress().unwrap().ingested())
+        .await
+        .unwrap();
+    crate::write::compaction::test_commit_limits(&w.inner, [u64::MAX, 16384, u64::MAX]);
+    let result = w.publish_checkpoint().unwrap().wait().await;
+    w.inner.release_maintenance();
+    let orphans = w.maintenance_sample().orphan_rounds;
+    assert!(
+        result.is_ok(),
+        "{result:?}, orphans={orphans}, overlapping reads={repeats}"
+    );
+    assert_eq!(orphans, 0);
+    assert_eq!(repeats, 0, "overlapping compaction reads");
+    assert_eq!(w.read_view().unwrap().checkpoint(), view.checkpoint());
+    w.discard_local_checkpoint().await.unwrap();
+    let mut cursor = w
+        .query(QueryRequest::new(
+            "SELECT id FROM metrics WHERE x=id+3 AND y=id+4 AND z=id+5",
+        ))
+        .await
+        .unwrap();
+    let mut count = 0;
+    while let Some(b) = cursor.next().await.unwrap() {
+        count += b.num_rows();
+    }
+    assert_eq!(count, keys.len());
+    db.close().await.unwrap();
+}
