@@ -187,9 +187,10 @@ impl IncrementCache {
                 let workspace = delta_pin.records().try_fold(0_u64, |sum, raw| {
                     sum.checked_add(raw.q_workspace).ok_or_else(memory_error)
                 })?;
-                let built = snapshot::build(
+                let built = snapshot::build_at(
                     &start_roots,
                     parts.view.schema(),
+                    parts.view.directories().map(AsRef::as_ref),
                     &delta_pin,
                     &resolution_budget(&write, workspace),
                     &cancelled,

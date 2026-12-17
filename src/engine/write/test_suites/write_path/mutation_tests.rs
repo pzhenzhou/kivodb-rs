@@ -491,7 +491,7 @@ async fn update_lookup_does_not_block_concurrent_put() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn concurrent_conflicting_update_relooks_up_and_preserves_both_columns() {
+async fn independent_assignment_repairs_membership_and_recaptures_trimmed_intervals() {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
@@ -553,11 +553,11 @@ async fn concurrent_conflicting_update_relooks_up_and_preserves_both_columns() {
             checkpoint(&w).await;
             assert_eq!(w.progress().unwrap().checkpoint().revision, 2);
         }
-        // A trimmed interval must force the same relookup as an explicit conflict.
+        // Only an interval trimmed by the advancing checkpoint needs recapture.
         w.inner.hooks.mutation_lookup_resume.notify_waiters();
         m2.wait().await.unwrap();
         assert_eq!(rows(&w, "").await, vec![(1, 99, Some("from-m2".into()))]);
-        assert_eq!(w.write_totals().mutation_relookups, 1);
+        assert_eq!(w.write_totals().mutation_relookups, u64::from(trim));
         let projections = w
             .inner
             .service
@@ -569,10 +569,10 @@ async fn concurrent_conflicting_update_relooks_up_and_preserves_both_columns() {
             .projections
             .take()
             .unwrap();
-        assert_eq!(projections.len(), 3);
-        assert_eq!(projections[0], projections[2]);
-        assert!(!projections[0].iter().any(|name| name == "value"));
-        assert!(!projections[1].iter().any(|name| name == "rank"));
+        // Only the rank relocation needs the old value.
+        assert_eq!(projections.len(), 1);
+        assert!(projections[0].iter().any(|name| name == "value"));
+        assert!(!projections[0].iter().any(|name| name == "rank"));
         db.close().await.unwrap();
     }
 }

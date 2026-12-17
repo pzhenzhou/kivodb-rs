@@ -132,6 +132,7 @@ pub(crate) struct Builder<S: DataObjects> {
 struct FreezeState {
     exact: Option<Arc<crate::directory::checkpoint::PendingVersion>>,
     data: LocalData,
+    columns: BTreeMap<String, Arc<EncodedFile>>,
     artifacts: BTreeMap<String, Arc<EncodedFile>>,
     objects: BTreeMap<String, Arc<ObjectRef>>,
     packs: BTreeMap<String, pack::PackProposal>,
@@ -195,11 +196,20 @@ impl<S: DataObjects + 'static> Ready<S> {
     ) -> Result<(), EngineError> {
         #[derive(Clone, Copy)]
         enum Target {
+            Override,
             Data(usize),
             Sparse(usize),
             Bloom(usize, usize),
         }
         let mut jobs = Vec::new();
+        for (name, file) in &state.columns {
+            jobs.push((
+                Target::Override,
+                name.clone(),
+                ObjectKind::Data,
+                file.clone(),
+            ));
+        }
         for (file_idx, file) in state.data.files.iter().enumerate() {
             let data_name = format!("data-{}", file.id);
             if !state.objects.contains_key(&data_name)
@@ -280,9 +290,12 @@ impl<S: DataObjects + 'static> Ready<S> {
             while let Some(result) = uploads.next().await {
                 match result {
                     Ok((target, name, object)) => {
-                        state.objects.insert(name, object);
+                        state.objects.insert(name.clone(), object);
                         // Immediately release the local temporary file once S3 confirms it.
                         match target {
+                            Target::Override => {
+                                state.columns.remove(&name);
+                            }
                             Target::Data(i) => {
                                 state.data.files[i].data.take();
                             }
@@ -454,6 +467,8 @@ pub(in crate::write) use freeze::{UncoveredFixture, register_uncovered_fixture};
 
 mod attachments;
 mod build;
+mod columns;
+mod consolidate;
 mod cut;
 mod directory;
 mod freeze;

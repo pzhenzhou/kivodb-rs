@@ -116,6 +116,8 @@ pub(in crate::write) struct IndexState {
     pub checkpoint_raw_bytes: u64,
     pub view: Arc<ReadView>,
     pub anchor_epoch: u64,
+    /// Target and row-only placement for an unpublished capacity retry.
+    pub retry_cut: Option<(u64, bool)>,
     pub anchors: VecDeque<CheckpointAnchor>,
     pub anchor_raw_bytes: u64,
     pub anchor_rows: u64,
@@ -161,6 +163,7 @@ impl IndexState {
                 tail,
             }),
             anchor_epoch: 0,
+            retry_cut: None,
             anchors: VecDeque::new(),
             anchor_raw_bytes: 0,
             anchor_rows: 0,

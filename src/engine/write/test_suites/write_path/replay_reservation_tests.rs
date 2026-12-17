@@ -660,3 +660,41 @@ async fn low_fanout_admits_over_four_hundred_thousand_distinct_keys() {
     assert_eq!(t.read_view().unwrap().roots().primary().len(), 400100);
     tests::close(&service, &tables).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assignment_after_delete_is_corrupt_even_before_another_put() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = tests::config(&dir);
+    let def = tests::definition("assignment_liveness");
+    let first = put_record(&config, &def, 1, vec![1]);
+    let mut assign = put_record(&config, &def, 3, vec![1]);
+    let RecordBody::Data {
+        payload,
+        mutations,
+        effect_digest,
+        ..
+    } = &mut assign.body
+    else {
+        unreachable!()
+    };
+    let deleted = delete(&def, 2, keys(&def, payload.as_ref().unwrap()));
+    mutations[0].kind = MutationKind::Assign;
+    let checked = crate::storage::ValidatedBatch::try_new(payload.take().unwrap()).unwrap();
+    *payload = Some(
+        checked
+            .assignment(&def, arrow_array::UInt64Array::from(vec![0]))
+            .unwrap()
+            .into_batch(),
+    );
+    *effect_digest = Some(input::assignment::digest(&def, mutations, payload.as_ref()).unwrap());
+    let last = put_record(&config, &def, 4, vec![1]);
+    let recovered = recover(&config, def, vec![first, deleted, assign, last]).await;
+    assert!(recovered.result.is_ok(), "{:?}", recovered.result);
+    let table = recovered.table.clone();
+    let error = task::spawn_blocking(move || table.index_recovery())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(error, EngineError::Corruption { .. }), "{error:?}");
+    recovered.close().await;
+}

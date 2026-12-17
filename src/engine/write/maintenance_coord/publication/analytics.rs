@@ -368,12 +368,28 @@ async fn pre_resolve_survivors(
         }
         view
     };
+    let queryable = pre_view.queryable;
     let source = pre_view.roots.clone();
     let checkpoint = snapshot.checkpoint;
-    let mut rebased = super::on_cpu(table, move || source.rebase_survivors(checkpoint)).await?;
-    if rebased.primary().is_empty() {
-        return Ok(None);
-    }
+    let schema = pre_view.schema.clone();
+    let pin = pre_view
+        .tail()
+        .subinterval(checkpoint, pre_view.queryable())?;
+    let dirs = snapshot.clone();
+    let limit = table.service.config.write.index_workspace_bytes;
+    let mut rebased = super::on_cpu(table, move || {
+        let mut roots = source.rebase_survivors(checkpoint);
+        roots.rebind(
+            &schema,
+            &dirs,
+            &pin,
+            pre_view.roots(),
+            pre_view.directories().map(AsRef::as_ref),
+            limit,
+        )?;
+        Ok::<_, EngineError>(roots)
+    })
+    .await??;
     let mask_bytes = indexing::resolve_base(
         table,
         crate::index::snapshot::BaseInput::Rebased,
@@ -384,7 +400,7 @@ async fn pre_resolve_survivors(
     )
     .await?;
     Ok(Some(PreResolvedSurvivors {
-        queryable: pre_view.queryable,
+        queryable,
         resolved: rebased,
         mask_bytes,
     }))
@@ -422,53 +438,57 @@ async fn prepare_analytics(
         let schema = previous.schema.clone();
         let permit = cpu(table).await?;
         let limit = table.service.config.compaction.memory_bytes;
-        let (roots, rows) = task::spawn_blocking(move || {
-            let _permit = permit;
-            let _workspace = workspace;
-            let mut readers = Vec::with_capacity(relocation.mapping.inputs.len());
-            for index in 0..relocation.mapping.inputs.len() {
-                readers.push(None);
-                // Open lazily: an untouched input does not require mapping I/O.
-                if roots
-                    .base_overlay()
-                    .contains_key(&FileKey::from_file(relocation.mapping.inputs[index].data()))
-                {
-                    let mut reader = relocation.mapping.open(index)?;
-                    reader.work = Some(relocation.page_work.clone());
-                    readers[index] = Some(reader);
-                }
-            }
-            roots.remap_overlay(
-                &schema,
-                &relocation.mapping.inputs,
-                &relocation.outputs,
-                |input, old| {
-                    if tokio::time::Instant::now() >= deadline {
-                        return Err(EngineError::MaintenanceDeadline {
-                            phase: "compaction overlay",
-                        });
-                    }
-                    let position = readers[input]
-                        .as_mut()
-                        .ok_or_else(|| checkpoint::corrupt("missing overlay mapping reader"))?
-                        .lookup(old)?;
-                    if relocation
-                        .deleted
-                        .get(position.output)
-                        .is_none_or(|deleted| deleted.binary_search(&position.ordinal).is_ok())
+        let (roots, rows) =
+            task::spawn_blocking(move || {
+                let _permit = permit;
+                let _workspace = workspace;
+                let mut readers = Vec::with_capacity(relocation.mapping.inputs.len());
+                for index in 0..relocation.mapping.inputs.len() {
+                    readers.push(None);
+                    // Open lazily: an untouched input does not require mapping I/O.
+                    if roots
+                        .base_overlay()
+                        .contains_key(&FileKey::from_file(relocation.mapping.inputs[index].data()))
+                        || roots.updates().contains(&crate::index::Container::Base(
+                            FileKey::from_file(relocation.mapping.inputs[index].data()),
+                        ))
                     {
-                        return Err(checkpoint::corrupt(
-                            "compaction overlay maps deleted output",
-                        ));
+                        let mut reader = relocation.mapping.open(index)?;
+                        reader.work = Some(relocation.page_work.clone());
+                        readers[index] = Some(reader);
                     }
-                    Ok((position.output, position.ordinal))
-                },
-                handoff,
-                limit,
-            )
-        })
-        .await
-        .map_err(error)??;
+                }
+                roots.remap_overlay(
+                    &schema,
+                    &relocation.mapping.inputs,
+                    &relocation.outputs,
+                    |input, old| {
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(EngineError::MaintenanceDeadline {
+                                phase: "compaction overlay",
+                            });
+                        }
+                        let position = readers[input]
+                            .as_mut()
+                            .ok_or_else(|| checkpoint::corrupt("missing overlay mapping reader"))?
+                            .lookup(old)?;
+                        if relocation
+                            .deleted
+                            .get(position.output)
+                            .is_none_or(|deleted| deleted.binary_search(&position.ordinal).is_ok())
+                        {
+                            return Err(checkpoint::corrupt(
+                                "compaction overlay maps deleted output",
+                            ));
+                        }
+                        Ok((position.output, position.ordinal))
+                    },
+                    handoff,
+                    limit,
+                )
+            })
+            .await
+            .map_err(error)??;
         #[cfg(test)]
         table
             .analytics_overlay_rows

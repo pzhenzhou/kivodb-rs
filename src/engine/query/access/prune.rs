@@ -61,6 +61,9 @@ impl PruningColumns {
 /// One container per file, in Snapshot::files() order. Physical statistics
 /// cover visible rows even after deletions, so their bounds remain conservative.
 pub(super) struct ZonemapStatistics<'a> {
+    pub(super) updates: &'a crate::index::UpdateSegment,
+    pub(super) containers: &'a HashMap<&'a str, &'a crate::index::Container>,
+    pub(super) dynamic: Option<u64>,
     pub(super) snapshot: &'a zonemap::Snapshot,
     pub(super) files: &'a [zonemap::FileRow<'a>],
     pub(super) columns: &'a PruningColumns,
@@ -74,6 +77,13 @@ impl ZonemapStatistics<'_> {
         if let Some(path) = self.columns.dynamic.get(&column.name) {
             let unknown = path.null_scalar(kind)?;
             return ScalarValue::iter_to_array(self.files.iter().map(|f| {
+                if self.dynamic.is_some_and(|id| {
+                    self.containers
+                        .get(f.id)
+                        .is_some_and(|c| self.updates.touches(c, id))
+                }) {
+                    return unknown.clone();
+                }
                 path.value(self.snapshot, f.id, kind)
                     .unwrap_or_else(|| unknown.clone())
             }))
@@ -98,10 +108,40 @@ impl ZonemapStatistics<'_> {
         // Concatenation failure means this optional statistic cannot prove
         // exclusion. It does not alter the selected file list.
         let values = concat::concat(&arrays?).ok()?;
-        match self.selection {
-            Some(selection) => take::take(values.as_ref(), selection, None).ok(),
-            None => Some(values),
+        let values = match self.selection {
+            Some(selection) => take::take(values.as_ref(), selection, None).ok()?,
+            None => values,
+        };
+        let id = path.0[0];
+        if !self
+            .containers
+            .values()
+            .any(|c| self.updates.touches(c, id))
+        {
+            return Some(values);
         }
+        let unknown = ScalarValue::try_from(expected).ok()?;
+        let mut result = Vec::with_capacity(self.files.len());
+        for (index, file) in self.files.iter().enumerate() {
+            let mut value = ScalarValue::try_from_array(&values, index).ok()?;
+            if let Some(c) = self.containers.get(file.id)
+                && self.updates.touches(c, id)
+            {
+                if matches!(kind, Statistic::Nulls) || path.0.len() > 1 {
+                    value = unknown.clone();
+                } else if !value.is_null() {
+                    let minimum = matches!(kind, Statistic::Min);
+                    for (array, at) in self.updates.bounds(id, c, minimum) {
+                        let candidate = ScalarValue::try_from_array(array, at).ok()?;
+                        if (minimum && candidate < value) || (!minimum && candidate > value) {
+                            value = candidate
+                        }
+                    }
+                }
+            }
+            result.push(value);
+        }
+        ScalarValue::iter_to_array(result).ok()
     }
 }
 
@@ -155,11 +195,18 @@ impl PruningStatistics for ZonemapStatistics<'_> {
         Some(BooleanArray::from(
             filters
                 .iter()
-                .map(|filter| {
+                .zip(self.files)
+                .map(|(filter, file)| {
                     let filter = filter.as_ref()?;
                     hashes
                         .iter()
-                        .all(|&hash| !filter.may_contain_hash(hash))
+                        .all(|&hash| {
+                            !filter.may_contain_hash(hash)
+                                && !self
+                                    .containers
+                                    .get(file.id)
+                                    .is_some_and(|c| self.updates.may_contain(path.0[0], c, hash))
+                        })
                         .then_some(false)
                 })
                 .collect::<Vec<_>>(),

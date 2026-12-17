@@ -255,6 +255,7 @@ async fn analytics_compaction_full_delete_requires_exact_eof() {
         file: dead,
         schema: old.schema().clone(),
         output_bytes: 4 << 20,
+        workspace_bytes: 4 << 20,
         deadline: Instant::now() + Duration::from_secs(30),
         lease: Retained::new(()),
     };
@@ -339,6 +340,7 @@ async fn analytics_compaction_rejects_repeated_ordinal_across_batches() {
             file,
             schema: view.schema().clone(),
             output_bytes: 4 << 20,
+            workspace_bytes: 4 << 20,
             deadline: Instant::now() + Duration::from_secs(30),
             lease: Retained::new(()),
         },
@@ -650,5 +652,60 @@ async fn analytics_compaction_catalog_capacity_pauses_only_compaction() {
     assert_eq!(sample.catalog_bytes, 0);
     assert!(sample.recovery.is_some());
     compaction_flush_values(&table, vec![3]).await;
+    table.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_checkpoint_remaps_assignments_without_a_deletion_overlay() {
+    use crate::write::lanes::MaintenanceHost;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = publication_tests::configured(&dir);
+    c.compaction.enabled = true;
+    c.write.maintenance_bytes += c.compaction.memory_bytes;
+    let (_service, table, _memory, reader) = setup(&c).await;
+    compaction_flush_values(&table, vec![1, 2, 3]).await;
+    compaction_flush_values(&table, vec![2, 3]).await;
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let files = fixture_files(&reader, snapshot.clone()).await;
+    crate::write::tests::until(|| table.inner.try_claim_maintenance()).await;
+    table.inner.begin_maintenance_turn();
+    table
+        .bind_analytics_compaction(Readers {
+            files: Arc::new(FilesFixture {
+                snapshot: snapshot.clone(),
+                files,
+            }),
+            rows: reader,
+        })
+        .await
+        .unwrap();
+    table.request_compaction().unwrap().wait().await.unwrap();
+    let result = table
+        .update(crate::api::Update::new(batch(vec![1]).records))
+        .await
+        .unwrap();
+    table.await_queryable(result.revision()).await.unwrap();
+    let old = table.read_view().unwrap();
+    assert!(old.roots().base_overlay().is_empty());
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    table.inner.release_maintenance();
+    let new = table.read_view().unwrap();
+    assert_eq!(new.checkpoint(), snapshot.checkpoint);
+    assert_eq!(new.queryable(), result.original.revision);
+    let old_updates = old.roots().updates();
+    let new_updates = new.roots().updates();
+    let before = old_updates.base_files().next().unwrap().0;
+    let after = new_updates.base_files().next().unwrap().0;
+    assert_ne!(before, after);
+    assert!(
+        new.directories()
+            .unwrap()
+            .files
+            .as_ref()
+            .unwrap()
+            .directory
+            .position(after)
+            .is_some()
+    );
     table.close().await.unwrap();
 }

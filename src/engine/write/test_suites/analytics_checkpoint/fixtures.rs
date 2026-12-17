@@ -405,6 +405,7 @@ pub(in crate::write) async fn compaction_potential(
                 file: file.clone(),
                 schema: view.schema().clone(),
                 output_bytes: 4 << 20,
+                workspace_bytes: 4 << 20,
                 deadline: Instant::now() + Duration::from_secs(30),
                 lease: Retained::new(()),
             },

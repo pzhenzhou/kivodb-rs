@@ -249,12 +249,32 @@ impl ScanFilter {
     }
 
     /// Return `false` only when cached `RawRecord` bounds prove no row can match.
-    pub(in crate::query) fn may_match_bounds(&self, bounds: &TailBounds) -> bool {
+    pub(in crate::query) fn may_match_bounds(
+        &self,
+        bounds: &TailBounds,
+        view: &crate::visibility::ReadView,
+        revisions: impl Iterator<Item = u64> + Clone,
+    ) -> bool {
         for check in &self.bounds {
             let Some(Some(column)) = bounds.columns.get(check.column) else {
                 continue;
             };
-            if !column_may_match(*column, check.op, check.value) {
+            if column_may_match(*column, check.op, check.value) {
+                continue;
+            }
+
+            let field = view.schema().fields()[check.column].id;
+            let updates = view.roots().updates();
+            let mut widened = *column;
+            for revision in revisions.clone() {
+                let source = crate::index::Container::Tail(revision);
+                for minimum in [true, false] {
+                    for (values, row) in updates.bounds(field, &source, minimum) {
+                        widened.include(values.as_ref(), row);
+                    }
+                }
+            }
+            if !column_may_match(widened, check.op, check.value) {
                 return false;
             }
         }

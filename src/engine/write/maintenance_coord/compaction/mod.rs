@@ -89,13 +89,14 @@ pub(in crate::write) async fn prepare(
     snapshot: Arc<DirectorySnapshot>,
     readers: &Readers,
 ) -> Result<Option<Candidate>, EngineError> {
-    prepare_selection(table, snapshot, readers).await
+    prepare_selection(table, snapshot, readers, Request::Explicit).await
 }
 
 async fn prepare_selection(
     table: &Arc<Table>,
     snapshot: Arc<DirectorySnapshot>,
     readers: &Readers,
+    request: Request,
 ) -> Result<Option<Candidate>, EngineError> {
     let config = &table.service.config.compaction;
     // The compaction writer caps every object at the output byte target, so
@@ -117,11 +118,16 @@ async fn prepare_selection(
     let now = Instant::now();
     let Admission {
         threshold,
+        quiet,
         serve_dead,
         mut settings,
         moved_rows,
         excluded,
     } = update(table, |state| state.begin_selection(config, now))?;
+    let writer = &table.service.config.analytics_write;
+    settings.memory_bytes = settings
+        .memory_bytes
+        .min(writer.footer_bytes * writer.jobs as u64);
     // Keep the configured policy identity stable while the adaptive input budget changes.
     settings.min_budget_bytes = settings.min_budget_bytes.min(settings.input_bytes);
     let deadline = now + table.service.config.checkpoint.retry_round_timeout;
@@ -144,10 +150,14 @@ async fn prepare_selection(
             serve_dead,
             moved_rows,
             deadline,
-            |id| {
-                excluded.iter().any(|old| {
-                    old.inputs == id.inputs && old.cuts == id.cuts && old.layout == id.layout
-                })
+            |candidate| {
+                let id = &candidate.identity;
+                request == Request::Automatic
+                    && !quiet
+                    && !select::worth_rewrite(candidate, config.deleted_percent)
+                    || excluded.iter().any(|old| {
+                        old.inputs == id.inputs && old.cuts == id.cuts && old.layout == id.layout
+                    })
             },
         )?
     };
@@ -247,7 +257,7 @@ pub(in crate::write) fn test_commit_limits(table: &Table, limits: [u64; 3]) {
 }
 
 mod schedule;
-pub(super) use schedule::{request, stop_queued};
+pub(super) use schedule::{Request, request, stop_queued};
 
 mod work;
 pub(super) use work::{close_work, handoff};

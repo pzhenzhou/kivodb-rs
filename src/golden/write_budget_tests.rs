@@ -144,7 +144,7 @@ async fn bounded_put_with_repeated_keys() -> Result<()> {
 // An identical partial Update can match no rows, or copy long stored keys.
 // The commit-ordered lookup determines which charge the writer can retain.
 #[tokio::test]
-async fn partial_update_charges_the_materialized_keys() -> Result<()> {
+async fn partial_update_charges_only_matched_assignments() -> Result<()> {
     let mut charges = Vec::new();
     for sample in [None, Some(1), Some(7)] {
         let dir = tempfile::tempdir()?;
@@ -191,7 +191,7 @@ async fn partial_update_charges_the_materialized_keys() -> Result<()> {
         db.close().await?;
     }
     assert!(
-        charges[0] < charges[1] && charges[1] < charges[2],
+        charges[0] < charges[1] && charges[1] == charges[2],
         "{charges:?}"
     );
     Ok(())
@@ -301,27 +301,30 @@ async fn synchronous_update_at_original_history_balance() -> Result<()> {
         assert_eq!(error.dimension, "accepted bytes");
         error.required
     };
+    // With one byte less than the patch reservation, no decision is possible.
+    let short = t.hold_accepted_for_test(admit_bytes - 1);
+    assert!(
+        matches!(patch.submit(&t), Err(EngineError::ReservationRejected(ref e)) if e.dimension=="accepted bytes" && e.required==admit_bytes)
+    );
+    assert_eq!(t.progress()?.ingested(), receipt.revision());
+    drop(short);
     let accepted = t.hold_accepted_for_test(admit_bytes);
     let history = t.hold_retained_for_test(limit - 7_124_320);
     let ticket = patch.submit(&t)?;
     let id = ticket.operation_id().clone();
-    let error = ticket.wait().await.unwrap_err();
-    assert!(
-        matches!(error, EngineError::ReservationRejected(ref e) if e.phase=="update materialization")
-    );
+    let receipt = ticket.wait().await?;
+    assert_eq!(receipt.original.affected_rows, 12);
+    t.await_queryable(receipt.revision()).await?;
     assert_eq!(t.progress()?.ingested(), receipt.revision());
-    // Close drains the owner after it delivers the ticket result.
-    assert!(db.close().await?.unresolved_operation.is_none());
-    assert_eq!(t.golden_retained_bytes(), limit - 7_124_320);
     drop(accepted);
     drop(history);
-    assert_eq!(t.golden_retained_bytes(), 0);
+    assert!(db.close().await?.unresolved_operation.is_none());
     let reopened = Database::open(store, cfg, "db".into()).await?;
     let recovered = reopened.writer(t.identity())?;
     use crate::api::{OperationState, OperationTracker};
     assert!(matches!(
         recovered.resolve_operation(id).await?.state,
-        OperationState::NotCommitted
+        OperationState::Committed(_)
     ));
     assert_eq!(recovered.progress()?.ingested(), receipt.revision());
     reopened.close().await?;

@@ -14,6 +14,12 @@ pub struct DecidedRecord {
     pub body: RecordBody,
 }
 
+impl DecidedRecord {
+    pub(crate) fn is_assignment(&self) -> bool {
+        matches!(&self.body,RecordBody::Data{mutations,..} if mutations.first().is_some_and(|m|m.kind==MutationKind::Assign))
+    }
+}
+
 /// Record content. Schema and Data share the same revision sequence.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RecordBody {
@@ -35,7 +41,7 @@ pub enum RecordBody {
         mutations: Vec<Mutation>,
         /// Owned Arrow references. Cloning a batch shares its immutable buffers.
         ///
-        /// Each row must have exactly one Put mutation. A result-only record
+        /// Each row belongs to one Put or one Assign. A result-only record
         /// has no mutations and no payload. WAL preserves schema metadata,
         /// dictionaries, and NULL distinctions when it encodes the batch.
         payload: Option<RecordBatch>,
@@ -77,9 +83,9 @@ pub enum OperationStatus {
 pub struct Mutation {
     /// Nonempty encoded full key. UTF-8 is not required.
     pub primary_key: Vec<u8>,
-    /// Put or Delete; never a request that requires later evaluation.
+    /// Put, Assign or Delete, never a request that requires later evaluation.
     pub kind: MutationKind,
-    /// Zero-based payload row for Put; absent for Delete.
+    /// Zero-based payload row for Put or Assign, absent for Delete.
     pub payload_row: Option<u64>,
 }
 
@@ -91,6 +97,8 @@ pub enum MutationKind {
     Put,
     /// Remove the key without an Arrow payload row.
     Delete,
+    /// Replace the supplied columns of an existing row.
+    Assign,
 }
 
 /// A versioned transport value for a complete business schema.

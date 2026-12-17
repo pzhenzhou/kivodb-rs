@@ -1,7 +1,7 @@
 //! Canonical Arrow representation of declared relations.
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
+use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::{ArrowError, DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 
 use super::{StorageError, variant_field};
@@ -64,6 +64,11 @@ pub(crate) struct ValidatedBatch {
     batch: RecordBatch,
 }
 
+enum UpdateColumn<'a> {
+    Patch(&'a ArrayRef),
+    Stored(Vec<&'a ArrayRef>),
+}
+
 impl ValidatedBatch {
     pub(crate) fn try_new(batch: RecordBatch) -> Result<Self, ArrowError> {
         for array in batch.columns() {
@@ -72,6 +77,32 @@ impl ValidatedBatch {
             array.to_data().validate_full()?;
         }
         Ok(Self { batch })
+    }
+
+    /// Keep matched rows of the declared non-locator columns in request order.
+    pub(crate) fn assignment(&self, def: &TableDef, rows: UInt64Array) -> Result<Self, ArrowError> {
+        let primary = def.key(def.primary_key()).expect("validated primary key");
+        let mut fields = Vec::new();
+        let mut columns = Vec::new();
+        for field in def.fields() {
+            if !primary.fields.iter().any(|p| p.0[0] == field.id)
+                && let Some(array) = self.batch.column_by_name(&field.name)
+            {
+                let mut target = arrow_field(field);
+                target
+                    .metadata_mut()
+                    .insert("kivodb.field_id".into(), field.id.to_string());
+                fields.push(target);
+                columns.push(if rows.len() == self.batch.num_rows() {
+                    array.clone()
+                } else {
+                    arrow_select::take::take(array, &rows, None)?
+                });
+            }
+        }
+        Ok(Self {
+            batch: RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?,
+        })
     }
 
     pub(crate) fn batch(&self) -> &RecordBatch {
@@ -123,8 +154,87 @@ impl ValidatedBatch {
         })
     }
 
+    /// The stored projection supplies the locator roots and all omitted
+    /// columns. Bind it once for both reservation sizing and Arrow selection.
+    pub(crate) fn select_update<'a>(
+        &'a self,
+        schema: SchemaRef,
+        batches: &'a [RecordBatch],
+        stored_fields: impl Iterator<Item = usize>,
+        patch: UInt64Array,
+        stored: Vec<(usize, usize)>,
+    ) -> Result<UpdateSelection<'a>, ArrowError> {
+        let mut fields = stored_fields.enumerate().peekable();
+        let mut columns = Vec::with_capacity(schema.fields().len());
+        for (index, field) in schema.fields().iter().enumerate() {
+            let source = if let Some((slot, _)) = fields.next_if(|&(_, i)| i == index) {
+                UpdateColumn::Stored(batches.iter().map(|b| b.column(slot)).collect())
+            } else {
+                let slot = self.batch.schema_ref().index_of(field.name())?;
+                UpdateColumn::Patch(self.batch.column(slot))
+            };
+            columns.push(source);
+        }
+        Ok(UpdateSelection {
+            schema,
+            columns,
+            patch,
+            stored,
+        })
+    }
+
     pub(crate) fn into_batch(self) -> RecordBatch {
         self.batch
+    }
+}
+
+/// Only a bound selection can produce another validated batch.
+pub(crate) struct UpdateSelection<'a> {
+    schema: SchemaRef,
+    columns: Vec<UpdateColumn<'a>>,
+    patch: UInt64Array,
+    stored: Vec<(usize, usize)>,
+}
+
+impl UpdateSelection<'_> {
+    pub(crate) fn visit<E>(
+        &self,
+        mut cell: impl FnMut(usize, &ArrayRef, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for (index, column) in self.columns.iter().enumerate() {
+            match column {
+                UpdateColumn::Patch(array) => {
+                    for &row in self.patch.values() {
+                        cell(index, array, row as usize)?;
+                    }
+                }
+                UpdateColumn::Stored(arrays) => {
+                    for &(batch, row) in &self.stored {
+                        cell(index, arrays[batch], row)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn gather(self) -> Result<ValidatedBatch, ArrowError> {
+        let arrays = self
+            .columns
+            .into_iter()
+            .map(|column| match column {
+                UpdateColumn::Patch(array) => {
+                    arrow_select::take::take(array.as_ref(), &self.patch, None)
+                }
+                UpdateColumn::Stored(arrays) => {
+                    let sources: Vec<_> = arrays.iter().map(|a| a.as_ref()).collect();
+                    arrow_select::interleave::interleave(&sources, &self.stored)
+                }
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(ValidatedBatch {
+            batch: RecordBatch::try_new(self.schema, arrays)?,
+        })
     }
 }
 
@@ -134,6 +244,18 @@ pub(crate) mod validation_probe {
     use std::cell::Cell;
     thread_local! {
         static ARRAYS: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    thread_local! {
+        static CONVERSIONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn conversion() {
+        CONVERSIONS.set(CONVERSIONS.get() + 1);
+    }
+
+    pub(crate) fn conversions() -> usize {
+        CONVERSIONS.get()
     }
 
     pub(crate) fn array() {

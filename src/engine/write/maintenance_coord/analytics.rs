@@ -6,7 +6,7 @@ use crate::domain::error::EngineError;
 use crate::index::exact_source::ExactPkSource;
 use crate::index::pk_files::{Binding, PkFiles};
 use crate::runtime::RuntimeObjects;
-use crate::storage::analytics::file_write::{FileWriter, Registry};
+use crate::storage::analytics::file_write::{DataObjects, FileWriter, Registry};
 
 impl WriteTable {
     /// Create a directory builder on the service ledger. Table Close drains it.
@@ -279,5 +279,65 @@ impl WriteTable {
             .map_err(|_| super::failed())?
             .bind_readers(readers)?;
         Ok(())
+    }
+}
+
+use crate::write::readers::{InitialPrimary, Reader, Recovery};
+use crate::write::recovery::RecoverySource;
+impl WriteTable {
+    pub(crate) fn install_readers<S: DataObjects>(
+        &self,
+        objects: &RuntimeObjects<S>,
+    ) -> Result<Arc<dyn RecoverySource>, EngineError> {
+        let format = self
+            .inner
+            .history_format
+            .clone()
+            .ok_or_else(|| crate::domain::failure::corrupt("missing analytics format"))?;
+        let reader = |objects: Arc<S>, selection_cache: Option<Arc<crate::query::ReadCache>>| {
+            Arc::new(Reader {
+                objects,
+                schema: self.inner.definition.clone(),
+                format: format.clone(),
+                selection_cache,
+            })
+        };
+        let checkpoint = reader(objects.checkpoint.clone(), None);
+        let index = reader(
+            objects.index.clone(),
+            Some(self.inner.service.queries.read_cache()),
+        );
+        let write = reader(objects.write.clone(), None);
+        self.bind_analytics_checkpoint(
+            objects,
+            checkpoint.clone(),
+            checkpoint,
+            index,
+            Arc::new(InitialPrimary),
+            write.clone(),
+        )?;
+        let maintenance = reader(
+            objects.maintenance.clone(),
+            Some(self.inner.service.queries.read_cache()),
+        );
+        let work = crate::write::table_core::compaction_work(&self.inner)?;
+        work.lock()
+            .map_err(|_| crate::write::failed())?
+            .bind_readers(crate::checkpoint::compaction::Readers {
+                files: maintenance.clone(),
+                rows: maintenance,
+            })?;
+        let primary = self
+            .inner
+            .pk_source
+            .lock()
+            .map_err(|_| crate::write::failed())?
+            .clone();
+        Ok(Arc::new(Recovery {
+            reader: write,
+            primary,
+            ledger: self.inner.service.resources.clone(),
+            limits: self.inner.service.config.write.clone(),
+        }))
     }
 }

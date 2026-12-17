@@ -102,11 +102,18 @@ impl Layout {
                 .iter()
                 .map(|field| field.as_ref().clone()),
         );
+        fields.push(Field::new("fixed_override", schema::object(), true));
+        fields.push(Field::new("dynamic_override", schema::object(), true));
+        fields.push(Field::new("fixed_ids", DataType::Binary, true));
         let make = |kind: &str, fields: Vec<Field>| {
+            let version = if kind == "zonemap-shard" { 3 } else { 1 };
             Arc::new(Schema::new_with_metadata(
                 fields,
                 HashMap::from([
-                    ("kivodb.format".into(), format!("analytics-{kind}/1")),
+                    (
+                        "kivodb.format".into(),
+                        format!("analytics-{kind}/{version}"),
+                    ),
                     ("kivodb.table".into(), table.into()),
                     ("kivodb.history".into(), history.into()),
                 ]),
@@ -144,6 +151,7 @@ pub struct Entry {
     pub file: Arc<DataFileRef>,
     pub sparse: Arc<ObjectRef>,
     pub blooms: BTreeMap<u64, Arc<ObjectRef>>,
+    pub overrides: super::ColumnOverrides,
     pub pk_covered: bool,
     pub statistics: RecordBatch,
 }
@@ -225,6 +233,32 @@ impl Shard {
         )
         .map_err(|_| bad())?;
         columns.extend(stats.columns().iter().cloned());
+        for fixed in [true, false] {
+            let cells = entries
+                .iter()
+                .map(|entry| {
+                    let object = if fixed {
+                        entry.overrides.fixed()
+                    } else {
+                        entry.overrides.dynamic()
+                    };
+                    object.map_or(arrays::Cell::Null, |o| values::object(o))
+                })
+                .collect::<Vec<_>>();
+            columns.push(arrays::array(layout.shard.field(columns.len()), &cells)?);
+        }
+        columns.push(Arc::new(BinaryArray::from_iter(entries.iter().map(
+            |entry| {
+                entry.overrides.fixed().map(|_| {
+                    entry
+                        .overrides
+                        .fields()
+                        .iter()
+                        .flat_map(|id| id.to_le_bytes())
+                        .collect::<Vec<_>>()
+                })
+            },
+        ))));
         Self::checked(RecordBatch::try_new(layout.shard.clone(), columns).map_err(|_| bad())?)
     }
 
@@ -405,13 +439,19 @@ impl Shard {
         let covered = self.pk_covered(row)?;
         let statistics = RecordBatch::try_new(
             layout.statistics.clone(),
-            self.batch.columns()[BLOOMS + layout.bloom_keys.len()..]
+            self.batch.columns()[BLOOMS + layout.bloom_keys.len()..self.batch.num_columns() - 3]
                 .iter()
                 .map(|array| array.slice(row, 1))
                 .collect(),
         )
         .map_err(|_| bad())?;
-        for columns in statistics.columns().chunks_exact(3) {
+        let scalar_end = layout
+            .statistics
+            .fields()
+            .iter()
+            .position(|f| f.name().starts_with("max_bytes_"))
+            .unwrap_or(statistics.num_columns());
+        for columns in statistics.columns()[..scalar_end].chunks_exact(3) {
             let nulls = columns[2]
                 .as_any()
                 .downcast_ref::<UInt64Array>()
@@ -423,7 +463,26 @@ impl Shard {
                 return Err(bad());
             }
         }
+        let start = self.batch.num_columns() - 3;
+        let ids = self
+            .batch
+            .column(start + 2)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .ok_or_else(bad)?;
+        let fixed = self.object(row, start)?;
+        if ids.is_valid(row) != fixed.is_some() {
+            return Err(bad());
+        }
+        let fields = ids
+            .value(row)
+            .chunks(8)
+            .map(|bytes| Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| bad())?)))
+            .collect::<Result<Vec<_>, FormatError>>()?;
+        let overrides =
+            super::ColumnOverrides::new(fixed, fields.into(), self.object(row, start + 1)?)?;
         Ok(Entry {
+            overrides,
             file,
             sparse,
             blooms,
@@ -446,16 +505,29 @@ pub struct Directory {
     #[cfg(test)]
     pub(crate) materialized: std::sync::atomic::AtomicUsize,
     pub shards: Vec<StoredShard>,
+    maxima: HashMap<u64, u64>,
     positions: HashMap<String, FilePosition>,
     // Derived only from immutable uncovered shard rows. Replace with the directory.
     uncovered: HashMap<String, crate::format::page::FileKey>,
 }
 impl Directory {
     pub fn new(shards: Vec<StoredShard>) -> Result<Self, FormatError> {
+        let mut maxima = HashMap::<u64, u64>::new();
         let mut positions = HashMap::new();
         let mut uncovered = HashMap::new();
         let mut previous: Option<(Vec<u8>, String)> = None;
         for (index, shard) in shards.iter().enumerate() {
+            let batch = shard.shard.batch();
+            for (field, array) in batch.schema_ref().fields().iter().zip(batch.columns()) {
+                if let Some(id) = field.name().strip_prefix("max_bytes_") {
+                    let values = array
+                        .as_any()
+                        .downcast_ref::<UInt64Array>()
+                        .ok_or_else(bad)?;
+                    let max = maxima.entry(id.parse().map_err(|_| bad())?).or_default();
+                    *max = (*max).max(values.values().iter().copied().max().unwrap_or_default());
+                }
+            }
             for row in 0..shard.shard.len() {
                 let id = shard.shard.ids()?.value(row);
                 let key = (shard.shard.lower()?.value(row).to_vec(), id.to_owned());
@@ -477,11 +549,30 @@ impl Directory {
         }
         Ok(Self {
             shards,
+            maxima,
             positions,
             uncovered,
             #[cfg(test)]
             materialized: Default::default(),
         })
+    }
+
+    pub(crate) fn maximum(&self, id: u64, file: Option<&str>) -> u64 {
+        if self.positions.is_empty() {
+            return 0;
+        }
+        let Some(file) = file else {
+            return self.maxima.get(&id).copied().unwrap_or(u64::MAX);
+        };
+        let Some(pos) = self.position(file) else {
+            return u64::MAX;
+        };
+        self.shards[pos.shard]
+            .shard
+            .batch()
+            .column_by_name(&format!("max_bytes_{id}"))
+            .and_then(|a| a.as_any().downcast_ref::<UInt64Array>())
+            .map_or(u64::MAX, |a| a.value(pos.row))
     }
 
     pub fn len(&self) -> usize {
@@ -609,128 +700,8 @@ pub fn deletions(
     codec::encode(&batch, caps)
 }
 
-/// Only changed partitions materialize rows. The caller uploads Build items and
-/// preserves every Reuse identity when freezing the next manifest.
-pub enum Change {
-    Reuse(StoredShard),
-    Build(Shard),
-}
-impl Change {
-    fn shard(&self) -> &Shard {
-        match self {
-            Self::Reuse(stored) => &stored.shard,
-            Self::Build(shard) => shard,
-        }
-    }
-}
-impl Directory {
-    pub fn update(
-        &self,
-        layout: &Layout,
-        entries: Vec<Entry>,
-        removed: &[String],
-        max_rows: usize,
-        key_cap: usize,
-    ) -> Result<Vec<Change>, FormatError> {
-        if max_rows < 2 {
-            return Err(FormatError::ResourceExhausted("zonemap shard rows"));
-        }
-        let mut changes: BTreeMap<usize, Vec<Entry>> = BTreeMap::new();
-        let mut replaced = removed.iter().cloned().collect::<HashSet<_>>();
-        let mut input_ids = HashSet::new();
-        for id in removed {
-            let position = self.position(id).ok_or_else(bad)?;
-            changes.entry(position.shard).or_default();
-        }
-        for entry in entries {
-            let id = entry.file.file_id();
-            if !input_ids.insert(id.to_owned()) {
-                return Err(bad());
-            }
-            replaced.insert(id.to_owned());
-            if let Some(position) = self.position(id) {
-                changes.entry(position.shard).or_default();
-            }
-            let key = (entry.file.cluster_bounds().0, id);
-            let destination = self
-                .shards
-                .partition_point(|shard| {
-                    // Directory construction validated these typed columns.
-                    let start = (
-                        shard.shard.lower().expect("validated lower").value(0),
-                        shard.shard.ids().expect("validated IDs").value(0),
-                    );
-                    start <= key
-                })
-                .saturating_sub(1);
-            changes.entry(destination).or_default().push(entry);
-        }
-        let mut result = Vec::new();
-        for index in 0..self.shards.len().max(usize::from(!changes.is_empty())) {
-            if let Some(mut entries) = changes.remove(&index) {
-                if let Some(old) = self.shards.get(index) {
-                    for row in 0..old.shard.len() {
-                        if !replaced.contains(old.shard.ids()?.value(row)) {
-                            entries.push(old.shard.entry(layout, row, key_cap)?);
-                        }
-                    }
-                }
-                entries.sort_by(|left, right| {
-                    (left.file.cluster_bounds().0, left.file.file_id())
-                        .cmp(&(right.file.cluster_bounds().0, right.file.file_id()))
-                });
-                split(layout, &entries, max_rows, &mut result)?;
-            } else {
-                let old = &self.shards[index];
-                result.push(Change::Reuse(StoredShard {
-                    object: old.object.clone(),
-                    shard: old.shard.clone(),
-                }));
-            }
-        }
-        let minimum = (max_rows / 4).max(1);
-        let mut index = 0;
-        while result.len() > 1 && index < result.len() {
-            if result[index].shard().len() >= minimum {
-                index += 1;
-                continue;
-            }
-            let first = if index + 1 == result.len() {
-                index - 1
-            } else {
-                index
-            };
-            let mut entries = Vec::new();
-            for change in &result[first..first + 2] {
-                for row in 0..change.shard().len() {
-                    entries.push(change.shard().entry(layout, row, key_cap)?);
-                }
-            }
-            let mut merged = Vec::new();
-            split(layout, &entries, max_rows, &mut merged)?;
-            result.splice(first..first + 2, merged);
-            index = first + 1;
-        }
-        Ok(result)
-    }
-}
-fn split(
-    layout: &Layout,
-    entries: &[Entry],
-    max_rows: usize,
-    result: &mut Vec<Change>,
-) -> Result<(), FormatError> {
-    if entries.is_empty() {
-        return Ok(());
-    }
-    if entries.len() <= max_rows {
-        result.push(Change::Build(Shard::build(layout, entries)?));
-        return Ok(());
-    }
-    let middle = entries.len() / 2;
-    split(layout, &entries[..middle], max_rows, result)?;
-    split(layout, &entries[middle..], max_rows, result)
-}
+mod update;
+pub use update::Change;
 
 #[cfg(test)]
 mod tests;

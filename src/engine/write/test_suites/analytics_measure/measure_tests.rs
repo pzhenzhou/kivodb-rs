@@ -433,6 +433,7 @@ impl<S: DataObjects + 'static> Harness<S> {
                     file,
                     schema: view.schema().clone(),
                     output_bytes: 4 << 20,
+                    workspace_bytes: 4 << 20,
                     deadline: Instant::now() + Duration::from_secs(60),
                     lease: Retained::new(()),
                 },

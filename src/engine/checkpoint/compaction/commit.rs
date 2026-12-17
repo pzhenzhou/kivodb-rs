@@ -60,7 +60,7 @@ pub(crate) async fn prepare(
     for old in &mapping.inputs {
         let key = crate::format::page::FileKey::from_file(old.data());
         let current = catalog.entries.get(&key.encoded()).ok_or_else(reject)?;
-        if current.state.data() != old.data() {
+        if current.state.data() != old.data() || current.state.overrides() != old.overrides() {
             return Err(reject());
         }
         // A dense selection now needs one u64 per deleted row. Check the
@@ -214,7 +214,11 @@ pub(crate) async fn prepare(
     });
     // The caller verifies a specific live overlap witness below. This check
     // only establishes whether any captured live rows remain.
-    if capture_dead == 0 && outputs.len() == inputs.len() && !witness {
+    // Outputs contain only fresh Base data. Revalidated input overrides are removed.
+    let consolidated = inputs
+        .iter()
+        .any(|i| i.state.overrides().objects().next().is_some());
+    if capture_dead == 0 && outputs.len() == inputs.len() && !witness && !consolidated {
         return Err(reject());
     }
     if candidate.reason == Reason::OpenFiles

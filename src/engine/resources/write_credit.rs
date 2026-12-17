@@ -733,6 +733,10 @@ pub(crate) fn admit_write(
     })
 }
 
+pub(crate) fn waiting(ledger: &Ledger, identity: &LogIdentity) -> bool {
+    ledger.lock().state.write_credit.has_waiters(identity)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

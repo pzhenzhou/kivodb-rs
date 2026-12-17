@@ -100,13 +100,16 @@ pub(crate) fn evaluate(
     }
     let reason = if inputs.len() == 1 {
         let file = &inputs[0];
-        if file.deleted() == 0
-            || u128::from(file.deleted()) * 100
-                < u128::from(file.rows()) * u128::from(config.deleted_percent)
+        if file.deleted() != 0
+            && u128::from(file.deleted()) * 100
+                >= u128::from(file.rows()) * u128::from(config.deleted_percent)
         {
+            Reason::DeadRows
+        } else if file.state.overrides().objects().next().is_some() {
+            Reason::Overrides
+        } else {
             return rejected(Rejection::DeadRatio);
         }
-        Reason::DeadRows
     } else {
         if !plan::balanced(&inputs, config.merge_base) {
             return rejected(Rejection::Unbalanced);
@@ -186,6 +189,7 @@ pub(crate) fn evaluate(
         + 65536.0 * (inputs.len() + estimated.len() * 5) as f64;
     let benefit = match reason {
         Reason::OpenFiles => gain,
+        Reason::Overrides => (input_bytes - first.data().length()) as f64,
         Reason::DeadRows => input_bytes as f64 - write_bytes,
     };
     let identity = PlanIdentity {
@@ -215,7 +219,7 @@ pub(crate) fn choose(
     serve_dead: bool,
     moved_rows: u64,
     deadline: Instant,
-    mut excluded: impl FnMut(&PlanIdentity) -> bool,
+    mut excluded: impl FnMut(&Candidate) -> bool,
 ) -> Result<Selection, EngineError> {
     let files: Vec<_> = catalog.entries.values().cloned().collect();
     let segments = fanout::scan(&files, config.max_boundaries)?;
@@ -230,6 +234,7 @@ pub(crate) fn choose(
         rejections: Rejections::default(),
     };
     let mut best_open: Option<Candidate> = None;
+    let mut best_override: Option<Candidate> = None;
     let mut best_dead: Option<Candidate> = None;
     for start in 0..files.len() {
         for end in start + 1..=files.len().min(start + config.max_inputs) {
@@ -255,7 +260,9 @@ pub(crate) fn choose(
                     .filter(|(i, _)| !omit || *i != largest)
                     .map(|(_, f)| f.clone())
                     .collect();
-                if inputs.iter().map(|f| f.live()).sum::<u64>() > moved_rows {
+                let live = inputs.iter().map(|f| f.live()).sum::<u64>();
+                if live > moved_rows || plan::commit_bytes(live, inputs.len()) > config.memory_bytes
+                {
                     result.examined += 1;
                     result.rejections.add(Rejection::MovedRows);
                     continue;
@@ -287,11 +294,19 @@ pub(crate) fn choose(
                             continue;
                         }
                     };
-                    if excluded(&candidate.identity) {
+                    if excluded(&candidate) {
                         result.rejections.add(Rejection::Excluded);
                         continue;
                     }
                     match candidate.reason {
+                        Reason::Overrides => {
+                            if best_override
+                                .as_ref()
+                                .is_none_or(|best| candidate.score > best.score)
+                            {
+                                best_override = Some(candidate);
+                            }
+                        }
                         Reason::DeadRows => {
                             result.dead_waiting = true;
                             if best_dead
@@ -318,9 +333,21 @@ pub(crate) fn choose(
     result.candidate = if serve_dead && best_dead.is_some() {
         best_dead
     } else {
-        best_open.or(best_dead)
+        best_open.or(best_dead).or(best_override)
     };
     Ok(result)
+}
+
+pub(crate) fn worth_rewrite(candidate: &Candidate, percent: u64) -> bool {
+    if candidate.reason != Reason::Overrides {
+        return true;
+    }
+    let file = &candidate.inputs[0];
+    let base = u128::from(file.state.data().data().length());
+    let bytes = u128::from(file.bytes());
+    let rows = u128::from(file.rows());
+    (base * u128::from(file.deleted()) + (bytes - base) * rows) * 100
+        >= bytes * rows * u128::from(percent)
 }
 
 #[cfg(test)]

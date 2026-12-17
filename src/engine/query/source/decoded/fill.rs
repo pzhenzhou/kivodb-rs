@@ -58,23 +58,44 @@ impl BaseScan {
     ) -> Result<Option<Vec<Filled>>, EngineError> {
         let pool = self.reads.registration.memory();
         let charge = Arc::new(MemoryConsumer::new("decoded input segments").register(pool));
-        let mut groups = BTreeMap::<u64, Vec<Elected>>::new();
+        let refs = file.visibility.file().overrides();
+        let mut groups = BTreeMap::<(bool, u64), Vec<Elected>>::new();
         let mut result = Vec::new();
         for (index, owner, read) in elected {
             groups
-                .entry(read.key.block)
+                .entry((refs.fields().contains(&read.key.field), read.key.block))
                 .or_default()
                 .push((index, owner, read));
         }
         if groups.is_empty() {
             return Ok(Some(result));
         }
-        let opened = input.get_or_try_init(|| self.open(file, charge)).await?;
+        let dense = tokio::sync::OnceCell::new();
+        let footer = tokio::sync::OnceCell::new();
         let mut groups: VecDeque<_> = groups.into_iter().collect();
-        while let Some((first, group)) = groups.pop_front() {
+        while let Some(((overridden, first), group)) = groups.pop_front() {
+            let opened = if overridden {
+                dense
+                    .get_or_try_init(|| {
+                        self.open_object(
+                            refs.fixed().expect("dense fields"),
+                            &footer,
+                            charge.clone(),
+                        )
+                    })
+                    .await?
+            } else {
+                input
+                    .get_or_try_init(|| self.open(file, charge.clone()))
+                    .await?
+            };
+            if opened.row_count() != file.visibility.file().data().row_count() {
+                return Err(failure::corrupt("dense row count"));
+            }
             let mut span = vec![group];
-            while groups.front().is_some_and(|(block, next)| {
-                *block == first + span.len() as u64
+            while groups.front().is_some_and(|((other, block), next)| {
+                *other == overridden
+                    && *block == first + span.len() as u64
                     && next
                         .iter()
                         .map(|(_, _, r)| r.field.name())

@@ -817,7 +817,7 @@ pub(crate) mod tests {
 #[cfg(test)]
 pub(crate) mod base_tests;
 
-pub(crate) use self::exec::MutationRows;
+pub(crate) use self::exec::{MutationMatches, MutationProjection, MutationRows};
 
 /// A stored top-level field bound against the write's accepted schema.
 pub(crate) struct MutationField {

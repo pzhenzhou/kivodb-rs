@@ -63,17 +63,73 @@ pub(crate) fn decode_authenticated(
     caps: ArtifactCaps,
     max_rows: usize,
 ) -> Result<RecordBatch, FormatError> {
-    let (range, _) = inspect(&bytes, &schema, caps, max_rows)?;
-    page::decode_batch(bytes.slice(range), schema)
+    let page = stored_page(&bytes, &schema, caps, max_rows)?;
+    page.decode(bytes, schema)
+}
+
+/// Older shards have no cell maxima. A missing ceiling requires exact
+/// admission until the file is rewritten. Its authenticated statistics stand.
+pub(crate) struct StoredPage {
+    range: Range<usize>,
+    decoded: u64,
+    legacy: Option<SchemaRef>,
+}
+impl StoredPage {
+    pub(crate) fn reservation(&self) -> u64 {
+        self.decoded
+    }
+
+    pub(crate) fn decode(
+        self,
+        bytes: Bytes,
+        schema: SchemaRef,
+    ) -> Result<RecordBatch, FormatError> {
+        let data = bytes.slice(self.range);
+        let Some(old) = self.legacy else {
+            return page::decode_batch(data, schema);
+        };
+        let batch = page::decode_batch(data, old)?;
+        let unknown = std::sync::Arc::new(arrow_array::UInt64Array::from(vec![
+            u64::MAX;
+            batch.num_rows()
+        ])) as arrow_array::ArrayRef;
+        let columns = schema
+            .fields()
+            .iter()
+            .map(|field| {
+                batch
+                    .column_by_name(field.name())
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        if field.name().starts_with("max_bytes_") {
+                            unknown.clone()
+                        } else {
+                            arrow_array::new_null_array(field.data_type(), batch.num_rows())
+                        }
+                    })
+            })
+            .collect();
+        RecordBatch::try_new(schema, columns).map_err(|_| bad())
+    }
 }
 
 /// Validate the IPC layout and compute the allocation bound before Arrow decodes it.
 pub(crate) fn inspect(
     bytes: &[u8],
-    schema: &arrow_schema::Schema,
+    schema: &SchemaRef,
     caps: ArtifactCaps,
     max_rows: usize,
 ) -> Result<(Range<usize>, u64), FormatError> {
+    let page = stored_page(bytes, schema, caps, max_rows)?;
+    Ok((page.range, page.decoded))
+}
+
+pub(crate) fn stored_page(
+    bytes: &[u8],
+    schema: &SchemaRef,
+    caps: ArtifactCaps,
+    max_rows: usize,
+) -> Result<StoredPage, FormatError> {
     if bytes.len() as u64 > caps.encoded {
         return Err(FormatError::ResourceExhausted("zonemap encoded bytes"));
     }
@@ -98,7 +154,39 @@ pub(crate) fn inspect(
     {
         return Err(bad());
     }
-    ipc_schema::check_schema(footer.schema().ok_or_else(bad)?, schema).map_err(|_| bad())?;
+    let wire = footer.schema().ok_or_else(bad)?;
+    let version = wire.custom_metadata().and_then(|m| {
+        m.iter()
+            .find(|kv| kv.key() == Some("kivodb.format"))
+            .and_then(|kv| kv.value())
+    });
+    let legacy = if schema
+        .metadata()
+        .get("kivodb.format")
+        .is_some_and(|s| s == "analytics-zonemap-shard/3")
+        && matches!(
+            version,
+            Some("analytics-zonemap-shard/1" | "analytics-zonemap-shard/2")
+        ) {
+        let mut metadata = schema.metadata().clone();
+        metadata.insert("kivodb.format".into(), version.unwrap().into());
+        let fields = schema
+            .fields()
+            .iter()
+            .take(schema.fields().len() - 3)
+            .filter(|f| {
+                version == Some("analytics-zonemap-shard/2") || !f.name().starts_with("max_bytes_")
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        Some(std::sync::Arc::new(
+            arrow_schema::Schema::new_with_metadata(fields, metadata),
+        ))
+    } else {
+        None
+    };
+    let schema = legacy.as_ref().unwrap_or(schema);
+    ipc_schema::check_schema(wire, schema).map_err(|_| bad())?;
     let blocks = footer.recordBatches().ok_or_else(bad)?;
     if blocks.len() != 1 {
         return Err(bad());
@@ -120,5 +208,17 @@ pub(crate) fn inspect(
         return Err(FormatError::ResourceExhausted("zonemap rows"));
     }
     let bound = preflight::admit(message, schema, shape, caps.encoded, caps.decoded)?;
-    Ok((start..end, bound.decoded))
+    let decoded = bound.decoded.saturating_add(if legacy.is_some() {
+        shape.rows as u64 * 256 + 4096
+    } else {
+        0
+    });
+    if decoded > caps.decoded {
+        return Err(FormatError::ResourceExhausted("zonemap decoded bytes"));
+    }
+    Ok(StoredPage {
+        range: start..end,
+        decoded,
+        legacy,
+    })
 }

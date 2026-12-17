@@ -192,6 +192,7 @@ pub(crate) struct LocalData {
     pub sorted: super::sort::Run,
 }
 struct Materializer {
+    assignments: super::sort::Assignments,
     reader: super::sort::Reader,
     view: Arc<crate::visibility::ReadView>,
     pending: VecDeque<super::sort::Row>,
@@ -204,47 +205,57 @@ fn row_metadata_bytes(rows: &[super::sort::Row]) -> u64 {
 }
 
 impl Materializer {
-    fn take_microbatch(&self, rows: &[super::sort::Row]) -> Result<RecordBatch, EngineError> {
-        let mut source_map: HashMap<u64, usize> = HashMap::new();
-        let mut sources: Vec<&RecordBatch> = Vec::new();
-        let mut mutations_by_source: Vec<&[crate::domain::record::Mutation]> = Vec::new();
-        let mut indices: Vec<(usize, usize)> = Vec::with_capacity(rows.len());
+    async fn take_microbatch(&self, rows: &[super::sort::Row]) -> Result<RecordBatch, EngineError> {
+        let mut source_map = HashMap::new();
+        let mut sources = Vec::new();
+        let mut groups = std::collections::BTreeMap::<usize, Vec<(usize, u64)>>::new();
+        let mut indices = Vec::with_capacity(rows.len());
         for row in rows {
-            let source_idx = match source_map.get(&row.revision) {
-                Some(&idx) => idx,
-                None => {
-                    let raw =
-                        self.view.tail().record(row.revision).ok_or_else(|| {
-                            super::super::corrupt("missing captured winner revision")
-                        })?;
-                    let crate::domain::record::RecordBody::Data {
-                        payload: Some(payload),
-                        mutations,
-                        ..
-                    } = &raw.record.body
-                    else {
-                        return Err(super::super::corrupt("winner without payload"));
-                    };
-                    let idx = sources.len();
-                    source_map.insert(row.revision, idx);
-                    sources.push(payload);
-                    mutations_by_source.push(mutations.as_slice());
-                    idx
-                }
+            let raw = self
+                .view
+                .tail()
+                .record(row.revision)
+                .ok_or_else(|| super::super::corrupt("missing captured winner revision"))?;
+            if raw.record.is_assignment() {
+                let (chunk, offset) = self.assignments.locate(row.payload_row);
+                groups
+                    .entry(chunk)
+                    .or_default()
+                    .push((indices.len(), offset));
+                indices.push((0, 0));
+                continue;
+            }
+            let crate::domain::record::RecordBody::Data {
+                payload: Some(payload),
+                mutations,
+                ..
+            } = &raw.record.body
+            else {
+                return Err(super::super::corrupt("winner without payload"));
             };
-            let payload = sources[source_idx];
-            let mutations = mutations_by_source[source_idx];
             if row.payload_row >= payload.num_rows() as u64
                 || mutations
                     .get(row.mutation as usize)
-                    .is_none_or(|mutation| mutation.payload_row != Some(row.payload_row))
+                    .is_none_or(|m| m.payload_row != Some(row.payload_row))
             {
                 return Err(super::super::corrupt("winner payload ordinal"));
             }
-            indices.push((source_idx, row.payload_row as usize));
+            let idx = *source_map.entry(row.revision).or_insert_with(|| {
+                sources.push(payload.clone());
+                sources.len() - 1
+            });
+            indices.push((idx, row.payload_row as usize));
+        }
+        for (chunk, group) in groups {
+            let mut ids = Vec::with_capacity(group.len());
+            for (i, (slot, offset)) in group.into_iter().enumerate() {
+                indices[slot] = (sources.len(), i);
+                ids.push(offset);
+            }
+            sources.push(self.assignments.gather(chunk, ids).await?);
         }
         if sources.len() == 1 {
-            let source = sources[0];
+            let source = &sources[0];
             let start = indices[0].1;
             let contiguous = indices
                 .iter()
@@ -258,7 +269,8 @@ impl Materializer {
             );
             return take_record_batch(source, &take_ids).map_err(super::super::corrupt);
         }
-        interleave_record_batch(&sources, &indices).map_err(super::super::corrupt)
+        interleave_record_batch(&sources.iter().collect::<Vec<_>>(), &indices)
+            .map_err(super::super::corrupt)
     }
 
     async fn fill_stage(&mut self, limit: usize) -> Result<Vec<super::sort::Row>, EngineError> {
@@ -291,13 +303,16 @@ impl Materializer {
         let mut batches = Vec::new();
         let mut used = 0_u64;
         let mut target_chunk = MATERIALIZE_MICROBATCH_ROWS;
+        if self.assignments.next_offset() > 0 {
+            target_chunk = target_chunk.min(self.assignments.chunk_rows());
+        }
         while rows.len() < max_rows {
             let limit = (max_rows - rows.len()).min(target_chunk);
             let stage = self.fill_stage(limit).await?;
             if stage.is_empty() {
                 break;
             }
-            let batch = self.take_microbatch(&stage)?;
+            let batch = self.take_microbatch(&stage).await?;
             let charge = (batch.get_array_memory_size() as u64)
                 .saturating_add(row_metadata_bytes(&stage))
                 .saturating_add(BATCH_MATERIALIZE_OVERHEAD_BYTES);
@@ -336,12 +351,14 @@ impl Materializer {
 pub(crate) async fn encode<S: crate::storage::analytics::file_write::DataObjects + 'static>(
     view: Arc<crate::visibility::ReadView>,
     sorted: super::sort::Run,
+    assignments: super::sort::Assignments,
     writer: Arc<crate::storage::analytics::file_write::FileWriter<S>>,
     config: crate::common::config::CheckpointConfig,
 ) -> Result<LocalData, EngineError> {
     let sort_chunk = config.analytics_sort_chunk_bytes();
     let materialize_limit = config.analytics_materialize_bytes();
     let mut materializer = Materializer {
+        assignments,
         reader: sorted.open_async(sort_chunk).await?,
         view: view.clone(),
         pending: VecDeque::new(),
@@ -567,6 +584,7 @@ mod tests {
             logical_bytes: parent_bytes,
             cumulative_bytes: parent_bytes,
             cumulative_mutations: 64,
+            cumulative_results: 1,
             retention: Arc::new(crate::storage::Retention::new(None)),
             ingested_at: std::time::Instant::now(),
             tail_bounds: OnceLock::new(),
@@ -608,6 +626,7 @@ mod tests {
             .unwrap();
 
         let mut materializer = Materializer {
+            assignments: Default::default(),
             reader: run.open_async(4096).await.unwrap(),
             view,
             pending: VecDeque::new(),

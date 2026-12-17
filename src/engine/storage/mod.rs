@@ -7,6 +7,7 @@ pub mod analytics;
 #[cfg(test)]
 pub(crate) use relation::validation_probe as batch_validation_probe;
 mod dynamic;
+pub(crate) use dynamic::Budget as DynamicBudget;
 pub(crate) use relation::{ColumnCast, ValidatedBatch};
 pub(crate) mod relation;
 pub(crate) mod shredding;

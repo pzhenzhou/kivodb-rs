@@ -1,0 +1,22 @@
+#!/bin/sh
+# Remove this directory before dispatch so Cargo and its children cannot recurse.
+bin=${0%/*}
+search=:$PATH:
+while [ "${search#*":$bin:"}" != "$search" ]; do
+  search=${search%%":$bin:"*}:${search#*":$bin:"}
+done
+search=${search#:}
+export PATH=${search%:}
+
+case "$PWD/" in
+  "${bin%/.agents/bin}/"*)
+    case "${1-}" in
+      build|b|check|c|test|t|clippy|bench|run|r|rustc|doc|d)
+        if command -v cargo-gc >/dev/null 2>&1; then
+          exec cargo gc "$@"
+        fi
+        ;;
+    esac
+    ;;
+esac
+exec cargo "$@"

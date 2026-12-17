@@ -3,12 +3,12 @@
 use crate::domain::key as keys;
 mod live;
 mod overlay;
-
 pub(crate) use keys::ScalarEncoder;
 #[cfg(test)]
 pub(crate) use keys::scalar_value;
 pub use keys::{BoundKeys, EncodedKey, KeyCodec, KeyError, PrimaryRow, RowKeys};
 pub use live::LivePage;
+pub(crate) use snapshot::update_segment::{Container, UpdateSegment};
 
 #[cfg(test)]
 mod tests;

@@ -159,3 +159,101 @@ fn ordinary_wal_rejects_bad_headers_before_scanning_arrays() {
         "reject the malformed header before payload-sized validation"
     );
 }
+
+#[test]
+fn selected_payload_transfers_the_original_mutation_allocation() {
+    let RecordBody::Data {
+        operation_id,
+        request_digest,
+        mutations,
+        payload,
+        result,
+        ..
+    } = fixtures().remove(0).body
+    else {
+        unreachable!()
+    };
+    let allocation = mutations.as_ptr();
+    let key = mutations[0].primary_key.as_ptr();
+    let input = codec::DataInput {
+        identity: identity(),
+        schema_version: 1,
+        operation_id,
+        request_digest,
+        effect_digest: Some([17; 32]),
+        mutations,
+        payload: Some(ValidatedBatch::try_new(payload.unwrap()).unwrap()),
+    };
+    let prepared = PutPayload::validated(input, &WalConfig::default()).unwrap();
+    assert_eq!(prepared.primary_keys().next().unwrap().as_ptr(), key);
+    prepared.finalize(result.clone()).unwrap();
+    let RecordBody::Data { mutations, .. } = prepared.into_record(result).body else {
+        unreachable!()
+    };
+    assert_eq!(mutations.as_ptr(), allocation);
+    assert_eq!(mutations[0].primary_key.as_ptr(), key);
+}
+
+#[test]
+fn assignment_envelope_requires_identity_bijection_and_matching_count() {
+    let mut record = fixtures().remove(0);
+    let config = WalConfig::default();
+    let RecordBody::Data {
+        mutations,
+        effect_digest,
+        payload,
+        ..
+    } = &mut record.body
+    else {
+        unreachable!()
+    };
+    mutations.truncate(2);
+    for (i, m) in mutations.iter_mut().enumerate() {
+        m.kind = MutationKind::Assign;
+        m.primary_key = vec![1];
+        m.payload_row = Some(i as u64);
+    }
+    *effect_digest = Some([9; 32]);
+    let field = Field::new("score", DataType::Int64, false)
+        .with_metadata(HashMap::from([("kivodb.field_id".into(), "3".into())]));
+    *payload = Some(
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![field])),
+            vec![Arc::new(Int64Array::from(vec![1, 2]))],
+        )
+        .unwrap(),
+    );
+    let bytes = codec::encode(&identity(), &record, &config).unwrap();
+    assert_eq!(u16::from_le_bytes(bytes[8..10].try_into().unwrap()), 4);
+    codec::decode(&identity(), 1, &bytes, &config).unwrap();
+    for fault in 0..4 {
+        let mut bad = record.clone();
+        let RecordBody::Data {
+            mutations,
+            result,
+            payload,
+            ..
+        } = &mut bad.body
+        else {
+            unreachable!()
+        };
+        match fault {
+            0 => mutations[1].payload_row = Some(0),
+            1 => mutations[1].kind = MutationKind::Put,
+            2 => {
+                *payload = Some(
+                    RecordBatch::try_from_iter([(
+                        "score",
+                        Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+                    )])
+                    .unwrap(),
+                )
+            }
+            _ => result.affected_rows = 1,
+        }
+        assert!(
+            codec::encode(&identity(), &bad, &config).is_err(),
+            "fault {fault}"
+        );
+    }
+}

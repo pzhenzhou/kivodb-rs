@@ -149,6 +149,33 @@ async fn consumer_floor_reclaim_retry_and_retained_views_have_separate_ownership
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automatic_row_trigger_advances_at_one_batch_below_byte_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = configured(&dir);
+    c.checkpoint.batch_rows = 2;
+    c.checkpoint.interval = Duration::ZERO;
+    let (_, service, tables) = fixture(&c, &["row_trigger"]).await;
+    let table = &tables[0];
+    bind(table, &c).await;
+    let first = table.put(batch(vec![1])).await.unwrap();
+    table.await_queryable(first.revision()).await.unwrap();
+    maintenance::turn(&table.inner).await;
+    assert_eq!(table.checkpoint_sample().builds, 0);
+    assert!(table.maintenance_sample().uncheckpointed_bytes < c.checkpoint.trigger_bytes / 2);
+
+    let second = table.put(batch(vec![2])).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        table.await_checkpoint(second.revision()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(table.checkpoint_sample().builds, 1);
+    close(&service, &tables).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn automatic_byte_and_interval_triggers_progress_and_manual_requests_coalesce() {
     for byte_trigger in [true, false] {
         let dir = tempfile::tempdir().unwrap();

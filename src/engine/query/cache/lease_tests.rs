@@ -11,6 +11,58 @@ use super::{
 use crate::query::cache::verified::VerifiedBytes;
 
 #[tokio::test]
+async fn maintenance_copies_resident_segments_and_checks_evicted_bytes() {
+    use crate::storage::segment_checksum;
+
+    let SegmentFixture {
+        cache,
+        memory,
+        object,
+        model,
+    } = segment_fixture().await;
+    let reader = segment_reader(&cache, &memory, &object, &model, None);
+    let id = 0.into();
+    let key = CacheKey::Segment {
+        object: &object,
+        segment: id,
+    }
+    .stored();
+    drop(reader.request(id).await.unwrap());
+    let origin = segment_checksum::verifying_source(reader.inner.clone(), reader.checksums.clone());
+    let peek = || cache.peek_verified_segment(&object, id, Alignment::none());
+    let before = cache.sample();
+    segment_checksum::VERIFIED_BYTES
+        .scope(std::cell::Cell::new(0), async {
+            let copy = peek().unwrap();
+            cache.store.remove(&key);
+            assert!(peek().is_none());
+            assert_eq!(copy.as_slice(), model.as_slice());
+            assert_eq!(
+                segment_checksum::VERIFIED_BYTES.with(std::cell::Cell::get),
+                0
+            );
+            memory.ranges.lock().unwrap().flip_next = 1;
+            let error = origin.request(id).await.unwrap_err();
+            assert!(error.to_string().contains("checksum mismatch"));
+            let bytes = origin.request(id).await.unwrap();
+            assert_eq!(bytes.as_host_opt().unwrap().as_slice(), model.as_slice());
+            assert_eq!(
+                segment_checksum::VERIFIED_BYTES.with(std::cell::Cell::get),
+                2 * model.len() as u64
+            );
+            assert!(peek().is_none());
+        })
+        .await;
+    let after = cache.sample();
+    assert_eq!(
+        before.work.query_retained_bytes,
+        after.work.query_retained_bytes
+    );
+    assert_eq!(before.miss_bytes, after.miss_bytes);
+    cache.close().await;
+}
+
+#[tokio::test]
 async fn segment_delivery_charges_once_and_escaped_slice_survives_eviction() {
     let SegmentFixture {
         cache,
@@ -579,4 +631,44 @@ pub(crate) async fn reload_displaced(service: &QueryService, cold: &[Arc<ObjectR
         .unwrap();
     assert_eq!(crate::object_store::digest(&bytes), *object.digest());
     assert!(cache.sample().work.device_read_bytes.unwrap() > before);
+}
+
+#[tokio::test]
+async fn ordered_subsplits_share_one_segment_crc() {
+    use crate::storage::segment_checksum;
+
+    let SegmentFixture {
+        cache,
+        memory,
+        object,
+        model,
+    } = segment_fixture().await;
+    let reader = segment_reader(&cache, &memory, &object, &model, None);
+    let origin = segment_checksum::verifying_source(reader.inner.clone(), reader.checksums.clone());
+    segment_checksum::VERIFIED_BYTES
+        .scope(std::cell::Cell::new(0), async {
+            // Vortex registers a request for each sub-split before polling them.
+            let pages = (0..16)
+                .map(|_| origin.request(0.into()))
+                .collect::<Vec<_>>();
+            for page in pages {
+                let data = page.await.unwrap();
+                assert_eq!(data.as_host_opt().unwrap().as_slice(), model.as_slice());
+            }
+            assert_eq!(
+                segment_checksum::VERIFIED_BYTES.with(std::cell::Cell::get),
+                model.len() as u64
+            );
+            memory.ranges.lock().unwrap().flip_next = 1;
+            assert!(
+                origin
+                    .request(0.into())
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("checksum mismatch")
+            );
+        })
+        .await;
+    cache.close().await;
 }

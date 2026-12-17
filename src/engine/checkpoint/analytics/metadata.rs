@@ -20,6 +20,39 @@ pub(crate) fn statistics(
     layout: Option<&DataType>,
     packed: Option<&[u8]>,
 ) -> Result<RecordBatch, EngineError> {
+    let batch = collect(definition, rows, caps, layout, packed)?;
+    let schema = statistics_schema(definition);
+    if batch.schema_ref().fields() != schema.fields() {
+        return Err(corrupt("statistics type binding"));
+    }
+    batch.with_schema(schema).map_err(corrupt)
+}
+
+/// Replace statistics only for roots in the dense projection.
+pub(crate) fn refreshed(
+    def: &TableDef,
+    prior: &RecordBatch,
+    rows: &RecordBatch,
+    caps: ArtifactCaps,
+) -> Result<RecordBatch, EngineError> {
+    let changed = collect(def, rows, caps, None, None)?;
+    let values = prior
+        .schema_ref()
+        .fields()
+        .iter()
+        .zip(prior.columns())
+        .map(|(field, old)| changed.column_by_name(field.name()).unwrap_or(old).clone())
+        .collect();
+    RecordBatch::try_new(prior.schema(), values).map_err(corrupt)
+}
+
+fn collect(
+    definition: &TableDef,
+    rows: &RecordBatch,
+    caps: ArtifactCaps,
+    layout: Option<&DataType>,
+    packed: Option<&[u8]>,
+) -> Result<RecordBatch, EngineError> {
     struct Extremum {
         key: Vec<u8>,
         row: u64,
@@ -153,20 +186,35 @@ pub(crate) fn statistics(
             .max_key_bytes
             .min((caps.decoded / 16) as usize),
     };
-    for (field, array) in definition.fields().iter().zip(rows.columns()) {
+    for field in definition.fields() {
+        let Some(array) = rows.column_by_name(&field.name) else {
+            continue;
+        };
         collector.field(field, array, &mut Vec::new(), &mut Vec::new())?;
     }
-    if let Some((i, _)) = definition
+    for field in definition.fields() {
+        let Some(array) = rows.column_by_name(&field.name) else {
+            continue;
+        };
+        if crate::storage::analytics::ceiling::variable(&field.logical_type) {
+            collector.fields.push(maximum_field(field.id));
+            collector.arrays.push(Arc::new(UInt64Array::from(vec![
+                crate::storage::analytics::ceiling::maximum(array),
+            ])));
+        }
+    }
+    if let Some((_, f)) = definition
         .fields()
         .iter()
         .enumerate()
         .find(|(_, f)| matches!(f.logical_type, LogicalType::Dynamic))
+        && let Some(column) = rows.column_by_name(&f.name)
     {
         let fallback;
         let payload = match (packed, layout) {
             (None, Some(layout)) => {
-                fallback = dynamic::collect(layout, rows.column(i), dynamic::capacity(caps))
-                    .map_err(corrupt)?;
+                fallback =
+                    dynamic::collect(layout, column, dynamic::capacity(caps)).map_err(corrupt)?;
                 Some(fallback.as_slice())
             }
             _ => packed,
@@ -178,17 +226,15 @@ pub(crate) fn statistics(
             payload.filter(|b| !b.is_empty()),
         ])));
     }
-    let schema = statistics_schema(definition);
-    if schema.fields().len() != collector.fields.len()
-        || schema
-            .fields()
-            .iter()
-            .zip(&collector.fields)
-            .any(|(expected, actual)| expected.as_ref() != actual)
-    {
-        return Err(corrupt("statistics type binding"));
-    }
-    let batch = RecordBatch::try_new(schema, collector.arrays).map_err(corrupt)?;
+    let schema = Arc::new(Schema::new(collector.fields));
+    // A projection containing only non-key fixed scalars has no statistic
+    // columns. Its domain is still the one file being refreshed.
+    let batch = RecordBatch::try_new_with_options(
+        schema,
+        collector.arrays,
+        &arrow_array::RecordBatchOptions::new().with_row_count(Some(1)),
+    )
+    .map_err(corrupt)?;
     bound(
         "file statistics",
         batch.get_array_memory_size() as u64,
@@ -436,6 +482,7 @@ mod statistics_tests {
             ),
             sparse: reference(ObjectKind::Sparse),
             blooms: Default::default(),
+            overrides: Default::default(),
             pk_covered: true,
             statistics: stats.clone(),
         };
@@ -710,6 +757,10 @@ mod statistics_tests {
 }
 
 /// Expected statistics schema is derived from the pinned table definition.
+fn maximum_field(id: u64) -> Field {
+    Field::new(format!("max_bytes_{id}"), DataType::UInt64, false)
+}
+
 pub(crate) fn statistics_schema(definition: &TableDef) -> Arc<Schema> {
     fn fields(declared: &[DeclaredField], path: &mut Vec<u64>, output: &mut Vec<Field>) {
         for field in declared {
@@ -757,6 +808,13 @@ pub(crate) fn statistics_schema(definition: &TableDef) -> Arc<Schema> {
     }
     let mut output = Vec::new();
     fields(definition.fields(), &mut Vec::new(), &mut output);
+    output.extend(
+        definition
+            .fields()
+            .iter()
+            .filter(|f| crate::storage::analytics::ceiling::variable(&f.logical_type))
+            .map(|f| maximum_field(f.id)),
+    );
     if definition
         .fields()
         .iter()
@@ -768,7 +826,7 @@ pub(crate) fn statistics_schema(definition: &TableDef) -> Arc<Schema> {
         output,
         std::collections::HashMap::from([(
             "kivodb.format".into(),
-            "analytics-statistics/2".into(),
+            "analytics-statistics/3".into(),
         )]),
     ))
 }

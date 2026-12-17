@@ -1,4 +1,4 @@
-use arrow_array::{Array, RecordBatch, StructArray, UInt64Array};
+use arrow_array::{Array, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field};
 use futures_util::StreamExt;
 use vortex::array::VortexSessionExecute;
@@ -7,10 +7,11 @@ use vortex::array::stream::SendableArrayStream;
 use vortex::arrow::ArrowSessionExt;
 use vortex::buffer::{Alignment, ByteBuffer};
 use vortex::error::{VortexError, VortexResult};
-use vortex::file::OpenOptionsSessionExt;
+use vortex::file::{OpenOptionsSessionExt, SegmentSpec, VortexFile};
 use vortex::io::VortexReadAt;
 use vortex::io::runtime::tokio::TokioRuntime;
 use vortex::layout::scan::split_by::SplitBy;
+use vortex::layout::segments::{SegmentFuture, SegmentId, SegmentSource};
 use vortex::session::VortexSession;
 
 use super::*;
@@ -25,6 +26,7 @@ use crate::index::base::{
     DeletionRequest, DeletionSource, DescriptorBatch, DescriptorRequest, DescriptorSource,
     DescriptorStream,
 };
+use crate::storage::analytics::columns::{self, scan_error};
 use crate::storage::{relation, segment_checksum, shredding};
 
 struct Files {
@@ -72,11 +74,11 @@ impl DescriptorStream for Files {
                 if Instant::now() >= r.deadline {
                     return Err(expired());
                 }
-                let data = stored
+                let entry = stored
                     .shard
                     .entry(&directory.layout, self.row, usize::MAX)
-                    .map_err(format_error)?
-                    .file;
+                    .map_err(format_error)?;
+                let data = entry.file;
                 let (lo, hi) = data.cluster_bounds();
                 let charge = (512
                     + data.file_id().len()
@@ -100,7 +102,8 @@ impl DescriptorStream for Files {
                         data,
                         root.clone(),
                     )
-                    .map_err(format_error)?,
+                    .map_err(format_error)?
+                    .with_overrides(entry.overrides),
                 );
                 self.row += 1;
             }
@@ -164,12 +167,335 @@ impl<S: MetadataObjects> VortexReadAt for Positioned<S> {
         })
     }
 }
-struct Rows<S> {
-    reader: Arc<ObjectReader<S>>,
-    request: CompactionRequest,
+impl<S: MetadataObjects> Positioned<S> {
+    // The default Vortex open reads up to 65535 trailing bytes. That range
+    // can include omitted document segments even on a Fixed-only projection.
+    async fn projection_footer(
+        &self,
+        session: &VortexSession,
+    ) -> Result<vortex::file::Footer, EngineError> {
+        use vortex::file::{DeserializeStep, EOF_SIZE, Footer};
+        let len = self.object.length();
+        let suffix = len
+            .checked_sub(EOF_SIZE as u64)
+            .ok_or_else(|| corrupt("short Vortex EOF"))?;
+        let read = async |offset: u64, size: u64| {
+            let range = ByteRange::new(offset, size, len).map_err(format_error)?;
+            self.reader
+                .range(&self.object, range, self.budget, self.deadline)
+                .await
+        };
+        let eof = read(suffix, EOF_SIZE as u64).await?;
+        let postscript = u64::from(u16::from_le_bytes([eof[2], eof[3]]));
+        let start = suffix
+            .checked_sub(postscript)
+            .ok_or_else(|| corrupt("Vortex postscript range"))?;
+        let mut decoder =
+            Footer::deserializer(ByteBuffer::from(eof), session.clone()).with_size(len);
+        decoder.prefix_data(ByteBuffer::from(read(start, postscript).await?));
+        loop {
+            match decoder.deserialize().map_err(scan_error)? {
+                DeserializeStep::Done(footer) => return Ok(footer),
+                DeserializeStep::NeedMoreData { offset, len } => {
+                    decoder.prefix_data(ByteBuffer::from(read(offset, len as u64).await?))
+                }
+                DeserializeStep::NeedFileSize => return Err(corrupt("missing Vortex file length")),
+            }
+        }
+    }
+}
+
+struct ProjectionSegments {
+    budget: u64,
+    cache: Arc<crate::query::ReadCache>,
+    object: Arc<ObjectRef>,
+    specs: Arc<[SegmentSpec]>,
+    origin: Arc<dyn SegmentSource>,
+}
+
+impl SegmentSource for ProjectionSegments {
+    fn request(&self, id: SegmentId) -> SegmentFuture {
+        if let Some(spec) = self.specs.get(*id as usize)
+            && u64::from(spec.length) <= self.budget
+            && let Some(bytes) = self
+                .cache
+                .peek_verified_segment(&self.object, id, spec.alignment)
+        {
+            return Box::pin(async move { Ok(BufferHandle::new_host(bytes)) });
+        }
+        self.origin.request(id)
+    }
+}
+
+pub(in crate::write) async fn project_columns<S: MetadataObjects>(
+    reader: &Arc<ObjectReader<S>>,
+    object: &Arc<ObjectRef>,
+    schema: arrow_schema::Schema,
+    rows: Option<u64>,
+    budget: u64,
+    deadline: Instant,
+) -> Result<RecordBatch, EngineError> {
+    let (file, session) = open_projection(
+        reader,
+        object,
+        budget,
+        deadline,
+        reader.selection_cache.as_ref(),
+    )
+    .await?;
+    if rows.is_some_and(|n| n != file.row_count()) {
+        return Err(corrupt("override file domain"));
+    }
+    crate::storage::analytics::columns::project(
+        &file,
+        &session,
+        schema,
+        0..file.row_count(),
+        None,
+        budget,
+    )
+    .await
+}
+
+async fn open_projection<S: MetadataObjects>(
+    reader: &Arc<ObjectReader<S>>,
+    object: &Arc<ObjectRef>,
+    budget: u64,
+    deadline: Instant,
+    cache: Option<&Arc<crate::query::ReadCache>>,
+) -> Result<(VortexFile, VortexSession), EngineError> {
+    let input = Arc::new(Positioned {
+        reader: reader.clone(),
+        object: object.clone(),
+        deadline,
+        budget,
+        lease: Retained::from_arc(object.clone()),
+    });
+    let cached = cache.and_then(|cache| cache.peek_footer(object).map(|footer| (cache, footer)));
+    let runtime = TokioRuntime::current();
+    let (session, footer, resident) = match cached {
+        Some((cache, (footer, checksums))) => (
+            segment_checksum::vortex_session_preverified(runtime),
+            footer,
+            Some((cache, checksums)),
+        ),
+        None => {
+            let session = segment_checksum::vortex_session(runtime);
+            let footer = input.projection_footer(&session).await?;
+            (session, footer, None)
+        }
+    };
+    let file = session
+        .open_options()
+        .with_file_size(object.length())
+        .with_footer(footer)
+        .open_read(input)
+        .await
+        .map_err(scan_error)?;
+    let file = if let Some((cache, checksums)) = resident {
+        // Footer and segments evict independently. Only origin bytes need a CRC pass.
+        let source = ProjectionSegments {
+            budget,
+            cache: cache.clone(),
+            object: object.clone(),
+            specs: file.footer().segment_map().clone(),
+            origin: segment_checksum::verifying_source(file.segment_source(), checksums),
+        };
+        file.with_segment_source(Arc::new(source))
+    } else {
+        segment_checksum::require_checksums(&file).map_err(scan_error)?;
+        file
+    };
+    Ok((file, session))
+}
+
+/// The sparse ordinal domain is the original Base file, including masked rows.
+pub(in crate::write) struct SparseCursor {
     session: VortexSession,
     stream: SendableArrayStream,
     target: Field,
+    rows: u64,
+    remaining: u64,
+    last: Option<u64>,
+    current: Option<columns::Sparse>,
+}
+
+impl SparseCursor {
+    pub(in crate::write) async fn open<S: MetadataObjects>(
+        reader: &Arc<ObjectReader<S>>,
+        object: &Arc<ObjectRef>,
+        rows: u64,
+        page_rows: u64,
+        budget: u64,
+        deadline: Instant,
+    ) -> Result<Self, EngineError> {
+        let (file, session) = open_projection(
+            reader,
+            object,
+            budget,
+            deadline,
+            reader.selection_cache.as_ref(),
+        )
+        .await?;
+        let schema = columns::sparse_schema(&reader.schema)?;
+        let stream = file
+            .scan()
+            .map_err(scan_error)?
+            .with_split_by(SplitBy::LayoutSubSplitting {
+                max_rows: page_rows,
+            })
+            .with_ordered(true)
+            .with_concurrency(1)
+            .into_array_stream()
+            .map_err(scan_error)?;
+        Ok(Self {
+            session,
+            stream: Box::pin(stream),
+            target: Field::new("", DataType::Struct(schema.fields().clone()), false),
+            rows,
+            remaining: file.row_count(),
+            last: None,
+            current: None,
+        })
+    }
+
+    pub(in crate::write) async fn next(&mut self) -> Result<Option<RecordBatch>, EngineError> {
+        let Some(batch) = self.stream.next().await else {
+            if self.remaining != 0 || self.last.is_none() {
+                return Err(corrupt("sparse EOF coverage"));
+            }
+            return Ok(None);
+        };
+        use arrow_array::cast::AsArray;
+        let array = self
+            .session
+            .arrow()
+            .execute_arrow(
+                batch.map_err(scan_error)?,
+                Some(&self.target),
+                &mut self.session.create_execution_ctx(),
+            )
+            .map_err(scan_error)?;
+        let batch = RecordBatch::from(array.as_struct());
+        let ords = batch
+            .column(0)
+            .as_primitive::<arrow_array::types::UInt64Type>();
+        self.remaining = self
+            .remaining
+            .checked_sub(batch.num_rows() as u64)
+            .ok_or_else(|| corrupt("sparse coverage"))?;
+        let sparse = columns::Sparse::decode(&batch, self.rows)?;
+        if self.last.is_some_and(|n| n >= ords.value(0)) {
+            return Err(corrupt("sparse stream order"));
+        }
+        self.last = ords.values().last().copied();
+        self.current = Some(sparse);
+        Ok(Some(batch))
+    }
+
+    async fn apply(
+        &mut self,
+        mut base: arrow_array::ArrayRef,
+        ids: &[u64],
+        end: u64,
+    ) -> Result<arrow_array::ArrayRef, EngineError> {
+        while self.current.is_some() || self.remaining != 0 {
+            if self.current.is_none() {
+                self.next().await?;
+            }
+            base = self
+                .current
+                .as_ref()
+                .expect("decoded sparse page")
+                .apply(base, ids)?;
+            if self.last.is_some_and(|n| n >= end) {
+                break;
+            }
+            self.current = None;
+        }
+        Ok(base)
+    }
+
+    async fn finish(&mut self) -> Result<(), EngineError> {
+        while self.next().await?.is_some() {}
+        Ok(())
+    }
+}
+
+/// Keep the layout reader alive across output slices so sub-splits share
+/// segment verification and decoding. Each object has its own boundaries.
+struct Projection {
+    session: VortexSession,
+    schema: arrow_schema::Schema,
+    stream: SendableArrayStream,
+    current: Option<RecordBatch>,
+}
+
+impl Projection {
+    fn new(
+        file: VortexFile,
+        session: VortexSession,
+        schema: arrow_schema::Schema,
+        width: u64,
+    ) -> Result<Self, EngineError> {
+        let stream = columns::scan(&file, &schema)?
+            .with_split_by(SplitBy::LayoutSubSplitting { max_rows: width })
+            .with_ordered(true)
+            .with_concurrency(1)
+            .into_array_stream()
+            .map_err(scan_error)?;
+        Ok(Self {
+            session,
+            schema,
+            stream: Box::pin(stream),
+            current: None,
+        })
+    }
+
+    async fn page(&mut self) -> Result<(usize, u64), EngineError> {
+        use arrow_array::cast::AsArray;
+        if self.current.is_none() {
+            let chunk = self
+                .stream
+                .next()
+                .await
+                .ok_or_else(|| corrupt("short compaction column"))?
+                .map_err(scan_error)?;
+            let target = Field::new("", DataType::Struct(self.schema.fields().clone()), false);
+            let array = self
+                .session
+                .arrow()
+                .execute_arrow(
+                    chunk,
+                    Some(&target),
+                    &mut self.session.create_execution_ctx(),
+                )
+                .map_err(scan_error)?;
+            if array.is_empty() {
+                return Err(corrupt("empty compaction column"));
+            }
+            self.current = Some(RecordBatch::from(array.as_struct()));
+        }
+        let page = self.current.as_ref().expect("loaded column page");
+        Ok((page.num_rows(), page.get_array_memory_size() as u64))
+    }
+
+    fn take(&mut self, n: usize) -> RecordBatch {
+        let page = self.current.take().expect("loaded column page");
+        if n == page.num_rows() {
+            return page;
+        }
+        self.current = Some(page.slice(n, page.num_rows() - n));
+        page.slice(0, n)
+    }
+}
+
+struct Rows<S> {
+    base: Projection,
+    dense: Option<Projection>,
+    sparse: Option<SparseCursor>,
+    reader: Arc<ObjectReader<S>>,
+    request: CompactionRequest,
     physical: u64,
     live: u64,
     deleted: Option<(u64, RowSelection)>,
@@ -182,20 +508,10 @@ impl<S: MetadataObjects> CompactionSource for Reader<S> {
         Box::pin(async move {
             let reader = self.object_reader();
             let object = r.file.data().data().clone();
-            let session = segment_checksum::vortex_session(TokioRuntime::current());
-            let file = session
-                .open_options()
-                .with_file_size(object.length())
-                .open_read(Arc::new(Positioned {
-                    reader: reader.clone(),
-                    object,
-                    deadline: r.deadline,
-                    budget: r.output_bytes,
-                    lease: r.lease.clone(),
-                }))
-                .await
-                .map_err(scan_error)?;
-            segment_checksum::require_checksums(&file).map_err(scan_error)?;
+            // Compaction replaces the Base object. Read its pinned origin
+            // so a warm query cache cannot hide physical loss or truncation.
+            let (file, session) =
+                open_projection(&reader, &object, r.workspace_bytes, r.deadline, None).await?;
             if file.row_count() != r.file.data().row_count() {
                 return Err(corrupt("compaction physical row count"));
             }
@@ -216,22 +532,63 @@ impl<S: MetadataObjects> CompactionSource for Reader<S> {
             {
                 return Err(corrupt("compaction file schema"));
             }
-            let stream = file
-                .scan()
-                .map_err(scan_error)?
-                .with_split_by(SplitBy::LayoutSubSplitting {
-                    max_rows: (r.output_bytes / crate::checkpoint::compaction::HEAD_ROW_BYTES)
-                        .clamp(1, SELECTION_PAGE_ROWS as u64),
+            let refs = r.file.overrides();
+            let width = (r.output_bytes / crate::checkpoint::compaction::HEAD_ROW_BYTES)
+                .clamp(1, SELECTION_PAGE_ROWS as u64);
+            let dense = if let Some(o) = refs.fixed() {
+                let (fixed, session) = open_projection(
+                    &reader,
+                    o,
+                    r.workspace_bytes,
+                    r.deadline,
+                    reader.selection_cache.as_ref(),
+                )
+                .await?;
+                if fixed.row_count() != file.row_count() {
+                    return Err(corrupt("dense override domain"));
+                }
+                Some(Projection::new(
+                    fixed,
+                    session,
+                    columns::fixed_schema(&r.schema, refs.fields())?,
+                    width,
+                )?)
+            } else {
+                None
+            };
+            let sparse = if let Some(o) = refs.dynamic() {
+                Some(
+                    SparseCursor::open(
+                        &reader,
+                        o,
+                        file.row_count(),
+                        width,
+                        r.workspace_bytes,
+                        r.deadline,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            let keep: Vec<_> = stored
+                .fields()
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| {
+                    r.schema
+                        .fields()
+                        .get(*i)
+                        .is_none_or(|f| !refs.fields().contains(&f.id))
                 })
-                .with_concurrency(1)
-                .into_array_stream()
-                .map_err(scan_error)?;
+                .map(|(_, field)| field.clone())
+                .collect();
             Ok(Box::new(Rows {
+                dense,
+                sparse,
                 reader,
+                base: Projection::new(file, session, arrow_schema::Schema::new(keep), width)?,
                 request: r,
-                session,
-                stream: Box::pin(stream),
-                target: Field::new("", DataType::Struct(stored.fields().clone()), false),
                 physical: 0,
                 live: 0,
                 deleted: None,
@@ -240,49 +597,25 @@ impl<S: MetadataObjects> CompactionSource for Reader<S> {
     }
 }
 
-fn scan_error(error: VortexError) -> EngineError {
-    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&error);
-    while let Some(current) = cause {
-        if let Some(engine) = current.downcast_ref::<EngineError>() {
-            return engine.clone();
-        }
-        cause = current.source();
-    }
-    corrupt(error)
-}
-
 impl<S: MetadataObjects> CompactionInput for Rows<S> {
     fn next(&mut self) -> BoxFuture<'_, Result<CompactionItem, EngineError>> {
         Box::pin(async move {
             let r = &self.request;
             let rows = r.file.data().row_count();
-            while let Some(batch) = self.stream.next().await {
-                let array = self
-                    .session
-                    .arrow()
-                    .execute_arrow(
-                        batch.map_err(scan_error)?,
-                        Some(&self.target),
-                        &mut self.session.create_execution_ctx(),
-                    )
-                    .map_err(scan_error)?;
-                let root = array
-                    .as_any()
-                    .downcast_ref::<StructArray>()
-                    .ok_or_else(|| corrupt("compaction root"))?;
-                let end = self
-                    .physical
-                    .checked_add(root.len() as u64)
-                    .filter(|n| *n <= rows)
-                    .ok_or_else(|| corrupt("compaction row domain"))?;
-                bound(
-                    "compaction decoded rows",
-                    root.get_array_memory_size() as u64 + root.len() as u64 * 32,
-                    r.output_bytes,
-                )?;
-                if root.null_count() != 0 {
-                    return Err(corrupt("compaction null row"));
-                }
+            while self.physical < rows {
+                let (n, base_bytes) = self.base.page().await?;
+                let (m, dense_bytes) = match &mut self.dense {
+                    Some(dense) => dense.page().await?,
+                    None => (n, 0),
+                };
+                let bytes = base_bytes.saturating_add(dense_bytes);
+                // The physical page may own shared segment buffers. Only
+                // compact logical heads compete for the output allowance.
+                bound("override projection", bytes, r.workspace_bytes)?;
+                let count = n.min(m);
+                let root = self.base.take(count);
+                let dense = self.dense.as_mut().map(|d| d.take(count));
+                let end = self.physical + count as u64;
                 let mut ordinals = Vec::new();
                 let mut indices = Vec::new();
                 for ordinal in self.physical..end {
@@ -328,8 +661,8 @@ impl<S: MetadataObjects> CompactionInput for Rows<S> {
                         .filter(|a| a.null_count() == 0)
                         .ok_or_else(|| corrupt("compaction stamp type"))
                 };
-                let revisions = stamp(schema.fields().len())?;
-                let mutations = stamp(schema.fields().len() + 1)?;
+                let revisions = stamp(root.num_columns() - 2)?;
+                let mutations = stamp(root.num_columns() - 1)?;
                 let stamps = indices
                     .iter()
                     .map(|&i| VersionStamp {
@@ -339,10 +672,29 @@ impl<S: MetadataObjects> CompactionInput for Rows<S> {
                     .collect();
                 let indices = UInt64Array::from(indices);
                 let mut columns = Vec::new();
-                for (column, field) in root.columns().iter().zip(schema.fields()) {
+                let mut base = root.columns().iter();
+                for field in schema.fields() {
+                    let declared = &r.schema.fields()[columns.len()];
+                    let over = dense
+                        .as_ref()
+                        .and_then(|b| b.column_by_name(&format!("f_{}", declared.id)));
+                    let column = match over {
+                        Some(a) => a,
+                        None => base
+                            .next()
+                            .ok_or_else(|| corrupt("missing compaction field"))?,
+                    };
                     let taken =
                         arrow_select::take::take(column, &indices, None).map_err(corrupt)?;
-                    columns.push(shredding::decode(taken, field).map_err(corrupt)?);
+                    let mut decoded = shredding::decode(taken, field).map_err(corrupt)?;
+                    if matches!(
+                        declared.logical_type,
+                        crate::common::schema::LogicalType::Dynamic
+                    ) && let Some(sparse) = &mut self.sparse
+                    {
+                        decoded = sparse.apply(decoded, &ordinals, end).await?;
+                    }
+                    columns.push(decoded);
                 }
                 self.live += ordinals.len() as u64;
                 return Ok(CompactionItem::Batch(CompactionBatch {
@@ -351,6 +703,9 @@ impl<S: MetadataObjects> CompactionInput for Rows<S> {
                     stamps,
                     lease: r.lease.clone(),
                 }));
+            }
+            if let Some(sparse) = &mut self.sparse {
+                sparse.finish().await?;
             }
             if self.physical != rows || self.live != rows - r.file.deleted().cardinality() {
                 return Err(corrupt("compaction EOF coverage"));

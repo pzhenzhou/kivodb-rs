@@ -22,7 +22,7 @@ use vortex::file::VortexFile;
 use vortex::io::runtime::Handle;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::layout::segments::{
-    SegmentFuture, SegmentId, SegmentSink, SegmentSinkRef, SegmentSource,
+    SegmentFuture, SegmentId, SegmentSink, SegmentSinkRef, SegmentSource, SharedSegmentSource,
 };
 use vortex::layout::sequence::{SendableSequentialStream, SequenceId, SequencePointer};
 use vortex::layout::session::LayoutSessionExt;
@@ -53,13 +53,12 @@ static DECLARATION: EditionDeclaration = EditionDeclaration {
 };
 
 /// Return a session that can read and write checksummed data files. Every
-/// standalone session that opens a data file without `FileSegments` comes from here.
+/// reader that relies on the root layout for verification uses this session.
 pub(crate) fn vortex_session(runtime: Handle) -> VortexSession {
     build_session(runtime, &Checksummed as &dyn LayoutEncoding)
 }
 
-/// Return a session for query readers whose `FileSegments` source already
-/// verifies CRC32C on origin and disk-tier reads before entering memory cache.
+/// Use only with a segment source that verifies every untrusted read.
 pub(crate) fn vortex_session_preverified(runtime: Handle) -> VortexSession {
     build_session(runtime, &PreverifiedChecksummed as &dyn LayoutEncoding)
 }
@@ -300,10 +299,7 @@ impl VTable for Checksummed {
         let child = layout
             .slot(0)?
             .ok_or_else(|| vortex_err!("checksum layout has no child"))?;
-        let source = Arc::new(VerifyingSource {
-            inner: segment_source,
-            checksums: layout.checksums.clone(),
-        });
+        let source = verifying_source(segment_source, layout.checksums.clone());
         child.new_reader(name, source, session, ctx)
     }
 }
@@ -351,6 +347,19 @@ impl VTable for PreverifiedChecksummed {
             .ok_or_else(|| vortex_err!("checksum layout has no child"))?;
         child.new_reader(name, segment_source, session, ctx)
     }
+}
+
+/// Wrap an untrusted source, including the origin fallback for a resident footer.
+pub(crate) fn verifying_source(
+    inner: Arc<dyn SegmentSource>,
+    checksums: Arc<[u32]>,
+) -> Arc<dyn SegmentSource> {
+    // Vortex shares origin reads below this layer. Share verification too
+    // while ordered sub-splits await the same physical segment.
+    Arc::new(SharedSegmentSource::new(VerifyingSource {
+        inner,
+        checksums,
+    }))
 }
 
 /// Verifies the CRC32C of each requested segment before returning it.

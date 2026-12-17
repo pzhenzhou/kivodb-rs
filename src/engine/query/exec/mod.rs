@@ -24,7 +24,7 @@ pub(in crate::query) use views::output;
 pub(in crate::query) use self::cursor::Message;
 pub use self::cursor::QueryCursor;
 pub(crate) use self::cursor::RESULT_QUEUE;
-pub(crate) use self::mutation_lookup::MutationRows;
+pub(crate) use self::mutation_lookup::{MutationMatches, MutationProjection, MutationRows};
 pub(in crate::query) use self::scan::ScanContext;
 #[cfg(test)]
 pub(in crate::query) use self::scan::{ScanExec, ScanTask};

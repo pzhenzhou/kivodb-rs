@@ -193,7 +193,8 @@ pub(super) fn policy_step(
         state.dead_rounds >= DEAD_WAIT_ROUNDS,
         u64::MAX,
         Instant::now() + Duration::from_secs(3600),
-        |identity| {
+        |candidate| {
+            let identity = &candidate.identity;
             rejected.iter().any(|old| {
                 old.inputs == identity.inputs
                     && old.cuts == identity.cuts

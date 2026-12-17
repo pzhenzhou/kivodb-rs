@@ -11,6 +11,7 @@ use crate::format::page::FileKey;
 pub(crate) enum Reason {
     OpenFiles,
     DeadRows,
+    Overrides,
 }
 /// The first selection check that one evaluated input set failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,6 +255,11 @@ pub(crate) fn estimate(
     Ok(outputs)
 }
 
+pub(crate) fn commit_bytes(rows: u64, inputs: usize) -> u64 {
+    rows.saturating_mul(256)
+        .saturating_add(inputs as u64 * 24 * 1024)
+}
+
 pub(crate) fn gain(inputs: &[Bounds], outputs: &[Bounds], reference: &[ReferenceRange]) -> f64 {
     reference
         .iter()
@@ -323,7 +329,14 @@ impl Candidate {
             return Err(reject());
         }
         let dead = self.inputs.iter().map(|f| f.deleted()).sum();
-        if dead == 0 && outputs.len() == self.inputs.len() && overlap.is_none() {
+        if dead == 0
+            && outputs.len() == self.inputs.len()
+            && overlap.is_none()
+            && !self
+                .inputs
+                .iter()
+                .any(|i| i.state.overrides().objects().next().is_some())
+        {
             return Err(reject());
         }
         let inputs: Vec<_> = self

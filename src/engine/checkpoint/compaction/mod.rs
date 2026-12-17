@@ -19,6 +19,7 @@ pub struct CompactionRequest {
     pub file: FileState,
     pub schema: Arc<TableDef>,
     pub output_bytes: u64,
+    pub workspace_bytes: u64,
     pub deadline: tokio::time::Instant,
     pub lease: Retained,
 }

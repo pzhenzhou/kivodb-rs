@@ -18,20 +18,36 @@ skips ranges within immutable remote files.
 
 ## Visibility before SQL
 
-Each primary key contributes at most one row; the latest visible mutation wins
-by `(revision, input_order)`, and a winning delete contributes no row. Because
+Each key contributes at most one row. Apply Put, Delete and Assign in
+revision and input order. Later assignments replace only supplied fields. Because
 indexing (`Q`) and checkpoints (`C`) already complete asynchronous
 Merge-on-Write over Base and Indexed Tail, scans apply positional deletion and
 live bitmaps directly and concatenate visible rows without global SQL
 deduplication; `RealTime` mode performs bounded read-time resolution only over
 the `(Q, I]` delta.
 
+A scan opens only the overrides that supply requested fields or predicates.
+Use original ordinals for dense Fixed values and merge sparse Dynamic
+replacements before path extraction. Key cached columns by their source
+object. Suppress stale Base filters for replaced fields. Apply newer tiles
+after the persisted replacements.
+
+Both visibility modes use immutable UpdateSegment tiles. In one stream,
+overlay predicate columns before filtering and projected columns for the
+survivors. Physical caches contain only original arrays. Sparse records
+supply no Tail rows. Widen pruning bounds with patch extrema and combine
+single-field Bloom tests with patch hashes. Ignore stale null counts.
+Keep independent pushed filters. Use original file ordinals to align
+survivors and evaluate deferred filters before any limit. Exact fetches
+use the same values. A Dynamic replacement masks every old path, including
+when the new document omits the path.
+
 **Why visibility precedes predicates**: Suppose a checkpoint holds an event for
 account `A`, and a newer write updates it to account `B`. A query filtering for
 `account = 'A'` must return neither version. Filtering before visibility would
 drop the `B` row and resurface the stale `A` row.
 
-For a non-empty real-time delta `(Q, I]`, touched keys hide older versions in
+For a non-empty real-time delta `(Q, I]`, replacement and deletion effects hide older versions in
 both base and indexed tail even when the winning row fails the query predicate:
 - When the local exact directory covers base files, delta resolution resolves
   superseded base ordinals locally in batches instead of scanning base PK

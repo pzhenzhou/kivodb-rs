@@ -81,9 +81,9 @@ pub(super) fn prune_pages(
     let mut kept = Vec::with_capacity(pages.len());
     for page in pages {
         if let Ok(raw) = lookup_raw(snapshot, &page)
-            && raw
-                .tail_bounds()
-                .is_some_and(|bounds| !filter.may_match_bounds(bounds))
+            && raw.tail_bounds().is_some_and(|bounds| {
+                !filter.may_match_bounds(bounds, snapshot.view(), std::iter::once(page.id.revision))
+            })
         {
             #[cfg(test)]
             {
@@ -435,10 +435,13 @@ fn next_chunk(state: &mut Scan) -> Result<Option<Chunk>, EngineError> {
         if u64::from(page.live.span()) != end - start {
             return Err(failure::corrupt("Tail page span differs from its payload"));
         }
-        if raw
-            .tail_bounds()
-            .is_some_and(|bounds| !state.filter.may_match_bounds(bounds))
-        {
+        if raw.tail_bounds().is_some_and(|bounds| {
+            !state.filter.may_match_bounds(
+                bounds,
+                state.snapshot.view(),
+                std::iter::once(page.id.revision),
+            )
+        }) {
             #[cfg(test)]
             {
                 counters_map()

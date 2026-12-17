@@ -108,6 +108,7 @@ pub struct RawRecord {
     pub(crate) logical_bytes: u64,
     pub(crate) cumulative_bytes: u64,
     pub(crate) cumulative_mutations: u64,
+    pub(crate) cumulative_results: u64,
     pub(crate) retention: Arc<crate::storage::Retention>,
     pub(crate) ingested_at: std::time::Instant,
     pub(crate) tail_bounds: OnceLock<TailBounds>,
@@ -235,6 +236,15 @@ fn compute_tail_bounds(batch: &RecordBatch) -> TailBounds {
         .map(|column| compute_column_bounds(column.as_ref()))
         .collect();
     TailBounds { columns }
+}
+
+impl ColumnBounds {
+    pub(crate) fn include(&mut self, array: &dyn Array, index: usize) {
+        if let Some(other) = compute_column_bounds(array.slice(index, 1).as_ref()) {
+            self.min = merge_bound_opt(self.min, other.min, true);
+            self.max = merge_bound_opt(self.max, other.max, false);
+        }
+    }
 }
 
 fn compute_column_bounds(array: &dyn Array) -> Option<ColumnBounds> {

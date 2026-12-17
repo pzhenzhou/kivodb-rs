@@ -310,6 +310,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                             .ok_or_else(|| corrupt("missing Bloom reference"))
                     })
                     .collect::<Result<_, _>>()?,
+                overrides: Default::default(),
                 pk_covered: {
                     #[cfg(not(test))]
                     {
@@ -389,13 +390,14 @@ impl<S: DataObjects + 'static> Ready<S> {
             while let Some(row) = deletes.next_async().await? {
                 pk_writer.push(row.primary, None)?;
             }
-        }
-        for (key, winner) in self.view.roots().primary() {
-            if winner.location.is_none() {
-                let physical = codec
-                    .physical_primary(self.view.schema(), format.layout(), key)
-                    .map_err(crate::checkpoint::key_error)?;
-                pk_writer.push(physical.as_bytes().to_vec(), None)?;
+        } else {
+            for (key, winner) in self.view.roots().primary() {
+                if winner.location.is_none() {
+                    let physical = codec
+                        .physical_primary(self.view.schema(), format.layout(), key)
+                        .map_err(crate::checkpoint::key_error)?;
+                    pk_writer.push(physical.as_bytes().to_vec(), None)?;
+                }
             }
         }
         for key in &self.removed {
@@ -532,13 +534,24 @@ impl<S: DataObjects + 'static> Ready<S> {
                 )
                 .map_err(format_error)?,
             );
+            let overrides = if let Some(trimmed) = self
+                .trim_sparse(state, &file, overlay, &mut retired)
+                .await?
+            {
+                let refs = trimmed.overrides.clone();
+                zonemap_entries.push(trimmed);
+                refs
+            } else {
+                file.overrides().clone()
+            };
             let file = FileState::new(
                 &previous.identity.table_id,
                 &previous.identity.history_epoch,
                 file.data().clone(),
                 deleted,
             )
-            .map_err(format_error)?;
+            .map_err(format_error)?
+            .with_overrides(overrides);
             charge(
                 &mut mutation_bytes,
                 key.encoded().len() as u64 + 4096,
@@ -548,6 +561,17 @@ impl<S: DataObjects + 'static> Ready<S> {
                 key: key.clone(),
                 value: Some(file),
             });
+        }
+        if let Some(cut) = &self.cut {
+            self.publish_columns(
+                &cut.columns,
+                state,
+                &previous,
+                &mut zonemap_entries,
+                &mut file_changes,
+                &mut retired,
+            )
+            .await?;
         }
         let mut revision_changes = Vec::new();
         let mut operation_changes = Vec::new();
@@ -677,6 +701,10 @@ impl<S: DataObjects + 'static> Ready<S> {
             });
             if evidence.removed_dead_rows == 0
                 && state.data.files.len() == mapping.inputs.len()
+                && !mapping
+                    .inputs
+                    .iter()
+                    .any(|f| f.overrides().objects().next().is_some())
                 && !survives
             {
                 let policy =

@@ -2,6 +2,8 @@
 
 pub use crate::format::*;
 pub(crate) use crate::format::{graph, ipc_schema, preflight, records, references};
+pub(crate) mod ceiling;
+pub(crate) mod columns;
 pub mod file_write;
 pub mod pack;
 pub mod read;

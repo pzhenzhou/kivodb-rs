@@ -44,11 +44,10 @@ fn rows(ids: ArrayRef, values: Vec<&str>) -> Put {
     }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn update_reserves_selected_stored_values() {
+async fn assignment_does_not_reserve_repeated_omitted_values() {
     let d = tempfile::tempdir().unwrap();
     let mut c = configured(&d);
-    // Large enough for the mixed small/wide update, small enough that 512x 8 KiB
-    // materialized rows still fail accepted-bytes admission before gathering.
+    // The same cap rejected 512 full copies of the omitted 8 KiB document.
     c.write.accepted_bytes = 16 << 20;
     let db = Database::initialize(Arc::new(Memory::default()), c, "db".into())
         .await
@@ -94,12 +93,20 @@ async fn update_reserves_selected_stored_values() {
         .unwrap(),
         timeout: None,
     };
-    let error = t.update(repeated_wide).await.unwrap_err();
+    let repeated = t.update(repeated_wide).await.unwrap();
+    assert_eq!(repeated.original.affected_rows, 512);
+    assert_eq!(repeated.original.revision, 18);
+    t.await_queryable(repeated.revision()).await.unwrap();
+    assert_eq!(ints(&t, "SELECT rank FROM events WHERE id=2").await, [0]);
     assert!(
-        matches!(error, crate::api::EngineError::ReservationRejected(ref reason) if reason.dimension == "accepted bytes"),
-        "{error:?}"
+        t.read_view()
+            .unwrap()
+            .tail()
+            .record(18)
+            .unwrap()
+            .record
+            .is_assignment()
     );
-    assert_eq!(t.progress().unwrap().ingested().revision, 17);
     db.close().await.unwrap();
 }
 

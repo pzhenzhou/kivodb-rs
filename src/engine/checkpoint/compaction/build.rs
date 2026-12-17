@@ -88,6 +88,9 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
         counts: vec![0; files.len()],
         inputs: files.clone(),
     };
+    // The cursor owns at most two heads, including the prefetched one.
+    // Divide the retained lease across the active fan-in, even for wide rows.
+    let workspace_bytes = settings.memory_bytes / (files.len() as u64 * 2);
     for file in files {
         cursors.push(cursor::prefetch(
             readers.rows.clone(),
@@ -96,6 +99,7 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
                 file,
                 schema: view.schema().clone(),
                 output_bytes: batch_budget,
+                workspace_bytes,
                 deadline,
                 lease: lease.clone(),
             },
@@ -291,11 +295,7 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
     }
     // Reserve commit metadata while build ownership is still independent of
     // publication. The allowance includes mapping buffers and per-row maps.
-    let commit_bytes = moved
-        .iter()
-        .sum::<u64>()
-        .saturating_mul(256)
-        .saturating_add(candidate.inputs.len() as u64 * 24 * 1024);
+    let commit_bytes = super::plan::commit_bytes(moved.iter().sum(), candidate.inputs.len());
     crate::checkpoint::bound(
         "compaction commit metadata",
         commit_bytes,
@@ -351,11 +351,6 @@ impl Output {
             )?;
             (batch, physical)
         };
-        crate::checkpoint::bound(
-            "compaction merge blocks",
-            self.runs.len() as u64 + 1,
-            config.max_files as u64,
-        )?;
         let saved = rows.clone();
         let work_config = config.clone();
         let run = directory
@@ -380,11 +375,6 @@ impl Output {
             physical,
         )
         .await?;
-        crate::checkpoint::bound(
-            "compaction output files",
-            self.files.len() as u64,
-            config.max_files as u64,
-        )?;
         let mut mapping = self.mapping.take().expect("build mapping");
         let mut records = vec![Vec::new(); mapping.inputs.len()];
         let mut origins = std::mem::take(&mut self.origins).into_iter();

@@ -481,6 +481,10 @@ impl<S: DataObjects> FileWriter<S> {
         Ok(bytes)
     }
 
+    pub(crate) fn objects(&self) -> Arc<S> {
+        self.objects.clone()
+    }
+
     pub(crate) fn registry(&self) -> Arc<Registry> {
         self.registry.clone()
     }

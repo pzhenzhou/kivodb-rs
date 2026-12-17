@@ -16,6 +16,7 @@ use crate::common::schema::{
     Field, FieldPath, KeyId, LogicalType, PhysicalLayout, SchemaError, TableDef,
 };
 
+mod assignment;
 mod physical;
 mod prepared;
 #[cfg(test)]
@@ -157,6 +158,8 @@ impl KeyCodec {
             for leaf in &ordered {
                 leaf.encode(row, &mut tuple.buf())?;
             }
+            #[cfg(test)]
+            work::tuple();
             visit(EncodedKey(tuple.bytes.into()));
         }
         Ok(())

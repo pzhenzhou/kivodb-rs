@@ -23,18 +23,25 @@ fn capture_build_input(table: &Table) -> Result<checkpoint::build::Input, Engine
         .index
         .queryable_raw_bytes
         .saturating_sub(publication.index.checkpoint_raw_bytes);
-    let uncheckpointed_rows = view.roots.primary().len() as u64;
+    let uncheckpointed_rows =
+        publication.runs.prefix_mutations(q) - publication.runs.prefix_mutations(c);
     let exceeds_single_batch =
         uncheckpointed_bytes > cp_cfg.batch_bytes || uncheckpointed_rows > cp_cfg.batch_rows;
-    if exceeds_single_batch
-        && let Some(anchor) = publication.index.anchors.front()
-        && anchor.queryable > c
-        && anchor.queryable < q
-    {
-        let tail =
-            publication
-                .runs
-                .pin(table.definition.identity().clone(), c, anchor.queryable)?;
+    let retry = publication
+        .index
+        .retry_cut
+        .map(|(end, _)| end)
+        .filter(|&end| end > c);
+    let anchor = publication
+        .index
+        .anchors
+        .front()
+        .filter(|_| exceeds_single_batch)
+        .map(|a| a.queryable);
+    if let Some(end) = retry.or(anchor).filter(|&end| end > c && end < q) {
+        let tail = publication
+            .runs
+            .pin(table.definition.identity().clone(), c, end)?;
         let bounded = Arc::new(crate::visibility::ReadView {
             protection: view.protection.clone(),
             reader: None,
@@ -43,7 +50,7 @@ fn capture_build_input(table: &Table) -> Result<checkpoint::build::Input, Engine
             base: view.base.clone(),
             directories: view.directories.clone(),
             epoch: view.epoch,
-            queryable: anchor.queryable,
+            queryable: end,
             roots: Arc::default(),
             tail,
         });

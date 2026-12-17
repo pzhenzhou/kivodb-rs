@@ -116,7 +116,7 @@ async fn output_retention_releases_a_real_multipart_column_pin() {
         nested: vec![],
         target: part.data_type().clone(),
     };
-    cache.observe(std::slice::from_ref(&key)).unwrap();
+    cache.observe(std::slice::from_ref(&key), None).unwrap();
     let mut elected = cache.elect(&[key], pool).unwrap().unwrap();
     let ColumnRead::Fill(fill) = elected.remove(0) else {
         panic!("new column")

@@ -108,6 +108,7 @@ fn pin(definition: &TableDef) -> RunPin {
             logical_bytes: 4096,
             cumulative_bytes: revision * 4096,
             cumulative_mutations: revision * 17,
+            cumulative_results: 1,
             retention: Arc::new(Retention::new(None)),
             ingested_at: Instant::now(),
             tail_bounds: std::sync::OnceLock::new(),

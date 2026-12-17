@@ -60,7 +60,12 @@ impl Entry {
     }
 
     pub fn bytes(&self) -> u64 {
-        self.state.data().data().length()
+        self.state
+            .overrides()
+            .objects()
+            .fold(self.state.data().data().length(), |n, o| {
+                n.saturating_add(o.length())
+            })
     }
 
     pub fn live_bytes(&self) -> f64 {
@@ -92,7 +97,11 @@ pub(crate) fn entry(
         + min.len()
         + max.len()
         + data.file_id().len()) as u64;
-    for object in [data.data(), data.metadata()] {
+    charge += std::mem::size_of_val(state.overrides().fields()) as u64;
+    for object in [data.data(), data.metadata()]
+        .into_iter()
+        .chain(state.overrides().objects())
+    {
         charge += (object.key().len() + object.version().len() + 128) as u64;
     }
     let (table, history, file, _) = state.deleted().domain();

@@ -123,6 +123,13 @@ impl<'a> Window<'a> {
             } else {
                 input.slice(page.start as usize, (page.end - page.start) as usize)
             };
+            let view = self.snapshot.view();
+            let span = view.roots().updates().overlay_range(
+                view.schema().fields()[index].id,
+                &crate::index::Container::Tail(page.raw.record.revision),
+                span,
+                page.start..page.end,
+            )?;
             bound = bound.saturating_add(piece.rows.gather_bound(&span)?);
             parts.push(span);
         }
@@ -261,7 +268,7 @@ impl Source<'_> {
         let (live, num_real) = match self {
             Self::Raw(chunk) => (chunk.total_rows, chunk.pages[0].payload.num_columns()),
             Self::Sealed(work, _) => {
-                if !work.block.may_match(&state.filter) {
+                if !work.block.may_match(&state.filter, state.snapshot.view()) {
                     #[cfg(test)]
                     {
                         let mut map = super::counters_map().lock().unwrap();

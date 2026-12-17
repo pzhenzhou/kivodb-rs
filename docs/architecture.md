@@ -74,6 +74,15 @@ Queries:     |<=========== Indexed mode (pins Q) ==========>|
              |<========== Real-time mode (pins Q + delta through I) =====>|
 ```
 
+A Put establishes a full row and a Delete clears it. An Assign changes
+specified columns of a live row at its existing location. The local WAL
+records these sparse effects at I. Immutable column tiles accompany Q and
+the real-time extension through I. Checkpoints consolidate changes through
+their cut. A manifest can retain a Base file and publish immutable Fixed
+and Dynamic column overrides at the original ordinals. Installation rebinds
+later assignments when rows move. Physical compaction at the same C
+incorporates persisted overrides and remaps later assignments.
+
 **Why three watermarks**:
 - Separating `I` from `Q` and `C` keeps write latency independent of indexing
   and object-store uploads.

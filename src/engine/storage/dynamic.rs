@@ -31,6 +31,8 @@ pub fn convert_dynamic(
     limits: &DynamicLimits,
 ) -> Result<(Field, ArrayRef), StorageError> {
     limits.validate().map_err(invalid)?;
+    #[cfg(test)]
+    super::batch_validation_probe::conversion();
     bound("Dynamic rows", array.len(), limits.max_rows)?;
     if !field.is_nullable() && array.null_count() != 0 && field.data_type() != &DataType::Null {
         return Err(invalid("NULL in nonnullable Dynamic field"));
@@ -54,21 +56,7 @@ pub fn convert_dynamic(
         limits.max_input_bytes,
     )?;
 
-    let mut budget = Budget {
-        limits,
-        nodes: 0,
-        bytes: 0,
-        names: HashSet::new(),
-        name_bytes: 0,
-    };
-    // Binary offsets and the outer validity bitmap are part of output size.
-    budget.charge(
-        array
-            .len()
-            .saturating_add(1)
-            .saturating_mul(8)
-            .saturating_add(array.len().div_ceil(8)),
-    )?;
+    let mut budget = Budget::new(limits, array.len())?;
     let output = if matches!(node.kind, Kind::Encoded) {
         normalize_encoded(array, &mut budget)?
     } else {
@@ -156,8 +144,6 @@ fn encode<'a>(node: &Node<'a>, budget: &mut Budget<'_, 'a>) -> Result<ArrayRef, 
         ],
     );
     for row in 0..array.len() {
-        budget.names.clear();
-        budget.name_bytes = 0;
         let container_null = array.is_null(row)
             && !matches!(array.data_type(), DataType::Null | DataType::Union(..));
         let (metadata, value) = if container_null {
@@ -340,14 +326,52 @@ fn bind<'a>(
     Ok(Node { array, kind })
 }
 
-struct Budget<'a, 'data> {
+pub(crate) struct Budget<'a, 'data> {
     limits: &'a DynamicLimits,
     nodes: usize,
     bytes: usize,
     names: HashSet<&'data str>,
     name_bytes: usize,
 }
-impl<'data> Budget<'_, 'data> {
+impl<'a, 'data> Budget<'a, 'data> {
+    pub(crate) fn new(limits: &'a DynamicLimits, rows: usize) -> Result<Self, StorageError> {
+        let mut budget = Self {
+            limits,
+            nodes: 0,
+            bytes: 0,
+            names: HashSet::new(),
+            name_bytes: 0,
+        };
+        // Binary offsets and the outer validity bitmap.
+        budget.charge(
+            rows.saturating_add(1)
+                .saturating_mul(8)
+                .saturating_add(rows.div_ceil(8)),
+        )?;
+        Ok(budget)
+    }
+
+    /// Gathering may repeat a stored row. Charge the new batch using the
+    /// logical digest visitor's node count, without decoding its values again.
+    pub(crate) fn gathered(
+        &mut self,
+        array: &'data StructArray,
+        row: usize,
+        nodes: usize,
+    ) -> Result<(), StorageError> {
+        use arrow_array::cast::AsArray;
+        self.visit(0)?;
+        if array.is_null(row) {
+            return Ok(());
+        }
+        let names = array.column(0).as_binary::<i32>().value(row);
+        let metadata = parquet_variant::VariantMetadata::new(names);
+        let len = array.column(1).as_binary::<i32>().value_length(row) as usize;
+        self.nodes += nodes - 1;
+        bound("Dynamic nodes", self.nodes, self.limits.max_nodes)?;
+        self.charge_encoded(&metadata, None, nodes, len, 0)
+    }
+
     fn charge(&mut self, bytes: usize) -> Result<(), StorageError> {
         self.bytes = self.bytes.saturating_add(bytes);
         bound(
@@ -358,6 +382,10 @@ impl<'data> Budget<'_, 'data> {
     }
 
     fn visit(&mut self, depth: usize) -> Result<(), StorageError> {
+        if depth == 0 {
+            self.names.clear();
+            self.name_bytes = 0;
+        }
         bound("Dynamic depth", depth, self.limits.max_depth)?;
         self.nodes = self.nodes.saturating_add(1);
         bound("Dynamic nodes", self.nodes, self.limits.max_nodes)?;
@@ -399,28 +427,41 @@ impl<'data> Budget<'_, 'data> {
         let inspected = inspect_value(names, value, &validation)?;
         // visit already charged the root. Preflight bounded the remaining nodes.
         self.nodes += inspected.nodes - 1;
+        self.charge_encoded(
+            &inspected.metadata,
+            inspected.ordered_name_bytes,
+            inspected.nodes,
+            value.len(),
+            depth,
+        )?;
+        Ok(inspected.value)
+    }
+
+    fn charge_encoded(
+        &mut self,
+        metadata: &parquet_variant::VariantMetadata<'data>,
+        ordered_name_bytes: Option<usize>,
+        nodes: usize,
+        value_len: usize,
+        depth: usize,
+    ) -> Result<(), StorageError> {
         let before = self.bytes;
         if depth == 0
-            && let Some(bytes) = inspected.ordered_name_bytes
+            && let Some(bytes) = ordered_name_bytes
         {
             // A root dictionary has no sibling names to deduplicate.
-            self.charge(bytes.saturating_add(inspected.metadata.len().saturating_mul(8)))?;
+            self.charge(bytes.saturating_add(metadata.len().saturating_mul(8)))?;
         } else {
-            if depth == 0 {
-                self.names.clear();
-                self.name_bytes = 0;
-            }
-            for name in inspected.metadata.iter() {
+            for name in metadata.iter() {
                 self.name(name)?;
             }
         }
-        let mut overhead = inspected.nodes.saturating_mul(32);
+        let mut overhead = nodes.saturating_mul(32);
         if depth == 0 {
             // Preserved metadata can include duplicate or unused entries.
-            overhead = overhead.max(names.len().saturating_sub(self.bytes - before));
+            overhead = overhead.max(metadata.size().saturating_sub(self.bytes - before));
         }
-        self.charge(value.len().saturating_add(overhead))?;
-        Ok(inspected.value)
+        self.charge(value_len.saturating_add(overhead))
     }
 
     fn scalar(&mut self, len: usize) -> Result<(), StorageError> {

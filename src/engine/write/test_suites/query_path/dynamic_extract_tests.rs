@@ -927,3 +927,70 @@ async fn exact_rows_decode_only_missing_physical_fields() {
         db.close().await.unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assigned_document_masks_complete_shredded_paths_in_warm_and_cold_scans() {
+    use arrow_schema::{DataType, Field, Schema};
+
+    use crate::api::{Update, Writer};
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::write::publication_tests::configured(&dir);
+    config.analytics_write.shred_max_fields = 8;
+    config.compaction.enabled = false;
+    config.checkpoint.interval = std::time::Duration::ZERO;
+    let db = Database::initialize(Arc::new(Memory::default()), config, "assigned_paths".into())
+        .await
+        .unwrap();
+    let table = maintenance_tests::create(&db, "telemetry").await;
+    let values = vec![Some(json!({"score":7})); 2048];
+    let revision = put(&table, (0..2048).collect(), encoded_json(&values)).await;
+    table.await_queryable(revision).await.unwrap();
+    checkpoint(&table).await;
+    let trace = crate::query::path_probe::Trace::new(table.identity());
+    let sql = "SELECT id,try_variant_get(value,'$.score','BIGINT') FROM telemetry WHERE try_variant_get(value,'$.score','BIGINT')=91";
+    for _ in 0..3 {
+        assert!(rows_matrix(&run(&table, sql).await.unwrap()).is_empty());
+    }
+    let records = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            crate::storage::variant_field("value", true),
+        ])),
+        vec![
+            Arc::new(arrow_array::Int64Array::from(vec![1, 2, 3, 4])),
+            encoded_json(&[
+                Some(json!({"score":91})),
+                Some(json!({})),
+                Some(json!({"score":null})),
+                None,
+            ]),
+        ],
+    )
+    .unwrap();
+    let result = table.update(Update::new(records)).await.unwrap();
+    table.await_queryable(result.revision()).await.unwrap();
+    for i in 0..4 {
+        if i == 1 {
+            crate::query::cache_tests::clear(&table.inner.service.queries).await;
+        }
+        assert_eq!(
+            rows_matrix(&run(&table, sql).await.unwrap()),
+            vec![vec![
+                ScalarValue::Int64(Some(1)),
+                ScalarValue::Int64(Some(91))
+            ]]
+        );
+        assert_eq!(trace.unshred_calls(), 0);
+    }
+    let rows=rows_matrix(&run(&table,"SELECT try_variant_get(value,'$.score','BIGINT') FROM telemetry WHERE id IN (2,3,4,5) ORDER BY id").await.unwrap());
+    assert_eq!(
+        rows,
+        vec![
+            vec![ScalarValue::Int64(None)],
+            vec![ScalarValue::Int64(None)],
+            vec![ScalarValue::Int64(None)],
+            vec![ScalarValue::Int64(Some(7))]
+        ]
+    );
+    db.close().await.unwrap();
+}

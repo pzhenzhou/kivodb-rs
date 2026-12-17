@@ -17,6 +17,7 @@ pub(in crate::query) mod store;
 pub(in crate::query) mod strings;
 pub(in crate::query) mod tail_block;
 pub(in crate::query) const BLOCK_ROWS: usize = 8192;
+use delivery::CopyingReadAt;
 pub(crate) use metadata::Metadata;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -566,46 +567,6 @@ impl crate::storage::analytics::file_write::ObjectCacheWarm for CacheWarmer {
         deadline: Option<Instant>,
     ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(self.0.warm_uploaded(object, kind, bytes, deadline))
-    }
-}
-
-/// In-memory `VortexReadAt` adapter that copies every requested range into an
-/// independent aligned `ByteBuffer` so the parsed `Footer` never pins the
-/// caller's full upload buffer.
-#[derive(Clone)]
-struct CopyingReadAt(crate::object_store::ObjectBytes);
-
-impl vortex::io::VortexReadAt for CopyingReadAt {
-    fn concurrency(&self) -> usize {
-        1
-    }
-
-    fn size(&self) -> futures_util::future::BoxFuture<'static, vortex::error::VortexResult<u64>> {
-        let len = self.0.len() as u64;
-        Box::pin(async move { Ok(len) })
-    }
-
-    fn read_at(
-        &self,
-        offset: u64,
-        length: usize,
-        alignment: Alignment,
-    ) -> futures_util::future::BoxFuture<'static, vortex::error::VortexResult<BufferHandle>> {
-        let bytes = self.0.clone();
-        Box::pin(async move {
-            let start = usize::try_from(offset)
-                .map_err(|_| vortex::error::vortex_err!("footer offset overflow"))?;
-            let end = start
-                .checked_add(length)
-                .ok_or_else(|| vortex::error::vortex_err!("footer range overflow"))?;
-            let slice = bytes
-                .as_slice()
-                .get(start..end)
-                .ok_or_else(|| vortex::error::vortex_err!("footer range out of bounds"))?;
-            Ok(BufferHandle::new_host(ByteBuffer::copy_from_aligned(
-                slice, alignment,
-            )))
-        })
     }
 }
 

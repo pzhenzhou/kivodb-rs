@@ -410,15 +410,42 @@ impl WriteTable {
                     resource: "replay validation workspace",
                 });
             }
-            let (checked, digest) =
-                input::recovered_effects(&self.inner.definition, batch, &config.dynamic)?;
-            if checked != *mutations
-                || digest != *effect_digest.as_ref().unwrap_or(request_digest)
-                || (effect_digest.is_some() && result.affected_rows != mutations.len() as u64)
+            if mutations
+                .first()
+                .is_some_and(|m| m.kind == crate::wal::MutationKind::Assign)
             {
-                return Err(EngineError::Corruption {
-                    reason: "recovered payload/key mismatch".into(),
-                });
+                let def = &self.inner.definition;
+                input::assignment::verify(
+                    def,
+                    batch,
+                    &config.dynamic,
+                    self.inner.history_format.as_ref().map(|f| f.layout()),
+                )
+                .map_err(crate::checkpoint::corrupt)?;
+                if result.affected_rows != mutations.len() as u64
+                    || batch.num_rows() != mutations.len()
+                    || mutations.iter().enumerate().any(|(i, m)| {
+                        m.kind != crate::wal::MutationKind::Assign
+                            || m.payload_row != Some(i as u64)
+                    })
+                    || Some(
+                        input::assignment::digest(def, mutations, Some(batch))
+                            .map_err(crate::checkpoint::corrupt)?,
+                    ) != *effect_digest
+                {
+                    return Err(crate::checkpoint::corrupt("assignment replay mismatch"));
+                }
+            } else {
+                let (checked, digest) =
+                    input::recovered_effects(&self.inner.definition, batch, &config.dynamic)?;
+                if checked != *mutations
+                    || digest != *effect_digest.as_ref().unwrap_or(request_digest)
+                    || (effect_digest.is_some() && result.affected_rows != mutations.len() as u64)
+                {
+                    return Err(EngineError::Corruption {
+                        reason: "recovered payload/key mismatch".into(),
+                    });
+                }
             }
         }
         if let RecordBody::Data {
@@ -428,7 +455,9 @@ impl WriteTable {
             result,
             ..
         } = &record.body
-            && (*effect != mutation::delete_digest(mutations)
+            && ((*effect != mutation::delete_digest(mutations)
+                && !(mutations.is_empty()
+                    && *effect == input::assignment::digest(&self.inner.definition, &[], None)?))
                 || result.affected_rows != mutations.len() as u64)
         {
             return Err(EngineError::Corruption {
@@ -454,7 +483,13 @@ impl WriteTable {
                 payload, mutations, ..
             } => {
                 let raw = runs::raw_bytes(payload.as_ref(), mutations);
-                let (state, scratch) = if let Some(batch) = payload {
+                let (state, scratch) = if let Some(batch) = payload
+                    && mutations
+                        .first()
+                        .is_some_and(|m| m.kind == crate::wal::MutationKind::Assign)
+                {
+                    mutation::assignment_cost(batch, mutations, &config.write)
+                } else if let Some(batch) = payload {
                     input::index_cost(
                         &self.inner.definition,
                         batch,
@@ -490,6 +525,7 @@ impl WriteTable {
                 .clone();
             let mut state = state;
             if roots.checkpoint() > 0
+                && !record.is_assignment()
                 && let RecordBody::Data { mutations, .. } = &record.body
             {
                 let mut fresh = 0;
@@ -614,7 +650,7 @@ impl WriteTable {
     /// Build a physical rewrite at fixed C. Publication uses the same owner as
     /// flush. Disabling compaction leaves logical visibility unchanged.
     pub fn request_compaction(&self) -> Result<CheckpointTicket, EngineError> {
-        compaction::request(&self.inner)
+        compaction::request(&self.inner, compaction::Request::Explicit)
     }
 
     pub fn checkpoint_sample(&self) -> CheckpointSample {

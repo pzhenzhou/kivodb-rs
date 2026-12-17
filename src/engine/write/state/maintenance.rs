@@ -329,26 +329,42 @@ impl MaintenanceState {
         }
     }
 
+    pub(in crate::write) fn checkpoint_priority(
+        &self,
+        c: u64,
+        pressure: bool,
+        bytes: u64,
+        rows: u64,
+        cfg: &CheckpointConfig,
+    ) -> bool {
+        self.requested > c || pressure || bytes > cfg.batch_bytes || rows > cfg.batch_rows
+    }
+
     pub(in crate::write) fn evaluate_driving(
         &mut self,
         c: u64,
         q: u64,
         backlog_driving: bool,
         uncheckpointed_bytes: u64,
+        rows: u64,
         cfg: &CheckpointConfig,
     ) -> (bool, bool, bool) {
         if c < q
             && (backlog_driving
-                || (cfg.trigger_bytes > 0 && uncheckpointed_bytes >= cfg.trigger_bytes)
+                || (cfg.trigger_bytes > 0
+                    && (uncheckpointed_bytes >= cfg.trigger_bytes
+                        || cfg.trigger_bytes <= cfg.batch_bytes && rows >= cfg.batch_rows))
                 || (!cfg.interval.is_zero() && self.last_checkpoint.elapsed() >= cfg.interval))
         {
             self.driving = true;
         }
-        let ordinary = self.requested <= c && !backlog_driving;
+        let ordinary =
+            !self.checkpoint_priority(c, backlog_driving, uncheckpointed_bytes, rows, cfg);
         (
             self.driving,
             ordinary,
-            !self.driving || (ordinary && self.selection_turn == SelectionTurn::Available),
+            c == q
+                || ordinary && (!self.driving || self.selection_turn == SelectionTurn::Available),
         )
     }
 
@@ -371,5 +387,37 @@ impl MaintenanceState {
             .or_else(|| sample.reclaim_retry.failure.clone());
         sample.retry_exhausted =
             Retry::is_any_exhausted(&self.checkpoint_retry, &self.reclaim_retry);
+    }
+}
+
+#[cfg(test)]
+mod pressure_tests {
+    use super::*;
+
+    #[test]
+    fn full_backlog_preempts_available_selection() {
+        let cfg = CheckpointConfig::default();
+        let mut state = MaintenanceState {
+            selection_turn: SelectionTurn::Available,
+            ..Default::default()
+        };
+        assert!(
+            !state
+                .evaluate_driving(1, 10, false, cfg.batch_bytes + 1, 1, &cfg)
+                .2
+        );
+        assert!(
+            !state
+                .evaluate_driving(1, 10, false, 1, cfg.batch_rows + 1, &cfg)
+                .2
+        );
+        assert!(
+            state
+                .evaluate_driving(1, 10, false, cfg.batch_bytes, cfg.batch_rows, &cfg)
+                .2
+        );
+        assert!(!state.evaluate_driving(1, 10, true, 1, 1, &cfg).2);
+        state.request_drive(10, Instant::now());
+        assert!(!state.evaluate_driving(1, 10, false, 1, 1, &cfg).2);
     }
 }

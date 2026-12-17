@@ -103,6 +103,12 @@ impl Pushdown {
         visibility: &FileVisibility,
     ) -> Option<vortex::array::expr::Expression> {
         let predicate = self.dynamic_predicate.as_ref()?;
+        if visibility.schema.fields().iter().any(|f| {
+            f.logical_type == crate::common::schema::LogicalType::Dynamic
+                && visibility.field_assigned(f.id)
+        }) {
+            return None;
+        }
         crate::query::dynamic::filter::for_file(predicate, visibility, self.dynamic_plan.as_deref())
     }
 
@@ -137,15 +143,36 @@ impl Pushdown {
     }
 
     /// Preserve each adapter decision. Only accepted exact predicates need a fallback.
+    #[cfg(test)]
     pub(in crate::query) fn apply(
         &self,
         source: Arc<dyn DataSource>,
         config: &ConfigOptions,
     ) -> DataFusionResult<Applied> {
+        self.apply_visible(source, config, None)
+    }
+
+    pub(super) fn apply_visible(
+        &self,
+        source: Arc<dyn DataSource>,
+        config: &ConfigOptions,
+        visibility: Option<&FileVisibility>,
+    ) -> DataFusionResult<Applied> {
+        let unchanged = |expr: &Arc<dyn PhysicalExpr>| {
+            !visibility.is_some_and(|v| {
+                utils::collect_columns(expr).iter().any(|column| {
+                    v.schema
+                        .fields()
+                        .get(column.index())
+                        .is_some_and(|f| v.field_assigned(f.id))
+                })
+            })
+        };
         let source_schema = source.eq_properties().schema().clone();
         let mut offers = self
             .filters
             .iter()
+            .filter(|filter| unchanged(filter))
             .filter_map(|filter| utils::reassign_expr_columns(filter.clone(), &source_schema).ok())
             .collect::<Vec<_>>();
         let mut positions = Vec::with_capacity(self.exact.len());
@@ -157,7 +184,7 @@ impl Pushdown {
             let safe = self.stored.as_ref().is_some_and(|stored| {
                 predicate::eligible(exact, relation, stored, Backend::Vortex)
             });
-            let rewritten = if safe {
+            let rewritten = if safe && unchanged(exact) {
                 exact
                     .clone()
                     .transform_up(|expr| {

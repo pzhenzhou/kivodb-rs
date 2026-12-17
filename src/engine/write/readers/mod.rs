@@ -14,6 +14,7 @@ use crate::object_store::{MetadataObjects, ObjectError, ReadTarget, digest};
 use crate::resources::Retained;
 
 mod compaction;
+pub(super) use compaction::{SparseCursor, project_columns};
 mod pages;
 mod results;
 mod roots;
@@ -143,14 +144,10 @@ impl<S: MetadataObjects> Reader<S> {
 pub(crate) use roots::Recovery;
 
 use crate::index::base::{PkRequest, PkResults, PkSnapshot};
-use crate::runtime::RuntimeObjects;
-use crate::storage::analytics::file_write::DataObjects;
-use crate::write::WriteTable;
-use crate::write::recovery::RecoverySource;
 
 // The initial history has no persisted PK entries. After the first checkpoint
 // Binding dispatches to the pinned exact directory.
-struct InitialPrimary;
+pub(super) struct InitialPrimary;
 impl PkSnapshot for InitialPrimary {
     fn lookup_batch(&self, r: PkRequest) -> BoxFuture<'_, Result<PkResults, EngineError>> {
         Box::pin(async move {
@@ -159,60 +156,5 @@ impl PkSnapshot for InitialPrimary {
             }
             Ok(r.keys.into_iter().map(|key| (key, None)).collect())
         })
-    }
-}
-
-impl WriteTable {
-    pub(crate) fn install_readers<S: DataObjects>(
-        &self,
-        objects: &RuntimeObjects<S>,
-    ) -> Result<Arc<dyn RecoverySource>, EngineError> {
-        let format = self
-            .inner
-            .history_format
-            .clone()
-            .ok_or_else(|| corrupt("missing analytics format"))?;
-        let reader = |objects: Arc<S>, selection_cache: Option<Arc<crate::query::ReadCache>>| {
-            Arc::new(Reader {
-                objects,
-                schema: self.inner.definition.clone(),
-                format: format.clone(),
-                selection_cache,
-            })
-        };
-        let checkpoint = reader(objects.checkpoint.clone(), None);
-        let index = reader(
-            objects.index.clone(),
-            Some(self.inner.service.queries.read_cache()),
-        );
-        let write = reader(objects.write.clone(), None);
-        self.bind_analytics_checkpoint(
-            objects,
-            checkpoint.clone(),
-            checkpoint,
-            index,
-            Arc::new(InitialPrimary),
-            write.clone(),
-        )?;
-        let maintenance = reader(objects.maintenance.clone(), None);
-        let work = super::table_core::compaction_work(&self.inner)?;
-        work.lock().map_err(|_| super::failed())?.bind_readers(
-            crate::checkpoint::compaction::Readers {
-                files: maintenance.clone(),
-                rows: maintenance,
-            },
-        )?;
-        let primary = self
-            .inner
-            .pk_source
-            .lock()
-            .map_err(|_| super::failed())?
-            .clone();
-        Ok(Arc::new(Recovery {
-            reader: write,
-            primary,
-            ledger: self.inner.service.resources.clone(),
-            limits: self.inner.service.config.write.clone(),
-        }))
     }
 }

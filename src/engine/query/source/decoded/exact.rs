@@ -66,9 +66,13 @@ impl BaseScan {
         cache: &Arc<ColumnCache>,
         ordinals: &StrictSortedBuffer<u64>,
         reads: Vec<FieldRead>,
-        schema: &SchemaRef,
+        options: &super::ScanOptions<'_>,
         charge: MemoryReservation,
     ) -> Result<Option<SendableRecordBatchStream>, EngineError> {
+        let schema = options.output;
+        let slots = options
+            .projection
+            .slots_or_all(options.stored.fields().len());
         let mut exact = ExactRows {
             schema: schema.clone(),
             reads,
@@ -126,7 +130,15 @@ impl BaseScan {
             position += ids.len();
         }
         if !any_hit {
-            if input.as_ref().and_then(|cell| cell.get()).is_none() {
+            if input.as_ref().and_then(|cell| cell.get()).is_none()
+                && !exact.reads.iter().any(|r| {
+                    file.visibility
+                        .file()
+                        .overrides()
+                        .fields()
+                        .contains(&r.key.field)
+                })
+            {
                 return Ok(None);
             }
             // A veto after opening still uses that handle for the narrow read.
@@ -145,14 +157,42 @@ impl BaseScan {
                     MemoryConsumer::new("exact input segments")
                         .register(base.reads.registration.memory()),
                 );
-                let opened = match input.and_then(|cell| cell.get().cloned()) {
-                    Some(opened) => opened,
-                    None => base.open(&file, charge).await?,
+                let refs = file.visibility.file().overrides();
+                let missing = |dense| {
+                    exact.reads.iter().enumerate().any(|(i, r)| {
+                        refs.fields().contains(&r.key.field) == dense
+                            && exact.parts.iter().any(|p| p.columns[i].is_none())
+                    })
+                };
+                let opened = if missing(false) {
+                    Some(match input.and_then(|cell| cell.get().cloned()) {
+                        Some(opened) => opened,
+                        None => base.open(&file, charge.clone()).await?,
+                    })
+                } else {
+                    None
+                };
+                let dense = if missing(true) {
+                    let handle = base
+                        .open_object(
+                            refs.fixed().expect("fixed projection"),
+                            &file.footers.fixed,
+                            charge,
+                        )
+                        .await?;
+                    if handle.row_count() != file.visibility.file().data().row_count() {
+                        return Err(failure::corrupt("dense row count"));
+                    }
+                    Some(handle)
+                } else {
+                    None
                 };
                 base.finish_exact(
                     &exact,
-                    Some((&opened, &ordinals)),
                     file.visibility.schema.identity(),
+                    &ordinals,
+                    opened.as_ref(),
+                    dense.as_ref().map(|f| (f, refs.fields())),
                 )
                 .await
             });
@@ -165,12 +205,28 @@ impl BaseScan {
                 })??,
             }
         } else {
-            self.finish_exact(&exact, None, file.visibility.schema.identity())
-                .await?
+            self.finish_exact(
+                &exact,
+                file.visibility.schema.identity(),
+                ordinals,
+                None,
+                None,
+            )
+            .await?
         };
         let Some(batches) = batches else {
             return Ok(None);
         };
+        let mut offset = 0;
+        let batches = batches
+            .into_iter()
+            .map(|batch| {
+                let first = offset;
+                offset += batch.num_rows();
+                file.visibility
+                    .assign_batch(batch, &slots, &ordinals[first..offset])
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Some(Box::pin(RecordBatchStreamAdapter::new(
             schema.clone(),
             stream::iter(batches.into_iter().map(Ok)),
@@ -201,7 +257,7 @@ impl BaseScan {
         let filled = tokio::select! {
             biased;
             _ = self.reads.registration.cancelled() => return Err(self.reads.registration.stop_reason()),
-            result = task => result.map_err(|_| failure::corrupt("exact promotion task stopped"))?,
+            result = task => result.map_err(|error| EngineError::ComponentFailed {component:"exact column promotion",reason:error.to_string()})?,
         };
         match filled {
             Ok(Some(mut columns)) => Ok(columns.pop().map(|(_, c)| c)),
@@ -309,8 +365,10 @@ impl BaseScan {
     async fn finish_exact(
         &self,
         exact: &ExactRows,
-        input: Option<(&VortexFile, &StrictSortedBuffer<u64>)>,
         history: &crate::common::identity::LogIdentity,
+        ids: &StrictSortedBuffer<u64>,
+        base: Option<&VortexFile>,
+        dense: Option<(&VortexFile, &[u64])>,
     ) -> Result<Option<Vec<RecordBatch>>, EngineError> {
         let mut output = Vec::new();
         let provenance = memory::provenance(self.reads.registration.memory());
@@ -333,55 +391,70 @@ impl BaseScan {
                 }
                 continue;
             }
-            let (opened, ids) =
-                input.ok_or_else(|| failure::corrupt("missing exact file handle"))?;
             let start = group[0].positions.start;
             let end = group[group.len() - 1].positions.end;
-            let Some(chunks) = self
-                .read_missing(exact, opened, ids.slice(start..end), &indices, history)
-                .await?
-            else {
-                return Ok(None);
-            };
-            // read_missing has checked the entire cardinality. Stitch by row position even
-            // when cached parts and ordered storage chunks have different lengths.
-            let mut part_no = 0;
-            let mut part_offset = 0;
-            for chunk in chunks {
+            let mut streams = Vec::new();
+            for (fixed, opened) in [(false, base), (true, dense.map(|(f, _)| f))] {
+                let selected: Vec<_> = indices
+                    .iter()
+                    .copied()
+                    .filter(|&i| {
+                        dense.is_some_and(|(_, fields)| fields.contains(&exact.reads[i].key.field))
+                            == fixed
+                    })
+                    .collect();
+                if selected.is_empty() {
+                    continue;
+                }
+                let Some(chunks) = self
+                    .read_missing(
+                        exact,
+                        opened.expect("opened missing projection"),
+                        ids.slice(start..end),
+                        &selected,
+                        history,
+                    )
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                streams.push((selected, chunks.into_iter().peekable(), 0usize));
+            }
+            // Independent objects can split at different rows. Each ordered
+            // stream advances by the same number of selected positions.
+            for part in group {
                 let mut offset = 0;
-                while offset < chunk.rows {
-                    let part = &group[part_no];
-                    let n = (chunk.rows - offset).min(part.positions.len() - part_offset);
-                    let mut missing = chunk.columns.iter();
-                    let arrays = part
+                while offset < part.positions.len() {
+                    let mut n = part.positions.len() - offset;
+                    for (_, chunks, used) in &mut streams {
+                        n = n.min(chunks.peek().expect("checked exact length").rows - *used);
+                    }
+                    let mut arrays: Vec<_> = part
                         .columns
                         .iter()
-                        .map(|hit| {
-                            let (array, start) = match hit {
-                                Some(column) => (column, part_offset),
-                                None => {
-                                    (missing.next().expect("one array per missing slot"), offset)
-                                }
-                            };
-                            if start == 0 && n == array.len() {
-                                array.clone()
-                            } else {
-                                array.slice(start, n)
-                            }
-                        })
+                        .map(|hit| hit.as_ref().map(|a| a.slice(offset, n)))
                         .collect();
+                    for (fields, chunks, used) in &mut streams {
+                        let chunk = chunks.peek().expect("checked exact length");
+                        for (&field, array) in fields.iter().zip(&chunk.columns) {
+                            arrays[field] = Some(array.slice(*used, n));
+                        }
+                        *used += n;
+                        if *used == chunk.rows {
+                            chunks.next();
+                            *used = 0;
+                        }
+                    }
                     output.push(canonical_batch(
-                        arrays,
+                        arrays
+                            .into_iter()
+                            .map(|a| a.expect("complete exact projection"))
+                            .collect(),
                         &exact.schema,
                         &exact.charge,
                         provenance.as_ref(),
                     )?);
-                    part_offset += n;
                     offset += n;
-                    if part_offset == part.positions.len() {
-                        part_no += 1;
-                        part_offset = 0;
-                    }
                 }
             }
         }

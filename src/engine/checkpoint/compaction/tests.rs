@@ -512,3 +512,19 @@ fn exhaustive_small_rewrites_strictly_reduce_potential() {
         "the matrix must exercise successful rewrites"
     );
 }
+
+#[test]
+fn commit_metadata_reduces_fan_in_before_upload() {
+    let files: Vec<_> = ["a", "b", "c", "d"]
+        .into_iter()
+        .map(|id| entry(id, 1, 100, 65536, 0, 100))
+        .collect();
+    let mut cfg = config(4 * 65536);
+    cfg.max_inputs = 4;
+    cfg.memory_bytes = 64 << 20;
+    let choice = choose(&files, &cfg);
+    assert!(choice.rejections.count(Rejection::MovedRows) > 0);
+    assert_eq!(choice.candidate.unwrap().inputs.len(), 3);
+    cfg.memory_bytes += 4 * 24 * 1024;
+    assert_eq!(choose(&files, &cfg).candidate.unwrap().inputs.len(), 4);
+}

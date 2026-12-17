@@ -18,11 +18,33 @@ pub(in crate::write) struct Hooks {
     pub(in crate::write) pause_ingest: AtomicBool,
     pub(in crate::write) ingest_entered: AtomicBool,
     pub(super) resume: Notify,
+    /// Counts for the most recent synchronous head materialization.
+    pub(in crate::write) mutation_work: Mutex<Option<MutationWork>>,
     pub(in crate::write) pause_mutation_lookup: AtomicBool,
     pub(in crate::write) mutation_lookup_entered: AtomicBool,
     pub(in crate::write) mutation_lookup_resume: Notify,
 }
+#[derive(Debug, Default, PartialEq)]
+pub(in crate::write) struct MutationWork {
+    pub(in crate::write) validations: usize,
+    pub(in crate::write) conversions: usize,
+    pub(in crate::write) tuples: usize,
+}
+
 impl Hooks {
+    pub(in crate::write) fn measure_mutation<T>(&self, run: impl FnOnce() -> T) -> T {
+        use crate::storage::batch_validation_probe as probe;
+        let before = probe::conversions();
+        let ((result, keys), validations) =
+            probe::measure(|| crate::domain::key::work::measure(run));
+        *self.mutation_work.lock().unwrap() = Some(MutationWork {
+            validations,
+            conversions: probe::conversions() - before,
+            tuples: keys.tuple,
+        });
+        result
+    }
+
     pub fn before_prepare(&self, b: &RecordBatch) {
         if b.column(0)
             .as_any()

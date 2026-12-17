@@ -223,9 +223,10 @@ impl QuerySnapshot {
             let workspace = increment.delta.records().try_fold(0_u64, |sum, raw| {
                 sum.checked_add(raw.q_workspace).ok_or_else(memory_error)
             })?;
-            let built = snapshot::build(
+            let built = snapshot::build_at(
                 parts.view.roots(),
                 parts.view.schema(),
+                parts.view.directories().map(AsRef::as_ref),
                 &increment.delta,
                 &resolution_budget(&write, workspace),
                 &cancelled,
@@ -532,6 +533,8 @@ impl VisibleRows<'_> {
             Delta::None | Delta::Pinned(_) => DeltaCoverage::None,
         };
         FileVisibility {
+            updates: self.parts.view.roots.updates(),
+            container: crate::index::Container::Base(key),
             schema: self.parts.view.schema.clone(),
             delta,
             directories: self.parts.view.directories.clone(),
@@ -606,6 +609,8 @@ impl Visible {
 /// task can carry it.
 #[derive(Clone)]
 pub(crate) struct FileVisibility {
+    pub(super) updates: Arc<crate::index::UpdateSegment>,
+    pub(super) container: crate::index::Container,
     pub(super) schema: Arc<TableDef>,
     pub(super) delta: DeltaCoverage,
     pub(super) directories: Option<Arc<DirectorySnapshot>>,
@@ -627,6 +632,16 @@ impl AsRef<Visible> for VisibleSelection {
 }
 
 impl FileVisibility {
+    pub(in crate::query) fn field_assigned(&self, field: crate::common::schema::FieldId) -> bool {
+        self.updates.touches(&self.container, field)
+            || self.file.overrides().fields().contains(&field)
+            || self.file.overrides().dynamic().is_some()
+                && self.schema.fields().iter().any(|f| {
+                    f.id == field
+                        && matches!(f.logical_type, crate::common::schema::LogicalType::Dynamic)
+                })
+    }
+
     pub(super) async fn ordinary_selection(
         &self,
         cache: &super::cache::ReadCache,

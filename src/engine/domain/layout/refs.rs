@@ -479,8 +479,55 @@ impl SelectionRoot {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ColumnOverrides {
+    fixed: Option<Arc<ObjectRef>>,
+    fields: Arc<[u64]>,
+    dynamic: Option<Arc<ObjectRef>>,
+}
+
+impl ColumnOverrides {
+    pub(crate) fn new(
+        fixed: Option<Arc<ObjectRef>>,
+        fields: Arc<[u64]>,
+        dynamic: Option<Arc<ObjectRef>>,
+    ) -> Result<Self, FormatError> {
+        if fixed.is_some() == fields.is_empty()
+            || fields.windows(2).any(|p| p[0] >= p[1])
+            || fixed
+                .iter()
+                .chain(&dynamic)
+                .any(|o| o.kind() != ObjectKind::Data)
+        {
+            return Err(FormatError::Corruption("column override binding"));
+        }
+        Ok(Self {
+            fixed,
+            fields,
+            dynamic,
+        })
+    }
+
+    pub(crate) fn fixed(&self) -> Option<&Arc<ObjectRef>> {
+        self.fixed.as_ref()
+    }
+
+    pub(crate) fn fields(&self) -> &[u64] {
+        &self.fields
+    }
+
+    pub(crate) fn dynamic(&self) -> Option<&Arc<ObjectRef>> {
+        self.dynamic.as_ref()
+    }
+
+    pub(crate) fn objects(&self) -> impl Iterator<Item = &Arc<ObjectRef>> {
+        self.fixed.iter().chain(&self.dynamic)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileState {
+    overrides: ColumnOverrides,
     data: Arc<DataFileRef>,
     deleted: Arc<SelectionRoot>,
 }
@@ -494,7 +541,20 @@ impl FileState {
         if deleted.domain() != (table, history, data.file_id.as_str(), data.rows) {
             return Err(FormatError::Corruption("file deletion domain"));
         }
-        Ok(Self { data, deleted })
+        Ok(Self {
+            data,
+            deleted,
+            overrides: Default::default(),
+        })
+    }
+
+    pub(crate) fn with_overrides(mut self, overrides: ColumnOverrides) -> Self {
+        self.overrides = overrides;
+        self
+    }
+
+    pub(crate) fn overrides(&self) -> &ColumnOverrides {
+        &self.overrides
     }
 
     pub fn data(&self) -> &Arc<DataFileRef> {
