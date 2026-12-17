@@ -2,7 +2,7 @@ use std::sync::atomic;
 use std::{fs, mem};
 
 use tokio::sync::Semaphore;
-use tokio::{task, time};
+use tokio::time;
 
 use super::super::publication_tests::UploadHold;
 use super::super::{maintenance, publication_tests, tests};
@@ -140,6 +140,8 @@ async fn analytics_compaction_disable_during_build_abandons_owned_work() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_compaction_timer_checks_without_building_full_files() {
+    use crate::write::lanes::MaintenanceHost;
+
     let directory = tempfile::tempdir().unwrap();
     let mut config = publication_tests::configured(&directory);
     config.compaction.enabled = true;
@@ -150,6 +152,9 @@ async fn analytics_compaction_timer_checks_without_building_full_files() {
     compaction_flush_values(&table, vec![10, 11]).await;
     let snapshot = table.read_view().unwrap().directories().unwrap().clone();
     let files = fixture_files(&reader, snapshot.clone()).await;
+    // Own the maintenance turns so the timer cannot race the first check.
+    tests::until(|| table.inner.try_claim_maintenance()).await;
+    table.inner.begin_maintenance_turn();
     table
         .bind_analytics_compaction(Readers {
             files: Arc::new(FilesFixture { snapshot, files }),
@@ -158,7 +163,8 @@ async fn analytics_compaction_timer_checks_without_building_full_files() {
         .await
         .unwrap();
     let before = table.checkpoint_sample().builds;
-    for round in 1..=3 {
+    assert_eq!(table.maintenance_sample().compaction.checks, 0);
+    for _ in 0..3 {
         table
             .inner
             .maintenance
@@ -166,19 +172,11 @@ async fn analytics_compaction_timer_checks_without_building_full_files() {
             .unwrap()
             .rewind_compaction_timer_for_test(config.compaction.interval);
         maintenance::turn(&table.inner).await;
-        time::timeout(Duration::from_secs(10), async {
-            loop {
-                if table.maintenance_sample().compaction.checks >= round
-                    && table.checkpoint_sample().phase == CheckpointPhase::Idle
-                {
-                    break;
-                }
-                task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        tests::until(|| !table.maintenance_sample().compaction_active).await;
+        assert_eq!(table.maintenance_sample().compaction.checks, 1);
+        assert_eq!(table.checkpoint_sample().phase, CheckpointPhase::Idle);
     }
+    table.inner.release_maintenance();
     assert_eq!(table.checkpoint_sample().builds, before);
     table.close().await.unwrap();
 }

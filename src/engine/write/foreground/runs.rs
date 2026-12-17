@@ -24,6 +24,7 @@ pub(super) struct RunStore {
     pub(super) total_raw_bytes: u64,
     covered_raw_bytes: u64,
     covered_mutations: u64,
+    covered_results: u64,
 }
 pub(super) struct LagMetrics {
     pub queryable_lag: u64,
@@ -57,43 +58,35 @@ impl RunStore {
     }
 
     pub(super) fn uncheckpointed_result_count(&self, checkpoint: u64) -> usize {
-        self.results
-            .values()
-            .filter(|result| result.result.original.revision > checkpoint)
-            .count()
+        (self.prefix_results(self.ingested) - self.prefix_results(checkpoint)) as usize
+    }
+
+    fn prefix_results(&self, revision: u64) -> u64 {
+        if revision <= self.base {
+            self.covered_results
+        } else {
+            self.runs[(revision - self.base - 1) as usize].cumulative_results
+        }
     }
 
     pub(super) fn result_memory_bytes(&self) -> u64 {
-        self.results
-            .keys()
-            .map(|id| id.as_str().len() as u64 + 256)
-            .sum()
+        self.result_bytes
     }
 
     pub(super) fn lag_metrics(&self, checkpoint: u64, queryable: u64) -> LagMetrics {
-        let mut metrics = LagMetrics {
+        let age = |through: u64| {
+            self.runs
+                .get(through.saturating_sub(self.base) as usize)
+                .map_or(std::time::Duration::ZERO, |r| r.ingested_at.elapsed())
+        };
+        LagMetrics {
             queryable_lag: self.ingested - queryable,
             checkpoint_lag: self.ingested - checkpoint,
-            uncheckpointed_bytes: 0,
-            oldest_uncheckpointed_age: std::time::Duration::ZERO,
-            index_backlog_bytes: 0,
-            oldest_unindexed_age: std::time::Duration::ZERO,
-        };
-        for raw in &self.runs {
-            let revision = raw.record.revision;
-            if revision > checkpoint {
-                metrics.uncheckpointed_bytes += raw.logical_bytes();
-                metrics.oldest_uncheckpointed_age = metrics
-                    .oldest_uncheckpointed_age
-                    .max(raw.ingested_at.elapsed());
-            }
-            if revision > queryable {
-                metrics.index_backlog_bytes += raw.logical_bytes();
-                metrics.oldest_unindexed_age =
-                    metrics.oldest_unindexed_age.max(raw.ingested_at.elapsed());
-            }
+            uncheckpointed_bytes: self.total_raw_bytes - self.prefix_bytes(checkpoint),
+            oldest_uncheckpointed_age: age(checkpoint),
+            index_backlog_bytes: self.total_raw_bytes - self.prefix_bytes(queryable),
+            oldest_unindexed_age: age(queryable),
         }
-        metrics
     }
 
     #[cfg(test)]
@@ -120,6 +113,7 @@ impl RunStore {
             for raw in trimmed {
                 self.covered_raw_bytes = raw.cumulative_bytes;
                 self.covered_mutations = raw.cumulative_mutations;
+                self.covered_results = raw.cumulative_results;
                 self.bytes = self.bytes.saturating_sub(raw.logical_bytes());
                 removed.push(raw);
             }
@@ -280,6 +274,7 @@ impl RunStore {
             *payload = crate::storage::retain_reservation(payload.clone(), retention.clone())
                 .map_err(super::input_shape::invalid)?;
         }
+        let cumulative_results = self.prefix_results(self.ingested) + u64::from(result_charge != 0);
         self.ingested = record.revision;
         self.runs.push_back(Arc::new(RawRecord {
             record,
@@ -288,6 +283,7 @@ impl RunStore {
             logical_bytes: charge,
             cumulative_bytes: self.total_raw_bytes,
             cumulative_mutations,
+            cumulative_results,
             retention,
             run: crate::common::identity::RunId::fresh(),
             ingested_at: std::time::Instant::now(),
@@ -390,6 +386,16 @@ mod tests {
         assert_eq!(store.prefix_mutations(10), 3);
         assert_eq!(store.prefix_mutations(11), 3);
         assert_eq!(store.prefix_mutations(12), 5);
+        assert_eq!(store.uncheckpointed_result_count(10), 2);
+        let lag = store.lag_metrics(10, 11);
+        assert_eq!(
+            lag.uncheckpointed_bytes,
+            store.total_raw_bytes - store.prefix_bytes(10)
+        );
+        assert_eq!(
+            lag.index_backlog_bytes,
+            store.run_at(12).unwrap().logical_bytes()
+        );
     }
 
     fn pin_revs(pin: &RunPin) -> Vec<u64> {

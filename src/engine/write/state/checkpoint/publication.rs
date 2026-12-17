@@ -111,6 +111,9 @@ pub struct CheckpointSample {
     pub upload_cpu_queue: Duration,
     pub upload_admission_wait: Duration,
     pub prepare_install_cpu_queue: Duration,
+    /// Sub-stages included in sort_winners.
+    pub cut_endpoint: Duration,
+    pub prepare_columns: Duration,
     pub sort_winners: Duration,
     pub data_encode: Duration,
     pub upload_files: Duration,

@@ -247,7 +247,11 @@ impl ColumnCache {
 
     /// Observe a projection without acquiring pending flights. The first scan
     /// follows Vortex; a later scan may elect each phase independently.
-    pub(in crate::query) fn observe(&self, keys: &[ColumnKey]) -> Result<bool, EngineError> {
+    pub(in crate::query) fn observe(
+        &self,
+        keys: &[ColumnKey],
+        fixed: Option<&[u8; 32]>,
+    ) -> Result<bool, EngineError> {
         if self.entry_limit == 0 || self.store.tiers().is_none() {
             return Ok(false);
         }
@@ -270,7 +274,9 @@ impl ColumnCache {
             if *hint & BYPASS != 0 {
                 admitted = false;
             } else {
-                admitted &= *hint & SCANNED != 0;
+                // Replacement objects have a new identity at every cut. Only
+                // Base columns require a second observation before admission.
+                admitted &= fixed == Some(&key.digest) || *hint & SCANNED != 0;
                 *hint |= SCANNED;
             }
         }
@@ -512,9 +518,9 @@ mod tests {
         for block in 0..10_000 {
             let mut key = key("x");
             key.block = block;
-            assert!(!cache.observe(std::slice::from_ref(&key)).unwrap());
+            assert!(!cache.observe(std::slice::from_ref(&key), None).unwrap());
             assert!(cache.state.lock().unwrap().pending.is_empty());
-            assert!(cache.observe(std::slice::from_ref(&key)).unwrap());
+            assert!(cache.observe(std::slice::from_ref(&key), None).unwrap());
             let elected = cache
                 .elect(
                     std::slice::from_ref(&key),
@@ -667,6 +673,56 @@ async fn over_limit_column_never_allocates_or_repeats_its_fill() {
                 )
                 .unwrap()
                 .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn replacement_admission_preserves_base_scan_resistance() {
+        let cache = ColumnCache::new(16 << 20).await;
+        let base = ColumnKey {
+            nested: vec![],
+            digest: [1; 32],
+            length: 40,
+            schema: [2; 32],
+            block: 0,
+            field: 1,
+            path: vec![],
+            target: arrow_schema::DataType::Int64,
+        };
+        let dense = ColumnKey {
+            digest: [3; 32],
+            field: 2,
+            ..base.clone()
+        };
+        assert!(
+            !cache
+                .observe(std::slice::from_ref(&base), Some(&dense.digest))
+                .unwrap()
+        );
+        assert!(
+            cache
+                .observe(&[base, dense.clone()], Some(&dense.digest))
+                .unwrap()
+        );
+        let next = ColumnKey {
+            digest: [4; 32],
+            ..dense
+        };
+        assert!(
+            cache
+                .observe(std::slice::from_ref(&next), Some(&next.digest))
+                .unwrap()
+        );
+        cache.exclude(&next).unwrap();
+        assert!(
+            !cache
+                .observe(std::slice::from_ref(&next), Some(&next.digest))
+                .unwrap()
         );
     }
 }

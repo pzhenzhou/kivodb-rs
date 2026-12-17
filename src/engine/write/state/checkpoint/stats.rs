@@ -136,6 +136,8 @@ impl Stats {
             upload_cpu_queue: self.upload_cpu_queue,
             upload_admission_wait: self.upload_admission_wait,
             prepare_install_cpu_queue: self.prepare_install_cpu_queue,
+            cut_endpoint: Duration::ZERO,
+            prepare_columns: Duration::ZERO,
             sort_winners: Duration::ZERO,
             data_encode: Duration::ZERO,
             upload_files: Duration::ZERO,

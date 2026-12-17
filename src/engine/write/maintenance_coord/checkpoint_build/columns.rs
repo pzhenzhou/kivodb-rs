@@ -398,7 +398,11 @@ impl<S: DataObjects> Ready<S> {
             &reader,
             object,
             file.data().row_count(),
-            (limit / maximum.max(1)).clamp(1, crate::format::SELECTION_PAGE_ROWS as u64),
+            if maximum == u64::MAX {
+                crate::format::SELECTION_PAGE_ROWS as u64
+            } else {
+                (limit / maximum.max(1)).clamp(1, crate::format::SELECTION_PAGE_ROWS as u64)
+            },
             self.config.memory_bytes,
             state.deadline.ok_or_else(|| corrupt("sparse deadline"))?,
         )

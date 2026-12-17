@@ -421,7 +421,7 @@ impl BaseScan {
             })
             .collect();
         let lookup_only = options.fetch.is_some() || filter.prefer_pushed;
-        if !lookup_only && !cache.observe(&keys)? {
+        if !lookup_only && !cache.observe(&keys, refs.fixed().map(|o| o.digest()))? {
             return Ok(None);
         }
         let inputs = filter.inputs();

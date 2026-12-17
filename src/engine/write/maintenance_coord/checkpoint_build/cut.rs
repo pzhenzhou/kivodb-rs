@@ -229,10 +229,10 @@ pub(super) fn build(
         .index
         .view
         .clone();
-    let coverage = indexed.roots().predecessors(snapshot).filter(|_| {
-        indexed.queryable() >= view.queryable()
-            && !view.tail().records.iter().any(|r| r.record.is_assignment())
-    });
+    let coverage = indexed
+        .roots()
+        .predecessors(snapshot)
+        .filter(|_| indexed.queryable() >= view.queryable());
     let mut hits = Sorter::default();
     let mut lookup = if coverage.is_none()
         && snapshot

@@ -802,12 +802,12 @@ fn build_mode(
                         .first()
                         .is_some_and(|m| m.kind == MutationKind::Assign)
                 {
-                    builder
-                        .roots
-                        .assign(def, dirs, mutations, batch, builder.limit, None)?;
+                    rev_entry_cost =
+                        builder
+                            .roots
+                            .assign(def, dirs, mutations, batch, builder.limit)?;
                     rows += mutations.len() as u64;
                     rev_rows = mutations.len() as u64;
-                    rev_entry_cost = builder.roots.charge_assignment(batch);
                 } else {
                     if let Some(batch) = payload {
                         builder.roots.establish(def, record.revision, batch);

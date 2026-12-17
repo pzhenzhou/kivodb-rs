@@ -369,7 +369,7 @@ pub(super) fn assignment_cost(
         config.index_retained_bytes,
         config.retained_bytes,
     );
-    let tiles = crate::index::UpdateSegment::retained(batch);
+    let tiles = crate::index::UpdateSegment::reservation(batch);
     (state.saturating_add(tiles), scratch.saturating_add(tiles))
 }
 

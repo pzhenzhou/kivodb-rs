@@ -524,8 +524,9 @@ impl QueryService {
                 let pool: Arc<dyn MemoryPool> = operators;
                 let charge = Arc::new(MemoryConsumer::new("assigned rows").register(&pool));
                 let hits = KeyLookup::new(&snapshot, budget, registration.clone(), charge.clone())
-                    .lookup(&keys)
-                    .await?;
+                    .indexed(&keys)
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| crate::checkpoint::corrupt("missing cut location"))?;
                 let context = service.context(
                     &registration,
                     &snapshot,

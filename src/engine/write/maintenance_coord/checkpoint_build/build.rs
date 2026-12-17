@@ -182,17 +182,26 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
             let result = task::spawn_blocking(move || {
                 let mut directory = directory;
                 let sorted = owner.as_ref().ok_or(EngineError::Closed).and_then(|table| {
-                    let endpoint = super::consolidate::endpoint(table, &input, deadline)?;
+                    let endpoint = {
+                        let _timer = crate::common::metrics::ElapsedMicros::start(
+                            &table.checkpoint_timings.cut_endpoint_us,
+                        );
+                        super::consolidate::endpoint(table, &input, deadline)?
+                    };
                     let physical = endpoint.as_ref().unwrap_or_else(|| input.capture());
                     if endpoint.is_some() || matches!(input, Input::HistoricalCut(_)) {
-                        let columns =
+                        let columns = {
+                            let _timer = crate::common::metrics::ElapsedMicros::start(
+                                &table.checkpoint_timings.prepare_columns_us,
+                            );
                             tokio::runtime::Handle::current().block_on(super::columns::prepare(
                                 table,
                                 physical,
                                 &encoder,
                                 &work_config,
                                 deadline,
-                            ))?;
+                            ))?
+                        };
                         super::cut::build(
                             table,
                             physical,

@@ -219,7 +219,7 @@ pub(crate) fn choose(
     serve_dead: bool,
     moved_rows: u64,
     deadline: Instant,
-    mut excluded: impl FnMut(&PlanIdentity) -> bool,
+    mut excluded: impl FnMut(&Candidate) -> bool,
 ) -> Result<Selection, EngineError> {
     let files: Vec<_> = catalog.entries.values().cloned().collect();
     let segments = fanout::scan(&files, config.max_boundaries)?;
@@ -294,7 +294,7 @@ pub(crate) fn choose(
                             continue;
                         }
                     };
-                    if excluded(&candidate.identity) {
+                    if excluded(&candidate) {
                         result.rejections.add(Rejection::Excluded);
                         continue;
                     }
@@ -336,6 +336,18 @@ pub(crate) fn choose(
         best_open.or(best_dead).or(best_override)
     };
     Ok(result)
+}
+
+pub(crate) fn worth_rewrite(candidate: &Candidate, percent: u64) -> bool {
+    if candidate.reason != Reason::Overrides {
+        return true;
+    }
+    let file = &candidate.inputs[0];
+    let base = u128::from(file.state.data().data().length());
+    let bytes = u128::from(file.bytes());
+    let rows = u128::from(file.rows());
+    (base * u128::from(file.deleted()) + (bytes - base) * rows) * 100
+        >= bytes * rows * u128::from(percent)
 }
 
 #[cfg(test)]

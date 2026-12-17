@@ -16,7 +16,16 @@ use crate::domain::error::EngineError;
 use crate::index::IndexSnapshot;
 use crate::write::failed;
 
-pub(in crate::write) fn request(table: &Arc<Table>) -> Result<CheckpointTicket, EngineError> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::write) enum Request {
+    Automatic,
+    Explicit,
+}
+
+pub(in crate::write) fn request(
+    table: &Arc<Table>,
+    request: Request,
+) -> Result<CheckpointTicket, EngineError> {
     if check_compaction_enabled(table).is_err() {
         return Err(EngineError::Unsupported {
             operation: "compaction disabled",
@@ -65,7 +74,7 @@ pub(in crate::write) fn request(table: &Arc<Table>) -> Result<CheckpointTicket, 
         .clone()
         .spawn(async move {
             let child = owner.clone();
-            if let Err(error) = tokio::spawn(check_and_queue(child, input)).await {
+            if let Err(error) = tokio::spawn(check_and_queue(child, input, request)).await {
                 mark_service_failed(&owner.service);
                 complete_check(&owner, Err(checkpoint::worker_error(error)));
             }
@@ -73,7 +82,7 @@ pub(in crate::write) fn request(table: &Arc<Table>) -> Result<CheckpointTicket, 
     Ok(ticket)
 }
 
-async fn check_and_queue(table: Arc<Table>, input: checkpoint::build::Input) {
+async fn check_and_queue(table: Arc<Table>, input: checkpoint::build::Input, request: Request) {
     let readers = match compaction_work(&table)
         .and_then(|work| Ok(work.lock().map_err(|_| failed())?.readers_for_check()))
     {
@@ -85,7 +94,7 @@ async fn check_and_queue(table: Arc<Table>, input: checkpoint::build::Input) {
     };
     let selected = match (input.capture().directories(), readers) {
         (Some(snapshot), Some(readers)) => {
-            prepare_selection(&table, snapshot.clone(), &readers).await
+            prepare_selection(&table, snapshot.clone(), &readers, request).await
         }
         _ => Err(EngineError::Unsupported {
             operation: "analytics compaction readers",
@@ -162,6 +171,14 @@ async fn dispatch(service: Arc<ServiceCore>) {
             complete_check(&job.table, Err(EngineError::Closed));
             continue;
         }
+        match preempt_compaction(&job.table) {
+            Ok(false) => {}
+            result => {
+                complete_check(&job.table, result.map(|_| ()));
+                service.maintenance_lane.request(&job.table);
+                continue;
+            }
+        }
         {
             let Ok(work) = compaction_work(&job.table) else {
                 continue;
@@ -200,4 +217,17 @@ pub(in crate::write) fn stop_queued(table: &Arc<Table>) {
     if removed.is_some() {
         complete_check(table, Err(EngineError::Closed));
     }
+}
+
+fn preempt_compaction(table: &Table) -> Result<bool, EngineError> {
+    let cfg = &table.service.config.checkpoint;
+    let (c, q, bytes, rows) = super::super::table_core::checkpoint_debt(table)?;
+    let pressure = super::super::table_core::checkpoint_pressure(table)?;
+    Ok(cfg.publish
+        && c < q
+        && table
+            .maintenance
+            .lock()
+            .map_err(|_| failed())?
+            .checkpoint_priority(c, pressure, bytes, rows, cfg))
 }

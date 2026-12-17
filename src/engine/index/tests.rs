@@ -413,6 +413,7 @@ fn multi_key_put_reservation_bounds_snapshot_roots_without_secondary_maps() {
         logical_bytes: raw_bytes,
         cumulative_bytes: raw_bytes,
         cumulative_mutations: 1,
+        cumulative_results: 1,
         retention: Arc::new(Retention::new(None)),
         ingested_at: Instant::now(),
         tail_bounds: std::sync::OnceLock::new(),

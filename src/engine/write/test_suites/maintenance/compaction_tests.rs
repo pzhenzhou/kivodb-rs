@@ -209,7 +209,8 @@ async fn resume_and_reset_preserve_history_boundaries_and_valid_records() {
         false,
         u64::MAX,
         Instant::now() + Duration::from_secs(10),
-        |identity| {
+        |candidate| {
+            let identity = candidate.identity.as_ref();
             other
                 .records
                 .iter()
@@ -393,4 +394,41 @@ async fn commit_feedback_excludes_unknown_resolution_wait() {
     tokio::time::advance(config.commit_window_target + Duration::from_millis(1)).await;
     state.commit_observe(Instant::now(), false, &config);
     assert_eq!(state.budget, config.input_bytes / 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn exhausted_catalog_stays_silent_until_threshold_or_generation_changes() {
+    let cfg = CompactionConfig {
+        quiet_after: Duration::from_secs(10),
+        ..Default::default()
+    };
+    let plan = candidate(&cfg);
+    let mut state = State::default();
+    let account = crate::checkpoint::compaction::catalog::Accounting {
+        ledger: Default::default(),
+        limit: u64::MAX,
+    };
+    let files = Arc::new(catalog(&plan, 1));
+    state.install_catalog(files.clone()).unwrap();
+    for threshold in [cfg.fan_in, cfg.quiet_fan_in] {
+        assert!(state.periodic_due(&cfg));
+        let selected = select::choose(
+            &files,
+            &cfg,
+            threshold,
+            false,
+            u64::MAX,
+            Instant::now() + Duration::from_secs(1),
+            |_| true,
+        )
+        .unwrap();
+        state
+            .commit_selection(&selected, threshold, files.generation, &cfg, 1, &account)
+            .unwrap();
+        assert!(!state.periodic_due(&cfg));
+        tokio::time::advance(Duration::from_secs(60)).await;
+    }
+    assert!(!state.periodic_due(&cfg));
+    state.install_catalog(Arc::new(catalog(&plan, 2))).unwrap();
+    assert!(state.periodic_due(&cfg));
 }

@@ -196,6 +196,8 @@ impl WriteTotalsCounters {
 
 #[derive(Default)]
 pub(in crate::write) struct CheckpointTimings {
+    pub(in crate::write) cut_endpoint_us: AtomicU64,
+    pub(in crate::write) prepare_columns_us: AtomicU64,
     pub(in crate::write) sort_winners_us: AtomicU64,
     pub(in crate::write) data_encode_us: AtomicU64,
     pub(in crate::write) upload_files_us: AtomicU64,
@@ -212,6 +214,9 @@ pub(in crate::write) struct CheckpointTimings {
 
 impl CheckpointTimings {
     pub(in crate::write) fn apply(&self, sample: &mut super::checkpoint_state::CheckpointSample) {
+        sample.cut_endpoint = Duration::from_micros(self.cut_endpoint_us.load(Ordering::Relaxed));
+        sample.prepare_columns =
+            Duration::from_micros(self.prepare_columns_us.load(Ordering::Relaxed));
         sample.sort_winners = Duration::from_micros(self.sort_winners_us.load(Ordering::Relaxed));
         sample.data_encode = Duration::from_micros(self.data_encode_us.load(Ordering::Relaxed));
         sample.upload_files = Duration::from_micros(self.upload_files_us.load(Ordering::Relaxed));
@@ -963,4 +968,29 @@ pub(in crate::write) fn prepare_compaction_catalog(
             )
             .map(Arc::new),
     )
+}
+
+pub(super) fn checkpoint_debt(table: &Table) -> Result<(u64, u64, u64, u64), EngineError> {
+    let p = table.publication.lock().map_err(|_| failed())?;
+    let c = p.index.view.checkpoint();
+    let i = p.runs.ingested_revision();
+    Ok((
+        c,
+        p.index.view.queryable(),
+        p.runs.prefix_bytes(i) - p.runs.prefix_bytes(c),
+        p.runs.prefix_mutations(i) - p.runs.prefix_mutations(c),
+    ))
+}
+
+pub(super) fn checkpoint_pressure(table: &Table) -> Result<bool, EngineError> {
+    let backlog = table
+        .backlog
+        .lock()
+        .map_err(|_| failed())?
+        .needs_checkpoint(&table.service.config);
+    Ok(backlog
+        || crate::resources::write_credit::waiting(
+            &table.service.resources,
+            table.definition.identity(),
+        ))
 }

@@ -708,6 +708,7 @@ async fn small_workspace_keeps_the_first_unproven_cut_after_confirmation() {
     let mut c = configured(&dir);
     c.write.index_workspace_bytes = 2 << 20;
     c.checkpoint.batch_rows = 32_769;
+    c.checkpoint.trigger_bytes = u64::MAX;
     c.checkpoint.interval = Duration::ZERO;
     let mut limits = AnalyticsFormatLimits::correctness_profile();
     limits.directory_page.encoded = 64 << 10;
@@ -727,8 +728,7 @@ async fn small_workspace_keeps_the_first_unproven_cut_after_confirmation() {
     indexed(&table, vec![4]).await;
     indexed(&table, vec![32_771]).await;
     let scans = table.read_view().unwrap().tail().enumerations.clone();
-    let ticket = table.publish_checkpoint().unwrap();
-    let result = ticket.wait().await;
+    let result = table.publish_checkpoint().unwrap().wait().await;
     assert_eq!(memory.attempts.lock().unwrap().len(), 1);
     assert_eq!(result.unwrap().revision, 1);
     assert_eq!(scans.load(Ordering::Relaxed), 0);
@@ -921,6 +921,8 @@ async fn historical_cut_reuses_only_the_captured_directory() {
         let dir = tempfile::tempdir().unwrap();
         let mut c = configured(&dir);
         c.checkpoint.batch_rows = 64;
+        c.checkpoint.trigger_bytes = u64::MAX;
+        c.checkpoint.interval = Duration::ZERO;
         let (_, service, tables) = fixture(&c, &["history"]).await;
         let t = &tables[0];
         bind(t, &c).await;

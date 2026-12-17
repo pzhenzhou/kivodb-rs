@@ -113,11 +113,7 @@ impl Cursor {
                 crate::checkpoint::bound(
                     "compaction input batch",
                     batch.rows.get_array_memory_size() as u64 + n as u64 * 32,
-                    if n == 1 {
-                        self.request.workspace_bytes
-                    } else {
-                        self.request.output_bytes
-                    },
+                    self.request.workspace_bytes,
                 )?;
                 self.head(batch, 0).map(Some)
             }
@@ -132,15 +128,34 @@ impl Cursor {
             + (batch.ordinals.capacity() * size_of::<u64>()
                 + batch.stamps.capacity() * size_of::<crate::common::identity::VersionStamp>())
                 as u64;
-        let limit = if total == 1 {
-            self.request.workspace_bytes
-        } else {
-            self.request.output_bytes
-        };
-        let free = limit.saturating_sub(source_bytes);
+        let mut limit = self.request.output_bytes;
+        let mut footprint = source_bytes;
+        let mut slice = batch.rows.slice(offset, total - offset);
+        // Compact a head only when the shared input page would consume
+        // the key budget. Resume from the number of keys actually encoded.
+        if source_bytes > limit / 2 {
+            let mut count =
+                (total - offset).min((limit * total as u64 / source_bytes / 2).max(1) as usize);
+            loop {
+                let indices = arrow_array::UInt32Array::from_iter_values(
+                    offset as u32..(offset + count) as u32,
+                );
+                slice = arrow_select::take::take_record_batch(&batch.rows, &indices)
+                    .map_err(crate::checkpoint::corrupt)?;
+                footprint = slice.get_array_memory_size() as u64 + count as u64 * 32;
+                if count == 1 {
+                    limit = self.request.workspace_bytes;
+                    break;
+                }
+                if footprint <= limit / 2 {
+                    break;
+                }
+                count /= 2;
+            }
+        }
+        let free = limit.saturating_sub(footprint);
         let codec = crate::index::KeyCodec::new(self.request.schema.limits());
         let mut rows = Vec::new();
-        let slice = batch.rows.slice(offset, total - offset);
         let result = codec.visit_layout_bounded(
             &self.request.schema,
             &slice,
@@ -189,11 +204,11 @@ impl Cursor {
         if self.emitted > file.row_count() - self.request.file.deleted().cardinality() {
             return Err(crate::checkpoint::corrupt("compaction live count"));
         }
-        if offset == 0 && end == total {
+        if offset == 0 && end == total && source_bytes <= limit / 2 {
             return Ok((batch, rows));
         }
         let head = CompactionBatch {
-            rows: batch.rows.slice(offset, rows.len()),
+            rows: slice.slice(0, rows.len()),
             ordinals: batch.ordinals[offset..end].to_vec(),
             stamps: batch.stamps[offset..end].to_vec(),
             lease: batch.lease.clone(),

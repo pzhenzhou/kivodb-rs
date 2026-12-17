@@ -57,32 +57,37 @@ impl<'a> KeyLookup<'a> {
         }
     }
 
+    pub(in crate::query) fn indexed(
+        &self,
+        keys: &[EncodedKey],
+    ) -> impl Iterator<Item = Option<KeyHit>> {
+        let view = self.snapshot.view();
+        let updates = view.roots().updates();
+        keys.iter().map(move |key| {
+            view.roots
+                .primary()
+                .get(key)
+                .map(|version| match version.kind {
+                    MutationKind::Delete => KeyHit::Absent,
+                    MutationKind::Assign => unreachable!("assignments keep their predecessor"),
+                    MutationKind::Put => KeyHit::Tail(version.clone()),
+                })
+                .or_else(|| {
+                    updates
+                        .base_location(key.as_bytes())
+                        .cloned()
+                        .map(KeyHit::Base)
+                })
+        })
+    }
+
     /// One hit per key, in key order.
     pub(in crate::query) async fn lookup(
         &self,
         keys: &[EncodedKey],
     ) -> Result<Vec<KeyHit>, EngineError> {
         let view = self.snapshot.view();
-        let updates = view.roots().updates();
-        let mut hits: Vec<Option<KeyHit>> = keys
-            .iter()
-            .map(|key| {
-                view.roots
-                    .primary()
-                    .get(key)
-                    .map(|version| match version.kind {
-                        MutationKind::Delete => KeyHit::Absent,
-                        MutationKind::Assign => unreachable!("assignments keep their predecessor"),
-                        MutationKind::Put => KeyHit::Tail(version.clone()),
-                    })
-                    .or_else(|| {
-                        updates
-                            .base_location(key.as_bytes())
-                            .cloned()
-                            .map(KeyHit::Base)
-                    })
-            })
-            .collect();
+        let mut hits: Vec<_> = self.indexed(keys).collect();
         let missing: Vec<usize> = (0..keys.len()).filter(|&at| hits[at].is_none()).collect();
         if missing.is_empty() {
             return Ok(hits.into_iter().flatten().collect());

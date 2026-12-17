@@ -650,7 +650,7 @@ impl WriteTable {
     /// Build a physical rewrite at fixed C. Publication uses the same owner as
     /// flush. Disabling compaction leaves logical visibility unchanged.
     pub fn request_compaction(&self) -> Result<CheckpointTicket, EngineError> {
-        compaction::request(&self.inner)
+        compaction::request(&self.inner, compaction::Request::Explicit)
     }
 
     pub fn checkpoint_sample(&self) -> CheckpointSample {

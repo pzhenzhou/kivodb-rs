@@ -594,3 +594,189 @@ async fn compaction_streams_and_remaps_multi_column_assignments() {
     assert_eq!(count, keys.len());
     db.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn historical_sparse_override_discards_hidden_predecessor() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = configured(&dir);
+    cfg.checkpoint.batch_rows = 2;
+    cfg.checkpoint.trigger_bytes = u64::MAX;
+    let db = Database::initialize(Arc::new(Memory::default()), cfg, "db".into())
+        .await
+        .unwrap();
+    let id = events(&db).await;
+    let w = db.writer(&id).unwrap();
+    let keys = (0..64).collect::<Vec<_>>();
+    w.put(Put::new(cols(&keys, Some(&keys), Some(&[Some("old"); 64]))))
+        .await
+        .unwrap();
+    checkpoint(&w).await;
+    let patch = |k, v| Update::new(cols(&[k], None, Some(&[Some(v)])));
+    w.update(patch(10, "prior")).await.unwrap();
+    checkpoint(&w).await;
+    w.delete(Delete {
+        keys: cols(&[10], None, None),
+        timeout: None,
+    })
+    .await
+    .unwrap();
+    let target = w.update(patch(20, "at-cut")).await.unwrap().revision();
+    w.await_queryable(target.clone()).await.unwrap();
+    w.update(patch(20, "suffix")).await.unwrap();
+    checkpoint(&w).await;
+    assert_eq!(w.progress().unwrap().checkpoint(), target);
+    assert_eq!(
+        rows(&w, "WHERE id IN (10,20)").await,
+        [(20, 20, Some("suffix".into()))]
+    );
+    assert_eq!(
+        w.checkpoint_sample().overlay_rebase,
+        std::time::Duration::ZERO
+    );
+    // If the saved ordinal survived the merge it would keep the sparse
+    // object alive after deleting the only remaining replacement.
+    w.delete(Delete {
+        keys: cols(&[20], None, None),
+        timeout: None,
+    })
+    .await
+    .unwrap();
+    checkpoint(&w).await;
+    assert!(
+        w.read_view()
+            .unwrap()
+            .directories()
+            .unwrap()
+            .files
+            .as_ref()
+            .unwrap()
+            .files()
+            .unwrap()[0]
+            .overrides()
+            .dynamic()
+            .is_none()
+    );
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assignment_charge_and_suffix_share_complete_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = configured(&dir);
+    cfg.checkpoint.batch_rows = 100;
+    cfg.checkpoint.trigger_bytes = u64::MAX;
+    let db = Database::initialize(Arc::new(Memory::default()), cfg, "db".into())
+        .await
+        .unwrap();
+    let id = events(&db).await;
+    let w = db.writer(&id).unwrap();
+    let keys = (0..1024).collect::<Vec<_>>();
+    w.put(Put::new(cols(
+        &keys,
+        Some(&keys),
+        Some(&[Some("old"); 1024]),
+    )))
+    .await
+    .unwrap();
+    checkpoint(&w).await;
+    for value in ["at-cut", "first", "last"] {
+        let rev = w
+            .update(Update::new(cols(
+                &keys[..100],
+                None,
+                Some(&[Some(value); 100]),
+            )))
+            .await
+            .unwrap()
+            .revision();
+        w.await_queryable(rev).await.unwrap();
+    }
+    let prior = w.read_view().unwrap();
+    let before = prior.roots().updates();
+    let lease = prior
+        .tail()
+        .records
+        .last()
+        .unwrap()
+        .q_lease
+        .as_ref()
+        .unwrap();
+    crate::write::tests::until(|| lease.amount("Q retained") < 64 * 1024).await;
+    assert!(lease.amount("Q retained") >= 100 * 96);
+    let (_, container) = before.base_files().next().unwrap();
+    let field = prior
+        .schema()
+        .fields()
+        .iter()
+        .find(|f| f.name == "value")
+        .unwrap()
+        .id;
+    let (_, old, _) = before.assigned_rows(field, container).next().unwrap();
+    checkpoint(&w).await;
+    let view = w.read_view().unwrap();
+    assert_eq!(view.queryable() - view.checkpoint(), 2);
+    let after = view.roots().updates();
+    let (_, new, _) = after.assigned_rows(field, container).next().unwrap();
+    assert!(Arc::ptr_eq(old, new));
+    assert_eq!(
+        rows(&w, "WHERE id=10").await,
+        [(10, 10, Some("last".into()))]
+    );
+    db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_build_yields_when_a_second_batch_arrives() {
+    use crate::write::lanes::MaintenanceHost;
+    use crate::write::tests::until;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = configured(&dir);
+    cfg.checkpoint.batch_rows = 2;
+    cfg.checkpoint.trigger_bytes = u64::MAX;
+    cfg.compaction.enabled = false;
+    cfg.write.maintenance_bytes += cfg.compaction.memory_bytes;
+    let db = Database::initialize(Arc::new(Memory::default()), cfg, "db".into())
+        .await
+        .unwrap();
+    let id = events(&db).await;
+    let w = db.writer(&id).unwrap();
+    let keys = (0..64).collect::<Vec<_>>();
+    w.put(Put::new(cols(&keys, Some(&keys), Some(&[Some("old"); 64]))))
+        .await
+        .unwrap();
+    checkpoint(&w).await;
+    w.update(Update::new(cols(&[0], None, Some(&[Some("new")]))))
+        .await
+        .unwrap();
+    checkpoint(&w).await;
+
+    // Hold only the maintenance turn and build slot. Check selection,
+    // foreground indexing and dispatch run through their normal lanes.
+    until(|| w.inner.try_claim_maintenance()).await;
+    w.inner.begin_maintenance_turn();
+    let service = &w.inner.service;
+    let held = service
+        .compaction_space
+        .clone()
+        .acquire_owned()
+        .await
+        .unwrap();
+    w.set_compaction_enabled(true).unwrap();
+    let ticket = w.request_compaction().unwrap();
+    until(|| !service.compaction_queue.lock().unwrap().ready.is_empty()).await;
+    let rev = w
+        .update(Update::new(cols(
+            &[1, 2, 3],
+            None,
+            Some(&[Some("later"); 3]),
+        )))
+        .await
+        .unwrap()
+        .revision();
+    w.await_queryable(rev).await.unwrap();
+    drop(held);
+    let result = ticket.wait().await.unwrap();
+    w.inner.release_maintenance();
+    assert!(result.compaction.is_none());
+    db.close().await.unwrap();
+}

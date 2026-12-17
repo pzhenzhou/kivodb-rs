@@ -425,7 +425,6 @@ impl SparseCursor {
 /// Keep the layout reader alive across output slices so sub-splits share
 /// segment verification and decoding. Each object has its own boundaries.
 struct Projection {
-    file: VortexFile,
     session: VortexSession,
     schema: arrow_schema::Schema,
     stream: SendableArrayStream,
@@ -433,42 +432,24 @@ struct Projection {
 }
 
 impl Projection {
-    fn stream(
-        file: &VortexFile,
-        schema: &arrow_schema::Schema,
-        start: u64,
-        width: u64,
-    ) -> Result<SendableArrayStream, EngineError> {
-        let stream = columns::scan(file, schema)?
-            .with_row_range(start..file.row_count())
-            .with_split_by(SplitBy::LayoutSubSplitting { max_rows: width })
-            .with_ordered(true)
-            .with_concurrency(1)
-            .into_array_stream()
-            .map_err(scan_error)?;
-        Ok(Box::pin(stream))
-    }
-
     fn new(
         file: VortexFile,
         session: VortexSession,
         schema: arrow_schema::Schema,
         width: u64,
     ) -> Result<Self, EngineError> {
-        let stream = Self::stream(&file, &schema, 0, width)?;
+        let stream = columns::scan(&file, &schema)?
+            .with_split_by(SplitBy::LayoutSubSplitting { max_rows: width })
+            .with_ordered(true)
+            .with_concurrency(1)
+            .into_array_stream()
+            .map_err(scan_error)?;
         Ok(Self {
-            file,
             session,
             schema,
-            stream,
+            stream: Box::pin(stream),
             current: None,
         })
-    }
-
-    fn restart(&mut self, start: u64, width: u64) -> Result<(), EngineError> {
-        self.current = None;
-        self.stream = Self::stream(&self.file, &self.schema, start, width)?;
-        Ok(())
     }
 
     async fn page(&mut self) -> Result<(usize, u64), EngineError> {
@@ -513,7 +494,6 @@ struct Rows<S> {
     base: Projection,
     dense: Option<Projection>,
     sparse: Option<SparseCursor>,
-    width: u64,
     reader: Arc<ObjectReader<S>>,
     request: CompactionRequest,
     physical: u64,
@@ -553,28 +533,7 @@ impl<S: MetadataObjects> CompactionSource for Reader<S> {
                 return Err(corrupt("compaction file schema"));
             }
             let refs = r.file.overrides();
-            let mut cell_bytes = 0_u64;
-            if let Some(files) = &r.snapshot.files {
-                for field in r.schema.fields() {
-                    if crate::storage::analytics::ceiling::variable(&field.logical_type) {
-                        let size = files
-                            .directory
-                            .maximum(field.id, Some(r.file.data().file_id()));
-                        if size != u64::MAX {
-                            cell_bytes = cell_bytes.saturating_add(size);
-                        } else if refs.dynamic().is_some()
-                            && matches!(
-                                field.logical_type,
-                                crate::common::schema::LogicalType::Dynamic
-                            )
-                        {
-                            cell_bytes = u64::MAX;
-                        }
-                    }
-                }
-            }
             let width = (r.output_bytes / crate::checkpoint::compaction::HEAD_ROW_BYTES)
-                .min(r.output_bytes / 4 / cell_bytes.max(1))
                 .clamp(1, SELECTION_PAGE_ROWS as u64);
             let dense = if let Some(o) = refs.fixed() {
                 let (fixed, session) = open_projection(
@@ -629,7 +588,6 @@ impl<S: MetadataObjects> CompactionSource for Reader<S> {
                 sparse,
                 reader,
                 base: Projection::new(file, session, arrow_schema::Schema::new(keep), width)?,
-                width,
                 request: r,
                 physical: 0,
                 live: 0,
@@ -651,14 +609,8 @@ impl<S: MetadataObjects> CompactionInput for Rows<S> {
                     None => (n, 0),
                 };
                 let bytes = base_bytes.saturating_add(dense_bytes);
-                if bytes > r.output_bytes / 2 && n.max(m) > 1 {
-                    self.width = (self.width / 2).max(1);
-                    self.base.restart(self.physical, self.width)?;
-                    if let Some(dense) = &mut self.dense {
-                        dense.restart(self.physical, self.width)?;
-                    }
-                    continue;
-                }
+                // The physical page may own shared segment buffers. Only
+                // compact logical heads compete for the output allowance.
                 bound("override projection", bytes, r.workspace_bytes)?;
                 let count = n.min(m);
                 let root = self.base.take(count);

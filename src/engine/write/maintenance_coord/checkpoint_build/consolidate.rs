@@ -10,7 +10,7 @@ use crate::checkpoint::build::{Directory, Input};
 use crate::checkpoint::{corrupt, key_error};
 use crate::common::config::CheckpointConfig;
 use crate::domain::error::EngineError;
-use crate::index::{EncodedKey, IndexSnapshot, KeyCodec, snapshot};
+use crate::index::{EncodedKey, IndexSnapshot, KeyCodec};
 use crate::visibility::ReadView;
 
 pub(super) fn endpoint(
@@ -29,21 +29,25 @@ pub(super) fn endpoint(
     }
     let mut view = captured.as_ref().clone();
     if matches!(input, Input::HistoricalCut(_)) {
-        let mut roots = IndexSnapshot::empty(view.schema());
-        let mut through = view.checkpoint();
-        while through < view.queryable() {
-            let pin = view.tail().subinterval(through, view.queryable())?;
-            let built = snapshot::build_at(
-                &roots,
-                view.schema(),
-                view.directories().map(AsRef::as_ref),
-                &pin,
-                &table.service.config.write,
-                || tokio::time::Instant::now() >= deadline,
-            )?;
-            through = built.through;
-            roots = built.roots;
+        if Instant::now() >= deadline {
+            return Err(EngineError::MaintenanceDeadline {
+                phase: "cut endpoint",
+            });
         }
+        let indexed = table
+            .publication
+            .lock()
+            .map_err(|_| crate::write::failed())?
+            .index
+            .view
+            .clone();
+        let roots = IndexSnapshot::cut_endpoint(
+            view.schema(),
+            view.directories().ok_or_else(|| corrupt("cut directory"))?,
+            view.tail(),
+            (indexed.queryable() >= view.queryable()).then_some(indexed.roots()),
+            table.service.config.write.index_workspace_bytes,
+        )?;
         view.roots = Arc::new(roots);
     }
     Ok(Some(Arc::new(view)))

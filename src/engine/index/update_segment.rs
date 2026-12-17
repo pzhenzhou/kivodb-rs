@@ -38,6 +38,15 @@ struct Tile {
     row_hashes: Option<Arc<[u64]>>,
 }
 impl Tile {
+    fn revision_bytes(&self, cells: usize) -> u64 {
+        // Older revisions already pay for their cells. The incoming
+        // array covers the compact values. Charge each COW window,
+        // array headers, persistent map paths and parallel vectors.
+        let width = 2 + if self.row_hashes.is_some() { 8 } else { 0 };
+
+        (size_of::<Tile>() + size_of::<Window>() + 256 + cells * width) as u64
+    }
+
     fn physical_rows(&self, window: u64) -> impl Iterator<Item = (usize, u64)> {
         self.ordinals
             .iter()
@@ -162,7 +171,9 @@ pub(crate) struct UpdateSegment {
 }
 
 impl UpdateSegment {
-    pub(crate) fn retained(batch: &RecordBatch) -> u64 {
+    // Before I, every cell can land in a distinct window. Once Q
+    // publishes, only windows actually touched consume the revision lease.
+    pub(crate) fn reservation(batch: &RecordBatch) -> u64 {
         let entries = (batch.num_columns() as u64).saturating_mul(batch.num_rows() as u64);
         (batch.get_array_memory_size() as u64).saturating_add(entries.saturating_mul(1024))
     }
@@ -399,7 +410,9 @@ impl UpdateSegment {
         def: &TableDef,
         batch: &RecordBatch,
         changes: Changes,
-    ) -> Result<(), EngineError> {
+    ) -> Result<u64, EngineError> {
+        let mut retained = 0;
+        let maxima = self.maxima.len() + self.tail_maxima.len() + self.ceiling.len();
         for (field, array) in batch.schema_ref().fields().iter().zip(batch.columns()) {
             let declared = def
                 .fields()
@@ -417,19 +430,19 @@ impl UpdateSegment {
                     array,
                     rows,
                 )?;
+                retained += tile.revision_bytes(rows.len());
                 windows.insert(window.clone(), Arc::new(tile));
                 if let Some(bytes) = maximum {
                     self.observe(declared.id, window.0.clone(), bytes)
                 }
             }
         }
-        Ok(())
+        let added = self.maxima.len() + self.tail_maxima.len() + self.ceiling.len() - maxima;
+        Ok(retained + added as u64 * 128 + batch.get_array_memory_size() as u64)
     }
 }
 
 impl IndexSnapshot {
-    /// Assign keeps the establishing Put live. A tombstone is decisive, even
-    /// when the same key still has an older entry in the exact directory.
     pub(super) fn assign(
         &mut self,
         def: &TableDef,
@@ -437,8 +450,24 @@ impl IndexSnapshot {
         mutations: &[Mutation],
         batch: &RecordBatch,
         limit: u64,
+    ) -> Result<u64, EngineError> {
+        let (changes, locations) = self.locate(def, dirs, mutations, limit, None)?;
+        let bytes = locations + Arc::make_mut(&mut self.updates).assign(def, batch, changes)?;
+        self.estimated_bytes = self.estimated_bytes.saturating_add(bytes);
+        Ok(bytes)
+    }
+
+    /// Assign keeps the establishing Put live. A tombstone is decisive, even
+    /// when the same key still has an older entry in the exact directory.
+    fn locate(
+        &mut self,
+        def: &TableDef,
+        dirs: Option<&DirectorySnapshot>,
+        mutations: &[Mutation],
+        limit: u64,
         replay: Option<u64>,
-    ) -> Result<(), EngineError> {
+    ) -> Result<(Changes, u64), EngineError> {
+        let mut locations = 0;
         let mut changes = Changes::new();
         let mut missing = BTreeMap::new();
         for (i, m) in mutations.iter().enumerate() {
@@ -482,20 +511,14 @@ impl IndexSnapshot {
                 let location = hit.ok_or_else(|| corrupt("assignment without live row"))?;
                 let (window, offset) =
                     Container::Base(location.file.clone()).locate(location.ordinal);
+                locations += 128 + (key.len() + location.file.encoded().len()) as u64;
                 segment
                     .base_locations
                     .insert(EncodedKey::from_record(key)?, location);
                 changes.entry(window).or_default().insert(offset, i);
             }
         }
-        Arc::make_mut(&mut self.updates).assign(def, batch, changes)
-    }
-
-    /// Only a fresh index turn charges a revision. Rebinding reuses its lease.
-    pub(super) fn charge_assignment(&mut self, batch: &RecordBatch) -> u64 {
-        let bytes = UpdateSegment::retained(batch);
-        self.estimated_bytes = self.estimated_bytes.saturating_add(bytes);
-        bytes
+        Ok((changes, locations))
     }
 }
 impl UpdateSegment {
@@ -528,36 +551,12 @@ impl IndexSnapshot {
         previous: Option<&DirectorySnapshot>,
         limit: u64,
     ) -> Result<(), EngineError> {
-        let prior = source.updates();
-        let before = previous.and_then(|d| d.files.as_ref());
-        for raw in &pin.records {
-            let crate::domain::record::RecordBody::Data {
-                payload: Some(batch),
-                mutations,
-                ..
-            } = &raw.record.body
-            else {
-                continue;
-            };
-            if raw.record.is_assignment() {
-                if let (Some(old), Some(new)) = (before, &dirs.files) {
-                    Arc::make_mut(&mut self.updates).reuse_unmoved(&prior, old, new, mutations);
-                }
-                self.assign(
-                    def,
-                    Some(dirs),
-                    mutations,
-                    batch,
-                    limit,
-                    Some(raw.record.revision),
-                )?;
-            } else {
-                self.establish(def, raw.record.revision, batch);
-            }
-        }
-        Ok(())
+        self.replay_assignments(def, Some(dirs), pin, Some((source, previous)), limit)
     }
 }
+
+#[path = "assignment_replay.rs"]
+mod replay;
 
 impl UpdateSegment {
     // A moved Base row necessarily changes its original file's deletion root.

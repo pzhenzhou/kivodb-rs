@@ -272,10 +272,10 @@ pub(super) async fn turn(table: &Arc<Table>) {
         (removed, results)
     };
     drop(removed);
-    let current_sample = sample(table);
-    let (c, q) = {
-        let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-        (p.index.view.checkpoint(), p.index.view.queryable())
+    let _ = sample(table);
+    let Ok((c, q, bytes, rows)) = super::table_core::checkpoint_debt(table) else {
+        mark_service_failed(&table.service);
+        return;
     };
     let boundary = table
         .maintenance
@@ -345,22 +345,15 @@ pub(super) async fn turn(table: &Arc<Table>) {
     if round.working || pending || blocked || !cfg.publish || !bound {
         return;
     }
-    let backlog_driving = table
-        .backlog
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .needs_checkpoint(&table.service.config);
+    let Ok(backlog_driving) = super::table_core::checkpoint_pressure(table) else {
+        mark_service_failed(&table.service);
+        return;
+    };
     let (driving, ordinary, allow_selection) = table
         .maintenance
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .evaluate_driving(
-            c,
-            q,
-            backlog_driving,
-            current_sample.uncheckpointed_bytes,
-            cfg,
-        );
+        .evaluate_driving(c, q, backlog_driving, bytes, rows, cfg);
     if !table
         .maintenance
         .lock()
@@ -396,6 +389,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
         (
             state.enabled(&table.service.config.compaction),
             state.is_dirty(),
+            state.periodic_due(&table.service.config.compaction),
         )
     });
     let compacting = {
@@ -405,14 +399,17 @@ pub(super) async fn turn(table: &Arc<Table>) {
                 && c > 0
                 && compaction_enabled_and_dirty
                     .as_ref()
-                    .is_ok_and(|(enabled, _)| *enabled)
+                    .is_ok_and(|(enabled, ..)| *enabled)
                 && has_readers
-                && (compaction_enabled_and_dirty.is_ok_and(|(_, dirty)| dirty)
-                    || table
-                        .maintenance
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .compaction_interval_due(table.service.config.compaction.interval)))
+                && (compaction_enabled_and_dirty
+                    .as_ref()
+                    .is_ok_and(|(_, dirty, _)| *dirty)
+                    || compaction_enabled_and_dirty.is_ok_and(|(_, _, due)| due)
+                        && table
+                            .maintenance
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .compaction_interval_due(table.service.config.compaction.interval)))
     };
     let exact_rewrite = match table
         .publication
@@ -528,7 +525,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
             return;
         }
         if compacting {
-            compaction::request(table).map(|_| ())
+            compaction::request(table, compaction::Request::Automatic).map(|_| ())
         } else {
             checkpointing::request_build(table, ordinary && driving).map(|_| ())
         }

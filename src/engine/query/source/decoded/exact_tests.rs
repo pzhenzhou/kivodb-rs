@@ -116,7 +116,7 @@ async fn sparse_exact_rows_with_large_string_dictionary() {
     let cache = ColumnCache::new(8 << 20).await;
     let key = reads[0].key.clone();
     let keys = std::slice::from_ref(&key);
-    cache.observe(keys).unwrap();
+    cache.observe(keys, None).unwrap();
     let ColumnRead::Fill(fill) = cache.elect(keys, &pool).unwrap().unwrap().remove(0) else {
         panic!("first fill")
     };

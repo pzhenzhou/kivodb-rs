@@ -331,14 +331,17 @@ impl Assignments {
         let width = view.schema().fields().iter().fold(128u64, |sum, field| {
             let bytes = if ceiling::variable(&field.logical_type) {
                 let stored = files.map_or(0, |f| f.directory.maximum(field.id, None));
-                stored.max(updates.maximum(field.id, None))
+                // Unknown legacy maxima use adaptive materialization in Pending.
+                let known = if stored == u64::MAX { 0 } else { stored };
+                known.max(updates.maximum(field.id, None))
             } else {
                 ceiling::fixed(&field.logical_type)
             };
             sum.saturating_add(bytes)
         });
         // The existing single-row admission proof covers an indivisible row.
-        let rows = (cfg.analytics_materialize_bytes() / 2 / width).max(1) as usize;
+        let rows = (cfg.analytics_materialize_bytes() / 2 / width)
+            .clamp(1, crate::format::SELECTION_PAGE_ROWS as u64) as usize;
         Self {
             rows,
             ..Default::default()

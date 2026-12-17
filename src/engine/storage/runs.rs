@@ -108,6 +108,7 @@ pub struct RawRecord {
     pub(crate) logical_bytes: u64,
     pub(crate) cumulative_bytes: u64,
     pub(crate) cumulative_mutations: u64,
+    pub(crate) cumulative_results: u64,
     pub(crate) retention: Arc<crate::storage::Retention>,
     pub(crate) ingested_at: std::time::Instant,
     pub(crate) tail_bounds: OnceLock<TailBounds>,

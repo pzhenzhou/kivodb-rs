@@ -584,6 +584,7 @@ mod tests {
             logical_bytes: parent_bytes,
             cumulative_bytes: parent_bytes,
             cumulative_mutations: 64,
+            cumulative_results: 1,
             retention: Arc::new(crate::storage::Retention::new(None)),
             ingested_at: std::time::Instant::now(),
             tail_bounds: OnceLock::new(),
