@@ -102,18 +102,18 @@ WITH (
 
 Round 3 of `device-rich` ran on one AWS EC2 `m5.xlarge` (`4 vCPU`, `16 GiB RAM`, Amazon S3, `--features mimalloc`, warm read cache). The driver wrote `12,000 rows/s` (`100` rows/batch) and ran SQL queries at `24.0 QPS` over `4.20M → 6.60M` rows. The run covered `139` dynamic paths with zero errors, timeouts or unsent operations.
 
-The table shows measured end-to-end latency from run `453047cc-de6e-4223-aac6-96face984101`. The 24 QPS total spans all query families and visibility modes.
+The table shows measured end-to-end latency from run `9324c624-06b3-465d-b93a-65e864940c3a`. The 24 QPS total spans all query families and visibility modes.
 
 | Operation | Load | p50 | p99 |
 | --- | --- | ---: | ---: |
-| Query (`indexed` / `real_time`) | Part of `24.0 QPS` (7 SQL families) | `6.2–50.8 ms` | `18.5–122.4 ms` |
-| Query (`wait_indexed`) | Part of `24.0 QPS` (`await_queryable`) | `5.7–47.3 ms` | `25.1–125.4 ms` |
-| Write `insert` | `85%` of `12,000 rows/s` | `6.2 ms` | `17.4 ms` |
-| Write `update` (partial) | `10%` of `12,000 rows/s` | `11.0 ms` | `44.6 ms` |
-| Write `correct` (dynamic) | `3%` of `12,000 rows/s` | `6.2 ms` | `16.9 ms` |
-| Write `delete` | `2%` of `12,000 rows/s` | `4.5 ms` | `20.8 ms` |
+| Query (`indexed` / `real_time`) | Part of `24.0 QPS` (7 SQL families) | `7.6–58.2 ms` | `20.8–125.8 ms` |
+| Query (`wait_indexed`) | Part of `24.0 QPS` (`await_queryable`) | `8.5–57.0 ms` | `28.1–101.0 ms` |
+| Write `insert` | `85%` of `12,000 rows/s` | `6.6 ms` | `18.3 ms` |
+| Write `update` (partial) | `10%` of `12,000 rows/s` | `5.0 ms` | `25.9 ms` |
+| Write `correct` (dynamic) | `3%` of `12,000 rows/s` | `6.6 ms` | `18.2 ms` |
+| Write `delete` | `2%` of `12,000 rows/s` | `4.6 ms` | `24.4 ms` |
 
-Round 3 host CPU averaged `48.2%` and peaked at `84.0%`. Peak RSS was `6.45 GiB`. Peak local disk usage was `1.13 GiB`. See [docs/benchmark.md](docs/benchmark.md) for full results, SQL queries, sizing guidance, and reproduction steps.
+Round 3 host CPU averaged `56.0%` and peaked at `82.6%`. Peak RSS was `6.54 GiB`. Peak local disk usage was `1.09 GiB`. See [docs/benchmark.md](docs/benchmark.md) for full results, SQL queries, sizing guidance, and reproduction steps.
 
 ## Build
 
