@@ -318,7 +318,12 @@ async fn transport_handoff_preserves_upload_budget_and_close_owner() {
         FileWriteConfig::default(),
         Arc::new(Ledger::default()),
     );
-    let publication = original.with_objects(Arc::new(Unavailable));
+    let checkpoint = writer(
+        dir.path().into(),
+        FileWriteConfig::default(),
+        Arc::new(Ledger::default()),
+    );
+    let publication = original.for_publication(&checkpoint);
     original
         .limit_upload_work(Arc::new(WorkLimit::new("handoff upload", 10)))
         .unwrap();
@@ -398,7 +403,7 @@ async fn split_output_selects_paths_from_its_own_final_range() {
     }
     drop(files);
     let limited = writer
-        .encode_with_stats(batch, 8)
+        .encode_with_stats(batch, 8, None)
         .unwrap()
         .wait()
         .await
@@ -840,4 +845,150 @@ async fn single_row_retry_discards_shredded_statistics() {
     assert!(files[0].dynamic_stats.is_none());
     drop(files);
     small.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compaction_split_cap_releases_partial_files_and_leases() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(Ledger::default());
+    let path = dir.path().join("files");
+    let owner = writer(
+        path.clone(),
+        FileWriteConfig {
+            target_bytes: 200 << 10,
+            file_bytes: 256 << 10,
+            temporary_bytes: 4 << 20,
+            ..Default::default()
+        },
+        ledger.clone(),
+    );
+    let result = owner
+        .encode_with_stats(batch(16, 64 << 10), 8, Some(2))
+        .unwrap()
+        .wait()
+        .await;
+    assert!(matches!(result, Err(EngineError::CompactionNoBenefit)));
+    owner.close().await.unwrap();
+    assert_eq!(fs::read_dir(path).unwrap().count(), 0);
+    for name in ["file temporary", "file scratch"] {
+        assert_eq!(ledger.used(name), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compaction_packs_three_files_without_an_extra_split() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(Ledger::default());
+    let owner = writer(
+        dir.path().join("data"),
+        FileWriteConfig {
+            target_bytes: 150 << 10,
+            file_bytes: 256 << 10,
+            temporary_bytes: 4 << 20,
+            ..Default::default()
+        },
+        ledger.clone(),
+    );
+    let files = owner
+        .encode_with_stats(batch(100, 4096), 8, Some(3))
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 3);
+    assert_eq!(files.iter().map(|f| f.rows()).sum::<u64>(), 100);
+    drop(files);
+    owner.close().await.unwrap();
+    assert_eq!(ledger.used("file temporary"), 0);
+    assert_eq!(ledger.used("file scratch"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compaction_front_loaded_skew_preserves_order_and_leases() {
+    use vortex::io::runtime::tokio::TokioRuntime;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(Ledger::default());
+    let owner = writer(
+        dir.path().join("out"),
+        FileWriteConfig {
+            target_bytes: 128 << 10,
+            file_bytes: 256 << 10,
+            temporary_bytes: 4 << 20,
+            ..Default::default()
+        },
+        ledger.clone(),
+    );
+    let payloads = (0..100u8)
+        .map(|i| vec![i; if i == 0 { 160 << 10 } else { 256 }])
+        .collect::<Vec<_>>();
+    let binary = BinaryArray::from_iter_values(payloads.iter().map(Vec::as_slice));
+    let input = RecordBatch::try_from_iter([("bytes", Arc::new(binary) as ArrayRef)]).unwrap();
+    let encoded = owner
+        .encode_with_stats(input.clone(), 8, Some(2))
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(
+        encoded.iter().map(|f| f.rows()).collect::<Vec<_>>(),
+        [1, 99]
+    );
+    let codec =
+        crate::storage::VortexCodec::new(Default::default(), TokioRuntime::current()).unwrap();
+    let mut start = 0;
+    for f in encoded {
+        let len = f.rows() as usize;
+        let restored = codec
+            .restore(fs::read(f.path()).unwrap(), input.schema(), len)
+            .await
+            .unwrap();
+        assert_eq!(restored, input.slice(start, len));
+        start += len;
+    }
+    owner.close().await.unwrap();
+    assert_eq!(ledger.used("file temporary"), 0);
+    assert_eq!(ledger.used("file scratch"), 0);
+}
+
+#[tokio::test]
+async fn compaction_publication_uses_checkpoint_artifact_cap_and_shared_leases() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(Ledger::default());
+    let data = writer(
+        dir.path().into(),
+        FileWriteConfig {
+            target_bytes: 1024,
+            file_bytes: 1024,
+            ..Default::default()
+        },
+        ledger.clone(),
+    );
+    let checkpoint = writer(
+        dir.path().into(),
+        FileWriteConfig {
+            target_bytes: 2048,
+            file_bytes: 2048,
+            ..Default::default()
+        },
+        ledger.clone(),
+    );
+    let publication = data.for_publication(&checkpoint);
+    let artifact = || {
+        Ok(ArtifactBytes {
+            bytes: vec![0; 2048],
+            metadata: (),
+        })
+    };
+    assert!(data.encode_artifact(2048, 4096, artifact).is_err());
+    assert!(publication.encode_artifact(2049, 4096, artifact).is_err());
+    let encoded = publication
+        .encode_artifact(2048, 4096, artifact)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(ledger.used("file temporary"), 2048);
+    drop(encoded);
+    data.close().await.unwrap();
+    assert_eq!(ledger.used("file temporary"), 0);
 }

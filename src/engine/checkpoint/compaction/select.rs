@@ -116,6 +116,9 @@ pub(crate) fn evaluate(
         }
         Reason::OpenFiles
     };
+    if plan::exceeds_outputs(&inputs, config.target_bytes) {
+        return rejected(Rejection::MoreOutputs);
+    }
     let protected = fanout::gaps(&inputs, files);
     let mut cuts: Vec<_> = protected.iter().map(|gap| gap.max.clone()).collect();
     if optional {
@@ -188,7 +191,9 @@ pub(crate) fn evaluate(
         + 262144.0 * touched
         + 65536.0 * (inputs.len() + estimated.len() * 5) as f64;
     let benefit = match reason {
-        Reason::OpenFiles => gain,
+        // Gain is weighted file opens saved per reference read. Use the
+        // mean encoded input length as the byte proxy for one avoided open.
+        Reason::OpenFiles => gain * (input_bytes as f64 / inputs.len() as f64),
         Reason::Overrides => (input_bytes - first.data().length()) as f64,
         Reason::DeadRows => input_bytes as f64 - write_bytes,
     };
@@ -287,7 +292,9 @@ pub(crate) fn choose(
                             if inputs.len() == 1
                                 && inputs[0].deleted() > 0
                                 && (inputs[0].live() > config.target_rows as u64
-                                    || inputs[0].live_bytes() > config.target_bytes as f64 * 0.9)
+                                    || inputs[0].live_bytes() > config.target_bytes as f64 * 0.9
+                                    || inputs[0].canonical_bytes(config.target_bytes)
+                                        > config.target_bytes)
                             {
                                 result.capacity_conflict = true;
                             }
@@ -338,13 +345,25 @@ pub(crate) fn choose(
     Ok(result)
 }
 
-pub(crate) fn worth_rewrite(candidate: &Candidate, percent: u64) -> bool {
+pub(crate) fn worth_rewrite(
+    candidate: &Candidate,
+    percent: u64,
+    generation: super::catalog::Generation,
+) -> bool {
     if candidate.reason != Reason::Overrides {
         return true;
     }
     let file = &candidate.inputs[0];
     let base = u128::from(file.state.data().data().length());
     let bytes = u128::from(file.bytes());
+    // Once sidecars are at least as large as the Base, allow a rewrite
+    // even if every advancing checkpoint refreshes the same source.
+    if bytes - base >= base {
+        return true;
+    }
+    if file.fresh_override(generation) {
+        return false;
+    }
     let rows = u128::from(file.rows());
     (base * u128::from(file.deleted()) + (bytes - base) * rows) * 100
         >= bytes * rows * u128::from(percent)

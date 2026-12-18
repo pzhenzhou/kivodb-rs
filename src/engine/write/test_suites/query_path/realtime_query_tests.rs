@@ -702,3 +702,80 @@ async fn t_realtime_exact_delta_skips_covered_base_pk_scan() {
 
 #[path = "pruning_query_tests.rs"]
 mod pruning_query_tests;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fixed_projection_follows_surviving_base_ordinals() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = publication_tests::configured(&dir);
+    config.compaction.enabled = false;
+    config.checkpoint.interval = std::time::Duration::ZERO;
+    config.checkpoint.rows_per_file = 16384;
+    config.checkpoint.max_rows = 32768;
+    config.checkpoint.memory_bytes = 128 << 20;
+    config.write.maintenance_bytes += 128 << 20;
+    config.query.cache.disk_bytes = 0;
+    let db = Database::initialize(Arc::new(Memory::default()), config, "fixed_ordinal".into())
+        .await
+        .unwrap();
+    let table = create(&db).await;
+    let mut model = BTreeMap::new();
+    for start in (0..16384).step_by(512) {
+        let values: Vec<_> = (start..start + 512).map(|i| (i, i)).collect();
+        put(&table, &mut model, &values, true).await;
+    }
+    checkpoint(&table).await;
+    let trace = crate::query::path_probe::Trace::new(table.identity());
+    let update = batch(&[(100, -1)]).project(&[0, 1]).unwrap();
+    let revision = table
+        .update(crate::api::Update::new(update))
+        .await
+        .unwrap()
+        .revision();
+    table.await_queryable(revision).await.unwrap();
+    let one = "SELECT version FROM realtime_model WHERE id > 99 AND id < 101";
+    let result = collect(&table, QueryRequest::new(one)).await;
+    assert_eq!(integers(&result[0], "version"), [-1]);
+    assert!(trace.column_work().1 > 0);
+    checkpoint(&table).await;
+    for (sql, expected, opens) in [
+        (
+            "SELECT version FROM realtime_model WHERE id > 99 AND id < 100",
+            0,
+            1,
+        ),
+        (one, 1, 2),
+        ("SELECT version FROM realtime_model", 16384, 2),
+    ] {
+        cache_tests::clear(&table.inner.service.queries).await;
+        let before = table.read_sample();
+        let result = collect(&table, QueryRequest::new(sql)).await;
+        let work = trace.column_work();
+        assert_eq!(
+            result.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            expected
+        );
+        if expected != 0 {
+            assert!(
+                result
+                    .iter()
+                    .any(|batch| integers(batch, "version").contains(&-1))
+            );
+        }
+        assert_eq!(work.1, 0, "{sql}");
+        assert_eq!(
+            work.0,
+            if expected == 0 {
+                vec![]
+            } else {
+                vec![expected]
+            },
+            "{sql}"
+        );
+        assert_eq!(
+            table.read_sample().scan_opens - before.scan_opens,
+            opens,
+            "{sql}"
+        );
+    }
+    db.close().await.unwrap();
+}

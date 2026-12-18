@@ -66,6 +66,11 @@ pub(in crate::write) fn request(
         .lock()
         .map_err(|_| failed())?
         .record_compaction_queued();
+    // Only an admitted check consumes the allowance. Checkpoint arrivals
+    // and repeated maintenance turns must not extend the deadline.
+    table
+        .compaction_deferred
+        .send_if_modified(|d| d.take().is_some());
     let owner = table.clone();
     owner
         .service

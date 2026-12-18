@@ -14,12 +14,20 @@ use crate::query::source::{
 };
 
 impl FileVisibility {
-    pub(in crate::query::source) fn assigned(&self, slot: &ProjectionSlot) -> bool {
+    fn slot_field(&self, slot: &ProjectionSlot) -> crate::common::schema::FieldId {
         let i = match slot {
             ProjectionSlot::Real(i) => *i,
             ProjectionSlot::Virtual(v) => v.source_index,
         };
-        self.field_assigned(self.schema.fields()[i].id)
+        self.schema.fields()[i].id
+    }
+
+    pub(in crate::query::source) fn assigned(&self, slot: &ProjectionSlot) -> bool {
+        self.field_assigned(self.slot_field(slot))
+    }
+
+    fn has_runtime_update(&self, slot: &ProjectionSlot) -> bool {
+        self.updates.touches(&self.container, self.slot_field(slot))
     }
 
     pub(in crate::query::source) fn replace_range(
@@ -64,13 +72,21 @@ impl FileVisibility {
         slots: &[ProjectionSlot],
         ids: &[u64],
     ) -> Result<RecordBatch, EngineError> {
-        if !slots.iter().any(|s| self.assigned(s)) {
+        if !slots.iter().any(|s| self.has_runtime_update(s)) {
             return Ok(batch);
         }
+        #[cfg(test)]
+        crate::query::dynamic::probe::runtime_overlay(self.schema.identity());
         let columns = slots
             .iter()
             .zip(batch.columns())
-            .map(|(slot, array)| self.replace(slot, array.clone(), ids.iter().copied()))
+            .map(|(slot, array)| {
+                if self.has_runtime_update(slot) {
+                    self.replace(slot, array.clone(), ids.iter().copied())
+                } else {
+                    Ok(array.clone())
+                }
+            })
             .collect::<Result<Vec<_>, _>>()?;
         RecordBatch::try_new(batch.schema(), columns).map_err(failure::corrupt)
     }
@@ -216,15 +232,18 @@ impl BaseScan {
             .projection
             .slots_or_all(options.stored.fields().len());
         let plan = build_virtual_vortex_plan(&slots, options.stored, &inferred, &file.visibility)?;
-        let persisted = self
-            .persisted(
-                file,
-                &plan.output_builds,
-                rows.clone(),
-                ordered.then_some(&selection),
-                &charge,
-            )
-            .await?;
+        let persisted = self.persisted(
+            file,
+            &plan.output_builds,
+            rows.clone(),
+            ordered.then_some(&selection),
+            charge,
+        )?;
+        let selective = path_filter.is_some()
+            || matches!(
+                &selection,
+                vortex::scan::selection::Selection::IncludeByIndex(_)
+            );
         let projection = Some(plan.pack_expr);
         let dtype = projection
             .as_ref()
@@ -304,44 +323,48 @@ impl BaseScan {
         let visibility = file.visibility.clone();
         #[cfg(test)]
         let history = file.visibility.schema.identity().clone();
-        let batches = batches.map(move |batch| {
-            let _charge = &charge;
-            let batch = batch.map_err(|error| to_datafusion(from_datafusion(error)))?;
-            if schema.fields().is_empty() {
-                return RecordBatch::try_new_with_options(
-                    schema.clone(),
-                    Vec::new(),
-                    &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+        let batches = self.clone().project_batches(
+            persisted,
+            batches,
+            plan.ordinal,
+            selective || applied.pushed,
+            move |batch, persisted| {
+                if schema.fields().is_empty() {
+                    return RecordBatch::try_new_with_options(
+                        schema.clone(),
+                        Vec::new(),
+                        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+                    )
+                    .map_err(Into::into);
+                }
+                let ordinals = plan.ordinal.map(|i| batch.column(i).clone());
+                let batch = materialize_virtual_batch(
+                    &batch,
+                    &output_builds,
+                    persisted,
+                    ordinals.as_ref(),
+                    &schema,
+                    #[cfg(test)]
+                    &history,
                 )
-                .map_err(Into::into);
-            }
-            let ordinals = plan.ordinal.map(|i| batch.column(i).clone());
-            let batch = materialize_virtual_batch(
-                &batch,
-                &output_builds,
-                &persisted,
-                ordinals.as_ref(),
-                &schema,
-                #[cfg(test)]
-                &history,
-            )
-            .map_err(to_datafusion)?;
-            let batch = if let Some(ids) = ordinals {
-                let ids = ids
-                    .as_any()
-                    .downcast_ref::<arrow_array::UInt64Array>()
-                    .ok_or_else(|| to_datafusion(failure::corrupt("Vortex ordinal type")))?;
-                visibility
-                    .assign_batch(batch, &slots, ids.values())
-                    .map_err(to_datafusion)?
-            } else {
-                batch
-            };
-            match &residual {
-                Some(predicate) => batch_filter(&batch, predicate),
-                None => Ok(batch),
-            }
-        });
+                .map_err(to_datafusion)?;
+                let batch = if let Some(ids) = ordinals {
+                    let ids = ids
+                        .as_any()
+                        .downcast_ref::<arrow_array::UInt64Array>()
+                        .ok_or_else(|| to_datafusion(failure::corrupt("Vortex ordinal type")))?;
+                    visibility
+                        .assign_batch(batch, &slots, ids.values())
+                        .map_err(to_datafusion)?
+                } else {
+                    batch
+                };
+                match &residual {
+                    Some(predicate) => batch_filter(&batch, predicate),
+                    None => Ok(batch),
+                }
+            },
+        );
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             output.clone(),
             batches,

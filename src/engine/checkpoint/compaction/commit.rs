@@ -103,6 +103,7 @@ pub(crate) async fn prepare(
     let old_mapping = mapping.clone();
     let output_rows: Vec<_> = outputs.iter().map(|(_, rows)| *rows).collect();
     let mut commit = tokio::task::spawn_blocking(move || {
+        let _lease = lease;
         let mut origins = BTreeMap::new();
         let mut output_deleted = vec![Vec::new(); output_rows.len()];
         for (index, new_deleted) in added.iter().enumerate() {

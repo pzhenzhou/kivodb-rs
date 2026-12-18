@@ -481,6 +481,10 @@ impl State {
         })
     }
 
+    pub(in crate::write) fn urgent(&self, config: &CompactionConfig) -> bool {
+        self.max_fanout >= config.warn_fanout || self.dead_rounds >= DEAD_WAIT_ROUNDS
+    }
+
     pub(in crate::write) fn is_dirty(&self) -> bool {
         self.dirty
     }

@@ -528,3 +528,18 @@ fn commit_metadata_reduces_fan_in_before_upload() {
     cfg.memory_bytes += 4 * 24 * 1024;
     assert_eq!(choose(&files, &cfg).candidate.unwrap().inputs.len(), 4);
 }
+
+pub(crate) fn with_override(file: &Arc<Entry>, bytes: u64) -> Arc<Entry> {
+    let fixed = Arc::new(
+        ObjectRef::new(
+            format!("rust-analytics-1/override/{bytes}"),
+            "v1".into(),
+            bytes,
+            [bytes as u8; 32],
+            ObjectKind::Data,
+        )
+        .unwrap(),
+    );
+    let refs = crate::format::ColumnOverrides::new(Some(fixed), vec![1].into(), None).unwrap();
+    super::catalog::entry(file.state.clone().with_overrides(refs), None).unwrap()
+}

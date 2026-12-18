@@ -112,6 +112,7 @@ pub(super) struct FileScan {
 struct FileFooters {
     base: OnceCell<Arc<CachedFooter>>,
     fixed: OnceCell<Arc<CachedFooter>>,
+    fixed_input: OnceCell<VortexFile>,
     dynamic: OnceCell<Arc<CachedFooter>>,
 }
 
@@ -395,6 +396,30 @@ impl BaseScan {
             charge,
         )
         .await
+    }
+
+    // Predicate, output and exact fallback can all request the same dense object.
+    // Its segment charge must outlive each individual projection.
+    async fn open_fixed<'a>(&self, file: &'a FileScan) -> Result<&'a VortexFile, EngineError> {
+        file.footers
+            .fixed_input
+            .get_or_try_init(|| async {
+                let state = file.visibility.file();
+                let pool = self.reads.registration.memory();
+                let charge = MemoryConsumer::new("Fixed input segments").register(pool);
+                let opened = self
+                    .open_object(
+                        state.overrides().fixed().expect("dense projection"),
+                        &file.footers.fixed,
+                        Arc::new(charge),
+                    )
+                    .await?;
+                if opened.row_count() != state.data().row_count() {
+                    return Err(failure::corrupt("dense row count"));
+                }
+                Ok(opened)
+            })
+            .await
     }
 
     async fn open_object(

@@ -71,6 +71,25 @@ pub(crate) fn admits(shape: &DataInput, config: &FileWriteConfig) -> bool {
         && temporary_claim(shape, config) <= config.temporary_bytes
 }
 
+/// Retry the same compact prefix. After two estimates, cut at least in
+/// half even if almost all bytes are concentrated in the first few rows.
+fn packed_rows(rows: usize, target: u64, actual: u64, retries: u32) -> usize {
+    let scaled = ((rows as u128 * u128::from(target) * 19) / (u128::from(actual) * 20)) as usize;
+    let upper = if retries < 2 {
+        rows - 1
+    } else {
+        rows.div_ceil(2)
+    };
+    scaled.clamp(1, upper)
+}
+
+struct EncodeLimits {
+    scratch: u64,
+    footer: u64,
+    statistics: usize,
+    rewrite_files: Option<usize>,
+}
+
 impl<S: DataObjects> FileWriter<S> {
     /// Encode one domain-bound selection page for an immutable selection object.
     pub fn encode_selection(
@@ -98,7 +117,7 @@ impl<S: DataObjects> FileWriter<S> {
         encode: impl FnOnce() -> Result<ArtifactBytes<T>, EngineError> + Send + 'static,
     ) -> Result<FileTicket<EncodedArtifact<T>>, EngineError> {
         if bound == 0
-            || bound > self.config.file_bytes
+            || bound > self.artifact_bytes
             || scratch.saturating_add(bound) > self.config.scratch_bytes
         {
             return Err(EngineError::ResourceExhausted {
@@ -210,13 +229,14 @@ impl<S: DataObjects> FileWriter<S> {
         self: &Arc<Self>,
         batch: RecordBatch,
     ) -> Result<FileTicket<Vec<Arc<EncodedFile>>>, EngineError> {
-        self.encode_with_stats(batch, statistics::LIMIT)
+        self.encode_with_stats(batch, statistics::LIMIT, None)
     }
 
     pub(crate) fn encode_with_stats(
         self: &Arc<Self>,
         batch: RecordBatch,
         stats_cap: usize,
+        rewrite_files: Option<usize>,
     ) -> Result<FileTicket<Vec<Arc<EncodedFile>>>, EngineError> {
         let shape = DataInput::inspect(&batch).map_err(storage)?;
         let config = &self.config;
@@ -283,9 +303,12 @@ impl<S: DataObjects> FileWriter<S> {
                 owner.encode_blocking(
                     batch,
                     temporary,
-                    scratch_claim,
-                    footer_claim,
-                    stats_cap,
+                    EncodeLimits {
+                        scratch: scratch_claim,
+                        footer: footer_claim,
+                        statistics: stats_cap,
+                        rewrite_files,
+                    },
                     &runtime,
                 )
             })
@@ -300,9 +323,7 @@ impl<S: DataObjects> FileWriter<S> {
         &self,
         batch: RecordBatch,
         temporary: Arc<Lease>,
-        scratch_limit: u64,
-        footer_limit: u64,
-        stats_cap: usize,
+        limits: EncodeLimits,
         runtime: &Handle,
     ) -> Result<Vec<Arc<EncodedFile>>, EngineError> {
         fs::create_dir_all(&self.directory).map_err(local)?;
@@ -323,8 +344,16 @@ impl<S: DataObjects> FileWriter<S> {
                 });
             }
             let mut rows = batch.num_rows() - offset;
+            let mut canonical_retries = 0;
             let mut allow_shredding = self.config.shred_max_fields > 0;
             loop {
+                // A split leaves at least one more nonempty output. Abort
+                // before another take or write, retaining normal cleanup.
+                if limits.rewrite_files.is_some_and(|limit| {
+                    output.len() + 1 + usize::from(offset + rows < batch.num_rows()) > limit
+                }) {
+                    return Err(EngineError::CompactionNoBenefit);
+                }
                 // take materializes only this row range; Arrow slices can retain the whole input.
                 let indices =
                     UInt64Array::from_iter_values((offset..offset + rows).map(|n| n as u64));
@@ -342,7 +371,14 @@ impl<S: DataObjects> FileWriter<S> {
                             resource: "single analytics row",
                         });
                     }
-                    rows = rows.div_ceil(2);
+                    rows = if limits.rewrite_files.is_some() {
+                        let next =
+                            packed_rows(rows, target, shape.canonical_bytes(), canonical_retries);
+                        canonical_retries += 1;
+                        next
+                    } else {
+                        rows.div_ceil(2)
+                    };
                     continue;
                 }
                 let path = self
@@ -381,8 +417,9 @@ impl<S: DataObjects> FileWriter<S> {
                     failure: None,
                 };
                 let logical = compact.schema();
-                let workspace =
-                    scratch_limit.saturating_sub(shape.canonical_bytes().saturating_mul(2));
+                let workspace = limits
+                    .scratch
+                    .saturating_sub(shape.canonical_bytes().saturating_mul(2));
                 let mut dynamic_layout = None;
                 let mut dynamic_stats = None;
                 let mut workspace_skipped = false;
@@ -408,7 +445,7 @@ impl<S: DataObjects> FileWriter<S> {
                                             <= FILE_METADATA_BYTES / 2
                                 });
                             let fits_scratch = DataInput::inspect(&shredded).is_ok_and(|s| {
-                                s.canonical_bytes().saturating_mul(2) <= scratch_limit
+                                s.canonical_bytes().saturating_mul(2) <= limits.scratch
                             });
                             if fits_layout && fits_scratch {
                                 if let Some((index, (_, field))) = logical
@@ -425,8 +462,11 @@ impl<S: DataObjects> FileWriter<S> {
                                     // and at most 16 KiB of path statistics for this attempt.
                                     dynamic_layout = Some(field.data_type().clone());
                                     dynamic_stats = Some(
-                                        statistics::packed(shredded.column(index), stats_cap)
-                                            .map_err(storage)?,
+                                        statistics::packed(
+                                            shredded.column(index),
+                                            limits.statistics,
+                                        )
+                                        .map_err(storage)?,
                                     );
                                 }
                                 shredded
@@ -449,7 +489,7 @@ impl<S: DataObjects> FileWriter<S> {
                     compact,
                     logical,
                     &mut sink,
-                    footer_limit,
+                    limits.footer,
                 ));
                 if let Err(error) = written {
                     let failure = sink.failure.take();
@@ -688,4 +728,23 @@ fn read_retrying(source: &mut impl Read, buffer: &mut [u8]) -> Result<usize, Eng
             result => return result.map_err(local),
         }
     }
+}
+
+#[test]
+fn compaction_canonical_retry_is_bounded_even_for_constant_overshoot() {
+    for start in [2usize, 3, 100, 131072] {
+        let mut rows = start;
+        let mut retries = 0;
+        while rows > 1 {
+            let next = packed_rows(rows, 1000000, 1000001, retries);
+            assert!(next < rows);
+            if retries >= 2 {
+                assert!(next <= rows.div_ceil(2));
+            }
+            rows = next;
+            retries += 1;
+        }
+        assert!(retries <= 3 + start.ilog2());
+    }
+    assert_eq!(packed_rows(73728, 16 << 20, 34600000, 0), 33962);
 }

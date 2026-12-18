@@ -173,17 +173,7 @@ impl BaseScan {
                     None
                 };
                 let dense = if missing(true) {
-                    let handle = base
-                        .open_object(
-                            refs.fixed().expect("fixed projection"),
-                            &file.footers.fixed,
-                            charge,
-                        )
-                        .await?;
-                    if handle.row_count() != file.visibility.file().data().row_count() {
-                        return Err(failure::corrupt("dense row count"));
-                    }
-                    Some(handle)
+                    Some(base.open_fixed(&file).await?)
                 } else {
                     None
                 };
@@ -192,7 +182,7 @@ impl BaseScan {
                     file.visibility.schema.identity(),
                     &ordinals,
                     opened.as_ref(),
-                    dense.as_ref().map(|f| (f, refs.fields())),
+                    dense.map(|f| (f, refs.fields())),
                 )
                 .await
             });

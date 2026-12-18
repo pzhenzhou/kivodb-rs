@@ -2,6 +2,7 @@
 use super::{
     CompactionBatch, CompactionInput, CompactionItem, CompactionRequest, CompactionSource,
 };
+use crate::checkpoint::floor::CanonicalFloor;
 use crate::domain::error::EngineError;
 use crate::resources::Retained;
 /// Consumer validation spans batch boundaries. EOF is a checked coverage claim,
@@ -228,11 +229,15 @@ pub(crate) type Head = (
 /// The enclosing build joins every producer, including on failure.
 pub(crate) fn prefetch(
     source: std::sync::Arc<dyn CompactionSource>,
+    entry: std::sync::Arc<super::catalog::Entry>,
+    target: u64,
     request: CompactionRequest,
     owners: &mut tokio::task::JoinSet<Result<(), EngineError>>,
 ) -> tokio::sync::mpsc::Receiver<Result<Head, EngineError>> {
     let (send, receive) = tokio::sync::mpsc::channel(1);
     owners.spawn(async move {
+        let schema = request.schema.clone();
+        let mut observed = CanonicalFloor::default();
         let result = async {
             let capacity = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
             let mut cursor = Cursor::open(source.as_ref(), request).await?;
@@ -248,6 +253,7 @@ pub(crate) fn prefetch(
                 let Some((mut batch, rows)) = cursor.next().await? else {
                     break;
                 };
+                observed.append(CanonicalFloor::batch(&schema, &batch.rows, false));
                 batch.lease = Retained::new((batch.lease, permit));
                 if send.send(Ok((batch, rows))).await.is_err() {
                     break;
@@ -256,6 +262,11 @@ pub(crate) fn prefetch(
             Ok::<_, EngineError>(())
         }
         .await;
+        // Only validated, non-overlapping live heads contribute. Unread
+        // positions contribute just the schema minimum, including on abort.
+        if result.is_ok() {
+            entry.observe(observed, target);
+        }
         if let Err(error) = &result {
             let _ = send.send(Err(error.clone())).await;
         }

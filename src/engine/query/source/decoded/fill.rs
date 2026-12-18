@@ -70,20 +70,10 @@ impl BaseScan {
         if groups.is_empty() {
             return Ok(Some(result));
         }
-        let dense = tokio::sync::OnceCell::new();
-        let footer = tokio::sync::OnceCell::new();
         let mut groups: VecDeque<_> = groups.into_iter().collect();
         while let Some(((overridden, first), group)) = groups.pop_front() {
             let opened = if overridden {
-                dense
-                    .get_or_try_init(|| {
-                        self.open_object(
-                            refs.fixed().expect("dense fields"),
-                            &footer,
-                            charge.clone(),
-                        )
-                    })
-                    .await?
+                self.open_fixed(file).await?
             } else {
                 input
                     .get_or_try_init(|| self.open(file, charge.clone()))

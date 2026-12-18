@@ -130,6 +130,7 @@ pub(crate) struct Builder<S: DataObjects> {
     pub deletions: Arc<dyn DeletionSource>,
 }
 struct FreezeState {
+    commit_lease: Option<Arc<Lease>>,
     exact: Option<Arc<crate::directory::checkpoint::PendingVersion>>,
     data: LocalData,
     columns: BTreeMap<String, Arc<EncodedFile>>,
@@ -147,7 +148,6 @@ struct Ready<S: DataObjects> {
     exact_resources: Arc<ExactResources>,
     exact_work: Arc<Semaphore>,
     exact_directory: PathBuf,
-    commit_lease: Option<Arc<Lease>>,
     view: Arc<ReadView>,
     removed: Vec<FileKey>,
     mapping: Option<Arc<Mapping>>,

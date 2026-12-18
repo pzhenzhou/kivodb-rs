@@ -310,8 +310,32 @@ async fn competing_histories_use_the_highest_score_after_slot_release() {
             score,
         }
     };
+    let config = CompactionConfig::default();
+    let score = |files: Vec<Arc<checkpoint::compaction::catalog::Entry>>| {
+        select::evaluate(
+            files.clone(),
+            &files,
+            &config,
+            config.fan_in,
+            false,
+            &select::references(&files, 32),
+        )
+        .unwrap()
+        .candidate()
+        .unwrap()
+        .score
+    };
+    let rewrite = score(vec![checkpoint::compaction::tests::with_override(
+        &entry("a", 1, 10, 10, 0, 8192),
+        64,
+    )]);
+    let open = score(
+        (0..config.fan_in)
+            .map(|i| entry(&format!("f{i}"), 1, 10, 10, 0, 8192))
+            .collect(),
+    );
     let mut queue = Queue {
-        ready: vec![job(0, 1.0), job(1, 10.0)],
+        ready: vec![job(0, rewrite), job(1, open)],
         running: true,
     };
     assert_eq!(service.compaction_space.available_permits(), 0);
@@ -431,4 +455,16 @@ async fn exhausted_catalog_stays_silent_until_threshold_or_generation_changes() 
     assert!(!state.periodic_due(&cfg));
     state.install_catalog(Arc::new(catalog(&plan, 2))).unwrap();
     assert!(state.periodic_due(&cfg));
+}
+
+#[test]
+fn compaction_urgent_debt_bypasses_foreground_pressure() {
+    let cfg = CompactionConfig::default();
+    let mut state = State::default();
+    assert!(!state.urgent(&cfg));
+    state.max_fanout = cfg.warn_fanout;
+    assert!(state.urgent(&cfg));
+    state.max_fanout = 0;
+    state.dead_rounds = DEAD_WAIT_ROUNDS;
+    assert!(state.urgent(&cfg));
 }

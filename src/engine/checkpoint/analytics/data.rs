@@ -8,6 +8,7 @@ use arrow_select::concat::concat_batches;
 use arrow_select::interleave::interleave_record_batch;
 use arrow_select::take::take_record_batch;
 
+use crate::checkpoint::floor::CanonicalFloor;
 use crate::common::config::FileWriteConfig;
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
@@ -172,6 +173,7 @@ fn storage(error: crate::storage::StorageError) -> EngineError {
 
 #[derive(Clone)]
 pub(crate) struct LocalFile {
+    pub floor: CanonicalFloor,
     pub id: String,
     pub rows: u64,
     pub length: u64,
@@ -374,7 +376,7 @@ pub(crate) async fn encode<S: crate::storage::analytics::file_write::DataObjects
             UInt64Array::from_iter_values(rows.iter().map(|row| row.revision)),
             UInt64Array::from_iter_values(rows.iter().map(|row| row.mutation)),
         )?;
-        encode_block(&view, &writer, &mut files, rows, batch, physical).await?;
+        encode_block(&view, &writer, &mut files, rows, batch, physical, None).await?;
     }
     Ok(LocalData { files, sorted })
 }
@@ -389,13 +391,14 @@ pub(crate) async fn encode_block<
     rows: Vec<super::sort::Row>,
     batch: RecordBatch,
     physical: RecordBatch,
+    rewrite_files: Option<usize>,
 ) -> Result<(), EngineError> {
     let format = view
         .history_format()
         .ok_or_else(|| super::super::corrupt("analytics format"))?;
     let caps = format.limits().file_descriptor;
     let encoded = writer
-        .encode_with_stats(physical, statistics::capacity(caps))?
+        .encode_with_stats(physical, statistics::capacity(caps), rewrite_files)?
         .wait()
         .await?;
     let mut offset = 0_usize;
@@ -411,6 +414,7 @@ pub(crate) async fn encode_block<
         let file_rows = rows[offset..end].to_vec();
         let logical = batch.slice(offset, length);
         let definition = view.schema().clone();
+        let floor = CanonicalFloor::batch(&definition, &logical, data.dynamic_layout.is_some());
         let encoded_file = data.clone();
         let statistics = writer
             .encode_artifact(caps.encoded, caps.decoded, move || {
@@ -484,6 +488,7 @@ pub(crate) async fn encode_block<
         let rows_count = data.rows();
         let data_length = data.length();
         files.push(LocalFile {
+            floor,
             id: crate::common::identity::fresh_id(),
             rows: rows_count,
             length: data_length,

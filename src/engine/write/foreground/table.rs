@@ -96,6 +96,7 @@ impl WriteTable {
             maintenance: Mutex::new(MaintenanceState::default()),
             maintenance_scheduled: AtomicBool::new(false),
             maintenance_idle: watch::channel(true).0,
+            compaction_deferred: watch::channel(None).0,
             timer_done: watch::channel(true).0,
             index_scheduled: AtomicBool::new(false),
             index_stopped: AtomicBool::new(false),

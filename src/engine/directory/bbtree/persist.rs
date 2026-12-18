@@ -247,6 +247,44 @@ pub(super) fn snapshot_bytes(
     codec::encode(&batch, caps).map_err(encode_error)
 }
 
+/// Limit a rewrite at the selected head to one recoverable PK delta.
+/// This only excludes impossible shapes. Longer keys still require the
+/// full IPC check at publication. A later delete can reduce the next plan.
+pub(crate) fn relocation_limit(max_rows: u64, object_bytes: u64) -> Result<u64, EngineError> {
+    let schema = delta_schema(HashMap::new());
+    let mut low = 0;
+    let mut high = max_rows.min(i32::MAX as u64);
+    while low < high {
+        let rows = low + (high - low).div_ceil(2);
+        // All PKs share their version byte. Fewer than 256^n distinct
+        // keys fit in at most n bytes, including shorter keys. IPC
+        // charges the longest key for each row.
+        let shape = crate::format::PageShape {
+            rows,
+            key_bytes: 1 + u64::from(rows.ilog(256)),
+            file_keys: 0,
+            object_bytes: 0,
+            selection_items: 0,
+        };
+        let bound = crate::format::IpcBounds::for_schema(&schema, shape).map_err(encode_error)?;
+        if bound.fits(object_bytes, object_bytes.saturating_mul(3)) {
+            low = rows;
+        } else {
+            high = rows - 1;
+        }
+    }
+    Ok(low)
+}
+
+#[cfg(test)]
+#[test]
+fn compaction_pk_delta_must_fit_one_recoverable_object() {
+    let limit = relocation_limit(500_000, 64 << 20).unwrap();
+    assert!((181_800..225_900).contains(&limit));
+    assert_eq!(relocation_limit(8192, 64 << 20).unwrap(), 8192);
+    assert_eq!(relocation_limit(100, 1).unwrap(), 0);
+}
+
 pub(super) fn delta_schema(metadata: HashMap<String, String>) -> SchemaRef {
     let fields = vec![
         Field::new("key", DataType::Binary, false),

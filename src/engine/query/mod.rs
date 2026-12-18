@@ -409,6 +409,14 @@ impl QueryService {
         self.spill.get().unwrap().manager().spilling_progress()
     }
 
+    pub(crate) fn active_queries(&self) -> usize {
+        self.registry.active_queries()
+    }
+
+    pub(crate) async fn foreground_idle(&self) {
+        self.registry.foreground_idle().await;
+    }
+
     #[cfg(test)]
     pub(crate) fn registry(&self) -> &Arc<Registry> {
         &self.registry
