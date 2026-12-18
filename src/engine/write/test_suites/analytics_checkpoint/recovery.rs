@@ -457,3 +457,135 @@ async fn close_restart_keeps_shards_and_recovery_gates_admission() {
     assert!(!path.exists());
     service.wal.close().await.unwrap();
 }
+
+#[derive(Clone, Copy, Debug)]
+enum ExactRestore {
+    Empty,
+    Delta,
+    Intact,
+    Missing,
+}
+
+async fn reopen_exact(memory_mib: u64, mode: ExactRestore) -> bool {
+    use std::path::Path;
+
+    use crate::directory::bbtree::local;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = publication_tests::configured(&dir);
+    config.resources.memory_limit = Some(memory_mib << 20);
+    config.resolve_resources().unwrap();
+    config.validate().unwrap();
+    assert_eq!(config.objects.max_object_bytes, 64 << 20);
+    let (service, table, objects, reader) = setup(&config).await;
+    let mut expected = Vec::new();
+    let mut roots = None;
+    if !matches!(mode, ExactRestore::Empty) {
+        let put = table.put(batch(vec![1, 2, 3])).await.unwrap();
+        table.await_queryable(put.revision()).await.unwrap();
+        table.request_checkpoint().unwrap().wait().await.unwrap();
+        table.publish_checkpoint().unwrap().wait().await.unwrap();
+        table.discard_local_checkpoint().await.unwrap();
+        if !matches!(mode, ExactRestore::Delta) {
+            let generation = table.read_view().unwrap().directories().unwrap().generation;
+            table.request_exact_rewrite(table.identity()).unwrap();
+            super::super::tests::until(|| {
+                table.read_view().unwrap().directories().unwrap().generation > generation
+                    && table.checkpoint_sample().phase == crate::api::CheckpointPhase::Idle
+            })
+            .await;
+        }
+        let view = table.read_view().unwrap();
+        let mut snapshot = (**view.directories().unwrap()).clone();
+        assert!(snapshot.checkpoint > 0);
+        let exact = snapshot.exact.take().unwrap();
+        for row in exact.scan_prefix(&[], 1 << 20) {
+            expected.push(row.unwrap());
+        }
+        assert_eq!(expected.len(), 3);
+        roots = Some(RecoveryFixture {
+            reader,
+            snapshot: Arc::new(snapshot),
+        });
+    }
+    assert!(table.close().await.unwrap().failures.is_empty());
+    if matches!(mode, ExactRestore::Missing | ExactRestore::Intact) {
+        let path = local::directory(Path::new(&config.checkpoint.directory), table.identity());
+        assert!(path.join("installed.json").exists());
+        let shards: Vec<_> = std::fs::read_dir(path)
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .filter(|file| file.extension().is_some_and(|ext| ext == "bbtree"))
+            .collect();
+        assert_eq!(shards.len(), 1);
+        if matches!(mode, ExactRestore::Missing) {
+            std::fs::remove_file(&shards[0]).unwrap();
+        }
+    }
+    let limits = Limits {
+        catalog: config.catalog.clone(),
+        objects: config.objects.clone(),
+        schema: table.inner.definition.limits().clone(),
+    };
+    let head = authority::restore(objects.as_ref(), &table.inner.definition, &limits)
+        .await
+        .unwrap();
+    let recovered = WriteTable::prepared(table.inner.definition.clone(), service.clone());
+    recovered.bind_base(&head).unwrap();
+    recovered.bind_remote(objects.clone(), lifecycle::remote_bounds(&limits), head);
+    objects.reads.lock().unwrap().clear();
+    let source: &dyn super::super::recovery::RecoverySource = match &roots {
+        Some(source) => source,
+        None => &UnavailableRecoverySource,
+    };
+    let result = recovered.recover_analytics(source, objects.as_ref()).await;
+    let gets = objects
+        .reads
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|key| key.as_str().contains("/pk-shard-"))
+        .count();
+    eprintln!(
+        "exact_reopen memory_mib={memory_mib} mode={mode:?} M={} O={} shard_gets={gets} result={result:?}",
+        service.config.write.maintenance_bytes, config.objects.max_object_bytes
+    );
+    assert_eq!(service.resources.used("PK recovery workspace"), 0);
+    if result.is_ok() {
+        if matches!(mode, ExactRestore::Delta) {
+            assert!(service.exact_resources.memory_bytes().unwrap() > 0);
+        }
+        assert_eq!(gets, usize::from(matches!(mode, ExactRestore::Missing)));
+        recovered.activate().unwrap();
+        if !expected.is_empty() {
+            let view = recovered.read_view().unwrap();
+            let exact = view.directories().unwrap().exact.as_ref().unwrap();
+            for row in expected {
+                let hits = exact
+                    .lookup_batch(slice::from_ref(&row.key), 1 << 20)
+                    .unwrap();
+                assert_eq!(hits, vec![Some(row.value)]);
+            }
+        }
+        assert!(recovered.close().await.unwrap().failures.is_empty());
+    }
+    service.wal.close().await.unwrap();
+    result.is_ok()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m9_exact_recovery_managed_reopen() {
+    let mut failures = Vec::new();
+    for memory in [512, 1024, 2048, 2560] {
+        for mode in [ExactRestore::Intact, ExactRestore::Missing] {
+            if !reopen_exact(memory, mode).await {
+                failures.push((memory, mode));
+            }
+        }
+    }
+    for mode in [ExactRestore::Empty, ExactRestore::Delta] {
+        if !reopen_exact(512, mode).await {
+            failures.push((512, mode));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}

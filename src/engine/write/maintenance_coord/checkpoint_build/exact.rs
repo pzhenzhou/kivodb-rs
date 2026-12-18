@@ -73,13 +73,8 @@ impl<S: DataObjects + 'static> Ready<S> {
             self.exact_resources.clone(),
         )?;
         let generation = Generation(previous.generation + 1);
-        let object_bytes = self.table()?.service.config.objects.max_object_bytes as u64;
-        // Size PK artifacts against the object limit (matching recovery) rather than
-        // checkpoint.memory_bytes so a valid single-object delta is not rejected early.
-        let caps = ArtifactCaps {
-            encoded: object_bytes,
-            decoded: object_bytes.saturating_mul(3),
-        };
+        let limits = self.table()?.service.config.exact_limits();
+        let caps = limits.write_ipc;
         let table_ref = self.table().ok();
         let prepare_timer = table_ref
             .as_ref()
@@ -114,6 +109,9 @@ impl<S: DataObjects + 'static> Ready<S> {
             result => result?,
         };
         let (candidate, bytes) = prepared;
+        if candidate.requires_snapshot() {
+            check_new_shards(&candidate, limits.shard)?;
+        }
         state.exact = Some(candidate.clone());
         let encoded = encoded_caps(bytes.len());
         let delta = self
@@ -200,6 +198,24 @@ impl<S: DataObjects + 'static> Ready<S> {
         )
         .await
     }
+}
+
+// Check every new mapping before the first PUT. A reused shard keeps
+// its published identity and remains eligible for local restore.
+fn check_new_shards(
+    candidate: &crate::directory::checkpoint::PendingVersion,
+    limit: u64,
+) -> Result<(), EngineError> {
+    for (index, reused) in candidate.shard_objects() {
+        if reused.is_none() {
+            checkpoint::bound(
+                "PK shard bytes",
+                candidate.shard_mapping(index).len() as u64,
+                limit,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -384,6 +400,20 @@ mod tests {
     use crate::resources::Ledger;
     use crate::resources::encoding::EncodingRound;
     use crate::storage::analytics::file_write::FileWriter;
+
+    #[test]
+    fn m9_exact_recovery_new_shard_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let candidate = PendingVersion::test_multi_shard(dir.path(), 4);
+        let largest = (0..4)
+            .map(|i| candidate.shard_mapping(i).len() as u64)
+            .max()
+            .unwrap();
+        check_new_shards(&candidate, largest).unwrap();
+        assert!(
+            matches!(check_new_shards(&candidate, largest-1),Err(EngineError::CheckpointCapacity{resource:"PK shard bytes",required,..}) if required==largest)
+        );
+    }
 
     struct HoldingStore {
         entered: Semaphore,

@@ -35,6 +35,10 @@ struct Gate {
     active: usize,
 }
 struct Shared {
+    #[cfg(test)]
+    read_peak: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    chunk_peak: std::sync::atomic::AtomicUsize,
     gate: Mutex<Gate>,
     changed: watch::Sender<usize>,
 }
@@ -192,6 +196,10 @@ impl S3Store {
             bytes: Arc::new(Semaphore::new(limits.io_bytes as usize)),
             limits,
             shared: Arc::new(Shared {
+                #[cfg(test)]
+                read_peak: Default::default(),
+                #[cfg(test)]
+                chunk_peak: Default::default(),
                 gate: Mutex::new(Gate {
                     closed: false,
                     active: 0,
@@ -404,6 +412,15 @@ impl S3Store {
             .map_err(|_| ObjectError::Transient("read deadline".into()))?
     }
 
+    #[cfg(test)]
+    pub(crate) fn read_peaks(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.shared.read_peak.load(Relaxed),
+            self.shared.chunk_peak.load(Relaxed),
+        )
+    }
+
     async fn read_inner(
         &self,
         target: ReadTarget,
@@ -430,15 +447,33 @@ impl S3Store {
         }
         let length = result.meta.size;
         let version = self.token(result.meta.e_tag.clone(), result.meta.version.clone())?;
+        if let ReadTarget::Pinned(pin) = &target
+            && (length != pin.length || version != pin.version)
+        {
+            return Err(ObjectError::Corruption(
+                "pinned object identity mismatch".into(),
+            ));
+        }
+        // Grow once to the admitted length. Geometric growth can otherwise
+        // exceed both the request's byte permits and the caller's reservation.
         let mut body = Vec::new();
+        body.try_reserve_exact(length as usize)
+            .map_err(|_| ObjectError::ResourceExhausted)?;
         let mut stream = result.into_stream();
         while let Some(chunk) = stream.try_next().await.map_err(|e| classify(e, false))? {
             if chunk.len() > limit.saturating_sub(body.len()) {
                 return Err(ObjectError::ResourceExhausted);
             }
-            body.try_reserve(chunk.len())
-                .map_err(|_| ObjectError::ResourceExhausted)?;
+            if chunk.len() > (length as usize).saturating_sub(body.len()) {
+                return Err(ObjectError::Corruption("response length".into()));
+            }
             body.extend_from_slice(&chunk);
+            #[cfg(test)]
+            {
+                use std::sync::atomic::Ordering::Relaxed;
+                self.shared.read_peak.fetch_max(body.capacity(), Relaxed);
+                self.shared.chunk_peak.fetch_max(chunk.len(), Relaxed);
+            }
         }
         if body.len() as u64 != length {
             return Err(ObjectError::Corruption("response length".into()));

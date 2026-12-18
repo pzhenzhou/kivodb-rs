@@ -126,7 +126,7 @@ async fn prepare_selection(
     } = update(table, |state| state.begin_selection(config, now))?;
     let moved_rows = crate::directory::bbtree::persist::relocation_limit(
         moved_rows,
-        table.service.config.objects.max_object_bytes as u64,
+        table.service.config.exact_limits().write_ipc,
     )?;
     let writer = &table.service.config.analytics_write;
     settings.memory_bytes = settings

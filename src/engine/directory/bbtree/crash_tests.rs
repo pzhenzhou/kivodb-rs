@@ -60,6 +60,10 @@ impl Objects {
     }
 }
 impl Source for Objects {
+    fn reserve(&self, _: u64) -> Result<crate::resources::Retained, EngineError> {
+        Ok(crate::resources::Retained::new(()))
+    }
+
     fn read(&self, object: Arc<ObjectRef>) -> BoxFuture<'_, Result<Bytes, EngineError>> {
         Box::pin(async move {
             let name = object.key().rsplit('/').next().unwrap();

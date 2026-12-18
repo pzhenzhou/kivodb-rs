@@ -19,6 +19,9 @@ use crate::domain::failure;
 use crate::format::{ObjectKind, ObjectRef, references};
 
 pub(crate) trait Source: Send + Sync {
+    /// Charge the IPC decode and owned materialization until layer handoff.
+    fn reserve(&self, bytes: u64) -> Result<crate::resources::Retained, EngineError>;
+
     /// Authenticate the pinned identity and bound both bytes and total duration.
     fn read(&self, object: Arc<ObjectRef>) -> BoxFuture<'_, Result<Bytes, EngineError>>;
 }
@@ -87,7 +90,9 @@ impl Request {
                     .acquire_owned()
                     .await
                     .map_err(|_| EngineError::Closed)?;
-                decode::snapshot(bytes, &identity, generation, checkpoint, caps)?
+                decode::snapshot(bytes, &identity, generation, checkpoint, caps, |bytes| {
+                    source.reserve(bytes)
+                })?
             };
             let total =
                 snapshot
@@ -189,7 +194,12 @@ impl Request {
                 .acquire_owned()
                 .await
                 .map_err(|_| EngineError::Closed)?;
-            let entries = decode::delta(bytes, &identity, generation, checkpoint, caps)?;
+            // The input and its winner map remain charged through updated().
+            // build_layer reserves and transfers the persistent charge independently.
+            let (entries, _workspace) =
+                decode::delta(bytes, &identity, generation, checkpoint, caps, |bytes| {
+                    source.reserve(bytes)
+                })?;
             view = view.updated(Generation(generation), &entries)?;
         }
         Ok(view)

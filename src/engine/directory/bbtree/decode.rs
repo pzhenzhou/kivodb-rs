@@ -19,6 +19,7 @@ use crate::domain::key::EncodedKey;
 use crate::format::page::{FileKey, values};
 use crate::format::zonemap::codec;
 use crate::format::{ObjectKind, ObjectRef};
+use crate::resources::Retained;
 
 pub(super) struct ShardSpec {
     pub object: Arc<ObjectRef>,
@@ -42,7 +43,8 @@ fn batch(
     checkpoint: u64,
     artifact: Artifact,
     caps: ArtifactCaps,
-) -> Result<RecordBatch, EngineError> {
+    reserve: impl FnOnce(u64) -> Result<Retained, EngineError>,
+) -> Result<(RecordBatch, Retained, u64), EngineError> {
     failure::bound("PK IPC bytes", bytes.len() as u64, caps.encoded)?;
     if bytes.len() < 18 || !bytes.starts_with(b"ARROW1") || !bytes.ends_with(b"ARROW1") {
         return Err(bad());
@@ -95,7 +97,12 @@ fn batch(
     } else {
         persist::delta_schema(fields)
     };
-    codec::decode_authenticated(bytes, expected, caps, 16_777_216).map_err(failure::corrupt)
+    let page =
+        codec::stored_page(&bytes, &expected, caps, 16_777_216).map_err(persist::ipc_error)?;
+    let reservation = page.reservation();
+    let workspace = reserve(reservation)?;
+    let batch = page.decode(bytes, expected).map_err(persist::ipc_error)?;
+    Ok((batch, workspace, reservation))
 }
 fn column<T: Array + 'static>(batch: &RecordBatch, index: usize) -> Result<&T, EngineError> {
     batch.column(index).as_any().downcast_ref().ok_or_else(bad)
@@ -106,14 +113,16 @@ pub(super) fn snapshot(
     generation: u64,
     checkpoint: u64,
     caps: ArtifactCaps,
+    reserve: impl FnOnce(u64) -> Result<Retained, EngineError>,
 ) -> Result<Snapshot, EngineError> {
-    let batch = batch(
+    let (batch, _workspace, _) = batch(
         bytes,
         identity,
         generation,
         checkpoint,
         Artifact::Snapshot,
         caps,
+        reserve,
     )?;
     let object_column: &StructArray = column(&batch, 0)?;
     let objects = values::Objects::new(object_column).map_err(failure::corrupt)?;
@@ -179,14 +188,16 @@ pub(super) fn delta(
     generation: u64,
     checkpoint: u64,
     caps: ArtifactCaps,
-) -> Result<Vec<ExactMutation>, EngineError> {
-    let batch = batch(
+    reserve: impl FnOnce(u64) -> Result<Retained, EngineError>,
+) -> Result<(Vec<ExactMutation>, Retained), EngineError> {
+    let (batch, workspace, reservation) = batch(
         bytes,
         identity,
         generation,
         checkpoint,
         Artifact::Delta,
         caps,
+        reserve,
     )?;
     let key: &BinaryArray = column(&batch, 0)?;
     let deleted: &BooleanArray = column(&batch, 1)?;
@@ -195,6 +206,21 @@ pub(super) fn delta(
     let cluster: &BinaryArray = column(&batch, 4)?;
     let file: &StringArray = column(&batch, 5)?;
     let ordinal: &UInt64Array = column(&batch, 6)?;
+    // IpcBounds includes three copies. Keep one for Arrow and check that
+    // the other two cover the owned mutations and updated()'s BTreeMap.
+    // Each key Arc needs a header. A winner stores a borrowed slice and
+    // 32-byte value, with room for partially occupied nodes and child links.
+    let per_row = size_of::<ExactMutation>() as u64 + 16 + 160;
+    let owned = (batch.num_rows() as u64)
+        .saturating_mul(per_row)
+        .saturating_add(key.value_data().len() as u64)
+        .saturating_add(cluster.value_data().len() as u64)
+        .saturating_add(file.value_data().len() as u64);
+    if owned > reservation - reservation / 3 {
+        return Err(EngineError::ResourceExhausted {
+            resource: "PK recovery mutations",
+        });
+    }
     let mut entries = Vec::with_capacity(batch.num_rows());
     for row in 0..batch.num_rows() {
         if key.is_null(row)
@@ -234,7 +260,7 @@ pub(super) fn delta(
             value,
         });
     }
-    Ok(entries)
+    Ok((entries, workspace))
 }
 fn bad() -> EngineError {
     failure::corrupt("PK recovery binding or row encoding")

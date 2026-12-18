@@ -41,6 +41,10 @@ impl Objects {
     }
 }
 impl Source for Objects {
+    fn reserve(&self, _: u64) -> Result<crate::resources::Retained, EngineError> {
+        Ok(crate::resources::Retained::new(()))
+    }
+
     fn read(&self, object: Arc<ObjectRef>) -> BoxFuture<'_, Result<Bytes, EngineError>> {
         Box::pin(async move {
             self.reads.lock().unwrap().push(object.kind());
@@ -230,5 +234,88 @@ fn delta_cap_overflow_reports_resource_exhausted_not_corruption() {
     assert!(
         matches!(err, EngineError::ResourceExhausted { .. }),
         "expected ResourceExhausted, got {err:?}"
+    );
+}
+
+#[test]
+fn m9_exact_recovery_ipc_admission_and_transfer() {
+    use crate::resources::Retained;
+    let mutations = [ExactMutation {
+        key: key(1, 16),
+        value: Some(location(2, 1)),
+    }];
+    let bytes = Bytes::from(
+        persist::delta(
+            &history(0),
+            Generation(1),
+            Generation(2),
+            2,
+            &mutations,
+            CAPS,
+        )
+        .unwrap(),
+    );
+    let mut required = 0;
+    let denied = super::decode::delta(bytes.clone(), &history(0), 2, 2, CAPS, |reservation| {
+        required = reservation;
+        Err(EngineError::ResourceExhausted {
+            resource: "decode probe",
+        })
+    });
+    assert!(matches!(
+        denied,
+        Err(EngineError::ResourceExhausted {
+            resource: "decode probe"
+        })
+    ));
+    assert!(required > 0);
+    let probe = Arc::new(());
+    let bound = ArtifactCaps {
+        encoded: CAPS.encoded,
+        decoded: required,
+    };
+    assert!(matches!(
+        persist::delta(
+            &history(0),
+            Generation(1),
+            Generation(2),
+            2,
+            &mutations,
+            ArtifactCaps {
+                decoded: required - 1,
+                ..bound
+            }
+        ),
+        Err(EngineError::ResourceExhausted { .. })
+    ));
+    let (entries, workspace) =
+        super::decode::delta(bytes.clone(), &history(0), 2, 2, bound, |reservation| {
+            assert_eq!(reservation, required);
+            Ok(Retained::new(probe.clone()))
+        })
+        .unwrap();
+    eprintln!(
+        "delta encoded={} decoded={} mutations={}",
+        bytes.len(),
+        required,
+        entries.len()
+    );
+    assert_eq!(Arc::strong_count(&probe), 2);
+    assert_eq!(entries.len(), 1);
+    drop(workspace);
+    assert_eq!(Arc::strong_count(&probe), 1);
+    assert!(
+        super::decode::delta(
+            bytes,
+            &history(0),
+            2,
+            2,
+            ArtifactCaps {
+                decoded: required - 1,
+                ..bound
+            },
+            |_| panic!("over-limit decode")
+        )
+        .is_err()
     );
 }
