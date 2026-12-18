@@ -234,6 +234,7 @@ impl Pushdown {
             .map(|(filter, _)| filter.clone())
             .collect();
         Ok(Applied {
+            pushed: pushed.filters.iter().any(|f| !matches!(f, PushedDown::No)),
             source: pushed.updated_node.unwrap_or(source),
             residual,
         })
@@ -241,6 +242,7 @@ impl Pushdown {
 }
 
 pub(in crate::query) struct Applied {
+    pub(super) pushed: bool,
     pub source: Arc<dyn DataSource>,
     pub residual: Vec<Arc<dyn PhysicalExpr>>,
 }

@@ -7,6 +7,7 @@ use super::fanout::Bounds;
 use super::mapping::{Mapping, Position, Record};
 use super::plan::{Candidate, Evidence, LiveWitness};
 use super::{CompactionRequest, Readers, cursor};
+use crate::checkpoint::floor::CanonicalFloor;
 use crate::common::config::CompactionConfig;
 use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
@@ -91,9 +92,11 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
     // The cursor owns at most two heads, including the prefetched one.
     // Divide the retained lease across the active fan-in, even for wide rows.
     let workspace_bytes = settings.memory_bytes / (files.len() as u64 * 2);
-    for file in files {
+    for (file, entry) in files.into_iter().zip(&candidate.inputs) {
         cursors.push(cursor::prefetch(
             readers.rows.clone(),
+            entry.clone(),
+            settings.target_bytes,
             CompactionRequest {
                 snapshot: snapshot.clone(),
                 file,
@@ -115,8 +118,24 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
         .map_err(crate::checkpoint::worker_error)?
         .map_err(crate::checkpoint::io)?;
     let mut positions = vec![0usize; heads.len()];
+    let mut starts = positions.clone();
     let mut output = Output {
         mapping: Some(mapping),
+        remaining: candidate.inputs.iter().map(|f| f.live()).sum(),
+        remaining_floors: candidate
+            .inputs
+            .iter()
+            .map(|entry| {
+                let floor = if entry.state.data().schema() == view.schema().fingerprint() {
+                    entry.floor()
+                } else {
+                    CanonicalFloor::schema(view.schema())
+                };
+                (floor, entry.live())
+            })
+            .collect(),
+        target: settings.target_bytes,
+        limit: candidate.inputs.len(),
         ..Default::default()
     };
     loop {
@@ -125,6 +144,7 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
             output.emit(&view, directory, config, &writer).await?;
         }
         let remaining = config.rows_per_file - output.rows.len();
+        starts.copy_from_slice(&positions);
         let mut selected = Vec::new();
         let mut rows = Vec::new();
         let mut origins = Vec::new();
@@ -227,10 +247,33 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
         {
             output.emit(&view, directory, config, &writer).await?;
         }
+        // An emit above may have closed the previous block. Only now do
+        // these selected prefixes transfer from the sources to this block.
+        for (i, (floor, live)) in output.remaining_floors.iter_mut().enumerate() {
+            let range = starts[i]..positions[i];
+            if !range.is_empty() {
+                *live = live
+                    .checked_sub(range.len() as u64)
+                    .ok_or_else(|| crate::checkpoint::corrupt("compaction input live count"))?;
+                floor.consume(
+                    view.schema(),
+                    batches[i].as_ref().expect("selected batch"),
+                    range,
+                );
+            }
+        }
+        output.remaining = output
+            .remaining
+            .checked_sub(rows.len() as u64)
+            .ok_or_else(|| crate::checkpoint::corrupt("compaction live count"))?;
+        output
+            .block_floor
+            .append(CanonicalFloor::batch(view.schema(), &batch, false));
         output.bytes += bytes;
         output.rows.extend(rows);
         output.origins.extend(origins);
         output.batches.push(batch);
+        output.check_budget(config.rows_per_file)?;
         for i in 0..heads.len() {
             if heads[i]
                 .as_ref()
@@ -318,6 +361,11 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
 /// batch must not force another Vortex file.
 #[derive(Default)]
 struct Output {
+    remaining: u64,
+    remaining_floors: Vec<(CanonicalFloor, u64)>,
+    target: u64,
+    limit: usize,
+    block_floor: CanonicalFloor,
     files: Vec<crate::checkpoint::analytics::data::LocalFile>,
     runs: Vec<crate::checkpoint::analytics::sort::Run>,
     batches: Vec<RecordBatch>,
@@ -327,6 +375,52 @@ struct Output {
     mapping: Option<Mapping>,
 }
 impl Output {
+    fn remaining_bytes(&self) -> u64 {
+        self.remaining_floors
+            .iter()
+            .fold(0u64, |sum, (floor, live)| {
+                sum.saturating_add(floor.bytes(*live, self.target))
+            })
+    }
+
+    /// Rows outside this block may still join it until emit fixes a boundary.
+    /// Never round up the two portions separately before that boundary.
+    fn check_budget(&self, rows_per_file: usize) -> Result<(), EngineError> {
+        let buffered = self.rows.len() as u64;
+        let bytes = self
+            .block_floor
+            .bytes(buffered, self.target)
+            .saturating_add(self.remaining_bytes());
+        let required = bytes
+            .div_ceil(self.target)
+            .max((buffered + self.remaining).div_ceil(rows_per_file as u64));
+        if required > self.limit.saturating_sub(self.files.len()) as u64 {
+            return Err(EngineError::CompactionNoBenefit);
+        }
+        Ok(())
+    }
+
+    fn allowance(&self, rows_per_file: usize) -> Result<usize, EngineError> {
+        let reserve = self
+            .remaining
+            .div_ceil(rows_per_file as u64)
+            .max(self.remaining_bytes().div_ceil(self.target));
+        let available = self
+            .limit
+            .saturating_sub(self.files.len())
+            .saturating_sub(reserve as usize);
+        if available == 0
+            || self
+                .block_floor
+                .bytes(self.rows.len() as u64, self.target)
+                .div_ceil(self.target)
+                > available as u64
+        {
+            return Err(EngineError::CompactionNoBenefit);
+        }
+        Ok(available)
+    }
+
     async fn emit<S: crate::storage::analytics::file_write::DataObjects + 'static>(
         &mut self,
         view: &Arc<crate::visibility::ReadView>,
@@ -337,6 +431,8 @@ impl Output {
         if self.rows.is_empty() {
             return Ok(());
         }
+        let available = self.allowance(config.rows_per_file)?;
+        self.block_floor = CanonicalFloor::default();
         let batches = std::mem::take(&mut self.batches);
         let rows = std::mem::take(&mut self.rows);
         let definition = view.schema().clone();
@@ -373,6 +469,7 @@ impl Output {
             rows,
             batch,
             physical,
+            Some(available),
         )
         .await?;
         let mut mapping = self.mapping.take().expect("build mapping");
@@ -407,4 +504,64 @@ impl Output {
         self.bytes = 0;
         Ok(())
     }
+}
+
+#[test]
+fn compaction_reserves_the_unconsumed_suffix_only_at_a_block_boundary() {
+    use arrow_array::{Int64Array, StringArray};
+    let schema = crate::ddl::parse_create_table(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, s VARCHAR, value DYNAMIC)",
+    )
+    .unwrap()
+    .spec
+    .compile(
+        crate::api::LogIdentity {
+            table_id: "t".into(),
+            history_epoch: "h".into(),
+        },
+        &Default::default(),
+    )
+    .unwrap();
+    let fields = crate::storage::relation::table_schema(&schema);
+    let arrays = fields
+        .fields()
+        .iter()
+        .map(|f| -> arrow_array::ArrayRef {
+            match f.name().as_str() {
+                "id" => Arc::new(Int64Array::from(vec![1, 2])),
+                "s" => Arc::new(StringArray::from(vec!["abc", "def"])),
+                _ => arrow_array::new_null_array(f.data_type(), 2),
+            }
+        })
+        .collect();
+    let logical = RecordBatch::try_new(fields, arrays).unwrap();
+    let mut suffix = CanonicalFloor::batch(&schema, &logical, false);
+    suffix.consume(&schema, &logical, 0..1);
+    let mut output = Output {
+        remaining: 1,
+        remaining_floors: vec![(suffix, 1)],
+        target: crate::checkpoint::floor::minimum(&schema) * 2 + 1,
+        limit: 1,
+        block_floor: CanonicalFloor::batch(&schema, &logical.slice(0, 1), false),
+        rows: vec![crate::checkpoint::analytics::sort::Row {
+            cluster: vec![],
+            primary: vec![],
+            revision: 1,
+            mutation: 0,
+            payload_row: 0,
+        }],
+        ..Default::default()
+    };
+    assert!(matches!(
+        output.check_budget(10),
+        Err(EngineError::CompactionNoBenefit)
+    ));
+    output.target += 5;
+    output.check_budget(10).unwrap();
+    assert!(matches!(
+        output.allowance(10),
+        Err(EngineError::CompactionNoBenefit)
+    ));
+    output.limit = 2;
+    assert_eq!(output.allowance(10).unwrap(), 1);
 }

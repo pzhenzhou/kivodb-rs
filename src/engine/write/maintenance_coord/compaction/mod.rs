@@ -53,6 +53,7 @@ pub(super) async fn ensure_catalog(
     };
     match loaded {
         Ok(catalog) => {
+            catalog.seed_schema(&table.definition, config.target_bytes);
             let catalog = Arc::new(catalog);
             {
                 let publication = table
@@ -99,9 +100,8 @@ async fn prepare_selection(
     request: Request,
 ) -> Result<Option<Candidate>, EngineError> {
     let config = &table.service.config.compaction;
-    // The compaction writer caps every object at the output byte target, so
-    // it must hold the largest artifact of this history's format. Reject
-    // before any build work instead of failing when the result is frozen.
+    // Data and its format-bound artifacts must fit the rewrite target.
+    // The single PK delta for all relocated rows has a separate object cap.
     let artifacts = snapshot.format.limits().max_artifact_bytes();
     if config.target_bytes < artifacts {
         update(table, |state| {
@@ -124,6 +124,10 @@ async fn prepare_selection(
         moved_rows,
         excluded,
     } = update(table, |state| state.begin_selection(config, now))?;
+    let moved_rows = crate::directory::bbtree::persist::relocation_limit(
+        moved_rows,
+        table.service.config.objects.max_object_bytes as u64,
+    )?;
     let writer = &table.service.config.analytics_write;
     settings.memory_bytes = settings
         .memory_bytes
@@ -152,12 +156,15 @@ async fn prepare_selection(
             deadline,
             |candidate| {
                 let id = &candidate.identity;
-                request == Request::Automatic
-                    && !quiet
-                    && !select::worth_rewrite(candidate, config.deleted_percent)
-                    || excluded.iter().any(|old| {
-                        old.inputs == id.inputs && old.cuts == id.cuts && old.layout == id.layout
-                    })
+                !allow_rewrite(
+                    request,
+                    quiet,
+                    candidate,
+                    config.deleted_percent,
+                    work.generation,
+                ) || excluded.iter().any(|old| {
+                    old.inputs == id.inputs && old.cuts == id.cuts && old.layout == id.layout
+                })
             },
         )?
     };
@@ -190,6 +197,16 @@ async fn prepare_selection(
         )
     })?;
     Ok(selected.candidate)
+}
+
+fn allow_rewrite(
+    request: Request,
+    quiet: bool,
+    candidate: &Candidate,
+    percent: u64,
+    generation: crate::checkpoint::compaction::catalog::Generation,
+) -> bool {
+    request == Request::Explicit || quiet || select::worth_rewrite(candidate, percent, generation)
 }
 
 fn finish_active(table: &Table, error: Option<&EngineError>) -> Result<(), EngineError> {
@@ -261,3 +278,55 @@ pub(super) use schedule::{Request, request, stop_queued};
 
 mod work;
 pub(super) use work::{close_work, handoff};
+
+#[test]
+fn compaction_override_cools_for_one_generation_unless_urgent_quiet_or_explicit() {
+    use crate::checkpoint::compaction::catalog::{FileChange, Generation};
+    use crate::checkpoint::compaction::tests::{catalog, entry, with_override};
+    let base = entry("a", 1, 10, 10, 0, 1000);
+    let config = CompactionConfig::default();
+    let mut cat = catalog(std::slice::from_ref(&base));
+    for (generation, bytes, eligible) in [
+        (2, 500, false),
+        (3, 500, true),
+        (4, 600, false),
+        (5, 1000, true),
+    ] {
+        let file = with_override(&base, bytes);
+        cat = cat
+            .apply(
+                Generation(generation),
+                &[FileChange {
+                    key: file.key.clone(),
+                    value: Some(file.state.clone()),
+                    floor: None,
+                }],
+                u64::MAX,
+            )
+            .unwrap();
+        let input = cat.entries.values().next().unwrap().clone();
+        let plan = select::evaluate(
+            vec![input.clone()],
+            &[input],
+            &config,
+            config.fan_in,
+            false,
+            &[],
+        )
+        .unwrap()
+        .candidate()
+        .unwrap();
+        let allow = |request, quiet| {
+            allow_rewrite(
+                request,
+                quiet,
+                &plan,
+                config.deleted_percent,
+                cat.generation,
+            )
+        };
+        assert_eq!(allow(Request::Automatic, false), eligible);
+        assert!(allow(Request::Automatic, true));
+        assert!(allow(Request::Explicit, false));
+    }
+}

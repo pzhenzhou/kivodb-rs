@@ -99,7 +99,6 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                         exact_resources: self.exact_resources.clone(),
                         exact_work: self.exact_work.clone(),
                         exact_directory: self.exact_directory.clone(),
-                        commit_lease: Some(built.commit_lease),
                         view,
                         removed,
                         mapping: Some(built.mapping),
@@ -112,6 +111,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                         table: self.table.clone(),
                         deletions: self.deletions.clone(),
                         state: Mutex::new(Some(FreezeState {
+                            commit_lease: Some(built.commit_lease),
                             exact: None,
                             data,
                             columns: BTreeMap::new(),
@@ -298,7 +298,6 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                             exact_resources: self.exact_resources.clone(),
                             exact_work: self.exact_work.clone(),
                             exact_directory: self.exact_directory.clone(),
-                            commit_lease: None,
                             view,
                             removed: Vec::new(),
                             mapping: None,
@@ -311,6 +310,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                             table: self.table.clone(),
                             deletions: self.deletions.clone(),
                             state: Mutex::new(Some(FreezeState {
+                                commit_lease: None,
                                 exact: None,
                                 data,
                                 columns,

@@ -6,9 +6,20 @@ implementation details live in `src/` and [kivodb.toml](../config/kivodb.toml).
 
 ## Product scope and system boundaries
 
-KivoDB embeds in an application process to analyze mutable records and events.
+KivoDB is an embedded, schema-first analytical database for mutable records
+and events. It runs in the application process.
 Records can arrive late, update in place, or be deleted. Aggregates count each
 surviving record once, even when an update moves a record to another group.
+
+Agent applications illustrate the workload that guides this design. An agent
+can interleave ingestion and partial updates with analytical queries that are
+hard to predict. Its next decision can depend on a query over recent records
+and `Dynamic` attributes. Other applications can use the same capabilities.
+
+KivoDB shares a constrained host with the application. The design goal is to
+sustain useful mixed work at predictable latency within explicit CPU, memory,
+disk, and I/O budgets. Leave headroom for the application. Measure this goal
+on the target host before making performance claims.
 
 A table schema declares a typed primary key and optional partition and sort
 keys. Persisted tables use two value modes: `Dynamic` (schemaless Variant
@@ -29,6 +40,28 @@ optional static columns. SQL DDL exposes these as `kv`, `hybrid`, and `nested`.
   directory and remote namespace. Conditional writes guard against stale
   publishers, while deployment isolation prevents competing engines from
   reclaiming each other's objects.
+
+### Design principles
+
+- Reduce total work over the life of a record. Avoid repeated computation
+  and data movement. Use vectorized execution. Prune data only when no
+  visible row in it can match the query.
+- Isolate foreground and background resources. Use idle capacity for
+  background work only while foreground latency stays within its target.
+  State the resource and load assumptions under which the design must
+  guarantee progress. Reserve enough capacity for required background work
+  even during sustained foreground demand.
+- Decouple compute from durable object storage. A local write-ahead log
+  (WAL) keeps remote round trips out of the common commit path. Permanent
+  loss of the local volume can destroy writes that a remote checkpoint
+  does not yet cover.
+
+Evaluate total cost across ingestion (`I`), indexing (`Q`), checkpointing
+(`C`), queries, compaction, and drain. For the same useful work, measure
+foreground tail latency and sustainable capacity. Check whether backlogs
+stay bounded and how much KivoDB interferes with the host application.
+Treat ideas from other engines, benchmark mixes, and proposed algorithms
+as hypotheses to test. They do not define product invariants.
 
 ## Authority and ownership
 

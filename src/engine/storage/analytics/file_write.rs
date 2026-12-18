@@ -312,6 +312,7 @@ pub struct FileWriter<S: DataObjects> {
     objects: Arc<S>,
     ledger: Arc<Ledger>,
     config: FileWriteConfig,
+    artifact_bytes: u64,
     directory: PathBuf,
     identity: LogIdentity,
     registry: Arc<Registry>,
@@ -332,6 +333,7 @@ impl<S: DataObjects> FileWriter<S> {
             round: None,
             objects,
             ledger,
+            artifact_bytes: config.file_bytes,
             config,
             directory,
             identity,
@@ -348,6 +350,7 @@ impl<S: DataObjects> FileWriter<S> {
             round: self.round.clone(),
             objects: self.objects.clone(),
             ledger: self.ledger.clone(),
+            artifact_bytes: self.artifact_bytes,
             config: self.config.clone(),
             directory: self.directory.clone(),
             identity: self.identity.clone(),
@@ -358,25 +361,32 @@ impl<S: DataObjects> FileWriter<S> {
         })
     }
 
-    /// Switch the transport at a runtime handoff without duplicating resource,
-    /// upload accounting, or Close ownership.
-    pub(crate) fn with_objects(&self, objects: Arc<S>) -> Arc<Self> {
-        self.scoped(objects, self.round.clone())
+    /// Use the checkpoint transport and binary artifact limit at handoff.
+    /// One PK delta covers all output files. Keep the per-file Vortex cap,
+    /// resource owner, upload allowance and Close registry of the rewrite.
+    pub(crate) fn for_publication(&self, checkpoint: &Self) -> Arc<Self> {
+        self.scoped(
+            checkpoint.objects.clone(),
+            self.round.clone(),
+            checkpoint.artifact_bytes,
+        )
     }
 
     pub(crate) fn for_round(
         &self,
         round: Arc<crate::resources::encoding::EncodingRound>,
     ) -> Arc<Self> {
-        self.scoped(self.objects.clone(), Some(round))
+        self.scoped(self.objects.clone(), Some(round), self.artifact_bytes)
     }
 
     fn scoped(
         &self,
         objects: Arc<S>,
         round: Option<Arc<crate::resources::encoding::EncodingRound>>,
+        artifact_bytes: u64,
     ) -> Arc<Self> {
         Arc::new(Self {
+            artifact_bytes,
             round,
             objects,
             ledger: self.ledger.clone(),

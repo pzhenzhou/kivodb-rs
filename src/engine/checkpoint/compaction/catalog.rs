@@ -1,11 +1,12 @@
 //! Immutable generation-bound metadata. Installation applies only changed files.
 use std::mem;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use imbl::OrdMap;
 use tokio::time::{self, Instant};
 
 use crate::checkpoint;
+use crate::checkpoint::floor::CanonicalFloor;
 use crate::common::config::CompactionConfig;
 use crate::common::identity::LogIdentity;
 use crate::domain::error::EngineError;
@@ -18,6 +19,7 @@ use crate::storage::analytics::{FileState, SelectionMode};
 pub(crate) struct FileChange {
     pub key: FileKey,
     pub value: Option<FileState>,
+    pub floor: Option<CanonicalFloor>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,9 +46,34 @@ pub(crate) struct Entry {
     pub key: FileKey,
     pub state: FileState,
     pub charge: u64,
+    // Advisory observations belong to the source version, outside equality
+    // and the persisted descriptor. The entry lease includes this storage.
+    floor: Mutex<CanonicalFloor>,
+    override_changed: Option<Generation>,
     _lease: Option<Retained>,
 }
 impl Entry {
+    pub(super) fn floor(&self) -> CanonicalFloor {
+        self.floor.lock().map(|floor| *floor).unwrap_or_default()
+    }
+
+    pub(super) fn canonical_bytes(&self, target: u64) -> u64 {
+        self.floor().bytes(self.live(), target)
+    }
+
+    pub(in crate::checkpoint) fn observe(&self, observation: CanonicalFloor, target: u64) {
+        let live = self.live();
+        if let Ok(mut current) = self.floor.lock()
+            && observation.bytes(live, target) > current.bytes(live, target)
+        {
+            *current = observation;
+        }
+    }
+
+    pub(super) fn fresh_override(&self, generation: Generation) -> bool {
+        self.override_changed == Some(generation)
+    }
+
     pub fn rows(&self) -> u64 {
         self.state.data().row_count()
     }
@@ -115,6 +142,8 @@ pub(crate) fn entry(
         key,
         state,
         charge,
+        floor: Mutex::default(),
+        override_changed: None,
         _lease: lease.map(Retained::from_arc),
     }))
 }
@@ -143,15 +172,37 @@ impl Catalog {
     }
 
     pub fn insert(&mut self, state: FileState, limit: u64) -> Result<(), EngineError> {
+        self.replace(state, limit, None)
+    }
+
+    fn replace(
+        &mut self,
+        state: FileState,
+        limit: u64,
+        floor: Option<CanonicalFloor>,
+    ) -> Result<(), EngineError> {
         let (table, history, _, _) = state.deleted().domain();
         if table != self.identity.table_id || history != self.identity.history_epoch {
             return Err(checkpoint::corrupt("compaction catalog history"));
         }
-        let entry = entry(state, self.accounting.as_deref())?;
-        let old = self
-            .entries
-            .get(&entry.key.encoded())
-            .map_or(0, |old| old.charge);
+        let mut entry = entry(state, self.accounting.as_deref())?;
+        let prior = self.entries.get(&entry.key.encoded());
+        let bound = floor.or_else(|| prior.map(|old| old.floor().rebase(&old.state, &entry.state)));
+        let replacement = Arc::get_mut(&mut entry).expect("new entry");
+        if let Some(bound) = bound {
+            replacement.floor = Mutex::new(bound);
+        }
+        // A cold load has no evidence of recent activity. Preserve age on
+        // deletion-only replacements, including repeated changes in one cut.
+        if let Some(old) = prior {
+            replacement.override_changed = if old.state.overrides() != replacement.state.overrides()
+            {
+                Some(self.generation)
+            } else {
+                old.override_changed
+            };
+        }
+        let old = prior.map_or(0, |old| old.charge);
         let bytes = self
             .bytes
             .checked_sub(old)
@@ -175,9 +226,10 @@ impl Catalog {
             return Err(checkpoint::corrupt("compaction catalog generation"));
         }
         let mut next = self.clone();
+        next.generation = generation;
         for change in changes {
             match &change.value {
-                Some(state) => next.insert(state.clone(), limit)?,
+                Some(state) => next.replace(state.clone(), limit, change.floor)?,
                 None => {
                     let old = next.entries.remove(&change.key.encoded()).ok_or_else(|| {
                         checkpoint::corrupt("compaction catalog missing retirement")
@@ -186,8 +238,16 @@ impl Catalog {
                 }
             }
         }
-        next.generation = generation;
         Ok(next)
+    }
+
+    pub(crate) fn seed_schema(&self, schema: &crate::common::schema::TableDef, target: u64) {
+        let floor = CanonicalFloor::schema(schema);
+        for file in self.entries.values() {
+            if file.state.data().schema() == schema.fingerprint() {
+                file.observe(floor, target);
+            }
+        }
     }
 
     pub async fn load(
@@ -297,14 +357,17 @@ mod tests {
             FileChange {
                 key: first.key.clone(),
                 value: None,
+                floor: None,
             },
             FileChange {
                 key: replacement.key.clone(),
                 value: Some(replacement.state.clone()),
+                floor: None,
             },
             FileChange {
                 key: added.key.clone(),
                 value: Some(added.state.clone()),
+                floor: None,
             },
         ];
         let new = old.apply(Generation(2), &changes, u64::MAX).unwrap();

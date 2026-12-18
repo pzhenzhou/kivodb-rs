@@ -57,12 +57,14 @@ pub(super) struct File {
     pub(super) keys: Vec<u64>,
     pub(super) dead: Vec<bool>,
     pub(super) live: usize,
+    override_bytes: u64,
 }
 impl File {
     pub(super) fn new(keys: Vec<u64>) -> Self {
         let live = keys.len();
         Self {
             dead: vec![false; live],
+            override_bytes: 0,
             keys,
             live,
         }
@@ -139,12 +141,14 @@ impl fmt::Display for Arm {
     }
 }
 
-/// The potential function (D, F, H), compared lexicographically.
+/// The potential function (dead rows, files, live fanout, override files, override bytes), compared lexicographically.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Potential {
     pub(super) dead_rows: u64,
     pub(super) files: usize,
     pub(super) live_fanout: u64,
+    pub(super) override_files: usize,
+    pub(super) override_bytes: u64,
 }
 
 /// Process-local policy state that `write::compaction::State` keeps.
@@ -345,14 +349,19 @@ impl Model {
             .map(|(id, file)| {
                 let rows = file.keys.len() as u64;
                 let measured = self.measured.get(id);
-                tests::entry(
+                let entry = tests::entry(
                     &measured.map_or_else(|| id.to_string(), |file| file.name.clone()),
                     file.min(),
                     file.max(),
                     rows,
                     rows - file.live as u64,
                     measured.map_or(rows * ROW_BYTES, |file| file.bytes),
-                )
+                );
+                if file.override_bytes == 0 {
+                    entry
+                } else {
+                    tests::with_override(&entry, file.override_bytes)
+                }
             })
             .collect();
         tests::catalog(&entries)
@@ -553,6 +562,8 @@ impl Model {
                 .sum(),
             files: self.files.len(),
             live_fanout,
+            override_files: self.files.values().filter(|f| f.override_bytes > 0).count(),
+            override_bytes: self.files.values().map(|f| f.override_bytes).sum(),
         }
     }
 
@@ -776,4 +787,30 @@ impl WriteCost {
             ("examined_max", self.examined_max),
         ]
     }
+}
+
+#[test]
+fn compaction_override_only_drain_reduces_potential_and_terminates() {
+    let mut model = Model::new(CompactionConfig::default(), 16);
+    model.flush(&[Operation::Put(1), Operation::Put(2)]);
+    model.files.values_mut().next().unwrap().override_bytes = 32;
+    let before = model.potential();
+    assert_eq!((before.override_files, before.override_bytes), (1, 32));
+    let mut policy = PolicyState::default();
+    let step = policy_step(
+        &model.catalog(),
+        &model.config,
+        &mut policy,
+        Phase::Draining,
+    );
+    assert_eq!(step.candidate.unwrap().reason, Reason::Overrides);
+    assert!(model.compact_once(Phase::Draining, &mut policy));
+    let after = model.potential();
+    assert!(after < before);
+    assert_eq!(
+        (after.dead_rows, after.files, after.live_fanout),
+        (before.dead_rows, before.files, before.live_fanout)
+    );
+    assert_eq!((after.override_files, after.override_bytes), (0, 0));
+    assert!(!model.compact_once(Phase::Draining, &mut policy));
 }

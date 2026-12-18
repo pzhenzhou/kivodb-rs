@@ -198,6 +198,16 @@ pub(crate) fn balanced(inputs: &[Arc<Entry>], base: usize) -> bool {
         })
 }
 
+/// Across all split groups the aggregate is a necessary bound. Projected
+/// group weights are estimates and cannot apportion a proof to individual cuts.
+pub(super) fn exceeds_outputs(inputs: &[Arc<Entry>], target: u64) -> bool {
+    let required: u128 = inputs
+        .iter()
+        .map(|f| u128::from(f.canonical_bytes(target)))
+        .sum();
+    required > inputs.len() as u128 * u128::from(target)
+}
+
 pub(crate) fn estimate(
     inputs: &[Arc<Entry>],
     cuts: &[Vec<u8>],

@@ -562,6 +562,7 @@ impl<S: DataObjects> Ready<S> {
                 changes.push(FileChange {
                     key: key.clone(),
                     value: Some(file.with_overrides(entry.overrides.clone())),
+                    floor: None,
                 });
             }
             if let Some(i) = trim {

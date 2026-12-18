@@ -410,6 +410,7 @@ pub(crate) struct Table {
     pub(in crate::write) maintenance: Mutex<MaintenanceState>,
     pub(in crate::write) maintenance_scheduled: AtomicBool,
     pub(in crate::write) maintenance_idle: watch::Sender<bool>,
+    pub(in crate::write) compaction_deferred: watch::Sender<Option<tokio::time::Instant>>,
     pub(in crate::write) timer_done: watch::Sender<bool>,
     pub(in crate::write) index_scheduled: AtomicBool,
     pub(in crate::write) index_stopped: AtomicBool,
@@ -948,15 +949,33 @@ pub(in crate::write) fn compaction_commit_limits(
 
 pub(in crate::write) fn prepare_compaction_catalog(
     table: &Table,
-    parent: u64,
+    parent: &crate::directory::DirectorySnapshot,
     generation: u64,
     changes: &[FileChange],
 ) -> Option<Result<Arc<Catalog>, EngineError>> {
     let previous = match compaction_lock(table) {
         Ok(state) => state.active_catalog(),
         Err(error) => return Some(Err(error)),
-    }?;
-    if previous.generation != Generation(parent) {
+    };
+    // The first cut has the complete file set. Seed the catalog here so that
+    // locally produced bounds survive until the first selection. Never infer
+    // completeness from a partial change set after recovery.
+    let previous = match previous {
+        Some(catalog) => catalog,
+        None if parent.files.as_ref().is_none_or(|s| s.directory.is_empty()) => {
+            let account = match compaction_accounting(table) {
+                Ok(a) => a,
+                Err(error) => return Some(Err(error)),
+            };
+            Arc::new(Catalog::empty(
+                parent.identity.clone(),
+                Generation(parent.generation),
+                Some(account),
+            ))
+        }
+        None => return None,
+    };
+    if previous.generation != Generation(parent.generation) {
         return Some(Err(crate::checkpoint::corrupt("catalog parent mismatch")));
     }
     Some(

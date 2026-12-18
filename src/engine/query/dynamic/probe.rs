@@ -9,6 +9,7 @@ use crate::common::identity::LogIdentity;
 #[derive(Default)]
 struct State {
     reference: bool,
+    column_work: (Vec<usize>, usize),
     unknown_exact_size: bool,
     physical_projections: Vec<String>,
     output_gate: Option<Arc<OutputGate>>,
@@ -77,6 +78,10 @@ impl Trace {
                 .unwrap()
                 .physical_projections,
         )
+    }
+
+    pub(crate) fn column_work(&self) -> (Vec<usize>, usize) {
+        std::mem::take(&mut TRACES.lock().unwrap().get_mut(&self.0).unwrap().column_work)
     }
 
     pub(crate) fn unshred_calls(&self) -> u64 {
@@ -150,4 +155,16 @@ pub(in crate::query) fn unknown_exact_size(history: &LogIdentity) -> bool {
         .unwrap()
         .get_mut(&history.history_epoch)
         .is_some_and(|state| std::mem::take(&mut state.unknown_exact_size))
+}
+
+pub(in crate::query) fn fixed_projection(history: &LogIdentity, rows: usize) {
+    if let Some(trace) = TRACES.lock().unwrap().get_mut(&history.history_epoch) {
+        trace.column_work.0.push(rows);
+    }
+}
+
+pub(in crate::query) fn runtime_overlay(history: &LogIdentity) {
+    if let Some(trace) = TRACES.lock().unwrap().get_mut(&history.history_epoch) {
+        trace.column_work.1 += 1;
+    }
 }

@@ -2,6 +2,7 @@
 pub(crate) mod analytics;
 pub(crate) mod build;
 pub mod compaction;
+mod floor;
 
 use crate::domain::error::EngineError;
 pub(crate) use crate::domain::failure::{bound, capacity, corrupt, io, worker_error};

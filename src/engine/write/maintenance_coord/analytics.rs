@@ -234,9 +234,8 @@ impl WriteTable {
             .register(self.identity().clone(), &self.inner)?;
         state.install_backend(Arc::new(crate::write::checkpoint_build::Builder {
             table: Arc::downgrade(&self.inner),
+            compaction_publication_writer: compaction_writer.for_publication(&writer),
             writer,
-            compaction_publication_writer: compaction_writer
-                .with_objects(objects.checkpoint.clone()),
             compaction_writer,
             scheduler,
             deletions,

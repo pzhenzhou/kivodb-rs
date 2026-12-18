@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -151,6 +151,10 @@ pub(crate) struct Registry {
     entries: Mutex<Entries>,
     next: AtomicU64,
     active: watch::Sender<usize>,
+    // Only executing SQL contributes load. Queued work and retained cursors
+    // still participate in the independent Close counter above.
+    executing: AtomicUsize,
+    idle: tokio::sync::Notify,
     sealed: watch::Sender<bool>,
 }
 
@@ -162,6 +166,8 @@ impl Default for Registry {
             }),
             next: AtomicU64::new(1),
             active: watch::Sender::new(0),
+            executing: AtomicUsize::new(0),
+            idle: tokio::sync::Notify::new(),
             sealed: watch::Sender::new(false),
         }
     }
@@ -176,6 +182,21 @@ pub(crate) struct Registering {
 }
 
 impl Registry {
+    pub(super) fn active_queries(&self) -> usize {
+        self.executing.load(Ordering::Acquire)
+    }
+
+    pub(super) async fn foreground_idle(&self) {
+        loop {
+            // Register before checking to cover the last producer racing us.
+            let idle = self.idle.notified();
+            if self.active_queries() == 0 {
+                return;
+            }
+            idle.await;
+        }
+    }
+
     pub(crate) fn is_sealed(&self) -> bool {
         *self.sealed.borrow()
     }
@@ -423,13 +444,26 @@ impl Registration {
         if self.is_cancelled() {
             return Err(self.stop_reason());
         }
-        progress.state = QueryState::Running;
+        if progress.state == QueryState::Queued {
+            self.registry.executing.fetch_add(1, Ordering::AcqRel);
+            progress.state = QueryState::Running;
+        }
         Ok(())
     }
 
+    fn finish_running(&self, progress: &mut Progress) {
+        if progress.state == QueryState::Running
+            && self.registry.executing.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            self.registry.idle.notify_waiters();
+        }
+        progress.state = QueryState::Finishing;
+    }
+
     pub(crate) fn set_state(&self, state: QueryState) {
+        debug_assert_eq!(state, QueryState::Finishing);
         if let Ok(mut progress) = self.entry.progress.lock() {
-            progress.state = state;
+            self.finish_running(&mut progress);
         }
     }
 
@@ -439,7 +473,7 @@ impl Registration {
         self.entry.cancel.set(error);
         let error = self.stop_reason();
         if let Ok(mut progress) = self.entry.progress.lock() {
-            progress.state = QueryState::Finishing;
+            self.finish_running(&mut progress);
             if progress.error.is_some() {
                 return;
             }
@@ -451,9 +485,16 @@ impl Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        let error = match self.entry.progress.lock() {
-            Ok(progress) => progress.error,
-            Err(_) => Some(ErrorClass::Other),
+        let error = {
+            let lock = self.entry.progress.lock();
+            let poisoned = lock.is_err();
+            let mut progress = lock.unwrap_or_else(|e| e.into_inner());
+            self.finish_running(&mut progress);
+            if poisoned {
+                Some(ErrorClass::Other)
+            } else {
+                progress.error
+            }
         };
         // A poisoned registry keeps its stale row. The counter lives outside
         // the lock, so Close still observes the end of this registration.
@@ -468,5 +509,40 @@ impl Drop for Registration {
             .active
             .send_modify(|active| *active = active.saturating_sub(1));
         self.metrics.finished(self.entry.started.elapsed(), error);
+    }
+}
+
+#[tokio::test]
+async fn compaction_load_counts_running_once_and_releases_on_finish_error_or_drop() {
+    for mode in 0..4 {
+        let owner = crate::query::tests::registration();
+        let registry = owner.registry.clone();
+        assert_eq!(registry.active_queries(), 0);
+        if mode == 0 {
+            owner.cancel();
+            assert!(owner.start_running().is_err());
+            drop(owner);
+            assert_eq!(registry.active_queries(), 0);
+            continue;
+        }
+        owner.start_running().unwrap();
+        assert_eq!(registry.active_queries(), 1);
+        let mut wait = Box::pin(registry.foreground_idle());
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        match mode {
+            1 => owner.set_state(QueryState::Finishing),
+            2 => {
+                owner.cancel();
+                owner.fail("cancel", &EngineError::Cancelled);
+                owner.fail("duplicate", &EngineError::Cancelled);
+            }
+            _ => {}
+        }
+        if mode != 3 {
+            assert_eq!(registry.active_queries(), 0);
+        }
+        drop(owner);
+        assert!(futures_util::poll!(&mut wait).is_ready());
+        assert_eq!(registry.active_queries(), 0);
     }
 }

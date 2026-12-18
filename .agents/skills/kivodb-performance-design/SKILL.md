@@ -12,6 +12,12 @@ separate. Reviewers identify missing evidence and required probes. Implementers
 must run them. For repeated experiments also follow the
 [iteration protocol](../kivodb-perf-iterate/SKILL.md).
 
+Read [Product scope and system boundaries](../../../docs/architecture.md#product-scope-and-system-boundaries).
+Which host workload benefits under what resource budget, and what evidence rules out cost shifting?
+Assess total lifecycle cost across `I`, `Q`, `C`, queries, compaction, and drain.
+Treat ideas from other engines, benchmark mixes, and proposed algorithms as
+hypotheses to test. They do not define product invariants.
+
 1. **Define the outcome and workload.** State the target metric, the observable
    completion point — ingested (`I`), indexed (`Q`), checkpointed (`C`), first
    result batch, or end of stream — the constraints, and the numeric acceptance
