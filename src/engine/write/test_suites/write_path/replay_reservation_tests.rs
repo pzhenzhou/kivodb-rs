@@ -226,11 +226,11 @@ async fn replay_delete_new_keys_fit_retained_reservation() {
             let built =
                 result.expect("recovered workspace must admit the complete Delete revision");
             assert_eq!(built.through, 1);
-            assert_eq!(built.roots.primary().len(), count);
+            assert_eq!(built.roots.winners().len(), count);
             let growth = built
                 .roots
-                .estimated_bytes
-                .saturating_sub(previous.estimated_bytes);
+                .estimated_bytes()
+                .saturating_sub(previous.estimated_bytes());
             println!(
                 "A1 count={count} long_key={long_key} growth={growth} retained={retained} workspace={workspace}"
             );
@@ -304,13 +304,13 @@ async fn replay_delete_old_pages_fit_workspace_reservation() {
     .unwrap()
     .roots;
     assert_eq!(
-        previous.live().len(),
+        previous.live_pages().len(),
         deleted.len(),
         "one distinct page per Delete"
     );
     let maximum = LivePage::allocation_bytes(SELECTION_PAGE_ROWS as u64, 0).unwrap();
     assert_eq!(
-        previous.live().values().map(|page| page.bytes()).max(),
+        previous.live_pages().map(|(_, page)| page.bytes()).max(),
         Some(maximum)
     );
     let delta = recovered.table.pin_ingested(3, 4).unwrap();
@@ -326,14 +326,14 @@ async fn replay_delete_old_pages_fit_workspace_reservation() {
     recovered.close().await;
     println!(
         "A2 old_pages={} maximum_page_bytes={maximum} workspace={workspace}",
-        previous.live().len()
+        previous.live_pages().len()
     );
     let built = result.expect("A2 workspace must cover every old live page copy");
     assert_eq!(built.through, 4);
-    assert!(built.roots.live().is_empty());
+    assert!(built.roots.live_pages().next().is_none());
     for key in deleted {
         assert_eq!(
-            built.roots.primary().get(&key).unwrap().kind,
+            built.roots.winner(key.as_bytes()).unwrap().kind,
             MutationKind::Delete
         );
     }
@@ -537,14 +537,13 @@ async fn full_revision_admits_put_then_delete() {
         .await
         .unwrap();
     t.await_queryable(next.revision()).await.unwrap();
-    assert_eq!(t.read_view().unwrap().roots().primary().len(), 65536);
+    assert_eq!(t.read_view().unwrap().roots().winners().len(), 65536);
     assert_eq!(
         t.read_view()
             .unwrap()
             .roots()
-            .live()
-            .values()
-            .map(|p| p.cardinality())
+            .live_pages()
+            .map(|(_, p)| p.cardinality())
             .sum::<u64>(),
         0
     );
@@ -603,10 +602,10 @@ async fn legacy_wal_partial_drain() {
             "base={base} revisions={count} recovery={:?} Q retained={} keys={}",
             start.elapsed(),
             t.inner.service.resources.used("Q retained"),
-            t.read_view().unwrap().roots().primary().len()
+            t.read_view().unwrap().roots().winners().len()
         );
         assert_eq!(
-            t.read_view().unwrap().roots().primary().len(),
+            t.read_view().unwrap().roots().winners().len(),
             if disjoint {
                 count as usize * 65536
             } else {
@@ -647,17 +646,17 @@ async fn low_fanout_admits_over_four_hundred_thousand_distinct_keys() {
         "checkpoint={} Q={} keys={} Q retained={held} raw={raw}",
         view.checkpoint(),
         view.queryable(),
-        view.roots().primary().len()
+        view.roots().winners().len()
     );
     assert_eq!(view.checkpoint(), 0);
-    assert_eq!(view.roots().primary().len(), 400000);
+    assert_eq!(view.roots().winners().len(), 400000);
     assert!(held < 480 << 20 && raw < 256 << 20);
     let ticket = t
         .try_submit_put(tests::batch((400000..400100).collect()))
         .unwrap();
     let last = ticket.wait().await.unwrap();
     t.await_queryable(last.revision()).await.unwrap();
-    assert_eq!(t.read_view().unwrap().roots().primary().len(), 400100);
+    assert_eq!(t.read_view().unwrap().roots().winners().len(), 400100);
     tests::close(&service, &tables).await;
 }
 

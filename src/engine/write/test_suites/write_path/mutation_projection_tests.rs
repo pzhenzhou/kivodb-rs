@@ -675,7 +675,7 @@ async fn advancing_cut_rebinds_assignment_only_suffix_and_preserves_pinned_read(
     let latest = w.read_view().unwrap();
     assert_eq!(latest.checkpoint(), cut.original.revision);
     assert_eq!(latest.queryable(), last.original.revision);
-    assert!(latest.roots().primary().is_empty());
+    assert!(latest.roots().has_no_winners());
     assert_ne!(
         old.roots().updates().base_files().next().unwrap().0,
         latest.roots().updates().base_files().next().unwrap().0
@@ -763,7 +763,7 @@ async fn bloom_assignment_prunes_absent_values_and_limit_reaches_the_second_wind
         let result = w.update(Update::new(patch)).await.unwrap();
         w.await_queryable(result.revision()).await.unwrap();
     }
-    assert!(w.read_view().unwrap().roots().primary().is_empty());
+    assert!(w.read_view().unwrap().roots().has_no_winners());
     let base = || {
         let v = w.read_view().unwrap();
         v.directories()

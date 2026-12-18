@@ -373,14 +373,14 @@ async fn catch_up_shares_winners_and_revalidates_overwrites_deletes_and_reinsert
     let new_view = table.read_view().unwrap();
     let roots = new_view.roots();
     assert!(table.checkpoint_sample().local.slices >= end.revision - pre.revision);
-    assert_eq!(roots.estimated_bytes, oracle.estimated_bytes);
-    assert_eq!(roots.primary().len(), oracle.primary().len());
-    for (key, expected) in oracle.primary() {
-        assert!(Arc::ptr_eq(roots.primary().get(key).unwrap(), expected));
+    assert_eq!(roots.estimated_bytes(), oracle.estimated_bytes());
+    assert_eq!(roots.winners().len(), oracle.winners().len());
+    for (key, expected) in oracle.winners() {
+        assert!(Arc::ptr_eq(roots.winner(key.as_bytes()).unwrap(), expected));
     }
-    assert_eq!(roots.live().len(), oracle.live().len());
-    for (id, expected) in oracle.live() {
-        assert!(Arc::ptr_eq(roots.live().get(id).unwrap(), expected));
+    assert_eq!(roots.live_pages().len(), oracle.live_pages().len());
+    for (id, expected) in oracle.live_pages() {
+        assert!(Arc::ptr_eq(roots.live_page(id).unwrap(), expected));
     }
     drop((new_view, oracle, view));
     let p = table.progress().unwrap();

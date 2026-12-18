@@ -90,10 +90,7 @@ pub(super) fn install_table(
         .register_table(name.to_owned(), provider.clone())
         .map_err(error::from_datafusion)?;
     #[cfg(test)]
-    provider
-        .work
-        .table_registrations
-        .fetch_add(1, Ordering::Relaxed);
+    provider.record_registration();
     let catalog = Arc::new(MemoryCatalogProvider::new());
     catalog
         .register_schema(&names.default_schema, schema)

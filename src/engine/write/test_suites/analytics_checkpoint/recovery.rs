@@ -151,7 +151,7 @@ async fn analytics_recovery_roots_only_then_tail_replay_and_original_result() {
     let view = recovered.read_view().unwrap();
     assert_eq!(view.checkpoint(), first.original.revision);
     assert_eq!(view.queryable(), delete);
-    assert_eq!(view.roots().base_overlay().len(), 1);
+    assert_eq!(view.roots().overlays().len(), 1);
     assert!(
         matches!(recovered.resolve_operation(first.operation.clone()).await.unwrap().state, OperationState::Committed(r) if r.result == first)
     );
@@ -159,8 +159,11 @@ async fn analytics_recovery_roots_only_then_tail_replay_and_original_result() {
     // in the Tail and finds no row. It does not use the stale base location.
     let key = EncodedKey::from_record(&deleted).unwrap();
     let query_snapshot = recovered.capture(Visibility::Indexed).unwrap();
-    let primary = query_snapshot.view().roots.primary();
-    let latest = primary.get(&key).map(|version| version.kind);
+    let latest = query_snapshot
+        .view()
+        .roots
+        .winner(key.as_bytes())
+        .map(|version| version.kind);
     assert_eq!(latest, Some(MutationKind::Delete));
     let directories = query_snapshot.view().directories().unwrap();
     let exact = directories.exact.clone().unwrap();

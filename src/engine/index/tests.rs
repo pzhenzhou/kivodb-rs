@@ -433,8 +433,8 @@ fn multi_key_put_reservation_bounds_snapshot_roots_without_secondary_maps() {
     .unwrap();
     assert_eq!(built.through, 1);
     assert!(
-        built.roots.estimated_bytes <= eight_state,
+        built.roots.estimated_bytes() <= eight_state,
         "estimated_bytes {} exceeded eight_state {eight_state}",
-        built.roots.estimated_bytes
+        built.roots.estimated_bytes()
     );
 }

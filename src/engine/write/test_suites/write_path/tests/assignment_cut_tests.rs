@@ -389,7 +389,7 @@ async fn assignment_only_checkpoint_cuts_complete_mutation_prefixes() {
             .unwrap();
         w.await_queryable(done.revision()).await.unwrap();
     }
-    assert!(w.read_view().unwrap().roots().primary().is_empty());
+    assert!(w.read_view().unwrap().roots().has_no_winners());
     for target in [3, 5, 6] {
         checkpoint(&w).await;
         assert_eq!(w.progress().unwrap().checkpoint().revision, target);

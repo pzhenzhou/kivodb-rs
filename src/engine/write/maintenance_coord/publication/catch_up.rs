@@ -75,7 +75,7 @@ pub(super) async fn advance(
             )
             .await?;
             let roots = Arc::get_mut(&mut state.roots).ok_or_else(failed)?;
-            roots.begin_coverage(snapshot, roots.primary().is_empty());
+            roots.begin_coverage(snapshot, roots.has_no_winners());
             let mut masks = 0;
             for location in results.iter().filter_map(|(_, hit)| hit.as_ref()) {
                 masks += roots.hide_survivor(&table.definition, location)?;
@@ -168,15 +168,14 @@ fn stage(
             .min(end.in_rev_mutation_offset.saturating_add(fragment_limit));
         for row in &rows[end.in_rev_mutation_offset..limit] {
             let logical = row.primary_key.as_slice();
-            if !roots.primary().contains_key(logical) && seen.insert(logical) {
+            if roots.winner(logical).is_none() && seen.insert(logical) {
                 if !budget.try_add(logical.len()) {
                     break 'batch;
                 }
-                let (key, _) = work
+                let key = work
                     .source
                     .roots
-                    .primary()
-                    .get_key_value(logical)
+                    .winner_key(logical)
                     .ok_or_else(|| corrupt("handoff source key absent"))?;
                 keys.push(
                     codec

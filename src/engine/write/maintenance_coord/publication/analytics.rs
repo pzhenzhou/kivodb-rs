@@ -447,8 +447,8 @@ async fn prepare_analytics(
                     readers.push(None);
                     // Open lazily: an untouched input does not require mapping I/O.
                     if roots
-                        .base_overlay()
-                        .contains_key(&FileKey::from_file(relocation.mapping.inputs[index].data()))
+                        .overlay_for(&FileKey::from_file(relocation.mapping.inputs[index].data()))
+                        .is_some()
                         || roots.updates().contains(&crate::index::Container::Base(
                             FileKey::from_file(relocation.mapping.inputs[index].data()),
                         ))

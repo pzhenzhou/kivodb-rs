@@ -176,17 +176,16 @@ async fn t2_resolution_matches_batched_index_and_reaches_i() {
         .unwrap();
     assert_eq!(resolved.view().queryable(), through);
     let actual = resolved.view().roots();
-    assert_eq!(actual.primary().len(), reference.primary().len());
-    for (key, expected) in reference.primary() {
-        let actual = actual.primary().get(key).unwrap();
+    assert_eq!(actual.winners().len(), reference.winners().len());
+    for (key, expected) in reference.winners() {
+        let actual = actual.winner(key.as_bytes()).unwrap();
         assert_eq!(actual.stamp, expected.stamp);
         assert_eq!(actual.kind, expected.kind);
         assert_eq!(actual.location, expected.location);
     }
     let live = |roots: &IndexSnapshot| {
         roots
-            .live()
-            .iter()
+            .live_pages()
             .map(|(id, page)| (*id, page.offsets().collect::<Vec<_>>()))
             .collect::<Vec<_>>()
     };
@@ -330,19 +329,18 @@ async fn increment_cache_coalesces_exact_and_extends_prefix_incrementally() {
         .await
         .unwrap();
     assert_eq!(
-        extended.view().roots().primary().len(),
-        reference.view().roots().primary().len()
+        extended.view().roots().winners().len(),
+        reference.view().roots().winners().len()
     );
-    for (key, expected) in reference.view().roots().primary() {
-        let actual = extended.view().roots().primary().get(key).unwrap();
+    for (key, expected) in reference.view().roots().winners() {
+        let actual = extended.view().roots().winner(key.as_bytes()).unwrap();
         assert_eq!(actual.stamp, expected.stamp);
         assert_eq!(actual.kind, expected.kind);
         assert_eq!(actual.location, expected.location);
     }
     let live = |roots: &IndexSnapshot| {
         roots
-            .live()
-            .iter()
+            .live_pages()
             .map(|(id, page)| (*id, page.offsets().collect::<Vec<_>>()))
             .collect::<Vec<_>>()
     };

@@ -29,8 +29,8 @@ async fn exact_pk_source_pins_manifest_and_preserves_tail_duplicate_order() {
         .read_view()
         .unwrap()
         .roots()
-        .primary()
-        .keys()
+        .winners()
+        .map(|(key, _)| key)
         .cloned()
         .collect();
     table.request_checkpoint().unwrap().wait().await.unwrap();
@@ -179,23 +179,21 @@ async fn exact_pk_source_pins_manifest_and_preserves_tail_duplicate_order() {
     let second = table.put(tests::batch(vec![7, 7, 11])).await.unwrap();
     table.await_queryable(second.revision()).await.unwrap();
     let current = table.read_view().unwrap();
-    let winner = current.roots().primary().get(&keys[0]).unwrap();
+    let winner = current.roots().winner(keys[0].as_bytes()).unwrap();
     assert_eq!(winner.stamp.mutation_ordinal, 1);
     assert_eq!(
         current
             .roots()
-            .live()
-            .values()
-            .map(|page| page.cardinality())
+            .live_pages()
+            .map(|(_, page)| page.cardinality())
             .sum::<u64>(),
         2
     );
     assert_eq!(
         current
             .roots()
-            .base_overlay()
-            .values()
-            .map(|file| file.cardinality())
+            .overlays()
+            .map(|(_, file)| file.cardinality())
             .sum::<u64>(),
         1
     );
@@ -215,7 +213,7 @@ async fn exact_pk_source_pins_manifest_and_preserves_tail_duplicate_order() {
             .revision,
         1
     );
-    assert!(view.roots().base_overlay().is_empty());
+    assert!(view.roots().overlays().next().is_none());
     // Cancellation drops the waiter, not the accepted lookup or its resources.
     let hold = Arc::new(LookupHold::default());
     let mut blocked =

@@ -23,7 +23,7 @@ async fn owned_runtimes_isolate_compaction_from_put_and_index() {
     config.compaction.enabled = true;
     config.write.maintenance_bytes += config.compaction.memory_bytes;
     let runtimes = RuntimeSet::new(&config).unwrap();
-    let executors = runtimes.executors.clone();
+    let executors = runtimes.clone_executors();
     let mut workers = BTreeMap::new();
     for (job, handle) in [
         ("prepare", &executors.write),

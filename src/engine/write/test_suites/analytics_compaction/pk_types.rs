@@ -221,10 +221,7 @@ async fn update_base(column: serde_json::Value, values: ArrayRef) {
         .unwrap();
     fixture.checkpoint().await;
     let view = fixture.table.read_view().unwrap();
-    assert!(
-        view.roots().primary().is_empty(),
-        "the old PK must be in base"
-    );
+    assert!(view.roots().has_no_winners(), "the old PK must be in base");
     let directory = view.directories().unwrap();
     directory.validate_pk_coverage().unwrap();
     let incomplete = exact::changed_files(directory, false, false);

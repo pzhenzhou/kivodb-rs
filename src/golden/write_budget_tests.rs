@@ -90,7 +90,7 @@ async fn readings_write_pressure(kind: model::Kind) -> Result<()> {
             "{kind:?} history_available={} global_available={} old_index={}",
             history_limit - used,
             global_limit - used_global,
-            old.roots().estimated_bytes
+            old.roots().estimated_bytes()
         );
         let result = async { op.submit(&t)?.wait().await }.await;
         let expected = if remaining == 0 {
@@ -111,7 +111,7 @@ async fn readings_write_pressure(kind: model::Kind) -> Result<()> {
             println!(
                 "decided_charge={} new_index={}",
                 t.golden_retained_bytes() - used,
-                t.read_view()?.roots().estimated_bytes
+                t.read_view()?.roots().estimated_bytes()
             );
             if kind == model::Kind::Delete {
                 "0"
@@ -183,8 +183,8 @@ async fn partial_update_charges_only_matched_assignments() -> Result<()> {
         println!(
             "update sample={sample:?} affected={} retained={charge} old_index={} new_index={}",
             receipt.original.affected_rows,
-            old.roots().estimated_bytes,
-            t.read_view()?.roots().estimated_bytes
+            old.roots().estimated_bytes(),
+            t.read_view()?.roots().estimated_bytes()
         );
         charges.push(charge);
         drop(old);

@@ -205,8 +205,7 @@ fn t7_covered_deletion_and_overlay_union_matches_model() {
                     .unwrap();
             }
             let overlay = roots
-                .base_overlay()
-                .get(&FileKey::from_file(state.data()))
+                .overlay_for(&FileKey::from_file(state.data()))
                 .unwrap();
             let covered = sets[2].iter().copied().collect::<Vec<_>>();
             let memory = QueryMemory::new(&QueryConfig::default()).unwrap();

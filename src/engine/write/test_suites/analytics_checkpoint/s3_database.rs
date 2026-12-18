@@ -185,7 +185,7 @@ fn analytics_checkpoint_s3_catalog_commit_response_loss_receipts_fencing_and_res
         writer.await_queryable(committed.revision()).await.unwrap();
         let old_view = writer.read_view().unwrap();
         assert_eq!(old_view.queryable(), 1);
-        assert_eq!(old_view.roots().primary().len(), 2);
+        assert_eq!(old_view.roots().winners().len(), 2);
         assert!(old_view.base_manifest().is_some());
         let local = writer.request_checkpoint().unwrap().wait().await.unwrap();
         assert_eq!(local.target, committed.revision());
@@ -228,8 +228,7 @@ fn analytics_checkpoint_s3_catalog_commit_response_loss_receipts_fencing_and_res
         assert_eq!(new_view.base_manifest(), old_view.base_manifest());
         let versions = |view: &kivodb::write::ReadView| {
             view.roots()
-                .primary()
-                .iter()
+                .winners()
                 .map(|(k, v)| (k.clone(), v.stamp, v.location.map(|p| p.row)))
                 .collect::<Vec<_>>()
         };
@@ -414,7 +413,7 @@ fn analytics_checkpoint_s3_rust_checkpoint_response_loss_close_and_fenced_reopen
                     db.close().await.unwrap();
                 }
             }
-            assert_eq!(old.roots().primary().len(), 2);
+            assert_eq!(old.roots().winners().len(), 2);
             // A cached original result remains usable. Otherwise Close requires
             // reopen before reading the persisted Operation directory.
             match writer.resolve_operation(put.operation.clone()).await {
@@ -441,7 +440,7 @@ fn analytics_checkpoint_s3_rust_checkpoint_response_loss_close_and_fenced_reopen
             reopened.close().await.unwrap();
             assert_eq!(view.base_manifest(), Some(&pinned_manifest));
             assert_eq!(view.checkpoint(), put.revision().revision);
-            assert_eq!(old.roots().primary().len(), 2);
+            assert_eq!(old.roots().winners().len(), 2);
             let final_db=Database::open(store(&cfg),cfg,"checkpoint".into()).await.unwrap();
             assert_eq!(final_db.catalog().resolve_drop("drop_records".into()).await.unwrap(),dropped);
             assert!(matches!(final_db.catalog().open_table("records").await,Err(CatalogError::NotFound)));

@@ -96,7 +96,7 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
     assert_eq!(compacted.operations, snapshot.operations);
     assert_eq!(compacted.revisions, snapshot.revisions);
     assert_ne!(compacted.generation, snapshot.generation);
-    assert_eq!(view.roots().base_overlay().len(), 1);
+    assert_eq!(view.roots().overlays().len(), 1);
     assert_eq!(
         table.inner.analytics_full_rebases.load(Ordering::Relaxed),
         full_rebases
@@ -105,8 +105,11 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
         table.inner.analytics_overlay_rows.load(Ordering::Relaxed),
         1
     );
-    for (key, value) in before_remap.roots().primary() {
-        assert!(Arc::ptr_eq(value, view.roots().primary().get(key).unwrap()));
+    for (key, value) in before_remap.roots().winners() {
+        assert!(Arc::ptr_eq(
+            value,
+            view.roots().winner(key.as_bytes()).unwrap()
+        ));
     }
     let output_files = fixture_files(&reader, compacted.clone()).await;
     // One input and one mapped row cost 4,352 bytes before the bitmap.
@@ -686,7 +689,7 @@ async fn same_checkpoint_remaps_assignments_without_a_deletion_overlay() {
         .unwrap();
     table.await_queryable(result.revision()).await.unwrap();
     let old = table.read_view().unwrap();
-    assert!(old.roots().base_overlay().is_empty());
+    assert!(old.roots().overlays().next().is_none());
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     table.inner.release_maintenance();
     let new = table.read_view().unwrap();

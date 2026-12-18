@@ -227,16 +227,32 @@ async fn t16_visible_counts_follow_model_through_storage_transitions() {
     );
     check(&table, &model, "Tail only").await;
     checkpoint(&table).await;
-    assert!(table.read_view().unwrap().roots().live().is_empty());
+    assert!(
+        table
+            .read_view()
+            .unwrap()
+            .roots()
+            .live_pages()
+            .next()
+            .is_none()
+    );
     check(&table, &model, "base only").await;
     delete(&table, &mut model, vec![2, 7]).await;
     check(&table, &model, "deletes").await;
     put(&table, &mut model, vec![1, 3, 15]).await;
-    assert!(!table.read_view().unwrap().roots().base_overlay().is_empty());
+    assert!(
+        !table
+            .read_view()
+            .unwrap()
+            .roots()
+            .overlays()
+            .next()
+            .is_none()
+    );
     check(&table, &model, "FileOverlay updates").await;
     checkpoint(&table).await;
     let view = table.read_view().unwrap();
-    assert!(view.roots().base_overlay().is_empty());
+    assert!(view.roots().overlays().next().is_none());
     assert!(
         view.directories()
             .unwrap()
@@ -326,11 +342,11 @@ async fn t16_one_tail_revision_crosses_page_boundary() {
     table.await_queryable(token.revision()).await.unwrap();
     assert_eq!(token.revision().revision, 1);
     let view = table.read_view().unwrap();
-    assert!(view.roots().live().len() > 1);
+    assert!(view.roots().live_pages().len() > 1);
     assert!(
         view.roots()
-            .live()
-            .keys()
+            .live_pages()
+            .map(|(key, _)| key)
             .all(|id| id.revision == token.revision().revision)
     );
     drop(view);
@@ -555,12 +571,7 @@ async fn t16_count_pins_its_snapshot_and_rejects_overlay_underflow() {
     // than the physical file contains; the published index remains unchanged.
     let mut view = (*table.read_view().unwrap()).clone();
     let roots = Arc::make_mut(&mut view.roots);
-    let key = roots.overlay.keys().next().unwrap().clone();
-    let overlay = roots.overlay.get_mut(&key).unwrap();
-    for i in 0..3 {
-        overlay.insert(i).unwrap();
-    }
-    overlay.duplicate_page_for_corruption_test();
+    roots.corrupt_overlay_count();
     let invalid = QuerySnapshot::new(Arc::new(view), None);
     assert!(matches!(
         invalid.visible_rows().count(),
@@ -659,9 +670,8 @@ async fn scattered_storage_masks_retain_the_pinned_generation() {
         let pinned = table.read_view().unwrap();
         let count = pinned
             .roots()
-            .base_overlay()
-            .values()
-            .map(|file| file.cardinality())
+            .overlays()
+            .map(|(_, file)| file.cardinality())
             .sum::<u64>();
         let keys = tests::batch(group.clone()).records.project(&[0]).unwrap();
         let receipt = table
@@ -678,14 +688,13 @@ async fn scattered_storage_masks_retain_the_pinned_generation() {
         assert_eq!(
             pinned
                 .roots()
-                .base_overlay()
-                .values()
-                .map(|file| file.cardinality())
+                .overlays()
+                .map(|(_, file)| file.cardinality())
                 .sum::<u64>(),
             count
         );
         let view = table.read_view().unwrap();
-        assert_eq!(view.roots().base_overlay().len(), 100);
+        assert_eq!(view.roots().overlays().len(), 100);
         assert!(view.roots().generations().iter().all(|owner| {
             owner
                 .get()

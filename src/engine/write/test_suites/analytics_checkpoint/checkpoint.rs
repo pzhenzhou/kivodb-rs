@@ -184,10 +184,16 @@ async fn analytics_checkpoint_incremental_rebase_results_and_file_reuse() {
     assert_eq!(published, first.revision());
     let view = table.read_view().unwrap();
     assert_eq!(view.queryable(), survivor.original.revision);
-    assert_eq!(view.roots().base_overlay().len(), 1);
+    assert_eq!(view.roots().overlays().len(), 1);
     assert_eq!(old.checkpoint(), 0);
     let base = view.directories().unwrap().clone();
-    let old_key = view.roots().base_overlay().keys().next().unwrap().clone();
+    let old_key = view
+        .roots()
+        .overlays()
+        .map(|(key, _)| key)
+        .next()
+        .unwrap()
+        .clone();
     let first_file = base
         .files
         .as_ref()
@@ -235,7 +241,7 @@ async fn analytics_checkpoint_incremental_rebase_results_and_file_reuse() {
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     let next = table.read_view().unwrap();
     assert_eq!(next.checkpoint(), survivor.original.revision);
-    assert!(next.roots().primary().is_empty());
+    assert!(next.roots().has_no_winners());
     assert_ne!(base.files, next.directories().unwrap().files);
     table.discard_local_checkpoint().await.unwrap();
     let third = table.put(batch(vec![1, 1])).await.unwrap();
@@ -582,7 +588,7 @@ async fn incremental_anchors_checkpoint_multiple_bounded_rounds_and_release_memo
     );
     let view = table.read_view().unwrap();
     assert_eq!(view.checkpoint(), final_rev.revision);
-    assert!(view.roots().primary().is_empty());
+    assert!(view.roots().has_no_winners());
     assert!(view.directories().unwrap().generation >= 4);
     assert!(
         table
@@ -663,7 +669,7 @@ async fn checkpoint_resets_anchor_counters_and_preresolves_survivors_without_tin
 
     let view = table.read_view().unwrap();
     assert_eq!(view.checkpoint(), final_rev.revision);
-    assert!(view.roots().primary().is_empty());
+    assert!(view.roots().has_no_winners());
     drop(view);
     assert_eq!(table.golden_retained_bytes(), 0);
     let report = table.close().await.unwrap();

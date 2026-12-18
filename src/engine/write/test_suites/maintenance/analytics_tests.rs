@@ -232,7 +232,13 @@ async fn analytics_q_lookup_overlay_atomicity_retries_and_old_pins() {
     table.await_queryable(first.revision()).await.unwrap();
     let before = table.read_view().unwrap();
     assert!(before.history_format().is_some());
-    let key = before.roots().primary().keys().next().unwrap().clone();
+    let key = before
+        .roots()
+        .winners()
+        .map(|(key, _)| key)
+        .next()
+        .unwrap()
+        .clone();
     let base_location = location(&table.inner.definition);
     let file_key = base_location.file_key.clone();
     source
@@ -263,24 +269,30 @@ async fn analytics_q_lookup_overlay_atomicity_retries_and_old_pins() {
     // Put completed at I while Q's base read remains blocked.
     assert_eq!(table.progress().unwrap().ingested().revision, 2);
     assert_eq!(table.read_view().unwrap().queryable(), 1);
-    assert!(old.roots().base_overlay().is_empty());
+    assert!(old.roots().overlays().next().is_none());
     assert_eq!(source.requests.lock().unwrap()[0].len(), 2);
     source.hold.store(false, Ordering::Release);
     source.release.add_permits(1);
     table.await_queryable(second.revision()).await.unwrap();
     let current = table.read_view().unwrap();
-    assert_eq!(current.roots().base_overlay()[&file_key].cardinality(), 1);
-    assert!(current.roots().base_overlay()[&file_key].page_mask(0)(0).unwrap());
     assert_eq!(
         current
             .roots()
-            .live()
-            .values()
-            .map(|p| p.cardinality())
+            .overlay_for(&file_key)
+            .unwrap()
+            .cardinality(),
+        1
+    );
+    assert!(current.roots().overlay_for(&file_key).unwrap().page_mask(0)(0).unwrap());
+    assert_eq!(
+        current
+            .roots()
+            .live_pages()
+            .map(|(_, p)| p.cardinality())
             .sum::<u64>(),
         2
     );
-    assert!(old.roots().base_overlay().is_empty());
+    assert!(old.roots().overlays().next().is_none());
     let calls = source.requests.lock().unwrap().len();
     let third = table.put(batch(vec![7])).await.unwrap();
     table.await_queryable(third.revision()).await.unwrap();
@@ -292,9 +304,8 @@ async fn analytics_q_lookup_overlay_atomicity_retries_and_old_pins() {
     assert_eq!(
         current
             .roots()
-            .live()
-            .values()
-            .map(|p| p.cardinality())
+            .live_pages()
+            .map(|(_, p)| p.cardinality())
             .sum::<u64>(),
         2
     );
@@ -330,7 +341,14 @@ async fn analytics_q_lookup_overlay_atomicity_retries_and_old_pins() {
     until(|| table.read_view().unwrap().queryable() == 5).await;
     table.await_queryable(fifth.revision()).await.unwrap();
     table.close().await.unwrap();
-    assert_eq!(current.roots().base_overlay()[&file_key].cardinality(), 1);
+    assert_eq!(
+        current
+            .roots()
+            .overlay_for(&file_key)
+            .unwrap()
+            .cardinality(),
+        1
+    );
     service.wal.close().await.unwrap();
 }
 
@@ -381,8 +399,7 @@ async fn analytics_q_failure_interval_model_stale_capture_and_close() {
         }
         let actual = view
             .roots()
-            .primary()
-            .iter()
+            .winners()
             .map(|(key, v)| {
                 let raw: [u8; 8] = key.as_bytes()[2..10].try_into().unwrap();
                 let id = (u64::from_be_bytes(raw) ^ (1 << 63)) as i64;
@@ -393,9 +410,8 @@ async fn analytics_q_failure_interval_model_stale_capture_and_close() {
         assert_eq!(actual, model);
         assert_eq!(
             view.roots()
-                .live()
-                .values()
-                .map(|p| p.cardinality())
+                .live_pages()
+                .map(|(_, p)| p.cardinality())
                 .sum::<u64>(),
             model.len() as u64
         );
@@ -424,7 +440,7 @@ async fn analytics_q_failure_interval_model_stale_capture_and_close() {
     source.hold.store(false, Ordering::Release);
     source.release.add_permits(1);
     close.await.unwrap().unwrap();
-    assert_eq!(old.roots().primary().len(), model.len());
+    assert_eq!(old.roots().winners().len(), model.len());
     service.wal.close().await.unwrap();
 }
 
@@ -520,7 +536,7 @@ async fn t_resolve_base_looks_up_only_new_keys_and_rebased_resolves_all() {
     let looked_up: usize = source.requests.lock().unwrap().iter().map(Vec::len).sum();
     assert_eq!(
         looked_up, 5,
-        "resolve_base must look up only the 5 keys absent from previous.primary()"
+        "resolve_base must look up only the 5 keys absent from the previous winners"
     );
 
     // A new base resolves all distinct winners, even those unchanged by the last turn.

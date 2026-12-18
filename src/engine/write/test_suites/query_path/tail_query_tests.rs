@@ -177,7 +177,7 @@ async fn a2_tail_groups_skip_overwritten_pages_and_empty_tables() {
     put(&table, batch(vec![4])).await;
     model.insert(4, 3);
     let snapshot = table.capture(Visibility::Indexed).unwrap();
-    assert_eq!(snapshot.view().roots().live().len(), 2);
+    assert_eq!(snapshot.view().roots().live_pages().len(), 2);
     let plan = table
         .inner
         .service

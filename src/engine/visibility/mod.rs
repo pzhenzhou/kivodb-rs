@@ -63,7 +63,7 @@ impl ReadView {
 
     /// A base candidate is hidden by any tail mutation, including a tombstone.
     pub fn screens_base(&self, primary: &EncodedKey) -> bool {
-        self.roots.primary().contains_key(primary)
+        self.roots.winner(primary.as_bytes()).is_some()
     }
 
     /// Candidate screening uses this view only. Raw ingestion after Q is ineligible.
@@ -73,7 +73,7 @@ impl ReadView {
         stamp: VersionStamp,
         location: MemRef,
     ) -> bool {
-        self.roots.primary().get(primary).is_some_and(|v| {
+        self.roots.winner(primary.as_bytes()).is_some_and(|v| {
             v.stamp == stamp
                 && v.location == Some(location)
                 && v.kind == crate::domain::record::MutationKind::Put

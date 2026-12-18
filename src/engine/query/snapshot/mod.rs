@@ -450,8 +450,7 @@ pub(crate) struct Hidden {
 impl Hidden {
     pub(crate) fn covers(&self, key: &EncodedKey) -> bool {
         self.roots
-            .primary()
-            .get(key)
+            .winner(key.as_bytes())
             .is_some_and(|version| version.stamp.revision > self.after)
     }
 }
@@ -490,11 +489,7 @@ impl VisibleRows<'_> {
                     .row_count()
                     .checked_sub(file.deleted().cardinality())
                     .ok_or_else(|| failure::corrupt("visible row count underflow"))?;
-                if let Some(overlay) = view
-                    .roots
-                    .base_overlay()
-                    .get(&FileKey::from_file(file.data()))
-                {
+                if let Some(overlay) = view.roots.overlay_for(&FileKey::from_file(file.data())) {
                     {
                         visible = visible
                             .checked_sub(overlay.cardinality())
@@ -506,7 +501,7 @@ impl VisibleRows<'_> {
                     .ok_or_else(|| failure::corrupt("visible row count overflow"))?;
             }
         }
-        for live in view.roots.live().values() {
+        for (_, live) in view.roots.live_pages() {
             rows = rows
                 .checked_add(live.cardinality())
                 .ok_or_else(|| failure::corrupt("visible row count overflow"))?;
@@ -520,7 +515,7 @@ impl VisibleRows<'_> {
     /// The visibility of one base file of this snapshot's manifest.
     pub(crate) fn file(&self, file: FileState) -> FileVisibility {
         let key = FileKey::from_file(file.data());
-        let overlay = self.parts.view.roots.base_overlay().get(&key).cloned();
+        let overlay = self.parts.view.roots.overlay_for(&key).cloned();
         let delta = match &self.parts.delta {
             Delta::Resolved { coverage, .. } => match coverage {
                 BaseCoverage::Empty => DeltaCoverage::None,
@@ -556,8 +551,7 @@ impl VisibleRows<'_> {
         self.parts
             .view
             .roots
-            .live()
-            .iter()
+            .live_pages()
             .filter(|(_, live)| live.cardinality() != 0)
             .map(|(&id, live)| TailPage {
                 id,

@@ -531,11 +531,7 @@ impl WriteTable {
             {
                 let mut fresh = 0;
                 for m in mutations {
-                    if !roots
-                        .roots()
-                        .primary()
-                        .contains_key(m.primary_key.as_slice())
-                    {
+                    if roots.roots().winner(m.primary_key.as_slice()).is_none() {
                         fresh += 1;
                     }
                 }

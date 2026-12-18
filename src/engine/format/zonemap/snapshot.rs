@@ -87,9 +87,7 @@ impl Snapshot {
 
     pub(crate) fn materialize(&self, row: FileRow<'_>) -> Result<FileState, FormatError> {
         #[cfg(test)]
-        self.directory
-            .materialized
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.directory.record_materialized();
         let entry = self.directory.shards[row.position.shard].shard.entry(
             &self.layout,
             row.position.row,

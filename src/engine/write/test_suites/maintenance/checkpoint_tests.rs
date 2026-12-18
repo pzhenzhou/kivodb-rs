@@ -163,7 +163,7 @@ async fn incremental_checkpoint_keeps_winners_and_original_results() {
             .any(|value| value.stamp.revision == 2 && value.stamp.mutation_ordinal == 0)
     );
     assert_eq!(old.checkpoint(), 0);
-    assert_eq!(old.roots().primary().len(), 2);
+    assert_eq!(old.roots().winners().len(), 2);
     let manifest = objects
         .objects
         .lock()

@@ -147,17 +147,21 @@ impl FileOverlay {
         Self::PAGE_ROOT.saturating_add(sparse.min(dense))
     }
 
-    #[cfg(test)]
-    pub(crate) fn duplicate_page_for_corruption_test(&mut self) {
-        self.pages.insert(1, self.pages[&0].clone());
-    }
-
     pub(crate) fn empty(root: &crate::format::SelectionRoot) -> Self {
         Self {
             remap_lease: None,
             domain: crate::format::row_selection::Domain::from_root(root),
             pages: OrdMap::new(),
         }
+    }
+}
+
+/// Pin the winner keys while rebase updates coverage on the same snapshot.
+pub(crate) struct RebaseKeys(OrdMap<EncodedKey, Arc<TailVersion>>);
+
+impl RebaseKeys {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &EncodedKey> {
+        self.0.keys()
     }
 }
 
@@ -169,10 +173,10 @@ pub struct IndexSnapshot {
     charges: imbl::Vector<(u64, Arc<crate::resources::Lease>)>,
     handoff: Option<Arc<crate::resources::Lease>>,
     predecessors: Option<super::base::Predecessors>,
-    pub(crate) primary: OrdMap<EncodedKey, Arc<TailVersion>>,
+    primary: OrdMap<EncodedKey, Arc<TailVersion>>,
     live: OrdMap<MemPageId, Arc<LivePage>>,
-    pub(crate) overlay: OrdMap<crate::format::page::FileKey, FileOverlay>,
-    pub(crate) estimated_bytes: u64,
+    overlay: OrdMap<crate::format::page::FileKey, FileOverlay>,
+    estimated_bytes: u64,
 }
 impl IndexSnapshot {
     const ROOT_BYTES: u64 = 64 << 10;
@@ -405,8 +409,31 @@ impl IndexSnapshot {
         self.primary.insert(key, version);
     }
 
-    pub fn primary(&self) -> &OrdMap<EncodedKey, Arc<TailVersion>> {
-        &self.primary
+    pub(crate) fn winner(&self, key: &[u8]) -> Option<&Arc<TailVersion>> {
+        self.primary.get(key)
+    }
+
+    pub(crate) fn winner_key(&self, key: &[u8]) -> Option<&EncodedKey> {
+        self.primary.get_key_value(key).map(|(key, _)| key)
+    }
+
+    pub(crate) fn winners(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&EncodedKey, &Arc<TailVersion>)> {
+        self.primary.iter()
+    }
+
+    pub(crate) fn has_no_winners(&self) -> bool {
+        self.primary.is_empty()
+    }
+
+    pub(crate) fn rebase_keys(&self) -> RebaseKeys {
+        RebaseKeys(self.primary.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn estimated_bytes(&self) -> u64 {
+        self.estimated_bytes
     }
 
     pub(crate) fn hidden_at(&self, file: &crate::format::page::FileKey, ordinal: u64) -> bool {
@@ -415,8 +442,24 @@ impl IndexSnapshot {
         })
     }
 
-    pub fn base_overlay(&self) -> &OrdMap<crate::format::page::FileKey, FileOverlay> {
-        &self.overlay
+    pub(crate) fn overlay_for(&self, file: &crate::format::page::FileKey) -> Option<&FileOverlay> {
+        self.overlay.get(file)
+    }
+
+    pub(crate) fn overlays(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&crate::format::page::FileKey, &FileOverlay)> {
+        self.overlay.iter()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_overlay_count(&mut self) {
+        let key = self.overlay.keys().next().unwrap().clone();
+        let overlay = self.overlay.get_mut(&key).unwrap();
+        for i in 0..3 {
+            overlay.insert(i).unwrap();
+        }
+        overlay.pages.insert(1, overlay.pages[&0].clone());
     }
 
     /// Count paths and tile storage once per generation, even when logical
@@ -613,8 +656,24 @@ impl IndexSnapshot {
     }
 
     /// Live raw-run positions at this complete Q prefix. No predicate postings.
-    pub fn live(&self) -> &OrdMap<MemPageId, Arc<LivePage>> {
-        &self.live
+    pub(crate) fn live_pages(&self) -> impl ExactSizeIterator<Item = (&MemPageId, &Arc<LivePage>)> {
+        self.live.iter()
+    }
+
+    pub(crate) fn live_page(&self, id: &MemPageId) -> Option<&Arc<LivePage>> {
+        self.live.get(id)
+    }
+
+    fn install_live_page(&mut self, id: MemPageId, page: LivePage) {
+        if let Some(old) = self.live.get(&id) {
+            self.estimated_bytes = self.estimated_bytes.saturating_sub(old.bytes());
+        }
+        if page.cardinality() == 0 {
+            self.live.remove(&id);
+        } else {
+            self.estimated_bytes = self.estimated_bytes.saturating_add(page.bytes());
+            self.live.insert(id, Arc::new(page));
+        }
     }
 }
 
@@ -626,6 +685,16 @@ struct Builder {
     revision_live_bytes: u64,
 }
 impl Builder {
+    fn new(previous: &IndexSnapshot, limit: u64) -> Self {
+        Self {
+            roots: previous.clone(),
+            dirty: HashMap::new(),
+            work: 0,
+            limit,
+            revision_live_bytes: 0,
+        }
+    }
+
     fn charge(&mut self, bytes: u64) -> Result<(), EngineError> {
         self.work = self.work.saturating_add(bytes);
         if self.work > self.limit {
@@ -636,21 +705,26 @@ impl Builder {
         Ok(())
     }
 
+    fn prepare_live_page(&mut self, id: MemPageId, rows: u64) -> Result<(), EngineError> {
+        let old = self.roots.live_page(&id).cloned();
+        let page_bytes = LivePage::allocation_bytes(rows, id.page)? + 256;
+        self.charge(page_bytes)?;
+        self.revision_live_bytes = self.revision_live_bytes.saturating_add(page_bytes);
+        let page = match old {
+            Some(p) => p.as_ref().clone(),
+            None => LivePage::empty_for(rows, id.page).map_err(index_error)?,
+        };
+        self.dirty.insert(id, page);
+        Ok(())
+    }
+
     fn memberships(&mut self, version: &Arc<TailVersion>, insert: bool) -> Result<(), EngineError> {
         let Some(location) = version.location else {
             return Ok(());
         };
         let id = location.page_id();
         if !self.dirty.contains_key(&id) {
-            let old = self.roots.live.get(&id).cloned();
-            let page_bytes = LivePage::allocation_bytes(version.rows, id.page)? + 256;
-            self.charge(page_bytes)?;
-            self.revision_live_bytes = self.revision_live_bytes.saturating_add(page_bytes);
-            let page = match old {
-                Some(p) => p.as_ref().clone(),
-                None => LivePage::empty_for(version.rows, id.page).map_err(index_error)?,
-            };
-            self.dirty.insert(id, page);
+            self.prepare_live_page(id, version.rows)?;
         }
         self.dirty
             .get_mut(&id)
@@ -662,16 +736,7 @@ impl Builder {
 
     fn finish(mut self) -> IndexSnapshot {
         for (id, page) in self.dirty {
-            if let Some(old) = self.roots.live.get(&id) {
-                self.roots.estimated_bytes = self.roots.estimated_bytes.saturating_sub(old.bytes());
-            }
-            if page.cardinality() == 0 {
-                self.roots.live.remove(&id);
-            } else {
-                self.roots.estimated_bytes =
-                    self.roots.estimated_bytes.saturating_add(page.bytes());
-                self.roots.live.insert(id, Arc::new(page));
-            }
+            self.roots.install_live_page(id, page);
         }
         self.roots
     }
@@ -710,7 +775,7 @@ pub(crate) fn build(
     config: &WriteConfig,
     stopped: impl Fn() -> bool,
 ) -> Result<Built, EngineError> {
-    build_at(previous, def, None, pin, config, stopped)
+    previous.build_mode(def, None, pin, config, stopped, true)
 }
 pub(crate) fn build_at(
     previous: &IndexSnapshot,
@@ -720,7 +785,7 @@ pub(crate) fn build_at(
     config: &WriteConfig,
     stopped: impl Fn() -> bool,
 ) -> Result<Built, EngineError> {
-    build_mode(previous, def, dirs, pin, config, stopped, true)
+    previous.build_mode(def, dirs, pin, config, stopped, true)
 }
 #[cfg(test)]
 pub(crate) fn build_sequential(
@@ -729,238 +794,238 @@ pub(crate) fn build_sequential(
     pin: &RunPin,
     config: &WriteConfig,
 ) -> Result<Built, EngineError> {
-    build_mode(previous, def, None, pin, config, || false, false)
+    previous.build_mode(def, None, pin, config, || false, false)
 }
-fn build_mode(
-    previous: &IndexSnapshot,
-    def: &TableDef,
-    dirs: Option<&crate::directory::DirectorySnapshot>,
-    pin: &RunPin,
-    config: &WriteConfig,
-    stopped: impl Fn() -> bool,
-    reduce: bool,
-) -> Result<Built, EngineError> {
-    let start = Instant::now();
-    let mut builder = Builder {
-        roots: previous.clone(),
-        dirty: HashMap::new(),
-        work: 0,
-        limit: config.index_workspace_bytes,
-        revision_live_bytes: 0,
-    };
-    let codec = KeyCodec::new(def.limits());
-    let mut through = pin.interval().0;
-    let mut revisions = 0;
-    let mut rows = 0;
-    #[cfg(test)]
-    let mut edits = 0;
-    let mut bytes: u64 = 0;
-    let mut reserved_workspace = 0_u64;
-    let mut shrinks = Vec::new();
-    let mut retained_bytes = 0_u64;
-    let mut new_keys = Vec::new();
-    for raw in pin.records() {
-        builder.revision_live_bytes = 0;
-        let mut rev_rows = 0_u64;
-        let mut rev_entry_cost = 0_u64;
-        let record = &raw.record;
-        if record.revision != through + 1 || record.schema_version != def.schema_version() {
-            return Err(corrupt("index input revision/schema gap"));
-        }
-        let size = raw.logical_bytes();
-        if raw.q_workspace > config.index_workspace_bytes {
-            return Err(EngineError::ResourceExhausted {
-                resource: "single revision Q workspace",
-            });
-        }
-        if revisions > 0
-            && config.index_turn_full(revisions, bytes.saturating_add(size), start.elapsed())
-        {
-            break;
-        }
-        if revisions > 0
-            && reserved_workspace.saturating_add(raw.q_workspace) > config.index_workspace_bytes
-        {
-            break;
-        }
-        reserved_workspace = reserved_workspace.saturating_add(raw.q_workspace);
-        builder.charge(size)?;
-        if stopped() {
-            return Err(EngineError::Closed);
-        }
-        match &record.body {
-            RecordBody::Schema { definition } => {
-                if serde_json::to_value(def).map_err(index_error)? != definition.definition {
-                    return Err(corrupt("unsupported index schema transition"));
-                }
+
+impl IndexSnapshot {
+    fn build_mode(
+        &self,
+        def: &TableDef,
+        dirs: Option<&crate::directory::DirectorySnapshot>,
+        pin: &RunPin,
+        config: &WriteConfig,
+        stopped: impl Fn() -> bool,
+        reduce: bool,
+    ) -> Result<Built, EngineError> {
+        let start = Instant::now();
+        let mut builder = Builder::new(self, config.index_workspace_bytes);
+        let codec = KeyCodec::new(def.limits());
+        let mut through = pin.interval().0;
+        let mut revisions = 0;
+        let mut rows = 0;
+        #[cfg(test)]
+        let mut edits = 0;
+        let mut bytes: u64 = 0;
+        let mut reserved_workspace = 0_u64;
+        let mut shrinks = Vec::new();
+        let mut retained_bytes = 0_u64;
+        let mut new_keys = Vec::new();
+        for raw in pin.records() {
+            builder.revision_live_bytes = 0;
+            let mut rev_rows = 0_u64;
+            let mut rev_entry_cost = 0_u64;
+            let record = &raw.record;
+            if record.revision != through + 1 || record.schema_version != def.schema_version() {
+                return Err(corrupt("index input revision/schema gap"));
             }
-            RecordBody::Data {
-                mutations, payload, ..
-            } => {
-                if let Some(batch) = payload
-                    && mutations
-                        .first()
-                        .is_some_and(|m| m.kind == MutationKind::Assign)
-                {
-                    rev_entry_cost =
-                        builder
-                            .roots
-                            .assign(def, dirs, mutations, batch, builder.limit)?;
-                    rows += mutations.len() as u64;
-                    rev_rows = mutations.len() as u64;
-                } else {
-                    if let Some(batch) = payload {
-                        builder.roots.establish(def, record.revision, batch);
+            let size = raw.logical_bytes();
+            if raw.q_workspace > config.index_workspace_bytes {
+                return Err(EngineError::ResourceExhausted {
+                    resource: "single revision Q workspace",
+                });
+            }
+            if revisions > 0
+                && config.index_turn_full(revisions, bytes.saturating_add(size), start.elapsed())
+            {
+                break;
+            }
+            if revisions > 0
+                && reserved_workspace.saturating_add(raw.q_workspace) > config.index_workspace_bytes
+            {
+                break;
+            }
+            reserved_workspace = reserved_workspace.saturating_add(raw.q_workspace);
+            builder.charge(size)?;
+            if stopped() {
+                return Err(EngineError::Closed);
+            }
+            match &record.body {
+                RecordBody::Schema { definition } => {
+                    if serde_json::to_value(def).map_err(index_error)? != definition.definition {
+                        return Err(corrupt("unsupported index schema transition"));
                     }
-                    let bound = payload
-                        .as_ref()
-                        .map(|b| codec.bind(def, b))
-                        .transpose()
-                        .map_err(key_error)?;
-                    // Strictly ordered keys are unique. Other revisions retain one
-                    // final position per PK while validation still visits every row.
-                    let reduce = reduce
-                        && mutations.len() > 1
-                        && !mutations
-                            .windows(2)
-                            .all(|pair| pair[0].primary_key < pair[1].primary_key);
-                    let mut finals = HashMap::new();
-                    if reduce {
-                        for (ordinal, mutation) in mutations.iter().enumerate() {
-                            builder.charge(mutation.primary_key.len() as u64 + 64)?;
-                            finals.insert(mutation.primary_key.as_slice(), ordinal);
+                }
+                RecordBody::Data {
+                    mutations, payload, ..
+                } => {
+                    if let Some(batch) = payload
+                        && mutations
+                            .first()
+                            .is_some_and(|m| m.kind == MutationKind::Assign)
+                    {
+                        rev_entry_cost =
+                            builder
+                                .roots
+                                .assign(def, dirs, mutations, batch, builder.limit)?;
+                        rows += mutations.len() as u64;
+                        rev_rows = mutations.len() as u64;
+                    } else {
+                        if let Some(batch) = payload {
+                            builder.roots.establish(def, record.revision, batch);
                         }
-                    }
-                    let has_duplicates = reduce && finals.len() < mutations.len();
-                    for (ordinal, mutation) in mutations.iter().enumerate() {
-                        if ordinal % 256 == 0 && stopped() {
-                            return Err(EngineError::Closed);
-                        }
-                        let stamp = VersionStamp {
-                            revision: record.revision,
-                            mutation_ordinal: ordinal as u64,
-                        };
-                        let primary = EncodedKey::from_record(&mutation.primary_key)?;
-                        let keys = if mutation.kind == MutationKind::Put {
-                            let key = bound
-                                .as_ref()
-                                .ok_or_else(|| corrupt("missing index payload"))?
-                                .encode_row_bounded(
-                                    mutation
-                                        .payload_row
-                                        .ok_or_else(|| corrupt("missing payload ordinal"))?,
-                                    usize::try_from(builder.limit.saturating_sub(builder.work) / 2)
-                                        .unwrap_or(usize::MAX),
-                                )
-                                .map_err(key_error)?;
-                            if key.primary != primary {
-                                return Err(corrupt("index PK differs from decided mutation"));
+                        let bound = payload
+                            .as_ref()
+                            .map(|b| codec.bind(def, b))
+                            .transpose()
+                            .map_err(key_error)?;
+                        // Strictly ordered keys are unique. Other revisions retain one
+                        // final position per PK while validation still visits every row.
+                        let reduce = reduce
+                            && mutations.len() > 1
+                            && !mutations
+                                .windows(2)
+                                .all(|pair| pair[0].primary_key < pair[1].primary_key);
+                        let mut finals = HashMap::new();
+                        if reduce {
+                            for (ordinal, mutation) in mutations.iter().enumerate() {
+                                builder.charge(mutation.primary_key.len() as u64 + 64)?;
+                                finals.insert(mutation.primary_key.as_slice(), ordinal);
                             }
-                            Some(Arc::new(key))
-                        } else {
-                            None
-                        };
-                        if builder
-                            .roots
-                            .primary
-                            .get(&primary)
-                            .is_some_and(|old| stamp <= old.stamp)
-                        {
-                            return Err(corrupt("non-increasing mutation stamp"));
                         }
-                        rows += 1;
-                        if has_duplicates
-                            && finals.get(mutation.primary_key.as_slice()) != Some(&ordinal)
-                        {
-                            continue;
-                        }
-                        let cost = 128
-                            + mutation.primary_key.len() as u64
-                            + keys.as_ref().map_or(0, |k| {
-                                k.named
-                                    .iter()
-                                    .map(|(_, k)| k.as_bytes().len() as u64 + 48)
-                                    .sum::<u64>()
-                                    + k.fields
+                        let has_duplicates = reduce && finals.len() < mutations.len();
+                        for (ordinal, mutation) in mutations.iter().enumerate() {
+                            if ordinal % 256 == 0 && stopped() {
+                                return Err(EngineError::Closed);
+                            }
+                            let stamp = VersionStamp {
+                                revision: record.revision,
+                                mutation_ordinal: ordinal as u64,
+                            };
+                            let primary = EncodedKey::from_record(&mutation.primary_key)?;
+                            let keys = if mutation.kind == MutationKind::Put {
+                                let key = bound
+                                    .as_ref()
+                                    .ok_or_else(|| corrupt("missing index payload"))?
+                                    .encode_row_bounded(
+                                        mutation
+                                            .payload_row
+                                            .ok_or_else(|| corrupt("missing payload ordinal"))?,
+                                        usize::try_from(
+                                            builder.limit.saturating_sub(builder.work) / 2,
+                                        )
+                                        .unwrap_or(usize::MAX),
+                                    )
+                                    .map_err(key_error)?;
+                                if key.primary != primary {
+                                    return Err(corrupt("index PK differs from decided mutation"));
+                                }
+                                Some(Arc::new(key))
+                            } else {
+                                None
+                            };
+                            if builder
+                                .roots
+                                .primary
+                                .get(&primary)
+                                .is_some_and(|old| stamp <= old.stamp)
+                            {
+                                return Err(corrupt("non-increasing mutation stamp"));
+                            }
+                            rows += 1;
+                            if has_duplicates
+                                && finals.get(mutation.primary_key.as_slice()) != Some(&ordinal)
+                            {
+                                continue;
+                            }
+                            let cost = 128
+                                + mutation.primary_key.len() as u64
+                                + keys.as_ref().map_or(0, |k| {
+                                    k.named
                                         .iter()
                                         .map(|(_, k)| k.as_bytes().len() as u64 + 48)
                                         .sum::<u64>()
-                            });
-                        // Persistent path allocations consume the revision lease.
-                        // Temporary key and bitmap buffers remain in workspace.
-                        builder.charge(mutation.primary_key.len() as u64)?;
-                        if let Some(old) = builder.roots.primary.get(&primary).cloned() {
-                            if stamp <= old.stamp {
-                                return Err(corrupt("non-increasing mutation stamp"));
+                                        + k.fields
+                                            .iter()
+                                            .map(|(_, k)| k.as_bytes().len() as u64 + 48)
+                                            .sum::<u64>()
+                                });
+                            // Persistent path allocations consume the revision lease.
+                            // Temporary key and bitmap buffers remain in workspace.
+                            builder.charge(mutation.primary_key.len() as u64)?;
+                            if let Some(old) = builder.roots.primary.get(&primary).cloned() {
+                                if stamp <= old.stamp {
+                                    return Err(corrupt("non-increasing mutation stamp"));
+                                }
+                                builder.memberships(&old, false)?;
+                                builder.roots.estimated_bytes =
+                                    builder.roots.estimated_bytes.saturating_sub(old.cost);
+                            } else {
+                                builder.charge(size_of::<EncodedKey>() as u64)?;
+                                new_keys.push(primary.clone());
                             }
-                            builder.memberships(&old, false)?;
                             builder.roots.estimated_bytes =
-                                builder.roots.estimated_bytes.saturating_sub(old.cost);
-                        } else {
-                            builder.charge(size_of::<EncodedKey>() as u64)?;
-                            new_keys.push(primary.clone());
-                        }
-                        builder.roots.estimated_bytes =
-                            builder.roots.estimated_bytes.saturating_add(cost);
-                        rev_rows = rev_rows.saturating_add(1);
-                        rev_entry_cost = rev_entry_cost.saturating_add(cost);
-                        let version = Arc::new(TailVersion {
-                            stamp,
-                            kind: mutation.kind,
-                            location: mutation.payload_row.map(|row| MemRef {
-                                run: raw.run,
-                                revision: record.revision,
-                                row,
-                            }),
-                            keys,
-                            rows: payload.as_ref().map_or(0, |b| b.num_rows() as u64),
-                            cost,
-                        });
-                        builder.memberships(&version, true)?;
-                        builder.roots.replace_primary(primary, version);
-                        #[cfg(test)]
-                        {
-                            edits += 1;
+                                builder.roots.estimated_bytes.saturating_add(cost);
+                            rev_rows = rev_rows.saturating_add(1);
+                            rev_entry_cost = rev_entry_cost.saturating_add(cost);
+                            let version = Arc::new(TailVersion {
+                                stamp,
+                                kind: mutation.kind,
+                                location: mutation.payload_row.map(|row| MemRef {
+                                    run: raw.run,
+                                    revision: record.revision,
+                                    row,
+                                }),
+                                keys,
+                                rows: payload.as_ref().map_or(0, |b| b.num_rows() as u64),
+                                cost,
+                            });
+                            builder.memberships(&version, true)?;
+                            builder.roots.replace_primary(primary, version);
+                            #[cfg(test)]
+                            {
+                                edits += 1;
+                            }
                         }
                     }
                 }
             }
+            let ordmap_nodes = rev_rows.saturating_mul(96).saturating_add(4096);
+            let actual = rev_entry_cost
+                .saturating_add(builder.revision_live_bytes)
+                .saturating_add(ordmap_nodes)
+                .saturating_add(1024);
+            retained_bytes = retained_bytes.saturating_add(actual);
+            if let Some(lease) = &raw.q_lease {
+                shrinks.push((lease.clone(), actual));
+                builder
+                    .roots
+                    .charges
+                    .push_back((record.revision, lease.clone()));
+            }
+            through = record.revision;
+            revisions += 1;
+            bytes = bytes.saturating_add(size);
         }
-        let ordmap_nodes = rev_rows.saturating_mul(96).saturating_add(4096);
-        let actual = rev_entry_cost
-            .saturating_add(builder.revision_live_bytes)
-            .saturating_add(ordmap_nodes)
-            .saturating_add(1024);
-        retained_bytes = retained_bytes.saturating_add(actual);
-        if let Some(lease) = &raw.q_lease {
-            shrinks.push((lease.clone(), actual));
-            builder
-                .roots
-                .charges
-                .push_back((record.revision, lease.clone()));
-        }
-        through = record.revision;
-        revisions += 1;
-        bytes = bytes.saturating_add(size);
+        let roots = builder.finish();
+        let cpu = start.elapsed();
+        Ok(Built {
+            #[cfg(test)]
+            edits,
+            roots,
+            through,
+            revisions,
+            rows,
+            bytes,
+            cpu,
+            overrun: config.index_overrun(bytes, cpu),
+            shrinks,
+            retained_bytes,
+            overlay_bytes: 0,
+            new_keys,
+        })
     }
-    let roots = builder.finish();
-    let cpu = start.elapsed();
-    Ok(Built {
-        #[cfg(test)]
-        edits,
-        roots,
-        through,
-        revisions,
-        rows,
-        bytes,
-        cpu,
-        overrun: config.index_overrun(bytes, cpu),
-        shrinks,
-        retained_bytes,
-        overlay_bytes: 0,
-        new_keys,
-    })
 }
+
 fn corrupt(reason: &str) -> EngineError {
     EngineError::Corruption {
         reason: reason.into(),

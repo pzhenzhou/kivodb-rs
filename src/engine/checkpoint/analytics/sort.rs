@@ -476,7 +476,7 @@ pub(crate) fn winners(
     let codec = KeyCodec::new(view.schema().limits());
     let mut sorter = Sorter::default();
     std::fs::create_dir_all(&directory.path).map_err(io)?;
-    for (primary, winner) in view.roots().primary() {
+    for (primary, winner) in view.roots().winners() {
         if winner.stamp.revision <= view.checkpoint() || winner.stamp.revision > view.queryable() {
             return Err(corrupt("checkpoint winner interval"));
         }

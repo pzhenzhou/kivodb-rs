@@ -503,7 +503,7 @@ pub struct FilePosition {
 }
 pub struct Directory {
     #[cfg(test)]
-    pub(crate) materialized: std::sync::atomic::AtomicUsize,
+    materialized: std::sync::atomic::AtomicUsize,
     pub shards: Vec<StoredShard>,
     maxima: HashMap<u64, u64>,
     positions: HashMap<String, FilePosition>,
@@ -511,6 +511,17 @@ pub struct Directory {
     uncovered: HashMap<String, crate::format::page::FileKey>,
 }
 impl Directory {
+    #[cfg(test)]
+    fn record_materialized(&self) {
+        self.materialized
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn materialized_count(&self) -> usize {
+        self.materialized.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn new(shards: Vec<StoredShard>) -> Result<Self, FormatError> {
         let mut maxima = HashMap::<u64, u64>::new();
         let mut positions = HashMap::new();

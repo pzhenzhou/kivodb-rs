@@ -135,11 +135,11 @@ async fn fixed_capture_coalescing_fairness_stale_and_retained_view() {
     until(|| a.inner.index_hooks.entered.load(Ordering::Acquire) == 2).await;
     let old = a.read_view().unwrap();
     assert_eq!(old.queryable(), 1);
-    assert_eq!(old.roots().primary().len(), 2);
+    assert_eq!(old.roots().winners().len(), 2);
     let winner = old
         .roots()
-        .primary()
-        .values()
+        .winners()
+        .map(|(_, value)| value)
         .find(|v| v.stamp.mutation_ordinal == 2)
         .unwrap();
     let key = winner.keys.as_ref().unwrap().primary.clone();
@@ -186,7 +186,7 @@ async fn fixed_capture_coalescing_fairness_stale_and_retained_view() {
     assert_eq!(a.index_sample().publications, 2);
     close(&service, &tables).await;
     assert!(old.contains_tail(&key, winner.stamp, winner.location.unwrap()));
-    assert_eq!(empty.roots().primary().len(), 0);
+    assert_eq!(empty.roots().winners().len(), 0);
     a.await_queryable(first.revision()).await.unwrap();
 }
 
@@ -267,16 +267,14 @@ fn raw_store(def: &TableDef, inputs: Vec<Put>) -> runs::RunStore {
 }
 fn roots_equal(a: &crate::index::IndexSnapshot, b: &crate::index::IndexSnapshot, def: &TableDef) {
     let versions = |root: &crate::index::IndexSnapshot| {
-        root.primary()
-            .iter()
+        root.winners()
             .map(|(k, v)| (k.clone(), v.stamp, v.kind, v.location))
             .collect::<Vec<_>>()
     };
     assert_eq!(versions(a), versions(b));
     let _ = def;
     let live = |root: &crate::index::IndexSnapshot| {
-        root.live()
-            .iter()
+        root.live_pages()
             .map(|(id, page)| {
                 (
                     *id,
@@ -349,8 +347,7 @@ fn complete_revision_budgets_live_selections_and_tombstones() {
     assert_eq!(
         built
             .roots
-            .primary()
-            .get(&keys.primary)
+            .winner(keys.primary.as_bytes())
             .unwrap()
             .stamp
             .mutation_ordinal,
@@ -358,8 +355,7 @@ fn complete_revision_budgets_live_selections_and_tombstones() {
     );
     let retained_page = built
         .roots
-        .live()
-        .get(&crate::index::MemPageId {
+        .live_page(&crate::index::MemPageId {
             run: raw.run_at(1).unwrap().run,
             revision: 1,
             page: 0,
@@ -371,9 +367,8 @@ fn complete_revision_budgets_live_selections_and_tombstones() {
     assert_eq!(
         built
             .roots
-            .live()
-            .values()
-            .map(|p| p.cardinality())
+            .live_pages()
+            .map(|(_, p)| p.cardinality())
             .sum::<u64>(),
         2
     );
@@ -397,8 +392,7 @@ fn complete_revision_budgets_live_selections_and_tombstones() {
     assert_eq!(
         built
             .roots
-            .primary()
-            .get(&keys.primary)
+            .winner(keys.primary.as_bytes())
             .unwrap()
             .stamp
             .revision,
@@ -435,15 +429,14 @@ fn complete_revision_budgets_live_selections_and_tombstones() {
     let deleted =
         crate::index::snapshot::build(&sequential.roots, &def, &pin, &cfg2, || false).unwrap();
     assert_eq!(
-        deleted.roots.primary().get(&keys.primary).unwrap().kind,
+        deleted.roots.winner(keys.primary.as_bytes()).unwrap().kind,
         crate::wal::MutationKind::Delete
     );
     assert_eq!(
         deleted
             .roots
-            .live()
-            .values()
-            .map(|p| p.cardinality())
+            .live_pages()
+            .map(|(_, p)| p.cardinality())
             .sum::<u64>(),
         1
     );

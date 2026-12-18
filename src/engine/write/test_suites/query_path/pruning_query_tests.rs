@@ -260,7 +260,7 @@ impl Fixture {
         let files = view.directories().unwrap().files.as_ref().unwrap().clone();
         drop(view);
         let directory = &files.directory;
-        let decoded = directory.materialized.load(Ordering::Relaxed);
+        let decoded = directory.materialized_count();
         let before = self.table.read_sample();
         let mut cursor = self
             .table
@@ -316,7 +316,7 @@ impl Fixture {
             self.groups.len(),
             actual.len()
         );
-        let decoded = directory.materialized.load(Ordering::Relaxed) - decoded;
+        let decoded = directory.materialized_count() - decoded;
         assert_eq!(
             decoded as u64, expected_files,
             "{label}: full file descriptors"

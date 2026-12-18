@@ -406,8 +406,7 @@ async fn correctness_dictionary_keys_survive_wal_and_checkpoint() {
         let view = w.read_view().unwrap();
         let actual = view
             .roots()
-            .primary()
-            .get(&expected.primary)
+            .winner(expected.primary.as_bytes())
             .unwrap()
             .keys
             .as_ref()

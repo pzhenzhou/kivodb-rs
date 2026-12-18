@@ -432,12 +432,12 @@ async fn unknown_keeps_original_and_accepted_results_then_installs_survivors() {
     let view = t.read_view().unwrap();
     assert_eq!(view.checkpoint(), 1);
     assert_eq!(view.tail().interval(), (1, 3));
-    assert_eq!(view.roots().primary().len(), 2);
+    assert_eq!(view.roots().winners().len(), 2);
     let base = super::tests::base_values(&view);
     assert_eq!(base.len(), 1);
     assert_eq!(base[0].stamp.mutation_ordinal, 1);
     assert_eq!(old.checkpoint(), 0);
-    assert_eq!(old.roots().primary().len(), 2);
+    assert_eq!(old.roots().winners().len(), 2);
     {
         let attempts = memory.attempts.lock().unwrap();
         let (original, condition) = &attempts[0];
@@ -467,7 +467,7 @@ async fn unknown_keeps_original_and_accepted_results_then_installs_survivors() {
     );
     close(&service, &tables).await;
     assert_eq!(base.len(), 1);
-    assert_eq!(old.roots().primary().len(), 2);
+    assert_eq!(old.roots().winners().len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -695,7 +695,7 @@ async fn uploaded_orphans_do_not_change_fenced_restart_authority() {
     let recovered = reopened.writer(&receipt.identity).unwrap();
     assert_eq!(recovered.progress().unwrap().checkpoint().revision, 0);
     recovered.await_queryable(put.revision()).await.unwrap();
-    assert_eq!(recovered.read_view().unwrap().roots().primary().len(), 1);
+    assert_eq!(recovered.read_view().unwrap().roots().winners().len(), 1);
     assert!(
         matches!(recovered.resolve_operation(put.operation).await.unwrap().state, OperationState::Committed(r) if r.result.original.affected_rows == 2)
     );

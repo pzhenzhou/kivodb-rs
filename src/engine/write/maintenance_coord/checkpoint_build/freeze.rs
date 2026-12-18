@@ -400,7 +400,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                 pk_writer.push(row.primary, None)?;
             }
         } else {
-            for (key, winner) in self.view.roots().primary() {
+            for (key, winner) in self.view.roots().winners() {
                 if winner.location.is_none() {
                     let physical = codec
                         .physical_primary(self.view.schema(), format.layout(), key)
@@ -435,7 +435,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             Some(cut) => Some(cut.open(self.config.analytics_sort_chunk_bytes()).await?),
             None => None,
         };
-        let mut live = self.view.roots().base_overlay().iter();
+        let mut live = self.view.roots().overlays();
         loop {
             let entry;
             let (key, overlay) = if let Some(hits) = &mut hits {

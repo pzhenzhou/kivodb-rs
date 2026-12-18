@@ -255,7 +255,16 @@ async fn b2_1_base_nested_schema_matches_last_put_model() {
     let mut fixture = Fixture::new().await;
     fixture.put(vec![5, 1, 5, 8, 3], 0).await;
     fixture.checkpoint().await;
-    assert!(fixture.table.read_view().unwrap().roots.live().is_empty());
+    assert!(
+        fixture
+            .table
+            .read_view()
+            .unwrap()
+            .roots
+            .live_pages()
+            .next()
+            .is_none()
+    );
     fixture.reset_reads();
     crate::query::cache_tests::clear(&fixture.table.inner.service.queries).await;
     fixture.check_sql().await;

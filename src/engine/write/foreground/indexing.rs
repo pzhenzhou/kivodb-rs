@@ -305,12 +305,12 @@ pub(super) async fn resolve_base(
     let empty = IndexSnapshot::default();
     let (prior, keys, rebased) = match input {
         BaseInput::Foreground { previous, new_keys } => (previous, new_keys, None),
-        BaseInput::Rebased => (&empty, &[][..], Some(roots.primary().clone())),
+        BaseInput::Rebased => (&empty, &[][..], Some(roots.rebase_keys())),
     };
-    roots.begin_coverage(&snapshot, prior.primary().is_empty());
+    roots.begin_coverage(&snapshot, prior.has_no_winners());
     let mut keys_left = keys
         .iter()
-        .chain(rebased.as_ref().unwrap_or(empty.primary()).keys());
+        .chain(rebased.iter().flat_map(|keys| keys.iter()));
     let mut next = keys_left.next();
     let budget = lookup_budget(table)?;
     let codec = crate::index::KeyCodec::new(schema.limits());

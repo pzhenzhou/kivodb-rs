@@ -61,8 +61,8 @@ async fn advancing_holds_keep_q_live_and_retain_the_old_view() {
         let view = t.read_view().unwrap();
         assert_eq!((view.checkpoint(), view.queryable()), (1, 3));
         assert_eq!(view.roots().charged_revisions(), [2, 3]);
-        assert_eq!(view.roots().primary().len(), 3);
-        assert_eq!(old.roots().primary().len(), 4);
+        assert_eq!(view.roots().winners().len(), 3);
+        assert_eq!(old.roots().winners().len(), 4);
         assert_eq!(memory.attempts.lock().unwrap().len(), 1);
         println!(
             "hold={phase:?} C=0 Q=1->3 pauses=0 {:?}",
@@ -259,16 +259,15 @@ async fn failed_second_lookup_resumes_inside_the_revision() {
     ticket.wait().await.unwrap();
     let view = t.read_view().unwrap();
     assert_eq!(view.roots().charged_revisions(), [2, 3]);
-    assert_eq!(view.roots().primary().len(), 3);
+    assert_eq!(view.roots().winners().len(), 3);
     assert_eq!(source.calls.load(Ordering::Acquire), 3);
     assert_eq!(t.checkpoint_sample().local.slices, 3);
     assert_eq!(memory.attempts.lock().unwrap().len(), 1);
-    assert_eq!(view.roots().base_overlay().len(), 1);
+    assert_eq!(view.roots().overlays().len(), 1);
     assert_eq!(
         view.roots()
-            .base_overlay()
-            .values()
-            .map(|file| file.cardinality())
+            .overlays()
+            .map(|(_, file)| file.cardinality())
             .sum::<u64>(),
         2
     );
@@ -347,7 +346,12 @@ async fn timed_out_handoff_keeps_its_loan_while_foreground_progresses() {
     let bytes = c.write.index_workspace_bytes;
     let workspace = Arc::new(pool.borrow(bytes).await.unwrap());
     let view = t.read_view().unwrap();
-    let keys = view.roots().primary().keys().cloned().collect::<Vec<_>>();
+    let keys = view
+        .roots()
+        .winners()
+        .map(|(key, _)| key)
+        .cloned()
+        .collect::<Vec<_>>();
     let result = crate::write::indexing::resolve_base_for_handoff(
         &t.inner,
         view.directories().unwrap().clone(),
@@ -609,7 +613,7 @@ async fn stale_lookup_cannot_fail_a_new_base() {
         let p = t.inner.publication.lock().unwrap();
         assert_eq!(p.index.sample.stale_builds, 1);
         assert_eq!(p.index.sample.failure_epoch, 0);
-        assert_eq!(p.index.view.roots.primary().len(), 2);
+        assert_eq!(p.index.view.roots.winners().len(), 2);
     }
     close(&service, &tables).await;
 }
@@ -734,7 +738,7 @@ async fn small_workspace_keeps_the_first_unproven_cut_after_confirmation() {
     assert_eq!(scans.load(Ordering::Relaxed), 0);
     {
         let p = table.inner.publication.lock().unwrap();
-        assert_eq!(p.index.view.roots.primary().len(), 32_769);
+        assert_eq!(p.index.view.roots.winners().len(), 32_769);
         assert_eq!(p.index.anchors.len(), 1);
         assert_eq!(p.index.anchors.front().unwrap().queryable, 258);
     }
@@ -773,7 +777,7 @@ async fn catch_up_packs_distinct_keys_across_revisions() {
     ticket.wait().await.unwrap();
     let view = t.read_view().unwrap();
     assert_eq!(view.roots().charged_revisions(), [2, 3, 4, 5]);
-    assert_eq!(view.roots().primary().len(), 256);
+    assert_eq!(view.roots().winners().len(), 256);
     assert_eq!(memory.attempts.lock().unwrap().len(), 1);
     let calls = hold.calls.load(Ordering::Relaxed);
     let first = hold.first_width.load(Ordering::Relaxed);
@@ -855,7 +859,7 @@ async fn catch_up_splits_a_wide_revision_at_the_byte_limit() {
     assert_eq!(hold.calls.load(Ordering::Relaxed), 2);
     let view = t.read_view().unwrap();
     assert_eq!(view.roots().charged_revisions(), [2]);
-    assert_eq!(view.roots().primary().len(), 45);
+    assert_eq!(view.roots().winners().len(), 45);
     db.close().await.unwrap();
 }
 
@@ -903,7 +907,7 @@ async fn completion_credit_survives_pool_saturation_and_retires_with_the_reader(
     assert!(a.inner.publication.lock().unwrap().index.pause.is_none());
     let pinned = a.read_view().unwrap();
     assert_eq!(pinned.queryable(), 2);
-    assert_eq!(pinned.roots().base_overlay().len(), 1);
+    assert_eq!(pinned.roots().overlays().len(), 1);
     drop(rest);
     until(|| used() > 0 && used() < protected).await;
     a.request_checkpoint().unwrap().wait().await.unwrap();
@@ -948,9 +952,8 @@ async fn historical_cut_reuses_only_the_captured_directory() {
         assert_eq!(view.queryable(), 3);
         assert_eq!(
             view.roots()
-                .base_overlay()
-                .values()
-                .map(|f| f.cardinality())
+                .overlays()
+                .map(|(_, f)| f.cardinality())
                 .sum::<u64>(),
             33
         );

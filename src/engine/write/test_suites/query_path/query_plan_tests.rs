@@ -285,8 +285,8 @@ async fn the_pk_operator_reads_the_tail_primary_index_in_order() {
     let key = snapshot
         .view()
         .roots
-        .primary()
-        .keys()
+        .winners()
+        .map(|(key, _)| key)
         .next()
         .unwrap()
         .clone();

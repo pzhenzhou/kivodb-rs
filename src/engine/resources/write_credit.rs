@@ -10,7 +10,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::{self, Instant};
 
-use super::{Claim, Key, Lease, Ledger};
+use super::{Claim, Key, Lease, Ledger, Transaction};
 use crate::common::identity::LogIdentity;
 use crate::domain::error::{EngineError, ResourceRejection};
 
@@ -573,10 +573,8 @@ impl WriteCreditWaiter {
                 self.settled = true;
                 let available_bytes = {
                     let mut tx = self.ledger.lock();
-                    tx.state
-                        .write_credit
-                        .cancel_waiter(&self.identity, self.waiter_id);
-                    tx.state.write_credit.table_available(&self.identity)
+                    tx.cancel_write_waiter(&self.identity, self.waiter_id);
+                    tx.available_write_credit(&self.identity)
                 };
                 if let Ok(Ok(claims)) = self.rx.try_recv() {
                     drop(Lease::from_reserved(self.ledger.clone(), claims));
@@ -599,13 +597,94 @@ impl Drop for WriteCreditWaiter {
         }
         {
             let mut tx = self.ledger.lock();
-            tx.state
-                .write_credit
-                .cancel_waiter(&self.identity, self.waiter_id);
+            tx.cancel_write_waiter(&self.identity, self.waiter_id);
         }
         if let Ok(Ok(claims)) = self.rx.try_recv() {
             drop(Lease::from_reserved(self.ledger.clone(), claims));
         }
+    }
+}
+
+impl Transaction<'_> {
+    pub(super) fn cancel_write_waiter(&mut self, identity: &LogIdentity, id: u64) {
+        self.state.write_credit.cancel_waiter(identity, id);
+    }
+
+    pub(super) fn available_write_credit(&mut self, identity: &LogIdentity) -> u64 {
+        self.state.write_credit.table_available(identity)
+    }
+
+    pub(super) fn has_write_waiters(&self, identity: &LogIdentity) -> bool {
+        self.state.write_credit.has_waiters(identity)
+    }
+
+    pub(super) fn heaviest_floating_table(&self) -> Option<LogIdentity> {
+        self.state.write_credit.heaviest_floating_table()
+    }
+
+    pub(super) fn try_grant_write(
+        &mut self,
+        identity: &LogIdentity,
+        claims: &[Claim],
+        credit_needed: u64,
+        now: Instant,
+    ) -> bool {
+        self.state.write_credit.expire_waiters(now);
+        if self.has_write_waiters(identity)
+            || !self.claims_fit(claims)
+            || self
+                .state
+                .write_credit
+                .try_charge(identity, credit_needed, false)
+                .is_err()
+        {
+            return false;
+        }
+        self.apply_claims(claims);
+        true
+    }
+
+    pub(super) fn enqueue_write(
+        &mut self,
+        identity: &LogIdentity,
+        credit_needed: u64,
+        raw_bytes: u64,
+        claims: Vec<Claim>,
+        deadline: Instant,
+        now: Instant,
+    ) -> Result<(u64, GrantReceiver), EngineError> {
+        self.state.write_credit.enqueue_waiter(
+            identity,
+            credit_needed,
+            raw_bytes,
+            claims,
+            deadline,
+            now,
+        )
+    }
+
+    pub(super) fn check_write_credit(
+        &mut self,
+        identity: &LogIdentity,
+        credit_needed: u64,
+        phase: &'static str,
+    ) -> Result<u64, EngineError> {
+        let table_max = self.state.write_credit.table_max(identity);
+        if credit_needed > table_max {
+            let available = self.available_write_credit(identity);
+            return Err(EngineError::ReservationRejected(Arc::new(
+                ResourceRejection {
+                    dimension: "write credit",
+                    history: Some(identity.clone()),
+                    required: credit_needed,
+                    available,
+                    limit: table_max,
+                    phase,
+                },
+            )));
+        }
+
+        Ok(table_max)
     }
 }
 
@@ -642,34 +721,11 @@ pub(crate) fn admit_write(
             )));
         }
     }
-    let table_max = tx.state.write_credit.table_max(identity);
-    if credit_needed > table_max {
-        let available = tx.state.write_credit.table_available(identity);
-        return Err(EngineError::ReservationRejected(Arc::new(
-            ResourceRejection {
-                dimension: "write credit",
-                history: Some(identity.clone()),
-                required: credit_needed,
-                available,
-                limit: table_max,
-                phase,
-            },
-        )));
-    }
+    let table_max = tx.check_write_credit(identity, credit_needed, phase)?;
 
     // Step 2: Fast path (no queued waiters on this table and all claims + credits fit).
     let now = Instant::now();
-    tx.state.write_credit.expire_waiters(now);
-    let has_waiters = tx.state.write_credit.has_waiters(identity);
-    if !has_waiters
-        && tx.claims_fit(&claims)
-        && tx
-            .state
-            .write_credit
-            .try_charge(identity, credit_needed, false)
-            .is_ok()
-    {
-        tx.apply_claims(&claims);
+    if tx.try_grant_write(identity, &claims, credit_needed, now) {
         return Ok(WriteAdmission::Granted(Lease::from_reserved(
             ledger.clone(),
             claims,
@@ -693,7 +749,7 @@ pub(crate) fn admit_write(
                 )));
             }
         }
-        let available = tx.state.write_credit.table_available(identity);
+        let available = tx.available_write_credit(identity);
         return Err(EngineError::ReservationRejected(Arc::new(
             ResourceRejection {
                 dimension: "write credit",
@@ -708,15 +764,9 @@ pub(crate) fn admit_write(
 
     // Step 4: Backpressure wait path (`timeout > 0`).
     let deadline = now + timeout;
-    let (waiter_id, rx) = tx.state.write_credit.enqueue_waiter(
-        identity,
-        credit_needed,
-        raw_bytes,
-        claims,
-        deadline,
-        now,
-    )?;
-    let heaviest_floating = tx.state.write_credit.heaviest_floating_table();
+    let (waiter_id, rx) =
+        tx.enqueue_write(identity, credit_needed, raw_bytes, claims, deadline, now)?;
+    let heaviest_floating = tx.heaviest_floating_table();
     drop(tx);
     Ok(WriteAdmission::Wait {
         waiter: WriteCreditWaiter {
@@ -734,7 +784,7 @@ pub(crate) fn admit_write(
 }
 
 pub(crate) fn waiting(ledger: &Ledger, identity: &LogIdentity) -> bool {
-    ledger.lock().state.write_credit.has_waiters(identity)
+    ledger.lock().has_write_waiters(identity)
 }
 
 #[cfg(test)]
@@ -851,10 +901,7 @@ mod tests {
             WriteAdmission::Granted(lease) => lease,
             WriteAdmission::Wait { .. } => panic!("expected immediate grant for A"),
         };
-        assert_eq!(
-            ledger.lock().state.write_credit.heaviest_floating_table(),
-            Some(a.clone())
-        );
+        assert_eq!(ledger.lock().heaviest_floating_table(), Some(a.clone()));
 
         // Table B STILL succeeds immediately using its own 100 B M_exclusive!
         let hold_b = match admit_write(

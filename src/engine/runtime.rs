@@ -108,11 +108,30 @@ impl Executors {
 /// Reserve the coordinator at startup so shutdown never needs to create a thread.
 #[must_use]
 pub(crate) struct RuntimeSet {
-    pub executors: Executors,
+    executors: Executors,
     shutdown: mpsc::SyncSender<Box<dyn FnOnce() + Send>>,
 }
 
 impl RuntimeSet {
+    pub(crate) fn clone_executors(&self) -> Executors {
+        self.executors.clone()
+    }
+
+    pub(crate) fn spawn_startup<F>(self, start: impl FnOnce(Self) -> F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.executors.write.clone().spawn(start(self));
+    }
+
+    pub(crate) fn spawn_maintenance<F>(&self, job: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.executors.maintenance.spawn(job)
+    }
+
     pub(crate) fn new(config: &KivoConfig) -> Result<Self, io::Error> {
         let groups = config.threads.groups().map_err(io::Error::other)?;
         let blocking = config.wal.sync_concurrency;

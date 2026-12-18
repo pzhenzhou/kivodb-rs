@@ -233,7 +233,7 @@ async fn schema_and_result_only_replay_keep_original_coverage() {
         .await
         .unwrap();
     assert_eq!(table.read_view().unwrap().queryable(), 2);
-    assert!(table.read_view().unwrap().roots().primary().is_empty());
+    assert!(table.read_view().unwrap().roots().has_no_winners());
     let resolved = table
         .resolve_operation(OperationId::new("result-only".into()).unwrap())
         .await

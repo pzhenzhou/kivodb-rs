@@ -65,8 +65,7 @@ impl<'a> KeyLookup<'a> {
         let updates = view.roots().updates();
         keys.iter().map(move |key| {
             view.roots
-                .primary()
-                .get(key)
+                .winner(key.as_bytes())
                 .map(|version| match version.kind {
                     MutationKind::Delete => KeyHit::Absent,
                     MutationKind::Assign => unreachable!("assignments keep their predecessor"),

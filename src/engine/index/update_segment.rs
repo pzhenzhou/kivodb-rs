@@ -471,7 +471,7 @@ impl IndexSnapshot {
         let mut changes = Changes::new();
         let mut missing = BTreeMap::new();
         for (i, m) in mutations.iter().enumerate() {
-            if let Some(version) = self.primary().get(m.primary_key.as_slice()) {
+            if let Some(version) = self.winner(m.primary_key.as_slice()) {
                 if replay.is_some_and(|rev| version.stamp.revision > rev) {
                     continue;
                 }
