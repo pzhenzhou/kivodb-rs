@@ -11,6 +11,7 @@ when your tool does not discover skills automatically.
 | --- | --- |
 | Change or review `src/`, `test/`, `Cargo.toml`, or a governed design | [Engineering contracts](.agents/engineering-contracts.md), with the same authority as this file |
 | Decide product scope or behavior | [Architecture](docs/architecture.md) and the affected [write](docs/write-path.md) or [read](docs/read-path.md) paths. Trace both for shared state. |
+| Design a change or review its design or performance | [Product scope and system boundaries](docs/architecture.md#product-scope-and-system-boundaries) |
 | Build, verify a change, or locate code and docs | [Repository guide](.agents/repository-guide.md) |
 | Write, review, refactor, or test Rust, or address `deslop-please` | [kivodb-rust-style](.agents/skills/kivodb-rust-style/SKILL.md) |
 | Design, review, measure, or optimize performance | [kivodb-performance-design](.agents/skills/kivodb-performance-design/SKILL.md) |
@@ -22,6 +23,7 @@ with evidence before implementing them.
 
 ## Engineering principles
 
+- In design and performance reviews, answer: Which host workload benefits under what resource budget, and what evidence rules out cost shifting?
 - Preserve correctness and performance. Give each protocol one owner. Publish complete immutable state, protect pinned readers, distinguish failures, and bound resources through completion.
 - Use adopted frameworks and their supported extension points. Reuse existing or approved crates. Custom general-purpose data structures require the evidence specified in the engineering contracts.
 - Choose the implementation within these constraints. Treat suggested mechanisms as hypotheses unless required. Add abstractions, dependencies, and tests for concrete needs. Prefer the simplest solution with equivalent correctness and measured performance.
