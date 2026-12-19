@@ -74,7 +74,7 @@ fn request(
 
 #[tokio::test]
 async fn local_restart_volume_loss_and_invalid_published_chains() {
-    for width in [16, 257] {
+    for width in [10, 16, 257] {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("exact");
         let resources = ExactResources::new(ExactConfig::default()).unwrap();
@@ -318,4 +318,187 @@ fn m9_exact_recovery_ipc_admission_and_transfer() {
         )
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn legacy_full_shards_are_reused_until_touched() {
+    use super::shard::ShardLayout;
+    use crate::common::config::EXACT_SHARD_ENTRIES;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("legacy");
+    let old = ExactResources::with_limit(ExactConfig::default(), 128 << 20).unwrap();
+    let mut base = BbtreeDirectory::empty(history(0), Generation(1), path.clone(), old);
+    let mut objects = Objects::default();
+    let mut refs = Vec::new();
+    let value = base.files.encode(Some(&location(1, 0))).unwrap();
+    // Force the old wire layouts independently of the current write classifier.
+    let make_key = |part: u8, n: usize| {
+        let mut bytes = vec![1; if part == 0 { 16 } else { 10 }];
+        bytes[1] = part;
+        bytes[2..10].copy_from_slice(&(n as u64).to_be_bytes());
+        bytes
+    };
+    for (part, layout) in [(0, ShardLayout::Fixed16), (1, ShardLayout::Variable)] {
+        let shard = base
+            .resources
+            .build_shard_stream(
+                &path,
+                layout,
+                (0..EXACT_SHARD_ENTRIES).map(|n| (make_key(part, n), value)),
+            )
+            .unwrap();
+        assert!(shard.bytes().len() > 32 << 20);
+        refs.push(objects.add(
+            &format!("pk-shard-{part}"),
+            ObjectKind::PkShard,
+            shard.bytes().to_vec(),
+        ));
+        base.shards.push(shard);
+    }
+    base.bind_shards(refs).unwrap();
+    base.install_local().unwrap();
+    let remote = persist::Remote {
+        snapshot_generation: 1,
+        snapshot: Some(objects.add(
+            "pk-index",
+            ObjectKind::PkIndex,
+            base.snapshot_bytes(1, CAPS).unwrap(),
+        )),
+        ..Default::default()
+    };
+    drop(base);
+    let resources = ExactResources::new(ExactConfig::default()).unwrap();
+    for (folder, expected_gets) in [(path, 0), (tmp.path().join("cold"), 2)] {
+        objects.reads.lock().unwrap().clear();
+        let recovered = request(&folder, remote.clone(), 1, resources.clone())
+            .load(&objects)
+            .await
+            .unwrap();
+        assert_eq!(
+            objects
+                .reads
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&k| k == ObjectKind::PkShard)
+                .count(),
+            expected_gets
+        );
+        for part in [0, 1] {
+            let k = crate::domain::key::EncodedKey::from_record(&make_key(
+                part,
+                EXACT_SHARD_ENTRIES - 1,
+            ))
+            .unwrap();
+            assert_eq!(
+                recovered.lookup_batch(&[k], 4096).unwrap(),
+                vec![Some(location(1, 0))]
+            );
+        }
+        let part = u8::from(expected_gets != 0);
+        let other = usize::from(1 - part);
+        let mutation = ExactMutation {
+            key: crate::domain::key::EncodedKey::from_record(&make_key(part, 0)).unwrap(),
+            value: None,
+        };
+        let rewritten = recovered
+            .rewrite_updated(Generation(2), &[mutation])
+            .unwrap();
+        assert_eq!(rewritten.counts.reused_shards, 1);
+        assert_eq!(rewritten.counts.peak_writers, 1);
+        for (idx, known) in rewritten.directory.shard_objects() {
+            let s = &rewritten.directory.shards[idx];
+            if let Some(object) = known {
+                assert!(Arc::ptr_eq(s, &recovered.shards[other]));
+                assert!(Arc::ptr_eq(&object, &recovered.remote.shards[other].object));
+            } else {
+                assert!(s.bytes().len() as u64 <= resources.shard_limit);
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_slots_with_matching_digest_are_corruption() {
+    use bbtree::file::FileWriter;
+
+    use super::shard::ShardLayout;
+    let tmp = tempfile::tempdir().unwrap();
+    let resources = ExactResources::new(ExactConfig::default()).unwrap();
+    for (len, pad) in [(0, 0), (16, 0), (1, 1)] {
+        let mut slot = [0u8; 16];
+        slot[0] = 1;
+        slot[1] = pad;
+        slot[15] = len;
+        let mut bytes = Vec::new();
+        FileWriter::<[u8; 16], [u8; 32]>::from_ascending([(slot, [0; 32])])
+            .unwrap()
+            .write(|b| {
+                bytes.extend_from_slice(b);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        let object = ObjectRef::new(
+            "rust-analytics-1/checkpoint/test/pk-shard-0".into(),
+            "v1".into(),
+            bytes.len() as u64,
+            object_store::digest(&bytes),
+            ObjectKind::PkShard,
+        )
+        .unwrap();
+        assert!(matches!(
+            resources.download_shard(tmp.path(), vec![1], ShardLayout::Inline15, &object, &bytes),
+            Err(EngineError::Corruption { .. })
+        ));
+        assert_eq!(resources.disk.used("exact local shards"), 0);
+    }
+}
+
+#[test]
+fn unknown_persisted_shard_layout_is_corruption() {
+    use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
+    let tmp = tempfile::tempdir().unwrap();
+    let resources = ExactResources::new(ExactConfig::default()).unwrap();
+    let mut base = BbtreeDirectory::from_entries(
+        history(0),
+        Generation(1),
+        tmp.path().into(),
+        resources,
+        &[ExactMutation {
+            key: key(1, 10),
+            value: Some(location(1, 1)),
+        }],
+    )
+    .unwrap();
+    let mut objects = Objects::default();
+    let shard = objects.add(
+        "pk-shard-0",
+        ObjectKind::PkShard,
+        base.shard_payload(0).to_vec(),
+    );
+    base.bind_shards(vec![shard]).unwrap();
+    let bytes = base.snapshot_bytes(1, CAPS).unwrap();
+    let batch = arrow_ipc::reader::FileReader::try_new(std::io::Cursor::new(bytes), None)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let mut columns = batch.columns().to_vec();
+    assert_eq!(
+        columns[2]
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap()
+            .value(0),
+        3
+    );
+    columns[2] = Arc::new(UInt64Array::from(vec![Some(4), None])) as ArrayRef;
+    let batch = RecordBatch::try_new(batch.schema(), columns).unwrap();
+    let invalid = crate::format::zonemap::codec::encode(&batch, CAPS).unwrap();
+    assert!(matches!(
+        super::decode::snapshot(invalid.into(), &history(0), 1, 1, CAPS, |_| Ok(
+            crate::resources::Retained::new(())
+        )),
+        Err(EngineError::Corruption { .. })
+    ));
 }

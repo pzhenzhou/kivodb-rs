@@ -362,7 +362,8 @@ mod tests {
             table_id: "legacy".into(),
             history_epoch: "h".into(),
         };
-        let resources = ExactResources::new(config.exact.clone()).unwrap();
+        // Construct the single legacy object with its original admission limit.
+        let resources = ExactResources::with_limit(config.exact.clone(), 128 << 20).unwrap();
         let mutations: Vec<_> = (0..1452_u64)
             .map(|ordinal| {
                 let mut bytes = vec![1; 65_536];

@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use super::local_files::LocalFiles;
-use super::shard::{KeyLayout, Shard, Value};
+use super::shard::{Shard, ShardLayout, Value};
 use crate::common::config::ExactConfig;
 use crate::common::identity::LogIdentity;
 use crate::domain::error::{EngineError, ResourceRejection};
@@ -76,6 +76,7 @@ impl State {
 /// One service-wide context, shared by all histories. Old pins retain charges.
 /// mmap pages are OS page cache and do not count toward the layer budget.
 pub struct ExactResources {
+    pub(super) shard_limit: u64,
     pub(super) config: ExactConfig,
     #[cfg(test)]
     pub(super) disk: Arc<Ledger>,
@@ -84,6 +85,9 @@ pub struct ExactResources {
     state: Mutex<State>,
 }
 impl ExactResources {
+    const TARGET_BYTES: u64 = 24 << 20;
+
+    #[cfg(test)]
     pub(super) fn build_shard(
         &self,
         directory: &Path,
@@ -95,17 +99,23 @@ impl ExactResources {
     pub(super) fn build_shard_stream<K: AsRef<[u8]>>(
         &self,
         directory: &Path,
-        layout: KeyLayout,
+        layout: ShardLayout,
         entries: impl Iterator<Item = (K, Value)>,
     ) -> Result<Arc<Shard>, EngineError> {
-        Shard::build_stream(directory, layout, entries, &self.local_files)
+        Shard::build_stream(
+            directory,
+            layout,
+            entries,
+            &self.local_files,
+            self.shard_limit,
+        )
     }
 
     pub(super) fn restore_shard(
         &self,
         path: &Path,
         lower: Vec<u8>,
-        layout: KeyLayout,
+        layout: ShardLayout,
         object: &ObjectRef,
     ) -> Result<Option<Arc<Shard>>, EngineError> {
         Shard::restore(path, lower, layout, object, &self.local_files)
@@ -115,7 +125,7 @@ impl ExactResources {
         &self,
         directory: &Path,
         lower: Vec<u8>,
-        layout: KeyLayout,
+        layout: ShardLayout,
         object: &ObjectRef,
         bytes: &[u8],
     ) -> Result<Arc<Shard>, EngineError> {
@@ -135,6 +145,22 @@ impl ExactResources {
     }
 
     pub fn new(config: ExactConfig) -> Result<Arc<Self>, EngineError> {
+        Self::with_limit(config, Self::TARGET_BYTES)
+    }
+
+    pub(crate) fn for_service(
+        config: &crate::common::config::KivoConfig,
+    ) -> Result<Arc<Self>, EngineError> {
+        Self::with_limit(
+            config.exact.clone(),
+            Self::TARGET_BYTES.min(config.exact_limits().shard),
+        )
+    }
+
+    pub(crate) fn with_limit(
+        config: ExactConfig,
+        shard_limit: u64,
+    ) -> Result<Arc<Self>, EngineError> {
         config
             .validate()
             .map_err(|error| EngineError::InvalidInput {
@@ -143,6 +169,7 @@ impl ExactResources {
         let disk = Arc::new(Ledger::default());
         let local_files = LocalFiles::new(disk.clone(), config.local_bytes);
         Ok(Arc::new(Self {
+            shard_limit,
             config,
             #[cfg(test)]
             disk,

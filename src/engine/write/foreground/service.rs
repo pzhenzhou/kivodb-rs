@@ -289,7 +289,7 @@ impl WriteService {
         }));
         let core = Arc::new(ServiceCore {
             exact_maintenance: Default::default(),
-            exact_resources: ExactResources::new(config.exact.clone())?,
+            exact_resources: ExactResources::for_service(config)?,
             exact_work: Arc::new(Semaphore::new(1)),
             exact_lookups: Arc::new(Semaphore::new(
                 config.write.index_workers + config.checkpoint.workers,

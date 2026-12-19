@@ -8,7 +8,7 @@ use arrow_array::{
 use bytes::Bytes;
 
 use super::persist;
-use super::shard::KeyLayout;
+use super::shard::ShardLayout;
 use super::value::Files;
 use crate::common::config::ArtifactCaps;
 use crate::common::identity::{LogIdentity, VersionStamp};
@@ -24,7 +24,7 @@ use crate::resources::Retained;
 pub(super) struct ShardSpec {
     pub object: Arc<ObjectRef>,
     pub lower: Vec<u8>,
-    pub layout: KeyLayout,
+    pub layout: ShardLayout,
 }
 pub(super) struct Snapshot {
     pub shards: Vec<ShardSpec>,
@@ -156,8 +156,9 @@ pub(super) fn snapshot(
                 object,
                 lower: lower.value(row).to_vec(),
                 layout: match layout.value(row) {
-                    1 => KeyLayout::Fixed16,
-                    2 => KeyLayout::Variable,
+                    1 => ShardLayout::Fixed16,
+                    2 => ShardLayout::Variable,
+                    3 => ShardLayout::Inline15,
                     _ => return Err(bad()),
                 },
             });

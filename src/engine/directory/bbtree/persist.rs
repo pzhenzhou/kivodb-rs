@@ -233,8 +233,9 @@ pub(super) fn snapshot_bytes(
                 .iter()
                 .map(|shard| {
                     Some(match shard.local.layout {
-                        super::shard::KeyLayout::Fixed16 => 1,
-                        super::shard::KeyLayout::Variable => 2,
+                        super::shard::ShardLayout::Fixed16 => 1,
+                        super::shard::ShardLayout::Variable => 2,
+                        super::shard::ShardLayout::Inline15 => 3,
                     })
                 })
                 .chain((0..file_count).map(|_| None)),
