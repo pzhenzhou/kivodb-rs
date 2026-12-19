@@ -482,14 +482,8 @@ async fn m9_cached_full_holey_sparse_and_multipart_owners() {
         } else {
             assert!(physical.append(&source, usize::MAX).unwrap());
         }
-        cache
-            .observe(std::slice::from_ref(&read.key), None)
-            .unwrap();
-        let mut elected = cache
-            .elect(std::slice::from_ref(&read.key), pool)
-            .unwrap()
-            .unwrap();
-        let ColumnRead::Fill(fill) = elected.remove(0) else {
+        let elected = cache.acquire(&read.key, pool).unwrap().unwrap();
+        let ColumnRead::Fill(fill) = elected else {
             panic!("new column")
         };
         let column = fill.publish(physical).unwrap();
@@ -607,12 +601,8 @@ async fn output_retention_holey_view_keeps_the_arena_lease_visible() {
     let mut column = PhysicalColumn::new(pool, &charge);
     assert!(column.append(&source, usize::MAX).unwrap());
     let key = read(&source).key;
-    cache.observe(std::slice::from_ref(&key), None).unwrap();
-    let mut elected = cache
-        .elect(std::slice::from_ref(&key), pool)
-        .unwrap()
-        .unwrap();
-    let ColumnRead::Fill(fill) = elected.remove(0) else {
+    let elected = cache.acquire(&key, pool).unwrap().unwrap();
+    let ColumnRead::Fill(fill) = elected else {
         panic!("new column")
     };
     let borrowed = fill.publish(column).unwrap();
@@ -740,12 +730,8 @@ async fn m9_provenance_cleanup_flat_holey_view() {
     let mut column = PhysicalColumn::new(pool, &charge);
     assert!(column.append(&source, usize::MAX).unwrap());
     let key = read(&source).key;
-    cache.observe(std::slice::from_ref(&key), None).unwrap();
-    let mut elected = cache
-        .elect(std::slice::from_ref(&key), pool)
-        .unwrap()
-        .unwrap();
-    let ColumnRead::Fill(fill) = elected.remove(0) else {
+    let elected = cache.acquire(&key, pool).unwrap().unwrap();
+    let ColumnRead::Fill(fill) = elected else {
         panic!("new column")
     };
     let borrowed = fill.publish(column).unwrap();

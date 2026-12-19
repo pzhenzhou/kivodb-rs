@@ -130,7 +130,8 @@ impl Sparse {
         let ordinals = batch
             .column(0)
             .as_primitive::<arrow_array::types::UInt64Type>();
-        if ordinals.null_count() != 0
+        if ordinals.is_empty()
+            || ordinals.null_count() != 0
             || ordinals.values().last().is_none_or(|&n| n >= rows)
             || ordinals.values().windows(2).any(|p| p[0] >= p[1])
         {
@@ -142,27 +143,54 @@ impl Sparse {
         })
     }
 
+    pub(crate) fn intersects(&self, range: Range<u64>) -> bool {
+        let ords = self.ordinals.values();
+        ords.get(ords.partition_point(|id| *id < range.start))
+            .is_some_and(|id| *id < range.end)
+    }
+
     pub(crate) fn apply(&self, base: ArrayRef, ids: &[u64]) -> Result<ArrayRef, EngineError> {
-        if ids.is_empty() {
+        self.apply_with(base, ids, Ok)
+    }
+
+    /// A replacement masks the old value even if its requested path is absent.
+    pub(crate) fn apply_with(
+        &self,
+        base: ArrayRef,
+        ids: &[u64],
+        transform: impl FnOnce(ArrayRef) -> Result<ArrayRef, EngineError>,
+    ) -> Result<ArrayRef, EngineError> {
+        if ids.is_empty() || !self.intersects(ids[0]..ids[ids.len() - 1].saturating_add(1)) {
             return Ok(base);
         }
         let ords = self.ordinals.values();
         let mut offset = ords.partition_point(|o| *o < ids[0]);
-        if offset == ords.len() || ords[offset] > ids[ids.len() - 1] {
-            return Ok(base);
-        }
+        let mut hits = Vec::new();
         let mut rows = Vec::with_capacity(ids.len());
         for (i, &id) in ids.iter().enumerate() {
             while offset < ords.len() && ords[offset] < id {
                 offset += 1;
             }
-            rows.push(if ords.get(offset) == Some(&id) {
-                (1, offset)
+            if ords.get(offset) == Some(&id) {
+                rows.push((1, hits.len()));
+                hits.push(offset as u64);
             } else {
-                (0, i)
-            });
+                rows.push((0, i));
+            }
         }
-        arrow_select::interleave::interleave(&[base.as_ref(), self.values.as_ref()], &rows)
+        if hits.is_empty() {
+            return Ok(base);
+        }
+        let selected =
+            arrow_select::take::take(self.values.as_ref(), &UInt64Array::from(hits), None)
+                .map_err(corrupt)?;
+        let values = transform(selected)?;
+        let values = if values.data_type() == base.data_type() {
+            values
+        } else {
+            arrow_cast::cast(&values, base.data_type()).map_err(corrupt)?
+        };
+        arrow_select::interleave::interleave(&[base.as_ref(), values.as_ref()], &rows)
             .map_err(corrupt)
     }
 }
@@ -182,4 +210,42 @@ fn projection_keeps_the_origin_failure() {
             phase: "analytics reader"
         }
     ));
+}
+
+#[test]
+fn m9_sparse_ranges_and_ordinals() {
+    let batch = |ids: Vec<u64>| {
+        RecordBatch::try_from_iter([
+            (
+                "ordinal",
+                Arc::new(UInt64Array::from(ids.clone())) as ArrayRef,
+            ),
+            ("new_variant", Arc::new(UInt64Array::from(ids)) as ArrayRef),
+        ])
+        .unwrap()
+    };
+    for ids in [vec![], vec![2, 1], vec![1, 1], vec![16384]] {
+        assert!(Sparse::decode(&batch(ids), 16384).is_err());
+    }
+    let sparse = Sparse::decode(&batch(vec![8192, 16383]), 16384).unwrap();
+    assert!(!sparse.intersects(0..8192));
+    assert!(sparse.intersects(8192..8193));
+    let base: ArrayRef = Arc::new(UInt64Array::from(vec![1, 2]));
+    let clean = sparse
+        .apply_with(base.clone(), &[0, 1], |_| panic!("clean block"))
+        .unwrap();
+    assert!(Arc::ptr_eq(&base, &clean));
+    let dirty = sparse
+        .apply_with(base, &[8192, 8193], |v| {
+            assert_eq!(v.len(), 1);
+            Ok(v)
+        })
+        .unwrap();
+    assert_eq!(
+        dirty
+            .as_primitive::<arrow_array::types::UInt64Type>()
+            .values()
+            .as_ref(),
+        &[8192, 2]
+    );
 }

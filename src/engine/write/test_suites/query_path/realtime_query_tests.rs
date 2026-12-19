@@ -767,7 +767,7 @@ async fn fixed_projection_follows_surviving_base_ordinals() {
             if expected == 0 {
                 vec![]
             } else {
-                vec![expected]
+                vec![8192; expected.div_ceil(8192)]
             },
             "{sql}"
         );

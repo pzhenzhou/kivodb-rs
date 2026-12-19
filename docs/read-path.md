@@ -110,11 +110,15 @@ files.
   on that narrower case for unified capacity and simpler accounting.
 - **Externalized visibility**: Cached blocks hold immutable physical rows;
   visibility overlays apply at read time without mutating cached data.
-- **Tiered spill and selective admission**: Verified remote bytes enter RAM
-  first and can spill to local disk on eviction, while decoded Arrow columns,
-  sealed tail blocks, and metadata stay RAM-only to avoid serialization cost.
-  Scans and repeated exact lookups admit decoded blocks selectively under
-  memory-pressure guards so cold reads do not thrash warm working sets.
+- **Physical block fills** — Range scans and exact lookups acquire immutable
+  8,192-row column blocks on first use. Foyer uses byte-weighted S3-FIFO for
+  verified bytes, columns, Tail and metadata. Only verified bytes can spill
+  to disk. A block can span multiple Vortex chunks or share a segment with
+  other blocks. A cold point read can decode a full block for each leaf.
+  Predicate inputs precede output-only columns. Empty selections skip output.
+  A safe fetch stops the stream before the next block. If construction exceeds
+  one eighth of cache capacity or fails a local resource bound, stream the
+  unresolved input under the query budget. Future requests may try again.
 - **Dual accounting and coalescing**: Borrowed cache buffers share a global
   query-retention reservation and count against each borrower's logical limit
   until the last consumer drops. Request coalescing deduplicates concurrent

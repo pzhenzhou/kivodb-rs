@@ -48,6 +48,8 @@ pub(in crate::query) mod predicate;
 #[cfg(test)]
 mod predicate_tests;
 mod pushdown;
+#[path = "decoded/sizing.rs"]
+mod sizing;
 pub(super) use pushdown::Pushdown;
 
 use super::access::{FileProjection, ProjectionSlot};
@@ -114,6 +116,7 @@ struct FileFooters {
     fixed: OnceCell<Arc<CachedFooter>>,
     fixed_input: OnceCell<VortexFile>,
     dynamic: OnceCell<Arc<CachedFooter>>,
+    sparse: OnceCell<Arc<columns::SparseInput>>,
 }
 
 struct PreparedRows {
@@ -145,6 +148,10 @@ impl BaseScan {
         filter: &Arc<filter::ScanFilter>,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream, EngineError> {
+        let options = ScanOptions {
+            fetch: options.fetch.filter(|_| !filter.has_residual),
+            ..options
+        };
         let output = options.output;
         if options.fetch == Some(0) {
             return Ok(empty(output));
@@ -259,7 +266,14 @@ impl BaseScan {
         if let Some(cache) = self.cache.decoded_for(options.output) {
             let filter = Arc::new(filter::ScanFilter::default());
             if let Some(stream) = self
-                .decoded(cache, file, &(first..end), &options, &filter, Some(&sorted))
+                .decoded(
+                    cache,
+                    file,
+                    &(first..end),
+                    &options,
+                    &filter,
+                    Some((sorted.clone(), charge.clone())),
+                )
                 .await?
             {
                 return Ok(stream);

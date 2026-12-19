@@ -7,8 +7,10 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::{Field, Schema};
-use datafusion::execution::memory_pool::MemoryReservation;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use futures_util::{StreamExt, stream};
+use vortex::array::VortexSessionExecute;
+use vortex::arrow::ArrowSessionExt;
 use vortex::buffer::Buffer;
 use vortex::scan::selection::Selection;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
@@ -21,12 +23,148 @@ use crate::query::source::{
 };
 use crate::storage::analytics::columns::{Sparse, fixed_schema, sparse_schema};
 
+pub(in crate::query::source) struct SparseInput {
+    data: Sparse,
+    charge: MemoryReservation,
+}
+
+impl SparseInput {
+    pub(in crate::query::source) fn overlay(
+        &self,
+        base: ArrayRef,
+        range: Range<u64>,
+        ids: impl Iterator<Item = u64>,
+        slot: &crate::query::access::ProjectionSlot,
+        work: &MemoryReservation,
+    ) -> Result<ArrayRef, EngineError> {
+        if !self.data.intersects(range) {
+            return Ok(base);
+        }
+        // Reserve the position map, sparse gather, path conversion and merged output
+        // before building any of them. Clean blocks incur no such charge.
+        let bytes = base
+            .get_array_memory_size()
+            .saturating_add(self.charge.size());
+        work.try_grow(
+            bytes
+                .saturating_mul(4)
+                .saturating_add(base.len().saturating_mul(64))
+                .saturating_add(4096),
+        )
+        .map_err(from_datafusion)?;
+        let ids = ids.collect::<Vec<_>>();
+        self.data.apply_with(base, &ids, |values| match slot {
+            crate::query::access::ProjectionSlot::Real(_) => Ok(values),
+            crate::query::access::ProjectionSlot::Virtual(path) => {
+                dynamic_extract::extract_from_unshredded(&values, path)
+            }
+        })
+    }
+}
+
+impl BaseScan {
+    pub(in crate::query::source) async fn sparse_input<'a>(
+        &self,
+        file: &'a FileScan,
+    ) -> Result<&'a Arc<SparseInput>, EngineError> {
+        file.footers
+            .sparse
+            .get_or_try_init(|| async {
+                let state = file.visibility.file();
+                let pool = self.reads.registration.memory();
+                let charge = MemoryConsumer::new("sparse replacements").register(pool);
+                let opened = self
+                    .open_object(
+                        state
+                            .overrides()
+                            .dynamic()
+                            .ok_or_else(|| failure::corrupt("missing sparse object"))?,
+                        &file.footers.dynamic,
+                        Arc::new(charge.new_empty()),
+                    )
+                    .await?;
+                let schema = sparse_schema(&file.visibility.schema)?;
+                let target = Field::new(
+                    "",
+                    arrow_schema::DataType::Struct(schema.fields().clone()),
+                    false,
+                );
+                let session = self.executor.session();
+                let mut stream = crate::storage::analytics::columns::scan(&opened, &schema)?
+                    .with_ordered(true)
+                    .with_concurrency(1)
+                    .into_array_stream()
+                    .map_err(crate::storage::analytics::columns::scan_error)?;
+                let mut chunks = Vec::new();
+                let mut retained = 0usize;
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk.map_err(crate::storage::analytics::columns::scan_error)?;
+                    let mut ctx = session.create_execution_ctx();
+                    let scratch = charge.new_empty();
+                    scratch
+                        .try_grow(chunk.len().saturating_mul(96).saturating_add(1024))
+                        .map_err(from_datafusion)?;
+                    let bytes = crate::query::source::sizing::payload(
+                        &chunk,
+                        target.data_type(),
+                        session,
+                        &mut ctx,
+                    )?
+                    .ok_or(EngineError::ResourceExhausted {
+                        resource: "sparse projection",
+                    })?;
+                    let bound = bytes
+                        .saturating_mul(4)
+                        .saturating_add(chunk.len().saturating_mul(128))
+                        .saturating_add(4096);
+                    charge.try_grow(bound).map_err(from_datafusion)?;
+                    let a = session
+                        .arrow()
+                        .execute_arrow(chunk, Some(&target), &mut ctx)
+                        .map_err(crate::storage::analytics::columns::scan_error)?;
+                    let size = a.get_array_memory_size();
+                    crate::domain::failure::bound("sparse export", size as u64, bound as u64)?;
+                    charge.shrink(bound - size);
+                    retained = retained.saturating_add(size);
+                    crate::domain::failure::bound(
+                        "sparse projection",
+                        retained as u64,
+                        crate::common::config::ANALYTICS_DATA_MAX_BYTES,
+                    )?;
+                    chunks.push(RecordBatch::from(a.as_struct()));
+                }
+                let batch = if chunks.len() == 1 {
+                    chunks.pop().unwrap()
+                } else {
+                    charge
+                        .try_grow(retained.saturating_mul(2).saturating_add(4096))
+                        .map_err(from_datafusion)?;
+                    let batch = arrow_select::concat::concat_batches(&Arc::new(schema), &chunks)
+                        .map_err(failure::corrupt)?;
+                    drop(chunks);
+                    charge
+                        .try_resize(batch.get_array_memory_size())
+                        .map_err(from_datafusion)?;
+                    batch
+                };
+                if batch.num_rows() as u64 != opened.row_count() {
+                    return Err(failure::corrupt("short sparse projection"));
+                }
+                Ok(Arc::new(SparseInput {
+                    data: Sparse::decode(&batch, state.data().row_count())?,
+                    charge,
+                }))
+            })
+            .await
+    }
+}
+
 #[derive(Default)]
 pub(in crate::query::source) struct Persisted {
     start: u64,
     selected: Option<StrictSortedBuffer<u64>>,
     fixed: Option<RecordBatch>,
-    dynamic: Option<Sparse>,
+    dynamic: Option<Arc<SparseInput>>,
 }
 
 // Range tasks can return chunks out of order. Cache a dense projection in the
@@ -139,30 +277,9 @@ impl BaseScan {
         if registration.is_cancelled() {
             return Err(registration.stop_reason());
         }
-        let state = projection.file.visibility.file();
         let session = self.executor.session();
         if projection.dynamic && projection.data.dynamic.is_none() {
-            let opened = self
-                .open_object(
-                    state.overrides().dynamic().expect("sparse column object"),
-                    &projection.file.footers.dynamic,
-                    projection.charge.clone(),
-                )
-                .await?;
-            let data = crate::storage::analytics::columns::project(
-                &opened,
-                session,
-                sparse_schema(&projection.file.visibility.schema)?,
-                0..opened.row_count(),
-                None,
-                crate::common::config::ANALYTICS_DATA_MAX_BYTES,
-            )
-            .await?;
-            projection
-                .charge
-                .try_grow(data.get_array_memory_size())
-                .map_err(from_datafusion)?;
-            projection.data.dynamic = Some(Sparse::decode(&data, state.data().row_count())?);
+            projection.data.dynamic = Some(self.sparse_input(&projection.file).await?.clone());
         }
         let Some(schema) = &projection.fixed else {
             return Ok(false);
@@ -289,6 +406,7 @@ impl Persisted {
             .dynamic
             .as_ref()
             .expect("sparse column")
+            .data
             .apply(decoded, ids.values())?;
         output(values, path, target)
     }

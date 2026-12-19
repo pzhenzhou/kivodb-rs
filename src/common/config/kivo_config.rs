@@ -628,7 +628,6 @@ impl KivoConfig {
         let available = memory
             .saturating_sub(index + staging)
             .saturating_sub(plan_bytes);
-        let available = available.saturating_sub((available / 1024).min(8192) * size_of::<u64>());
         let read = self
             .threads
             .groups()

@@ -66,6 +66,7 @@ async fn c1_repeat_scan_caches_segments_and_deletions() {
     fixture.check(&fixture.read("SELECT * FROM base_model").await);
     assert!(count(&fixture, deletion(&fixture).key()) > 0);
     cache_tests::flush_bytes(&fixture.table.inner.service.queries).await;
+    cache_tests::clear_columns(&fixture.table.inner.service.queries).await;
     fixture.reset_reads();
     let cache = fixture.db.cache_sample();
     let scan = fixture.table.read_sample();
@@ -264,6 +265,7 @@ async fn c1_disk_hits_preserve_schema_alignment_and_metrics() {
     let fixture = populated_with_cache(FLOOR_CACHE_BYTES, 256 << 20).await;
     fixture.check(&fixture.read("SELECT * FROM base_model").await);
     assert!(cache_tests::flush_bytes(&fixture.table.inner.service.queries).await > 0);
+    cache_tests::clear_columns(&fixture.table.inner.service.queries).await;
     fixture.reset_reads();
     let cache = fixture.db.cache_sample();
     let scan = fixture.table.read_sample();

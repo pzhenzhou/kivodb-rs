@@ -51,6 +51,10 @@ impl FileVisibility {
         array: ArrayRef,
         rows: impl Iterator<Item = u64>,
     ) -> Result<ArrayRef, EngineError> {
+        #[cfg(test)]
+        if self.has_runtime_update(slot) {
+            crate::query::dynamic::probe::runtime_overlay(self.schema.identity());
+        }
         match slot {
             ProjectionSlot::Real(i) => {
                 self.updates
@@ -75,8 +79,6 @@ impl FileVisibility {
         if !slots.iter().any(|s| self.has_runtime_update(s)) {
             return Ok(batch);
         }
-        #[cfg(test)]
-        crate::query::dynamic::probe::runtime_overlay(self.schema.identity());
         let columns = slots
             .iter()
             .zip(batch.columns())
@@ -175,7 +177,7 @@ impl BaseScan {
             let residual = applied.residual_for(output).map_err(from_datafusion)?;
             let adapter = applied.source;
             let adapter =
-                match options.fetch {
+                match options.fetch.filter(|_| residual.is_none()) {
                     Some(fetch) => adapter.with_fetch(Some(fetch)).ok_or_else(|| {
                         EngineError::ComponentFailed {
                             component: "query file scan",
@@ -299,7 +301,7 @@ impl BaseScan {
             .map_err(from_datafusion)?;
         let residual = applied.residual_for(output).map_err(from_datafusion)?;
         let adapter = applied.source;
-        let adapter = match options.fetch {
+        let adapter = match options.fetch.filter(|_| residual.is_none()) {
             Some(fetch) => {
                 adapter
                     .with_fetch(Some(fetch))

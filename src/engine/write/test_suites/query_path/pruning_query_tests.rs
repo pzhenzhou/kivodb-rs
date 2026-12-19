@@ -702,11 +702,15 @@ async fn check_bloom(
     );
     assert_eq!(
         reads.files,
-        fixture
-            .groups
-            .iter()
-            .filter(|rows| rows.iter().any(&matches))
-            .count() as u64,
+        if matches!(cache, CacheState::Warm) {
+            0
+        } else {
+            fixture
+                .groups
+                .iter()
+                .filter(|rows| rows.iter().any(&matches))
+                .count() as u64
+        },
         "{label}: scan_files model"
     );
     if matches!(cache, CacheState::Warm) {

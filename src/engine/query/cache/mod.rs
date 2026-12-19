@@ -156,8 +156,9 @@ impl ReadCache {
         column: &mut block::PhysicalColumn,
         array: &arrow_array::ArrayRef,
         phase: observation::ColumnPhase,
+        limit: usize,
     ) -> Result<bool, EngineError> {
-        let appended = column.append(array, self.store.entry_limit())?;
+        let appended = column.append(array, limit.min(self.store.entry_limit()))?;
         if appended {
             self.work.filled(phase, array.len());
         }

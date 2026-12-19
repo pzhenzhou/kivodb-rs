@@ -18,7 +18,7 @@ use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::query::error::from_vortex;
 
-pub(super) fn payload(
+pub(in crate::query::source) fn payload(
     array: &Encoded,
     target: &DataType,
     session: &VortexSession,
@@ -51,12 +51,14 @@ fn measure(
         DataType::Utf8 | DataType::Utf8View | DataType::Binary | DataType::BinaryView => {
             if exact
                 && let Some(dict) = array.as_opt::<Dict>()
-                && dict.values().len() > super::WINDOW
+                && dict.values().len() > crate::query::snapshot::BLOCK_ROWS
             {
                 return selected_dictionary(array, session, ctx);
             }
             let bytes = lengths(array, session, ctx)?.map(|(_, sum)| sum);
-            if bytes.is_none() && matches!(target, DataType::Binary | DataType::BinaryView) {
+            if bytes.is_none()
+                && (exact || matches!(target, DataType::Binary | DataType::BinaryView))
+            {
                 return Ok(array.statistics().compute_uncompressed_size_in_bytes(ctx));
             }
             Ok(bytes)
@@ -112,7 +114,7 @@ fn selected_dictionary(
     let Some(values) = dict.values().as_opt::<VarBinView>() else {
         return Ok(None);
     };
-    if !dict.values().is_host() || array.len() > super::WINDOW {
+    if !dict.values().is_host() || array.len() > crate::query::snapshot::BLOCK_ROWS {
         return Ok(None);
     }
     let codes = session
@@ -159,7 +161,7 @@ fn lengths(
         )));
     }
     if let Some(dict) = array.as_opt::<Dict>() {
-        if dict.values().len() > super::WINDOW {
+        if dict.values().len() > crate::query::snapshot::BLOCK_ROWS {
             return Ok(None);
         }
         return Ok(

@@ -28,9 +28,6 @@ async fn repeated_exact_demand_serves_hot_block_without_vortex() {
     let expected = selected_values(&run(&table, sql).await.unwrap());
     assert_eq!(expected[0].len(), 2);
     assert_eq!(table.read_sample().scan_opens - before.scan_opens, 1);
-    for _ in 0..16 {
-        assert_eq!(selected_values(&run(&table, sql).await.unwrap()), expected);
-    }
     let before = table.read_sample();
     assert_eq!(selected_values(&run(&table, sql).await.unwrap()), expected);
     let after = table.read_sample();
@@ -66,9 +63,10 @@ async fn exact_demand_displaces_disk_eligible_verified_entries() {
     checkpoint(&table).await;
     let sql = "SELECT id,value FROM samples WHERE id IN (7,113) ORDER BY id";
     let expected = selected_values(&run(&table, sql).await.unwrap());
+    crate::query::cache_tests::clear_columns(&table.inner.service.queries).await;
     let cold = occupy_verified(&table.inner.service.queries, size).await;
     let before = db.cache_sample().work.leave_events_by_class.unwrap();
-    for _ in 0..16 {
+    for _ in 0..2 {
         assert_eq!(selected_values(&run(&table, sql).await.unwrap()), expected);
     }
     let opens = table.read_sample().scan_opens;
@@ -82,7 +80,7 @@ async fn exact_demand_displaces_disk_eligible_verified_entries() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn exact_demand_under_pressure_preserves_narrow_reads() {
+async fn m9_exact_under_pressure_preserves_pins_and_results() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = crate::write::publication_tests::configured(&dir);
     config.query.cache.memory_bytes = 32 << 20;
@@ -102,36 +100,26 @@ async fn exact_demand_under_pressure_preserves_narrow_reads() {
     let held = crate::query::cache_tests::hold_capacity(&table.inner.service.queries, 4096);
     let sql = "SELECT id,value FROM samples WHERE id IN (7,113) ORDER BY id";
     let expected = selected_values(&run(&table, sql).await.unwrap());
-    let measured = table.read_sample();
-    assert_eq!(selected_values(&run(&table, sql).await.unwrap()), expected);
     let first = table.read_sample();
-    let segments = first.scan_segment_requests - measured.scan_segment_requests;
-    let bytes = first.scan_bytes - measured.scan_bytes;
-    assert!(segments > 0 && bytes > 0);
     let before = db.cache_sample();
-    for _ in 0..16 {
-        let start = table.read_sample();
+    for _ in 0..4 {
         assert_eq!(selected_values(&run(&table, sql).await.unwrap()), expected);
-        let end = table.read_sample();
-        assert_eq!(end.scan_opens - start.scan_opens, 1);
-        assert_eq!(
-            end.scan_segment_requests - start.scan_segment_requests,
-            segments
-        );
-        assert_eq!(end.scan_bytes - start.scan_bytes, bytes);
     }
     let after = db.cache_sample();
     assert_eq!(before.work.fill_rows, after.work.fill_rows);
     assert_eq!(
-        before.work.leave_events_by_class.unwrap()[1][0],
-        after.work.leave_events_by_class.unwrap()[1][0]
+        table.read_sample().scan_segment_requests,
+        first.scan_segment_requests
     );
+    assert!(!held.is_empty());
+    assert!(held.iter().all(|a| a.len() == 1));
+    assert!(crate::query::cache_tests::usage(&table.inner.service.queries) <= 32 << 20);
     drop(held);
     db.close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sql_promotions_serve_update_and_preserve_the_stored_dynamic_value() {
+async fn sql_first_fill_serves_update_and_preserve_the_stored_dynamic_value() {
     use crate::api::Update;
     let dir = tempfile::tempdir().unwrap();
     let mut config = crate::write::publication_tests::configured(&dir);
@@ -179,7 +167,7 @@ async fn sql_promotions_serve_update_and_preserve_the_stored_dynamic_value() {
     table.await_queryable(ack.revision()).await.unwrap();
     checkpoint(&table).await;
     let sql = "SELECT id,marker,value FROM events WHERE id IN (7,113) ORDER BY id";
-    for _ in 0..16 {
+    for _ in 0..2 {
         assert_eq!(
             cells(&run(&table, sql).await.unwrap(), 0),
             [ScalarValue::Int64(Some(7)), ScalarValue::Int64(Some(113))]

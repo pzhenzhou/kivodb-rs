@@ -14,14 +14,13 @@ use vortex::io::runtime::tokio::TokioRuntime;
 use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 
-use super::super::Materialization;
-use super::{BaseScan, ExactRows, FieldRead, ReadCache, WINDOW, sizing};
+use super::{BaseScan, FieldRead, Materialization, WINDOW, sizing};
 use crate::common::config::KivoConfig;
-use crate::common::identity::LogIdentity;
+use crate::query::cache::ReadCache;
 use crate::query::cache::columns::{ColumnCache, ColumnKey, ColumnRead, PhysicalColumn};
 use crate::query::objects::{QueryReads, ReadRetry};
 use crate::query::source::QueryExecutor;
-use crate::query::{memory, snapshot, tests};
+use crate::query::{snapshot, tests};
 use crate::storage::analytics::read::ObjectRangeSource;
 use crate::storage::segment_checksum;
 use crate::write::publication_tests::Memory;
@@ -115,38 +114,41 @@ async fn sparse_exact_rows_with_large_string_dictionary() {
     assert!(column.append(&ids, usize::MAX).unwrap());
     let cache = ColumnCache::new(8 << 20).await;
     let key = reads[0].key.clone();
-    let keys = std::slice::from_ref(&key);
-    cache.observe(keys, None).unwrap();
-    let ColumnRead::Fill(fill) = cache.elect(keys, &pool).unwrap().unwrap().remove(0) else {
+
+    let ColumnRead::Fill(fill) = cache.acquire(&key, &pool).unwrap().unwrap() else {
         panic!("first fill")
     };
     drop(fill.publish(column).unwrap());
-    let mut exact = ExactRows {
-        schema,
-        reads,
-        charge,
-        parts: vec![],
+    let ColumnRead::Ready(pin) = cache.acquire(&key, &pool).unwrap().unwrap() else {
+        panic!()
     };
-    let pin = cache.lookup(&key, &pool).unwrap().unwrap();
-    exact
-        .detach(
-            &base.cache,
-            memory::provenance(&pool).as_ref(),
-            &selected,
-            &[Some(pin), None],
-            0,
+    let mask = arrow_buffer::BooleanBuffer::collect_bool(rows - WINDOW, |i| {
+        selected.contains(&((i + WINDOW) as u64))
+    });
+    let selection = super::selection::Selection::new(mask, usize::MAX, &charge).unwrap();
+    let id = super::materialize::cached(
+        &pin,
+        0,
+        0,
+        &selection,
+        &reads[0],
+        &DataType::UInt64,
+        &charge,
+        &base.cache,
+        None,
+    )
+    .unwrap();
+    let names = base
+        .stream_field(
+            &opened,
+            &reads[1],
+            selected.to_vec(),
+            &DataType::Utf8,
+            &charge,
         )
-        .unwrap();
-    let ids = StrictSortedBuffer::try_new(Buffer::from(selected.to_vec())).unwrap();
-    let history = LogIdentity {
-        table_id: "dict".into(),
-        history_epoch: "large-dict-exact".into(),
-    };
-    let output = base
-        .finish_exact(&exact, &history, &ids, Some(&opened), None)
         .await
-        .unwrap()
         .unwrap();
+    let output = [arrow_array::RecordBatch::try_new(schema, vec![id, names]).unwrap()];
     let mut actual = Vec::new();
     for batch in output {
         let ids = batch
@@ -170,7 +172,7 @@ async fn sparse_exact_rows_with_large_string_dictionary() {
         actual,
         selected.map(|id| (id, format!("name-{}", id % count as u64)))
     );
-    drop(exact);
+    drop((pin, selection, charge));
     assert_eq!(pool.reserved(), 0);
 }
 

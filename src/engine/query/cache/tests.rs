@@ -1005,7 +1005,7 @@ async fn disk_disabled_verified_ram_hits_skip_crc_until_eviction() {
     cache.close().await;
 }
 
-/// Preserve admission hints and immutable metadata while cooling Arrow blocks.
+/// Preserve immutable metadata while cooling Arrow blocks.
 pub(crate) async fn clear_columns(service: &QueryService) {
     service.cache.store.clear_columns().await;
 }

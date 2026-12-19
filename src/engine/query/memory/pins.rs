@@ -28,6 +28,7 @@ impl BackingStats {
         self.live.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
     pub(in crate::query) fn decoded(&self) -> usize {
         self.decoded.load(Ordering::Acquire)
     }

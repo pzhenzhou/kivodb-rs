@@ -397,3 +397,128 @@ async fn escaped_column_slice_keeps_its_charge_after_cursor_and_cache_close() {
     assert_eq!(pool.reserved(), 0);
     fixture.db.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn m9_first_touch_cold_footer() {
+    let mut fixture = Fixture::new(8192).await;
+    fixture.append(1024, true).await;
+    let context = fixture.context(1).await;
+    let request = "SELECT id FROM scan_model";
+    let expected = ids(&sql(context.clone(), request).await);
+    let before = fixture.reads(&context);
+    assert_eq!(expected.len(), 1024);
+    assert_eq!(ids(&sql(context.clone(), request).await), expected);
+    assert_eq!(fixture.reads(&context).1, before.1);
+    fixture.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn m9_incremental_fetch() {
+    let mut fixture = Fixture::new(16384).await;
+    fixture.append(16384, true).await;
+    let context = fixture.context(1).await;
+    assert_eq!(
+        ids(&sql(context.clone(), "SELECT id FROM scan_model LIMIT 1").await),
+        [0]
+    );
+    assert_eq!(context.base.cache.sample().work.fill_rows[2], 8192);
+    for (limit, filled) in [(0, 8192), (8192, 8192), (8193, 16384)] {
+        let result = ids(&sql(
+            context.clone(),
+            &format!("SELECT id FROM scan_model LIMIT {limit}"),
+        )
+        .await);
+        assert_eq!(result, (0..limit).collect::<Vec<_>>());
+        assert_eq!(context.base.cache.sample().work.fill_rows[2], filled);
+    }
+    fixture.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn m9_empty_mask_cold_predicate() {
+    let mut fixture = Fixture::new(16384).await;
+    fixture.append(16384, true).await;
+    let context = fixture.context(1).await;
+    assert!(
+        sql(
+            context.clone(),
+            "SELECT v FROM scan_model WHERE id > 5 AND id < 6"
+        )
+        .await
+        .is_empty()
+    );
+    let work = context.base.cache.sample().work;
+    assert_eq!(work.fill_rows[2], 0);
+    assert_eq!(work.fill_rows[1], 16384);
+    fixture.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn m9_refused_second_block_preserves_emitted_prefix() {
+    let mut fixture = Fixture::new(16384).await;
+    fixture.append(8704, true).await;
+    let context = fixture.context(1).await;
+    let trace = crate::query::path_probe::Trace::new(fixture.table.identity());
+    let mut stream = session::plan(context.clone(), "SELECT id FROM scan_model")
+        .await
+        .unwrap();
+    let mut actual = Vec::new();
+    // The second block is still cold at the first batch boundary.
+    while let Some(batch) = stream.try_next().await.unwrap() {
+        let values = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        actual.extend(values.values().iter().copied());
+        if actual.len() == 8192 {
+            assert_eq!(context.base.cache.sample().work.fill_rows[2], 8192);
+            trace.unknown_exact_size_once();
+        }
+    }
+    assert_eq!(actual, (0..8704).collect::<Vec<_>>());
+    assert_eq!(context.base.cache.sample().work.fill_rows[2], 8192);
+    assert_eq!(
+        ids(&sql(context.clone(), "SELECT id FROM scan_model").await),
+        actual
+    );
+    assert_eq!(context.base.cache.sample().work.fill_rows[2], 8704);
+    let before = fixture.reads(&context);
+    assert_eq!(
+        ids(&sql(context.clone(), "SELECT id FROM scan_model").await),
+        actual
+    );
+    assert_eq!(fixture.reads(&context).1, before.1);
+    fixture.db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn m9_hot_cold_hot_skips_rejected_output_and_reuses_aliases() {
+    let mut fixture = Fixture::new(24576).await;
+    fixture.append(16896, true).await;
+    let context = fixture.context(1).await;
+    let selected = sql(
+        context.clone(),
+        "SELECT v AS x,v AS y FROM scan_model WHERE id < 1 OR id >= 16895",
+    )
+    .await;
+    assert_eq!(selected.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
+    for batch in selected {
+        assert_eq!(batch.schema().field(0).name(), "x");
+        assert_eq!(batch.column(0).as_ref(), batch.column(1).as_ref());
+    }
+    let first = context.base.cache.sample().work;
+    assert_eq!(first.fill_rows[1], 16896);
+    assert_eq!(first.fill_rows[2], 8192 + 512);
+    let all = sql(context.clone(), "SELECT id,v FROM scan_model").await;
+    assert_eq!(ids(&all), (0..16896).collect::<Vec<_>>());
+    let second = context.base.cache.sample().work;
+    assert_eq!(second.fill_rows[2] - first.fill_rows[2], 8192);
+    let before = fixture.reads(&context);
+    assert_eq!(
+        ids(&sql(context.clone(), "SELECT id,v FROM scan_model").await),
+        ids(&all)
+    );
+    assert_eq!(fixture.reads(&context).1, before.1);
+    fixture.db.close().await.unwrap();
+}

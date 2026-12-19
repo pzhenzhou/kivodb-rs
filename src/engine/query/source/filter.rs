@@ -82,7 +82,7 @@ impl FilterStage {
 #[derive(Clone, Debug, Default)]
 pub(in crate::query) struct ScanFilter {
     bounds: Vec<BoundCheck>,
-    pub(in crate::query) prefer_pushed: bool,
+    pub(in crate::query) has_residual: bool,
     real_stage: Option<FilterStage>,
     virtual_stage: Option<FilterStage>,
 }
@@ -99,21 +99,22 @@ impl ScanFilter {
         };
         if predicate::strict_variant(predicate) {
             return Self {
-                prefer_pushed: true,
+                has_residual: true,
                 ..Self::default()
             };
         }
         let mut real_conjuncts = Vec::new();
         let mut virtual_conjuncts = Vec::new();
         let mut bounds = Vec::new();
-        let mut prefer_pushed = false;
+        let mut has_residual = false;
 
         for conjunct in utils::split_conjunction(predicate) {
             if conjunct.data_type(effective).ok() != Some(DataType::Boolean) {
+                has_residual = true;
                 continue;
             }
             if !predicate::eligible(conjunct, effective, effective, Backend::Tail) {
-                prefer_pushed = true;
+                has_residual = true;
                 continue;
             }
             let refs = referenced_columns(conjunct);
@@ -131,6 +132,8 @@ impl ScanFilter {
                 });
                 if all_known {
                     virtual_conjuncts.push(conjunct.clone());
+                } else {
+                    has_residual = true;
                 }
             } else {
                 if let Some(check) = extract_bound_check(conjunct, real_column_count) {
@@ -146,6 +149,7 @@ impl ScanFilter {
             .iter()
             .all(|expr| referenced_columns(expr).is_empty())
         {
+            has_residual |= !real_conjuncts.is_empty();
             real_conjuncts.clear();
         }
         let real_stage = build_stage(&real_conjuncts, effective, real_column_count, None);
@@ -155,9 +159,11 @@ impl ScanFilter {
             real_column_count,
             dynamic_plan,
         );
+        has_residual |= (!real_conjuncts.is_empty() && real_stage.is_none())
+            || (!virtual_conjuncts.is_empty() && virtual_stage.is_none());
         Self {
             bounds,
-            prefer_pushed,
+            has_residual,
             real_stage,
             virtual_stage,
         }
@@ -186,19 +192,7 @@ impl ScanFilter {
             {
                 let columns =
                     columns.ok_or_else(|| failure::corrupt("missing base filter input"))?;
-                let (schema, expr) = if columns.iter().any(|a| a.data_type() == &DataType::Utf8View)
-                {
-                    let view = stage
-                        .view
-                        .as_ref()
-                        .ok_or_else(|| failure::corrupt("unbound view predicate"))?;
-                    (&view.0, &view.1)
-                } else {
-                    (&stage.schema, &stage.expr)
-                };
-                let batch =
-                    RecordBatch::try_new(schema.clone(), columns).map_err(failure::corrupt)?;
-                keep = &keep & &predicate_mask(expr, &batch)?;
+                keep = &keep & &stage.mask(columns)?;
             }
         }
         Ok(keep)
@@ -661,7 +655,7 @@ mod tests {
         for (predicate, expected) in predicates {
             let filter = ScanFilter::new(Some(&predicate), &schema, 1, None);
             assert!(filter.has_row_filter());
-            assert!(!filter.prefer_pushed);
+            assert!(!filter.has_residual);
             let mask = filter
                 .base_mask(
                     BooleanBuffer::new_set(sealed.len()),
