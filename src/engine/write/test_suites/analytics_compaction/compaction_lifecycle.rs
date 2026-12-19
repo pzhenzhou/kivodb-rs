@@ -173,7 +173,11 @@ async fn analytics_compaction_timer_checks_without_building_full_files() {
             .rewind_compaction_timer_for_test(config.compaction.interval);
         maintenance::turn(&table.inner).await;
         tests::until(|| !table.maintenance_sample().compaction_active).await;
-        assert_eq!(table.maintenance_sample().compaction.checks, 1);
+        let checked = table.maintenance_sample().compaction;
+        assert_eq!(checked.checks, 1);
+        assert_eq!(checked.lifecycle.no_candidate, 1);
+        assert_eq!(checked.lifecycle.builds, 0);
+        assert!(checked.lifecycle.selection_rejections().any(|(_, n)| n > 0));
         assert_eq!(table.checkpoint_sample().phase, CheckpointPhase::Idle);
     }
     table.inner.release_maintenance();
@@ -357,6 +361,13 @@ async fn analytics_compaction_close_retains_failed_cleanup_debt() {
         .await
         .unwrap();
     assert!(!work.lock().unwrap().has_debt());
+    let totals = table.maintenance_sample().compaction.lifecycle;
+    assert_eq!(totals.builds_completed, 1);
+    assert_eq!(totals.publications, 0);
+    assert_eq!(
+        totals.terminal_rejections().collect::<Vec<_>>(),
+        [("publication", "cancelled", 1)]
+    );
     table.close().await.unwrap();
 }
 

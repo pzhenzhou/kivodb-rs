@@ -5,10 +5,26 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use hdrhistogram::Histogram;
+use kivodb::write::CompactionSample;
 use serde_json::{Value, json};
 
 use crate::Result;
 use crate::operation::Completion;
+
+#[test]
+fn compaction_report_separates_pause_high_water_from_deltas() {
+    let mut before = CompactionSample::default();
+    before.lifecycle.index_pause_max_us = 50;
+    before.lifecycle.index_pause_total_us = 70;
+    let mut after = before.clone();
+    after.lifecycle.index_pause_total_us += 10;
+    after.lifecycle.publications += 1;
+    let report = compaction(&before, &after);
+    assert_eq!(report["through_drain"]["publications"], 1);
+    assert_eq!(report["through_drain"]["index_pause_total_us"], 10);
+    assert_eq!(report["index_pause_lifetime_max_us"], 50);
+    assert!(report["through_drain"].get("index_pause_max_us").is_none());
+}
 
 #[derive(Default)]
 pub struct Distribution {
@@ -125,6 +141,51 @@ fn group_seconds(value: &Value) -> String {
         .unwrap_or_else(|| "n/a".into())
 }
 
+/// The caller samples outside the locked load window and before correctness probes.
+pub fn compaction(before: &CompactionSample, after: &CompactionSample) -> Value {
+    fn counters(sample: &CompactionSample) -> BTreeMap<String, u64> {
+        let c = &sample.lifecycle;
+        let mut totals = BTreeMap::from([
+            ("checks".to_owned(), sample.checks),
+            ("selected".to_owned(), c.selected),
+            ("no_candidate".to_owned(), c.no_candidate),
+            ("builds".to_owned(), c.builds),
+            ("builds_completed".to_owned(), c.builds_completed),
+            ("publications".to_owned(), c.publications),
+            ("input_files".to_owned(), c.input_files),
+            ("output_files".to_owned(), c.output_files),
+            ("moved_rows".to_owned(), c.moved_rows),
+            ("encoded_bytes".to_owned(), c.encoded_bytes),
+            ("index_pause_count".to_owned(), c.index_pause_count),
+            ("index_pause_total_us".to_owned(), c.index_pause_total_us),
+        ]);
+        for (cause, count) in c.selection_rejections() {
+            totals.insert(format!("selection_rejections_{cause}"), count);
+        }
+        for (stage, reason, count) in c.terminal_rejections() {
+            totals.insert(format!("terminal_rejections_{stage}_{reason}"), count);
+        }
+        totals
+    }
+    let start = counters(before);
+    let end = counters(after);
+    let delta: BTreeMap<_, _> = end
+        .iter()
+        .map(|(name, n)| {
+            (
+                name,
+                n.saturating_sub(start.get(name).copied().unwrap_or_default()),
+            )
+        })
+        .collect();
+    json!({
+        "start": start,
+        "after_drain": end,
+        "through_drain": delta,
+        "index_pause_lifetime_max_us": after.lifecycle.index_pause_max_us,
+    })
+}
+
 pub fn persist(dir: &Path, report: &Value) -> Result<()> {
     let temp_file = dir.join("report.json.tmp");
     serde_json::to_writer_pretty(File::create(&temp_file)?, report)?;
@@ -170,6 +231,24 @@ pub fn persist(dir: &Path, report: &Value) -> Result<()> {
     )?;
     if let Some(failure) = report["failure"].as_str() {
         writeln!(summary, "Run failed: {failure}\n")?;
+    }
+    for round in report["rounds"].as_array().into_iter().flatten() {
+        if let Some(c) = round["compaction"]["through_drain"].as_object() {
+            writeln!(
+                summary,
+                "### Round {} compaction through drain\n",
+                round["round_id"]
+            )?;
+            writeln!(summary, "| Counter | Change |\n|---|---:|")?;
+            for (name, value) in c {
+                writeln!(summary, "| {name} | {value} |")?;
+            }
+            writeln!(
+                summary,
+                "\nLifetime maximum physical index pause was {} µs.\n",
+                round["compaction"]["index_pause_lifetime_max_us"]
+            )?;
+        }
     }
     writeln!(
         summary,

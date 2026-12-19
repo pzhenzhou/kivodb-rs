@@ -55,6 +55,15 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
         .await
         .unwrap();
     table.request_compaction().unwrap().wait().await.unwrap();
+    let checked = table.maintenance_sample().compaction;
+    let ready = checked.lifecycle;
+    assert_eq!(checked.checks, ready.selected + ready.no_candidate);
+    assert_eq!(
+        (ready.selected, ready.builds, ready.builds_completed),
+        (1, 1, 1)
+    );
+    assert!(ready.input_files > 0 && ready.output_files <= ready.input_files);
+    assert!(ready.moved_rows > 0 && ready.encoded_bytes > 0);
     let third = table.put(batch(vec![1])).await.unwrap();
     table.await_queryable(third.revision()).await.unwrap();
     let before_remap = table.read_view().unwrap();
@@ -75,12 +84,19 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
         table.read_view().unwrap().checkpoint(),
         second.original.revision
     );
+    let pending = table.maintenance_sample().compaction.lifecycle;
+    assert_eq!((pending.publications, pending.index_pause_count), (0, 0));
+    assert_eq!(pending.terminal_rejections().count(), 0);
     memory.mode.store(0, Ordering::Release);
     super::super::compaction::test_commit_limits(&table.inner, [0, 0, 0]);
     assert_eq!(
         table.resume_publication(&id).unwrap().wait().await.unwrap(),
         second.revision()
     );
+    let done = table.maintenance_sample().compaction.lifecycle;
+    assert_eq!((done.publications, done.index_pause_count), (1, 1));
+    assert_eq!(done.index_pause_total_us, done.index_pause_max_us);
+    assert_eq!(done.terminal_rejections().count(), 0);
     table.inner.release_maintenance();
     let attempts = memory.attempts.lock().unwrap().clone();
     assert!(attempts.iter().all(

@@ -74,6 +74,7 @@ pub(super) async fn switch(
     let head = local.head.clone();
     let prepared = candidate.view;
     let mut anchors = candidate.anchors;
+    let mut released = None;
     let (old, retired, uploaded, previous_head) = {
         let mut p = match table.publication.try_lock() {
             Ok(p) => p,
@@ -118,7 +119,7 @@ pub(super) async fn switch(
                         index.queryable_raw_bytes.saturating_sub(checkpoint_bytes);
                     index.anchor_rows = remaining_rows;
                 }
-                index.pause = None;
+                released = index.release_pause();
                 mem::replace(&mut index.view, prepared.clone())
             },
         )?;
@@ -155,6 +156,9 @@ pub(super) async fn switch(
         Ok(())
     });
     let policy = compaction_update(table, |state| {
+        if let Some(elapsed) = released {
+            state.release_pause(elapsed);
+        }
         state.record_installed(
             &pending.catalog,
             flushed,
@@ -182,14 +186,23 @@ pub(super) async fn switch(
 }
 
 pub(super) fn unpause(table: &Arc<Table>, pause: &str) {
-    {
+    let released = {
         let mut p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
         if p.index.pause.as_ref().map(|owner| owner.id.as_str()) != Some(pause) {
             return;
         }
-        p.index.pause = None;
-    }
+        p.index.release_pause()
+    };
     table.service.index_lane.request(table);
+    if let Some(elapsed) = released
+        && compaction_update(table, |state| {
+            state.release_pause(elapsed);
+            Ok(())
+        })
+        .is_err()
+    {
+        mark_service_failed(&table.service);
+    }
 }
 
 pub(super) async fn hook(_table: &Table, _phase: CheckpointPhase) {

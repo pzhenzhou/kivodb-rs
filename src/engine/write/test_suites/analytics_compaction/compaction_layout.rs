@@ -232,7 +232,13 @@ async fn analytics_compaction_actual_no_benefit_cleans_output_and_is_not_rebuilt
     actual.rows_per_file = 4; // Force an encoding split that the estimate did not predict.
     let input = Input::IndexedView(view);
     let result = backend
-        .compact(input, local, actual, Some(readers.clone()))
+        .compact(
+            input,
+            local,
+            actual,
+            Some(readers.clone()),
+            &mut checkpoint::compaction::AttemptStage::Admission,
+        )
         .await;
     let failure = match result {
         Err(failure) => failure,

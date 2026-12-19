@@ -144,6 +144,7 @@ async fn prepare_selection(
         .await
         .map_err(checkpoint::worker_error)?;
     let workspace = reserve_compaction_workspace(table)?;
+    let mut policy_exclusions = 0;
     let mut selected = {
         let _cpu = cpu;
         let _workspace = workspace;
@@ -156,18 +157,23 @@ async fn prepare_selection(
             deadline,
             |candidate| {
                 let id = &candidate.identity;
-                !allow_rewrite(
+                if !allow_rewrite(
                     request,
                     quiet,
                     candidate,
                     config.deleted_percent,
                     work.generation,
-                ) || excluded.iter().any(|old| {
+                ) {
+                    policy_exclusions += 1;
+                    return true;
+                }
+                excluded.iter().any(|old| {
                     old.inputs == id.inputs && old.cuts == id.cuts && old.layout == id.layout
                 })
             },
         )?
     };
+    selected.policy_exclusions = policy_exclusions;
     let account = accounting(table)?;
     if let Some(candidate) = &mut selected.candidate {
         let bounds_bytes = candidate
@@ -209,11 +215,6 @@ fn allow_rewrite(
     request == Request::Explicit || quiet || select::worth_rewrite(candidate, percent, generation)
 }
 
-fn finish_active(table: &Table, error: Option<&EngineError>) -> Result<(), EngineError> {
-    let config = &table.service.config.compaction;
-    update(table, |state| state.finish_active(error, config))
-}
-
 fn finish_check(table: &Table, error: Option<&EngineError>) -> Result<(), EngineError> {
     let config = &table.service.config.compaction;
     update(table, |state| state.complete_check(error, config))?;
@@ -253,7 +254,7 @@ pub(in crate::write) fn needs_check(table: &Table) -> bool {
 #[cfg(test)]
 pub(in crate::write) fn sample(table: &Table) -> Result<Sample, EngineError> {
     let config = &table.service.config.compaction;
-    Ok(compaction_lock(table)?.sample(config))
+    Ok(compaction_lock(table)?.sample(config)?.0)
 }
 
 #[cfg(test)]

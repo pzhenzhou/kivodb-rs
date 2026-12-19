@@ -11,7 +11,11 @@ use super::proposal::Bundle;
 use crate::checkpoint;
 use crate::checkpoint::compaction::catalog::{Accounting, Catalog, Generation};
 use crate::checkpoint::compaction::plan::{Candidate, PlanIdentity, Reason, Rejections};
-use crate::checkpoint::compaction::{Readers, select};
+use crate::checkpoint::compaction::{AttemptStage, Readers, select};
+#[path = "compaction_lifecycle.rs"]
+mod lifecycle;
+pub use lifecycle::Lifecycle;
+
 use crate::common::config::CompactionConfig;
 use crate::common::identity::RevisionToken;
 use crate::domain::error::EngineError;
@@ -74,6 +78,7 @@ pub struct Sample {
     pub rejections: Rejections,
     /// Number of completed selection checks.
     pub checks: u64,
+    pub lifecycle: Lifecycle,
     /// Number of explicit no-benefit resets.
     pub reset_rounds: u64,
     /// Generation of the loaded compaction catalog.
@@ -161,6 +166,7 @@ pub(crate) struct State {
     dead_rounds: usize,
     rejections: Rejections,
     checks: u64,
+    lifecycle: Lifecycle,
     resets: u64,
     max_fanout: usize,
     capacity_conflict: bool,
@@ -196,6 +202,7 @@ impl Default for State {
             dead_rounds: 0,
             rejections: Rejections::default(),
             checks: 0,
+            lifecycle: Lifecycle::default(),
             resets: 0,
             max_fanout: 0,
             capacity_conflict: false,
@@ -253,6 +260,7 @@ impl State {
         config: &CompactionConfig,
     ) -> Result<(), EngineError> {
         if let Some(error) = error {
+            self.lifecycle.reject(AttemptStage::Admission, error);
             self.failure = match error {
                 EngineError::CompactionNoBenefit => match &self.candidate {
                     Some(candidate) => LastFailure::NoBenefit(candidate.identity.clone()),
@@ -261,20 +269,38 @@ impl State {
                 other => LastFailure::Error(other.clone()),
             };
         }
+        if error.is_none() && self.candidate.is_some() {
+            self.lifecycle
+                .reject(AttemptStage::Admission, &EngineError::Cancelled);
+        }
         self.settle_io(config, None)?;
         self.candidate = None;
         Ok(())
     }
 
+    pub(in crate::write) fn abandon_ready(&mut self) {
+        self.lifecycle
+            .reject(AttemptStage::Publication, &EngineError::Cancelled);
+    }
+
+    pub(in crate::write) fn release_pause(&mut self, elapsed: Duration) {
+        self.lifecycle.released(elapsed);
+    }
+
     pub(in crate::write) fn finish_active(
         &mut self,
-        error: Option<&EngineError>,
+        stage: AttemptStage,
+        outcome: Result<&checkpoint::LocalReady, &EngineError>,
         config: &CompactionConfig,
     ) -> Result<(), EngineError> {
         let Some(candidate) = self.candidate.clone() else {
             return Ok(());
         };
-        self.finish(&candidate, error, config)
+        match outcome {
+            Ok(report) => self.lifecycle.built(report),
+            Err(error) => self.lifecycle.reject(stage, error),
+        }
+        self.finish(&candidate, outcome.err(), config)
     }
 
     pub(in crate::write) fn catalog_for(
@@ -375,6 +401,7 @@ impl State {
         ));
         self.failure = LastFailure::None;
         self.checks += 1;
+        self.lifecycle.check(selected);
         self.max_fanout = selected.max_fanout;
         self.rejections = selected.rejections;
         self.capacity_conflict = selected.capacity_conflict;
@@ -432,6 +459,9 @@ impl State {
         config: &CompactionConfig,
     ) -> Result<(), EngineError> {
         if !flushed {
+            if uploaded.is_some() {
+                self.lifecycle.installed();
+            }
             let input = self
                 .candidate
                 .as_ref()
@@ -464,6 +494,9 @@ impl State {
         &mut self,
         config: &CompactionConfig,
     ) -> Result<(), EngineError> {
+        if self.candidate.is_some() {
+            self.abandon_ready();
+        }
         self.settle_io(config, None)?;
         self.candidate = None;
         Ok(())
@@ -497,8 +530,16 @@ impl State {
         self.enabled = Some(enabled);
     }
 
-    pub(in crate::write) fn sample(&self, config: &CompactionConfig) -> Sample {
-        Sample {
+    pub(in crate::write) fn sample(
+        &self,
+        config: &CompactionConfig,
+    ) -> Result<(Sample, bool), EngineError> {
+        let (busy, builds) = self
+            .work
+            .lock()
+            .map_err(|_| crate::write::failed())?
+            .activity();
+        let sample = Sample {
             enabled: self.enabled(config),
             paused: self.pause,
             paused_for: self.paused_at.map_or(Duration::ZERO, |at| at.elapsed()),
@@ -522,6 +563,7 @@ impl State {
                 .map_or(0, |candidate| candidate.estimated.len()),
             rejections: self.rejections,
             checks: self.checks,
+            lifecycle: self.lifecycle.snapshot(builds),
             reset_rounds: self.resets,
             catalog_generation: self.catalog.as_ref().map(|catalog| catalog.generation.0),
             catalog_bytes: self.catalog.as_ref().map_or(0, |catalog| catalog.bytes),
@@ -529,7 +571,8 @@ impl State {
             recovery: self.pause.map(|_| {
                 "resume after capacity/layout change; explicit reset_no_benefit starts a new bounded round"
             }),
-        }
+        };
+        Ok((sample, busy))
     }
 
     pub(in crate::write) fn commit_limits(&self, config: &CompactionConfig) -> CommitLimits {

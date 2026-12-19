@@ -350,6 +350,14 @@ async fn analytics_compaction_definite_cas_rejection_releases_owner() {
             "{result:?}"
         );
         assert_eq!(memory.attempts.lock().unwrap().len(), 1);
+        let failed = table.maintenance_sample().compaction.lifecycle;
+        assert_eq!((failed.builds_completed, failed.publications), (1, 0));
+        assert_eq!(failed.index_pause_count, 1);
+        assert_eq!(failed.index_pause_total_us, failed.index_pause_max_us);
+        assert_eq!(
+            failed.terminal_rejections().collect::<Vec<_>>(),
+            [("publication", "capacity", 1)]
+        );
         assert_eq!(
             table.read_view().unwrap().directories().unwrap().generation,
             snapshot.generation

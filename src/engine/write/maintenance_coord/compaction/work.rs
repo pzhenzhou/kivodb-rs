@@ -7,7 +7,8 @@ use tokio::task;
 
 use super::super::checkpoint_state::CheckpointState;
 use super::super::table_core::{Table, compaction_work, mark_service_failed};
-use super::{finish_active, finish_check};
+use super::{finish_check, update};
+use crate::checkpoint::compaction::AttemptStage;
 use crate::domain::error::EngineError;
 use crate::write::failed;
 use crate::{checkpoint, common};
@@ -70,8 +71,22 @@ pub(super) async fn turn(
         PathBuf::from(&config.directory).join(common::identity::fresh_id()),
         permit,
     );
-    let built = backend.compact(input, directory, config, readers).await;
-    if finish_active(table, built.as_ref().err().map(|failure| &failure.error)).is_err() {
+    let mut stage = AttemptStage::Admission;
+    let built = backend
+        .compact(input, directory, config, readers, &mut stage)
+        .await;
+    if update(table, |state| {
+        state.finish_active(
+            stage,
+            built
+                .as_ref()
+                .map(|bundle| &bundle.report)
+                .map_err(|failure| &failure.error),
+            &table.service.config.compaction,
+        )
+    })
+    .is_err()
+    {
         mark_service_failed(&table.service);
     }
     let Ok(mut state) = work.lock() else {
@@ -107,6 +122,15 @@ pub(in crate::write) async fn close_work(table: &Table) -> Result<(), EngineErro
         idle.changed().await.map_err(checkpoint::worker_error)?;
     }
     let (bundle, debt) = work.lock().map_err(|_| failed())?.take_for_close();
+    if bundle.is_some()
+        && update(table, |state| {
+            state.abandon_ready();
+            Ok(())
+        })
+        .is_err()
+    {
+        mark_service_failed(&table.service);
+    }
     let (outcome, debt) = task::spawn_blocking(move || {
         let mut directory = if let Some(bundle) = bundle {
             drop(bundle.proposal);

@@ -19,6 +19,8 @@ pub(crate) struct Selection {
     pub capacity_conflict: bool,
     pub dead_waiting: bool,
     pub rejections: Rejections,
+    pub canonical_rejections: u64,
+    pub policy_exclusions: u64,
 }
 
 pub(crate) fn references(files: &[Arc<Entry>], limit: usize) -> Vec<ReferenceRange> {
@@ -70,6 +72,7 @@ pub(crate) fn references(files: &[Arc<Entry>], limit: usize) -> Vec<ReferenceRan
     ranges
 }
 
+#[cfg(test)]
 pub(crate) fn evaluate(
     inputs: Vec<Arc<Entry>>,
     files: &[Arc<Entry>],
@@ -77,6 +80,20 @@ pub(crate) fn evaluate(
     threshold: usize,
     optional: bool,
     reference: &[ReferenceRange],
+) -> Result<Evaluation, EngineError> {
+    evaluate_set(
+        inputs, files, config, threshold, optional, reference, &mut 0,
+    )
+}
+
+fn evaluate_set(
+    inputs: Vec<Arc<Entry>>,
+    files: &[Arc<Entry>],
+    config: &CompactionConfig,
+    threshold: usize,
+    optional: bool,
+    reference: &[ReferenceRange],
+    canonical_rejections: &mut u64,
 ) -> Result<Evaluation, EngineError> {
     let rejected = |rejection| Ok(Evaluation::Rejected(rejection));
     if inputs.is_empty() {
@@ -117,6 +134,7 @@ pub(crate) fn evaluate(
         Reason::OpenFiles
     };
     if plan::exceeds_outputs(&inputs, config.target_bytes) {
+        *canonical_rejections += 1;
         return rejected(Rejection::MoreOutputs);
     }
     let protected = fanout::gaps(&inputs, files);
@@ -237,6 +255,8 @@ pub(crate) fn choose(
         capacity_conflict: false,
         dead_waiting: false,
         rejections: Rejections::default(),
+        canonical_rejections: 0,
+        policy_exclusions: 0,
     };
     let mut best_open: Option<Candidate> = None;
     let mut best_override: Option<Candidate> = None;
@@ -277,13 +297,14 @@ pub(crate) fn choose(
                         continue;
                     }
                     result.examined += 1;
-                    let evaluation = evaluate(
+                    let evaluation = evaluate_set(
                         inputs.clone(),
                         &files,
                         config,
                         threshold,
                         optional,
                         &reference,
+                        &mut result.canonical_rejections,
                     )?;
                     let candidate = match evaluation {
                         Evaluation::Candidate(candidate) => candidate,

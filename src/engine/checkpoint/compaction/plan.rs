@@ -62,7 +62,6 @@ impl Rejections {
         self.counts[rejection as usize] += 1;
     }
 
-    #[cfg(test)]
     pub(crate) fn absorb(&mut self, other: &Rejections) {
         for (sum, count) in self.counts.iter_mut().zip(other.counts) {
             *sum += count;

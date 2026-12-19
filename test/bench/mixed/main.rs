@@ -403,6 +403,7 @@ impl Run<'_> {
             }
             let activates_paths = plan.mixed_index == Some(0);
             let already_evolved = plan.mixed_index.is_some_and(|index| index > 0);
+            let before = self.table.maintenance_sample().compaction;
             let mut measured = self
                 .round(
                     plan.round_id,
@@ -414,6 +415,8 @@ impl Run<'_> {
                     plan.target_rows,
                 )
                 .await?;
+            let after = self.table.maintenance_sample().compaction;
+            measured["compaction"] = metrics::compaction(&before, &after);
             if !topup_info.is_null() {
                 measured["topup"] = topup_info;
             }

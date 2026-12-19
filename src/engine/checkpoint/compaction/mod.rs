@@ -76,6 +76,20 @@ pub(crate) mod select;
 #[cfg(test)]
 pub(crate) mod sim;
 pub(crate) use build::build;
+
+/// Stage reached by the owner of an attempt. This does not affect retry policy.
+#[derive(Clone, Copy)]
+pub(crate) enum AttemptStage {
+    Admission,
+    Merge,
+    Allowance,
+    Encode,
+    Verify,
+    Upload,
+    Commit,
+    Publication,
+}
+
 #[cfg(test)]
 pub(crate) use cursor::Cursor;
 #[cfg(test)]

@@ -70,6 +70,11 @@ impl Work {
         !matches!(self.stage, Stage::Idle | Stage::Debt { .. })
     }
 
+    /// Sample active work and starts from the same owner.
+    pub(super) fn activity(&self) -> (bool, u64) {
+        (self.busy(), self.builds)
+    }
+
     /// A built bundle waits for handoff.
     pub(in crate::write) fn ready(&self) -> bool {
         matches!(self.stage, Stage::Ready { .. })

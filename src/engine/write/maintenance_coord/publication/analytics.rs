@@ -108,10 +108,11 @@ pub(super) async fn start_analytics(
         .lock()
         .map_err(|_| checkpoint::corrupt("publication state poisoned"))?
         .verify_freeze_owner(&proposal, &id)?;
+    let physical_rewrite = proposal.physical_rewrite();
     if frozen.snapshot.generation != head.current.generation + 1
         || frozen.snapshot.identity != head.current.history
         || frozen.snapshot.checkpoint
-            != if proposal.physical_rewrite() {
+            != if physical_rewrite {
                 head.current.checkpoint
             } else {
                 capture.queryable()
@@ -245,6 +246,7 @@ pub(super) async fn start_analytics(
             let previous = Arc::new(view);
             let old = mem::replace(&mut publication.index.view, previous.clone());
             publication.index.pause = Some(crate::write::lanes::IndexPause {
+                physical_rewrite,
                 started_at: std::time::Instant::now(),
                 id: pause.clone(),
             });

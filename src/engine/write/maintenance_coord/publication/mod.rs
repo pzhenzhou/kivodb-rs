@@ -196,6 +196,8 @@ fn block(table: &Table, e: EngineError) {
 }
 
 async fn finish(table: &Arc<Table>, result: Result<RevisionToken, EngineError>) {
+    use crate::checkpoint::compaction::AttemptStage;
+    let stage;
     let FinishPublication {
         compaction_failure,
         cleanup,
@@ -204,6 +206,12 @@ async fn finish(table: &Arc<Table>, result: Result<RevisionToken, EngineError>) 
         ..
     } = {
         let mut checkpoint_state = table.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+        stage = match checkpoint_state.phase() {
+            crate::api::CheckpointPhase::Upload | crate::api::CheckpointPhase::PrepareInstall => {
+                AttemptStage::Commit
+            }
+            _ => AttemptStage::Publication,
+        };
         let outcome = checkpoint_state.finish_publication(
             table.definition.identity(),
             &table.checkpoint_idle,
@@ -225,7 +233,7 @@ async fn finish(table: &Arc<Table>, result: Result<RevisionToken, EngineError>) 
     };
     if let Some(error) = &compaction_failure
         && compaction_update(table, |state| {
-            state.finish_active(Some(error), &table.service.config.compaction)
+            state.finish_active(stage, Err(error), &table.service.config.compaction)
         })
         .is_err()
     {

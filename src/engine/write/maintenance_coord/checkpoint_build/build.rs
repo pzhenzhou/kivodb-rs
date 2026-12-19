@@ -9,7 +9,7 @@ use tokio::task;
 use super::{Backend, Builder, Bundle, FreezeState, Ready};
 use crate::checkpoint::analytics::sort;
 use crate::checkpoint::build::{Directory, Failure, Input};
-use crate::checkpoint::compaction::Readers;
+use crate::checkpoint::compaction::{AttemptStage, Readers};
 use crate::checkpoint::{LocalReady, Utilization};
 use crate::common::config::CheckpointConfig;
 use crate::common::identity::RevisionToken;
@@ -21,13 +21,14 @@ use crate::write::table_core::{
 };
 
 impl<S: DataObjects + 'static> Backend for Builder<S> {
-    fn compact(
-        &self,
+    fn compact<'a>(
+        &'a self,
         input: Input,
         mut directory: Directory,
         config: CheckpointConfig,
         readers: Option<Readers>,
-    ) -> BoxFuture<'_, Result<Bundle, Failure>> {
+        stage: &'a mut AttemptStage,
+    ) -> BoxFuture<'a, Result<Bundle, Failure>> {
         Box::pin(async move {
             let deadline = tokio::time::Instant::now() + config.retry_round_timeout;
             let round = EncodingRound::new(deadline);
@@ -55,6 +56,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                     lease,
                     candidate,
                     check_enabled: &check_enabled,
+                    stage,
                 };
                 crate::checkpoint::compaction::build(
                     input,
@@ -125,6 +127,7 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                             deadline: None,
                         })),
                     });
+                    *stage = AttemptStage::Upload;
                     if let Err(error) = proposal.upload_build(&writer).await {
                         drop(proposal);
                         let cleanup_failure = directory

@@ -141,13 +141,14 @@ pub(super) fn sample(table: &Table) -> MaintenanceSample {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .orphan_summary();
-    match compaction_lock(table).map(|state| state.sample(&table.service.config.compaction)) {
-        Ok(compaction) => sample.compaction = compaction,
+    sample.compaction_active = summary.compacting;
+    match compaction_lock(table).and_then(|state| state.sample(&table.service.config.compaction)) {
+        Ok((compaction, busy)) => {
+            sample.compaction = compaction;
+            sample.compaction_active |= busy;
+        }
         Err(error) => sample.failure = Some(error),
     }
-    let compaction_busy =
-        compaction_work(table).is_ok_and(|work| work.lock().is_ok_and(|state| state.busy()));
-    sample.compaction_active = summary.compacting || compaction_busy;
     sample.last_orphan = summary.last_orphan;
     sample.orphan_rounds = summary.orphan_rounds;
     sample.possible_orphan_bytes = summary.possible_orphan_bytes;

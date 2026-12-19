@@ -6,7 +6,7 @@ use arrow_array::RecordBatch;
 use super::fanout::Bounds;
 use super::mapping::{Mapping, Position, Record};
 use super::plan::{Candidate, Evidence, LiveWitness};
-use super::{CompactionRequest, Readers, cursor};
+use super::{AttemptStage, CompactionRequest, Readers, cursor};
 use crate::checkpoint::floor::CanonicalFloor;
 use crate::common::config::CompactionConfig;
 use crate::directory::DirectorySnapshot;
@@ -17,6 +17,7 @@ use crate::resources::Retained;
 /// Fixed compaction selection and retained workspace. The live check preserves
 /// runtime disable semantics at each merge iteration.
 pub(crate) struct Input<'a> {
+    pub stage: &'a mut AttemptStage,
     pub settings: CompactionConfig,
     pub deadline: tokio::time::Instant,
     pub snapshot: Arc<DirectorySnapshot>,
@@ -68,6 +69,7 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
     owners: &mut tokio::task::JoinSet<Result<(), EngineError>>,
 ) -> Result<Built, EngineError> {
     let Input {
+        stage,
         settings,
         deadline,
         snapshot,
@@ -75,6 +77,7 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
         candidate,
         check_enabled,
     } = input;
+    *stage = AttemptStage::Merge;
     let files: Vec<_> = candidate.inputs.iter().map(|f| f.state.clone()).collect();
     let removed = candidate.inputs.iter().map(|f| f.key.clone()).collect();
     let mut moved = vec![0u64; files.len()];
@@ -141,7 +144,9 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
     loop {
         (check_enabled)()?;
         if output.rows.len() == config.rows_per_file {
-            output.emit(&view, directory, config, &writer).await?;
+            output
+                .emit(&view, directory, config, &writer, stage)
+                .await?;
         }
         let remaining = config.rows_per_file - output.rows.len();
         starts.copy_from_slice(&positions);
@@ -174,7 +179,9 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
                     candidate.cuts.partition_point(|cut| cut <= &prior.cluster) != group
                 })
             {
-                output.emit(&view, directory, config, &writer).await?;
+                output
+                    .emit(&view, directory, config, &writer, stage)
+                    .await?;
             }
             moved[i] += 1;
             if overlap.is_none()
@@ -245,7 +252,9 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
             && (output.bytes.saturating_add(bytes) > config.analytics_materialize_bytes()
                 || output.rows.len() + rows.len() > config.rows_per_file)
         {
-            output.emit(&view, directory, config, &writer).await?;
+            output
+                .emit(&view, directory, config, &writer, stage)
+                .await?;
         }
         // An emit above may have closed the previous block. Only now do
         // these selected prefixes transfer from the sources to this block.
@@ -273,7 +282,9 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
         output.rows.extend(rows);
         output.origins.extend(origins);
         output.batches.push(batch);
+        *stage = AttemptStage::Allowance;
         output.check_budget(config.rows_per_file)?;
+        *stage = AttemptStage::Merge;
         for i in 0..heads.len() {
             if heads[i]
                 .as_ref()
@@ -285,7 +296,9 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
             }
         }
     }
-    output.emit(&view, directory, config, &writer).await?;
+    output
+        .emit(&view, directory, config, &writer, stage)
+        .await?;
     let mut mapping = output.mapping.take().expect("build mapping");
     let limit = config.temp_bytes;
     output.mapping = Some(
@@ -311,6 +324,7 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
             max: file.cluster_max.clone(),
         })
         .collect();
+    *stage = AttemptStage::Verify;
     let evidence = candidate.verify(&outputs, &moved, overlap, &settings)?;
     // One complete ordinal witness is sufficient while the capture parent is
     // required at commit. Its binary record is owned and charged as temp data.
@@ -427,11 +441,14 @@ impl Output {
         directory: &mut crate::checkpoint::build::Directory,
         config: &crate::common::config::CheckpointConfig,
         writer: &Arc<crate::storage::analytics::file_write::FileWriter<S>>,
+        stage: &mut AttemptStage,
     ) -> Result<(), EngineError> {
         if self.rows.is_empty() {
             return Ok(());
         }
+        *stage = AttemptStage::Allowance;
         let available = self.allowance(config.rows_per_file)?;
+        *stage = AttemptStage::Merge;
         self.block_floor = CanonicalFloor::default();
         let batches = std::mem::take(&mut self.batches);
         let rows = std::mem::take(&mut self.rows);
@@ -462,6 +479,7 @@ impl Output {
             .await?;
         self.runs.push(run);
         let first_output = self.files.len();
+        *stage = AttemptStage::Encode;
         crate::checkpoint::analytics::data::encode_block(
             view,
             writer,
@@ -472,6 +490,7 @@ impl Output {
             Some(available),
         )
         .await?;
+        *stage = AttemptStage::Merge;
         let mut mapping = self.mapping.take().expect("build mapping");
         let mut records = vec![Vec::new(); mapping.inputs.len()];
         let mut origins = std::mem::take(&mut self.origins).into_iter();

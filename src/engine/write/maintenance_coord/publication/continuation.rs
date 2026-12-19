@@ -278,6 +278,7 @@ async fn attempt(
                     return Err(crate::checkpoint::corrupt("local priority conflict"));
                 }
                 p.index.pause = Some(crate::write::lanes::IndexPause {
+                    physical_rewrite: false,
                     started_at: std::time::Instant::now(),
                     id: id.to_owned(),
                 });

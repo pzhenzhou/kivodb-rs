@@ -6,9 +6,9 @@ use tokio::time::Instant;
 
 use crate::checkpoint::LocalReady;
 use crate::checkpoint::build::{Directory, Failure, Input};
-use crate::checkpoint::compaction::Readers;
 use crate::checkpoint::compaction::catalog::Catalog;
 use crate::checkpoint::compaction::mapping::Mapping;
+use crate::checkpoint::compaction::{AttemptStage, Readers};
 use crate::common::config::CheckpointConfig;
 use crate::domain::error::EngineError;
 use crate::index::base::DirectorySnapshot;
@@ -22,13 +22,14 @@ pub(crate) trait Backend: Send + Sync {
     fn available(&self) -> bool {
         true
     }
-    fn compact(
-        &self,
+    fn compact<'a>(
+        &'a self,
         input: Input,
         directory: Directory,
         config: CheckpointConfig,
         readers: Option<Readers>,
-    ) -> BoxFuture<'_, Result<Bundle, Failure>>;
+        stage: &'a mut AttemptStage,
+    ) -> BoxFuture<'a, Result<Bundle, Failure>>;
     fn build(
         &self,
         input: Input,
@@ -45,13 +46,14 @@ impl Backend for UnavailableBackend {
         false
     }
 
-    fn compact(
-        &self,
+    fn compact<'a>(
+        &'a self,
         input: Input,
         directory: Directory,
         config: CheckpointConfig,
         _: Option<Readers>,
-    ) -> BoxFuture<'_, Result<Bundle, Failure>> {
+        _: &'a mut AttemptStage,
+    ) -> BoxFuture<'a, Result<Bundle, Failure>> {
         self.build(input, directory, config, Instant::now())
     }
 
