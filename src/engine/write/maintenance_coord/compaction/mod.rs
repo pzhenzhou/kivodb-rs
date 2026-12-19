@@ -53,7 +53,10 @@ pub(super) async fn ensure_catalog(
     };
     match loaded {
         Ok(catalog) => {
-            catalog.seed_schema(&table.definition, config.target_bytes);
+            catalog.seed_schema(
+                &table.definition,
+                table.service.config.compaction_canonical_target(),
+            );
             let catalog = Arc::new(catalog);
             {
                 let publication = table
@@ -128,10 +131,9 @@ async fn prepare_selection(
         moved_rows,
         table.service.config.exact_limits().write_ipc,
     )?;
-    let writer = &table.service.config.analytics_write;
     settings.memory_bytes = settings
         .memory_bytes
-        .min(writer.footer_bytes * writer.jobs as u64);
+        .min(table.service.config.checkpoint.memory_bytes);
     // Keep the configured policy identity stable while the adaptive input budget changes.
     settings.min_budget_bytes = settings.min_budget_bytes.min(settings.input_bytes);
     let deadline = now + table.service.config.checkpoint.retry_round_timeout;
@@ -148,9 +150,12 @@ async fn prepare_selection(
     let mut selected = {
         let _cpu = cpu;
         let _workspace = workspace;
-        select::choose(
+        select::choose_for_rewrite(
             &work,
-            &settings,
+            select::Limits {
+                config: &settings,
+                canonical_target: table.service.config.compaction_canonical_target(),
+            },
             threshold,
             serve_dead,
             moved_rows,

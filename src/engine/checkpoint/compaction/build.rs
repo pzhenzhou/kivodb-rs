@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 
+use super::catalog::CommitLease;
 use super::fanout::Bounds;
 use super::mapping::{Mapping, Position, Record};
 use super::plan::{Candidate, Evidence, LiveWitness};
@@ -19,15 +20,17 @@ use crate::resources::Retained;
 pub(crate) struct Input<'a> {
     pub stage: &'a mut AttemptStage,
     pub settings: CompactionConfig,
+    pub canonical_target: u64,
     pub deadline: tokio::time::Instant,
     pub snapshot: Arc<DirectorySnapshot>,
     pub lease: Retained,
+    pub commit_lease: CommitLease,
     pub candidate: Arc<Candidate>,
     pub check_enabled: &'a (dyn Fn() -> Result<(), EngineError> + Send + Sync),
 }
 
 pub(crate) struct Built {
-    pub commit_lease: Arc<crate::resources::Lease>,
+    pub commit_lease: CommitLease,
     pub data: crate::checkpoint::analytics::data::LocalData,
     pub removed: Vec<FileKey>,
     pub evidence: Evidence,
@@ -71,9 +74,11 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
     let Input {
         stage,
         settings,
+        canonical_target,
         deadline,
         snapshot,
         lease,
+        commit_lease,
         candidate,
         check_enabled,
     } = input;
@@ -99,7 +104,7 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
         cursors.push(cursor::prefetch(
             readers.rows.clone(),
             entry.clone(),
-            settings.target_bytes,
+            canonical_target,
             CompactionRequest {
                 snapshot: snapshot.clone(),
                 file,
@@ -137,7 +142,7 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
                 (floor, entry.live())
             })
             .collect(),
-        target: settings.target_bytes,
+        target: canonical_target,
         limit: candidate.inputs.len(),
         ..Default::default()
     };
@@ -350,15 +355,7 @@ async fn build_inner<S: crate::storage::analytics::file_write::DataObjects + 'st
             })
             .await?;
     }
-    // Reserve commit metadata while build ownership is still independent of
-    // publication. The allowance includes mapping buffers and per-row maps.
-    let commit_bytes = super::plan::commit_bytes(moved.iter().sum(), candidate.inputs.len());
-    crate::checkpoint::bound(
-        "compaction commit metadata",
-        commit_bytes,
-        config.memory_bytes,
-    )?;
-    let commit_lease = writer.reserve_artifact_metadata(commit_bytes)?;
+    commit_lease.verify(moved.iter().sum(), candidate.inputs.len())?;
     Ok(Built {
         commit_lease,
         data: crate::checkpoint::analytics::data::LocalData {
@@ -487,7 +484,10 @@ impl Output {
             rows,
             batch,
             physical,
-            Some(available),
+            Some(crate::storage::analytics::file_write::RewritePolicy::new(
+                available,
+                self.target,
+            )),
         )
         .await?;
         *stage = AttemptStage::Merge;

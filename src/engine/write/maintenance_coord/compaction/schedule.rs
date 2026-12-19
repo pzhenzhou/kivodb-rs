@@ -51,13 +51,13 @@ pub(in crate::write) fn request(
         checkpoint::build::Input::IndexedView(Arc::new(view))
     };
     let work = compaction_work(table)?;
-    let ticket = match work
-        .lock()
-        .map_err(|_| failed())?
-        .begin_check(RevisionToken {
+    let ticket = match work.lock().map_err(|_| failed())?.begin_check(
+        RevisionToken {
             identity: input.capture().identity().clone(),
             revision: input.capture().checkpoint(),
-        })? {
+        },
+        request == Request::Explicit,
+    )? {
         BeginCheck::Existing(ticket) => return Ok(ticket),
         BeginCheck::Started(ticket) => ticket,
     };
@@ -99,7 +99,29 @@ async fn check_and_queue(table: Arc<Table>, input: checkpoint::build::Input, req
     };
     let selected = match (input.capture().directories(), readers) {
         (Some(snapshot), Some(readers)) => {
-            prepare_selection(&table, snapshot.clone(), &readers, request).await
+            let selected = prepare_selection(&table, snapshot.clone(), &readers, request).await;
+            if request == Request::Automatic && matches!(selected, Ok(None)) {
+                // No job or reservation exists. Close the automatic check
+                // atomically with respect to late explicit subscribers.
+                let escalate = super::finish_check(&table, None)
+                    .and_then(|()| compaction_work(&table))
+                    .and_then(|work| {
+                        Ok(work
+                            .lock()
+                            .map_err(|_| failed())?
+                            .finish_automatic_or_escalate())
+                    });
+                match escalate {
+                    Ok(false) => return,
+                    Ok(true) => {
+                        prepare_selection(&table, snapshot.clone(), &readers, Request::Explicit)
+                            .await
+                    }
+                    Err(error) => Err(error),
+                }
+            } else {
+                selected
+            }
         }
         _ => Err(EngineError::Unsupported {
             operation: "analytics compaction readers",

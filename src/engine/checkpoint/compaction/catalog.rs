@@ -29,7 +29,60 @@ pub(crate) struct Accounting {
     pub ledger: Arc<Ledger>,
     pub limit: u64,
 }
+
+pub(crate) fn commit_bytes(rows: u64, inputs: usize) -> u64 {
+    rows.saturating_mul(256)
+        .saturating_add(inputs as u64 * 24 * 1024)
+}
+
+const STATE_BYTES: &str = "compaction state";
+
+/// The merge worker can exit before freeze. Keep the map allowance with
+/// the proposal and its blocking readers, independent of encoder permits.
+pub(crate) struct CommitLease {
+    charge: Arc<Lease>,
+    full: u64,
+}
+
+impl CommitLease {
+    pub(super) fn verify(&self, rows: u64, inputs: usize) -> Result<(), EngineError> {
+        if self.full != commit_bytes(rows, inputs) {
+            return Err(checkpoint::corrupt("compaction moved row count"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare(&mut self) -> Result<Retained, EngineError> {
+        if self.charge.amount(STATE_BYTES) < self.full {
+            Arc::get_mut(&mut self.charge)
+                .ok_or_else(|| checkpoint::corrupt("shared commit lease on retry"))?
+                .resize(STATE_BYTES, self.full, "compaction commit retry")?;
+        }
+        Ok(Retained::from_arc(self.charge.clone()))
+    }
+
+    pub(crate) fn keep_deletions(&mut self, rows: u64, inputs: usize) {
+        if let Some(charge) = Arc::get_mut(&mut self.charge) {
+            charge.shrink(STATE_BYTES, commit_bytes(rows, inputs));
+        }
+    }
+}
+
 impl Accounting {
+    pub(crate) fn reserve_commit(
+        &self,
+        rows: u64,
+        inputs: usize,
+        limit: u64,
+    ) -> Result<CommitLease, EngineError> {
+        let full = commit_bytes(rows, inputs);
+        checkpoint::bound("compaction commit metadata", full, limit)?;
+        Ok(CommitLease {
+            charge: self.reserve(full)?,
+            full,
+        })
+    }
+
     pub fn reserve(&self, bytes: u64) -> Result<Arc<Lease>, EngineError> {
         self.ledger
             .reserve(
@@ -385,5 +438,75 @@ mod tests {
         assert!(old.apply(Generation(3), &changes, u64::MAX).is_err());
         assert!(old.apply(Generation(2), &changes, 1).is_err());
         assert_eq!(old.generation, Generation(1));
+    }
+}
+
+#[test]
+fn m9_unified_commit_co_reservation() {
+    let ledger = Arc::new(Ledger::default());
+    for (full, resident) in [
+        (66_868_224, 288_132),
+        (66_892_288, 319_687),
+        (66_733_568, 1 << 20),
+    ] {
+        let rows = (full - 6 * 24576) / 256;
+        let account = Accounting {
+            ledger: ledger.clone(),
+            limit: full,
+        };
+        let short = Accounting {
+            ledger: ledger.clone(),
+            limit: full - 1,
+        };
+        assert!(matches!(
+            short.reserve_commit(rows, 6, full),
+            Err(EngineError::ReservationRejected(_))
+        ));
+        assert_eq!(ledger.used(STATE_BYTES), 0);
+        assert!(matches!(
+            account.reserve_commit(rows, 6, full - 1),
+            Err(EngineError::CheckpointCapacity {
+                resource: "compaction commit metadata",
+                ..
+            })
+        ));
+        assert_eq!(ledger.used(STATE_BYTES), 0);
+        let mut commit = account.reserve_commit(rows, 6, full).unwrap();
+        commit.verify(rows, 6).unwrap();
+        assert!(matches!(
+            commit.verify(rows + 1, 6),
+            Err(EngineError::Corruption { .. })
+        ));
+        let metadata = ledger
+            .reserve(
+                &mut ledger.lock(),
+                vec![
+                    Claim::global("file metadata", resident, 64 << 20),
+                    Claim::global("file footer", 64 << 20, 64 << 20),
+                ],
+                "file artifacts",
+            )
+            .unwrap();
+        assert_eq!(ledger.used("file metadata"), resident);
+        assert_eq!(ledger.used(STATE_BYTES), full);
+        let reader = commit.prepare().unwrap();
+        commit.keep_deletions(0, 6);
+        assert_eq!(ledger.used(STATE_BYTES), full);
+        drop(reader);
+        commit.keep_deletions(0, 6);
+        assert_eq!(ledger.used(STATE_BYTES), 6 * 24576);
+        let other = account.reserve(1).unwrap();
+        assert!(matches!(
+            commit.prepare(),
+            Err(EngineError::ReservationRejected(_))
+        ));
+        drop(other);
+        let reader = commit.prepare().unwrap();
+        drop(commit);
+        assert_eq!(ledger.used(STATE_BYTES), full);
+        drop((reader, metadata));
+        assert_eq!(ledger.used(STATE_BYTES), 0);
+        assert_eq!(ledger.used("file metadata"), 0);
+        assert_eq!(ledger.used("file footer"), 0);
     }
 }

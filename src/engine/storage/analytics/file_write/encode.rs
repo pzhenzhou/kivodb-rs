@@ -83,11 +83,38 @@ fn packed_rows(rows: usize, target: u64, actual: u64, retries: u32) -> usize {
     scaled.clamp(1, upper)
 }
 
+/// Only compaction separates the canonical packing target from the
+/// encoded file limit and charges each split to a remaining output slot.
+#[derive(Clone, Copy)]
+pub(crate) struct RewritePolicy {
+    remaining_files: usize,
+    canonical_target_bytes: u64,
+}
+
+impl RewritePolicy {
+    pub(crate) fn new(remaining_files: usize, canonical_target_bytes: u64) -> Self {
+        Self {
+            remaining_files,
+            canonical_target_bytes,
+        }
+    }
+
+    fn target(self, rows: usize, config: &FileWriteConfig) -> u64 {
+        if rows == 1 {
+            self.canonical_target_bytes
+                .max(config.file_bytes)
+                .min(config.input_bytes)
+        } else {
+            self.canonical_target_bytes
+        }
+    }
+}
+
 struct EncodeLimits {
     scratch: u64,
     footer: u64,
     statistics: usize,
-    rewrite_files: Option<usize>,
+    rewrite: Option<RewritePolicy>,
 }
 
 impl<S: DataObjects> FileWriter<S> {
@@ -236,7 +263,7 @@ impl<S: DataObjects> FileWriter<S> {
         self: &Arc<Self>,
         batch: RecordBatch,
         stats_cap: usize,
-        rewrite_files: Option<usize>,
+        rewrite: Option<RewritePolicy>,
     ) -> Result<FileTicket<Vec<Arc<EncodedFile>>>, EngineError> {
         let shape = DataInput::inspect(&batch).map_err(storage)?;
         let config = &self.config;
@@ -307,7 +334,7 @@ impl<S: DataObjects> FileWriter<S> {
                         scratch: scratch_claim,
                         footer: footer_claim,
                         statistics: stats_cap,
-                        rewrite_files,
+                        rewrite,
                     },
                     &runtime,
                 )
@@ -349,8 +376,9 @@ impl<S: DataObjects> FileWriter<S> {
             loop {
                 // A split leaves at least one more nonempty output. Abort
                 // before another take or write, retaining normal cleanup.
-                if limits.rewrite_files.is_some_and(|limit| {
-                    output.len() + 1 + usize::from(offset + rows < batch.num_rows()) > limit
+                if limits.rewrite.is_some_and(|policy| {
+                    output.len() + 1 + usize::from(offset + rows < batch.num_rows())
+                        > policy.remaining_files
                 }) {
                     return Err(EngineError::CompactionNoBenefit);
                 }
@@ -360,7 +388,9 @@ impl<S: DataObjects> FileWriter<S> {
                 let compact =
                     arrow_select::take::take_record_batch(&batch, &indices).map_err(invalid)?;
                 let shape = DataInput::inspect(&compact).map_err(storage)?;
-                let target = if rows == 1 {
+                let target = if let Some(policy) = limits.rewrite {
+                    policy.target(rows, &self.config)
+                } else if rows == 1 {
                     self.config.file_bytes
                 } else {
                     self.config.target_bytes
@@ -371,7 +401,7 @@ impl<S: DataObjects> FileWriter<S> {
                             resource: "single analytics row",
                         });
                     }
-                    rows = if limits.rewrite_files.is_some() {
+                    rows = if limits.rewrite.is_some() {
                         let next =
                             packed_rows(rows, target, shape.canonical_bytes(), canonical_retries);
                         canonical_retries += 1;

@@ -264,11 +264,6 @@ pub(crate) fn estimate(
     Ok(outputs)
 }
 
-pub(crate) fn commit_bytes(rows: u64, inputs: usize) -> u64 {
-    rows.saturating_mul(256)
-        .saturating_add(inputs as u64 * 24 * 1024)
-}
-
 pub(crate) fn gain(inputs: &[Bounds], outputs: &[Bounds], reference: &[ReferenceRange]) -> f64 {
     reference
         .iter()

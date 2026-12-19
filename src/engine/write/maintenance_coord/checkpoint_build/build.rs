@@ -17,7 +17,8 @@ use crate::domain::error::EngineError;
 use crate::resources::encoding::EncodingRound;
 use crate::storage::analytics::file_write::DataObjects;
 use crate::write::table_core::{
-    check_compaction_enabled, compaction_lock, new_output, reserve_compaction_workspace,
+    check_compaction_enabled, compaction_accounting, compaction_lock, new_output,
+    reserve_compaction_workspace,
 };
 
 impl<S: DataObjects + 'static> Backend for Builder<S> {
@@ -48,12 +49,19 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                     .clone();
                 let lease = reserve_compaction_workspace(&table)?;
                 let candidate = compaction_lock(&table)?.require_candidate()?;
+                let commit_lease = compaction_accounting(&table)?.reserve_commit(
+                    candidate.inputs.iter().map(|f| f.live()).sum(),
+                    candidate.inputs.len(),
+                    settings.memory_bytes.min(config.memory_bytes),
+                )?;
                 let check_enabled = || check_compaction_enabled(&table);
                 let input = crate::checkpoint::compaction::BuildInput {
+                    canonical_target: table.service.config.compaction_canonical_target(),
                     settings,
                     deadline,
                     snapshot,
                     lease,
+                    commit_lease,
                     candidate,
                     check_enabled: &check_enabled,
                     stage,

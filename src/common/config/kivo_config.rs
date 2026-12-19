@@ -62,6 +62,18 @@ impl Default for KivoConfig {
 }
 
 impl KivoConfig {
+    /// Canonical bytes per rewrite block. The encoded cap stays on the file
+    /// sink. Admission still checks retained input, scratch and temporary disk.
+    pub(crate) fn compaction_canonical_target(&self) -> u64 {
+        let writer = &self.analytics_write;
+        writer
+            .target_bytes
+            .min(writer.input_bytes)
+            .min(writer.file_bytes)
+            .min(writer.scratch_bytes / 2)
+            .max(self.compaction.target_bytes)
+    }
+
     pub(crate) fn exact_limits(&self) -> super::exact::ExactLimits {
         super::exact::ExactLimits::derive(
             self.objects.max_object_bytes,

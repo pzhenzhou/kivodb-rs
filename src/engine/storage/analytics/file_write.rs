@@ -688,5 +688,5 @@ fn object_ref(identity: ObjectIdentity, kind: ObjectKind) -> Result<Arc<ObjectRe
 mod tests;
 
 mod encode;
-pub(crate) use encode::admits;
+pub(crate) use encode::{RewritePolicy, admits};
 mod upload;

@@ -122,3 +122,59 @@ async fn analytics_compaction_io_window_settles_actual_bytes() {
     }
     table.close().await.unwrap();
 }
+
+// The current-thread executor cannot start the automatic check between the
+// two synchronous requests. Both tickets must see the single explicit build.
+#[tokio::test]
+async fn explicit_compaction_joins_an_empty_automatic_check() {
+    use crate::write::compaction::{self, Request};
+    use crate::write::lanes::MaintenanceHost;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::super::publication_tests::configured(&directory);
+    config.compaction.enabled = true;
+    config.compaction.deleted_percent = 100;
+    config.write.maintenance_bytes += config.compaction.memory_bytes;
+    let (_service, table, _memory, reader) = setup(&config).await;
+    super::compaction_flush_values(&table, (0..64).collect()).await;
+    let update = table
+        .update(crate::api::Update::new(batch(vec![1]).records))
+        .await
+        .unwrap();
+    table.await_queryable(update.revision()).await.unwrap();
+    table.request_checkpoint().unwrap().wait().await.unwrap();
+    table.publish_checkpoint().unwrap().wait().await.unwrap();
+    table.discard_local_checkpoint().await.unwrap();
+
+    let snapshot = table.read_view().unwrap().directories().unwrap().clone();
+    let files = fixture_files(&reader, snapshot.clone()).await;
+    assert_eq!(files.len(), 1);
+    // The small override is below the automatic rewrite threshold.
+    assert!(files[0].overrides().dynamic().unwrap().length() < files[0].data().data().length());
+    crate::write::tests::until(|| table.inner.try_claim_maintenance()).await;
+    table.inner.begin_maintenance_turn();
+    table
+        .bind_analytics_compaction(Readers {
+            files: Arc::new(FilesFixture { snapshot, files }),
+            rows: reader,
+        })
+        .await
+        .unwrap();
+    let automatic = compaction::request(&table.inner, Request::Automatic).unwrap();
+    let explicit = table.request_compaction().unwrap();
+    let ready = explicit.wait().await.unwrap();
+    let joined = automatic.wait().await.unwrap();
+    let sample = table.maintenance_sample().compaction;
+    assert_eq!(sample.lifecycle.no_candidate, 1);
+    assert!(
+        sample
+            .lifecycle
+            .selection_rejections()
+            .any(|(cause, count)| cause == "policy" && count > 0)
+    );
+    assert!(ready.compaction.is_some());
+    assert_eq!(joined.publication, ready.publication);
+    assert_eq!(sample.lifecycle.builds, 1);
+    table.inner.release_maintenance();
+    table.close().await.unwrap();
+}

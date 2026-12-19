@@ -6,7 +6,6 @@ use super::{FreezeState, Frozen, Proposal, Ready, Relocation, RetirementCandidat
 use crate::checkpoint::analytics::{format_error, schedule_error};
 use crate::checkpoint::compaction::catalog::FileChange;
 use crate::checkpoint::compaction::fanout::Bounds;
-use crate::checkpoint::compaction::plan::commit_bytes;
 use crate::checkpoint::{bound, corrupt};
 use crate::common::config::AnalyticsFormatLimits;
 use crate::common::identity::VersionStamp;
@@ -51,13 +50,11 @@ impl<S: DataObjects + 'static> Ready<S> {
         };
         let commit = if let Some(mapping) = &self.mapping {
             // A freeze retry must reacquire the map allowance before rebuilding.
-            let lease = state.commit_lease.as_mut().expect("commit lease");
-            let bytes = commit_bytes(mapping.counts.iter().sum(), mapping.inputs.len());
-            if lease.amount("file metadata") < bytes {
-                Arc::get_mut(lease)
-                    .ok_or_else(|| corrupt("shared commit lease on retry"))?
-                    .resize("file metadata", bytes, "compaction commit retry")?;
-            }
+            let lease = state
+                .commit_lease
+                .as_mut()
+                .expect("commit lease")
+                .prepare()?;
             let table = self.table.upgrade().ok_or(EngineError::Closed)?;
             let policy = compaction_lock(&table)?;
             let (candidate, catalog) = policy.commit_inputs()?;
@@ -89,7 +86,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                     self.deletions.as_ref(),
                     &self.table()?.service.config.compaction,
                     deadline,
-                    Retained::from_arc(lease.clone()),
+                    lease,
                     state.page_work.clone().expect("compaction page allowance"),
                 )
                 .await?,
@@ -728,13 +725,11 @@ impl<S: DataObjects + 'static> Ready<S> {
         drop(expectations);
         drop(expected_skips);
         let relocated = commit.map(|verified| verified.deleted);
-        if let (Some(deleted), Some(mapping), Some(lease)) = (
-            &relocated,
-            &self.mapping,
-            state.commit_lease.as_mut().and_then(Arc::get_mut),
-        ) {
+        if let (Some(deleted), Some(mapping), Some(lease)) =
+            (&relocated, &self.mapping, state.commit_lease.as_mut())
+        {
             let rows = deleted.iter().map(|d| d.len() as u64).sum();
-            lease.shrink("file metadata", commit_bytes(rows, mapping.inputs.len()));
+            lease.keep_deletions(rows, mapping.inputs.len());
         }
         let catalog = self.table.upgrade().and_then(|table| {
             prepare_compaction_catalog(&table, &previous, generation, &file_changes)

@@ -212,6 +212,7 @@ fn estimator_respects_rows_bytes_and_crossable_gaps() {
         entry("b", 201, 300, 100, 0, 100),
     ];
     assert_eq!(plan::estimate(&files, &[], &config(200)).unwrap().len(), 1);
+    assert_eq!(plan::estimate(&files, &[], &config(199)).unwrap().len(), 2);
     let files: Vec<_> = (0..4)
         .map(|i| entry(&format!("b{i}"), i * 10, i * 10 + 9, 2, 0, 8500))
         .collect();

@@ -391,14 +391,14 @@ pub(crate) async fn encode_block<
     rows: Vec<super::sort::Row>,
     batch: RecordBatch,
     physical: RecordBatch,
-    rewrite_files: Option<usize>,
+    rewrite: Option<crate::storage::analytics::file_write::RewritePolicy>,
 ) -> Result<(), EngineError> {
     let format = view
         .history_format()
         .ok_or_else(|| super::super::corrupt("analytics format"))?;
     let caps = format.limits().file_descriptor;
     let encoded = writer
-        .encode_with_stats(physical, statistics::capacity(caps), rewrite_files)?
+        .encode_with_stats(physical, statistics::capacity(caps), rewrite)?
         .wait()
         .await?;
     let mut offset = 0_usize;
