@@ -6,7 +6,7 @@ use serde_json::json;
 use super::*;
 use crate::catalog::TableSpec;
 use crate::common::config::SchemaLimits;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::common::schema::PhysicalLayout;
 use crate::domain::key::work;
 
@@ -22,9 +22,9 @@ fn definition(partition: bool, string: bool) -> TableDef {
     let specification: TableSpec = serde_json::from_value(specification).unwrap();
     specification
         .compile(
-            LogIdentity {
+            TableHistory {
                 table_id: "prepared".into(),
-                history_epoch: "history".into(),
+                history_id: "history".into(),
             },
             &SchemaLimits::default(),
         )
@@ -159,9 +159,9 @@ fn definition_with_identity() -> TableDef {
     .unwrap();
     specification
         .compile(
-            LogIdentity {
+            TableHistory {
                 table_id: "other".into(),
-                history_epoch: "history".into(),
+                history_id: "history".into(),
             },
             &SchemaLimits::default(),
         )
@@ -193,9 +193,9 @@ fn preparation_keeps_composite_physical_permutations_separate_from_timeline() {
     })).unwrap();
     let definition = specification
         .compile(
-            LogIdentity {
+            TableHistory {
                 table_id: "composite".into(),
-                history_epoch: "h".into(),
+                history_id: "h".into(),
             },
             &SchemaLimits::default(),
         )

@@ -1,8 +1,8 @@
 //! Sealed analytical Tail micro-blocks and on-demand virtual Dynamic column cache.
 //!
 //! Uncheckpointed rows in `(C, Q]` arrive as small write batches (typically 100 rows).
-//! Once a fixed 64-revision window `[start_rev..=end_rev]` is fully indexed (`end_rev <= Q`),
-//! its raw payloads are immutable for `(LogIdentity, anchor_run)`. Coalescing that window once
+//! Once a fixed 64-commit window `[start_rev..=end_rev]` is fully indexed (`end_rev <= Q`),
+//! its raw payloads are immutable for `(TableHistory, anchor_run)`. Coalescing that window once
 //! into a contiguous `RecordBatch` and caching extracted `VirtualDynamicColumn` arrays
 //! eliminates repeated per-query micro-batch concatenation and binary Variant decoding
 //! without retaining any `RawRecord` or `q_lease` references.
@@ -14,11 +14,12 @@ use arrow_schema::SchemaRef;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
 
 use super::{Rows, TailMemory, memory as stage_memory};
+use crate::common::identity::CommitSeq;
 #[cfg(test)]
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
-use crate::domain::record::RecordBody;
+use crate::domain::record::CommitBody;
 use crate::query::cache::columns::{BorrowedColumn, PhysicalColumn};
 use crate::query::cache::store::{CacheKey as Key, CacheValue as Value, Store};
 use crate::query::cache::strings;
@@ -40,16 +41,14 @@ const MAX_BLOCK_ROWS: usize = 8192;
 const CACHE_FILL_MIN_ROWS: usize = 256;
 
 impl TailBlockKey {
-    pub(in crate::query) fn revision_range(block_index: u64) -> Option<(u64, u64)> {
+    pub(in crate::query) fn csn_range(block_index: u64) -> Option<(u64, u64)> {
         let start = block_index.checked_mul(BLOCK_REVISIONS)?.checked_add(1)?;
         let end = start.checked_add(BLOCK_REVISIONS - 1)?;
         Some((start, end))
     }
 
-    pub(in crate::query) fn block_for_revision(revision: u64) -> Option<u64> {
-        revision
-            .checked_sub(1)
-            .map(|offset| offset / BLOCK_REVISIONS)
+    pub(in crate::query) fn block_for_csn(csn: CommitSeq) -> Option<u64> {
+        csn.checked_sub(1).map(|offset| offset / BLOCK_REVISIONS)
     }
 }
 
@@ -68,12 +67,12 @@ impl SealedTailBlock {
         view: &crate::visibility::ReadView,
     ) -> bool {
         !filter.has_bound_checks()
-            || filter.may_match_bounds(&self.bounds, view, self.spans.iter().map(|s| s.revision))
+            || filter.may_match_bounds(&self.bounds, view, self.spans.iter().map(|s| s.csn))
     }
 
-    pub(in crate::query) fn span_for(&self, revision: u64) -> Option<RevisionSpan> {
+    pub(in crate::query) fn span_for(&self, csn: CommitSeq) -> Option<RevisionSpan> {
         self.spans
-            .binary_search_by_key(&revision, |span| span.revision)
+            .binary_search_by_key(&csn, |span| span.csn)
             .ok()
             .map(|idx| self.spans[idx])
     }
@@ -130,10 +129,10 @@ impl SealedRead<'_> {
         let tail = self.snapshot.view().tail();
         let array = |span: &RevisionSpan| {
             let raw = tail
-                .record(span.revision)
+                .record(span.csn)
                 .filter(|raw| raw.run == span.run)
                 .ok_or_else(|| failure::corrupt("missing sealed Tail record"))?;
-            let RecordBody::Data {
+            let CommitBody::Data {
                 payload: Some(batch),
                 ..
             } = &raw.record.body
@@ -186,7 +185,7 @@ impl SealedRead<'_> {
                 .slice(span.start_row as usize, span.len as usize);
             parts.push(updates.overlay_range(
                 field,
-                &crate::index::Container::Tail(span.revision),
+                &crate::index::Container::Tail(span.csn),
                 part,
                 span.source_start..span.source_start + u64::from(span.len),
             )?);
@@ -200,7 +199,7 @@ impl SealedRead<'_> {
         let view = self.snapshot.view();
         self.block.spans.iter().any(|s| {
             view.roots().updates().touches(
-                &crate::index::Container::Tail(s.revision),
+                &crate::index::Container::Tail(s.csn),
                 view.schema().fields()[index].id,
             )
         })
@@ -267,23 +266,23 @@ impl TailCache {
         self.store.capacity > 0 && self.store.tiers().is_some()
     }
 
-    /// Return whether `revision` lies inside a sealed 64-revision window of `snapshot`.
-    pub(in crate::query) fn is_sealed_revision(
+    /// Return whether `revision` lies inside a sealed 64-commit window of `snapshot`.
+    pub(in crate::query) fn is_sealed_commit(
         &self,
         snapshot: &QuerySnapshot,
-        revision: u64,
+        csn: CommitSeq,
     ) -> bool {
         if !self.is_enabled() {
             return false;
         }
-        let Some(block_index) = TailBlockKey::block_for_revision(revision) else {
+        let Some(block_index) = TailBlockKey::block_for_csn(csn) else {
             return false;
         };
-        let Some((start_rev, end_rev)) = TailBlockKey::revision_range(block_index) else {
+        let Some((start_rev, end_rev)) = TailBlockKey::csn_range(block_index) else {
             return false;
         };
         let view = snapshot.view();
-        start_rev > view.checkpoint() && end_rev <= view.queryable()
+        start_rev > view.checkpoint_csn() && end_rev <= view.indexed_csn()
     }
 
     /// Look up or build the sealed 64-revision block covering `revision` if eligible.
@@ -291,39 +290,39 @@ impl TailCache {
     pub(in crate::query) fn get_or_build(
         &self,
         snapshot: &QuerySnapshot,
-        revision: u64,
+        csn: CommitSeq,
         ordinal: u64,
         pool: &Arc<dyn MemoryPool>,
     ) -> Result<Option<BorrowedTail>, EngineError> {
         if !self.is_enabled() {
             return Ok(None);
         }
-        let Some(block_index) = TailBlockKey::block_for_revision(revision) else {
+        let Some(block_index) = TailBlockKey::block_for_csn(csn) else {
             return Ok(None);
         };
-        let Some((start_rev, end_rev)) = TailBlockKey::revision_range(block_index) else {
+        let Some((start_rev, end_rev)) = TailBlockKey::csn_range(block_index) else {
             return Ok(None);
         };
         let view = snapshot.view();
-        if start_rev <= view.checkpoint() || end_rev > view.queryable() {
+        if start_rev <= view.checkpoint_csn() || end_rev > view.indexed_csn() {
             return Ok(None);
         }
         let Some(anchor) = view.tail().record(start_rev) else {
             return Ok(None);
         };
         let mut position = ordinal;
-        for prev in start_rev..revision {
+        for prev in start_rev..csn {
             let Some(raw) = view.tail().record(prev) else {
                 return Ok(None);
             };
-            if let RecordBody::Data {
+            if let CommitBody::Data {
                 payload: Some(payload),
                 mutations,
                 ..
             } = &raw.record.body
                 && !mutations
                     .first()
-                    .is_some_and(|m| m.kind == crate::domain::record::MutationKind::Assign)
+                    .is_some_and(|m| m.kind == crate::domain::record::MutationKind::Patch)
             {
                 position = position
                     .checked_add(payload.num_rows() as u64)
@@ -481,20 +480,20 @@ fn build_block(
     let mut offset = 0u64;
     let mut schema: Option<SchemaRef> = None;
 
-    for revision in start_rev..=end_rev {
-        let Some(raw) = tail.record(revision) else {
+    for csn in start_rev..=end_rev {
+        let Some(raw) = tail.record(csn) else {
             return Ok(None);
         };
         let payload = match &raw.record.body {
-            RecordBody::Data { mutations, .. }
+            CommitBody::Data { mutations, .. }
                 if mutations
                     .first()
-                    .is_some_and(|m| m.kind == crate::domain::record::MutationKind::Assign) =>
+                    .is_some_and(|m| m.kind == crate::domain::record::MutationKind::Patch) =>
             {
                 None
             }
-            RecordBody::Data { payload, .. } => payload.as_ref(),
-            RecordBody::Schema { .. } => None,
+            CommitBody::Data { payload, .. } => payload.as_ref(),
+            CommitBody::Schema { .. } => None,
         };
         let Some(payload) = payload else {
             continue;
@@ -523,7 +522,7 @@ fn build_block(
             return Ok(None);
         };
         spans.push(RevisionSpan {
-            revision,
+            csn,
             run: raw.run,
             source_start,
             len: len as u32,
@@ -573,9 +572,9 @@ async fn oversized_virtual_result_stays_outside_resident_tail_budget() {
         .unwrap()
         .view("small".into(), 4096);
     let key = TailBlockKey {
-        identity: LogIdentity {
+        identity: TableHistory {
             table_id: "t".into(),
-            history_epoch: "h".into(),
+            history_id: "h".into(),
         },
         anchor_run: crate::common::identity::RunId::fresh(),
         block_index: 0,
@@ -639,9 +638,9 @@ async fn sixteen_contiguous_sealed_rows_release_the_block_before_coalescing() {
     let cache = TailCache::new(8 << 20).await;
     let key = Key::TailPath(
         TailBlockKey {
-            identity: LogIdentity {
+            identity: TableHistory {
                 table_id: "events".into(),
-                history_epoch: "retention".into(),
+                history_id: "retention".into(),
             },
             anchor_run: crate::common::identity::RunId::fresh(),
             block_index: 0,
@@ -777,9 +776,9 @@ async fn sparse_nested_fields_release_dictionary_and_list_storage() {
     ] {
         let key = Key::TailPath(
             TailBlockKey {
-                identity: LogIdentity {
+                identity: TableHistory {
                     table_id: "nested".into(),
-                    history_epoch: "1".into(),
+                    history_id: "1".into(),
                 },
                 anchor_run: crate::common::identity::RunId::fresh(),
                 block_index: 0,

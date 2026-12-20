@@ -205,7 +205,7 @@ impl CanonicalFloor {
         self.removed = self
             .removed
             .saturating_add(delta.saturating_mul(self.row_bound));
-        let (before, after) = (old.overrides(), new.overrides());
+        let (before, after) = (old.patches(), new.patches());
         if before.dynamic().map(|o| o.digest()) != after.dynamic().map(|o| o.digest()) {
             self.dynamic_meta = 0;
             self.dynamic_value = 0;
@@ -213,7 +213,7 @@ impl CanonicalFloor {
         if before.fixed() != after.fixed() || before.fields() != after.fields() {
             self.overflow = 0;
             for (field, bytes) in &mut self.fixed {
-                let source = |refs: &crate::format::ColumnOverrides| {
+                let source = |refs: &crate::format::FilePatches| {
                     refs.fixed()
                         .filter(|_| refs.fields().binary_search(field).is_ok())
                         .map(|o| *o.digest())

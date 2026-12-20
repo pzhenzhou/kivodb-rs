@@ -29,9 +29,9 @@ fn candidate(config: &CompactionConfig) -> Candidate {
 }
 fn catalog(candidate: &Candidate, generation: u64) -> Catalog {
     let mut catalog = Catalog::empty(
-        crate::api::LogIdentity {
+        crate::api::TableHistory {
             table_id: "t".into(),
-            history_epoch: "h".into(),
+            history_id: "h".into(),
         },
         Generation(generation),
         None,
@@ -133,9 +133,9 @@ fn dead_rows_are_selected_after_bounded_open_file_rounds() {
     let mut files = vec![entry("a", 1, 2, 2, 0, 200), entry("b", 5, 6, 2, 0, 200)];
     files.push(entry("dead", 20, 22, 3, 1, 300));
     let mut catalog = Catalog::empty(
-        crate::api::LogIdentity {
+        crate::api::TableHistory {
             table_id: "t".into(),
-            history_epoch: "h".into(),
+            history_id: "h".into(),
         },
         Generation(1),
         None,
@@ -325,7 +325,7 @@ async fn competing_histories_use_the_highest_score_after_slot_release() {
         .unwrap()
         .score
     };
-    let rewrite = score(vec![checkpoint::compaction::tests::with_override(
+    let rewrite = score(vec![checkpoint::compaction::tests::with_patch(
         &entry("a", 1, 10, 10, 0, 8192),
         64,
     )]);

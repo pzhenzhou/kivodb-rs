@@ -21,10 +21,10 @@ use crate::query::source::{
     BaseScan, FileScan, OutputBuild, SendableRecordBatchStream, VirtualDynamicColumn,
     dynamic_extract, from_datafusion, to_datafusion,
 };
-use crate::storage::analytics::columns::{Sparse, fixed_schema, sparse_schema};
+use crate::storage::analytics::columns::{SparseDynamicPatch, fixed_schema, sparse_schema};
 
 pub(in crate::query::source) struct SparseInput {
-    data: Sparse,
+    data: SparseDynamicPatch,
     charge: MemoryReservation,
 }
 
@@ -76,7 +76,7 @@ impl BaseScan {
                 let opened = self
                     .open_object(
                         state
-                            .overrides()
+                            .patches()
                             .dynamic()
                             .ok_or_else(|| failure::corrupt("missing sparse object"))?,
                         &file.footers.dynamic,
@@ -151,7 +151,7 @@ impl BaseScan {
                     return Err(failure::corrupt("short sparse projection"));
                 }
                 Ok(Arc::new(SparseInput {
-                    data: Sparse::decode(&batch, state.data().row_count())?,
+                    data: SparseDynamicPatch::decode(&batch, state.data().row_count())?,
                     charge,
                 }))
             })
@@ -250,7 +250,7 @@ impl BaseScan {
                     }
                     let scratch = projection.charge.new_empty();
                     let transient = base
-                        .load_overrides(&mut projection, &batch, ordinal, selective, &scratch)
+                        .load_patches(&mut projection, &batch, ordinal, selective, &scratch)
                         .await
                         .map_err(to_datafusion)?;
                     let result = map(batch, &projection.data)?;
@@ -265,7 +265,7 @@ impl BaseScan {
         )
     }
 
-    async fn load_overrides(
+    async fn load_patches(
         &self,
         projection: &mut Projection,
         batch: &RecordBatch,

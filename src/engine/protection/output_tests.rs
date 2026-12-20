@@ -5,7 +5,7 @@ use tokio::sync::Semaphore;
 
 use super::{Output, Protection, Registry};
 use crate::common::config::FileWriteConfig;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::domain::error::EngineError;
 use crate::format::ObjectKind;
 use crate::object_store::{
@@ -170,9 +170,9 @@ async fn upload_lifetime(observer: Observer) {
         ledger.clone(),
         FileWriteConfig::default(),
         directory.path().join("files"),
-        LogIdentity {
+        TableHistory {
             table_id: "t".into(),
-            history_epoch: "h".into(),
+            history_id: "h".into(),
         },
     )
     .unwrap();
@@ -200,7 +200,7 @@ async fn upload_lifetime(observer: Observer) {
     ));
     assert_eq!(ledger.used("file upload"), 0);
     assert_eq!(store.entered.available_permits(), 0);
-    let ticket = writer
+    let pending_upload = writer
         .upload_object_owned(
             file.clone(),
             key.clone(),
@@ -212,10 +212,10 @@ async fn upload_lifetime(observer: Observer) {
     store.entered.acquire().await.unwrap().forget();
     drop((output, file));
     match observer {
-        Observer::Cancel => drop(ticket),
+        Observer::Cancel => drop(pending_upload),
         Observer::Wait => {
             store.release.add_permits(1);
-            ticket.wait().await.unwrap();
+            pending_upload.wait().await.unwrap();
         }
     }
     {

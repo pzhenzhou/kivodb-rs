@@ -11,7 +11,7 @@ use super::persist;
 use super::shard::ShardLayout;
 use super::value::Files;
 use crate::common::config::ArtifactCaps;
-use crate::common::identity::{LogIdentity, VersionStamp};
+use crate::common::identity::{MutationStamp, TableHistory};
 use crate::directory::{ExactLocation, ExactMutation};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
@@ -38,8 +38,8 @@ enum Artifact {
 
 fn batch(
     bytes: Bytes,
-    identity: &LogIdentity,
-    generation: u64,
+    identity: &TableHistory,
+    generation: crate::common::identity::ManifestGeneration,
     checkpoint: u64,
     artifact: Artifact,
     caps: ArtifactCaps,
@@ -85,7 +85,7 @@ fn batch(
     let number = |key: &str| get(key)?.parse::<u64>().map_err(|_| bad());
     if get("kivodb.format")? != format
         || get("kivodb.table")? != identity.table_id
-        || get("kivodb.history")? != identity.history_epoch
+        || get("kivodb.history")? != identity.history_id
         || number("kivodb.generation")? != generation
         || number("kivodb.checkpoint")? > checkpoint
         || (!snapshot && number("kivodb.parent_generation")?.checked_add(1) != Some(generation))
@@ -109,8 +109,8 @@ fn column<T: Array + 'static>(batch: &RecordBatch, index: usize) -> Result<&T, E
 }
 pub(super) fn snapshot(
     bytes: Bytes,
-    identity: &LogIdentity,
-    generation: u64,
+    identity: &TableHistory,
+    generation: crate::common::identity::ManifestGeneration,
     checkpoint: u64,
     caps: ArtifactCaps,
     reserve: impl FnOnce(u64) -> Result<Retained, EngineError>,
@@ -185,8 +185,8 @@ pub(super) fn snapshot(
 }
 pub(super) fn delta(
     bytes: Bytes,
-    identity: &LogIdentity,
-    generation: u64,
+    identity: &TableHistory,
+    generation: crate::common::identity::ManifestGeneration,
     checkpoint: u64,
     caps: ArtifactCaps,
     reserve: impl FnOnce(u64) -> Result<Retained, EngineError>,
@@ -202,7 +202,7 @@ pub(super) fn delta(
     )?;
     let key: &BinaryArray = column(&batch, 0)?;
     let deleted: &BooleanArray = column(&batch, 1)?;
-    let revision: &UInt64Array = column(&batch, 2)?;
+    let csn: &UInt64Array = column(&batch, 2)?;
     let mutation: &UInt64Array = column(&batch, 3)?;
     let cluster: &BinaryArray = column(&batch, 4)?;
     let file: &StringArray = column(&batch, 5)?;
@@ -231,7 +231,7 @@ pub(super) fn delta(
             return Err(bad());
         }
         let nullable = [
-            revision.is_null(row),
+            csn.is_null(row),
             mutation.is_null(row),
             cluster.is_null(row),
             file.is_null(row),
@@ -243,12 +243,12 @@ pub(super) fn delta(
         let value = if deleted.value(row) {
             None
         } else {
-            if revision.value(row) > checkpoint {
+            if csn.value(row) > checkpoint {
                 return Err(bad());
             }
             Some(ExactLocation {
-                stamp: VersionStamp {
-                    revision: revision.value(row),
+                stamp: MutationStamp {
+                    csn: csn.value(row),
                     mutation_ordinal: mutation.value(row),
                 },
                 file: FileKey::new(cluster.value(row).to_vec(), file.value(row).to_owned())

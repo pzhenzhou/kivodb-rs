@@ -456,7 +456,7 @@ impl Output {
             let physical = crate::checkpoint::analytics::data::physical(
                 &definition,
                 &batch,
-                arrow_array::UInt64Array::from_iter_values(rows.iter().map(|r| r.revision)),
+                arrow_array::UInt64Array::from_iter_values(rows.iter().map(|r| r.csn)),
                 arrow_array::UInt64Array::from_iter_values(rows.iter().map(|r| r.mutation)),
             )?;
             (batch, physical)
@@ -534,9 +534,9 @@ fn compaction_reserves_the_unconsumed_suffix_only_at_a_block_boundary() {
     .unwrap()
     .spec
     .compile(
-        crate::api::LogIdentity {
+        crate::api::TableHistory {
             table_id: "t".into(),
-            history_epoch: "h".into(),
+            history_id: "h".into(),
         },
         &Default::default(),
     )
@@ -565,7 +565,7 @@ fn compaction_reserves_the_unconsumed_suffix_only_at_a_block_boundary() {
         rows: vec![crate::checkpoint::analytics::sort::Row {
             cluster: vec![],
             primary: vec![],
-            revision: 1,
+            csn: 1,
             mutation: 0,
             payload_row: 0,
         }],

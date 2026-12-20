@@ -5,13 +5,13 @@ use std::time::Duration;
 use raft_engine::Command;
 
 use super::*;
-use crate::wal::DecidedRecord;
+use crate::wal::CommitRecord;
 use crate::wal::backend::Entries;
 use crate::wal::ordered_tests::ordered_record;
 use crate::wal::storage::RecoveryReader;
 use crate::wal::tests::{baseline, config, definition, fixtures, identity, result_only};
 
-fn append(store: &HistoryLog, records: Vec<DecidedRecord>) -> Result<DurableReceipt, AppendError> {
+fn append(store: &HistoryLog, records: Vec<CommitRecord>) -> Result<DurableReceipt, AppendError> {
     store.append_group(AppendGroup {
         identity: identity(),
         records,
@@ -103,12 +103,12 @@ fn mixed_envelope_history_recovers_in_order_and_can_continue() {
             .iter()
             .map(|record| {
                 let mut entry = KivoWalEntry::new();
-                entry.index = record.revision;
+                entry.index = record.csn;
                 entry.record = codec::encode_v1(&identity(), record, &config).unwrap();
                 entry
             })
             .collect();
-        history.metadata.last_revision = 3;
+        history.metadata.last_csn = 3;
         let mut batch = LogBatch::default();
         batch
             .add_entries::<Entries>(history.group, &entries)
@@ -142,7 +142,7 @@ fn mixed_envelope_history_recovers_in_order_and_can_continue() {
         assert_eq!(reader.next().unwrap().unwrap(), record);
     }
     assert!(reader.next().unwrap().is_none());
-    assert_eq!(store.finish_recovery(reader).unwrap().recovered_revision, 4);
+    assert_eq!(store.finish_recovery(reader).unwrap().recovered_csn, 4);
     append(&store, vec![result_only(5, 2)]).unwrap();
     store.close().unwrap();
 }
@@ -156,7 +156,7 @@ fn unknown_ordered_group_recovers_exact_atomic_records() {
     let records = vec![ordered_record(1, false), ordered_record(2, true)];
     store.shared.enter().unwrap().resources().fail_after_write = true;
     assert!(matches!(append(&store, records.clone()),
-        Err(AppendError::OutcomeUnknown { identity: id, first_revision: 1, last_revision: 2, .. }) if id == identity()));
+        Err(AppendError::OutcomeUnknown { identity: id, first_csn: 1, last_csn: 2, .. }) if id == identity()));
     assert!(matches!(append(&store, vec![result_only(3, 1)]),
         Err(AppendError::Rejected { source }) if matches!(*source, WalError::Failed)));
     store.close().unwrap();
@@ -166,7 +166,7 @@ fn unknown_ordered_group_recovers_exact_atomic_records() {
         assert_eq!(reader.next().unwrap().unwrap(), original);
     }
     assert!(reader.next().unwrap().is_none());
-    assert_eq!(store.finish_recovery(reader).unwrap().recovered_revision, 2);
+    assert_eq!(store.finish_recovery(reader).unwrap().recovered_csn, 2);
     append(&store, vec![result_only(3, 1)]).unwrap();
     store.close().unwrap();
 }
@@ -181,12 +181,12 @@ fn unknown_completion_fails_store_and_preserves_original_record() {
     let error = append(&store, vec![result_only(1, 1)]).unwrap_err();
     match error {
         AppendError::OutcomeUnknown {
-            first_revision,
-            last_revision,
+            first_csn,
+            last_csn,
             source,
             ..
         } => {
-            assert_eq!((first_revision, last_revision), (1, 1));
+            assert_eq!((first_csn, last_csn), (1, 1));
             let WalError::Backend { source, .. } = *source else {
                 panic!("backend source missing")
             };
@@ -231,7 +231,7 @@ fn complete_corrupt_entry_fails_recovery_without_eof() {
         entry.index = 1;
         entry.record = codec::encode(&identity(), &result_only(1, 1), &config).unwrap();
         entry.record[24] ^= 1;
-        history.metadata.last_revision = 1;
+        history.metadata.last_csn = 1;
         let mut batch = LogBatch::default();
         batch
             .add_entries::<Entries>(history.group, &[entry])
@@ -294,7 +294,7 @@ fn missing_revision_during_replay_fails_without_eof() {
         assert!(r.reader.read(group, 3).unwrap().is_some());
     }
     assert!(matches!(reader.next(), Err(WalError::Corruption {
-        identity: Some(id), revision: Some(2), ..
+        identity: Some(id), csn: Some(2), ..
     }) if id == identity()));
     assert!(reader.summary().is_none());
     assert!(matches!(
@@ -474,7 +474,7 @@ fn preparation_progresses_without_write_lease_and_close_drains_entered_call() {
     assert!(matches!(append(&store, vec![result_only(2, 1)]),
         Err(AppendError::Rejected { source }) if matches!(*source, WalError::Closed)));
     drop(busy);
-    assert_eq!(writer.join().unwrap().unwrap().last_revision, 1);
+    assert_eq!(writer.join().unwrap().unwrap().last_csn, 1);
     closer.join().unwrap().unwrap();
     let reopened = HistoryLog::open(config, "db".into()).unwrap();
     let mut reader = reopened.recover(baseline(0)).unwrap();

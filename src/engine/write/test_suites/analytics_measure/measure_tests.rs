@@ -22,7 +22,7 @@ use super::super::WriteTable;
 use super::super::compaction_layout_tests::cluster_id;
 use super::super::publication_tests::configured;
 use super::{FilesStreamFixture, Reader, batch, fixture_files};
-use crate::api::{QueryableTracker, Writer};
+use crate::api::{IndexTracker, Writer};
 use crate::catalog::persistence::Limits;
 use crate::checkpoint::compaction::fanout::Bounds;
 use crate::checkpoint::compaction::plan::Rejection;
@@ -502,7 +502,10 @@ impl<S: DataObjects + 'static> Harness<S> {
             .map(|key| i64::try_from(*key).unwrap())
             .collect();
         let result = self.table.put(batch(values)).await.unwrap();
-        self.table.await_queryable(result.revision()).await.unwrap();
+        self.table
+            .await_indexed(result.commit_point())
+            .await
+            .unwrap();
         self.table
             .request_checkpoint()
             .unwrap()
@@ -786,9 +789,9 @@ async fn workload<S: DataObjects + 'static>(
             mean,
         );
     }
-    let ingested: usize = batches.iter().map(Vec::len).sum();
+    let committed: usize = batches.iter().map(Vec::len).sum();
     let fields = [
-        ("ingested_puts", ingested as f64),
+        ("ingested_puts", committed as f64),
         ("published_jobs", jobs.published as f64),
         ("rejected_jobs", jobs.rejected as f64),
         ("budget_rejected", jobs.budget_rejected as f64),

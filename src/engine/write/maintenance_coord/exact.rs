@@ -326,7 +326,7 @@ mod tests {
         use tokio::sync::Semaphore;
 
         use super::{BbtreeDirectory, RemoteBounds, RemoteSource, persist, recover};
-        use crate::common::identity::{LogIdentity, VersionStamp};
+        use crate::common::identity::{MutationStamp, TableHistory};
         use crate::directory::bbtree::ExactResources;
         use crate::directory::{ExactDirectory, ExactLocation, ExactMutation, Generation};
         use crate::format::page::FileKey;
@@ -358,9 +358,9 @@ mod tests {
             }),
         )
         .unwrap();
-        let identity = LogIdentity {
+        let identity = TableHistory {
             table_id: "legacy".into(),
-            history_epoch: "h".into(),
+            history_id: "h".into(),
         };
         // Construct the single legacy object with its original admission limit.
         let resources = ExactResources::with_limit(config.exact.clone(), 128 << 20).unwrap();
@@ -371,8 +371,8 @@ mod tests {
                 ExactMutation {
                     key: EncodedKey::from_record(&bytes).unwrap(),
                     value: Some(ExactLocation {
-                        stamp: VersionStamp {
-                            revision: 1,
+                        stamp: MutationStamp {
+                            csn: 1,
                             mutation_ordinal: ordinal,
                         },
                         file: FileKey::new(vec![1], "file-1".into()).unwrap(),

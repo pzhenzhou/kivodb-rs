@@ -13,7 +13,7 @@ use super::scan::ScanContext;
 use crate::directory::ExactLocation;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
-use crate::domain::record::RecordBody;
+use crate::domain::record::CommitBody;
 use crate::index::{MemRef, TailVersion};
 use crate::query::access::{FileProjection, ProjectionSlot};
 use crate::query::dynamic::extract as dynamic_extract;
@@ -80,25 +80,25 @@ impl RowFetch<'_> {
                     let location = version
                         .location
                         .ok_or_else(|| failure::corrupt("Tail PK hit without location"))?;
-                    if version.stamp.revision != location.revision {
+                    if version.stamp.csn != location.csn {
                         return Err(failure::corrupt("Tail PK revision differs from location"));
                     }
                     tail.push((location, tag(slot)));
                 }
                 KeyHit::Base(location) => {
-                    if location.stamp.revision > view.checkpoint() {
+                    if location.stamp.csn > view.checkpoint_csn() {
                         return Err(failure::corrupt("exact PK revision exceeds checkpoint"));
                     }
                     base.push((location, tag(slot)));
                 }
             }
         }
-        tail.sort_unstable_by_key(|(location, _)| location.revision);
+        tail.sort_unstable_by_key(|(location, _)| location.csn);
         base.sort_unstable_by(|(left, _), (right, _)| {
             (&left.file, left.ordinal).cmp(&(&right.file, right.ordinal))
         });
         let tail_groups = tail
-            .chunk_by(|(left, _), (right, _)| left.revision == right.revision)
+            .chunk_by(|(left, _), (right, _)| left.csn == right.csn)
             .count();
         let base_groups = base
             .chunk_by(|(left, _), (right, _)| left.file == right.file)
@@ -111,16 +111,16 @@ impl RowFetch<'_> {
             )
             .map_err(from_datafusion)?;
         let mut batches = Vec::with_capacity(tail_groups);
-        for locations in tail.chunk_by(|(left, _), (right, _)| left.revision == right.revision) {
-            let revision = locations[0].0.revision;
+        for locations in tail.chunk_by(|(left, _), (right, _)| left.csn == right.csn) {
+            let csn = locations[0].0.csn;
             if self.context.base.reads.registration.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
             let raw = view
                 .tail()
-                .record(revision)
+                .record(csn)
                 .ok_or_else(|| failure::corrupt("Tail PK hit without raw record"))?;
-            let RecordBody::Data {
+            let CommitBody::Data {
                 payload: Some(payload),
                 ..
             } = &raw.record.body
@@ -139,7 +139,7 @@ impl RowFetch<'_> {
                     take::take(column.as_ref(), &indices, None).map_err(failure::corrupt)?;
                 view.roots().updates().overlay(
                     view.schema().fields()[index].id,
-                    &crate::index::Container::Tail(raw.record.revision),
+                    &crate::index::Container::Tail(raw.record.csn),
                     values,
                     indices.values().iter().copied(),
                 )

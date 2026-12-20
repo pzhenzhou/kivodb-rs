@@ -12,7 +12,7 @@ use super::WriteTable;
 use super::analytics_checkpoint_tests::database::Database;
 use super::publication_tests::{Memory, configured};
 use super::query_tests::indexed;
-use crate::api::{Put, QueryRequest, QueryableTracker, Reader, RecordCursor, Writer};
+use crate::api::{IndexTracker, Put, QueryRequest, Reader, RecordCursor, Writer};
 use crate::catalog::{CreateOptions, TableSpec};
 use crate::domain::error::EngineError;
 use crate::query::{QuerySnapshot, base_tests};
@@ -140,7 +140,10 @@ impl Fixture {
             })
             .await
             .unwrap();
-        self.table.await_queryable(result.revision()).await.unwrap();
+        self.table
+            .await_indexed(result.commit_point())
+            .await
+            .unwrap();
     }
 
     async fn checkpoint(&self) {

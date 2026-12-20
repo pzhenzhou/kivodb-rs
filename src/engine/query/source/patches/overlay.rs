@@ -22,8 +22,8 @@ impl FileVisibility {
         self.schema.fields()[i].id
     }
 
-    pub(in crate::query::source) fn assigned(&self, slot: &ProjectionSlot) -> bool {
-        self.field_assigned(self.slot_field(slot))
+    pub(in crate::query::source) fn patched(&self, slot: &ProjectionSlot) -> bool {
+        self.field_patched(self.slot_field(slot))
     }
 
     fn has_runtime_update(&self, slot: &ProjectionSlot) -> bool {
@@ -70,7 +70,7 @@ impl FileVisibility {
         }
     }
 
-    pub(in crate::query::source) fn assign_batch(
+    pub(in crate::query::source) fn apply_patches(
         &self,
         batch: RecordBatch,
         slots: &[ProjectionSlot],
@@ -116,12 +116,12 @@ impl BaseScan {
             .to_arrow_schema(opened.dtype())
             .map_err(from_vortex)?;
         let path_filter = options.pushdown.path_filter(&file.visibility);
-        let assigned = options
+        let patched = options
             .projection
             .slots_or_all(options.stored.fields().len())
             .iter()
-            .any(|slot| file.visibility.assigned(slot));
-        if !assigned && !options.projection.has_virtuals() {
+            .any(|slot| file.visibility.patched(slot));
+        if !patched && !options.projection.has_virtuals() {
             let projection =
                 options
                     .projection
@@ -356,7 +356,7 @@ impl BaseScan {
                         .downcast_ref::<arrow_array::UInt64Array>()
                         .ok_or_else(|| to_datafusion(failure::corrupt("Vortex ordinal type")))?;
                     visibility
-                        .assign_batch(batch, &slots, ids.values())
+                        .apply_patches(batch, &slots, ids.values())
                         .map_err(to_datafusion)?
                 } else {
                     batch

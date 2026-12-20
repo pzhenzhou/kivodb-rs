@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::api::{CommitResult, WriteTicket};
+use crate::api::{CommitResult, PendingWrite};
 use crate::write::table_core::{MutationTiming, PutCommitSample, WriteSample, WriteTotalsCounters};
 
 #[derive(Clone, Copy)]
@@ -13,7 +13,7 @@ enum Request {
     Delete(i64),
 }
 
-fn submit(writer: &WriteTable, request: Request) -> WriteTicket {
+fn submit(writer: &WriteTable, request: Request) -> PendingWrite {
     match request {
         Request::Put(id, rank) => writer.try_submit_put(Put {
             records: cols(&[id], Some(&[rank]), Some(&[Some("value")])),
@@ -31,7 +31,7 @@ fn submit(writer: &WriteTable, request: Request) -> WriteTicket {
     .unwrap()
 }
 
-async fn enqueue(writer: &WriteTable, requests: &[Request]) -> Vec<WriteTicket> {
+async fn enqueue(writer: &WriteTable, requests: &[Request]) -> Vec<PendingWrite> {
     writer.inner.hooks.group.hold();
     let mut tickets = Vec::new();
     for (index, request) in requests.iter().enumerate() {
@@ -41,10 +41,10 @@ async fn enqueue(writer: &WriteTable, requests: &[Request]) -> Vec<WriteTicket> 
     tickets
 }
 
-async fn complete(tickets: Vec<WriteTicket>) -> Vec<CommitResult> {
+async fn complete(tickets: Vec<PendingWrite>) -> Vec<CommitResult> {
     let mut results = Vec::new();
-    for ticket in tickets {
-        results.push(ticket.wait().await.unwrap());
+    for observer in tickets {
+        results.push(observer.wait().await.unwrap());
     }
     results
 }
@@ -89,7 +89,7 @@ async fn ready_mixed_group_has_one_sync_and_put_only_totals() {
     assert!(
         results
             .windows(2)
-            .all(|pair| pair[1].original.revision == pair[0].original.revision + 1)
+            .all(|pair| pair[1].original.csn == pair[0].original.csn + 1)
     );
     assert_eq!(
         rows(&writer, "")
@@ -126,10 +126,7 @@ async fn staged_conflicts_split_but_later_put_overwrites_in_one_group() {
         let results = complete(tickets).await;
         let after = writer.write_totals();
         let later_put = matches!(requests[1], Request::Put(..));
-        assert_eq!(
-            results[1].original.revision,
-            results[0].original.revision + 1
-        );
+        assert_eq!(results[1].original.csn, results[0].original.csn + 1);
         assert_eq!(results[1].original.affected_rows, 1);
         let actual = rows(&writer, "").await;
         match requests[1] {
@@ -270,10 +267,7 @@ async fn mutation_only_empty_effects_and_count_caps_preserve_revisions() {
                 .iter()
                 .all(|result| result.original.affected_rows == 0)
         );
-        assert_eq!(
-            results[1].original.revision,
-            results[0].original.revision + 1
-        );
+        assert_eq!(results[1].original.csn, results[0].original.csn + 1);
         assert_eq!(
             writer.last_write_sample().requests,
             if limit == 1 { 1 } else { 2 }
@@ -378,7 +372,7 @@ async fn unknown_mixed_group_stops_suffix_and_close_releases_admission() {
     let identity = events(&db).await;
     let writer = db.writer(&identity).unwrap();
     submit(&writer, Request::Put(2, 2)).wait().await.unwrap();
-    let ingested = writer.progress().unwrap().ingested().revision;
+    let committed = writer.watermarks().unwrap().committed().csn;
     let tickets = enqueue(
         &writer,
         &[
@@ -396,8 +390,8 @@ async fn unknown_mixed_group_stops_suffix_and_close_releases_admission() {
         .await
         .unwrap();
     fault.release();
-    for (index, ticket) in tickets.into_iter().enumerate() {
-        let error = ticket.wait().await.unwrap_err();
+    for (index, observer) in tickets.into_iter().enumerate() {
+        let error = observer.wait().await.unwrap_err();
         if index < 2 {
             assert!(matches!(
                 error,
@@ -417,8 +411,8 @@ async fn unknown_mixed_group_stops_suffix_and_close_releases_admission() {
             .lock()
             .unwrap()
             .runs
-            .ingested_revision(),
-        ingested
+            .committed_csn(),
+        committed
     );
     let _ = db.close().await;
     assert_eq!(writer.inner.service.resources.used("accepted bytes"), 0);
@@ -470,7 +464,7 @@ async fn materialization_rejection_keeps_staged_puts_and_no_revision_gap() {
     };
     writer.put(Put::new(full(2))).await.unwrap();
     let before = writer.write_totals();
-    let revision = writer.progress().unwrap().ingested().revision;
+    let csn = writer.watermarks().unwrap().committed().csn;
     writer.inner.hooks.group.hold();
     let first = writer.try_submit_put(Put::new(full(1))).unwrap();
     writer.inner.hooks.group.ready(1).await;
@@ -489,12 +483,12 @@ async fn materialization_rejection_keeps_staged_puts_and_no_revision_gap() {
     let last = writer.try_submit_put(Put::new(full(3))).unwrap();
     writer.inner.hooks.group.ready(3).await;
     writer.inner.hooks.group.release();
-    assert_eq!(first.wait().await.unwrap().original.revision, revision + 1);
+    assert_eq!(first.wait().await.unwrap().original.csn, csn + 1);
     assert!(matches!(
         invalid.wait().await,
         Err(crate::api::EngineError::ResourceExhausted { .. })
     ));
-    assert_eq!(last.wait().await.unwrap().original.revision, revision + 2);
+    assert_eq!(last.wait().await.unwrap().original.csn, csn + 2);
     let after = writer.write_totals();
     assert_eq!(after.wal_sync_calls - before.wal_sync_calls, 1);
     assert_eq!(after.put_requests - before.put_requests, 2);

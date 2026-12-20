@@ -1,8 +1,8 @@
 use super::tests::{batch, close, config, fixture, until};
 use super::*;
-use crate::api::{Put, QueryableTracker, Writer};
+use crate::api::{IndexTracker, Put, Writer};
 use crate::domain::error::EngineError;
-use crate::wal::LogIdentity;
+use crate::wal::TableHistory;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queue_capacity_is_reserved_before_prepare_and_rejection_leaves_no_charge() {
@@ -23,9 +23,9 @@ async fn queue_capacity_is_reserved_before_prepare_and_rejection_leaves_no_charg
     );
     assert!(used > 0);
     let committed = first.wait().await.unwrap();
-    t.await_queryable(committed.revision()).await.unwrap();
+    t.await_indexed(committed.commit_point()).await.unwrap();
     until(|| service.resources.used("accepted bytes") == 0).await;
-    assert_eq!(t.progress().unwrap().ingested().revision, 1);
+    assert_eq!(t.watermarks().unwrap().committed().csn, 1);
     close(&service, &tables).await;
 }
 
@@ -54,11 +54,11 @@ async fn q_transient_recovers_without_new_i_but_capacity_and_corruption_do_not()
         *t.inner.index_hooks.error.lock().unwrap() = Some(source.clone());
         let result = t.put(batch(vec![1])).await.unwrap();
         until(|| t.index_sample().retry.rounds == 1).await;
-        let failed_waiter = t.await_queryable(result.revision()).await;
+        let failed_waiter = t.await_indexed(result.commit_point()).await;
         assert!(failed_waiter.is_err());
         if source.retry_class() != crate::api::RetryClass::Transient {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            assert_eq!(t.progress().unwrap().queryable().revision, 0);
+            assert_eq!(t.watermarks().unwrap().indexed().csn, 0);
             if matches!(source, EngineError::Corruption { .. }) {
                 assert!(matches!(
                     t.resume_indexing(),
@@ -69,7 +69,7 @@ async fn q_transient_recovers_without_new_i_but_capacity_and_corruption_do_not()
             }
             t.resume_indexing().unwrap();
         }
-        until(|| t.progress().unwrap().queryable().revision == 1).await;
+        until(|| t.watermarks().unwrap().indexed().csn == 1).await;
         assert!(t.index_sample().retry.failure.is_none());
         assert!(failed_waiter.is_err());
         t.put(batch(vec![2])).await.unwrap();
@@ -92,13 +92,13 @@ async fn default_small_dynamic_requests_exceed_three_and_raw_slice_keeps_lease()
     }
     assert_eq!(t.inner.gate.lock().unwrap().accepted, 8);
     t.inner.hooks.release();
-    for ticket in tickets {
-        ticket.wait().await.unwrap();
+    for observer in tickets {
+        observer.wait().await.unwrap();
     }
     until(|| service.resources.used("accepted bytes") == 0).await;
-    let pin = t.pin_ingested(0, 8).unwrap();
+    let pin = t.pin_committed(0, 8).unwrap();
     let raw = pin.records().next().unwrap();
-    let crate::wal::RecordBody::Data {
+    let crate::wal::CommitBody::Data {
         payload: Some(payload),
         ..
     } = &raw.record.body
@@ -139,9 +139,9 @@ async fn default_small_structured_requests_exceed_three() {
     .unwrap();
     let def = Arc::new(
         spec.compile(
-            LogIdentity {
+            TableHistory {
                 table_id: "structured".into(),
-                history_epoch: "structured-history".into(),
+                history_id: "structured-history".into(),
             },
             &crate::common::config::SchemaLimits::default(),
         )
@@ -190,8 +190,8 @@ async fn default_small_structured_requests_exceed_three() {
     }
     assert_eq!(t.inner.gate.lock().unwrap().accepted, 8);
     t.inner.hooks.release();
-    for ticket in tickets {
-        ticket.wait().await.unwrap();
+    for observer in tickets {
+        observer.wait().await.unwrap();
     }
     close(&service, &[t]).await;
 }
@@ -208,9 +208,9 @@ async fn q_capacity_rejects_before_accepted_and_checkpoint_releases_generation()
     let mut last = None;
     for id in 1..100 {
         match t.try_submit_put(batch(vec![id])) {
-            Ok(ticket) => {
-                let result = ticket.wait().await.unwrap();
-                t.await_queryable(result.revision()).await.unwrap();
+            Ok(observer) => {
+                let result = observer.wait().await.unwrap();
+                t.await_indexed(result.commit_point()).await.unwrap();
                 last = Some(result);
             }
             Err(EngineError::ReservationRejected(e)) => {
@@ -221,7 +221,7 @@ async fn q_capacity_rejects_before_accepted_and_checkpoint_releases_generation()
         }
     }
     let last = last.unwrap();
-    assert!(last.original.revision < 99);
+    assert!(last.original.csn < 99);
     let keys = batch(vec![101]).records.project(&[0]).unwrap();
     assert!(matches!(
         t.update(crate::api::Update {
@@ -231,7 +231,7 @@ async fn q_capacity_rejects_before_accepted_and_checkpoint_releases_generation()
         .await,
         Err(EngineError::InvalidInput { .. })
     ));
-    assert_eq!(t.progress().unwrap().ingested(), last.revision());
+    assert_eq!(t.watermarks().unwrap().committed(), last.commit_point());
     let old = t.read_view().unwrap();
     t.request_checkpoint().unwrap().wait().await.unwrap();
     t.publish_checkpoint().unwrap().wait().await.unwrap();
@@ -243,8 +243,8 @@ async fn q_capacity_rejects_before_accepted_and_checkpoint_releases_generation()
     drop(old);
     until(|| service.resources.used("Q retained") == 0).await;
     let next = t.put(batch(vec![102])).await.unwrap();
-    t.await_queryable(next.revision()).await.unwrap();
-    assert_eq!(next.original.revision, last.original.revision + 1);
+    t.await_indexed(next.commit_point()).await.unwrap();
+    assert_eq!(next.original.csn, last.original.csn + 1);
     close(&service, &tables).await;
 }
 
@@ -269,10 +269,10 @@ async fn recovered_schema_and_data_share_contiguous_checkpoint_coverage() {
         .create_history(def.identity().clone(), definition.clone())
         .await
         .unwrap();
-    let record = crate::wal::DecidedRecord {
-        revision: 1,
+    let record = crate::wal::CommitRecord {
+        csn: 1,
         schema_version: def.schema_version(),
-        body: crate::wal::RecordBody::Schema { definition },
+        body: crate::wal::CommitBody::Schema { definition },
     };
     service
         .wal
@@ -288,13 +288,13 @@ async fn recovered_schema_and_data_share_contiguous_checkpoint_coverage() {
     t.replay(record).unwrap();
     t.activate().unwrap();
     let data = t.put(batch(vec![1])).await.unwrap();
-    assert_eq!(data.original.revision, 2);
+    assert_eq!(data.original.csn, 2);
     let next = t.put(batch(vec![2])).await.unwrap();
-    assert_eq!(next.original.revision, 3);
+    assert_eq!(next.original.csn, 3);
     super::publication_tests::bind(&t, &c).await;
-    t.await_queryable(next.revision()).await.unwrap();
+    t.await_indexed(next.commit_point()).await.unwrap();
     let ready = t.request_checkpoint().unwrap().wait().await.unwrap();
-    assert_eq!(ready.target, next.revision());
+    assert_eq!(ready.target, next.commit_point());
     close(&service, &[t]).await;
 }
 
@@ -313,7 +313,7 @@ async fn node_admission_uses_history_ledger_and_minimum_unit_returns_on_drop() {
     assert!(matches!(t.reserve_index_nodes(&limits, 1),
         Err(EngineError::ReservationRejected(e)) if e.dimension == "Q retained"));
     assert_eq!(service.resources.used("Q retained"), unit);
-    assert_eq!(t.progress().unwrap().ingested().revision, 0);
+    assert_eq!(t.watermarks().unwrap().committed().csn, 0);
     drop(owner);
     assert_eq!(service.resources.used("Q retained"), 0);
     drop(t.reserve_index_nodes(&limits, 1).unwrap());
@@ -339,7 +339,7 @@ async fn ten_thousand_row_narrow_batch_fits_default_workspace_and_tracks_live_by
 
     let rows = 10_000_i64;
     let committed = t.put(batch((0..rows).collect())).await.unwrap();
-    t.await_queryable(committed.revision()).await.unwrap();
+    t.await_indexed(committed.commit_point()).await.unwrap();
     until(|| service.resources.used("accepted bytes") == 0).await;
 
     let raw_key = crate::resources::Key {
@@ -388,7 +388,7 @@ async fn put_backpressure_waits_for_release_and_times_out_with_zero_side_effects
         matches!(timed_out, Err(EngineError::AdmissionTimeout { .. })),
         "expected AdmissionTimeout, got {timed_out:?}"
     );
-    assert_eq!(t.progress().unwrap().ingested().revision, 0);
+    assert_eq!(t.watermarks().unwrap().committed().csn, 0);
     assert_eq!(
         service
             .resources

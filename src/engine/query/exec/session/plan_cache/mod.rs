@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use foyer::{Cache, LruConfig};
 
 pub(in crate::query) use self::template::Template;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
 
@@ -17,7 +17,7 @@ const SQL_BYTES: usize = 16 * 1024;
 
 #[derive(Eq, PartialEq)]
 struct Key {
-    identity: LogIdentity,
+    identity: TableHistory,
     fingerprint: [u8; 32],
     sql: String,
     hash: u64,
@@ -165,7 +165,7 @@ impl PlanCache {
             .weight
             .saturating_add(key.sql.capacity())
             .saturating_add(key.identity.table_id.capacity())
-            .saturating_add(key.identity.history_epoch.capacity())
+            .saturating_add(key.identity.history_id.capacity())
             .saturating_add(512)
             .max(capacity.div_ceil(ENTRIES));
         if weight > capacity {
@@ -228,7 +228,7 @@ impl PlanCache {
         live
     }
 
-    pub(in crate::query) fn stop_table(&self, identity: &LogIdentity) {
+    pub(in crate::query) fn stop_table(&self, identity: &TableHistory) {
         let Some(store) = &self.store else { return };
         let mut victims = Vec::with_capacity(ENTRIES);
         if let Ok(mut registry) = store.lock() {

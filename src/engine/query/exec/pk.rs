@@ -68,7 +68,7 @@ impl<'a> KeyLookup<'a> {
                 .winner(key.as_bytes())
                 .map(|version| match version.kind {
                     MutationKind::Delete => KeyHit::Absent,
-                    MutationKind::Assign => unreachable!("assignments keep their predecessor"),
+                    MutationKind::Patch => unreachable!("assignments keep their predecessor"),
                     MutationKind::Put => KeyHit::Tail(version.clone()),
                 })
                 .or_else(|| {

@@ -10,6 +10,7 @@ use super::input;
 use super::retry::{Retry, RetrySample};
 use super::runs::RawRecord;
 use crate::common::config::CheckpointConfig;
+use crate::common::identity::CommitSeq;
 use crate::domain::error::EngineError;
 use crate::visibility::ReadView;
 use crate::wal::PurgeReport;
@@ -22,7 +23,7 @@ pub struct MaintenanceSample {
     pub base_files: u64,
     pub compaction_active: bool,
     pub compaction: CompactionSample,
-    pub queryable_lag: u64,
+    pub index_lag: u64,
     pub checkpoint_lag: u64,
     pub uncheckpointed_bytes: u64,
     pub oldest_uncheckpointed_age: Duration,
@@ -108,7 +109,7 @@ impl MaintenanceState {
         for raw in removed {
             raw.retention
                 .retire(&self.retired_raw_bytes, raw.logical_bytes());
-            self.retired.entry(raw.record.revision).or_insert_with(|| {
+            self.retired.entry(raw.record.csn).or_insert_with(|| {
                 (
                     Arc::downgrade(&raw.retention),
                     raw.logical_bytes(),
@@ -119,7 +120,7 @@ impl MaintenanceState {
     }
 
     pub(in crate::write) fn record_installed(&mut self, old: &ReadView, c: u64) {
-        if c > old.checkpoint() && self.selection_turn == SelectionTurn::AwaitingInstall {
+        if c > old.checkpoint_csn() && self.selection_turn == SelectionTurn::AwaitingInstall {
             self.selection_turn = SelectionTurn::Available;
         }
         self.last_checkpoint = Instant::now();
@@ -218,8 +219,8 @@ impl MaintenanceState {
         self.checkpoint_retry.resume_interrupted();
     }
 
-    pub(in crate::write) fn request_drive(&mut self, ingested: u64, now: Instant) {
-        self.requested = self.requested.max(ingested);
+    pub(in crate::write) fn request_drive(&mut self, committed: u64, now: Instant) {
+        self.requested = self.requested.max(committed);
         self.driving = true;
         // Expedite only a completed recoverable round; never reset active work.
         self.checkpoint_retry.expedite(now);
@@ -228,11 +229,11 @@ impl MaintenanceState {
 
     pub(in crate::write) fn retain_consumer(
         &mut self,
-        safe_revision: u64,
-        ingested: u64,
+        safe_csn: CommitSeq,
+        committed: u64,
         pending_capacity: usize,
     ) -> Result<u64, EngineError> {
-        if safe_revision < self.authorized || safe_revision > ingested {
+        if safe_csn < self.authorized || safe_csn > committed {
             return Err(input::invalid("consumer starts outside retained WAL"));
         }
         if self.consumers.len() >= pending_capacity {
@@ -245,20 +246,20 @@ impl MaintenanceState {
             .checked_add(1)
             .ok_or_else(|| input::invalid("consumer ID exhausted"))?;
         let id = self.next_consumer;
-        self.consumers.insert(id, safe_revision);
+        self.consumers.insert(id, safe_csn);
         Ok(id)
     }
 
     pub(in crate::write) fn advance_consumer(
         &mut self,
         id: u64,
-        safe_revision: u64,
+        safe_csn: CommitSeq,
     ) -> Result<(), EngineError> {
         let old = self.consumers.get_mut(&id).ok_or(EngineError::Closed)?;
-        if safe_revision < *old {
+        if safe_csn < *old {
             return Err(input::invalid("consumer boundary regressed"));
         }
-        *old = safe_revision;
+        *old = safe_csn;
         Ok(())
     }
 
@@ -372,8 +373,8 @@ impl MaintenanceState {
         (self.retired.clone(), self.sample.clone())
     }
 
-    pub(in crate::write) fn remove_retired(&mut self, revision: u64) {
-        let removed = self.retired.remove(&revision);
+    pub(in crate::write) fn remove_retired(&mut self, csn: CommitSeq) {
+        let removed = self.retired.remove(&csn);
         drop(removed);
     }
 

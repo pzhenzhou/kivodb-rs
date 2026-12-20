@@ -10,19 +10,19 @@ use super::EncodedKey;
 use super::exact::{
     ExactDirectory, ExactEntries, ExactEntry, ExactLocation, ExactMutation, Generation,
 };
-use crate::common::identity::{LogIdentity, VersionStamp};
+use crate::common::identity::{MutationStamp, TableHistory};
 use crate::domain::error::EngineError;
 use crate::format::page::FileKey;
 
 pub(crate) struct MemoryExact {
-    identity: LogIdentity,
+    identity: TableHistory,
     generation: Generation,
     values: BTreeMap<EncodedKey, ExactLocation>,
     pub(crate) lookups: Arc<AtomicUsize>,
     pub(crate) hold: Option<Arc<LookupHold>>,
 }
 impl MemoryExact {
-    pub(crate) fn empty(identity: LogIdentity, generation: Generation) -> Self {
+    pub(crate) fn empty(identity: TableHistory, generation: Generation) -> Self {
         Self {
             identity,
             generation,
@@ -33,7 +33,7 @@ impl MemoryExact {
     }
 }
 impl ExactDirectory for MemoryExact {
-    fn identity(&self) -> &LogIdentity {
+    fn identity(&self) -> &TableHistory {
         &self.identity
     }
 
@@ -118,16 +118,16 @@ impl ExactDirectory for MemoryExact {
 #[test]
 fn exact_versions_preserve_order_absence_prefix_export_and_failed_build() {
     let initial = MemoryExact::empty(
-        LogIdentity {
+        TableHistory {
             table_id: "t".into(),
-            history_epoch: "h".into(),
+            history_id: "h".into(),
         },
         Generation(0),
     );
     let key = |bytes: &[u8]| EncodedKey::from_record(bytes).unwrap();
     let location = |ordinal| ExactLocation {
-        stamp: VersionStamp {
-            revision: 1,
+        stamp: MutationStamp {
+            csn: 1,
             mutation_ordinal: ordinal,
         },
         file: FileKey::new(vec![1], "f".into()).unwrap(),

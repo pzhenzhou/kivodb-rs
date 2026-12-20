@@ -28,10 +28,10 @@ pub struct MeasuredReceipt {
     pub timings: AppendTimings,
 }
 /// Dropping this observer cannot revoke accepted work or release its budgets.
-pub struct AppendTicket {
+pub struct PendingAppend {
     wait: oneshot::Receiver<Result<MeasuredReceipt, ExecutionError>>,
 }
-impl AppendTicket {
+impl PendingAppend {
     pub async fn wait(self) -> Result<MeasuredReceipt, ExecutionError> {
         self.wait.await.unwrap_or_else(|e| {
             Err(ExecutionError::WorkerFailed {
@@ -42,10 +42,10 @@ impl AppendTicket {
     }
 }
 /// An observer of accepted maintenance. Dropping it cannot revoke the command.
-pub(crate) struct MaintenanceTicket {
+pub(crate) struct PendingWalMaintenance {
     wait: oneshot::Receiver<Result<PurgeReport, WalError>>,
 }
-impl MaintenanceTicket {
+impl PendingWalMaintenance {
     pub(crate) async fn wait(self) -> Result<PurgeReport, WalError> {
         self.wait.await.map_err(|_| WalError::Failed)?
     }
@@ -62,8 +62,8 @@ impl From<WalError> for MaintenanceAdmission {
 }
 struct Admission {
     sender: Option<mpsc::Sender<Command>>,
-    histories: HashSet<LogIdentity>,
-    maintenance: HashSet<LogIdentity>,
+    histories: HashSet<TableHistory>,
+    maintenance: HashSet<TableHistory>,
 }
 struct Control {
     gate: Mutex<Admission>,
@@ -88,7 +88,7 @@ pub struct WalExecutor {
 }
 struct Reservation {
     control: Arc<Control>,
-    identity: LogIdentity,
+    identity: TableHistory,
     lease: Option<crate::resources::Lease>,
 }
 impl Drop for Reservation {
@@ -125,7 +125,7 @@ enum Maintenance {
     Retire,
 }
 struct MaintenanceJob {
-    identity: LogIdentity,
+    identity: TableHistory,
     operation: Maintenance,
     control: Arc<Control>,
     reply: Option<oneshot::Sender<Result<PurgeReport, WalError>>>,
@@ -252,7 +252,7 @@ impl WalExecutor {
 
     /// Nonwaiting admission. A full budget or a second decided group for the
     /// same history is rejected before acceptance. No automatic logical retries.
-    pub fn submit(&self, group: AppendGroup) -> Result<AppendTicket, WalError> {
+    pub fn submit(&self, group: AppendGroup) -> Result<PendingAppend, WalError> {
         let bytes = charge(&group, &self.config)?;
         self.enqueue(
             group.identity.clone(),
@@ -269,13 +269,13 @@ impl WalExecutor {
         &self,
         records: Vec<super::EncodedPut>,
         started: &[Arc<AtomicBool>],
-    ) -> Result<AppendTicket, WalError> {
+    ) -> Result<PendingAppend, WalError> {
         let encoded = super::prepared::group(records, &self.config)?;
         let identity = encoded.identity.clone();
         let bytes = encoded_wal_bytes(
             encoded.encoded_bytes,
             encoded.entries.len(),
-            (identity.table_id.len() + identity.history_epoch.len()) as u64,
+            (identity.table_id.len() + identity.history_id.len()) as u64,
         );
         if bytes > self.limits.buffer_bytes {
             return Err(capacity("executor bytes", bytes, self.limits.buffer_bytes));
@@ -286,7 +286,7 @@ impl WalExecutor {
         loop {
             changed.borrow_and_update();
             match self.enqueue(identity.clone(), &mut None, &mut encoded, bytes, started) {
-                Ok(ticket) => return Ok(ticket),
+                Ok(observer) => return Ok(observer),
                 Err(WalError::ResourceExhausted {
                     resource: "WAL bytes" | "WAL groups",
                     ..
@@ -300,12 +300,12 @@ impl WalExecutor {
 
     fn enqueue(
         &self,
-        identity: LogIdentity,
+        identity: TableHistory,
         group: &mut Option<AppendGroup>,
         encoded: &mut Option<PreparedAppend>,
         bytes: u64,
         started: &[Arc<AtomicBool>],
-    ) -> Result<AppendTicket, WalError> {
+    ) -> Result<PendingAppend, WalError> {
         let mut resources = self.resources.lock();
         let mut gate = self.control.gate.lock().map_err(|_| WalError::Failed)?;
         if gate.sender.is_none() {
@@ -365,7 +365,7 @@ impl WalExecutor {
             timings: AppendTimings::default(),
         };
         // No await separates the outcome boundary from dispatch. The caller
-        // still owns Accepted until the returned ticket has completed.
+        // still owns Accepted until the returned observer has completed.
         for flag in started {
             flag.store(true, Ordering::Release);
         }
@@ -375,7 +375,7 @@ impl WalExecutor {
             }
             return Err(WalError::Closed);
         }
-        Ok(AppendTicket { wait })
+        Ok(PendingAppend { wait })
     }
 
     #[cfg(test)]
@@ -389,7 +389,7 @@ impl WalExecutor {
 
     pub(crate) async fn create_history(
         &self,
-        identity: LogIdentity,
+        identity: TableHistory,
         schema: SchemaDefinition,
     ) -> Result<(), WalError> {
         self.try_maintenance(identity, Maintenance::Create(schema))
@@ -407,17 +407,17 @@ impl WalExecutor {
     pub(crate) fn try_reclaim(
         &self,
         boundary: ReclaimBoundary,
-    ) -> Result<MaintenanceTicket, MaintenanceAdmission> {
+    ) -> Result<PendingWalMaintenance, MaintenanceAdmission> {
         self.try_maintenance(
-            boundary.safe_through.identity.clone(),
+            boundary.safe_through.history.clone(),
             Maintenance::Reclaim(boundary),
         )
     }
 
     pub(crate) fn try_retire(
         &self,
-        identity: LogIdentity,
-    ) -> Result<MaintenanceTicket, MaintenanceAdmission> {
+        identity: TableHistory,
+    ) -> Result<PendingWalMaintenance, MaintenanceAdmission> {
         self.try_maintenance(identity, Maintenance::Retire)
     }
 
@@ -438,7 +438,7 @@ impl WalExecutor {
     }
 
     #[cfg(test)]
-    pub(crate) async fn retire_and_purge(&self, identity: LogIdentity) -> Result<(), WalError> {
+    pub(crate) async fn retire_and_purge(&self, identity: TableHistory) -> Result<(), WalError> {
         self.try_retire(identity)
             .map_err(|e| match e {
                 MaintenanceAdmission::Busy => {
@@ -453,9 +453,9 @@ impl WalExecutor {
 
     fn try_maintenance(
         &self,
-        identity: LogIdentity,
+        identity: TableHistory,
         operation: Maintenance,
-    ) -> Result<MaintenanceTicket, MaintenanceAdmission> {
+    ) -> Result<PendingWalMaintenance, MaintenanceAdmission> {
         let wait = {
             let mut gate = self.control.gate.lock().map_err(|_| WalError::Failed)?;
             let sender = gate.sender.as_ref().ok_or(WalError::Closed)?.clone();
@@ -494,7 +494,7 @@ impl WalExecutor {
                 })?;
             wait
         };
-        Ok(MaintenanceTicket { wait })
+        Ok(PendingWalMaintenance { wait })
     }
 
     /// Number of completed CPU phases; useful for progress and overlap evidence.
@@ -592,7 +592,7 @@ async fn run(
     let mut cpu = JoinSet::new();
     let mut physical = JoinSet::new();
     let mut maintenance = JoinSet::new();
-    let mut busy = HashSet::<LogIdentity>::new();
+    let mut busy = HashSet::<TableHistory>::new();
     let mut ready = VecDeque::<Ready>::new();
     let mut pending = VecDeque::<MaintenanceJob>::new();
     let mut receiving = true;
@@ -773,13 +773,13 @@ fn charge(group: &AppendGroup, config: &WalConfig) -> Result<u64, WalError> {
     // shared buffers can be counted twice. This is not a process RSS limit.
     let mut bytes = 0_u64;
     bytes = bytes.saturating_add(
-        group.identity.table_id.capacity() as u64 + group.identity.history_epoch.capacity() as u64,
+        group.identity.table_id.capacity() as u64 + group.identity.history_id.capacity() as u64,
     );
     bytes = bytes
-        .saturating_add((group.records.capacity() * std::mem::size_of::<DecidedRecord>()) as u64);
+        .saturating_add((group.records.capacity() * std::mem::size_of::<CommitRecord>()) as u64);
     for record in &group.records {
         match &record.body {
-            RecordBody::Data {
+            CommitBody::Data {
                 operation_id,
                 mutations,
                 payload,
@@ -806,7 +806,7 @@ fn charge(group: &AppendGroup, config: &WalConfig) -> Result<u64, WalError> {
                     }
                 }
             }
-            RecordBody::Schema { definition } => {
+            CommitBody::Schema { definition } => {
                 let mut pending = vec![&definition.definition];
                 while let Some(value) = pending.pop() {
                     bytes = bytes.saturating_add(std::mem::size_of::<serde_json::Value>() as u64);

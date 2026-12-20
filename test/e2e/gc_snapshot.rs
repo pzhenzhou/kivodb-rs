@@ -140,7 +140,7 @@ fn gc_work_snapshot_s3_publish_reopen_and_complete() {
     use std::time::Duration;
 
     use kivodb::common::config::{AnalyticsFormatLimits, GcPersistenceConfig};
-    use kivodb::common::identity::LogIdentity;
+    use kivodb::common::identity::TableHistory;
     use kivodb::gc::snapshot::recovery::Recovery;
     use kivodb::gc::snapshot::{self, Commit};
     use kivodb::storage::analytics::page::LeafValue;
@@ -200,9 +200,9 @@ fn gc_work_snapshot_s3_publish_reopen_and_complete() {
             .await
             .unwrap();
         let source_record = SourceRecord {
-            history: LogIdentity {
+            history: TableHistory {
                 table_id: "gc_fixture".into(),
-                history_epoch: "history".into(),
+                history_id: "history".into(),
             },
             completed_through: None,
             traversal: Some(Traversal {

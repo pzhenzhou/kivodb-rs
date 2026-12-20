@@ -10,10 +10,10 @@ use imbl::OrdMap;
 use super::overlay::OverlayPage;
 use super::{EncodedKey, KeyCodec, LivePage, RowKeys};
 use crate::common::config::WriteConfig;
-use crate::common::identity::VersionStamp;
+use crate::common::identity::{CommitSeq, MutationStamp};
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
-use crate::domain::record::{MutationKind, RecordBody};
+use crate::domain::record::{CommitBody, MutationKind};
 use crate::storage::runs::RunPin;
 
 #[path = "update_segment.rs"]
@@ -25,14 +25,14 @@ const PAGE_ROWS: u64 = crate::format::SELECTION_PAGE_ROWS as u64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemRef {
     pub run: crate::common::identity::RunId,
-    pub revision: u64,
+    pub csn: CommitSeq,
     pub row: u64,
 }
 impl MemRef {
     fn page_id(self) -> MemPageId {
         MemPageId {
             run: self.run,
-            revision: self.revision,
+            csn: self.csn,
             page: self.row / 65536,
         }
     }
@@ -42,12 +42,12 @@ impl MemRef {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MemPageId {
     pub run: crate::common::identity::RunId,
-    pub revision: u64,
+    pub csn: CommitSeq,
     pub page: u64,
 }
 #[derive(Clone, Debug)]
 pub struct TailVersion {
-    pub stamp: VersionStamp,
+    pub stamp: MutationStamp,
     pub kind: MutationKind,
     pub location: Option<MemRef>,
     pub keys: Option<Arc<RowKeys>>,
@@ -198,22 +198,22 @@ impl IndexSnapshot {
             return Self::default();
         }
         let mut charges = imbl::Vector::new();
-        for (revision, lease) in &self.charges {
-            if *revision > checkpoint {
-                charges.push_back((*revision, lease.clone()));
+        for (csn, lease) in &self.charges {
+            if *csn > checkpoint {
+                charges.push_back((*csn, lease.clone()));
             }
         }
         let mut primary = OrdMap::new();
         let mut estimated_bytes = 0_u64;
         for (key, version) in &self.primary {
-            if version.stamp.revision > checkpoint {
+            if version.stamp.csn > checkpoint {
                 estimated_bytes = estimated_bytes.saturating_add(version.cost);
                 primary.insert(key.clone(), version.clone());
             }
         }
         let mut live = OrdMap::new();
         for (id, page) in &self.live {
-            if id.revision > checkpoint {
+            if id.csn > checkpoint {
                 estimated_bytes = estimated_bytes.saturating_add(page.bytes());
                 live.insert(*id, page.clone());
             }
@@ -251,9 +251,9 @@ impl IndexSnapshot {
         Ok(())
     }
 
-    pub(crate) fn retain_revision(&mut self, raw: &crate::storage::runs::RawRecord) {
+    pub(crate) fn retain_commit(&mut self, raw: &crate::storage::runs::RawRecord) {
         if let Some(lease) = &raw.q_lease {
-            self.charges.push_back((raw.record.revision, lease.clone()));
+            self.charges.push_back((raw.record.csn, lease.clone()));
         }
     }
 
@@ -387,7 +387,7 @@ impl IndexSnapshot {
 
     #[cfg(test)]
     pub(crate) fn charged_revisions(&self) -> Vec<u64> {
-        self.charges.iter().map(|(revision, _)| *revision).collect()
+        self.charges.iter().map(|(csn, _)| *csn).collect()
     }
 
     pub(crate) fn retain_generation(
@@ -526,13 +526,13 @@ impl IndexSnapshot {
         if location.file_key.cluster_min() != file.cluster_bounds().0
             || location.file_key.file_id() != file.file_id()
             || location.ordinal >= file.row_count()
-            || location.stamp.revision == 0
+            || location.stamp.csn == 0
         {
             return Err(corrupt("base PK file key or ordinal"));
         }
         crate::storage::analytics::FileState::new(
             &schema.identity().table_id,
-            &schema.identity().history_epoch,
+            &schema.identity().history_id,
             file.clone(),
             location.state.deleted().clone(),
         )
@@ -585,7 +585,7 @@ impl IndexSnapshot {
             };
             let domain = Domain::from_root(input.deleted());
             if input.deleted().domain().0 != schema.identity().table_id
-                || input.deleted().domain().1 != schema.identity().history_epoch
+                || input.deleted().domain().1 != schema.identity().history_id
             {
                 return Err(corrupt("compaction overlay history"));
             }
@@ -825,7 +825,7 @@ impl IndexSnapshot {
             let mut rev_rows = 0_u64;
             let mut rev_entry_cost = 0_u64;
             let record = &raw.record;
-            if record.revision != through + 1 || record.schema_version != def.schema_version() {
+            if record.csn != through + 1 || record.schema_version != def.schema_version() {
                 return Err(corrupt("index input revision/schema gap"));
             }
             let size = raw.logical_bytes();
@@ -850,28 +850,28 @@ impl IndexSnapshot {
                 return Err(EngineError::Closed);
             }
             match &record.body {
-                RecordBody::Schema { definition } => {
+                CommitBody::Schema { definition } => {
                     if serde_json::to_value(def).map_err(index_error)? != definition.definition {
                         return Err(corrupt("unsupported index schema transition"));
                     }
                 }
-                RecordBody::Data {
+                CommitBody::Data {
                     mutations, payload, ..
                 } => {
                     if let Some(batch) = payload
                         && mutations
                             .first()
-                            .is_some_and(|m| m.kind == MutationKind::Assign)
+                            .is_some_and(|m| m.kind == MutationKind::Patch)
                     {
                         rev_entry_cost =
                             builder
                                 .roots
-                                .assign(def, dirs, mutations, batch, builder.limit)?;
+                                .patch(def, dirs, mutations, batch, builder.limit)?;
                         rows += mutations.len() as u64;
                         rev_rows = mutations.len() as u64;
                     } else {
                         if let Some(batch) = payload {
-                            builder.roots.establish(def, record.revision, batch);
+                            builder.roots.establish(def, record.csn, batch);
                         }
                         let bound = payload
                             .as_ref()
@@ -897,8 +897,8 @@ impl IndexSnapshot {
                             if ordinal % 256 == 0 && stopped() {
                                 return Err(EngineError::Closed);
                             }
-                            let stamp = VersionStamp {
-                                revision: record.revision,
+                            let stamp = MutationStamp {
+                                csn: record.csn,
                                 mutation_ordinal: ordinal as u64,
                             };
                             let primary = EncodedKey::from_record(&mutation.primary_key)?;
@@ -972,7 +972,7 @@ impl IndexSnapshot {
                                 kind: mutation.kind,
                                 location: mutation.payload_row.map(|row| MemRef {
                                     run: raw.run,
-                                    revision: record.revision,
+                                    csn: record.csn,
                                     row,
                                 }),
                                 keys,
@@ -997,12 +997,9 @@ impl IndexSnapshot {
             retained_bytes = retained_bytes.saturating_add(actual);
             if let Some(lease) = &raw.q_lease {
                 shrinks.push((lease.clone(), actual));
-                builder
-                    .roots
-                    .charges
-                    .push_back((record.revision, lease.clone()));
+                builder.roots.charges.push_back((record.csn, lease.clone()));
             }
-            through = record.revision;
+            through = record.csn;
             revisions += 1;
             bytes = bytes.saturating_add(size);
         }

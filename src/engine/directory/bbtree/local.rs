@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::BbtreeDirectory;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::format::references;
@@ -19,8 +19,8 @@ const CONTROL_BYTES: u64 = 16 << 20;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Installed {
-    identity: LogIdentity,
-    generation: u64,
+    identity: TableHistory,
+    generation: crate::common::identity::ManifestGeneration,
     shards: Vec<LocalShard>,
 }
 #[derive(Serialize, Deserialize)]
@@ -30,13 +30,13 @@ struct LocalShard {
     name: String,
 }
 
-pub(crate) fn directory(root: &Path, identity: &LogIdentity) -> PathBuf {
+pub(crate) fn directory(root: &Path, identity: &TableHistory) -> PathBuf {
     // Length framing keeps histories with ambiguous concatenations distinct.
     let bytes = format!(
         "{}:{}{}",
         identity.table_id.len(),
         identity.table_id,
-        identity.history_epoch
+        identity.history_id
     );
     let hash = object_store::digest(bytes.as_bytes());
     let name: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -103,8 +103,8 @@ impl Installed {
     /// Private startup removes crash leftovers before any recovery writes begin.
     pub(crate) fn load(
         directory: &Path,
-        identity: &LogIdentity,
-        generation: u64,
+        identity: &TableHistory,
+        generation: crate::common::identity::ManifestGeneration,
     ) -> Result<Option<Self>, EngineError> {
         fs::create_dir_all(directory).map_err(io)?;
         let installed = match File::open(directory.join(INSTALLED)) {

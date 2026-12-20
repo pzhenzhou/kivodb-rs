@@ -14,7 +14,7 @@ fn protocol_directories_roundtrip_and_prefix_bounds_match() {
                 value: LeafValue::Operation {
                     segment: object(ObjectKind::Results),
                     record_index: 0,
-                    revision: 1,
+                    csn: 1,
                 },
             }],
         ),
@@ -76,7 +76,7 @@ fn key_alignment_maximum_and_four_child_pages() {
                 value: LeafValue::Operation {
                     segment: object(ObjectKind::Results),
                     record_index: 0,
-                    revision: u64::MAX,
+                    csn: u64::MAX,
                 },
             }]),
             cap,
@@ -137,7 +137,7 @@ fn malformed_semantics_identity_and_limits_fail() {
         value: LeafValue::Operation {
             segment: object(ObjectKind::Results),
             record_index: 0,
-            revision: 1,
+            csn: 1,
         },
     };
     let bind = binding(DirectoryKind::Operation, 0);
@@ -193,7 +193,7 @@ fn malformed_semantics_identity_and_limits_fail() {
         ),
         Err(FormatError::ResourceExhausted(_))
     ));
-    let revision = |r: u64| LeafEntry {
+    let csn = |r: u64| LeafEntry {
         key: r.to_be_bytes().to_vec(),
         value: LeafValue::Revision {
             segment: object(ObjectKind::Results),
@@ -205,7 +205,7 @@ fn malformed_semantics_identity_and_limits_fail() {
     assert!(
         Page::new(
             binding(DirectoryKind::Revision, 0),
-            Entries::Leaf(vec![revision(1), revision(3)]),
+            Entries::Leaf(vec![csn(1), csn(3)]),
             256,
             caps
         )
@@ -216,7 +216,7 @@ fn malformed_semantics_identity_and_limits_fail() {
         value: LeafValue::Operation {
             segment: object(ObjectKind::Results),
             record_index: 0,
-            revision: 1,
+            csn: 1,
         },
     };
     assert!(
@@ -239,7 +239,7 @@ fn verified_pages_check_order_eagerly_and_entries_lazily() {
         value: LeafValue::Operation {
             segment: object(ObjectKind::Results),
             record_index: 0,
-            revision: 1,
+            csn: 1,
         },
     };
     let page = Page::new(

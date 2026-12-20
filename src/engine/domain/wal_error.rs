@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
-use crate::common::identity::LogIdentity;
+use crate::common::identity::{CommitSeq, TableHistory};
 
 /// Matchable WAL errors. Messages provide diagnostics, not classification.
 ///
@@ -27,22 +27,22 @@ pub enum WalError {
     /// The directory belongs to another database.
     #[error("WAL database identity mismatch: expected {expected:?}, found {actual:?}")]
     DatabaseIdentityMismatch { expected: String, actual: String },
-    /// A record or token belongs to another table/history.
+    /// A record or commit point belongs to another table/history.
     #[error("WAL history identity mismatch: expected {expected:?}, found {actual:?}")]
     IdentityMismatch {
-        expected: LogIdentity,
-        actual: LogIdentity,
+        expected: TableHistory,
+        actual: TableHistory,
     },
     /// No mapping exists for the requested history.
     #[error("WAL history does not exist: {identity:?}")]
-    HistoryNotFound { identity: LogIdentity },
+    HistoryNotFound { identity: TableHistory },
     /// An operation conflicts with stored content or current history state.
     #[error("WAL conflict: {reason}")]
     Conflict { reason: String },
-    /// A supplied or recovered revision breaks the required sequence.
+    /// A supplied or recovered CSN breaks the required sequence.
     #[error("WAL revision mismatch for {identity:?}: expected {expected}, found {actual}")]
     RevisionMismatch {
-        identity: LogIdentity,
+        identity: TableHistory,
         expected: u64,
         actual: u64,
     },
@@ -60,18 +60,18 @@ pub enum WalError {
     #[error("unsupported WAL operation: {operation}")]
     Unsupported { operation: &'static str },
     /// Persisted content is invalid. Physical damage can have no known identity.
-    #[error("WAL corruption at history {identity:?}, revision {revision:?}: {reason}")]
+    #[error("WAL corruption at history {identity:?}, revision {csn:?}: {reason}")]
     Corruption {
-        identity: Option<LogIdentity>,
-        revision: Option<u64>,
+        identity: Option<TableHistory>,
+        csn: Option<CommitSeq>,
         reason: String,
     },
     /// Append requires successful recovery of this existing history.
     #[error("WAL history requires recovery: {identity:?}")]
-    RecoveryRequired { identity: LogIdentity },
+    RecoveryRequired { identity: TableHistory },
     /// A reader failed. Its history cannot resume writes in this store instance.
     #[error("WAL history recovery failed: {identity:?}")]
-    RecoveryFailed { identity: LogIdentity },
+    RecoveryFailed { identity: TableHistory },
     /// An earlier uncertain mutation or shared backend failure stopped the store.
     #[error("WAL store failed; close and reopen before further operations")]
     Failed,
@@ -111,12 +111,12 @@ pub enum AppendError {
     /// Backend write started, but the call cannot establish durable completion.
     /// The caller retains the operation identities to resolve the result later.
     #[error(
-        "WAL append outcome unknown for {identity:?}, revisions {first_revision}..={last_revision}: {source}"
+        "WAL append outcome unknown for {identity:?}, revisions {first_csn}..={last_csn}: {source}"
     )]
     OutcomeUnknown {
-        identity: LogIdentity,
-        first_revision: u64,
-        last_revision: u64,
+        identity: TableHistory,
+        first_csn: CommitSeq,
+        last_csn: CommitSeq,
         #[source]
         source: Box<WalError>,
     },

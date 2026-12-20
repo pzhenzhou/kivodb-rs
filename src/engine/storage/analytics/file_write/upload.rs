@@ -10,7 +10,7 @@ use tokio::time::Instant;
 
 use super::super::ANALYTICS_PREFIX;
 use super::{
-    DataObjects, EncodedFile, FileTicket, FileWriter, MappedUploadOwner, UploadOwner,
+    DataObjects, EncodedFile, FileWriter, MappedUploadOwner, PendingFileWrite, UploadOwner,
     UploadedArtifact, UploadedFile, VerifiedUpload, invalid, join_error, local, object_ref,
 };
 use crate::common::config::ANALYTICS_DATA_MAX_BYTES;
@@ -21,14 +21,14 @@ use crate::resources::{Claim, upload as upload_admission};
 use crate::storage::analytics::{ObjectKind, ObjectRef, references};
 
 impl<S: DataObjects> FileWriter<S> {
-    /// Upload a data file to `key` create-only. The ticket returns the confirmed
+    /// Upload a data file to `key` create-only. The observer returns the confirmed
     /// object. An unknown create outcome is
     /// resolved by reading the object back within the configured retry limits.
     pub fn upload(
         self: &Arc<Self>,
         file: Arc<EncodedFile>,
         key: ObjectKey,
-    ) -> Result<FileTicket<UploadedFile>, EngineError> {
+    ) -> Result<PendingFileWrite<UploadedFile>, EngineError> {
         Ok(self
             .upload_as(file, key, ObjectKind::Data, None, None)?
             .map(|artifact| {
@@ -46,7 +46,7 @@ impl<S: DataObjects> FileWriter<S> {
         file: Arc<EncodedFile>,
         key: ObjectKey,
         kind: ObjectKind,
-    ) -> Result<FileTicket<Arc<ObjectRef>>, EngineError> {
+    ) -> Result<PendingFileWrite<Arc<ObjectRef>>, EngineError> {
         if !matches!(
             kind,
             ObjectKind::DirectoryPack
@@ -74,7 +74,7 @@ impl<S: DataObjects> FileWriter<S> {
         key: ObjectKey,
         deadline: Instant,
         protection: Option<Arc<Output>>,
-    ) -> Result<FileTicket<UploadedFile>, EngineError> {
+    ) -> Result<PendingFileWrite<UploadedFile>, EngineError> {
         Ok(self
             .upload_as(file, key, ObjectKind::Data, Some(deadline), protection)?
             .map(|a| {
@@ -92,7 +92,7 @@ impl<S: DataObjects> FileWriter<S> {
         kind: ObjectKind,
         deadline: Option<Instant>,
         protection: Option<Arc<Output>>,
-    ) -> Result<FileTicket<Arc<ObjectRef>>, EngineError> {
+    ) -> Result<PendingFileWrite<Arc<ObjectRef>>, EngineError> {
         if matches!(kind, ObjectKind::Data | ObjectKind::Manifest) {
             return Err(invalid("unsupported binary artifact kind"));
         }
@@ -111,7 +111,7 @@ impl<S: DataObjects> FileWriter<S> {
         kind: ObjectKind,
         deadline: Option<Instant>,
         protection: Option<Arc<Output>>,
-    ) -> Result<FileTicket<Arc<ObjectRef>>, EngineError> {
+    ) -> Result<PendingFileWrite<Arc<ObjectRef>>, EngineError> {
         if kind != ObjectKind::PkShard {
             return Err(invalid("unsupported mapped artifact kind"));
         }
@@ -203,7 +203,7 @@ impl<S: DataObjects> FileWriter<S> {
             let _ = reply.send(result);
             drop(active);
         });
-        Ok(FileTicket { result })
+        Ok(PendingFileWrite { result })
     }
 
     /// Upload a frozen immutable GC snapshot under the existing I/O owner.
@@ -213,7 +213,7 @@ impl<S: DataObjects> FileWriter<S> {
         file: Arc<EncodedFile>,
         key: ObjectKey,
         deadline: Instant,
-    ) -> Result<FileTicket<Arc<ObjectRef>>, EngineError> {
+    ) -> Result<PendingFileWrite<Arc<ObjectRef>>, EngineError> {
         if !key.as_str().starts_with("rust-analytics-1/gc/snapshot/") {
             return Err(invalid("GC snapshot prefix"));
         }
@@ -229,7 +229,7 @@ impl<S: DataObjects> FileWriter<S> {
         kind: ObjectKind,
         deadline: Option<Instant>,
         protection: Option<Arc<Output>>,
-    ) -> Result<FileTicket<UploadedArtifact>, EngineError> {
+    ) -> Result<PendingFileWrite<UploadedArtifact>, EngineError> {
         if let Some(protection) = &protection {
             protection.check_key(&key)?;
         }
@@ -377,7 +377,7 @@ impl<S: DataObjects> FileWriter<S> {
             let _ = reply.send(result);
             drop(active);
         });
-        Ok(FileTicket { result })
+        Ok(PendingFileWrite { result })
     }
 
     async fn upload_inner(

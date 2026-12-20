@@ -5,7 +5,7 @@ use serde::Deserialize;
 
 use super::artifact;
 use super::transaction::{Changes, Transaction};
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::format::page::LeafValue;
@@ -28,10 +28,10 @@ struct Manifest {
     retired: Vec<ObjectIdentity>,
 }
 impl Manifest {
-    fn identity(&self) -> LogIdentity {
-        LogIdentity {
+    fn identity(&self) -> TableHistory {
+        TableHistory {
             table_id: self.table.clone(),
-            history_epoch: self.history.clone(),
+            history_id: self.history.clone(),
         }
     }
 
@@ -135,7 +135,7 @@ pub(super) async fn import<S: DataObjects>(
                     || value["checkpoint"].as_u64() != Some(0)
                     || value["history"]["table_id"].as_str() != Some(&source.history.table_id)
                     || value["history"]["history_epoch"].as_str()
-                        != Some(&source.history.history_epoch)
+                        != Some(&source.history.history_id)
                     || value["data"].as_array().is_none_or(|v| !v.is_empty())
                     || value["indexes"].as_array().is_none_or(|v| !v.is_empty())
                 {

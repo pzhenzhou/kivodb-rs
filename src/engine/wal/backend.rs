@@ -2,6 +2,7 @@
 use raft_engine::{Engine, LogBatch, MessageExt};
 
 use super::WalError;
+use crate::common::identity::CommitSeq;
 
 // rust-protobuf 2.x output predates these rustc lints. Keep allowances local
 // to generated code; handwritten WAL code uses the repository lint policy.
@@ -55,7 +56,7 @@ pub(super) struct ReadLane {
 enum ReadRequest {
     Entry {
         group: u64,
-        revision: u64,
+        csn: CommitSeq,
         reply: std::sync::mpsc::SyncSender<Result<Option<KivoWalEntry>, WalError>>,
     },
     Purge {
@@ -70,13 +71,9 @@ impl ReadLane {
             .spawn(move || {
                 while let Ok(request) = receiver.recv() {
                     match request {
-                        ReadRequest::Entry {
-                            group,
-                            revision,
-                            reply,
-                        } => {
+                        ReadRequest::Entry { group, csn, reply } => {
                             let result = engine
-                                .get_entry::<Entries>(group, revision)
+                                .get_entry::<Entries>(group, csn)
                                 .map_err(|e| error("read entry", e));
                             let _ = reply.send(result);
                         }
@@ -110,16 +107,12 @@ impl ReadLane {
         receiver.recv().map_err(|_| WalError::Failed)?
     }
 
-    pub fn read(&self, group: u64, revision: u64) -> Result<Option<KivoWalEntry>, WalError> {
+    pub fn read(&self, group: u64, csn: CommitSeq) -> Result<Option<KivoWalEntry>, WalError> {
         let (reply, receiver) = std::sync::mpsc::sync_channel(1);
         self.sender
             .as_ref()
             .ok_or(WalError::Closed)?
-            .send(ReadRequest::Entry {
-                group,
-                revision,
-                reply,
-            })
+            .send(ReadRequest::Entry { group, csn, reply })
             .map_err(|_| WalError::Failed)?;
         receiver.recv().map_err(|_| WalError::Failed)?
     }

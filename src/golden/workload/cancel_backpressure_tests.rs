@@ -1,4 +1,4 @@
-//! Golden workload tests for request cancellation (`WriteTicket` and
+//! Golden workload tests for request cancellation (`PendingWrite` and
 //! `QueryCursor`) combined with `backlog.enabled = true` backpressure.
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -10,8 +10,8 @@ use serde_json::json;
 use super::super::model::{self, Kind, Model, Op, Random};
 use super::super::{Result, Table, checkpoint, config, create, oracle, stages};
 use crate::api::{
-    CheckpointTracker, CommitResult, EngineError, OperationState, OperationTracker, QueryRequest,
-    QueryableTracker, Reader, RecordCursor, UnknownCause, Visibility,
+    CheckpointTracker, CommitResult, EngineError, IndexTracker, OperationState, OperationTracker,
+    QueryRequest, Reader, RecordCursor, UnknownCause, Visibility,
 };
 use crate::database::Database;
 use crate::query;
@@ -71,7 +71,7 @@ async fn write_ticket_cancellation_under_backlog_headroom_preserves_accepted_com
     for index in 0..64_i64 {
         let op = padded_telemetry_row("t0", "d0", index, 512);
         match op.submit(&table) {
-            Ok(ticket) => accepted.push((op, ticket)),
+            Ok(observer) => accepted.push((op, observer)),
             Err(EngineError::Backlog {
                 reason: "accepted completion headroom",
             }) => {
@@ -120,7 +120,7 @@ async fn write_ticket_cancellation_under_backlog_headroom_preserves_accepted_com
     // reservations stay held until the write worker actually completes them.
     let dropped_ticket_ids: Vec<_> = accepted
         .iter()
-        .map(|(_, ticket)| ticket.operation_id().clone())
+        .map(|(_, observer)| observer.operation_id().clone())
         .collect();
     let accepted_ops: Vec<_> = accepted.into_iter().map(|(op, _)| op).collect();
     let remaining_pending = table.backlog_sample().pending_bytes;
@@ -162,10 +162,10 @@ async fn write_ticket_cancellation_under_backlog_headroom_preserves_accepted_com
     }
     // Preparation completion order determines commit order; replay into the
     // reference model in committed revision order.
-    committed.sort_by_key(|(_, receipt)| receipt.original.revision);
+    committed.sort_by_key(|(_, receipt)| receipt.original.csn);
     let mut committed_receipts = Vec::with_capacity(committed.len());
     for (op, receipt) in committed {
-        let expected_affected = model.apply(Table::Telemetry, receipt.original.revision, &op);
+        let expected_affected = model.apply(Table::Telemetry, receipt.original.csn, &op);
         assert_eq!(receipt.original.affected_rows, expected_affected);
         committed_receipts.push(receipt);
     }
@@ -181,13 +181,10 @@ async fn write_ticket_cancellation_under_backlog_headroom_preserves_accepted_com
     ));
     assert!(table.backlog_sample().paused);
 
-    let last_revision = committed_receipts.last().unwrap().revision();
-    tokio::time::timeout(
-        Duration::from_secs(20),
-        table.await_checkpoint(last_revision),
-    )
-    .await
-    .map_err(|_| "timed out awaiting backlog-triggered checkpoint")??;
+    let last_csn = committed_receipts.last().unwrap().commit_point();
+    tokio::time::timeout(Duration::from_secs(20), table.await_checkpointed(last_csn))
+        .await
+        .map_err(|_| "timed out awaiting backlog-triggered checkpoint")??;
     await_condition(
         Duration::from_secs(10),
         "uncheckpointed_bytes drain",
@@ -197,10 +194,9 @@ async fn write_ticket_cancellation_under_backlog_headroom_preserves_accepted_com
 
     let after_resume = follow_up.submit(&table)?.wait().await?;
     assert!(!table.backlog_sample().paused);
-    let expected_affected =
-        model.apply(Table::Telemetry, after_resume.original.revision, &follow_up);
+    let expected_affected = model.apply(Table::Telemetry, after_resume.original.csn, &follow_up);
     assert_eq!(after_resume.original.affected_rows, expected_affected);
-    table.await_queryable(after_resume.revision()).await?;
+    table.await_indexed(after_resume.commit_point()).await?;
 
     let schema = oracle::schema(&table, Table::Telemetry).await?;
     let query = QueryRequest::new("SELECT * FROM telemetry ORDER BY tenant, device, ts");
@@ -209,7 +205,7 @@ async fn write_ticket_cancellation_under_backlog_headroom_preserves_accepted_com
     let ctx = oracle::context(
         Table::Telemetry,
         schema,
-        &model.at(after_resume.original.revision),
+        &model.at(after_resume.original.csn),
     )?;
     assert_eq!(actual, oracle::expected(&ctx, &query).await?);
 
@@ -271,7 +267,7 @@ async fn cancelled_slow_query_releases_retained_view_backlog_and_unblocks_writes
             .collect();
         let op = stages::telemetry(&borrowed);
         let receipt = op.submit(&table)?.wait().await?;
-        model.apply(Table::Telemetry, receipt.original.revision, &op);
+        model.apply(Table::Telemetry, receipt.original.csn, &op);
         checkpoint(&table).await?;
     }
     let tail_op = stages::telemetry(&[
@@ -279,8 +275,8 @@ async fn cancelled_slow_query_releases_retained_view_backlog_and_unblocks_writes
         ("t1", "d-tail", 501, "s-tail", Some(json!({"tail": 2}))),
     ]);
     let tail_receipt = tail_op.submit(&table)?.wait().await?;
-    model.apply(Table::Telemetry, tail_receipt.original.revision, &tail_op);
-    table.await_queryable(tail_receipt.revision()).await?;
+    model.apply(Table::Telemetry, tail_receipt.original.csn, &tail_op);
+    table.await_indexed(tail_receipt.commit_point()).await?;
 
     let mut slow_req = QueryRequest::new("SELECT tenant, device, ts, site FROM telemetry");
     slow_req.visibility = Visibility::Indexed;
@@ -305,7 +301,7 @@ async fn cancelled_slow_query_releases_retained_view_backlog_and_unblocks_writes
         })
     ));
     assert!(table.backlog_sample().paused);
-    let ingested_while_blocked = table.progress()?.ingested();
+    let committed_while_blocked = table.watermarks()?.committed();
 
     // Cancel the first cursor directly; its stream must terminate with Cancelled
     // (never Ok(None)) within the bounded result queue.
@@ -352,14 +348,14 @@ async fn cancelled_slow_query_releases_retained_view_backlog_and_unblocks_writes
             && table.golden_retained_bytes() == 0
     })
     .await?;
-    assert_eq!(table.progress()?.ingested(), ingested_while_blocked);
+    assert_eq!(table.watermarks()?.committed(), committed_while_blocked);
     assert_eq!(table.read_sample().query_errors.cancelled, 2);
 
     // Backpressure clears and the previously rejected write succeeds.
     let resumed = blocked_op.submit(&table)?.wait().await?;
     assert!(!table.backlog_sample().paused);
-    model.apply(Table::Telemetry, resumed.original.revision, &blocked_op);
-    table.await_queryable(resumed.revision()).await?;
+    model.apply(Table::Telemetry, resumed.original.csn, &blocked_op);
+    table.await_indexed(resumed.commit_point()).await?;
 
     // Also verify implicit cancellation via `drop(cursor)` mid-stream unblocks
     // retained-view backpressure without leaking registrations or leases.
@@ -383,8 +379,8 @@ async fn cancelled_slow_query_releases_retained_view_backlog_and_unblocks_writes
     .await?;
 
     let final_receipt = final_op.submit(&table)?.wait().await?;
-    model.apply(Table::Telemetry, final_receipt.original.revision, &final_op);
-    table.await_queryable(final_receipt.revision()).await?;
+    model.apply(Table::Telemetry, final_receipt.original.csn, &final_op);
+    table.await_indexed(final_receipt.commit_point()).await?;
 
     let schema = oracle::schema(&table, Table::Telemetry).await?;
     let verify_req = QueryRequest::new("SELECT * FROM telemetry ORDER BY tenant, device, ts");
@@ -393,7 +389,7 @@ async fn cancelled_slow_query_releases_retained_view_backlog_and_unblocks_writes
     let ctx = oracle::context(
         Table::Telemetry,
         schema,
-        &model.at(final_receipt.original.revision),
+        &model.at(final_receipt.original.csn),
     )?;
     assert_eq!(actual, oracle::expected(&ctx, &verify_req).await?);
 
@@ -430,8 +426,8 @@ async fn backlog_enabled_concurrent_writes_and_query_cancellations_stay_consiste
         ("t1", "d1", 2, "s1", Some(json!({"seed": 2}))),
     ]);
     let seed_receipt = seed_op.submit(&table)?.wait().await?;
-    model.apply(Table::Telemetry, seed_receipt.original.revision, &seed_op);
-    table.await_queryable(seed_receipt.revision()).await?;
+    model.apply(Table::Telemetry, seed_receipt.original.csn, &seed_op);
+    table.await_indexed(seed_receipt.commit_point()).await?;
 
     let done = Arc::new(AtomicBool::new(false));
     let backlog_hits = Arc::new(AtomicUsize::new(0));
@@ -454,9 +450,9 @@ async fn backlog_enabled_concurrent_writes_and_query_cancellations_stay_consiste
                         continue;
                     }
                     let deadline = Instant::now() + Duration::from_secs(30);
-                    let ticket = loop {
+                    let observer = loop {
                         match op.submit(&table) {
-                            Ok(ticket) => break ticket,
+                            Ok(observer) => break observer,
                             Err(EngineError::Backlog { .. }) => {
                                 backlog_hits.fetch_add(1, Ordering::Relaxed);
                                 assert!(
@@ -475,19 +471,19 @@ async fn backlog_enabled_concurrent_writes_and_query_cancellations_stay_consiste
                     // Periodically cancel/expire the caller's wait on an accepted
                     // ticket, then recover the exact committed outcome.
                     let receipt = if step % 4 == 0 {
-                        match ticket.wait_until(Instant::now()).await {
+                        match observer.wait_until(Instant::now()).await {
                             Ok(result) => result,
                             Err(EngineError::OutcomeUnknown {
                                 cause: UnknownCause::Deadline,
                                 ..
                             }) => {
                                 cancelled_ticket_waits.fetch_add(1, Ordering::Relaxed);
-                                ticket.wait().await?
+                                observer.wait().await?
                             }
                             Err(error) => return Err(error.into()),
                         }
                     } else {
-                        ticket.wait().await?
+                        observer.wait().await?
                     };
                     journal.push((op, receipt));
                 }
@@ -551,18 +547,18 @@ async fn backlog_enabled_concurrent_writes_and_query_cancellations_stay_consiste
     reader_result?;
     let (mut journal, right_journal) = journals?;
     journal.extend(right_journal);
-    journal.sort_by_key(|(_, receipt)| receipt.original.revision);
+    journal.sort_by_key(|(_, receipt)| receipt.original.csn);
 
     // Every accepted write must appear with contiguous revisions and exact
     // model-matched affected_rows.
-    let mut previous = seed_receipt.original.revision;
+    let mut previous = seed_receipt.original.csn;
     for (op, receipt) in &journal {
-        assert_eq!(receipt.original.revision, previous + 1);
-        previous = receipt.original.revision;
-        let expected_affected = model.apply(Table::Telemetry, receipt.original.revision, op);
+        assert_eq!(receipt.original.csn, previous + 1);
+        previous = receipt.original.csn;
+        let expected_affected = model.apply(Table::Telemetry, receipt.original.csn, op);
         assert_eq!(receipt.original.affected_rows, expected_affected);
     }
-    assert_eq!(table.progress()?.ingested().revision, previous);
+    assert_eq!(table.watermarks()?.committed().csn, previous);
 
     // Confirm backpressure and cancellations actually exercised both paths.
     assert!(
@@ -577,10 +573,10 @@ async fn backlog_enabled_concurrent_writes_and_query_cancellations_stay_consiste
 
     // Drain queryability and final maintenance checkpoint through the automatic
     // maintenance owner, then verify exact state and zero leaked leases.
-    let target = table.progress()?.ingested();
-    table.await_queryable(target.clone()).await?;
+    let target = table.watermarks()?.committed();
+    table.await_indexed(target.clone()).await?;
     table.request_maintenance()?;
-    tokio::time::timeout(Duration::from_secs(30), table.await_checkpoint(target))
+    tokio::time::timeout(Duration::from_secs(30), table.await_checkpointed(target))
         .await
         .map_err(|_| "timed out awaiting final maintenance checkpoint")??;
     await_condition(Duration::from_secs(10), "post-workload drain", || {

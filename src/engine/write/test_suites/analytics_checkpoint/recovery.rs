@@ -7,7 +7,7 @@ use super::super::recovery::UnavailableRecoverySource;
 use super::super::{input, publication_tests};
 use super::*;
 use crate::api::{
-    OperationState, OperationTracker, QueryableTracker, ServiceLifecycle, Visibility, Writer,
+    IndexTracker, OperationState, OperationTracker, ServiceLifecycle, Visibility, Writer,
 };
 use crate::catalog::persistence::Limits;
 use crate::catalog::{AnalyticsSpec, CatalogError};
@@ -16,8 +16,7 @@ use crate::domain::error::EngineError;
 use crate::index::EncodedKey;
 use crate::storage::analytics::ObjectKind;
 use crate::wal::{
-    DecidedRecord, Mutation, MutationKind, OperationResult, OperationStatus, RecordBody,
-    RevisionToken,
+    CommitBody, CommitPoint, CommitRecord, Mutation, MutationKind, OperationResult, OperationStatus,
 };
 use crate::{authority, lifecycle};
 
@@ -27,17 +26,17 @@ async fn analytics_recovery_roots_only_then_tail_replay_and_original_result() {
     let c = publication_tests::configured(&dir);
     let (service, table, memory, reader) = setup(&c).await;
     let first = table.put(batch(vec![1, 2])).await.unwrap();
-    table.await_queryable(first.revision()).await.unwrap();
+    table.await_indexed(first.commit_point()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     let snapshot = table.read_view().unwrap().directories().unwrap().clone();
     let tail = table.put(batch(vec![2, 3])).await.unwrap();
-    table.await_queryable(tail.revision()).await.unwrap();
+    table.await_indexed(tail.commit_point()).await.unwrap();
     let raw = table
         .read_view()
         .unwrap()
         .tail()
-        .record(tail.original.revision)
+        .record(tail.original.csn)
         .unwrap()
         .record
         .clone();
@@ -65,7 +64,7 @@ async fn analytics_recovery_roots_only_then_tail_replay_and_original_result() {
             .lock()
             .unwrap()
             .runs
-            .ingested_revision(),
+            .committed_csn(),
         0
     );
     reader.reads.lock().unwrap().clear();
@@ -79,7 +78,7 @@ async fn analytics_recovery_roots_only_then_tail_replay_and_original_result() {
             .await
             .unwrap()
             .0,
-        first.original.revision
+        first.original.csn
     );
     assert_eq!(
         reader
@@ -107,8 +106,8 @@ async fn analytics_recovery_roots_only_then_tail_replay_and_original_result() {
     )));
     {
         let p = recovered.inner.publication.lock().unwrap();
-        assert_eq!(p.runs.ingested_revision(), first.original.revision);
-        assert_eq!(p.index.view.queryable(), first.original.revision);
+        assert_eq!(p.runs.committed_csn(), first.original.csn);
+        assert_eq!(p.index.view.indexed_csn(), first.original.csn);
         assert_eq!(p.runs.result_memory_bytes(), 0);
     }
     recovered.replay(raw).unwrap();
@@ -117,19 +116,19 @@ async fn analytics_recovery_roots_only_then_tail_replay_and_original_result() {
     let definition = &table.inner.definition;
     let (_, mutations, _) = input::prepare(definition, batch(vec![1]).records, &c.dynamic).unwrap();
     let deleted = mutations[0].primary_key.clone();
-    let delete = tail.original.revision + 1;
+    let delete = tail.original.csn + 1;
     recovered
-        .replay(DecidedRecord {
-            revision: delete,
+        .replay(CommitRecord {
+            csn: delete,
             schema_version: definition.schema_version(),
-            body: RecordBody::Data {
+            body: CommitBody::Data {
                 operation_id: "delete".into(),
                 effect_digest: None,
                 request_digest: [8; 32],
                 result: OperationResult {
                     status: OperationStatus::Succeeded,
-                    revision: delete,
-                    observed_checkpoint: first.original.revision,
+                    csn: delete,
+                    observed_checkpoint: first.original.csn,
                     affected_rows: 1,
                 },
                 mutations: vec![Mutation {
@@ -143,14 +142,14 @@ async fn analytics_recovery_roots_only_then_tail_replay_and_original_result() {
         .unwrap();
     recovered.activate().unwrap();
     let identity = recovered.identity().clone();
-    let token = RevisionToken {
-        identity,
-        revision: delete,
+    let token = CommitPoint {
+        history: identity,
+        csn: delete,
     };
-    recovered.await_queryable(token).await.unwrap();
+    recovered.await_indexed(token).await.unwrap();
     let view = recovered.read_view().unwrap();
-    assert_eq!(view.checkpoint(), first.original.revision);
-    assert_eq!(view.queryable(), delete);
+    assert_eq!(view.checkpoint_csn(), first.original.csn);
+    assert_eq!(view.indexed_csn(), delete);
     assert_eq!(view.roots().overlays().len(), 1);
     assert!(
         matches!(recovered.resolve_operation(first.operation.clone()).await.unwrap().state, OperationState::Committed(r) if r.result == first)
@@ -237,13 +236,13 @@ async fn analytics_recovery_database_startup_uses_injected_roots_and_retained_wa
         )
         .unwrap();
     let first = table.put(batch(vec![1, 2])).await.unwrap();
-    table.await_queryable(first.revision()).await.unwrap();
+    table.await_indexed(first.commit_point()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     table.discard_local_checkpoint().await.unwrap();
     let snapshot = table.read_view().unwrap().directories().unwrap().clone();
     let tail = table.put(batch(vec![2, 3])).await.unwrap();
-    table.await_queryable(tail.revision()).await.unwrap();
+    table.await_indexed(tail.commit_point()).await.unwrap();
     db.close().await.unwrap();
     assert!(matches!(
         Database::open_metadata_only(memory.clone(), c.clone(), "recovery".into()).await,
@@ -263,14 +262,14 @@ async fn analytics_recovery_database_startup_uses_injected_roots_and_retained_wa
     .await
     .unwrap();
     let recovered = reopened.writer(&created.identity).unwrap();
-    recovered.await_queryable(tail.revision()).await.unwrap();
+    recovered.await_indexed(tail.commit_point()).await.unwrap();
     assert_eq!(
-        recovered.progress().unwrap().checkpoint().revision,
-        first.original.revision
+        recovered.watermarks().unwrap().checkpointed().csn,
+        first.original.csn
     );
     assert_eq!(
-        recovered.progress().unwrap().ingested().revision,
-        tail.original.revision
+        recovered.watermarks().unwrap().committed().csn,
+        tail.original.csn
     );
     assert!(!reader.reads.lock().unwrap().contains(&ObjectKind::Data));
     assert!(
@@ -330,7 +329,7 @@ async fn close_restart_keeps_shards_and_recovery_gates_admission() {
     let config = publication_tests::configured(&directory);
     let (service, table, objects, reader) = setup(&config).await;
     let put = table.put(batch(vec![1, 2, 3])).await.unwrap();
-    table.await_queryable(put.revision()).await.unwrap();
+    table.await_indexed(put.commit_point()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     table.discard_local_checkpoint().await.unwrap();
@@ -422,7 +421,7 @@ async fn close_restart_keeps_shards_and_recovery_gates_admission() {
             .unwrap()
             .index
             .view
-            .queryable(),
+            .indexed_csn(),
         0
     );
     release.add_permits(1);
@@ -481,7 +480,7 @@ async fn reopen_exact(memory_mib: u64, mode: ExactRestore) -> bool {
     let mut roots = None;
     if !matches!(mode, ExactRestore::Empty) {
         let put = table.put(batch(vec![1, 2, 3])).await.unwrap();
-        table.await_queryable(put.revision()).await.unwrap();
+        table.await_indexed(put.commit_point()).await.unwrap();
         table.request_checkpoint().unwrap().wait().await.unwrap();
         table.publish_checkpoint().unwrap().wait().await.unwrap();
         table.discard_local_checkpoint().await.unwrap();

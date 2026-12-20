@@ -7,7 +7,7 @@ use super::catalog::{Catalog, Entry, Generation};
 use super::fanout::{self, Bounds};
 use super::plan::{self, Reason, Rejection};
 use super::select;
-use crate::api::LogIdentity;
+use crate::api::TableHistory;
 use crate::common::config::CompactionConfig;
 use crate::storage::analytics::{
     DataFileRef, FileState, ObjectKind, ObjectRef, SelectionMode, SelectionRoot,
@@ -64,9 +64,9 @@ pub(crate) fn entry(
 }
 pub(crate) fn catalog(files: &[Arc<Entry>]) -> Catalog {
     let mut catalog = Catalog::empty(
-        LogIdentity {
+        TableHistory {
             table_id: "t".into(),
-            history_epoch: "h".into(),
+            history_id: "h".into(),
         },
         Generation(1),
         None,
@@ -530,7 +530,7 @@ fn commit_metadata_reduces_fan_in_before_upload() {
     assert_eq!(choose(&files, &cfg).candidate.unwrap().inputs.len(), 4);
 }
 
-pub(crate) fn with_override(file: &Arc<Entry>, bytes: u64) -> Arc<Entry> {
+pub(crate) fn with_patch(file: &Arc<Entry>, bytes: u64) -> Arc<Entry> {
     let fixed = Arc::new(
         ObjectRef::new(
             format!("rust-analytics-1/override/{bytes}"),
@@ -541,6 +541,6 @@ pub(crate) fn with_override(file: &Arc<Entry>, bytes: u64) -> Arc<Entry> {
         )
         .unwrap(),
     );
-    let refs = crate::format::ColumnOverrides::new(Some(fixed), vec![1].into(), None).unwrap();
-    super::catalog::entry(file.state.clone().with_overrides(refs), None).unwrap()
+    let refs = crate::format::FilePatches::new(Some(fixed), vec![1].into(), None).unwrap();
+    super::catalog::entry(file.state.clone().with_patches(refs), None).unwrap()
 }

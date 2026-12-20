@@ -134,7 +134,7 @@ impl BaseScan {
         fields: &[Elected],
         range: Range<u64>,
         phase: ColumnPhase,
-        _history: &crate::common::identity::LogIdentity,
+        _history: &crate::common::identity::TableHistory,
     ) -> Result<Vec<Option<PhysicalColumn>>, EngineError> {
         let staging =
             MemoryConsumer::new("ordered block fill").register(self.reads.registration.memory());

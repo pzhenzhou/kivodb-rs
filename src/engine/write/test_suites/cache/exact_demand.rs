@@ -20,8 +20,8 @@ async fn repeated_exact_demand_serves_hot_block_without_vortex() {
         .iter()
         .map(|id| Some(json!({"reading": id})))
         .collect::<Vec<_>>();
-    let revision = put(&table, ids, encoded_json(&values)).await;
-    table.await_queryable(revision).await.unwrap();
+    let csn = put(&table, ids, encoded_json(&values)).await;
+    table.await_indexed(csn).await.unwrap();
     checkpoint(&table).await;
     let sql = "SELECT id,value FROM samples WHERE id IN (7,113) ORDER BY id";
     let before = table.read_sample();
@@ -58,8 +58,8 @@ async fn exact_demand_displaces_disk_eligible_verified_entries() {
         .iter()
         .map(|id| Some(json!({"reading": id})))
         .collect::<Vec<_>>();
-    let revision = put(&table, ids, encoded_json(&values)).await;
-    table.await_queryable(revision).await.unwrap();
+    let csn = put(&table, ids, encoded_json(&values)).await;
+    table.await_indexed(csn).await.unwrap();
     checkpoint(&table).await;
     let sql = "SELECT id,value FROM samples WHERE id IN (7,113) ORDER BY id";
     let expected = selected_values(&run(&table, sql).await.unwrap());
@@ -94,8 +94,8 @@ async fn m9_exact_under_pressure_preserves_pins_and_results() {
         .iter()
         .map(|id| Some(json!({"reading":id})))
         .collect::<Vec<_>>();
-    let revision = put(&table, ids, encoded_json(&values)).await;
-    table.await_queryable(revision).await.unwrap();
+    let csn = put(&table, ids, encoded_json(&values)).await;
+    table.await_indexed(csn).await.unwrap();
     checkpoint(&table).await;
     let held = crate::query::cache_tests::hold_capacity(&table.inner.service.queries, 4096);
     let sql = "SELECT id,value FROM samples WHERE id IN (7,113) ORDER BY id";
@@ -164,7 +164,7 @@ async fn sql_first_fill_serves_update_and_preserve_the_stored_dynamic_value() {
     )
     .unwrap();
     let ack = table.put(Put::new(input)).await.unwrap();
-    table.await_queryable(ack.revision()).await.unwrap();
+    table.await_indexed(ack.commit_point()).await.unwrap();
     checkpoint(&table).await;
     let sql = "SELECT id,marker,value FROM events WHERE id IN (7,113) ORDER BY id";
     for _ in 0..2 {
@@ -187,7 +187,7 @@ async fn sql_first_fill_serves_update_and_preserve_the_stored_dynamic_value() {
     assert_eq!(ack.original.affected_rows, 2);
     assert_eq!(table.write_totals().mutation_base_files - files, 1);
     assert_eq!(db.cache_sample().work.delivery_bytes[1], delivered);
-    table.await_queryable(ack.revision()).await.unwrap();
+    table.await_indexed(ack.commit_point()).await.unwrap();
     let changed = run(&table, "SELECT marker,try_variant_get(value,'$.reading','BIGINT') FROM events WHERE id IN (9,117) ORDER BY id").await.unwrap();
     assert_eq!(
         cells(&changed, 0),

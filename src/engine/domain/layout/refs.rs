@@ -13,7 +13,7 @@ pub const GC_PACK_KEY_PREFIX: &str = "rust-analytics-1/gc/pack/";
 pub const GC_PACK_KEY_BYTES: usize = GC_PACK_KEY_PREFIX.len() + 32;
 
 /// Planned string lengths of a child reference that has no remote identity
-/// yet. The pack key length is fixed by its format; the version token length
+/// yet. The pack key length is fixed by its format; the version tag length
 /// is declared by the object-store adapter that will upload the pack. Freeze
 /// rejects a page whose actual references exceed the planned bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -458,7 +458,7 @@ impl SelectionRoot {
         &self.table
     }
 
-    pub(crate) fn history_epoch(&self) -> &Arc<str> {
+    pub(crate) fn history_id(&self) -> &Arc<str> {
         &self.history
     }
 
@@ -480,13 +480,13 @@ impl SelectionRoot {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ColumnOverrides {
+pub struct FilePatches {
     fixed: Option<Arc<ObjectRef>>,
     fields: Arc<[u64]>,
     dynamic: Option<Arc<ObjectRef>>,
 }
 
-impl ColumnOverrides {
+impl FilePatches {
     pub(crate) fn new(
         fixed: Option<Arc<ObjectRef>>,
         fields: Arc<[u64]>,
@@ -527,7 +527,7 @@ impl ColumnOverrides {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileState {
-    overrides: ColumnOverrides,
+    patches: FilePatches,
     data: Arc<DataFileRef>,
     deleted: Arc<SelectionRoot>,
 }
@@ -544,17 +544,17 @@ impl FileState {
         Ok(Self {
             data,
             deleted,
-            overrides: Default::default(),
+            patches: Default::default(),
         })
     }
 
-    pub(crate) fn with_overrides(mut self, overrides: ColumnOverrides) -> Self {
-        self.overrides = overrides;
+    pub(crate) fn with_patches(mut self, patches: FilePatches) -> Self {
+        self.patches = patches;
         self
     }
 
-    pub(crate) fn overrides(&self) -> &ColumnOverrides {
-        &self.overrides
+    pub(crate) fn patches(&self) -> &FilePatches {
+        &self.patches
     }
 
     pub fn data(&self) -> &Arc<DataFileRef> {

@@ -2,17 +2,20 @@
 
 The [architecture](architecture.md) defines the `I`, `Q`, and `C` watermarks.
 This document explains the write-path protocol choices, system boundaries, and
-design rationale.
+design rationale. Each commit sequence number (CSN) belongs to one table history.
+A submitted write returns a `PendingWrite`. A successful wait returns a
+`CommitResult`. Its `commit_point()` identifies the history and CSN for
+`await_indexed` or `await_checkpointed`.
 
 ## Protocol choices and system boundaries
 
 | Stage | Protocol choice | System boundary and why |
 | --- | --- | --- |
-| **Admission** | Reserve write memory before WAL append and revision assignment; queue in bounded wait memory or reject on timeout. | Rejecting before WAL append prevents unaccepted batches from polluting commit order. Once admitted, completion belongs to the engine: caller cancellation stops waiting, not accepted work. |
-| **Commit order** | Prepare batches concurrently; serialize commit decisions through one commit owner per history. | Keeps schema validation and prefetch parallel while guaranteeing one linear revision sequence and deterministic within-batch tie-breaking. |
+| **Admission** | Reserve write memory before WAL append and CSN allocation. Queue in bounded wait memory or reject on timeout. | Rejecting before WAL append prevents unaccepted batches from polluting commit order. Once admitted, completion belongs to the engine: caller cancellation stops waiting, not accepted work. |
+| **Commit order** | Prepare batches concurrently; serialize commit decisions through one commit owner per history. | Keeps schema validation and prefetch parallel while guaranteeing one linear commit sequence and deterministic within-batch tie-breaking. |
 | **Mutation lookup** | Resolve presence at captured `I` outside the commit loop. Fetch only required dependencies. Revalidate the concurrent interval before deciding. | Prevents object-store or cache lookups from blocking all writes, while re-running lookup on overlapping key changes preserves serializable order. |
 | **Durability (`I`)** | Append decided effects and original results together to local WAL; group-commit concurrent `Put` batches and non-conflicting `Update`/`Delete` batches together. | Decided effects let recovery replay partial updates without re-reading old rows; original results preserve operation-ID lookup after WAL reclamation. |
-| **Uncertain WAL write** | Halt write progression across the entire write service until recovery confirms the durable sequence. | Assigning revisions on top of an unknown WAL tail risks silent data loss or divergent history across restarts. |
+| **Uncertain WAL write** | Halt write progression across the entire write service until recovery confirms the durable sequence. | Allocating CSNs on top of an unknown WAL tail risks silent data loss or divergent history across restarts. |
 
 ## Ordered batch semantics
 
@@ -23,7 +26,7 @@ including rows superseded later in the same batch.
   supplied non-key columns (including explicit SQL NULL); `Delete` removes
   matching rows. Updates and deletes skip absent keys.
 - Later occurrences of a primary key within a batch win. A successful request
-  matching zero keys still receives a revision and original result.
+  matching zero keys still receives a CSN and original result.
 - Repeating a write submits a new mutation rather than acting idempotently;
   callers resolve uncertain outcomes by operation identity.
 - The writer advances `I` and acknowledges a batch only after durable WAL
@@ -31,23 +34,26 @@ including rows superseded later in the same batch.
 
 ## Publish an indexed prefix (`Q`)
 
-An independent Update needs only presence. An assignment to part of a
+An independent Update needs only presence. A patch to part of a
 variable-width composite key also needs omitted components of unknown size.
 A change to a clustering field requires relocation. If the sum of supplied
 and omitted column ceilings cannot establish single-row admission for every
 hit, the entire batch uses full-row replacement and exact admission.
 
-WAL v4 carries one sparse Assign batch with stable field IDs, encoded keys
-and a separate logical effect digest. Matching occurrences reference their
+The commit owner prepares a `CommitRecord` before WAL append. Its `CommitBody`
+contains data and the original decision, or a schema definition. WAL v4
+encodes a sparse Patch batch with stable field IDs, encoded keys and a
+separate logical effect digest. The wire discriminant remains `assign`. Matching occurrences reference their
 own rows in request order. A zero-hit decision has no payload. Legacy
 envelopes remain readable. Recovery verifies the envelope and effect at
 append. Private indexing verifies every predecessor before reducing winners.
 
-Ordered Version Reduction applies effects by revision and input ordinal.
+The indexer orders mutations by `MutationStamp`. It compares the CSN first
+and the mutation ordinal within the commit second.
 Put establishes the row and Delete clears it. Both hide a Base predecessor.
-Assign requires a live row and replaces only supplied values, including a
-whole Dynamic document. It preserves the establishing address. UpdateSegment
-groups assigned arrays by field, container and 8192-row window.
+Patch requires a live row and replaces only supplied values, including a
+whole Dynamic document. It preserves the establishing address. `UpdateSegment`
+groups replacement arrays by field, container and 8,192-row window.
 
 **Why publication is atomic**: The indexer publishes new keys, live rows, and
 hidden base positions together in one immutable view. Publishing a replacement
@@ -60,7 +66,7 @@ previous view while the next view builds.
 Checkpoints materialize an indexed prefix into immutable remote files without
 scaling workspace cost to total backlog.
 
-The checkpoint owner selects a target revision `T` for each round.
+The checkpoint owner selects a target CSN `T` for each round.
 An advancing checkpoint satisfies `C < T ≤ Q`. Compaction and metadata
 refreshes use `T = C`. The target applies only to this round.
 
@@ -78,13 +84,13 @@ refreshes use `T = C`. The target applies only to this round.
    rather than table size.
 4. **Update directory, statistics, and original results**: Stream primary-key
    directory changes, file statistics, and operation results through bounded
-   workspaces. Zero-surviving-row revisions still record results so callers can
+   workspaces. Commits with no surviving rows still record results so callers can
    resolve them after WAL reclamation.
 5. **Upload and freeze one manifest under pre-reserved budgets**: Upload
    immutable artifacts with bounded concurrency and freeze one manifest with
    one publication identity. Budget exhaustion leaves the installed generation
    intact. Shared temporary file, metadata or manifest pressure before CAS
-   shrinks the unpublished revision prefix. A single revision can use row consolidation.
+   shrinks the unpublished commit prefix. A single commit can use row consolidation.
 
 For an advancing checkpoint, the indexer keeps publishing `Q` against the
 installed base throughout preparation, remote confirmation and local staging.
@@ -96,9 +102,9 @@ defers before CAS. It keeps the demand for installation.
 Physical compaction and same-`C` directory or coverage refreshes pause `Q`
 during publication.
 
-Patch Consolidation combines winning assignments with each establishing Tail
-row. For a Base file, shard version 3 can reference two Vortex objects.
-The dense object stores complete overridden Fixed columns in original
+Patch consolidation combines winning patches with each establishing Tail
+row. For a Base file, `FilePatches` in shard version 3 can reference two Vortex objects.
+The dense object stores complete replacement Fixed columns in original
 ordinal order. Rebuild their statistics and affected Bloom filters over all
 physical ordinals. The sparse object stores ordered unique ordinals and
 nullable whole Dynamic values. Ignore old path statistics. Publish both
@@ -108,10 +114,10 @@ Reuse Base addresses and masks for these changes. If either object exceeds
 the file or workspace limit, or Dynamic replacements exceed one eighth
 of the rows, materialize changed rows in bounded groups. Write sorted
 replacements and update masks and exact PK locations together. Compaction
-checks input override identities and can remove overrides without increasing
+checks input patch identities and can remove patches without increasing
 overlap or file count. During installation
 replay surviving effects in `(T,Q]` against the new directory, including
-keys with assignments alone. Same-C compaction remaps later Base assignments
+keys with patches alone. Same-C compaction remaps later Base patches
 and deletion positions through the input-to-output ordinal mapping.
 
 **Why compaction is separate**: Compaction rewrites physical files
@@ -139,10 +145,10 @@ could leave a later-committed manifest pointing at missing objects.
 
 During `PublicationUnknown`, new writes and queries cannot enter. Already
 accepted writes can finish. For an advancing checkpoint the indexer can
-still reach `I` on the old base. For valid targets, `await_queryable` succeeds
+still reach `I` on the old base. For valid targets, `await_indexed` succeeds
 at or below `Q`. It returns `PublicationUnknown` for an unreached target through
 `I` while uncertainty persists. Retry the wait after `Q` advances.
-`await_checkpoint` requires installed coverage.
+`await_checkpointed` requires installed coverage.
 
 Confirmation clears only the matching uncertainty barrier. The service
 stages the local directory and extends one private index from `T` to a fixed

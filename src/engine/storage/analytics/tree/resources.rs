@@ -1,7 +1,7 @@
 //! A revision's precharged node capacity. Shared nodes retain one charge.
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::domain::error::{EngineError, ResourceRejection};
 use crate::resources::{Lease, Loan, ReservedPool};
 
@@ -10,7 +10,7 @@ use crate::resources::{Lease, Loan, ReservedPool};
 #[must_use]
 #[derive(Debug)]
 pub struct NodeReservation {
-    pub(super) identity: LogIdentity,
+    pub(super) identity: TableHistory,
     node_bytes: u64,
     capacity: Capacity,
 }
@@ -48,7 +48,7 @@ fn poisoned() -> EngineError {
     }
 }
 impl NodeReservation {
-    pub(crate) fn new(identity: LogIdentity, node_bytes: u64, lease: Lease) -> Self {
+    pub(crate) fn new(identity: TableHistory, node_bytes: u64, lease: Lease) -> Self {
         Self {
             identity,
             node_bytes,
@@ -57,7 +57,7 @@ impl NodeReservation {
     }
 
     pub(crate) fn checkpoint(
-        identity: LogIdentity,
+        identity: TableHistory,
         node_bytes: u64,
         pool: Arc<ReservedPool>,
     ) -> Self {

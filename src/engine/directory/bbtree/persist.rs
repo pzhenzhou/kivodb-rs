@@ -11,7 +11,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use super::shard::Shard;
 use super::value::Files;
 use crate::common::config::ArtifactCaps;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::directory::{ExactMutation, Generation};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
@@ -25,7 +25,7 @@ pub(crate) const RECOVERY_BYTES: u64 = 775_926_618;
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Remote {
     pub snapshot: Option<Arc<ObjectRef>>,
-    pub snapshot_generation: u64,
+    pub snapshot_generation: crate::common::identity::ManifestGeneration,
     pub deltas: Vec<Arc<ObjectRef>>,
     /// Publication evidence already included in the snapshot; recovery does not replay it.
     pub covered_delta: Option<Arc<ObjectRef>>,
@@ -56,7 +56,7 @@ impl Remote {
 }
 
 fn metadata(
-    identity: &LogIdentity,
+    identity: &TableHistory,
     format: &str,
     generation: Generation,
     checkpoint: u64,
@@ -64,7 +64,7 @@ fn metadata(
     HashMap::from([
         ("kivodb.format".into(), format.into()),
         ("kivodb.table".into(), identity.table_id.clone()),
-        ("kivodb.history".into(), identity.history_epoch.clone()),
+        ("kivodb.history".into(), identity.history_id.clone()),
         ("kivodb.generation".into(), generation.0.to_string()),
         ("kivodb.checkpoint".into(), checkpoint.to_string()),
     ])
@@ -79,7 +79,7 @@ pub(super) fn ipc_error(error: FormatError) -> EngineError {
 
 #[cfg(test)]
 pub(crate) fn delta(
-    identity: &LogIdentity,
+    identity: &TableHistory,
     parent: Generation,
     generation: Generation,
     checkpoint: u64,
@@ -100,9 +100,11 @@ pub(crate) fn delta(
         Arc::new(BooleanArray::from_iter(
             entries.iter().map(|entry| Some(entry.value.is_none())),
         )),
-        Arc::new(UInt64Array::from_iter(entries.iter().map(|entry| {
-            entry.value.as_ref().map(|value| value.stamp.revision)
-        }))),
+        Arc::new(UInt64Array::from_iter(
+            entries
+                .iter()
+                .map(|entry| entry.value.as_ref().map(|value| value.stamp.csn)),
+        )),
         Arc::new(UInt64Array::from_iter(entries.iter().map(|entry| {
             entry
                 .value
@@ -128,7 +130,7 @@ pub(crate) fn delta(
 /// Stream a strictly ordered, duplicate-free mutation iterator into one PK delta
 /// IPC object without materializing an intermediate `Vec<ExactMutation>`.
 pub(crate) fn delta_stream(
-    identity: &LogIdentity,
+    identity: &TableHistory,
     parent: Generation,
     generation: Generation,
     checkpoint: u64,
@@ -177,7 +179,7 @@ pub(crate) fn delta_stream(
             }
             Some(value) => {
                 deleted.append_value(false);
-                revisions.append_value(value.stamp.revision);
+                revisions.append_value(value.stamp.csn);
                 ordinals.append_value(value.stamp.mutation_ordinal);
                 cluster_mins.append_value(value.file.cluster_min());
                 file_ids.append_value(value.file.file_id());
@@ -201,7 +203,7 @@ pub(crate) fn delta_stream(
 pub(crate) use crate::format::exact::snapshot_schema;
 
 pub(super) fn snapshot_bytes(
-    identity: &LogIdentity,
+    identity: &TableHistory,
     generation: Generation,
     checkpoint: u64,
     shards: &[StoredShard],

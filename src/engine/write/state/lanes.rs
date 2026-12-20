@@ -10,7 +10,7 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 use super::retry::{Retry, RetrySample};
 use super::runs::RunPin;
 use crate::api::CommitResult;
-use crate::common::identity::{LogIdentity, OperationId};
+use crate::common::identity::{CommitSeq, OperationId, TableHistory};
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
 use crate::gc::{GcReport, GraphSource};
@@ -92,7 +92,7 @@ pub struct IndexSample {
 /// Zero-copy incremental checkpoint boundary captured at `batch_bytes` / `batch_rows`.
 #[derive(Clone)]
 pub(in crate::write) struct CheckpointAnchor {
-    pub queryable: u64,
+    pub indexed_csn: CommitSeq,
 }
 
 /// A paused view fixes the cut sequence through the remote outcome.
@@ -114,7 +114,7 @@ impl From<&str> for IndexPause {
 }
 
 pub(in crate::write) struct IndexState {
-    pub queryable_raw_bytes: u64,
+    pub indexed_raw_bytes: u64,
     pub checkpoint_raw_bytes: u64,
     pub view: Arc<ReadView>,
     pub anchor_epoch: u64,
@@ -145,7 +145,7 @@ impl IndexState {
     ) -> Self {
         let roots = Arc::new(IndexSnapshot::empty(&schema));
         Self {
-            queryable_raw_bytes: 0,
+            indexed_raw_bytes: 0,
             checkpoint_raw_bytes: 0,
             view: Arc::new(ReadView {
                 protection: None,
@@ -167,8 +167,8 @@ impl IndexState {
                 history_format,
                 schema,
                 base: None,
-                epoch: 0,
-                queryable: 0,
+                view_generation: 0,
+                indexed_csn: 0,
                 roots,
                 tail,
             }),
@@ -201,8 +201,8 @@ pub(in crate::write) struct GarbageState {
 }
 
 struct ExactRegistryState<T> {
-    tables: HashMap<LogIdentity, Weak<T>>,
-    requested: HashSet<LogIdentity>,
+    tables: HashMap<TableHistory, Weak<T>>,
+    requested: HashSet<TableHistory>,
 }
 
 impl<T> Default for ExactRegistryState<T> {
@@ -223,7 +223,7 @@ impl<T> Default for ExactCoordinator<T> {
 }
 
 impl<T> ExactCoordinator<T> {
-    pub fn register(&self, identity: LogIdentity, table: &Arc<T>) -> Result<(), EngineError> {
+    pub fn register(&self, identity: TableHistory, table: &Arc<T>) -> Result<(), EngineError> {
         let mut state = self.0.lock().map_err(|_| EngineError::ComponentFailed {
             component: "write",
             reason: "service requires recovery".into(),
@@ -233,7 +233,7 @@ impl<T> ExactCoordinator<T> {
         Ok(())
     }
 
-    pub fn requested(&self, identity: &LogIdentity) -> Result<bool, EngineError> {
+    pub fn requested(&self, identity: &TableHistory) -> Result<bool, EngineError> {
         Ok(self
             .0
             .lock()
@@ -245,7 +245,7 @@ impl<T> ExactCoordinator<T> {
             .contains(identity))
     }
 
-    pub fn mark_requested(&self, identity: &LogIdentity) -> Result<Arc<T>, EngineError> {
+    pub fn mark_requested(&self, identity: &TableHistory) -> Result<Arc<T>, EngineError> {
         let mut state = self.0.lock().map_err(|_| EngineError::ComponentFailed {
             component: "write",
             reason: "service requires recovery".into(),

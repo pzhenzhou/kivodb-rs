@@ -26,7 +26,7 @@ use crate::admission::PutAdmission;
 use crate::api::{CloseReport, CommitResult};
 use crate::checkpoint::compaction::catalog::{Accounting, Catalog, FileChange, Generation};
 use crate::common::config::KivoConfig;
-use crate::common::identity::{LogIdentity, OperationId, RevisionToken};
+use crate::common::identity::{CommitPoint, OperationId, TableHistory};
 use crate::common::schema::TableDef;
 use crate::domain::error::{EngineError, ResourceRejection, UnknownCause};
 use crate::gc;
@@ -311,7 +311,7 @@ pub(in crate::write) async fn execute_query(
 
 pub(in crate::write) fn stop_table_queries(
     service: &ServiceCore,
-    identity: &LogIdentity,
+    identity: &TableHistory,
     error: &EngineError,
 ) {
     service.queries.stop_table(identity, error);
@@ -467,7 +467,7 @@ impl IndexHost for Table {
         !self.index_stopped.load(Ordering::Acquire)
             && p.index.failure.is_none()
             && p.index.pause.is_none()
-            && p.index.view.queryable < p.runs.ingested_revision()
+            && p.index.view.indexed_csn < p.runs.committed_csn()
     }
 
     fn release_index(&self) {
@@ -737,14 +737,14 @@ pub(in crate::write) fn pin_active_write(
 ) -> Result<(Arc<ReadView>, Option<RunPin>), EngineError> {
     let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
     let mut view = (*p.index.view).clone();
-    let ingested = p.runs.ingested_revision();
+    let committed = p.runs.committed_csn();
     let delta = match visibility {
         Visibility::Indexed => None,
-        Visibility::RealTime if view.queryable == ingested => None,
+        Visibility::RealTime if view.indexed_csn == committed => None,
         Visibility::RealTime => Some(p.runs.pin(
             table.definition.identity().clone(),
-            view.queryable,
-            ingested,
+            view.indexed_csn,
+            committed,
         )?),
     };
     let lease = Arc::new(runs::ReaderLease::new(table.readers.clone()));
@@ -763,7 +763,7 @@ pub(in crate::write) fn admission_sample(table: &Table) -> MaintenanceSample {
     let m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
     MaintenanceSample {
         uncheckpointed_bytes: p.runs.total_raw_bytes - p.index.checkpoint_raw_bytes,
-        index_backlog_bytes: p.runs.total_raw_bytes - p.index.queryable_raw_bytes,
+        index_backlog_bytes: p.runs.total_raw_bytes - p.index.indexed_raw_bytes,
         result_bytes: p.runs.result_bytes,
         retained_view_bytes: m.retained_debt(),
         ..MaintenanceSample::default()
@@ -773,19 +773,19 @@ pub(in crate::write) fn admission_sample(table: &Table) -> MaintenanceSample {
 /// Coalesce a full maintenance request through the captured I.
 pub(in crate::write) fn request_maintenance(
     table: &Arc<Table>,
-) -> Result<RevisionToken, EngineError> {
+) -> Result<CommitPoint, EngineError> {
     available(table)?;
     let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-    let token = RevisionToken {
-        identity: table.definition.identity().clone(),
-        revision: p.runs.ingested_revision(),
+    let point = CommitPoint {
+        history: table.definition.identity().clone(),
+        csn: p.runs.committed_csn(),
     };
     let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-    m.request_drive(token.revision, Instant::now());
+    m.request_drive(point.csn, Instant::now());
     drop(m);
     drop(p);
     table.service.maintenance_lane.request(table);
-    Ok(token)
+    Ok(point)
 }
 
 pub(in crate::write) fn exact_rewrite_requested(table: &Table) -> Result<bool, EngineError> {
@@ -813,7 +813,7 @@ pub(in crate::write) fn index_metadata_requested(
 
 pub(in crate::write) fn request_exact_rewrite(
     table: &Table,
-    identity: &LogIdentity,
+    identity: &TableHistory,
 ) -> Result<(), EngineError> {
     let target = table.service.exact_maintenance.mark_requested(identity)?;
     request_maintenance(&target)?;
@@ -991,11 +991,11 @@ pub(in crate::write) fn prepare_compaction_catalog(
 
 pub(super) fn checkpoint_debt(table: &Table) -> Result<(u64, u64, u64, u64), EngineError> {
     let p = table.publication.lock().map_err(|_| failed())?;
-    let c = p.index.view.checkpoint();
-    let i = p.runs.ingested_revision();
+    let c = p.index.view.checkpoint_csn();
+    let i = p.runs.committed_csn();
     Ok((
         c,
-        p.index.view.queryable(),
+        p.index.view.indexed_csn(),
         p.runs.prefix_bytes(i) - p.runs.prefix_bytes(c),
         p.runs.prefix_mutations(i) - p.runs.prefix_mutations(c),
     ))

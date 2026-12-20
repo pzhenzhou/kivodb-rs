@@ -55,9 +55,9 @@ impl From<FormatError> for ScheduleError {
         Self::Build(value.into())
     }
 }
-/// Dropping the ticket cancels observation only. The service drains the owner.
-pub struct BuildTicket(oneshot::Receiver<Result<Candidate, ScheduleError>>);
-impl BuildTicket {
+/// Dropping the observer cancels observation only. The service drains the owner.
+pub struct PendingTreeBuild(oneshot::Receiver<Result<Candidate, ScheduleError>>);
+impl PendingTreeBuild {
     pub async fn wait(self) -> Result<Candidate, ScheduleError> {
         self.0.await.map_err(|_| EngineError::ComponentFailed {
             component: "directory scheduler",
@@ -119,7 +119,7 @@ impl Scheduler {
         reservation: NodeReservation,
         deadline: Instant,
         cancellation: ReadCancellation,
-    ) -> Result<BuildTicket, ScheduleError> {
+    ) -> Result<PendingTreeBuild, ScheduleError> {
         if mutations.windows(2).any(|w| w[0].key > w[1].key) {
             return Err(FormatError::Corruption("mutation order").into());
         }
@@ -133,7 +133,7 @@ impl Scheduler {
             let _ = send.send(result);
             drop(active);
         });
-        Ok(BuildTicket(receive))
+        Ok(PendingTreeBuild(receive))
     }
 
     fn check(

@@ -1,4 +1,4 @@
-//! Immutable ingested records and interval ownership, independent of writers.
+//! Immutable committed records and interval ownership, independent of writers.
 use std::sync::{Arc, OnceLock};
 
 use arrow_array::{
@@ -7,9 +7,9 @@ use arrow_array::{
 use arrow_schema::{DataType, TimeUnit};
 use imbl::Vector;
 
-use crate::common::identity::LogIdentity;
+use crate::common::identity::{CommitSeq, TableHistory};
 use crate::domain::error::EngineError;
-use crate::domain::record::{DecidedRecord, RecordBody};
+use crate::domain::record::{CommitBody, CommitRecord};
 
 /// Typed scalar bound value used for lazy Tail page pruning without depending on DataFusion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +100,7 @@ fn merge_bound(left: BoundValue, right: BoundValue, take_min: bool) -> Option<Bo
 /// A complete raw logical record; row order is the mutation-vector order.
 #[derive(Debug)]
 pub struct RawRecord {
-    pub record: DecidedRecord,
+    pub record: CommitRecord,
     pub(crate) q_workspace: u64,
     pub(crate) q_lease: Option<Arc<crate::resources::Lease>>,
     /// Fresh memory domain, including when this record is reconstructed from WAL.
@@ -110,10 +110,10 @@ pub struct RawRecord {
     pub(crate) cumulative_mutations: u64,
     pub(crate) cumulative_results: u64,
     pub(crate) retention: Arc<crate::storage::Retention>,
-    pub(crate) ingested_at: std::time::Instant,
+    pub(crate) committed_at: std::time::Instant,
     pub(crate) tail_bounds: OnceLock<TailBounds>,
 }
-/// A fixed, fully ingested interval (after, through] in one history.
+/// A fixed, fully committed interval (after, through] in one history.
 /// This is an ingestion consumer interface, not a query ReadView at Q.
 #[derive(Clone)]
 pub struct RunPin {
@@ -121,10 +121,10 @@ pub struct RunPin {
     #[cfg(test)]
     pub(crate) enumerations: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) reader: Option<Arc<ReaderLease>>,
-    pub(crate) identity: LogIdentity,
+    pub(crate) identity: TableHistory,
     pub(crate) after: u64,
     pub(crate) through: u64,
-    /// Dense records for revisions `after + 1 ..= through`; index = `revision - after - 1`.
+    /// Dense records for commits `after + 1 ..= through`; index = `CSN - after - 1`.
     pub(crate) records: Vector<Arc<RawRecord>>,
 }
 impl RunPin {
@@ -148,11 +148,11 @@ impl RunPin {
         })
     }
 
-    pub(crate) fn record(&self, revision: u64) -> Option<&Arc<RawRecord>> {
-        if revision <= self.after || revision > self.through {
+    pub(crate) fn record(&self, csn: CommitSeq) -> Option<&Arc<RawRecord>> {
+        if csn <= self.after || csn > self.through {
             return None;
         }
-        self.records.get((revision - self.after - 1) as usize)
+        self.records.get((csn - self.after - 1) as usize)
     }
 
     pub(crate) fn subinterval(&self, after: u64, through: u64) -> Result<Self, EngineError> {
@@ -174,7 +174,7 @@ impl RunPin {
 
     #[cfg(test)]
     pub(crate) fn from_records(
-        identity: LogIdentity,
+        identity: TableHistory,
         after: u64,
         records: impl IntoIterator<Item = Arc<RawRecord>>,
     ) -> Self {
@@ -191,11 +191,11 @@ impl RunPin {
     }
 
     /// History whose complete ingestion prefix owns this pin.
-    pub fn identity(&self) -> &LogIdentity {
+    pub fn identity(&self) -> &TableHistory {
         &self.identity
     }
 
-    /// Exclusive lower and inclusive upper revision bounds.
+    /// Exclusive lower and inclusive upper CSN bounds.
     pub fn interval(&self) -> (u64, u64) {
         (self.after, self.through)
     }
@@ -215,7 +215,7 @@ impl RawRecord {
 
     /// Lazily compute and cache conservative scalar column bounds for this payload.
     pub(crate) fn tail_bounds(&self) -> Option<&TailBounds> {
-        let RecordBody::Data {
+        let CommitBody::Data {
             payload: Some(payload),
             ..
         } = &self.record.body
@@ -302,7 +302,7 @@ fn min_max_ord<T: Ord + Copy>(mut iter: impl Iterator<Item = T>) -> (Option<T>, 
     (Some(min), Some(max))
 }
 
-/// Slice revisions `(after, through]` from a dense vector starting at `base + 1` in `O(log n)`.
+/// Slice commits `(after, through]` from a dense vector starting at `base + 1` in `O(log n)`.
 pub(crate) fn slice_records(
     records: &Vector<Arc<RawRecord>>,
     base: u64,

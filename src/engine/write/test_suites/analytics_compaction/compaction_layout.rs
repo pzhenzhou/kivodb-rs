@@ -6,7 +6,7 @@ use tokio::{task, time};
 
 use super::super::{analytics_tests, publication_tests};
 use super::*;
-use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{IndexTracker, ServiceLifecycle, Writer};
 use crate::catalog::{AnalyticsSpec, TableSpec};
 use crate::checkpoint;
 use crate::checkpoint::build::{Directory, Input};
@@ -14,7 +14,7 @@ use crate::checkpoint::compaction::Readers;
 use crate::common::config::AnalyticsFormatLimits;
 use crate::domain::error::EngineError;
 use crate::resources::Retained;
-use crate::wal::{LogIdentity, SchemaDefinition};
+use crate::wal::{SchemaDefinition, TableHistory};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analytics_compaction_f7_purge_does_not_combine_across_protected_gap() {
@@ -23,7 +23,7 @@ async fn analytics_compaction_f7_purge_does_not_combine_across_protected_gap() {
     let (_service, table, _objects, reader) = setup(&config).await;
     for values in [vec![1, 100], vec![150], vec![201, 300], vec![1, 300]] {
         let result = table.put(batch(values)).await.unwrap();
-        table.await_queryable(result.revision()).await.unwrap();
+        table.await_indexed(result.commit_point()).await.unwrap();
         table.request_checkpoint().unwrap().wait().await.unwrap();
         table.publish_checkpoint().unwrap().wait().await.unwrap();
         table.discard_local_checkpoint().await.unwrap();
@@ -453,9 +453,9 @@ async fn analytics_compaction_partition_values_do_not_force_file_splits() {
     });
     let definition = Arc::new(
         spec.compile(
-            LogIdentity {
+            TableHistory {
                 table_id: "partitioned".into(),
-                history_epoch: "history".into(),
+                history_id: "history".into(),
             },
             &Default::default(),
         )
@@ -561,6 +561,6 @@ async fn analytics_compaction_unserviceable_fanout_is_health_not_put_admission()
     assert_eq!(health.max_fanout, 2);
     assert!(health.fanout_warning && health.unserviceable);
     let accepted = table.put(batch(vec![5000])).await.unwrap();
-    table.await_queryable(accepted.revision()).await.unwrap();
+    table.await_indexed(accepted.commit_point()).await.unwrap();
     table.close().await.unwrap();
 }

@@ -15,7 +15,7 @@ use vortex::io::{IoBuf, VortexWrite};
 
 use super::{FormatError, ObjectKind, ObjectRef};
 use crate::common::config::FileWriteConfig;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
 use crate::object_store::{
@@ -52,7 +52,7 @@ pub trait DataObjects: MetadataObjects {
         length: u64,
         digest: [u8; 32],
     ) -> impl Future<Output = Result<ObjectIdentity, ObjectError>> + Send;
-    /// Upper bound of the version tokens that uploads return. Directory
+    /// Upper bound of the version tags that uploads return. Directory
     /// parents are sized with it before their child packs are uploaded.
     fn version_bytes(&self) -> usize {
         super::OBJECT_STRING_CAP
@@ -81,7 +81,7 @@ impl DataObjects for S3Store {
     }
 
     fn version_bytes(&self) -> usize {
-        self.version_token_bytes()
+        self.version_tag_bytes()
     }
 }
 
@@ -217,16 +217,16 @@ impl Drop for TempPath {
     }
 }
 
-/// Canceling a ticket cancels observation only. Close joins the owning tasks.
+/// Canceling a observer cancels observation only. Close joins the owning tasks.
 #[must_use]
-pub struct FileTicket<T> {
+pub struct PendingFileWrite<T> {
     result: oneshot::Receiver<Result<T, EngineError>>,
 }
-impl<T> FileTicket<T> {
+impl<T> PendingFileWrite<T> {
     pub(crate) fn map<U: Send + 'static>(
         self,
         convert: impl FnOnce(T) -> Result<U, EngineError> + Send + 'static,
-    ) -> FileTicket<U>
+    ) -> PendingFileWrite<U>
     where
         T: Send + 'static,
     {
@@ -234,7 +234,7 @@ impl<T> FileTicket<T> {
         tokio::spawn(async move {
             let _ = reply.send(self.wait().await.and_then(convert));
         });
-        FileTicket { result }
+        PendingFileWrite { result }
     }
 
     pub(crate) async fn wait_mut(&mut self) -> Result<T, EngineError> {
@@ -314,7 +314,7 @@ pub struct FileWriter<S: DataObjects> {
     config: FileWriteConfig,
     artifact_bytes: u64,
     directory: PathBuf,
-    identity: LogIdentity,
+    identity: TableHistory,
     registry: Arc<Registry>,
     stats: Arc<Mutex<UploadStats>>,
     upload_work: Arc<Mutex<Option<Arc<WorkLimit>>>>,
@@ -326,7 +326,7 @@ impl<S: DataObjects> FileWriter<S> {
         ledger: Arc<Ledger>,
         config: FileWriteConfig,
         directory: PathBuf,
-        identity: LogIdentity,
+        identity: TableHistory,
     ) -> Result<Arc<Self>, EngineError> {
         config.validate().map_err(invalid)?;
         Ok(Arc::new(Self {

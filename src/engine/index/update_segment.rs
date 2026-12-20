@@ -7,6 +7,7 @@ use arrow_select::interleave::interleave;
 use imbl::OrdMap;
 
 use super::{IndexSnapshot, KeyCodec, MemRef};
+use crate::common::identity::CommitSeq;
 use crate::common::schema::{FieldId, TableDef};
 use crate::directory::{DirectorySnapshot, ExactLocation};
 use crate::domain::error::EngineError;
@@ -233,7 +234,7 @@ impl UpdateSegment {
         })
     }
 
-    pub(crate) fn assigned_rows(
+    pub(crate) fn patched_rows(
         &self,
         field: FieldId,
         container: &Container,
@@ -281,12 +282,12 @@ impl UpdateSegment {
         }
     }
 
-    pub(super) fn establish(&mut self, def: &TableDef, revision: u64, batch: &RecordBatch) {
+    pub(super) fn establish(&mut self, def: &TableDef, csn: CommitSeq, batch: &RecordBatch) {
         for (field, array) in def.fields().iter().zip(batch.columns()) {
             if crate::storage::analytics::ceiling::variable(&field.logical_type) {
                 self.observe(
                     field.id,
-                    Container::Tail(revision),
+                    Container::Tail(csn),
                     crate::storage::analytics::ceiling::maximum(array),
                 );
             }
@@ -405,7 +406,7 @@ impl UpdateSegment {
         scatter(base, inputs, hits)
     }
 
-    fn assign(
+    fn patch(
         &mut self,
         def: &TableDef,
         batch: &RecordBatch,
@@ -443,7 +444,7 @@ impl UpdateSegment {
 }
 
 impl IndexSnapshot {
-    pub(super) fn assign(
+    pub(super) fn patch(
         &mut self,
         def: &TableDef,
         dirs: Option<&DirectorySnapshot>,
@@ -452,12 +453,12 @@ impl IndexSnapshot {
         limit: u64,
     ) -> Result<u64, EngineError> {
         let (changes, locations) = self.locate(def, dirs, mutations, limit, None)?;
-        let bytes = locations + Arc::make_mut(&mut self.updates).assign(def, batch, changes)?;
+        let bytes = locations + Arc::make_mut(&mut self.updates).patch(def, batch, changes)?;
         self.estimated_bytes = self.estimated_bytes.saturating_add(bytes);
         Ok(bytes)
     }
 
-    /// Assign keeps the establishing Put live. A tombstone is decisive, even
+    /// Patch keeps the establishing Put live. A tombstone is decisive, even
     /// when the same key still has an older entry in the exact directory.
     fn locate(
         &mut self,
@@ -472,13 +473,13 @@ impl IndexSnapshot {
         let mut missing = BTreeMap::new();
         for (i, m) in mutations.iter().enumerate() {
             if let Some(version) = self.winner(m.primary_key.as_slice()) {
-                if replay.is_some_and(|rev| version.stamp.revision > rev) {
+                if replay.is_some_and(|rev| version.stamp.csn > rev) {
                     continue;
                 }
-                let MemRef { revision, row, .. } = version
+                let MemRef { csn, row, .. } = version
                     .location
                     .ok_or_else(|| corrupt("assignment after deletion"))?;
-                let (window, offset) = Container::Tail(revision).locate(row);
+                let (window, offset) = Container::Tail(csn).locate(row);
                 changes.entry(window).or_default().insert(offset, i);
             } else if let Some(hit) = self.updates.base_location(&m.primary_key) {
                 let (window, offset) = Container::Base(hit.file.clone()).locate(hit.ordinal);
@@ -530,13 +531,13 @@ impl UpdateSegment {
 }
 
 impl IndexSnapshot {
-    pub(super) fn establish(&mut self, def: &TableDef, revision: u64, batch: &RecordBatch) {
+    pub(super) fn establish(&mut self, def: &TableDef, csn: CommitSeq, batch: &RecordBatch) {
         if def
             .fields()
             .iter()
             .any(|f| crate::storage::analytics::ceiling::variable(&f.logical_type))
         {
-            Arc::make_mut(&mut self.updates).establish(def, revision, batch);
+            Arc::make_mut(&mut self.updates).establish(def, csn, batch);
         }
     }
 
@@ -551,7 +552,7 @@ impl IndexSnapshot {
         previous: Option<&DirectorySnapshot>,
         limit: u64,
     ) -> Result<(), EngineError> {
-        self.replay_assignments(def, Some(dirs), pin, Some((source, previous)), limit)
+        self.replay_patches(def, Some(dirs), pin, Some((source, previous)), limit)
     }
 }
 
@@ -606,7 +607,7 @@ impl UpdateSegment {
         }
         let source = Container::Base(file.clone());
         for id in self.columns.keys() {
-            for (ordinal, _, _) in self.assigned_rows(*id, &source) {
+            for (ordinal, _, _) in self.patched_rows(*id, &source) {
                 seen.set_bit(ordinal as usize, true);
             }
         }

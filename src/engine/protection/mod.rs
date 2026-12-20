@@ -33,8 +33,8 @@ struct State {
     authorities: BTreeMap<String, Arc<ObjectIdentity>>,
     retiring: BTreeMap<String, ListedObject>,
 }
-fn authority_key(history: &crate::common::identity::LogIdentity) -> String {
-    format!("{}/{}", history.table_id, history.history_epoch)
+fn authority_key(history: &crate::common::identity::TableHistory) -> String {
+    format!("{}/{}", history.table_id, history.history_id)
 }
 
 pub(crate) struct PreparedAuthority {
@@ -318,7 +318,7 @@ impl Registry {
 
     pub(crate) fn authority(
         self: &Arc<Self>,
-        history: &crate::common::identity::LogIdentity,
+        history: &crate::common::identity::TableHistory,
         root: &Root,
     ) -> Result<(), EngineError> {
         if !root.belongs_to(self) {
@@ -399,7 +399,7 @@ impl Registry {
     }
 
     /// Catalog retirement and local-owner drain have both completed.
-    pub(crate) fn retired(&self, history: &crate::common::identity::LogIdentity) {
+    pub(crate) fn retired(&self, history: &crate::common::identity::TableHistory) {
         let Ok(mut state) = self.state.lock() else {
             return;
         };

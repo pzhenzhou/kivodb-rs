@@ -15,7 +15,7 @@ use crate::index::base::CutHit;
 use crate::index::{EncodedKey, KeyCodec};
 use crate::resources::Loan;
 use crate::visibility::ReadView;
-use crate::wal::{MutationKind, RecordBody};
+use crate::wal::{CommitBody, MutationKind};
 use crate::write::indexing::{self, LookupBudget};
 use crate::write::table_core::Table;
 
@@ -55,7 +55,7 @@ impl<'a> Winners<'a> {
             .tail()
             .records()
             .map(|raw| match &raw.record.body {
-                RecordBody::Data { mutations, .. } => mutations.len(),
+                CommitBody::Data { mutations, .. } => mutations.len(),
                 _ => 0,
             })
             .sum::<usize>();
@@ -67,9 +67,9 @@ impl<'a> Winners<'a> {
         }
         let mut refs = Vec::with_capacity(count);
         for raw in view.tail().records() {
-            if let RecordBody::Data { mutations, .. } = &raw.record.body {
+            if let CommitBody::Data { mutations, .. } = &raw.record.body {
                 for (ordinal, m) in mutations.iter().enumerate() {
-                    refs.push((m.primary_key.as_slice(), raw.record.revision, ordinal));
+                    refs.push((m.primary_key.as_slice(), raw.record.csn, ordinal));
                 }
             }
         }
@@ -80,16 +80,16 @@ impl<'a> Winners<'a> {
     fn next(&mut self) -> Result<Option<Row>, EngineError> {
         match self {
             Self::Borrowed(rows) => {
-                let Some((key, mut revision, mut ordinal)) = rows.next() else {
+                let Some((key, mut csn, mut ordinal)) = rows.next() else {
                     return Ok(None);
                 };
                 while rows.as_slice().first().is_some_and(|row| row.0 == key) {
-                    (_, revision, ordinal) = rows.next().ok_or_else(|| corrupt("cut order"))?;
+                    (_, csn, ordinal) = rows.next().ok_or_else(|| corrupt("cut order"))?;
                 }
                 Ok(Some(Row {
                     cluster: Vec::new(),
                     primary: key.to_vec(),
-                    revision,
+                    csn,
                     mutation: ordinal as u64,
                     payload_row: 0,
                 }))
@@ -123,7 +123,7 @@ fn primary_run(
     std::fs::create_dir_all(&dir.path).map_err(io)?;
     let mut primary = Sorter::default();
     for raw in view.tail().records() {
-        let RecordBody::Data { mutations, .. } = &raw.record.body else {
+        let CommitBody::Data { mutations, .. } = &raw.record.body else {
             continue;
         };
         for (ordinal, mutation) in mutations.iter().enumerate() {
@@ -131,7 +131,7 @@ fn primary_run(
                 Row {
                     cluster: Vec::new(),
                     primary: mutation.primary_key.clone(),
-                    revision: raw.record.revision,
+                    csn: raw.record.csn,
                     mutation: ordinal as u64,
                     payload_row: mutation.payload_row.unwrap_or(u64::MAX),
                 },
@@ -232,7 +232,7 @@ pub(super) fn build(
     let coverage = indexed
         .roots()
         .predecessors(snapshot)
-        .filter(|_| indexed.queryable() >= view.queryable());
+        .filter(|_| indexed.indexed_csn() >= view.indexed_csn());
     let mut hits = Sorter::default();
     let mut lookup = if coverage.is_none()
         && snapshot
@@ -275,9 +275,9 @@ pub(super) fn build(
         }
         let raw = view
             .tail()
-            .record(winner.revision)
+            .record(winner.csn)
             .ok_or_else(|| corrupt("cut revision"))?;
-        let RecordBody::Data {
+        let CommitBody::Data {
             mutations, payload, ..
         } = &raw.record.body
         else {
@@ -294,7 +294,7 @@ pub(super) fn build(
         }
         winner.payload_row = mutation.payload_row.unwrap_or(u64::MAX);
         let logical = EncodedKey::from_record(&winner.primary)?;
-        if mutation.kind == MutationKind::Assign
+        if mutation.kind == MutationKind::Patch
             && updates
                 .base_location(logical.as_bytes())
                 .is_some_and(|loc| columns.contains_key(&loc.file))
@@ -305,7 +305,7 @@ pub(super) fn build(
             .physical_primary(view.schema(), format.layout(), &logical)
             .map_err(key_error)?;
         winner.primary = key.as_bytes().to_vec();
-        if mutation.kind == MutationKind::Assign
+        if mutation.kind == MutationKind::Patch
             && let Some(location) = updates.base_location(logical.as_bytes())
         {
             let position = *snapshot
@@ -336,16 +336,16 @@ pub(super) fn build(
             }
             request.keys.push(key);
         }
-        if mutation.kind == MutationKind::Assign {
+        if mutation.kind == MutationKind::Patch {
             pending.push(logical, winner, &mut data, dir, cfg)?;
         } else if mutation.kind == MutationKind::Delete {
             deletes.push(winner, dir, cfg)?;
         } else {
             let batch = payload.as_ref().ok_or_else(|| corrupt("cut payload"))?;
-            if !matches!(bound,Some((rev,_,_)) if rev==winner.revision) {
+            if !matches!(bound,Some((rev,_,_)) if rev==winner.csn) {
                 let keys = codec.bind(view.schema(), batch).map_err(key_error)?;
                 let slots = keys.cluster_slots(format.layout()).map_err(key_error)?;
-                bound = Some((winner.revision, keys, slots));
+                bound = Some((winner.csn, keys, slots));
             }
             let (_, keys, slots) = bound.as_ref().ok_or_else(|| corrupt("cut keys"))?;
             let row = winner.payload_row as usize;

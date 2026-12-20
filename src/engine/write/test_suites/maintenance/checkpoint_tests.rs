@@ -2,7 +2,7 @@ use std::sync::Mutex;
 
 use super::tests::{batch, close, config, fixture, until};
 use super::*;
-use crate::api::{CheckpointPhase, QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{CheckpointPhase, IndexTracker, ServiceLifecycle, Writer};
 use crate::domain::error::EngineError;
 
 #[derive(Default)]
@@ -51,13 +51,13 @@ async fn checkpoint_close_joins_build_and_keeps_cleanup_debt() {
     let other = &tables[1];
     super::publication_tests::bind(other, &c).await;
     let result = t.put(batch(vec![1])).await.unwrap();
-    t.await_queryable(result.revision()).await.unwrap();
+    t.await_indexed(result.commit_point()).await.unwrap();
     t.inner.checkpoint_hooks.hold();
     drop(t.request_checkpoint().unwrap());
     until(|| t.inner.checkpoint_hooks.state.lock().unwrap().1).await;
     let other_result = other.put(batch(vec![2])).await.unwrap();
     other
-        .await_queryable(other_result.revision())
+        .await_indexed(other_result.commit_point())
         .await
         .unwrap();
     let waiting = other.request_checkpoint().unwrap();
@@ -95,7 +95,7 @@ async fn checkpoint_close_joins_build_and_keeps_cleanup_debt() {
     let t = &tables[0];
     super::publication_tests::bind(t, &c).await;
     let result = t.put(batch(vec![1])).await.unwrap();
-    t.await_queryable(result.revision()).await.unwrap();
+    t.await_indexed(result.commit_point()).await.unwrap();
     t.request_checkpoint().unwrap().wait().await.unwrap();
     assert_eq!(t.checkpoint_sample().phase, CheckpointPhase::LocalReady);
     let path = t.checkpoint_sample().local_directory.unwrap();
@@ -142,12 +142,12 @@ async fn incremental_checkpoint_keeps_winners_and_original_results() {
     let objects = super::publication_tests::bind(table, &c).await;
     let first = table.put(batch(vec![9, 7, 9])).await.unwrap();
     let second = table.put(batch(vec![7])).await.unwrap();
-    table.await_queryable(second.revision()).await.unwrap();
+    table.await_indexed(second.commit_point()).await.unwrap();
     let old = table.read_view().unwrap();
     let ready = table.request_checkpoint().unwrap().wait().await.unwrap();
-    assert_eq!(ready.target, second.revision());
+    assert_eq!(ready.target, second.commit_point());
     assert_eq!(ready.utilization.winners, 2);
-    assert_eq!(table.progress().unwrap().checkpoint().revision, 0);
+    assert_eq!(table.watermarks().unwrap().checkpointed().csn, 0);
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     let view = table.read_view().unwrap();
     let values = super::tests::base_values(&view);
@@ -155,14 +155,14 @@ async fn incremental_checkpoint_keeps_winners_and_original_results() {
     assert!(
         values
             .iter()
-            .any(|value| value.stamp.revision == 1 && value.stamp.mutation_ordinal == 2)
+            .any(|value| value.stamp.csn == 1 && value.stamp.mutation_ordinal == 2)
     );
     assert!(
         values
             .iter()
-            .any(|value| value.stamp.revision == 2 && value.stamp.mutation_ordinal == 0)
+            .any(|value| value.stamp.csn == 2 && value.stamp.mutation_ordinal == 0)
     );
-    assert_eq!(old.checkpoint(), 0);
+    assert_eq!(old.checkpoint_csn(), 0);
     assert_eq!(old.roots().winners().len(), 2);
     let manifest = objects
         .objects

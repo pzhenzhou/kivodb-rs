@@ -8,12 +8,12 @@ use arrow_select::interleave::interleave;
 use super::{
     Container, EncodedKey, FieldId, IndexSnapshot, KeyCodec, MemRef, Tile, UpdateSegment, Window,
 };
-use crate::common::identity::VersionStamp;
+use crate::common::identity::MutationStamp;
 use crate::common::schema::{LogicalType, TableDef};
 use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
 use crate::domain::failure::corrupt;
-use crate::domain::record::RecordBody;
+use crate::domain::record::CommitBody;
 use crate::index::TailVersion;
 use crate::index::snapshot::FileOverlay;
 use crate::storage::analytics::ceiling;
@@ -23,7 +23,7 @@ type Windows<'a> = BTreeMap<(FieldId, Window), BTreeMap<u16, (&'a ArrayRef, usiz
 
 impl IndexSnapshot {
     /// A cut needs only the final establishing mutation for keys with an
-    /// Assign. Ordinary Put/Delete winners stay in the sorted primary pass.
+    /// Patch. Ordinary Put/Delete winners stay in the sorted primary pass.
     pub(crate) fn cut_endpoint(
         def: &TableDef,
         dirs: &Arc<DirectorySnapshot>,
@@ -34,21 +34,21 @@ impl IndexSnapshot {
         let mut roots = Self::empty(def);
         let mut assigned = HashSet::new();
         for raw in &pin.records {
-            if raw.record.is_assignment()
-                && let RecordBody::Data { mutations, .. } = &raw.record.body
+            if raw.record.is_patch()
+                && let CommitBody::Data { mutations, .. } = &raw.record.body
             {
                 assigned.extend(mutations.iter().map(|m| m.primary_key.as_slice()));
             }
         }
         for raw in &pin.records {
-            let revision = raw.record.revision;
-            let RecordBody::Data {
+            let csn = raw.record.csn;
+            let CommitBody::Data {
                 mutations, payload, ..
             } = &raw.record.body
             else {
                 continue;
             };
-            if raw.record.is_assignment() {
+            if raw.record.is_patch() {
                 continue;
             }
             for (i, m) in mutations.iter().enumerate() {
@@ -56,14 +56,14 @@ impl IndexSnapshot {
                     roots.replace_primary(
                         EncodedKey::from_record(&m.primary_key)?,
                         Arc::new(TailVersion {
-                            stamp: VersionStamp {
-                                revision,
+                            stamp: MutationStamp {
+                                csn,
                                 mutation_ordinal: i as u64,
                             },
                             kind: m.kind,
                             location: m.payload_row.map(|row| MemRef {
                                 run: raw.run,
-                                revision,
+                                csn,
                                 row,
                             }),
                             keys: None,
@@ -75,7 +75,7 @@ impl IndexSnapshot {
             }
         }
         drop(assigned);
-        roots.replay_assignments(def, Some(dirs), pin, None, limit)?;
+        roots.replay_patches(def, Some(dirs), pin, None, limit)?;
         roots.mask_saved(def, dirs, pin, indexed, limit)?;
         Ok(roots)
     }
@@ -117,7 +117,7 @@ impl IndexSnapshot {
                 && files
                     .file(key)
                     .map_err(corrupt)?
-                    .is_some_and(|f| f.overrides().dynamic().is_some())
+                    .is_some_and(|f| f.patches().dynamic().is_some())
             {
                 entry.insert(key);
             }
@@ -141,10 +141,10 @@ impl IndexSnapshot {
             Ok::<_, EngineError>(())
         };
         for raw in &pin.records {
-            let RecordBody::Data { mutations, .. } = &raw.record.body else {
+            let CommitBody::Data { mutations, .. } = &raw.record.body else {
                 continue;
             };
-            if raw.record.is_assignment() {
+            if raw.record.is_patch() {
                 continue;
             }
             let mut keys = Vec::new();
@@ -181,7 +181,7 @@ impl IndexSnapshot {
         Ok(())
     }
 
-    pub(super) fn replay_assignments(
+    pub(super) fn replay_patches(
         &mut self,
         def: &TableDef,
         dirs: Option<&DirectorySnapshot>,
@@ -193,7 +193,7 @@ impl IndexSnapshot {
         let mut work = 0;
         let prior = source.map(|(s, _)| s.updates.as_ref());
         for raw in &pin.records {
-            let RecordBody::Data {
+            let CommitBody::Data {
                 payload: Some(batch),
                 mutations,
                 ..
@@ -201,9 +201,9 @@ impl IndexSnapshot {
             else {
                 continue;
             };
-            if !raw.record.is_assignment() {
+            if !raw.record.is_patch() {
                 if source.is_some() {
-                    self.establish(def, raw.record.revision, batch);
+                    self.establish(def, raw.record.csn, batch);
                 }
                 continue;
             }
@@ -217,8 +217,7 @@ impl IndexSnapshot {
                     mutations,
                 );
             }
-            let (changes, _) =
-                self.locate(def, dirs, mutations, limit, Some(raw.record.revision))?;
+            let (changes, _) = self.locate(def, dirs, mutations, limit, Some(raw.record.csn))?;
             for (field, values) in batch.schema_ref().fields().iter().zip(batch.columns()) {
                 let id = def
                     .fields()

@@ -146,8 +146,8 @@ fn evaluate_set(
                 >= u128::from(file.rows()) * u128::from(config.deleted_percent)
         {
             Reason::DeadRows
-        } else if file.state.overrides().objects().next().is_some() {
-            Reason::Overrides
+        } else if file.state.patches().objects().next().is_some() {
+            Reason::Patches
         } else {
             return rejected(Rejection::DeadRatio);
         }
@@ -236,7 +236,7 @@ fn evaluate_set(
         // Gain is weighted file opens saved per reference read. Use the
         // mean encoded input length as the byte proxy for one avoided open.
         Reason::OpenFiles => gain * (input_bytes as f64 / inputs.len() as f64),
-        Reason::Overrides => (input_bytes - first.data().length()) as f64,
+        Reason::Patches => (input_bytes - first.data().length()) as f64,
         Reason::DeadRows => input_bytes as f64 - write_bytes,
     };
     let identity = PlanIdentity {
@@ -308,7 +308,7 @@ pub(crate) fn choose_for_rewrite(
         policy_exclusions: 0,
     };
     let mut best_open: Option<Candidate> = None;
-    let mut best_override: Option<Candidate> = None;
+    let mut best_patch: Option<Candidate> = None;
     let mut best_dead: Option<Candidate> = None;
     for start in 0..files.len() {
         for end in start + 1..=files.len().min(start + config.max_inputs) {
@@ -377,12 +377,12 @@ pub(crate) fn choose_for_rewrite(
                         continue;
                     }
                     match candidate.reason {
-                        Reason::Overrides => {
-                            if best_override
+                        Reason::Patches => {
+                            if best_patch
                                 .as_ref()
                                 .is_none_or(|best| candidate.score > best.score)
                             {
-                                best_override = Some(candidate);
+                                best_patch = Some(candidate);
                             }
                         }
                         Reason::DeadRows => {
@@ -411,7 +411,7 @@ pub(crate) fn choose_for_rewrite(
     result.candidate = if serve_dead && best_dead.is_some() {
         best_dead
     } else {
-        best_open.or(best_dead).or(best_override)
+        best_open.or(best_dead).or(best_patch)
     };
     Ok(result)
 }
@@ -421,7 +421,7 @@ pub(crate) fn worth_rewrite(
     percent: u64,
     generation: super::catalog::Generation,
 ) -> bool {
-    if candidate.reason != Reason::Overrides {
+    if candidate.reason != Reason::Patches {
         return true;
     }
     let file = &candidate.inputs[0];
@@ -432,7 +432,7 @@ pub(crate) fn worth_rewrite(
     if bytes - base >= base {
         return true;
     }
-    if file.fresh_override(generation) {
+    if file.fresh_patch(generation) {
         return false;
     }
     let rows = u128::from(file.rows());

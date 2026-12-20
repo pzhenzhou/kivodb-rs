@@ -13,7 +13,7 @@ use super::{
     ROWS_PER_FILE, S3_FLUSHES, TIMING_SAMPLES, UNKNOWN_SAMPLES, measurement_config, print,
     selected, workload,
 };
-use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{IndexTracker, ServiceLifecycle, Writer};
 use crate::checkpoint::compaction::{Readers, sim};
 use crate::domain::error::EngineError;
 use crate::object_store::S3Store;
@@ -118,7 +118,7 @@ async fn foreground<S: DataObjects + 'static>(case: &str, harness: &Harness<S>, 
         .expect("upsert workload")
         .1;
     let mut batches = batches.into_iter();
-    let mut queryable = Vec::new();
+    let mut indexed_csn = Vec::new();
     let mut flush_wait = Vec::new();
     let mut publication = Vec::new();
     let mut commit_window = Vec::new();
@@ -158,10 +158,10 @@ async fn foreground<S: DataObjects + 'static>(case: &str, harness: &Harness<S>, 
         let result = harness.table.put(batch(values)).await.unwrap();
         harness
             .table
-            .await_queryable(result.revision())
+            .await_indexed(result.commit_point())
             .await
             .unwrap();
-        queryable.push(milliseconds(put.elapsed()));
+        indexed_csn.push(milliseconds(put.elapsed()));
         let flush = Instant::now();
         harness
             .table
@@ -171,8 +171,8 @@ async fn foreground<S: DataObjects + 'static>(case: &str, harness: &Harness<S>, 
             .await
             .unwrap();
         flush_wait.push(milliseconds(flush.elapsed()));
-        if let Some((start, ticket)) = started {
-            ticket.wait().await.unwrap();
+        if let Some((start, observer)) = started {
+            observer.wait().await.unwrap();
             harness.table.set_compaction_enabled(false).unwrap();
             publication.push(milliseconds(start.elapsed()));
             let sample = harness.table.maintenance_sample().compaction;
@@ -195,7 +195,7 @@ async fn foreground<S: DataObjects + 'static>(case: &str, harness: &Harness<S>, 
         "setup_flushes",
         f64::from(setup_flushes),
     );
-    print_samples(case, arm, "put_to_queryable_ms", &mut queryable);
+    print_samples(case, arm, "put_to_queryable_ms", &mut indexed_csn);
     print_samples(case, arm, "flush_build_ms", &mut flush_wait);
     if enabled {
         print_samples(case, arm, "publication_ms", &mut publication);
@@ -261,7 +261,7 @@ async fn pinned_reader(batches: &[Vec<u64>]) {
             "upsert",
             "write",
             "checkpoint_revision",
-            view.checkpoint() as f64,
+            view.checkpoint_csn() as f64,
         );
         if let Some(pin) = &pin {
             print(
@@ -270,7 +270,7 @@ async fn pinned_reader(batches: &[Vec<u64>]) {
                 "upsert",
                 "write",
                 "pinned_checkpoint",
-                pin.checkpoint() as f64,
+                pin.checkpoint_csn() as f64,
             );
         }
         drop(pin);

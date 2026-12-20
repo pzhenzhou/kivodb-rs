@@ -34,8 +34,8 @@ use vortex::scan::{DataSource, DataSourceRef, DataSourceScanRef, ScanRequest};
 use vortex::session::VortexSession;
 use vortex_datafusion::v2::VortexDataSource;
 
-mod assigned;
-use assigned::columns;
+mod patches;
+use patches::columns;
 pub(super) mod conform;
 #[cfg(test)]
 mod conform_tests;
@@ -423,7 +423,7 @@ impl BaseScan {
                 let charge = MemoryConsumer::new("Fixed input segments").register(pool);
                 let opened = self
                     .open_object(
-                        state.overrides().fixed().expect("dense projection"),
+                        state.patches().fixed().expect("dense projection"),
                         &file.footers.fixed,
                         Arc::new(charge),
                     )
@@ -505,7 +505,7 @@ fn empty(schema: &SchemaRef) -> SendableRecordBatchStream {
 struct VisibleFileSource {
     ordered: bool,
     #[cfg(test)]
-    history: Option<crate::common::identity::LogIdentity>,
+    history: Option<crate::common::identity::TableHistory>,
     path_filter: Option<Expression>,
     projection: Option<Expression>,
     dtype: Option<DType>,
@@ -633,7 +633,7 @@ fn build_virtual_vortex_plan(
             ProjectionSlot::Virtual(v) => (v.source_index, Some(v)),
         };
         let f = &visibility.schema.fields()[src];
-        let refs = visibility.file().overrides();
+        let refs = visibility.file().patches();
         if refs.fields().contains(&f.id) {
             output_builds.push(OutputBuild::Dense(f.id, path.cloned()));
             continue;
@@ -723,7 +723,7 @@ fn build_virtual_vortex_plan(
         }
     }
 
-    let ordinal = slots.iter().any(|s| visibility.assigned(s)).then(|| {
+    let ordinal = slots.iter().any(|s| visibility.patched(s)).then(|| {
         let index = pack_fields.len();
         pack_fields.push((
             "__kivo_ordinal".into(),
@@ -771,7 +771,7 @@ fn materialize_virtual_batch(
     persisted: &columns::Persisted,
     ordinals: Option<&ArrayRef>,
     schema: &SchemaRef,
-    #[cfg(test)] history: &crate::common::identity::LogIdentity,
+    #[cfg(test)] history: &crate::common::identity::TableHistory,
 ) -> Result<RecordBatch, EngineError> {
     let mut decoded_roots: Vec<(usize, ArrayRef)> = Vec::new();
     let mut columns = Vec::with_capacity(output_builds.len());

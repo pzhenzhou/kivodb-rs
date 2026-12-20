@@ -151,7 +151,7 @@ pub struct Entry {
     pub file: Arc<DataFileRef>,
     pub sparse: Arc<ObjectRef>,
     pub blooms: BTreeMap<u64, Arc<ObjectRef>>,
-    pub overrides: super::ColumnOverrides,
+    pub patches: super::FilePatches,
     pub pk_covered: bool,
     pub statistics: RecordBatch,
 }
@@ -238,9 +238,9 @@ impl Shard {
                 .iter()
                 .map(|entry| {
                     let object = if fixed {
-                        entry.overrides.fixed()
+                        entry.patches.fixed()
                     } else {
-                        entry.overrides.dynamic()
+                        entry.patches.dynamic()
                     };
                     object.map_or(arrays::Cell::Null, |o| values::object(o))
                 })
@@ -249,9 +249,9 @@ impl Shard {
         }
         columns.push(Arc::new(BinaryArray::from_iter(entries.iter().map(
             |entry| {
-                entry.overrides.fixed().map(|_| {
+                entry.patches.fixed().map(|_| {
                     entry
-                        .overrides
+                        .patches
                         .fields()
                         .iter()
                         .flat_map(|id| id.to_le_bytes())
@@ -479,10 +479,9 @@ impl Shard {
             .chunks(8)
             .map(|bytes| Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| bad())?)))
             .collect::<Result<Vec<_>, FormatError>>()?;
-        let overrides =
-            super::ColumnOverrides::new(fixed, fields.into(), self.object(row, start + 1)?)?;
+        let patches = super::FilePatches::new(fixed, fields.into(), self.object(row, start + 1)?)?;
         Ok(Entry {
-            overrides,
+            patches,
             file,
             sparse,
             blooms,

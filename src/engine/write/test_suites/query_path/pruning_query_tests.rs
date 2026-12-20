@@ -12,10 +12,10 @@ use bytes::Bytes;
 use tokio::sync::Semaphore;
 use tokio::task;
 
-use crate::api::{Put, QueryRequest, QueryableTracker, Reader, RecordCursor, Visibility, Writer};
+use crate::api::{IndexTracker, Put, QueryRequest, Reader, RecordCursor, Visibility, Writer};
 use crate::catalog::{AnalyticsSpec, CreateOptions, PhysicalLayoutSpec, TableSpec};
 use crate::common::config::AnalyticsFormatLimits;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::common::schema::ValueMode;
 use crate::domain::error::EngineError;
 use crate::object_store::{
@@ -90,9 +90,9 @@ impl Fixture {
         let compiled = spec
             .clone()
             .compile(
-                LogIdentity {
+                TableHistory {
                     table_id: "fixture".into(),
-                    history_epoch: "fixture".into(),
+                    history_id: "fixture".into(),
                 },
                 &Default::default(),
             )
@@ -214,7 +214,7 @@ impl Fixture {
             .await
             .unwrap();
         self.table
-            .await_queryable(outcome.revision())
+            .await_indexed(outcome.commit_point())
             .await
             .unwrap();
         self.table

@@ -8,7 +8,7 @@ use tokio::time::{self, Instant};
 use crate::checkpoint;
 use crate::checkpoint::floor::CanonicalFloor;
 use crate::common::config::CompactionConfig;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::domain::error::EngineError;
 use crate::format::page::FileKey;
 use crate::index::base::{DescriptorRequest, DescriptorSource, DirectorySnapshot};
@@ -23,7 +23,7 @@ pub(crate) struct FileChange {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Generation(pub u64);
+pub(crate) struct Generation(pub crate::common::identity::ManifestGeneration);
 
 pub(crate) struct Accounting {
     pub ledger: Arc<Ledger>,
@@ -102,7 +102,7 @@ pub(crate) struct Entry {
     // Advisory observations belong to the source version, outside equality
     // and the persisted descriptor. The entry lease includes this storage.
     floor: Mutex<CanonicalFloor>,
-    override_changed: Option<Generation>,
+    patch_changed: Option<Generation>,
     _lease: Option<Retained>,
 }
 impl Entry {
@@ -123,8 +123,8 @@ impl Entry {
         }
     }
 
-    pub(super) fn fresh_override(&self, generation: Generation) -> bool {
-        self.override_changed == Some(generation)
+    pub(super) fn fresh_patch(&self, generation: Generation) -> bool {
+        self.patch_changed == Some(generation)
     }
 
     pub fn rows(&self) -> u64 {
@@ -141,7 +141,7 @@ impl Entry {
 
     pub fn bytes(&self) -> u64 {
         self.state
-            .overrides()
+            .patches()
             .objects()
             .fold(self.state.data().data().length(), |n, o| {
                 n.saturating_add(o.length())
@@ -177,10 +177,10 @@ pub(crate) fn entry(
         + min.len()
         + max.len()
         + data.file_id().len()) as u64;
-    charge += std::mem::size_of_val(state.overrides().fields()) as u64;
+    charge += std::mem::size_of_val(state.patches().fields()) as u64;
     for object in [data.data(), data.metadata()]
         .into_iter()
-        .chain(state.overrides().objects())
+        .chain(state.patches().objects())
     {
         charge += (object.key().len() + object.version().len() + 128) as u64;
     }
@@ -196,14 +196,14 @@ pub(crate) fn entry(
         state,
         charge,
         floor: Mutex::default(),
-        override_changed: None,
+        patch_changed: None,
         _lease: lease.map(Retained::from_arc),
     }))
 }
 
 #[derive(Clone)]
 pub(crate) struct Catalog {
-    pub identity: LogIdentity,
+    pub identity: TableHistory,
     pub generation: Generation,
     pub entries: OrdMap<Vec<u8>, Arc<Entry>>,
     pub bytes: u64,
@@ -211,7 +211,7 @@ pub(crate) struct Catalog {
 }
 impl Catalog {
     pub fn empty(
-        identity: LogIdentity,
+        identity: TableHistory,
         generation: Generation,
         accounting: Option<Arc<Accounting>>,
     ) -> Self {
@@ -235,7 +235,7 @@ impl Catalog {
         floor: Option<CanonicalFloor>,
     ) -> Result<(), EngineError> {
         let (table, history, _, _) = state.deleted().domain();
-        if table != self.identity.table_id || history != self.identity.history_epoch {
+        if table != self.identity.table_id || history != self.identity.history_id {
             return Err(checkpoint::corrupt("compaction catalog history"));
         }
         let mut entry = entry(state, self.accounting.as_deref())?;
@@ -248,11 +248,10 @@ impl Catalog {
         // A cold load has no evidence of recent activity. Preserve age on
         // deletion-only replacements, including repeated changes in one cut.
         if let Some(old) = prior {
-            replacement.override_changed = if old.state.overrides() != replacement.state.overrides()
-            {
+            replacement.patch_changed = if old.state.patches() != replacement.state.patches() {
                 Some(self.generation)
             } else {
-                old.override_changed
+                old.patch_changed
             };
         }
         let old = prior.map_or(0, |old| old.charge);

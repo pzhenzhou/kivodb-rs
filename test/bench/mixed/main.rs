@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use datafusion::common::ScalarValue;
 use kivodb::api::{
-    Delete, EngineError, Put, QueryRequest, QueryableTracker, Reader, RecordCursor, Update,
-    Visibility, Writer,
+    Delete, EngineError, IndexTracker, Put, QueryRequest, Reader, RecordCursor, Update, Visibility,
+    Writer,
 };
 use kivodb::catalog::{AnalyticsSpec, CreateOptions, PhysicalLayoutSpec};
 use kivodb::common::config::{AnalyticsFormatLimits, KivoConfig, S3Config};
@@ -516,7 +516,7 @@ async fn verify(table: &WriteTable, generator: &Generator, policies: &[Policy]) 
     modes.sort_by_key(|policy| if *policy == Policy::RealTime { 0 } else { 1 });
     for policy in modes {
         if policy != Policy::RealTime {
-            table.await_queryable(last.revision()).await?;
+            table.await_indexed(last.commit_point()).await?;
         }
         for check in &generator.workload.checks {
             let mut request = QueryRequest::new(generator.sql(&check.sql));

@@ -14,8 +14,8 @@ use vortex::io::runtime::tokio::TokioRuntime;
 
 use super::super::row_selection::SelectionPage;
 use super::{
-    ArtifactBytes, DataObjects, EncodedArtifact, EncodedFile, FileDigest, FileSink, FileTicket,
-    FileWriter, TempPath, format_error, invalid, join_error, local, storage,
+    ArtifactBytes, DataObjects, EncodedArtifact, EncodedFile, FileDigest, FileSink, FileWriter,
+    PendingFileWrite, TempPath, format_error, invalid, join_error, local, storage,
 };
 use crate::common::config::{ANALYTICS_DATA_MAX_BYTES, ArtifactCaps, FileWriteConfig};
 use crate::common::identity;
@@ -123,7 +123,7 @@ impl<S: DataObjects> FileWriter<S> {
         self: &Arc<Self>,
         page: SelectionPage,
         caps: ArtifactCaps,
-    ) -> Result<FileTicket<Arc<EncodedFile>>, EngineError> {
+    ) -> Result<PendingFileWrite<Arc<EncodedFile>>, EngineError> {
         Ok(self
             .encode_artifact(caps.encoded, caps.decoded, move || {
                 let (bytes, _) = page.encode(caps).map_err(format_error)?;
@@ -142,7 +142,7 @@ impl<S: DataObjects> FileWriter<S> {
         bound: u64,
         scratch: u64,
         encode: impl FnOnce() -> Result<ArtifactBytes<T>, EngineError> + Send + 'static,
-    ) -> Result<FileTicket<EncodedArtifact<T>>, EngineError> {
+    ) -> Result<PendingFileWrite<EncodedArtifact<T>>, EngineError> {
         if bound == 0
             || bound > self.artifact_bytes
             || scratch.saturating_add(bound) > self.config.scratch_bytes
@@ -248,14 +248,14 @@ impl<S: DataObjects> FileWriter<S> {
             let _ = reply.send(joined);
             drop(active);
         });
-        Ok(FileTicket { result })
+        Ok(PendingFileWrite { result })
     }
 
     /// Admit one immutable batch before any conversion or file allocation.
     pub fn encode(
         self: &Arc<Self>,
         batch: RecordBatch,
-    ) -> Result<FileTicket<Vec<Arc<EncodedFile>>>, EngineError> {
+    ) -> Result<PendingFileWrite<Vec<Arc<EncodedFile>>>, EngineError> {
         self.encode_with_stats(batch, statistics::LIMIT, None)
     }
 
@@ -264,7 +264,7 @@ impl<S: DataObjects> FileWriter<S> {
         batch: RecordBatch,
         stats_cap: usize,
         rewrite: Option<RewritePolicy>,
-    ) -> Result<FileTicket<Vec<Arc<EncodedFile>>>, EngineError> {
+    ) -> Result<PendingFileWrite<Vec<Arc<EncodedFile>>>, EngineError> {
         let shape = DataInput::inspect(&batch).map_err(storage)?;
         let config = &self.config;
         if !admits(&shape, config) {
@@ -343,7 +343,7 @@ impl<S: DataObjects> FileWriter<S> {
             let _ = reply.send(joined.map_err(join_error).and_then(|r| r));
             drop(active);
         });
-        Ok(FileTicket { result })
+        Ok(PendingFileWrite { result })
     }
 
     fn encode_blocking(
@@ -640,7 +640,7 @@ impl<S: DataObjects> FileWriter<S> {
         length: u64,
         digest: [u8; 32],
         rows: u64,
-    ) -> Result<FileTicket<Arc<EncodedFile>>, EngineError> {
+    ) -> Result<PendingFileWrite<Arc<EncodedFile>>, EngineError> {
         if length == 0 || length > self.config.file_bytes {
             return Err(EngineError::ResourceExhausted {
                 resource: "encoded file length",
@@ -712,7 +712,7 @@ impl<S: DataObjects> FileWriter<S> {
             let _ = reply.send(joined.map_err(join_error).and_then(|r| r));
             drop(active);
         });
-        Ok(FileTicket { result })
+        Ok(PendingFileWrite { result })
     }
 }
 

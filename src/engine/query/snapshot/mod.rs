@@ -239,7 +239,7 @@ impl QuerySnapshot {
             if built.through != through {
                 return Err(failure::corrupt("increment resolution did not reach I"));
             }
-            let after = parts.view.queryable();
+            let after = parts.view.indexed_csn();
             let tail = parts.view.tail().extend(&increment.delta)?;
             let mut view = (*parts.view).clone();
             let roots = Arc::new(built.roots);
@@ -258,7 +258,7 @@ impl QuerySnapshot {
             shrink_grant(&mut grant, retained_bytes);
             view.roots = roots;
             view.tail = tail;
-            view.queryable = through;
+            view.indexed_csn = through;
             self.parts = Some(Parts {
                 view: Arc::new(view),
                 delta: Delta::Resolved {
@@ -402,7 +402,7 @@ fn resolve_base_coverage(
             return Err(failure::corrupt("exact PK result count differs from keys"));
         }
         for location in found.into_iter().flatten() {
-            if location.stamp.revision > directories.checkpoint {
+            if location.stamp.csn > directories.checkpoint {
                 return Err(failure::corrupt("exact PK revision exceeds checkpoint"));
             }
             let state = files
@@ -451,7 +451,7 @@ impl Hidden {
     pub(crate) fn covers(&self, key: &EncodedKey) -> bool {
         self.roots
             .winner(key.as_bytes())
-            .is_some_and(|version| version.stamp.revision > self.after)
+            .is_some_and(|version| version.stamp.csn > self.after)
     }
 }
 
@@ -626,10 +626,10 @@ impl AsRef<Visible> for VisibleSelection {
 }
 
 impl FileVisibility {
-    pub(in crate::query) fn field_assigned(&self, field: crate::common::schema::FieldId) -> bool {
+    pub(in crate::query) fn field_patched(&self, field: crate::common::schema::FieldId) -> bool {
         self.updates.touches(&self.container, field)
-            || self.file.overrides().fields().contains(&field)
-            || self.file.overrides().dynamic().is_some()
+            || self.file.patches().fields().contains(&field)
+            || self.file.patches().dynamic().is_some()
                 && self.schema.fields().iter().any(|f| {
                     f.id == field
                         && matches!(f.logical_type, crate::common::schema::LogicalType::Dynamic)

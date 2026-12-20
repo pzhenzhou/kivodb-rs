@@ -339,7 +339,7 @@ impl QueryService {
 
     pub(crate) fn stop_table(
         &self,
-        table: &crate::common::identity::LogIdentity,
+        table: &crate::common::identity::TableHistory,
         reason: &EngineError,
     ) {
         self.increments.remove_table(table);
@@ -548,7 +548,7 @@ impl QueryService {
         // Report the pinned revision here. A later read of the table's live
         // watermarks could describe a different snapshot.
         log::debug!(target: "kivodb::query", query_id:display = registration.id(),
-            revision = snapshot.view().queryable(), checkpoint = snapshot.view().checkpoint(),
+            revision = snapshot.view().indexed_csn(), checkpoint = snapshot.view().checkpoint_csn(),
             visibility:debug = bound.visibility; "resolved query snapshot");
         let snapshot = Arc::new(snapshot);
         cancelled()?;
@@ -697,7 +697,7 @@ pub(crate) mod tests {
     pub(crate) use super::memory::QueryMemory;
     pub(crate) use super::registry::{Registering, Registration, Registry};
     use crate::common::config::QueryConfig;
-    use crate::common::identity::LogIdentity;
+    use crate::common::identity::TableHistory;
 
     /// A registration outside a query service, for component tests.
     pub(crate) fn registration() -> Arc<Registration> {
@@ -707,9 +707,9 @@ pub(crate) mod tests {
             .register(
                 registry.next_id(),
                 Registering {
-                    table: LogIdentity {
+                    table: TableHistory {
                         table_id: "t".into(),
-                        history_epoch: "h".into(),
+                        history_id: "h".into(),
                     },
                     visibility: Visibility::Indexed,
                     memory: memory.view("test".into(), 1 << 20),

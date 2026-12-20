@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::common::config::SchemaLimits;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::common::schema::{
     Definition, Field, FieldPath, KeyDef, KeyId, LogicalType, SchemaError, TableDef, ValueMode,
     invalid, limit,
@@ -153,7 +153,7 @@ impl TableSpec {
     /// Catalog owns identity allocation and publication; this only compiles input.
     pub fn compile(
         mut self,
-        identity: LogIdentity,
+        identity: TableHistory,
         limits: &SchemaLimits,
     ) -> Result<TableDef, SchemaError> {
         let analytics = self.analytics.clone().unwrap_or(AnalyticsSpec {
@@ -414,10 +414,10 @@ mod tests {
         .unwrap()
     }
 
-    fn identity() -> LogIdentity {
-        LogIdentity {
+    fn identity() -> TableHistory {
+        TableHistory {
             table_id: "table".into(),
-            history_epoch: "history".into(),
+            history_id: "history".into(),
         }
     }
 

@@ -57,7 +57,7 @@ async fn assignment_cut_spills_bounded_groups_within_one_revision() {
     ])
     .unwrap();
     let done = w.update(Update::new(patch)).await.unwrap();
-    w.await_queryable(done.revision()).await.unwrap();
+    w.await_indexed(done.commit_point()).await.unwrap();
     let built = w.request_checkpoint().unwrap().wait().await.unwrap();
     assert_eq!(built.utilization.winners, 16);
     fn spilled(dir: &std::path::Path) -> bool {
@@ -135,7 +135,7 @@ async fn sparse_override_keeps_addresses_merges_nulls_and_recovers() {
             .unwrap()
             .files()
             .unwrap();
-        assert!(files.iter().any(|f| f.overrides().dynamic().is_some()));
+        assert!(files.iter().any(|f| f.patches().dynamic().is_some()));
         assert_eq!(
             rows(&w, &format!("WHERE tenant=1 AND id={key}")).await,
             [(key, key, value.map(str::to_owned))]
@@ -159,7 +159,7 @@ async fn sparse_override_keeps_addresses_merges_nulls_and_recovers() {
         .update(Update::new(cols(&[3], None, Some(&[Some("suffix")]))))
         .await
         .unwrap();
-    w.await_queryable(next.revision()).await.unwrap();
+    w.await_indexed(next.commit_point()).await.unwrap();
     w.publish_checkpoint().unwrap().wait().await.unwrap();
     w.discard_local_checkpoint().await.unwrap();
     assert!(
@@ -173,7 +173,7 @@ async fn sparse_override_keeps_addresses_merges_nulls_and_recovers() {
             .files()
             .unwrap()
             .iter()
-            .all(|f| f.overrides().objects().next().is_none())
+            .all(|f| f.patches().objects().next().is_none())
     );
     assert_eq!(
         rows(&w, "WHERE id IN (0,1,3)").await,
@@ -317,7 +317,7 @@ async fn sparse_override_gc_keeps_pins_and_sweeps_last_deletion() {
     let dirs = old.directories().unwrap();
     let snapshot = dirs.files.as_ref().unwrap();
     let object = snapshot.files().unwrap()[0]
-        .overrides()
+        .patches()
         .dynamic()
         .unwrap()
         .clone();
@@ -347,7 +347,7 @@ async fn sparse_override_gc_keeps_pins_and_sweeps_last_deletion() {
             .unwrap()
             .files()
             .unwrap()[0]
-            .overrides()
+            .patches()
             .dynamic()
             .is_none()
     );
@@ -387,12 +387,12 @@ async fn assignment_only_checkpoint_cuts_complete_mutation_prefixes() {
             .update(Update::new(cols(&[1], None, Some(&[Some(value)]))))
             .await
             .unwrap();
-        w.await_queryable(done.revision()).await.unwrap();
+        w.await_indexed(done.commit_point()).await.unwrap();
     }
     assert!(w.read_view().unwrap().roots().has_no_winners());
     for target in [3, 5, 6] {
         checkpoint(&w).await;
-        assert_eq!(w.progress().unwrap().checkpoint().revision, target);
+        assert_eq!(w.watermarks().unwrap().checkpointed().csn, target);
         assert_eq!(rows(&w, "").await, [(1, 9, Some("e".into()))]);
     }
     db.close().await.unwrap();
@@ -469,15 +469,15 @@ async fn multi_split_reversed_assignment_reads_only_the_missing_sibling() {
         .files()
         .unwrap();
     assert_eq!(files.len(), 1);
-    assert!(files[0].overrides().fixed().is_some());
+    assert!(files[0].patches().fixed().is_some());
     let hooks = &w.inner.service.queries.hooks.mutation;
     hooks.lock().unwrap().projections = Some(Vec::new());
     // The two long components fit only on different keys. Swapping the
     // fetched sibling slots reverses both decisions.
     w.update(update("a", vec!["a", &long])).await.unwrap();
-    let before = w.progress().unwrap().ingested();
+    let before = w.watermarks().unwrap().committed();
     assert!(w.update(update("a", vec![&long, "a"])).await.is_err());
-    assert_eq!(w.progress().unwrap().ingested(), before);
+    assert_eq!(w.watermarks().unwrap().committed(), before);
     let seen = hooks.lock().unwrap().projections.take().unwrap();
     assert_eq!(seen, [["b"], ["b"]]);
     db.close().await.unwrap();
@@ -541,7 +541,7 @@ async fn compaction_streams_and_remaps_multi_column_assignments() {
         .files()
         .unwrap();
     assert_eq!(files.len(), 1);
-    assert!(files[0].overrides().fixed().is_some());
+    assert!(files[0].patches().fixed().is_some());
     use crate::write::lanes::MaintenanceHost;
     crate::write::tests::until(|| w.inner.try_claim_maintenance()).await;
     w.inner.begin_maintenance_turn();
@@ -566,7 +566,7 @@ async fn compaction_streams_and_remaps_multi_column_assignments() {
     for part in keys.chunks(1024) {
         w.update(Update::new(batch(part, 3))).await.unwrap();
     }
-    w.await_queryable(w.progress().unwrap().ingested())
+    w.await_indexed(w.watermarks().unwrap().committed())
         .await
         .unwrap();
     crate::write::compaction::test_commit_limits(&w.inner, [u64::MAX, 16384, u64::MAX]);
@@ -579,7 +579,10 @@ async fn compaction_streams_and_remaps_multi_column_assignments() {
     );
     assert_eq!(orphans, 0);
     assert_eq!(repeats, 0, "overlapping compaction reads");
-    assert_eq!(w.read_view().unwrap().checkpoint(), view.checkpoint());
+    assert_eq!(
+        w.read_view().unwrap().checkpoint_csn(),
+        view.checkpoint_csn()
+    );
     w.discard_local_checkpoint().await.unwrap();
     let mut cursor = w
         .query(QueryRequest::new(
@@ -620,11 +623,11 @@ async fn historical_sparse_override_discards_hidden_predecessor() {
     })
     .await
     .unwrap();
-    let target = w.update(patch(20, "at-cut")).await.unwrap().revision();
-    w.await_queryable(target.clone()).await.unwrap();
+    let target = w.update(patch(20, "at-cut")).await.unwrap().commit_point();
+    w.await_indexed(target.clone()).await.unwrap();
     w.update(patch(20, "suffix")).await.unwrap();
     checkpoint(&w).await;
-    assert_eq!(w.progress().unwrap().checkpoint(), target);
+    assert_eq!(w.watermarks().unwrap().checkpointed(), target);
     assert_eq!(
         rows(&w, "WHERE id IN (10,20)").await,
         [(20, 20, Some("suffix".into()))]
@@ -652,7 +655,7 @@ async fn historical_sparse_override_discards_hidden_predecessor() {
             .unwrap()
             .files()
             .unwrap()[0]
-            .overrides()
+            .patches()
             .dynamic()
             .is_none()
     );
@@ -688,8 +691,8 @@ async fn assignment_charge_and_suffix_share_complete_window() {
             )))
             .await
             .unwrap()
-            .revision();
-        w.await_queryable(rev).await.unwrap();
+            .commit_point();
+        w.await_indexed(rev).await.unwrap();
     }
     let prior = w.read_view().unwrap();
     let before = prior.roots().updates();
@@ -711,12 +714,12 @@ async fn assignment_charge_and_suffix_share_complete_window() {
         .find(|f| f.name == "value")
         .unwrap()
         .id;
-    let (_, old, _) = before.assigned_rows(field, container).next().unwrap();
+    let (_, old, _) = before.patched_rows(field, container).next().unwrap();
     checkpoint(&w).await;
     let view = w.read_view().unwrap();
-    assert_eq!(view.queryable() - view.checkpoint(), 2);
+    assert_eq!(view.indexed_csn() - view.checkpoint_csn(), 2);
     let after = view.roots().updates();
-    let (_, new, _) = after.assigned_rows(field, container).next().unwrap();
+    let (_, new, _) = after.patched_rows(field, container).next().unwrap();
     assert!(Arc::ptr_eq(old, new));
     assert_eq!(
         rows(&w, "WHERE id=10").await,
@@ -762,7 +765,7 @@ async fn queued_build_yields_when_a_second_batch_arrives() {
         .await
         .unwrap();
     w.set_compaction_enabled(true).unwrap();
-    let ticket = w.request_compaction().unwrap();
+    let observer = w.request_compaction().unwrap();
     until(|| !service.compaction_queue.lock().unwrap().ready.is_empty()).await;
     let rev = w
         .update(Update::new(cols(
@@ -772,10 +775,10 @@ async fn queued_build_yields_when_a_second_batch_arrives() {
         )))
         .await
         .unwrap()
-        .revision();
-    w.await_queryable(rev).await.unwrap();
+        .commit_point();
+    w.await_indexed(rev).await.unwrap();
     drop(held);
-    let result = ticket.wait().await.unwrap();
+    let result = observer.wait().await.unwrap();
     w.inner.release_maintenance();
     assert!(result.compaction.is_none());
     db.close().await.unwrap();

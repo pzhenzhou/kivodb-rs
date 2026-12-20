@@ -15,7 +15,7 @@ use crate::catalog::{
     AnalyticsSpec, CatalogError, ColumnSpec, PhysicalLayoutSpec, TableSpec, ValueSpec,
 };
 use crate::common::config::{AnalyticsFormatLimits, SchemaLimits};
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::common::schema::ValueMode;
 
 /// Compiled result of one `CREATE TABLE` SQL statement, ready for `Catalog::create_table`.
@@ -242,9 +242,9 @@ fn lower_create_table(
     // of `parse_create_table` observe the exact same schema and layout rules.
     spec.clone()
         .compile(
-            LogIdentity {
+            TableHistory {
                 table_id: "validation".into(),
-                history_epoch: "validation".into(),
+                history_id: "validation".into(),
             },
             limits,
         )

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use super::checkpoint_state::{CheckpointState, CheckpointTicket};
+use super::checkpoint_state::{CheckpointState, PendingCheckpointBuild};
 use super::proposal::Bundle;
 use crate::checkpoint;
 use crate::checkpoint::compaction::catalog::{Accounting, Catalog, Generation};
@@ -17,7 +17,7 @@ mod lifecycle;
 pub use lifecycle::Lifecycle;
 
 use crate::common::config::CompactionConfig;
-use crate::common::identity::RevisionToken;
+use crate::common::identity::CommitPoint;
 use crate::domain::error::EngineError;
 use crate::resources::Lease;
 

@@ -7,7 +7,7 @@ use arrow_schema::{DataType, FieldRef, Schema, SchemaRef};
 use datafusion::common::ScalarValue;
 
 use super::Table;
-use crate::api::{Delete, EngineError, Put, Update, WriteTicket, Writer};
+use crate::api::{Delete, EngineError, PendingWrite, Put, Update, Writer};
 use crate::common::config::DynamicLimits;
 use crate::storage;
 use crate::write::WriteTable;
@@ -26,7 +26,7 @@ pub(super) struct Op {
 }
 
 impl Op {
-    pub fn submit(&self, table: &WriteTable) -> Result<WriteTicket, EngineError> {
+    pub fn submit(&self, table: &WriteTable) -> Result<PendingWrite, EngineError> {
         let records = self.batch.clone();
         match self.kind {
             Kind::Put => table.try_submit_put(Put {

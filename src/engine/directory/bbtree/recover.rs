@@ -12,7 +12,7 @@ use super::local::Installed;
 use super::persist::{self, Remote};
 use super::{BbtreeDirectory, ExactResources, decode};
 use crate::common::config::ArtifactCaps;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::directory::Generation;
 use crate::domain::error::EngineError;
 use crate::domain::failure;
@@ -26,8 +26,8 @@ pub(crate) trait Source: Send + Sync {
     fn read(&self, object: Arc<ObjectRef>) -> BoxFuture<'_, Result<Bytes, EngineError>>;
 }
 pub(crate) struct Request {
-    pub identity: LogIdentity,
-    pub generation: u64,
+    pub identity: TableHistory,
+    pub generation: crate::common::identity::ManifestGeneration,
     pub checkpoint: u64,
     pub remote: Remote,
     pub directory: PathBuf,

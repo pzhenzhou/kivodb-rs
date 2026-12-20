@@ -5,7 +5,7 @@ use crate::storage::{ValidatedBatch, batch_validation_probe};
 fn trusted_wal_skips_only_array_validation_and_preserves_wire_bytes() {
     for materialized in [false, true] {
         let record = fixtures().remove(0);
-        let RecordBody::Data {
+        let CommitBody::Data {
             operation_id,
             request_digest,
             mutations,
@@ -59,7 +59,7 @@ fn trusted_wal_skips_only_array_validation_and_preserves_wire_bytes() {
 #[test]
 fn trusted_wal_still_rejects_mutation_payload_mismatch() {
     let record = fixtures().remove(0);
-    let RecordBody::Data {
+    let CommitBody::Data {
         operation_id,
         request_digest,
         mutations,
@@ -133,7 +133,7 @@ fn malformed_arrow_cannot_enter_trusted_batch_or_ordinary_wal() {
 #[test]
 fn ordinary_wal_rejects_bad_headers_before_scanning_arrays() {
     let record = fixtures().remove(0);
-    let RecordBody::Data {
+    let CommitBody::Data {
         request_digest,
         mutations,
         payload,
@@ -162,7 +162,7 @@ fn ordinary_wal_rejects_bad_headers_before_scanning_arrays() {
 
 #[test]
 fn selected_payload_transfers_the_original_mutation_allocation() {
-    let RecordBody::Data {
+    let CommitBody::Data {
         operation_id,
         request_digest,
         mutations,
@@ -187,7 +187,7 @@ fn selected_payload_transfers_the_original_mutation_allocation() {
     let prepared = PutPayload::validated(input, &WalConfig::default()).unwrap();
     assert_eq!(prepared.primary_keys().next().unwrap().as_ptr(), key);
     prepared.finalize(result.clone()).unwrap();
-    let RecordBody::Data { mutations, .. } = prepared.into_record(result).body else {
+    let CommitBody::Data { mutations, .. } = prepared.into_record(result).body else {
         unreachable!()
     };
     assert_eq!(mutations.as_ptr(), allocation);
@@ -198,7 +198,7 @@ fn selected_payload_transfers_the_original_mutation_allocation() {
 fn assignment_envelope_requires_identity_bijection_and_matching_count() {
     let mut record = fixtures().remove(0);
     let config = WalConfig::default();
-    let RecordBody::Data {
+    let CommitBody::Data {
         mutations,
         effect_digest,
         payload,
@@ -209,7 +209,7 @@ fn assignment_envelope_requires_identity_bijection_and_matching_count() {
     };
     mutations.truncate(2);
     for (i, m) in mutations.iter_mut().enumerate() {
-        m.kind = MutationKind::Assign;
+        m.kind = MutationKind::Patch;
         m.primary_key = vec![1];
         m.payload_row = Some(i as u64);
     }
@@ -228,7 +228,7 @@ fn assignment_envelope_requires_identity_bijection_and_matching_count() {
     codec::decode(&identity(), 1, &bytes, &config).unwrap();
     for fault in 0..4 {
         let mut bad = record.clone();
-        let RecordBody::Data {
+        let CommitBody::Data {
             mutations,
             result,
             payload,

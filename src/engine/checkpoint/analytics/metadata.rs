@@ -337,7 +337,7 @@ mod tests {
             .map(|i| super::super::sort::Row {
                 cluster: vec![1],
                 primary: vec![i as u8],
-                revision: 1,
+                csn: 1,
                 mutation: i,
                 payload_row: i,
             })
@@ -382,9 +382,9 @@ mod statistics_tests {
         let spec:crate::catalog::TableSpec=serde_json::from_value(serde_json::json!({"name":"stats","columns":{"id":{"type":"uint64"}},"keys":{"pk":["id"]},"primary_key":"pk","value":{"mode":"nested","nullable":true,"fields":{"s":{"type":"int64","nullable":true}}}})).unwrap();
         let definition = spec
             .compile(
-                crate::api::LogIdentity {
+                crate::api::TableHistory {
                     table_id: "t".into(),
-                    history_epoch: "h".into(),
+                    history_id: "h".into(),
                 },
                 &Default::default(),
             )
@@ -482,7 +482,7 @@ mod statistics_tests {
             ),
             sparse: reference(ObjectKind::Sparse),
             blooms: Default::default(),
-            overrides: Default::default(),
+            patches: Default::default(),
             pk_covered: true,
             statistics: stats.clone(),
         };
@@ -526,9 +526,9 @@ mod statistics_tests {
         .unwrap();
         let definition = spec
             .compile(
-                crate::api::LogIdentity {
+                crate::api::TableHistory {
                     table_id: "t".into(),
-                    history_epoch: "h".into(),
+                    history_id: "h".into(),
                 },
                 &Default::default(),
             )
@@ -648,9 +648,9 @@ mod statistics_tests {
         .unwrap();
         let definition = spec
             .compile(
-                crate::api::LogIdentity {
+                crate::api::TableHistory {
                     table_id: "t".into(),
-                    history_epoch: "h".into(),
+                    history_id: "h".into(),
                 },
                 &limits,
             )

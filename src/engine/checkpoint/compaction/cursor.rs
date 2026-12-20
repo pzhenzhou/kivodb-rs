@@ -127,7 +127,7 @@ impl Cursor {
         let total = batch.rows.num_rows();
         let source_bytes = batch.rows.get_array_memory_size() as u64
             + (batch.ordinals.capacity() * size_of::<u64>()
-                + batch.stamps.capacity() * size_of::<crate::common::identity::VersionStamp>())
+                + batch.stamps.capacity() * size_of::<crate::common::identity::MutationStamp>())
                 as u64;
         let mut limit = self.request.output_bytes;
         let mut footprint = source_bytes;
@@ -168,7 +168,7 @@ impl Cursor {
                 rows.push(crate::checkpoint::analytics::sort::Row {
                     cluster: ordering.key.as_bytes().to_vec(),
                     primary: key.key.as_bytes().to_vec(),
-                    revision: stamp.revision,
+                    csn: stamp.csn,
                     mutation: stamp.mutation_ordinal,
                     payload_row: 0,
                 });
@@ -183,8 +183,8 @@ impl Cursor {
         for (&ordinal, row) in batch.ordinals[offset..end].iter().zip(&rows) {
             let cluster = row.cluster.as_slice();
             if ordinal >= file.row_count()
-                || row.revision == 0
-                || row.revision > self.request.snapshot.checkpoint
+                || row.csn == 0
+                || row.csn > self.request.snapshot.checkpoint
                 || self
                     .last
                     .as_ref()

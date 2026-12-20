@@ -270,7 +270,7 @@ async fn t8_limit_stops_base_admission_after_visible_tail() {
 async fn repeated_eligible_scan_reuses_physical_columns_after_an_indexed_delete() {
     use arrow_schema::{Field, Schema};
 
-    use crate::api::{Delete, QueryableTracker, Writer};
+    use crate::api::{Delete, IndexTracker, Writer};
     let mut fixture = Fixture::new(8192).await;
     fixture.append(1024, true).await;
     let request = "SELECT id, v FROM scan_model WHERE v = 1";
@@ -316,7 +316,7 @@ async fn repeated_eligible_scan_reuses_physical_columns_after_an_indexed_delete(
     let deleted = fixture.table.delete(Delete::new(keys)).await.unwrap();
     fixture
         .table
-        .await_queryable(deleted.revision())
+        .await_indexed(deleted.commit_point())
         .await
         .unwrap();
     let mut changed = fixture.context(1).await;

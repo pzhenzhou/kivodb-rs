@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{availability, batch, s3_store};
-use crate::api::{QueryableTracker, Writer};
+use crate::api::{IndexTracker, Writer};
 use crate::database::Database;
 use crate::directory::bbtree::{BbtreeDirectory, local};
 use crate::object_store::{
@@ -117,7 +117,7 @@ pub(super) async fn run(rows: u64) {
             ))
             .await
             .unwrap();
-        table.await_queryable(put.revision()).await.unwrap();
+        table.await_indexed(put.commit_point()).await.unwrap();
         if (start + 512) % 8192 == 0 || start + 512 >= rows {
             table.request_checkpoint().unwrap().wait().await.unwrap();
             table.publish_checkpoint().unwrap().wait().await.unwrap();
@@ -167,13 +167,10 @@ pub(super) async fn run(rows: u64) {
     }
     assert_eq!(bytes, expected_bytes);
     assert_eq!(counted.shard_gets.load(Ordering::Relaxed), expected_shards);
-    assert_eq!(
-        recovered.progress().unwrap().queryable().revision,
-        checkpoint
-    );
+    assert_eq!(recovered.watermarks().unwrap().indexed().csn, checkpoint);
     assert!(bytes <= 1 << 30);
     assert!(elapsed <= Duration::from_secs(60));
     let put = recovered.put(batch(vec![4])).await.unwrap();
-    assert_eq!(put.original.revision, checkpoint + 1);
+    assert_eq!(put.original.csn, checkpoint + 1);
     db.close().await.unwrap();
 }

@@ -6,7 +6,7 @@ use tokio::sync::{Notify, watch};
 use super::*;
 
 struct Entry {
-    identity: LogIdentity,
+    identity: TableHistory,
     after: u64,
     runtime: Option<Arc<TableRuntime>>,
     drained: bool,
@@ -14,8 +14,8 @@ struct Entry {
 }
 pub(super) struct Owner {
     queue: Mutex<VecDeque<Entry>>,
-    known: Mutex<HashSet<LogIdentity>>,
-    tables: Arc<Mutex<HashMap<LogIdentity, Arc<TableRuntime>>>>,
+    known: Mutex<HashSet<TableHistory>>,
+    tables: Arc<Mutex<HashMap<TableHistory, Arc<TableRuntime>>>>,
     wal: Arc<WalStore>,
     writers: Arc<WriteService>,
     stopped: AtomicBool,
@@ -25,7 +25,7 @@ pub(super) struct Owner {
 impl Owner {
     pub fn start(
         wal: Arc<WalStore>,
-        tables: Arc<Mutex<HashMap<LogIdentity, Arc<TableRuntime>>>>,
+        tables: Arc<Mutex<HashMap<TableHistory, Arc<TableRuntime>>>>,
         writers: Arc<WriteService>,
     ) -> Arc<Self> {
         let owner = Arc::new(Self {
@@ -53,7 +53,7 @@ impl Owner {
         owner
     }
 
-    pub fn enqueue(&self, identity: LogIdentity, after: u64, runtime: Option<Arc<TableRuntime>>) {
+    pub fn enqueue(&self, identity: TableHistory, after: u64, runtime: Option<Arc<TableRuntime>>) {
         if !self
             .known
             .lock()
@@ -75,14 +75,14 @@ impl Owner {
         self.wake.notify_one();
     }
 
-    pub fn remember(&self, identity: LogIdentity) {
+    pub fn remember(&self, identity: TableHistory) {
         self.known
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(identity);
     }
 
-    pub fn identities(&self) -> HashSet<LogIdentity> {
+    pub fn identities(&self) -> HashSet<TableHistory> {
         self.known.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 

@@ -14,7 +14,7 @@ impl<S: MetadataObjects> DeletionSource for ObjectReader<S> {
             let (start, end) = selection_span(file.row_count(), r.number).map_err(format_error)?;
             let domain = Domain::new(
                 r.snapshot.identity.table_id.clone(),
-                r.snapshot.identity.history_epoch.clone(),
+                r.snapshot.identity.history_id.clone(),
                 DomainKind::File(file.file_id().into()),
                 file.row_count(),
             )

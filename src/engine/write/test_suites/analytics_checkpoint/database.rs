@@ -10,7 +10,7 @@ use super::reader::Reader;
 use crate::RuntimeObjects;
 use crate::catalog::{CatalogError, MetadataObjects};
 use crate::common::config::KivoConfig;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::domain::error::EngineError;
 use crate::storage::analytics::HistoryFormat;
 use crate::storage::analytics::file_write::DataObjects;
@@ -98,7 +98,7 @@ impl<S: MetadataObjects + DataObjects + 'static> Database<S> {
         Ok(Self { database })
     }
 
-    pub fn writer(&self, identity: &LogIdentity) -> Result<WriteTable, EngineError> {
+    pub fn writer(&self, identity: &TableHistory) -> Result<WriteTable, EngineError> {
         let table = self.database.writer(identity)?;
         let available = table
             .inner
@@ -139,7 +139,7 @@ mod routing_tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
-    use crate::api::{OperationState, OperationTracker, Put, QueryableTracker, Writer};
+    use crate::api::{IndexTracker, OperationState, OperationTracker, Put, Writer};
     use crate::catalog::{CreateOptions, TableSpec};
     use crate::object_store::{
         Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey, ReadTarget, VerifiedBytes,
@@ -322,7 +322,7 @@ mod routing_tests {
                     })
                     .await
                     .unwrap();
-                table.await_queryable(put.revision()).await.unwrap();
+                table.await_indexed(put.commit_point()).await.unwrap();
                 table.request_checkpoint().unwrap().wait().await.unwrap();
                 table.publish_checkpoint().unwrap().wait().await.unwrap();
                 table.discard_local_checkpoint().await.unwrap();
@@ -333,7 +333,7 @@ mod routing_tests {
                         .lock()
                         .unwrap()
                         .runs
-                        .trim_results(put.original.revision),
+                        .trim_results(put.original.csn),
                 );
                 cancelled_lookup_retains_its_budget(&table, put.operation.clone()).await;
                 let resolved = table
@@ -459,7 +459,7 @@ mod routing_tests {
                 })
                 .await
                 .unwrap();
-            table.await_queryable(put.revision()).await.unwrap();
+            table.await_indexed(put.commit_point()).await.unwrap();
             table.request_checkpoint().unwrap().wait().await.unwrap();
             table.publish_checkpoint().unwrap().wait().await.unwrap();
             table.discard_local_checkpoint().await.unwrap();
@@ -597,8 +597,8 @@ mod routing_tests {
             retention: files.retention.clone(),
         }));
         let key = crate::index::EncodedKey::from_record(&vec![1; max]).unwrap();
-        let stamp = crate::common::identity::VersionStamp {
-            revision: 1,
+        let stamp = crate::common::identity::MutationStamp {
+            csn: 1,
             mutation_ordinal: 0,
         };
         let exact = MemoryExact::empty(snap.identity.clone(), Generation(snap.generation - 1));

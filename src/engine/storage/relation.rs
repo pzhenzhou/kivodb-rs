@@ -80,7 +80,7 @@ impl ValidatedBatch {
     }
 
     /// Keep matched rows of the declared non-locator columns in request order.
-    pub(crate) fn assignment(&self, def: &TableDef, rows: UInt64Array) -> Result<Self, ArrowError> {
+    pub(crate) fn patch(&self, def: &TableDef, rows: UInt64Array) -> Result<Self, ArrowError> {
         let primary = def.key(def.primary_key()).expect("validated primary key");
         let mut fields = Vec::new();
         let mut columns = Vec::new();

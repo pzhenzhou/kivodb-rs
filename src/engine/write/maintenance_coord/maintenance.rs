@@ -14,7 +14,7 @@ use super::table_core::{
 };
 use super::{checkpointing, compaction, garbage, indexing, input, publication};
 use crate::api::CheckpointPhase;
-use crate::common::identity::RevisionToken;
+use crate::common::identity::CommitPoint;
 use crate::domain::error::{EngineError, RetryClass};
 use crate::visibility::ReadView;
 use crate::wal::ReclaimBoundary;
@@ -29,17 +29,17 @@ pub struct WalRetention {
 }
 
 impl WalRetention {
-    pub fn advance(&self, safe: RevisionToken) -> Result<(), EngineError> {
+    pub fn advance(&self, safe: CommitPoint) -> Result<(), EngineError> {
         let table = self.table.upgrade().ok_or(EngineError::Closed)?;
-        if &safe.identity != table.definition.identity() {
+        if &safe.history != table.definition.identity() {
             return Err(input::invalid("consumer history mismatch"));
         }
         let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-        if safe.revision > p.runs.ingested_revision() {
+        if safe.csn > p.runs.committed_csn() {
             return Err(input::invalid("consumer exceeds ingestion"));
         }
         let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-        m.advance_consumer(self.id, safe.revision)?;
+        m.advance_consumer(self.id, safe.csn)?;
         drop(m);
         drop(p);
         table.service.maintenance_lane.request(&table);
@@ -62,17 +62,17 @@ impl Drop for WalRetention {
 
 pub(super) fn retain_wal(
     table: &Arc<Table>,
-    safe: RevisionToken,
+    safe: CommitPoint,
 ) -> Result<WalRetention, EngineError> {
     available(table)?;
-    if &safe.identity != table.definition.identity() {
+    if &safe.history != table.definition.identity() {
         return Err(input::invalid("consumer history mismatch"));
     }
     let p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
     let mut m = table.maintenance.lock().unwrap_or_else(|e| e.into_inner());
     let id = m.retain_consumer(
-        safe.revision,
-        p.runs.ingested_revision(),
+        safe.csn,
+        p.runs.committed_csn(),
         table.service.config.write.pending_capacity,
     )?;
     Ok(WalRetention {
@@ -97,10 +97,10 @@ pub(super) fn sample(table: &Table) -> MaintenanceSample {
         sample.gc_report = gc.report.clone();
         sample.gc_retry = gc.retry.snapshot();
     }
-    let c = p.1.checkpoint();
-    let q = p.1.queryable();
+    let c = p.1.checkpoint_csn();
+    let q = p.1.indexed_csn();
     let lag = p.0.lag_metrics(c, q);
-    sample.queryable_lag = lag.queryable_lag;
+    sample.index_lag = lag.index_lag;
     sample.checkpoint_lag = lag.checkpoint_lag;
     sample.uncheckpointed_bytes += lag.uncheckpointed_bytes;
     sample.oldest_uncheckpointed_age = sample
@@ -123,12 +123,12 @@ pub(super) fn sample(table: &Table) -> MaintenanceSample {
         .filter(|(_, (w, _, _))| w.strong_count() == 0)
         .map(|(r, _)| *r)
         .collect();
-    for revision in dead {
+    for csn in dead {
         table
             .maintenance
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove_retired(revision);
+            .remove_retired(csn);
     }
 
     table
@@ -314,7 +314,7 @@ pub(super) async fn turn(table: &Arc<Table>) {
     // Release covered memory independently of physical WAL consumer retention.
     let removed = {
         let mut p = table.publication.lock().unwrap_or_else(|e| e.into_inner());
-        let c = p.index.view.checkpoint();
+        let c = p.index.view.checkpoint_csn();
         let removed = p.runs.trim(c);
         table
             .maintenance
@@ -340,9 +340,9 @@ pub(super) async fn turn(table: &Arc<Table>) {
         .unwrap_or_else(|e| e.into_inner())
         .next_reclaim_boundary(c);
     if let Some(boundary) = boundary {
-        let token = RevisionToken {
-            identity: table.definition.identity().clone(),
-            revision: boundary,
+        let point = CommitPoint {
+            history: table.definition.identity().clone(),
+            csn: boundary,
         };
         #[cfg(test)]
         let fail = table
@@ -359,16 +359,16 @@ pub(super) async fn turn(table: &Arc<Table>) {
                     ),
                 ));
             }
-            let ticket = match table.service.wal.try_reclaim(ReclaimBoundary {
-                safe_through: token,
+            let observer = match table.service.wal.try_reclaim(ReclaimBoundary {
+                safe_through: point,
             }) {
-                Ok(ticket) => ticket,
+                Ok(observer) => observer,
                 Err(crate::wal::MaintenanceAdmission::Busy) => return Ok(None),
                 Err(crate::wal::MaintenanceAdmission::Rejected(error)) => {
                     return Err(wal_error(error));
                 }
             };
-            let result = ticket.wait().await;
+            let result = observer.wait().await;
             if matches!(result, Err(crate::wal::WalError::Failed)) {
                 mark_service_failed(&table.service);
             }
@@ -590,7 +590,7 @@ fn result_records(runs: &RunStore, view: &ReadView) -> usize {
             crate::storage::analytics::SubtreeSummary::Count(count) => *count as usize,
             _ => 0,
         });
-    persisted.saturating_add(runs.uncheckpointed_result_count(view.checkpoint()))
+    persisted.saturating_add(runs.uncheckpointed_result_count(view.checkpoint_csn()))
 }
 
 fn aggregate_pressure(e: &EngineError) -> bool {

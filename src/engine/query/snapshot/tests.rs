@@ -88,7 +88,7 @@ fn b2_selection_rejects_invalid_page_and_small_budget() {
 
 #[test]
 fn t7_covered_deletion_and_overlay_union_matches_model() {
-    use crate::common::identity::VersionStamp;
+    use crate::common::identity::MutationStamp;
     use crate::format::page::FileKey;
     use crate::index::IndexSnapshot;
     use crate::index::base::BaseLocation;
@@ -192,8 +192,8 @@ fn t7_covered_deletion_and_overlay_union_matches_model() {
                     .hide_base(
                         &definition,
                         &BaseLocation {
-                            stamp: VersionStamp {
-                                revision: 1,
+                            stamp: MutationStamp {
+                                csn: 1,
                                 mutation_ordinal: 0,
                             },
                             file_key: FileKey::from_file(state.data()),

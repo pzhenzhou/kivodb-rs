@@ -7,7 +7,7 @@ use tokio::time::timeout;
 
 use super::{Hold, Memory, batch, bind, close, configured, create_table, fixture, until};
 use crate::api::{
-    CheckpointPhase, CheckpointTracker, Delete, QueryableTracker, ServiceLifecycle, Writer,
+    CheckpointPhase, CheckpointTracker, Delete, IndexTracker, ServiceLifecycle, Writer,
 };
 use crate::common::config::AnalyticsFormatLimits;
 use crate::database::Database;
@@ -16,8 +16,8 @@ use crate::index::base::{PkRequest, PkResults, PkSnapshot};
 use crate::write::{WriteTable, analytics_tests};
 
 async fn indexed(t: &WriteTable, ids: Vec<i64>) {
-    let r = t.put(batch(ids)).await.unwrap().revision();
-    timeout(Duration::from_secs(5), t.await_queryable(r))
+    let r = t.put(batch(ids)).await.unwrap().commit_point();
+    timeout(Duration::from_secs(5), t.await_indexed(r))
         .await
         .unwrap()
         .unwrap();
@@ -48,18 +48,18 @@ async fn advancing_holds_keep_q_live_and_retain_the_old_view() {
             &t.inner.publication_hooks
         };
         hook.arm(phase);
-        let ticket = t.publish_checkpoint().unwrap();
+        let waiter = t.publish_checkpoint().unwrap();
         until(|| hook.entered.load(Ordering::Acquire)).await;
         indexed(t, vec![2, 3]).await;
         indexed(t, vec![4]).await;
         let old = t.read_view().unwrap();
-        assert_eq!((old.checkpoint(), old.queryable()), (0, 3));
+        assert_eq!((old.checkpoint_csn(), old.indexed_csn()), (0, 3));
         assert!(t.inner.publication.lock().unwrap().index.pause.is_none());
         assert!(t.checkpoint_sample().pause_age.is_none());
         hook.release.notify_one();
-        assert_eq!(ticket.wait().await.unwrap().revision, 1);
+        assert_eq!(waiter.wait().await.unwrap().csn, 1);
         let view = t.read_view().unwrap();
-        assert_eq!((view.checkpoint(), view.queryable()), (1, 3));
+        assert_eq!((view.checkpoint_csn(), view.indexed_csn()), (1, 3));
         assert_eq!(view.roots().charged_revisions(), [2, 3]);
         assert_eq!(view.roots().winners().len(), 3);
         assert_eq!(old.roots().winners().len(), 4);
@@ -84,7 +84,7 @@ async fn four_late_anchors_and_busy_locks_keep_the_completed_prefix() {
     build(t).await;
     let hook = &t.inner.publication_hooks;
     hook.arm(Hold::Switch);
-    let ticket = t.publish_checkpoint().unwrap();
+    let waiter = t.publish_checkpoint().unwrap();
     let mut scans = Vec::new();
     for i in 0..4 {
         until(|| hook.entered.load(Ordering::Acquire)).await;
@@ -112,7 +112,7 @@ async fn four_late_anchors_and_busy_locks_keep_the_completed_prefix() {
     hook.busy.store(6, Ordering::Release);
     hook.advisory.store(true, Ordering::Release);
     hook.release.notify_one();
-    ticket.wait().await.unwrap();
+    waiter.wait().await.unwrap();
     let s = t.checkpoint_sample().local;
     println!("races {s:?}");
     assert!(s.switch_races >= 4 && s.lock_yields >= 6);
@@ -131,9 +131,9 @@ async fn four_late_anchors_and_busy_locks_keep_the_completed_prefix() {
     assert_eq!(memory.attempts.lock().unwrap().len(), 1);
     {
         let p = t.inner.publication.lock().unwrap();
-        assert_eq!(p.index.anchors.front().unwrap().queryable, 2);
-        assert_eq!(p.index.anchors.back().unwrap().queryable, 5);
-        assert_eq!(p.index.view.checkpoint(), 1);
+        assert_eq!(p.index.anchors.front().unwrap().indexed_csn, 2);
+        assert_eq!(p.index.anchors.back().unwrap().indexed_csn, 5);
+        assert_eq!(p.index.view.checkpoint_csn(), 1);
     }
     close(&service, &tables).await;
 }
@@ -154,22 +154,23 @@ async fn stalled_install_keeps_one_ticket_and_frees_the_build_slot() {
         let queued = b.request_checkpoint().unwrap();
         let hook = &a.inner.publication_hooks;
         hook.arm(CheckpointPhase::Install);
-        let ticket = a.publish_checkpoint().unwrap();
+        let waiter = a.publish_checkpoint().unwrap();
         until(|| hook.entered.load(Ordering::Acquire)).await;
         timeout(Duration::from_secs(5), queued.wait())
             .await
             .unwrap()
             .unwrap();
-        let id = ticket.publication_id.clone();
+        let id = waiter.publication_id.clone();
         let joined = a.resume_publication(&id).unwrap();
         hook.interrupts
             .store(if expire { 1 } else { 3 }, Ordering::Release);
         hook.expire.store(expire, Ordering::Release);
         hook.release.notify_one();
         for result in [
-            ticket.wait().await,
+            waiter.wait().await,
             joined.wait().await,
-            a.await_checkpoint(a.progress().unwrap().queryable()).await,
+            a.await_checkpointed(a.watermarks().unwrap().indexed())
+                .await,
         ] {
             assert!(
                 matches!(result, Err(EngineError::LocalInstallStalled { .. })),
@@ -181,14 +182,14 @@ async fn stalled_install_keeps_one_ticket_and_frees_the_build_slot() {
             if expire { 1 } else { 3 }
         );
         indexed(a, vec![3]).await;
-        assert_eq!(a.progress().unwrap().checkpoint().revision, 0);
+        assert_eq!(a.watermarks().unwrap().checkpointed().csn, 0);
         if expire {
             a.resume_publication(&id).unwrap().wait().await.unwrap();
         } else {
             let report = a.close().await.unwrap();
             assert!(report.failures.is_empty(), "{report:?}");
         }
-        assert_eq!(a.progress().unwrap().checkpoint().revision, 1);
+        assert_eq!(a.watermarks().unwrap().checkpointed().csn, 1);
         assert_eq!(memory.attempts.lock().unwrap().len(), 1);
         close(&service, &tables).await;
     }
@@ -228,12 +229,12 @@ async fn failed_second_lookup_resumes_inside_the_revision() {
     let memory = bind(t, &c).await;
     build(t).await;
     memory.response.arm(CheckpointPhase::Publish);
-    let ticket = t.publish_checkpoint().unwrap();
+    let waiter = t.publish_checkpoint().unwrap();
     until(|| memory.response.entered.load(Ordering::Acquire)).await;
     indexed(t, vec![1, 1, 2, 3]).await;
     let delete = |ids| Delete::new(batch(ids).records.project(&[0]).unwrap());
-    let r = t.delete(delete(vec![99])).await.unwrap().revision();
-    t.await_queryable(r).await.unwrap();
+    let r = t.delete(delete(vec![99])).await.unwrap().commit_point();
+    t.await_indexed(r).await.unwrap();
     let source = Arc::new(FailSecond {
         second: Default::default(),
         resume: Default::default(),
@@ -256,7 +257,7 @@ async fn failed_second_lookup_resumes_inside_the_revision() {
         (1, 1, c.analytics_tree.keys_per_chunk, 1)
     );
     source.resume.notify_one();
-    ticket.wait().await.unwrap();
+    waiter.wait().await.unwrap();
     let view = t.read_view().unwrap();
     assert_eq!(view.roots().charged_revisions(), [2, 3]);
     assert_eq!(view.roots().winners().len(), 3);
@@ -291,9 +292,9 @@ async fn same_checkpoint_rewrite_keeps_pause_until_current_is_known() {
     t.set_compaction_enabled(true).unwrap();
     let ready = t.request_compaction().unwrap().wait().await.unwrap();
     memory.mode.store(1, Ordering::Release);
-    let ticket = t.publish_checkpoint().unwrap();
+    let waiter = t.publish_checkpoint().unwrap();
     assert!(matches!(
-        ticket.wait().await,
+        waiter.wait().await,
         Err(EngineError::PublicationUnknown { .. })
     ));
     assert!(t.inner.publication.lock().unwrap().index.pause.is_some());
@@ -391,12 +392,12 @@ async fn drop_rejects_undispatched_work_and_drains_a_dispatched_cas() {
             &t.inner.publication_hooks
         };
         hook.arm(phase);
-        let ticket = t.publish_checkpoint().unwrap();
+        let waiter = t.publish_checkpoint().unwrap();
         until(|| hook.entered.load(Ordering::Acquire)).await;
         t.begin_drop("op".into()).unwrap();
         t.commit_drop();
         hook.release.notify_one();
-        let result = ticket.wait().await;
+        let result = waiter.wait().await;
         if phase == Hold::Phase(CheckpointPhase::PrepareInstall) {
             assert!(
                 matches!(
@@ -407,7 +408,7 @@ async fn drop_rejects_undispatched_work_and_drains_a_dispatched_cas() {
             );
             assert!(memory.attempts.lock().unwrap().is_empty());
         } else {
-            assert_eq!(result.unwrap().revision, 1);
+            assert_eq!(result.unwrap().csn, 1);
             assert_eq!(memory.attempts.lock().unwrap().len(), 1);
         }
         let _report = t.close().await.unwrap();
@@ -435,7 +436,7 @@ async fn cleanup_debt_releases_the_next_table_before_local_completion() {
     let saved = path.with_extension("saved");
     memory.response.arm(CheckpointPhase::Publish);
     a.inner.publication_hooks.arm(CheckpointPhase::Install);
-    let ticket = a.publish_checkpoint().unwrap();
+    let waiter = a.publish_checkpoint().unwrap();
     until(|| memory.response.entered.load(Ordering::Acquire)).await;
     std::fs::rename(&path, &saved).unwrap();
     std::fs::write(&path, b"obstruction").unwrap();
@@ -455,9 +456,9 @@ async fn cleanup_debt_releases_the_next_table_before_local_completion() {
     assert!(a.checkpoint_sample().local_directory.is_none());
     assert!(!path.exists());
     b.publish_checkpoint().unwrap().wait().await.unwrap();
-    assert_eq!(a.progress().unwrap().checkpoint().revision, 0);
+    assert_eq!(a.watermarks().unwrap().checkpointed().csn, 0);
     a.inner.publication_hooks.release.notify_one();
-    ticket.wait().await.unwrap();
+    waiter.wait().await.unwrap();
     close(&service, &tables).await;
 }
 
@@ -495,7 +496,7 @@ async fn capacity_deferral_keeps_demand_without_an_observer() {
         .interrupts
         .store(2, Ordering::Release);
     drop(reservation);
-    until(|| t.progress().unwrap().checkpoint().revision == 1).await;
+    until(|| t.watermarks().unwrap().checkpointed().csn == 1).await;
     assert_eq!(memory.attempts.lock().unwrap().len(), 1);
     assert_eq!(t.checkpoint_sample().builds, 2);
     close(&service, &tables).await;
@@ -517,21 +518,17 @@ async fn real_time_increment_rebuilds_on_equal_q_switch_with_ingested_only_appen
     build(&t).await;
     let hook = &t.inner.publication_hooks;
     hook.arm(Hold::Switch);
-    let ticket = t.publish_checkpoint().unwrap();
+    let waiter = t.publish_checkpoint().unwrap();
     until(|| hook.entered.load(Ordering::Acquire)).await;
     t.hold_index_builds();
-    let last = t.put(batch(vec![2, 3])).await.unwrap().revision();
+    let last = t.put(batch(vec![2, 3])).await.unwrap().commit_point();
     let sql = "SELECT id, variant_to_json(value) FROM delta ORDER BY id";
     let old = t.query(QueryRequest::new(sql)).await.unwrap();
     hook.release.notify_one();
-    ticket.wait().await.unwrap();
-    let p = t.progress().unwrap();
+    waiter.wait().await.unwrap();
+    let p = t.watermarks().unwrap();
     assert_eq!(
-        (
-            p.checkpoint().revision,
-            p.queryable().revision,
-            p.ingested().revision
-        ),
+        (p.checkpointed().csn, p.indexed().csn, p.committed().csn),
         (1, 1, 2)
     );
     assert_eq!(t.checkpoint_sample().local.switch_races, 0);
@@ -539,7 +536,7 @@ async fn real_time_increment_rebuilds_on_equal_q_switch_with_ingested_only_appen
     check_rows(t.query(QueryRequest::new(sql)).await.unwrap(), &[1, 2, 3]).await;
     check_rows(old, &[1, 2, 3]).await;
     t.release_index_builds();
-    t.await_queryable(last).await.unwrap();
+    t.await_indexed(last).await.unwrap();
     check_rows(t.query(indexed_query(sql)).await.unwrap(), &[1, 2, 3]).await;
     db.close().await.unwrap();
 }
@@ -599,13 +596,13 @@ async fn stale_lookup_cannot_fail_a_new_base() {
     bind(t, &c).await;
     build(t).await;
     let hold = hold_lookup(t, 0);
-    let next = t.put(batch(vec![2, 3])).await.unwrap().revision();
+    let next = t.put(batch(vec![2, 3])).await.unwrap().commit_point();
     timeout(Duration::from_secs(5), hold.entered.notified())
         .await
         .unwrap();
     t.publish_checkpoint().unwrap().wait().await.unwrap();
     hold.release.notify_one();
-    timeout(Duration::from_secs(5), t.await_queryable(next))
+    timeout(Duration::from_secs(5), t.await_indexed(next))
         .await
         .unwrap()
         .unwrap();
@@ -628,7 +625,7 @@ async fn fixed_endpoint_keeps_foreground_live_during_private_lookup() {
     build(t).await;
     let hold = hold_lookup(t, 1);
     memory.response.arm(CheckpointPhase::Publish);
-    let ticket = t.publish_checkpoint().unwrap();
+    let waiter = t.publish_checkpoint().unwrap();
     until(|| memory.response.entered.load(Ordering::Acquire)).await;
     indexed(t, vec![2]).await;
     memory.response.release.notify_one();
@@ -649,9 +646,9 @@ async fn fixed_endpoint_keeps_foreground_live_during_private_lookup() {
     indexed(t, vec![3]).await;
     indexed(t, vec![4]).await;
     assert!(t.inner.publication.lock().unwrap().index.pause.is_none());
-    assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
+    assert_eq!(t.watermarks().unwrap().checkpointed().csn, 0);
     hold.release.notify_one();
-    ticket.wait().await.unwrap();
+    waiter.wait().await.unwrap();
     assert_eq!(t.checkpoint_sample().local.completed_h, 4);
     assert_eq!(t.checkpoint_sample().local.slices, 3);
     assert_eq!(memory.attempts.lock().unwrap().len(), 1);
@@ -673,10 +670,10 @@ async fn exhausted_workspace_rounds_keep_the_confirmed_owner_without_observers()
     build(t).await;
     let hook = &t.inner.publication_hooks;
     hook.arm(CheckpointPhase::Install);
-    let ticket = t.publish_checkpoint().unwrap();
+    let waiter = t.publish_checkpoint().unwrap();
     until(|| hook.entered.load(Ordering::Acquire)).await;
-    let id = ticket.publication_id.clone();
-    drop(ticket);
+    let id = waiter.publication_id.clone();
+    drop(waiter);
     let loan = t
         .inner
         .service
@@ -734,13 +731,13 @@ async fn small_workspace_keeps_the_first_unproven_cut_after_confirmation() {
     let scans = table.read_view().unwrap().tail().enumerations.clone();
     let result = table.publish_checkpoint().unwrap().wait().await;
     assert_eq!(memory.attempts.lock().unwrap().len(), 1);
-    assert_eq!(result.unwrap().revision, 1);
+    assert_eq!(result.unwrap().csn, 1);
     assert_eq!(scans.load(Ordering::Relaxed), 0);
     {
         let p = table.inner.publication.lock().unwrap();
         assert_eq!(p.index.view.roots.winners().len(), 32_769);
         assert_eq!(p.index.anchors.len(), 1);
-        assert_eq!(p.index.anchors.front().unwrap().queryable, 258);
+        assert_eq!(p.index.anchors.front().unwrap().indexed_csn, 258);
     }
     close(&service, &[table]).await;
 }
@@ -758,14 +755,14 @@ async fn catch_up_packs_distinct_keys_across_revisions() {
     let memory = bind(&t, &c).await;
     build(&t).await;
     memory.response.arm(CheckpointPhase::Publish);
-    let ticket = t.publish_checkpoint().unwrap();
+    let waiter = t.publish_checkpoint().unwrap();
     until(|| memory.response.entered.load(Ordering::Acquire)).await;
     indexed(&t, (1..=100).collect()).await;
     let empty = t
         .delete(Delete::new(batch(vec![999]).records.project(&[0]).unwrap()))
         .await
         .unwrap();
-    t.await_queryable(empty.revision()).await.unwrap();
+    t.await_indexed(empty.commit_point()).await.unwrap();
     indexed(&t, (100..=200).collect()).await;
     indexed(&t, (201..=256).collect()).await;
     let hold = hold_lookup(&t, 1);
@@ -774,7 +771,7 @@ async fn catch_up_packs_distinct_keys_across_revisions() {
         .await
         .unwrap();
     hold.release.notify_one();
-    ticket.wait().await.unwrap();
+    waiter.wait().await.unwrap();
     let view = t.read_view().unwrap();
     assert_eq!(view.roots().charged_revisions(), [2, 3, 4, 5]);
     assert_eq!(view.roots().winners().len(), 256);
@@ -834,18 +831,23 @@ async fn catch_up_splits_a_wide_revision_at_the_byte_limit() {
             .unwrap(),
         )
     };
-    t.await_queryable(t.put(put(vec!["start".into()])).await.unwrap().revision())
-        .await
-        .unwrap();
+    t.await_indexed(
+        t.put(put(vec!["start".into()]))
+            .await
+            .unwrap()
+            .commit_point(),
+    )
+    .await
+    .unwrap();
     t.request_checkpoint().unwrap().wait().await.unwrap();
     let hook = &t.inner.publication_hooks;
     hook.arm(CheckpointPhase::Install);
-    let ticket = t.publish_checkpoint().unwrap();
+    let waiter = t.publish_checkpoint().unwrap();
     until(|| hook.entered.load(Ordering::Acquire)).await;
     // The 1 MiB lookup slice holds 40 encoded keys, below the count cap.
     let prefix = "x".repeat(1000);
     let ids = (0..45).map(|i| format!("{prefix}{i:03}")).collect();
-    t.await_queryable(t.put(put(ids)).await.unwrap().revision())
+    t.await_indexed(t.put(put(ids)).await.unwrap().commit_point())
         .await
         .unwrap();
     let hold = hold_lookup(&t, 1);
@@ -854,7 +856,7 @@ async fn catch_up_splits_a_wide_revision_at_the_byte_limit() {
         .await
         .unwrap();
     hold.release.notify_one();
-    ticket.wait().await.unwrap();
+    waiter.wait().await.unwrap();
     assert_eq!(hold.first_width.load(Ordering::Relaxed), 40);
     assert_eq!(hold.calls.load(Ordering::Relaxed), 2);
     let view = t.read_view().unwrap();
@@ -875,7 +877,7 @@ async fn completion_credit_survives_pool_saturation_and_retires_with_the_reader(
     build(a).await;
     let hooks = &a.inner.publication_hooks;
     hooks.arm(Hold::Switch);
-    let ticket = a.publish_checkpoint().unwrap();
+    let waiter = a.publish_checkpoint().unwrap();
     until(|| hooks.entered.load(Ordering::Acquire)).await;
     let pool = c.write.index_handoff_pool_bytes;
     let used = || service.resources.used("index handoff");
@@ -902,17 +904,17 @@ async fn completion_credit_survives_pool_saturation_and_retires_with_the_reader(
     assert!(a.inner.publication.lock().unwrap().index.pause.is_some());
     assert_eq!(used(), pool);
     hooks.release.notify_one();
-    ticket.wait().await.unwrap();
+    waiter.wait().await.unwrap();
     assert_eq!(first.attempts.lock().unwrap().len(), 1);
     assert!(a.inner.publication.lock().unwrap().index.pause.is_none());
     let pinned = a.read_view().unwrap();
-    assert_eq!(pinned.queryable(), 2);
+    assert_eq!(pinned.indexed_csn(), 2);
     assert_eq!(pinned.roots().overlays().len(), 1);
     drop(rest);
     until(|| used() > 0 && used() < protected).await;
     a.request_checkpoint().unwrap().wait().await.unwrap();
     a.publish_checkpoint().unwrap().wait().await.unwrap();
-    assert_eq!(pinned.checkpoint(), 1);
+    assert_eq!(pinned.checkpoint_csn(), 1);
     assert!(used() > 0);
     drop(pinned);
     until(|| used() == 0).await;
@@ -945,11 +947,11 @@ async fn historical_cut_reuses_only_the_captured_directory() {
         let count = hold_lookup(t, 1);
         count.release.notify_one();
         let cut = t.request_checkpoint().unwrap().wait().await.unwrap();
-        assert_eq!(cut.target.revision, 2);
+        assert_eq!(cut.target.csn, 2);
         assert_eq!(count.calls.load(Ordering::Relaxed), usize::from(replace));
         t.publish_checkpoint().unwrap().wait().await.unwrap();
         let view = t.read_view().unwrap();
-        assert_eq!(view.queryable(), 3);
+        assert_eq!(view.indexed_csn(), 3);
         assert_eq!(
             view.roots()
                 .overlays()
@@ -993,10 +995,10 @@ async fn aggregate_metadata_pressure_shrinks_an_unpublished_prefix() {
         p.index.retry_cut.is_some_and(|(end, _)| end < 4)
     })
     .await;
-    assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
+    assert_eq!(t.watermarks().unwrap().checkpointed().csn, 0);
     assert!(memory.attempts.lock().unwrap().is_empty());
     drop(reservation);
-    until(|| t.progress().unwrap().checkpoint().revision > 0).await;
+    until(|| t.watermarks().unwrap().checkpointed().csn > 0).await;
     assert!(t.checkpoint_sample().builds >= 2);
     close(&service, &tables).await;
 }

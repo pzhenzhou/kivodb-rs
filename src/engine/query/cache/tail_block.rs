@@ -5,7 +5,7 @@ use std::sync::Arc;
 use arrow_schema::DataType;
 use datafusion::execution::memory_pool::MemoryPool;
 
-use crate::common::identity::{LogIdentity, RunId};
+use crate::common::identity::{CommitSeq, RunId, TableHistory};
 use crate::common::schema::FieldId;
 use crate::domain::error::EngineError;
 use crate::query::memory::pins::{BufferPins, LogicalPin};
@@ -13,7 +13,7 @@ use crate::storage::runs::{ColumnBounds, TailBounds};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(in crate::query) struct TailBlockKey {
-    pub identity: LogIdentity,
+    pub identity: TableHistory,
     pub anchor_run: RunId,
     pub block_index: u64,
     pub row_block: u64,
@@ -21,7 +21,7 @@ pub(in crate::query) struct TailBlockKey {
 
 impl TailBlockKey {
     pub(super) fn owned_bytes(&self) -> usize {
-        self.identity.table_id.capacity() + self.identity.history_epoch.capacity()
+        self.identity.table_id.capacity() + self.identity.history_id.capacity()
     }
 }
 
@@ -34,7 +34,7 @@ pub(in crate::query) struct TailField {
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate::query) struct RevisionSpan {
-    pub revision: u64,
+    pub csn: CommitSeq,
     pub run: RunId,
     pub start_row: u32,
     pub source_start: u64,

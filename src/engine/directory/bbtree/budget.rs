@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use super::local_files::LocalFiles;
 use super::shard::{Shard, ShardLayout, Value};
 use crate::common::config::ExactConfig;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::domain::error::{EngineError, ResourceRejection};
 use crate::format::ObjectRef;
 use crate::resources::Ledger;
@@ -27,7 +27,7 @@ type HistoryCharges = BTreeMap<ReservationId, Charge>;
 #[derive(Default)]
 struct State {
     next: u64,
-    histories: HashMap<Arc<LogIdentity>, HistoryCharges>,
+    histories: HashMap<Arc<TableHistory>, HistoryCharges>,
     peak: u64,
 }
 impl State {
@@ -59,7 +59,7 @@ impl State {
         physical.max(deltas + current + rebuild)
     }
 
-    fn target(&self) -> Option<Arc<LogIdentity>> {
+    fn target(&self) -> Option<Arc<TableHistory>> {
         self.histories
             .iter()
             .filter_map(|(history, charges)| {
@@ -186,14 +186,14 @@ impl ExactResources {
         Ok(self.state.lock().map_err(|_| failed())?.peak)
     }
 
-    pub fn rewrite_target(&self) -> Result<Option<LogIdentity>, EngineError> {
+    pub fn rewrite_target(&self) -> Result<Option<TableHistory>, EngineError> {
         let history = self.state.lock().map_err(|_| failed())?.target();
         Ok(history.map(|history| (*history).clone()))
     }
 
     pub(super) fn reserve(
         self: &Arc<Self>,
-        history: &LogIdentity,
+        history: &TableHistory,
         bytes: u64,
         kind: LayerKind,
     ) -> Result<Reservation, EngineError> {
@@ -251,7 +251,7 @@ impl ExactResources {
 #[must_use]
 pub(super) struct Reservation {
     owner: Arc<ExactResources>,
-    history: Arc<LogIdentity>,
+    history: Arc<TableHistory>,
     id: ReservationId,
 }
 impl Reservation {

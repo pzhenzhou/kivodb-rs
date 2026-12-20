@@ -6,13 +6,14 @@ use arrow_buffer::BooleanBuffer;
 pub use codec::SelectionPage;
 
 use super::{FormatError, IDENTITY_CAP, selection_span};
+use crate::common::identity::CommitSeq;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DomainKind {
     File(Arc<str>),
     Memory {
         run: crate::common::identity::RunId,
-        revision: u64,
+        csn: CommitSeq,
     },
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,7 +36,7 @@ impl Domain {
             .iter()
             .any(|s| s.is_empty() || s.len() > IDENTITY_CAP)
             || matches!(&kind,DomainKind::File(f) if f.is_empty()||f.len()>IDENTITY_CAP)
-            || matches!(&kind, DomainKind::Memory { revision: 0, .. })
+            || matches!(&kind, DomainKind::Memory { csn: 0, .. })
         {
             return Err(FormatError::Corruption("selection domain"));
         }
@@ -53,7 +54,7 @@ impl Domain {
         let rows = root.domain().3;
         Self {
             table: root.table_id().clone(),
-            history: root.history_epoch().clone(),
+            history: root.history_id().clone(),
             kind: DomainKind::File(root.file_id().clone()),
             rows,
             offset: 0,

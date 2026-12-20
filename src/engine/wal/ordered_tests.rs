@@ -3,11 +3,12 @@
 use super::tests::{append, baseline, config, definition, fixtures, identity, result_only};
 use super::*;
 use crate::common::config::WalConfig;
+use crate::common::identity::CommitSeq;
 
-pub(super) fn ordered_record(revision: u64, with_delete: bool) -> DecidedRecord {
+pub(super) fn ordered_record(csn: CommitSeq, with_delete: bool) -> CommitRecord {
     let mut record = fixtures().remove(0);
-    record.revision = revision;
-    let RecordBody::Data {
+    record.csn = csn;
+    let CommitBody::Data {
         operation_id,
         request_digest,
         result,
@@ -17,10 +18,10 @@ pub(super) fn ordered_record(revision: u64, with_delete: bool) -> DecidedRecord 
     else {
         unreachable!()
     };
-    *operation_id = format!("ordered-{revision}");
-    *request_digest = [revision as u8; 32];
-    result.revision = revision;
-    result.observed_checkpoint = revision - 1;
+    *operation_id = format!("ordered-{csn}");
+    *request_digest = [csn as u8; 32];
+    result.csn = csn;
+    result.observed_checkpoint = csn - 1;
     result.affected_rows = 2;
     // Payload order intentionally differs from mutation order. An intervening
     // Delete has a mutation ordinal but no payload ordinal.
@@ -83,7 +84,7 @@ fn envelope_versions_preserve_distinct_validation_and_unchanged_layout() {
         assert_eq!(&v1[10..v1.len() - 4], &v2[10..v2.len() - 4]);
         for bytes in [&v1, &v2] {
             assert_eq!(
-                codec::decode(&identity(), record.revision, bytes, &config).unwrap(),
+                codec::decode(&identity(), record.csn, bytes, &config).unwrap(),
                 record
             );
         }
@@ -103,14 +104,14 @@ fn envelope_versions_preserve_distinct_validation_and_unchanged_layout() {
         bytes[8..10].copy_from_slice(&1u16.to_le_bytes());
         checksum(&mut bytes);
         assert!(matches!(codec::decode(&identity(), 1, &bytes, &config),
-            Err(WalError::Corruption { identity: Some(id), revision: Some(1), .. }) if id == identity()));
+            Err(WalError::Corruption { identity: Some(id), csn: Some(1), .. }) if id == identity()));
     }
 }
 
 #[test]
 fn prepared_data_binds_late_decision_and_combined_record_limit() {
-    fn input(record: DecidedRecord) -> codec::DataInput {
-        let RecordBody::Data {
+    fn input(record: CommitRecord) -> codec::DataInput {
+        let CommitBody::Data {
             operation_id,
             effect_digest,
             request_digest,
@@ -134,7 +135,7 @@ fn prepared_data_binds_late_decision_and_combined_record_limit() {
 
     let config = WalConfig::default();
     let mut expected = ordered_record(1, true);
-    if let RecordBody::Data { mutations, .. } = &mut expected.body {
+    if let CommitBody::Data { mutations, .. } = &mut expected.body {
         for mutation in mutations {
             mutation.primary_key = (0..513).map(|n| n as u8).collect();
         }
@@ -142,11 +143,11 @@ fn prepared_data_binds_late_decision_and_combined_record_limit() {
     let prepared = codec::PreparedData::new(input(expected.clone()), &config).unwrap();
     // No result or revision was supplied to preparation. The commit owner now
     // binds the decision without re-encoding or replacing the prepared rows.
-    expected.revision = 42;
-    let RecordBody::Data { result, .. } = &mut expected.body else {
+    expected.csn = 42;
+    let CommitBody::Data { result, .. } = &mut expected.body else {
         unreachable!()
     };
-    result.revision = 42;
+    result.csn = 42;
     result.observed_checkpoint = 7;
     let decision = result.clone();
     let bytes = prepared.finalize(decision.clone()).unwrap();
@@ -181,7 +182,7 @@ fn ordered_append_rejects_invalid_relationships_without_consuming_revision() {
     store.create_history(identity(), definition(1)).unwrap();
     for case in 0..3 {
         let mut record = ordered_record(1, true);
-        let RecordBody::Data { mutations, .. } = &mut record.body else {
+        let CommitBody::Data { mutations, .. } = &mut record.body else {
             unreachable!()
         };
         match case {
@@ -222,7 +223,7 @@ fn persisted_ordered_relationship_corruption_is_never_accepted() {
         });
         assert!(
             matches!(codec::decode(&identity(), 1, &damaged, &config),
-            Err(WalError::Corruption { identity: Some(id), revision: Some(1), .. }) if id == identity()),
+            Err(WalError::Corruption { identity: Some(id), csn: Some(1), .. }) if id == identity()),
             "case {case}"
         );
     }
@@ -241,11 +242,7 @@ fn ordered_real_storage_preserves_all_rows_and_original_results() {
     ];
     let receipt = append(&store, records.clone()).unwrap();
     assert_eq!(
-        (
-            receipt.first_revision,
-            receipt.last_revision,
-            receipt.record_count
-        ),
+        (receipt.first_csn, receipt.last_csn, receipt.record_count),
         (1, 3, 3)
     );
     store.close().unwrap();
@@ -259,7 +256,7 @@ fn ordered_real_storage_preserves_all_rows_and_original_results() {
     assert!(reader.next().unwrap().is_none());
     assert!(matches!(append(&store, vec![result_only(4, 1)]),
         Err(AppendError::Rejected { source }) if matches!(*source, WalError::RecoveryRequired { .. })));
-    assert_eq!(store.finish_recovery(reader).unwrap().recovered_revision, 3);
+    assert_eq!(store.finish_recovery(reader).unwrap().recovered_csn, 3);
     append(&store, vec![result_only(4, 1)]).unwrap();
     store.close().unwrap();
 }

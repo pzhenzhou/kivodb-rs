@@ -7,7 +7,7 @@ use tokio::time;
 use super::super::publication_tests::UploadHold;
 use super::super::{maintenance, publication_tests, tests};
 use super::*;
-use crate::api::{CheckpointPhase, QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{CheckpointPhase, IndexTracker, ServiceLifecycle, Writer};
 use crate::checkpoint::compaction::Readers;
 use crate::common::config::COMPACTION_UPLOADS;
 use crate::domain::error::EngineError;
@@ -22,7 +22,7 @@ async fn backlog_accepts_put_above_former_file_limit_with_compaction_disabled() 
     assert!(!config.compaction.enabled);
     let (_service, table, _objects, _reader) = setup(&config).await;
     let first = table.put(batch(vec![1])).await.unwrap();
-    table.await_queryable(first.revision()).await.unwrap();
+    table.await_indexed(first.commit_point()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     table.discard_local_checkpoint().await.unwrap();
@@ -58,7 +58,7 @@ async fn backlog_accepts_put_above_former_file_limit_with_compaction_disabled() 
             Arc::new(
                 SelectionRoot::new(
                     snapshot.identity.table_id.clone(),
-                    snapshot.identity.history_epoch.clone(),
+                    snapshot.identity.history_id.clone(),
                     id,
                     entry.file.row_count(),
                     0,
@@ -110,7 +110,7 @@ async fn analytics_compaction_disable_during_build_abandons_owned_work() {
         })
         .await
         .unwrap();
-    let ticket = table.request_compaction().unwrap();
+    let observer = table.request_compaction().unwrap();
     source.entered.acquire().await.unwrap().forget();
     compaction_flush_values(&table, vec![100]).await;
     assert!(
@@ -121,7 +121,7 @@ async fn analytics_compaction_disable_during_build_abandons_owned_work() {
     );
     table.set_compaction_enabled(false).unwrap();
     source.release.add_permits(config.compaction.max_inputs);
-    assert!(matches!(ticket.wait().await, Err(EngineError::Closed)));
+    assert!(matches!(observer.wait().await, Err(EngineError::Closed)));
     let state = table.checkpoint_sample();
     assert_eq!(state.phase, CheckpointPhase::Idle);
     assert_eq!(
@@ -275,7 +275,7 @@ async fn analytics_compaction_commit_defers_flush_and_queued_close_releases_tick
     })
     .await;
     let added = table.put(batch(vec![100])).await.unwrap();
-    table.await_queryable(added.revision()).await.unwrap();
+    table.await_indexed(added.commit_point()).await.unwrap();
     let flush = table.request_checkpoint().unwrap();
     let waiting = flush.wait();
     tokio::pin!(waiting);
@@ -291,13 +291,13 @@ async fn analytics_compaction_commit_defers_flush_and_queued_close_releases_tick
             .expect("accepted deferred flush must resume without another caller action")
             .unwrap()
             .target,
-        added.revision()
+        added.commit_point()
     );
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     table.discard_local_checkpoint().await.unwrap();
     assert_eq!(
-        table.read_view().unwrap().checkpoint(),
-        added.revision().revision
+        table.read_view().unwrap().checkpoint_csn(),
+        added.commit_point().csn
     );
     compaction_flush_values(&table, vec![200, 201, 202, 203]).await;
     // Occupied global capacity must not prevent closing this queued history.

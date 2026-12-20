@@ -10,7 +10,7 @@ use tokio::time::Instant;
 use super::install::{Attempt, Candidate, hook, switch};
 use super::{PendingPublication, Table, anchors, block, catch_up, failed};
 use crate::api::CheckpointPhase;
-use crate::common::identity::RevisionToken;
+use crate::common::identity::CommitPoint;
 use crate::domain::error::{EngineError, RetryClass};
 use crate::write::checkpoint_local::LocalProgress;
 use crate::write::checkpoint_state::{CatchUp, InstallMode, LocalSample};
@@ -95,7 +95,7 @@ pub(super) async fn drive(
     table: &Arc<Table>,
     pending: &PendingPublication,
     started: Instant,
-) -> Result<RevisionToken, EngineError> {
+) -> Result<CommitPoint, EngineError> {
     let local = pending.confirmed.get().ok_or_else(failed)?;
     let mut progress = std::mem::take(&mut *local.continuation.lock().map_err(|_| failed())?);
     progress.consecutive_io_failures = 0;
@@ -148,7 +148,7 @@ async fn run(
     state: &mut Option<CatchUp>,
     progress: &mut LocalProgress,
     absolute: Instant,
-) -> Result<RevisionToken, EngineError> {
+) -> Result<CommitPoint, EngineError> {
     let config = &table.service.config.checkpoint;
     let limit = config.retry_attempts.clamp(1, 3);
     let mut before = mark(&progress.sample(state.as_ref()));
@@ -170,7 +170,7 @@ async fn run(
         }
         let result = attempt(table, pending, state.as_mut(), until, progress).await;
         match result {
-            Ok(Attempt::Done(token)) => return Ok(token),
+            Ok(Attempt::Done(point)) => return Ok(point),
             Ok(Attempt::Busy) => progress.lock_yields += 1,
             Ok(Attempt::Race) => progress.switch_races += 1,
             Err(EngineError::MaintenanceDeadline { .. }) => {}
@@ -303,7 +303,7 @@ async fn attempt(
             .map_err(|_| failed())?
             .index
             .view
-            .queryable();
+            .indexed_csn();
         if current_q != state.completed_h {
             return Ok(Attempt::Race);
         }

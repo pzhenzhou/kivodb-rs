@@ -5,7 +5,7 @@ use datafusion::common::ScalarValue;
 use serde_json::json;
 
 use super::{cells, checkpoint, encoded_json, put, run};
-use crate::api::{Put, QueryableTracker, Writer};
+use crate::api::{IndexTracker, Put, Writer};
 use crate::domain::error::EngineError;
 use crate::write::analytics_checkpoint_tests::database::Database;
 use crate::write::{maintenance_tests, publication_tests, query_tests};
@@ -24,8 +24,8 @@ async fn dynamic_decimal_strict_and_tolerant_extraction() {
         Some(json!({"n": "1000"})),
         Some(json!({"n": 1250.5})),
     ]);
-    let revision = put(&table, (0..7).collect(), values).await;
-    table.await_queryable(revision).await.unwrap();
+    let csn = put(&table, (0..7).collect(), values).await;
+    table.await_indexed(csn).await.unwrap();
     for persisted in [false, true] {
         if persisted {
             checkpoint(&table).await;
@@ -106,9 +106,9 @@ async fn dynamic_decimal_typed_put_checkpoint_round_trip() {
                 .await
                 .unwrap();
             assert_eq!(receipt.original.affected_rows, 3);
-            table.await_queryable(receipt.revision()).await.unwrap();
+            table.await_indexed(receipt.commit_point()).await.unwrap();
         }
-        let before = table.progress().unwrap().ingested();
+        let before = table.watermarks().unwrap().committed();
         let invalid: ArrayRef = Arc::new(
             Decimal128Array::from(vec![10, 100])
                 .with_precision_and_scale(2, 0)
@@ -128,7 +128,7 @@ async fn dynamic_decimal_typed_put_checkpoint_round_trip() {
                 .await,
             Err(EngineError::InvalidInput { .. })
         ));
-        assert_eq!(table.progress().unwrap().ingested(), before);
+        assert_eq!(table.watermarks().unwrap().committed(), before);
         for persisted in [false, true] {
             if persisted {
                 checkpoint(&table).await;

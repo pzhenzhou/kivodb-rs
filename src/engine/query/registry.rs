@@ -18,7 +18,7 @@ use super::request::Visibility;
 #[cfg(test)]
 use super::sample::ReadSample;
 use super::sample::{ErrorClass, QueryMetrics};
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::domain::error::EngineError;
 use crate::storage::analytics::read::ReadCancellation;
 
@@ -48,7 +48,7 @@ pub enum QueryState {
 #[derive(Clone, Debug)]
 pub struct QueryInfo {
     pub id: QueryId,
-    pub table: LogIdentity,
+    pub table: TableHistory,
     pub visibility: Visibility,
     pub state: QueryState,
     pub elapsed: Duration,
@@ -60,7 +60,7 @@ pub struct QueryInfo {
 
 struct Entry {
     id: QueryId,
-    table: LogIdentity,
+    table: TableHistory,
     visibility: Visibility,
     started: Instant,
     memory: Arc<dyn MemoryPool>,
@@ -175,7 +175,7 @@ impl Default for Registry {
 
 /// Inputs of one registration.
 pub(crate) struct Registering {
-    pub table: LogIdentity,
+    pub table: TableHistory,
     pub visibility: Visibility,
     pub memory: Arc<dyn MemoryPool>,
     pub metrics: Arc<QueryMetrics>,
@@ -280,7 +280,7 @@ impl Registry {
         }
     }
 
-    pub(crate) fn stop_table(&self, table: &LogIdentity, reason: &EngineError) {
+    pub(crate) fn stop_table(&self, table: &TableHistory, reason: &EngineError) {
         if let Ok(entries) = self.entries.lock() {
             for entry in entries.running.values().filter(|e| &e.table == table) {
                 entry.stop_queued(reason);

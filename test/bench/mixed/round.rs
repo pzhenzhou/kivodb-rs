@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use arrow_array::Int64Array;
-use kivodb::api::{CheckpointTracker, QueryableTracker, Reader, RecordCursor};
+use kivodb::api::{CheckpointTracker, IndexTracker, Reader, RecordCursor};
 use kivodb::database::Database;
 use kivodb::object_store::S3Store;
 use kivodb::write::WriteTable;
@@ -39,7 +39,7 @@ pub struct Run<'a> {
 }
 
 pub fn boundary(table: &WriteTable, db: &Database<S3Store>) -> Result<Value> {
-    let progress = table.progress()?;
+    let progress = table.watermarks()?;
     let maint = table.maintenance_sample();
     let cache = db.cache_sample();
     let scan = table.read_sample();
@@ -48,10 +48,10 @@ pub fn boundary(table: &WriteTable, db: &Database<S3Store>) -> Result<Value> {
     let write = table.write_totals();
     let dur_us = |d: Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
     let mut value = json!({
-        "i": progress.ingested().revision,
-        "q": progress.queryable().revision,
-        "c": progress.checkpoint().revision,
-        "index_lag": maint.queryable_lag,
+        "i": progress.committed().csn,
+        "q": progress.indexed().csn,
+        "c": progress.checkpointed().csn,
+        "index_lag": maint.index_lag,
         "checkpoint_lag": maint.checkpoint_lag,
         "index_backlog_bytes": maint.index_backlog_bytes,
         "oldest_unindexed_us": maint.oldest_unindexed_age.as_micros() as u64,
@@ -173,10 +173,10 @@ pub async fn drain(table: &WriteTable, timeout: Duration) -> Result<()> {
     }
     tokio::time::timeout(timeout, async {
         let token = table.request_maintenance()?;
-        table.await_checkpoint(token).await?;
+        table.await_checkpointed(token).await?;
         loop {
-            let progress = table.progress()?;
-            if progress.checkpoint() == progress.ingested()
+            let progress = table.watermarks()?;
+            if progress.checkpointed() == progress.committed()
                 && !table.maintenance_sample().compaction_active
             {
                 return Ok(());

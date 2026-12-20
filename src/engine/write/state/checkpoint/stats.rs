@@ -1,7 +1,7 @@
 //! Checkpoint measurements. Samples never authorize a transition.
 use std::time::Duration;
 
-use crate::common::identity::{LogIdentity, RevisionToken};
+use crate::common::identity::{CommitPoint, TableHistory};
 use crate::domain::error::EngineError;
 use crate::object_store::ObjectError;
 use crate::storage::analytics::file_write::UploadStats;
@@ -32,7 +32,7 @@ impl Stats {
     pub(in crate::write) fn record_freeze_stats(
         &mut self,
         stats: &UploadStats,
-        history: &LogIdentity,
+        history: &TableHistory,
         id: &str,
     ) {
         self.local_read_bytes += stats.read_bytes;
@@ -67,7 +67,7 @@ impl Stats {
     pub(super) fn finish_upload(
         &mut self,
         dispatched: bool,
-        result: &Result<RevisionToken, EngineError>,
+        result: &Result<CommitPoint, EngineError>,
     ) -> Option<(OrphanDiagnostic, bool)> {
         let mut diagnostic = None;
         if result.is_err() && !dispatched {

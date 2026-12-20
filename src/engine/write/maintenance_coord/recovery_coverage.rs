@@ -98,7 +98,7 @@ pub(super) async fn verify(
             };
             let (table_id, history, root_file, root_rows) = root.domain();
             if table_id != snapshot.identity.table_id
-                || history != snapshot.identity.history_epoch
+                || history != snapshot.identity.history_id
                 || root_file != id
                 || root_rows != rows
                 || data.schema() != table.definition.fingerprint()
@@ -208,8 +208,8 @@ pub(super) async fn verify(
                 .get_mut(location.file.file_id())
                 .ok_or_else(|| corrupt("PK file absent from manifest"))?;
             if file.lower != location.file.cluster_min()
-                || location.stamp.revision == 0
-                || location.stamp.revision > checkpoint
+                || location.stamp.csn == 0
+                || location.stamp.csn > checkpoint
             {
                 return Err(corrupt("PK file or revision mismatch"));
             }

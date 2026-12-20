@@ -31,7 +31,7 @@ impl LocalProgress {
         let work = state.and_then(|s| s.work.as_ref());
         LocalSample {
             completed_h,
-            pinned_source_q: work.map_or(completed_h, |w| w.source.queryable()),
+            pinned_source_q: work.map_or(completed_h, |w| w.source.indexed_csn()),
             completed_rev: work.map_or(completed_h, |w| w.cursor.completed_rev),
             mutation_offset: work.map_or(0, |w| w.cursor.in_rev_mutation_offset),
             slices: self.slices,

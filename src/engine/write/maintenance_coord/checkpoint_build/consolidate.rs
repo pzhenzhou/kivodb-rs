@@ -19,12 +19,7 @@ pub(super) fn endpoint(
     deadline: Instant,
 ) -> Result<Option<Arc<ReadView>>, EngineError> {
     let captured = input.capture();
-    if !captured
-        .tail()
-        .records
-        .iter()
-        .any(|r| r.record.is_assignment())
-    {
+    if !captured.tail().records.iter().any(|r| r.record.is_patch()) {
         return Ok(None);
     }
     let mut view = captured.as_ref().clone();
@@ -45,7 +40,7 @@ pub(super) fn endpoint(
             view.schema(),
             view.directories().ok_or_else(|| corrupt("cut directory"))?,
             view.tail(),
-            (indexed.queryable() >= view.queryable()).then_some(indexed.roots()),
+            (indexed.indexed_csn() >= view.indexed_csn()).then_some(indexed.roots()),
             table.service.config.write.index_workspace_bytes,
         )?;
         view.roots = Arc::new(roots);
@@ -151,9 +146,9 @@ impl<'a> Pending<'a> {
                 let original = self
                     .view
                     .tail()
-                    .record(winner.revision)
+                    .record(winner.csn)
                     .expect("winner revision");
-                let crate::wal::RecordBody::Data { mutations, .. } = &original.record.body else {
+                let crate::wal::CommitBody::Data { mutations, .. } = &original.record.body else {
                     return Err(corrupt("assignment winner"));
                 };
                 if keys.logical_primary_at(i).map_err(key_error)?.as_bytes()

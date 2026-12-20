@@ -4,7 +4,7 @@ use arrow_array::{Array, StringArray, StructArray, UInt64Array};
 use super::arrays::Cell;
 use super::gc_work::{self, CandidateOrdinal, IdentityColumns};
 use super::values;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::format::{FormatError, OBJECT_STRING_CAP};
 use crate::object_store::{ListedObject, ObjectIdentity};
 
@@ -22,7 +22,7 @@ pub struct Traversal {
 /// prefix has been imported. An idle traversal does not prove bootstrap safety.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceRecord {
-    pub history: LogIdentity,
+    pub history: TableHistory,
     pub completed_through: Option<ObjectIdentity>,
     pub traversal: Option<Traversal>,
 }
@@ -32,7 +32,7 @@ impl SourceRecord {
     /// The table length prevents ambiguous concatenations of history identities.
     pub fn key(&self) -> Result<Vec<u8>, FormatError> {
         let table = self.history.table_id.as_bytes();
-        let history = self.history.history_epoch.as_bytes();
+        let history = self.history.history_id.as_bytes();
         if table.is_empty() || history.is_empty() || table.len() > 256 || history.len() > 256 {
             return Err(FormatError::Corruption("GC source history"));
         }
@@ -102,7 +102,7 @@ impl SourceRecord {
     pub(super) fn cells(&self) -> Vec<Cell> {
         vec![
             Cell::Text(self.history.table_id.clone()),
-            Cell::Text(self.history.history_epoch.clone()),
+            Cell::Text(self.history.history_id.clone()),
             optional_identity(self.completed_through.as_ref()),
             self.traversal.as_ref().map_or(Cell::Null, |active| {
                 Cell::Fields(vec![
@@ -194,9 +194,9 @@ impl<'a> Columns<'a> {
 
     pub(super) fn get(&self, row: usize) -> Result<SourceRecord, FormatError> {
         Ok(SourceRecord {
-            history: LogIdentity {
+            history: TableHistory {
                 table_id: self.table.value(row).into(),
-                history_epoch: self.history.value(row).into(),
+                history_id: self.history.value(row).into(),
             },
             completed_through: self.completed.optional(row)?,
             traversal: if self.active.is_null(row) {

@@ -7,7 +7,7 @@ use tokio::{task, time};
 
 use super::*;
 use crate::api::{
-    CheckpointTracker, OperationState, OperationTracker, Put, QueryableTracker, ServiceLifecycle,
+    CheckpointTracker, IndexTracker, OperationState, OperationTracker, Put, ServiceLifecycle,
     Writer,
 };
 use crate::catalog::TableSpec;
@@ -15,7 +15,7 @@ use crate::common::config::DynamicLimits;
 use crate::common::identity::OperationId;
 use crate::domain::error::{EngineError, UnknownCause};
 use crate::wal::{
-    LogIdentity, RecordBody, RecoveryBaseline, RecoveryReader, RevisionToken, SchemaDefinition,
+    CommitBody, CommitPoint, RecoveryBaseline, RecoveryReader, SchemaDefinition, TableHistory,
     WalStorage, WalStore,
 };
 
@@ -38,13 +38,13 @@ async fn put_i_order_duplicates_pending_and_retention() {
     let b = t.try_submit_put(batch(vec![-1, -1, -1])).unwrap();
     assert!(a.operation_id().as_str() < b.operation_id().as_str());
     let b_result = b.wait().await.unwrap();
-    assert_eq!(b_result.original.revision, 1);
+    assert_eq!(b_result.original.csn, 1);
     assert_eq!(b_result.original.affected_rows, 3);
     t.inner.hooks.pause_ingest.store(true, Ordering::Release);
     t.inner.hooks.prepare.lock().unwrap().2 = true;
     t.inner.hooks.changed.notify_all();
     until(|| t.inner.hooks.ingest_entered.load(Ordering::Acquire)).await;
-    assert_eq!(t.progress().unwrap().ingested().revision, 1);
+    assert_eq!(t.watermarks().unwrap().committed().csn, 1);
     assert!(matches!(
         t.resolve_operation(a.operation_id().clone())
             .await
@@ -61,14 +61,12 @@ async fn put_i_order_duplicates_pending_and_retention() {
     ));
     t.inner.hooks.release();
     let a_result = a.wait().await.unwrap();
-    assert_eq!(a_result.original.revision, 2);
-    assert!(
-        t.progress().unwrap().queryable().revision <= t.progress().unwrap().ingested().revision
-    );
-    assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
-    let pin = t.pin_ingested(0, 2).unwrap();
+    assert_eq!(a_result.original.csn, 2);
+    assert!(t.watermarks().unwrap().indexed().csn <= t.watermarks().unwrap().committed().csn);
+    assert_eq!(t.watermarks().unwrap().checkpointed().csn, 0);
+    let pin = t.pin_committed(0, 2).unwrap();
     let records = pin.records().collect::<Vec<_>>();
-    if let RecordBody::Data {
+    if let CommitBody::Data {
         mutations, payload, ..
     } = &records[1].record.body
     {
@@ -79,14 +77,14 @@ async fn put_i_order_duplicates_pending_and_retention() {
         panic!();
     }
     let child = match &records[0].record.body {
-        RecordBody::Data {
+        CommitBody::Data {
             payload: Some(b), ..
         } => b.column(1).clone(),
         _ => panic!(),
     };
     let unpolled = t.put(batch(vec![9]));
     drop(unpolled);
-    assert_eq!(t.progress().unwrap().ingested().revision, 2);
+    assert_eq!(t.watermarks().unwrap().committed().csn, 2);
     close(&service, &tables).await;
     assert_eq!(child.len(), 3);
     assert_eq!(pin.records().count(), 2);
@@ -103,10 +101,10 @@ async fn returned_unknown_replays_original_and_fatal_sync_seals_service() {
     let c = config(&dir);
     let (store, service, tables) = fixture(&c, &["one"]).await;
     store.fail_next_write(tables[0].identity());
-    let ticket = tables[0].try_submit_put(batch(vec![4, 4])).unwrap();
-    let id = ticket.operation_id().clone();
+    let observer = tables[0].try_submit_put(batch(vec![4, 4])).unwrap();
+    let id = observer.operation_id().clone();
     assert!(matches!(
-        ticket.wait().await,
+        observer.wait().await,
         Err(EngineError::OutcomeUnknown { .. })
     ));
     assert!(
@@ -137,9 +135,9 @@ async fn returned_unknown_replays_original_and_fatal_sync_seals_service() {
     task::spawn_blocking(move || {
         let mut reader = s
             .recover(RecoveryBaseline {
-                checkpoint: RevisionToken {
-                    identity: owner.identity().clone(),
-                    revision: 0,
+                checkpoint: CommitPoint {
+                    history: owner.identity().clone(),
+                    csn: 0,
                 },
                 manifest_generation: 1,
                 schemas: vec![],
@@ -160,12 +158,12 @@ async fn returned_unknown_replays_original_and_fatal_sync_seals_service() {
     assert_eq!(original.result.original.observed_checkpoint, 0);
     let fault = store.sync_fault(t.identity());
     fault.arm(true);
-    let ticket = t.try_submit_put(batch(vec![5])).unwrap();
+    let observer = t.try_submit_put(batch(vec![5])).unwrap();
     let f = fault.clone();
     task::spawn_blocking(move || f.wait()).await.unwrap();
     fault.release();
     assert!(matches!(
-        ticket.wait().await,
+        observer.wait().await,
         Err(EngineError::OutcomeUnknown { .. })
     ));
     assert!(matches!(
@@ -175,7 +173,7 @@ async fn returned_unknown_replays_original_and_fatal_sync_seals_service() {
     assert!(matches!(
         time::timeout(
             Duration::from_secs(1),
-            t.await_checkpoint(original.result.revision())
+            t.await_checkpointed(original.result.commit_point())
         )
         .await
         .unwrap(),
@@ -213,15 +211,7 @@ async fn admission_invalid_rows_and_exact_group_suffix() {
         Err(EngineError::RateLimited)
     ));
     service.clock.advance(Duration::from_millis(500));
-    assert_eq!(
-        tables[1]
-            .put(batch(vec![4]))
-            .await
-            .unwrap()
-            .original
-            .revision,
-        2
-    );
+    assert_eq!(tables[1].put(batch(vec![4])).await.unwrap().original.csn, 2);
     close(&service, &tables).await;
     let dir = tempfile::tempdir().unwrap();
     let mut c = config(&dir);
@@ -252,15 +242,15 @@ async fn admission_invalid_rows_and_exact_group_suffix() {
     let b = t.try_submit_put(batch(vec![1])).unwrap();
     let a = a.wait().await.unwrap();
     let b = b.wait().await.unwrap();
-    assert_ne!(a.original.revision, b.original.revision);
-    assert_eq!(t.progress().unwrap().ingested().revision, 2);
+    assert_ne!(a.original.csn, b.original.csn);
+    assert_eq!(t.watermarks().unwrap().committed().csn, 2);
     assert_eq!(t.last_write_sample().requests, 1);
     let huge = t.try_submit_put(batch((0..1000).collect())).unwrap();
     assert!(matches!(
         huge.wait().await,
         Err(EngineError::ResourceExhausted { .. })
     ));
-    assert_eq!(t.put(batch(vec![3])).await.unwrap().original.revision, 3);
+    assert_eq!(t.put(batch(vec![3])).await.unwrap().original.csn, 3);
     close(&service, &tables).await;
 }
 
@@ -284,9 +274,9 @@ async fn fixed_oldest_deadline_and_immediate_default() {
         task::yield_now().await;
     }
     time::advance(Duration::from_millis(499)).await;
-    assert_eq!(t.progress().unwrap().ingested().revision, 0);
+    assert_eq!(t.watermarks().unwrap().committed().csn, 0);
     time::advance(Duration::from_millis(1)).await;
-    while t.progress().unwrap().ingested().revision < 2 {
+    while t.watermarks().unwrap().committed().csn < 2 {
         task::yield_now().await;
     }
     assert_eq!(time::Instant::now(), oldest + Duration::from_secs(1));
@@ -299,11 +289,11 @@ async fn fixed_oldest_deadline_and_immediate_default() {
     let (_store, service, tables) = fixture(&c, &["one"]).await;
     let t = &tables[0];
     let now = time::Instant::now();
-    let ticket = t.try_submit_put(batch(vec![1])).unwrap();
-    while t.progress().unwrap().ingested().revision == 0 {
+    let observer = t.try_submit_put(batch(vec![1])).unwrap();
+    while t.watermarks().unwrap().committed().csn == 0 {
         task::yield_now().await;
     }
-    ticket.wait().await.unwrap();
+    observer.wait().await.unwrap();
     assert_eq!(time::Instant::now(), now);
     close(&service, &tables).await;
     let dir = tempfile::tempdir().unwrap();
@@ -317,7 +307,7 @@ async fn fixed_oldest_deadline_and_immediate_default() {
     let a = t.try_submit_put(batch(vec![1])).unwrap();
     let b = t.try_submit_put(batch(vec![2])).unwrap();
     let guard = Instant::now();
-    while t.progress().unwrap().ingested().revision < 2 {
+    while t.watermarks().unwrap().committed().csn < 2 {
         assert!(guard.elapsed() < Duration::from_secs(10));
         task::yield_now().await;
     }
@@ -344,7 +334,7 @@ async fn fixed_oldest_deadline_and_immediate_default() {
         oversized.wait().await,
         Err(EngineError::ResourceExhausted { .. })
     ));
-    assert_eq!(t.progress().unwrap().ingested().revision, 0);
+    assert_eq!(t.watermarks().unwrap().committed().csn, 0);
     assert_eq!(time::Instant::now(), now);
     close(&service, &tables).await;
 }
@@ -393,9 +383,9 @@ async fn compiled_key_limit_rejects_before_durable_revision() {
         "keys":{"pk":["id"]}, "primary_key":"pk", "value":{"nullable":true}
     }))
     .unwrap();
-    let identity = LogIdentity {
+    let identity = TableHistory {
         table_id: "bounded".into(),
-        history_epoch: "bounded-history".into(),
+        history_id: "bounded-history".into(),
     };
     let limits = SchemaLimits {
         max_key_bytes: 16,
@@ -450,10 +440,10 @@ async fn compiled_key_limit_rejects_before_durable_revision() {
             resource: "encoded key bytes"
         })
     ));
-    assert_eq!(table.progress().unwrap().ingested().revision, 0);
+    assert_eq!(table.watermarks().unwrap().committed().csn, 0);
     let accepted = table.put(put("abcd")).await.unwrap();
-    assert_eq!(accepted.original.revision, 1);
-    table.await_queryable(accepted.revision()).await.unwrap();
+    assert_eq!(accepted.original.csn, 1);
+    table.await_indexed(accepted.commit_point()).await.unwrap();
     let encoded = serde_json::to_vec(table.read_view().unwrap().schema().as_ref()).unwrap();
     let restored = crate::format::HistoryFormat::decode_table(&encoded, &limits).unwrap();
     assert_eq!(restored.limits(), &limits);
@@ -510,9 +500,9 @@ async fn operation_id_failure_completes_accepted_without_leaking_admission() {
         assert_eq!(gate.pending_bytes, 0);
         assert!(gate.pending.is_empty());
     }
-    assert_eq!(table.progress().unwrap().ingested().revision, 0);
+    assert_eq!(table.watermarks().unwrap().committed().csn, 0);
     let result = table.put(batch(vec![2])).await.unwrap();
-    assert_eq!(result.original.revision, 1);
+    assert_eq!(result.original.csn, 1);
     assert!(result.operation.as_str().starts_with("op1_"));
     let resolved = table
         .resolve_operation(result.operation.clone())

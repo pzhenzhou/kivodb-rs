@@ -86,7 +86,7 @@ fn domain_algebra_and_page_boundaries_preserve_old_values() {
         "h".into(),
         DomainKind::Memory {
             run: crate::common::identity::RunId::fresh(),
-            revision: 1,
+            csn: 1,
         },
         d.rows,
     )

@@ -16,7 +16,7 @@ use crate::common::schema::LogicalType;
 use crate::directory::DirectorySnapshot;
 use crate::domain::error::EngineError;
 use crate::format::page::FileKey;
-use crate::format::{ColumnOverrides, ObjectKind, ObjectRef, zonemap};
+use crate::format::{FilePatches, ObjectKind, ObjectRef, zonemap};
 use crate::index::{Container, KeyCodec};
 use crate::storage::analytics::{ceiling, columns};
 use crate::visibility::ReadView;
@@ -25,7 +25,7 @@ use crate::write::table_core::Table;
 
 pub(super) type Changes = BTreeMap<FileKey, Replacement>;
 pub(super) struct Replacement {
-    prior: ColumnOverrides,
+    prior: FilePatches,
     dense: Option<Arc<EncodedFile>>,
     fields: Arc<[u64]>,
     sparse: Option<Arc<EncodedFile>>,
@@ -65,7 +65,7 @@ pub(super) async fn prepare<S: DataObjects>(
         .map_err(|_| crate::write::failed())?
         .index
         .retry_cut
-        == Some((view.queryable(), true))
+        == Some((view.indexed_csn(), true))
     {
         return Ok(result);
     }
@@ -144,7 +144,7 @@ impl<S: DataObjects> Builder<'_, S> {
         let format = self.view.history_format().unwrap();
         let caps = format.limits().file_descriptor;
         let updates = self.view.roots().updates();
-        let prior = &entry.overrides;
+        let prior = &entry.patches;
         let count = entry.file.row_count();
         let mut fixed = BTreeSet::new();
         let mut dynamic = None;
@@ -258,7 +258,7 @@ impl<S: DataObjects> Builder<'_, S> {
                     self.deadline,
                 )
                 .await?;
-                columns::Sparse::decode(&saved, count)?;
+                columns::SparseDynamicPatch::decode(&saved, count)?;
                 let Some(rest) = remaining.checked_sub(
                     saved.get_array_memory_size() as u64 + saved.num_rows() as u64 * 96,
                 ) else {
@@ -276,7 +276,7 @@ impl<S: DataObjects> Builder<'_, S> {
                     positions.insert(ord, (0, i));
                 }
             }
-            for (ord, a, i) in updates.assigned_rows(id, c) {
+            for (ord, a, i) in updates.patched_rows(id, c) {
                 let Some(rest) = remaining.checked_sub(ceiling::contribution(a, i, i + 1) + 96)
                 else {
                     return Ok(None);
@@ -355,7 +355,7 @@ impl<S: DataObjects> Ready<S> {
 
         retired: &mut RetirementCandidates,
     ) -> Result<Option<zonemap::Entry>, EngineError> {
-        let Some(object) = file.overrides().dynamic() else {
+        let Some(object) = file.patches().dynamic() else {
             return Ok(None);
         };
         let key = FileKey::from_file(file.data());
@@ -449,10 +449,9 @@ impl<S: DataObjects> Ready<S> {
             )
         };
         retired.push(&self.writer, object)?;
-        let prior = &entry.overrides;
-        entry.overrides =
-            ColumnOverrides::new(prior.fixed().cloned(), prior.fields().into(), dynamic)
-                .map_err(format_error)?;
+        let prior = &entry.patches;
+        entry.patches = FilePatches::new(prior.fixed().cloned(), prior.fields().into(), dynamic)
+            .map_err(format_error)?;
         Ok(Some(entry))
     }
 
@@ -515,14 +514,14 @@ impl<S: DataObjects> Ready<S> {
                 .shard
                 .entry(&files.layout, pos.row, usize::MAX)
                 .map_err(format_error)?;
-            if entry.overrides != change.prior {
+            if entry.patches != change.prior {
                 return Err(corrupt("override head changed"));
             }
             let mut fixed = change.prior.fixed().cloned();
             let fields = change.fields.clone();
             let trim = trimmed.get(id).copied();
             let mut dynamic = match trim {
-                Some(i) => entries[i].overrides.dynamic().cloned(),
+                Some(i) => entries[i].patches.dynamic().cloned(),
                 None => change.prior.dynamic().cloned(),
             };
             for (tag, slot) in [("fixed", &mut fixed), ("dynamic", &mut dynamic)] {
@@ -546,14 +545,14 @@ impl<S: DataObjects> Ready<S> {
                     retired.push(&self.writer, &old)?;
                 }
             }
-            entry.overrides = ColumnOverrides::new(fixed, fields, dynamic).map_err(format_error)?;
+            entry.patches = FilePatches::new(fixed, fields, dynamic).map_err(format_error)?;
             entry.statistics = change.statistics.clone();
             if let Some(&i) = changed.get(key) {
                 let update = &mut changes[i];
                 update.value = update
                     .value
                     .take()
-                    .map(|f| f.with_overrides(entry.overrides.clone()));
+                    .map(|f| f.with_patches(entry.patches.clone()));
             } else {
                 let file = files
                     .file(key)
@@ -561,7 +560,7 @@ impl<S: DataObjects> Ready<S> {
                     .ok_or_else(|| corrupt("override file domain"))?;
                 changes.push(FileChange {
                     key: key.clone(),
-                    value: Some(file.with_overrides(entry.overrides.clone())),
+                    value: Some(file.with_patches(entry.patches.clone())),
                     floor: None,
                 });
             }

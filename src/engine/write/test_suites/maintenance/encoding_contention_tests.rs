@@ -10,19 +10,19 @@ use tokio::time;
 use super::analytics_checkpoint_tests::compaction_flush_values;
 use super::publication_tests::{Memory, configured, create_table};
 use super::tests::batch;
-use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
-use crate::common::identity::LogIdentity;
+use crate::api::{IndexTracker, ServiceLifecycle, Writer};
+use crate::common::identity::TableHistory;
 use crate::database::Database;
 
 struct Hold {
-    entered: oneshot::Sender<LogIdentity>,
+    entered: oneshot::Sender<TableHistory>,
     release: mpsc::Receiver<()>,
 }
 
 // Each fixture has its own directory. Only its first fully written data file pauses.
 static HOLDS: LazyLock<Mutex<HashMap<PathBuf, Hold>>> = LazyLock::new(Mutex::default);
 
-pub(crate) fn after_sync(directory: &Path, identity: &LogIdentity) {
+pub(crate) fn after_sync(directory: &Path, identity: &TableHistory) {
     let hold = HOLDS.lock().unwrap().remove(directory);
     if let Some(hold) = hold {
         hold.entered.send(identity.clone()).unwrap();
@@ -56,14 +56,14 @@ async fn compete(schedule: Schedule) {
     compaction_flush_values(&holder, vec![1, 2]).await;
     compaction_flush_values(&holder, vec![3, 4]).await;
     let put = publisher.put(batch(vec![100])).await.unwrap();
-    publisher.await_queryable(put.revision()).await.unwrap();
+    publisher.await_indexed(put.commit_point()).await.unwrap();
     let ready = publisher
         .request_checkpoint()
         .unwrap()
         .wait()
         .await
         .unwrap();
-    let before = publisher.progress().unwrap().checkpoint().revision;
+    let before = publisher.watermarks().unwrap().checkpointed().csn;
     holder.set_compaction_enabled(true).unwrap();
 
     let (release, wait_release) = mpsc::channel();
@@ -99,10 +99,13 @@ async fn compete(schedule: Schedule) {
         wait.as_mut().await.unwrap();
         assert_eq!(ledger.used("file encoding jobs"), 0);
     }
-    let ticket = publisher.publish_checkpoint().unwrap();
-    assert_eq!(Some(&ticket.publication_id), ready.publication.as_ref());
-    let observer = ticket.clone();
-    let original = ticket.wait();
+    let publication = publisher.publish_checkpoint().unwrap();
+    assert_eq!(
+        Some(&publication.publication_id),
+        ready.publication.as_ref()
+    );
+    let observer = publication.clone();
+    let original = publication.wait();
     tokio::pin!(original);
     if schedule != Schedule::ReleasedFirst {
         tokio::select! {
@@ -117,7 +120,7 @@ async fn compete(schedule: Schedule) {
         assert!(futures_util::poll!(&mut cancelled).is_pending());
         drop(cancelled);
         assert_eq!(crate::resources::encoding::waiters(&ledger), 1);
-        assert_eq!(publisher.progress().unwrap().checkpoint().revision, before);
+        assert_eq!(publisher.watermarks().unwrap().checkpointed().csn, before);
         let closing = holder.close();
         tokio::pin!(closing);
         if schedule == Schedule::CrossHistory {
@@ -133,19 +136,19 @@ async fn compete(schedule: Schedule) {
     }
     let installed = original.await.unwrap();
     assert_eq!(installed, ready.target);
-    assert_eq!(installed, put.revision());
-    assert_eq!(publisher.progress().unwrap().checkpoint(), installed);
+    assert_eq!(installed, put.commit_point());
+    assert_eq!(publisher.watermarks().unwrap().checkpointed(), installed);
     assert_eq!(crate::resources::encoding::waiters(&ledger), 0);
     assert_eq!(ledger.used("file encoding jobs"), 0);
     println!(
         "first ticket installed {schedule:?} C={before}->{} jobs=0",
-        installed.revision
+        installed.csn
     );
     publisher.discard_local_checkpoint().await.unwrap();
     let report = db.close().await.unwrap();
     println!(
         "installed C={} db close={report:?} jobs={} scratch={} temporary={} metadata={}",
-        put.original.revision,
+        put.original.csn,
         ledger.used("file encoding jobs"),
         ledger.used("file scratch"),
         ledger.used("file temporary"),

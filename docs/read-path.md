@@ -1,16 +1,16 @@
 # Read path
 
-Every query reads one table history at one revision; every reference to that
-table, including subqueries, shares the same snapshot. KivoDB owns visibility,
-pruning, and caching; DataFusion evaluates SQL; Vortex projects columns and
-skips ranges within immutable remote files.
+Every query reads one table history at one commit point. All references to
+that table, including subqueries, share the same snapshot. KivoDB owns
+visibility, pruning, and caching. DataFusion evaluates SQL. Vortex projects
+columns and skips ranges within immutable remote files.
 
 ## Protocol choices and system boundaries
 
 | Concern | Protocol choice | System boundary and why |
 | --- | --- | --- |
 | **Snapshot capture** | Pin schema, manifest, index, and memory runs under a brief lock, then release before I/O or decoding. | Long scans never block indexing or checkpoints. Queries read recent rows from memory, never from WAL. |
-| **Visibility mode** | Default `RealTime` (pins `Q` + `(Q, I]` delta); optional `Indexed` (pins `Q`). | `RealTime` gives immediate read-your-writes freshness at delta-resolution cost; `Indexed` uses precomputed visibility (callers requiring a revision await `Q` first). |
+| **Visibility mode** | Default `RealTime` (pins `Q` + `(Q, I]` delta); optional `Indexed` (pins `Q`). | `RealTime` gives immediate read-your-writes freshness at delta-resolution cost; `Indexed` uses precomputed visibility (callers can use `await_indexed` to wait for a commit point). |
 | **Visibility vs. SQL** | Resolve primary-key winners before SQL filters, aggregates, or limits. | Prevents updates that move a row out of a predicate from exposing stale versions, and avoids global SQL deduplication. |
 | **Pruning safety** | Skip a file only when statistics or Bloom filters prove zero rows match. | Missing statistics, unsupported predicates, or unavailable filters leave files eligible to preserve completeness. |
 | **Exact PK lookup** | Probe delta, indexed tail, then local `bbtree` directory; treat a miss as absent. | Publication and recovery enforce complete exact-key coverage across the base, avoiding per-file remote probes and full-table RAM indexes. |
@@ -18,21 +18,22 @@ skips ranges within immutable remote files.
 
 ## Visibility before SQL
 
-Each key contributes at most one row. Apply Put, Delete and Assign in
-revision and input order. Later assignments replace only supplied fields. Because
+Each key contributes at most one row. Apply Put, Delete and Patch in commit
+sequence number (CSN) order, then by mutation ordinal within a commit.
+Later patches replace only supplied fields. Because
 indexing (`Q`) and checkpoints (`C`) already complete asynchronous
 Merge-on-Write over Base and Indexed Tail, scans apply positional deletion and
 live bitmaps directly and concatenate visible rows without global SQL
 deduplication; `RealTime` mode performs bounded read-time resolution only over
 the `(Q, I]` delta.
 
-A scan opens only the overrides that supply requested fields or predicates.
+A scan opens only the column patches that supply requested fields or predicates.
 Use original ordinals for dense Fixed values and merge sparse Dynamic
 replacements before path extraction. Key cached columns by their source
 object. Suppress stale Base filters for replaced fields. Apply newer tiles
 after the persisted replacements.
 
-Both visibility modes use immutable UpdateSegment tiles. In one stream,
+Both visibility modes use immutable `UpdateSegment` tiles. In one stream,
 overlay predicate columns before filtering and projected columns for the
 survivors. Physical caches contain only original arrays. Sparse records
 supply no Tail rows. Widen pruning bounds with patch extrema and combine
@@ -67,7 +68,7 @@ File pruning applies cheaper proofs before opening remote data files:
    predicates (negative proves absence; positive still scans).
 3. **Column projection and sealed tail**: Read only columns needed for
    visibility, residual predicates, and output from surviving Vortex files. In
-   `(C, Q]`, compact consecutive revisions into immutable sealed blocks to
+   `(C, Q]`, compact consecutive commits into immutable sealed blocks to
    avoid repeatedly re-parsing hot micro-batches.
 
 Residual predicates run over visible rows. Physical file counts and extrema can

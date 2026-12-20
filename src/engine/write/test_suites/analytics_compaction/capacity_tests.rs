@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use super::measure_tests::LiveFiles;
 use super::{FilesFixture, batch, fixture_files, setup};
-use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{IndexTracker, ServiceLifecycle, Writer};
 use crate::checkpoint::compaction::Readers;
 use crate::domain::error::EngineError;
 
@@ -23,7 +23,7 @@ async fn analytics_compaction_target_below_artifact_caps_is_rejected_before_buil
     let (_service, table, memory, reader) = setup(&config).await;
     for values in [vec![1, 2, 3], vec![2, 3, 4]] {
         let result = table.put(batch(values)).await.unwrap();
-        table.await_queryable(result.revision()).await.unwrap();
+        table.await_indexed(result.commit_point()).await.unwrap();
         table.request_checkpoint().unwrap().wait().await.unwrap();
         table.publish_checkpoint().unwrap().wait().await.unwrap();
         table.discard_local_checkpoint().await.unwrap();
@@ -93,7 +93,7 @@ async fn analytics_compaction_io_window_settles_actual_bytes() {
         for offset in 0..3 {
             let values = (0..64).map(|row| job * 1000 + row * 3 + offset).collect();
             let result = table.put(batch(values)).await.unwrap();
-            table.await_queryable(result.revision()).await.unwrap();
+            table.await_indexed(result.commit_point()).await.unwrap();
             table.request_checkpoint().unwrap().wait().await.unwrap();
             table.publish_checkpoint().unwrap().wait().await.unwrap();
             table.discard_local_checkpoint().await.unwrap();
@@ -141,7 +141,7 @@ async fn explicit_compaction_joins_an_empty_automatic_check() {
         .update(crate::api::Update::new(batch(vec![1]).records))
         .await
         .unwrap();
-    table.await_queryable(update.revision()).await.unwrap();
+    table.await_indexed(update.commit_point()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     table.discard_local_checkpoint().await.unwrap();
@@ -150,7 +150,7 @@ async fn explicit_compaction_joins_an_empty_automatic_check() {
     let files = fixture_files(&reader, snapshot.clone()).await;
     assert_eq!(files.len(), 1);
     // The small override is below the automatic rewrite threshold.
-    assert!(files[0].overrides().dynamic().unwrap().length() < files[0].data().data().length());
+    assert!(files[0].patches().dynamic().unwrap().length() < files[0].data().data().length());
     crate::write::tests::until(|| table.inner.try_claim_maintenance()).await;
     table.inner.begin_maintenance_turn();
     table

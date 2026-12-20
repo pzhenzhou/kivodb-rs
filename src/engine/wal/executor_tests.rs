@@ -6,17 +6,18 @@ use tokio::sync::oneshot;
 use tokio::task;
 
 use super::*;
+use crate::common::identity::CommitSeq;
 use crate::wal::tests::{config, definition, result_only};
-fn id(name: &str) -> LogIdentity {
-    LogIdentity {
+fn id(name: &str) -> TableHistory {
+    TableHistory {
         table_id: name.into(),
-        history_epoch: "epoch".into(),
+        history_id: "epoch".into(),
     }
 }
-fn group(name: &str, revision: u64) -> AppendGroup {
+fn group(name: &str, csn: CommitSeq) -> AppendGroup {
     AppendGroup {
         identity: id(name),
-        records: vec![result_only(revision, 1)],
+        records: vec![result_only(csn, 1)],
     }
 }
 fn runtime() -> tokio::runtime::Runtime {
@@ -44,12 +45,12 @@ fn setup(dir: &tempfile::TempDir) -> (Arc<WalStore>, WalConfig) {
     }
     (store, config)
 }
-fn recover(store: &WalStore, name: &str) -> Vec<DecidedRecord> {
+fn recover(store: &WalStore, name: &str) -> Vec<CommitRecord> {
     let mut reader = store
         .recover(RecoveryBaseline {
-            checkpoint: RevisionToken {
-                identity: id(name),
-                revision: 0,
+            checkpoint: CommitPoint {
+                history: id(name),
+                csn: 0,
             },
             manifest_generation: 1,
             schemas: vec![],
@@ -126,8 +127,8 @@ fn returned_unknown_write_keeps_original_result_for_recovery() {
         assert!(matches!(
             error,
             Err(ExecutionError::Append(AppendError::OutcomeUnknown {
-                first_revision: 1,
-                last_revision: 1,
+                first_csn: 1,
+                last_csn: 1,
                 ..
             }))
         ));
@@ -165,7 +166,7 @@ fn encoded(name: &str, payload_bytes: usize, config: &WalConfig) -> EncodedPut {
     .unwrap()
     .finalize(OperationResult {
         status: OperationStatus::Succeeded,
-        revision: 1,
+        csn: 1,
         observed_checkpoint: 0,
         affected_rows: 1,
     })
@@ -225,9 +226,9 @@ fn encoded_fifo_does_not_let_small_groups_pass_waiting_large_group() {
             flags.push(flag.clone());
             let record = encoded(&name, 8, &config);
             small.push(tokio::spawn(async move {
-                let ticket = e.submit_encoded(vec![record], &[flag]).await.unwrap();
+                let observer = e.submit_encoded(vec![record], &[flag]).await.unwrap();
                 assert!(before.load(Ordering::Acquire));
-                ticket.wait().await.unwrap();
+                observer.wait().await.unwrap();
             }));
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -268,12 +269,12 @@ fn encoding_completes_while_blocking_pool_is_occupied() {
             let _ = blocked.recv();
         });
         entry.await.unwrap();
-        let ticket = executor.submit(group("a", 1)).unwrap();
+        let observer = executor.submit(group("a", 1)).unwrap();
         ready(&executor, 1).await;
         assert_eq!(executor.completed_phases(), (1, 1));
         drop(release);
         blocking.await.unwrap();
-        ticket.wait().await.unwrap();
+        observer.wait().await.unwrap();
         executor.close().await.unwrap();
     });
 }

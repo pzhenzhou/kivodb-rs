@@ -144,7 +144,7 @@ mod tests {
     use super::*;
     use crate::catalog::TableSpec;
     use crate::common::config::SchemaLimits;
-    use crate::common::identity::LogIdentity;
+    use crate::common::identity::TableHistory;
 
     fn table() -> TableDef {
         let spec: TableSpec = serde_json::from_value(serde_json::json!({
@@ -156,9 +156,9 @@ mod tests {
         }))
         .unwrap();
         spec.compile(
-            LogIdentity {
+            TableHistory {
                 table_id: "t".into(),
-                history_epoch: "h".into(),
+                history_id: "h".into(),
             },
             &SchemaLimits::default(),
         )
@@ -360,7 +360,7 @@ mod tests {
             Err(crate::index::KeyError::ResourceExhausted { .. })
         ));
         let mut other = table.definition();
-        other.identity.history_epoch = "another-history".into();
+        other.identity.history_id = "another-history".into();
         other.history_format = None;
         let other = TableDef::new(other, &SchemaLimits::default()).unwrap();
         assert!(

@@ -10,7 +10,7 @@ use super::publication_range_tests::{RangeRead, RangeReads};
 use super::tests::{batch, close, config, fixture, until};
 use super::*;
 use crate::api::{
-    CheckpointPhase, CheckpointTracker, OperationState, OperationTracker, QueryableTracker,
+    CheckpointPhase, CheckpointTracker, IndexTracker, OperationState, OperationTracker,
     ServiceLifecycle, Writer,
 };
 use crate::catalog::persistence::Limits;
@@ -352,10 +352,10 @@ async fn unknown_keeps_original_and_accepted_results_then_installs_survivors() {
     let t = &tables[0];
     let memory = bind(t, &c).await;
     let first = t.put(batch(vec![9, 9])).await.unwrap();
-    t.await_queryable(first.revision()).await.unwrap();
+    t.await_indexed(first.commit_point()).await.unwrap();
     let ready = t.request_checkpoint().unwrap().wait().await.unwrap();
     let second = t.put(batch(vec![7])).await.unwrap();
-    t.await_queryable(second.revision()).await.unwrap();
+    t.await_indexed(second.commit_point()).await.unwrap();
     let old = t.read_view().unwrap();
     t.inner.hooks.pause_ingest.store(true, Ordering::Release);
     let accepted = t.try_submit_put(batch(vec![11])).unwrap();
@@ -372,7 +372,7 @@ async fn unknown_keeps_original_and_accepted_results_then_installs_survivors() {
         t.try_submit_put(batch(vec![13])),
         Err(EngineError::PublicationUnknown { .. })
     ));
-    assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
+    assert_eq!(t.watermarks().unwrap().checkpointed().csn, 0);
     assert!(matches!(
         t.discard_local_checkpoint().await,
         Err(EngineError::PublicationUnknown { .. })
@@ -380,8 +380,8 @@ async fn unknown_keeps_original_and_accepted_results_then_installs_survivors() {
     t.hold_index_builds();
     t.inner.hooks.release();
     let accepted = accepted.wait().await.unwrap();
-    assert_eq!(t.progress().unwrap().ingested().revision, 3);
-    assert_eq!(t.progress().unwrap().queryable().revision, 2);
+    assert_eq!(t.watermarks().unwrap().committed().csn, 3);
+    assert_eq!(t.watermarks().unwrap().indexed().csn, 2);
     assert!(matches!(
         t.resolve_operation(accepted.operation.clone())
             .await
@@ -390,18 +390,18 @@ async fn unknown_keeps_original_and_accepted_results_then_installs_survivors() {
         OperationState::Committed(_)
     ));
     assert!(matches!(
-        t.await_queryable(accepted.revision()).await,
+        t.await_indexed(accepted.commit_point()).await,
         Err(EngineError::PublicationUnknown { .. })
     ));
     assert!(matches!(
-        t.await_checkpoint(first.revision()).await,
+        t.await_checkpointed(first.commit_point()).await,
         Err(EngineError::PublicationUnknown { .. })
     ));
-    t.await_queryable(second.revision()).await.unwrap();
+    t.await_indexed(second.commit_point()).await.unwrap();
     t.release_index_builds();
-    until(|| t.progress().unwrap().queryable().revision == 3).await;
-    t.await_queryable(accepted.revision()).await.unwrap();
-    assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
+    until(|| t.watermarks().unwrap().indexed().csn == 3).await;
+    t.await_indexed(accepted.commit_point()).await.unwrap();
+    assert_eq!(t.watermarks().unwrap().checkpointed().csn, 0);
     assert!(matches!(
         t.try_submit_put(batch(vec![13])),
         Err(EngineError::PublicationUnknown { .. })
@@ -421,22 +421,22 @@ async fn unknown_keeps_original_and_accepted_results_then_installs_survivors() {
     let resume = t.resume_publication(&id).unwrap();
     until(|| t.inner.publication_hooks.entered.load(Ordering::Acquire)).await;
     assert_eq!(
-        t.progress().unwrap().checkpoint().revision,
+        t.watermarks().unwrap().checkpointed().csn,
         0,
         "remote confirmation alone cannot advance C"
     );
     t.inner.publication_hooks.release.notify_one();
-    assert_eq!(resume.wait().await.unwrap(), first.revision());
-    t.await_queryable(accepted.revision()).await.unwrap();
-    t.await_checkpoint(first.revision()).await.unwrap();
+    assert_eq!(resume.wait().await.unwrap(), first.commit_point());
+    t.await_indexed(accepted.commit_point()).await.unwrap();
+    t.await_checkpointed(first.commit_point()).await.unwrap();
     let view = t.read_view().unwrap();
-    assert_eq!(view.checkpoint(), 1);
+    assert_eq!(view.checkpoint_csn(), 1);
     assert_eq!(view.tail().interval(), (1, 3));
     assert_eq!(view.roots().winners().len(), 2);
     let base = super::tests::base_values(&view);
     assert_eq!(base.len(), 1);
     assert_eq!(base[0].stamp.mutation_ordinal, 1);
-    assert_eq!(old.checkpoint(), 0);
+    assert_eq!(old.checkpoint_csn(), 0);
     assert_eq!(old.roots().winners().len(), 2);
     {
         let attempts = memory.attempts.lock().unwrap();
@@ -449,9 +449,9 @@ async fn unknown_keeps_original_and_accepted_results_then_installs_survivors() {
     t.discard_local_checkpoint().await.unwrap();
     let after_install = t.put(batch(vec![7])).await.unwrap();
     assert_eq!(after_install.original.observed_checkpoint, 1);
-    t.await_queryable(after_install.revision()).await.unwrap();
+    t.await_indexed(after_install.commit_point()).await.unwrap();
     let next = t.request_checkpoint().unwrap().wait().await.unwrap();
-    assert_eq!(next.target, after_install.revision());
+    assert_eq!(next.target, after_install.commit_point());
     assert_eq!(t.read_view().unwrap().directories().unwrap().generation, 2);
     t.publish_checkpoint().unwrap().wait().await.unwrap();
     assert_eq!(super::tests::base_values(&t.read_view().unwrap()).len(), 3);
@@ -478,7 +478,7 @@ async fn old_current_and_retry_precondition_are_unknown_until_confirmed_fence() 
     let t = &tables[0];
     let memory = bind(t, &c).await;
     let put = t.put(batch(vec![1])).await.unwrap();
-    t.await_queryable(put.revision()).await.unwrap();
+    t.await_indexed(put.commit_point()).await.unwrap();
     let local = t.request_checkpoint().unwrap().wait().await.unwrap();
     let key = crate::authority::current_key(t.identity()).unwrap();
     *memory.previous.lock().unwrap() = Some(
@@ -515,9 +515,9 @@ async fn old_current_and_retry_precondition_are_unknown_until_confirmed_fence() 
         memory.write(key, bytes, condition),
         Err(ObjectError::PreconditionFailed)
     ));
-    assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
+    assert_eq!(t.watermarks().unwrap().checkpointed().csn, 0);
     let later = t.put(batch(vec![2])).await.unwrap();
-    t.await_queryable(later.revision()).await.unwrap();
+    t.await_indexed(later.commit_point()).await.unwrap();
     t.discard_local_checkpoint().await.unwrap();
     close(&service, &tables).await;
 }
@@ -537,12 +537,12 @@ async fn publication_phases_are_service_owned_through_observer_cancellation_and_
         let t = &tables[0];
         bind(t, &c).await;
         let put = t.put(batch(vec![1])).await.unwrap();
-        t.await_queryable(put.revision()).await.unwrap();
+        t.await_indexed(put.commit_point()).await.unwrap();
         t.request_checkpoint().unwrap().wait().await.unwrap();
         t.inner.publication_hooks.arm(phase);
-        let ticket = t.publish_checkpoint().unwrap();
+        let waiter = t.publish_checkpoint().unwrap();
         until(|| t.inner.publication_hooks.entered.load(Ordering::Acquire)).await;
-        drop(ticket);
+        drop(waiter);
         let owner = t.clone();
         let close = tokio::spawn(async move { owner.close().await });
         until(|| t.inner.closing.load(Ordering::Acquire)).await;
@@ -555,10 +555,7 @@ async fn publication_phases_are_service_owned_through_observer_cancellation_and_
             "{phase:?}: {:?}",
             report.failures
         );
-        assert_eq!(
-            t.progress().unwrap().checkpoint().revision,
-            put.original.revision
-        );
+        assert_eq!(t.watermarks().unwrap().checkpointed().csn, put.original.csn);
         assert!(matches!(
             t.resolve_operation(put.operation).await.unwrap().state,
             OperationState::Committed(_)
@@ -575,14 +572,14 @@ async fn close_retains_unknown_sources_and_reports_original_identity() {
     let t = &tables[0];
     let memory = bind(t, &c).await;
     let put = t.put(batch(vec![1])).await.unwrap();
-    t.await_queryable(put.revision()).await.unwrap();
+    t.await_indexed(put.commit_point()).await.unwrap();
     let local = t.request_checkpoint().unwrap().wait().await.unwrap();
     memory.mode.store(1, Ordering::Release);
     assert!(t.publish_checkpoint().unwrap().wait().await.is_err());
     let report = t.close().await.unwrap();
     assert!(report.failures.iter().any(|e| matches!(e, EngineError::PublicationUnknown { publication_id, .. } if Some(publication_id) == local.publication.as_ref())));
     assert!(t.checkpoint_sample().local_directory.unwrap().exists());
-    assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
+    assert_eq!(t.watermarks().unwrap().checkpointed().csn, 0);
     service.wal.close().await.unwrap();
 }
 
@@ -594,7 +591,7 @@ async fn pre_cas_handoff_failure_never_publishes_and_epoch_advance_retries() {
     let t = &tables[0];
     let memory = bind(t, &c).await;
     let put = t.put(batch(vec![1])).await.unwrap();
-    t.await_queryable(put.revision()).await.unwrap();
+    t.await_indexed(put.commit_point()).await.unwrap();
     t.request_checkpoint().unwrap().wait().await.unwrap();
     let key = crate::authority::current_key(t.identity()).unwrap();
     let old = memory
@@ -626,23 +623,23 @@ async fn pre_cas_handoff_failure_never_publishes_and_epoch_advance_retries() {
             .identity,
         old.identity
     );
-    assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
+    assert_eq!(t.watermarks().unwrap().checkpointed().csn, 0);
     assert!(t.inner.publication.lock().unwrap().index.pause.is_none());
     drop(reservation);
     t.discard_local_checkpoint().await.unwrap();
     t.request_checkpoint().unwrap().wait().await.unwrap();
     t.inner.publication_hooks.arm(CheckpointPhase::Install);
-    let ticket = t.publish_checkpoint().unwrap();
+    let waiter = t.publish_checkpoint().unwrap();
     until(|| t.inner.publication_hooks.entered.load(Ordering::Acquire)).await;
     {
         let mut p = t.inner.publication.lock().unwrap();
         let mut view = (*p.index.view).clone();
-        view.epoch += 1;
+        view.view_generation += 1;
         p.index.view = Arc::new(view);
     }
     t.inner.publication_hooks.release.notify_one();
-    assert_eq!(ticket.wait().await.unwrap(), put.revision());
-    assert_eq!(t.progress().unwrap().checkpoint().revision, 1);
+    assert_eq!(waiter.wait().await.unwrap(), put.commit_point());
+    assert_eq!(t.watermarks().unwrap().checkpointed().csn, 1);
     assert_eq!(memory.attempts.lock().unwrap().len(), 1);
     t.put(batch(vec![2])).await.unwrap();
     assert!(matches!(
@@ -677,7 +674,7 @@ async fn uploaded_orphans_do_not_change_fenced_restart_authority() {
         .unwrap();
     let writer = db.writer(&receipt.identity).unwrap();
     let put = writer.put(batch(vec![8, 8])).await.unwrap();
-    writer.await_queryable(put.revision()).await.unwrap();
+    writer.await_indexed(put.commit_point()).await.unwrap();
     let local = writer.request_checkpoint().unwrap().wait().await.unwrap();
     memory.mode.store(4, Ordering::Release);
     assert!(writer.publish_checkpoint().unwrap().wait().await.is_err());
@@ -693,8 +690,8 @@ async fn uploaded_orphans_do_not_change_fenced_restart_authority() {
     assert!(db.close().await.is_err());
     let reopened = Database::open(memory, c, "db".into()).await.unwrap();
     let recovered = reopened.writer(&receipt.identity).unwrap();
-    assert_eq!(recovered.progress().unwrap().checkpoint().revision, 0);
-    recovered.await_queryable(put.revision()).await.unwrap();
+    assert_eq!(recovered.watermarks().unwrap().checkpointed().csn, 0);
+    recovered.await_indexed(put.commit_point()).await.unwrap();
     assert_eq!(recovered.read_view().unwrap().roots().winners().len(), 1);
     assert!(
         matches!(recovered.resolve_operation(put.operation).await.unwrap().state, OperationState::Committed(r) if r.result.original.affected_rows == 2)
@@ -712,7 +709,7 @@ async fn automatic_resolution_rejects_divergence_and_lost_install_owner() {
         let t = &tables[0];
         let memory = bind(t, &c).await;
         let put = t.put(batch(vec![1])).await.unwrap();
-        t.await_queryable(put.revision()).await.unwrap();
+        t.await_indexed(put.commit_point()).await.unwrap();
         t.request_checkpoint().unwrap().wait().await.unwrap();
         memory.mode.store(2, Ordering::Release);
         assert!(matches!(
@@ -747,7 +744,7 @@ async fn automatic_resolution_rejects_divergence_and_lost_install_owner() {
             attempts,
             "invalid authority must not start a fence"
         );
-        assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
+        assert_eq!(t.watermarks().unwrap().checkpointed().csn, 0);
         let report = t.close().await.unwrap();
         assert!(!report.failures.is_empty());
         service.wal.close().await.unwrap();
@@ -768,7 +765,7 @@ async fn explicit_and_automatic_resolution_share_active_round_budget() {
     let t = &tables[0];
     let memory = bind(t, &c).await;
     let put = t.put(batch(vec![1])).await.unwrap();
-    t.await_queryable(put.revision()).await.unwrap();
+    t.await_indexed(put.commit_point()).await.unwrap();
     let local = t.request_checkpoint().unwrap().wait().await.unwrap();
     t.inner.publication_hooks.arm(CheckpointPhase::Resolve);
     memory.mode.store(2, Ordering::Release);
@@ -806,17 +803,17 @@ async fn automatic_cleanup_failure_keeps_debt_and_stops_new_rounds() {
     let t = &tables[0];
     bind(t, &c).await;
     let put = t.put(batch(vec![1])).await.unwrap();
-    t.await_queryable(put.revision()).await.unwrap();
+    t.await_indexed(put.commit_point()).await.unwrap();
     t.request_checkpoint().unwrap().wait().await.unwrap();
     let path = t.checkpoint_sample().local_directory.unwrap();
     t.inner.publication_hooks.arm(CheckpointPhase::Publish);
-    let ticket = t.publish_checkpoint().unwrap();
+    let waiter = t.publish_checkpoint().unwrap();
     until(|| t.inner.publication_hooks.entered.load(Ordering::Acquire)).await;
     let saved = path.with_extension("saved");
     std::fs::rename(&path, &saved).unwrap();
     std::fs::write(&path, b"cleanup obstruction").unwrap();
     t.inner.publication_hooks.release.notify_one();
-    ticket.wait().await.unwrap();
+    waiter.wait().await.unwrap();
     until(|| {
         t.maintenance_sample().checkpoint_retry.class == Some(crate::api::RetryClass::Terminal)
     })
@@ -827,7 +824,7 @@ async fn automatic_cleanup_failure_keeps_debt_and_stops_new_rounds() {
     ));
     assert!(t.checkpoint_sample().cleanup_debt_bytes > 0);
     assert_eq!(t.checkpoint_sample().builds, 1);
-    assert_eq!(t.progress().unwrap().checkpoint().revision, 1);
+    assert_eq!(t.watermarks().unwrap().checkpointed().csn, 1);
     std::fs::remove_file(&path).unwrap();
     std::fs::rename(saved, path).unwrap();
     close(&service, &tables).await;
@@ -842,7 +839,7 @@ async fn unclassified_cas_failure_retains_authority_obligation_without_auto_retr
     let t = &tables[0];
     let memory = bind(t, &c).await;
     let put = t.put(batch(vec![1])).await.unwrap();
-    t.await_queryable(put.revision()).await.unwrap();
+    t.await_indexed(put.commit_point()).await.unwrap();
     t.request_checkpoint().unwrap().wait().await.unwrap();
     memory.mode.store(5, Ordering::Release);
     assert!(matches!(
@@ -860,7 +857,7 @@ async fn unclassified_cas_failure_retains_authority_obligation_without_auto_retr
     let turns = t.maintenance_sample().turns;
     until(|| t.maintenance_sample().turns >= turns + 3).await;
     assert_eq!(memory.attempts.lock().unwrap().len(), 1);
-    assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
+    assert_eq!(t.watermarks().unwrap().checkpointed().csn, 0);
     assert!(!t.close().await.unwrap().failures.is_empty());
     service.wal.close().await.unwrap();
 }
@@ -874,10 +871,10 @@ async fn deadline_before_first_cas_does_not_create_unknown_publication() {
     let t = &tables[0];
     let memory = bind(t, &c).await;
     let put = t.put(batch(vec![1])).await.unwrap();
-    t.await_queryable(put.revision()).await.unwrap();
+    t.await_indexed(put.commit_point()).await.unwrap();
     t.request_checkpoint().unwrap().wait().await.unwrap();
     t.inner.publication_hooks.arm(CheckpointPhase::Publish);
-    let ticket = t.publish_checkpoint().unwrap();
+    let waiter = t.publish_checkpoint().unwrap();
     until(|| t.inner.publication_hooks.entered.load(Ordering::Acquire)).await;
     let deadline = t
         .inner
@@ -889,13 +886,13 @@ async fn deadline_before_first_cas_does_not_create_unknown_publication() {
     tokio::time::sleep_until(deadline).await;
     t.inner.publication_hooks.release.notify_one();
     assert!(matches!(
-        ticket.wait().await,
+        waiter.wait().await,
         Err(EngineError::MaintenanceDeadline { .. })
     ));
     assert!(memory.attempts.lock().unwrap().is_empty());
     assert!(!t.inner.checkpoint.lock().unwrap().test_has_pending());
     assert!(t.inner.publication.lock().unwrap().index.pause.is_none());
-    assert_eq!(t.progress().unwrap().checkpoint().revision, 0);
+    assert_eq!(t.watermarks().unwrap().checkpointed().csn, 0);
     close(&service, &tables).await;
 }
 

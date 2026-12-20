@@ -3,7 +3,7 @@ use tokio::time;
 
 use super::super::{publication_tests, tests};
 use super::*;
-use crate::api::{CheckpointPhase, QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{CheckpointPhase, IndexTracker, ServiceLifecycle, Writer};
 use crate::checkpoint::compaction::Readers;
 use crate::domain::error::EngineError;
 use crate::object_store::ObjectError;
@@ -25,7 +25,7 @@ async fn analytics_compaction_bounds_dense_deletions_before_materializing_positi
     let data = files[0].data().clone();
     let root = SelectionRoot::new(
         snapshot.identity.table_id.clone(),
-        snapshot.identity.history_epoch.clone(),
+        snapshot.identity.history_id.clone(),
         data.file_id().into(),
         data.row_count(),
         data.row_count(),
@@ -34,7 +34,7 @@ async fn analytics_compaction_bounds_dense_deletions_before_materializing_positi
     .unwrap();
     let file = FileState::new(
         &snapshot.identity.table_id,
-        &snapshot.identity.history_epoch,
+        &snapshot.identity.history_id,
         data,
         Arc::new(root),
     )
@@ -159,8 +159,8 @@ async fn analytics_compaction_latest_head_preserves_unrelated_flush_and_maps_new
                 }
             }
             let after = table.read_view().unwrap();
-            assert_eq!(after.checkpoint(), head.checkpoint());
-            assert_eq!(after.queryable(), head.queryable());
+            assert_eq!(after.checkpoint_csn(), head.checkpoint_csn());
+            assert_eq!(after.indexed_csn(), head.indexed_csn());
             let files = fixture_files(&reader, after.directories().unwrap().clone()).await;
             assert!(
                 files
@@ -303,13 +303,13 @@ async fn analytics_compaction_commit_limits_stop_before_cas() {
                 .cas_may_have_started()
         );
         let put = table.put(batch(vec![100])).await.unwrap();
-        table.await_queryable(put.revision()).await.unwrap();
+        table.await_indexed(put.commit_point()).await.unwrap();
         let flush = table.request_checkpoint().unwrap();
         let ready = time::timeout(Duration::from_secs(5), flush.wait())
             .await
             .expect("compaction failure must release the flush lane")
             .unwrap();
-        assert_eq!(ready.target, put.revision());
+        assert_eq!(ready.target, put.commit_point());
         assert!(table.maintenance_sample().compaction.failure.is_some());
         table.publish_checkpoint().unwrap().wait().await.unwrap();
         table.discard_local_checkpoint().await.unwrap();
@@ -364,13 +364,13 @@ async fn analytics_compaction_definite_cas_rejection_releases_owner() {
         );
         memory.mode.store(0, Ordering::Release);
         let put = table.put(batch(vec![100])).await.unwrap();
-        table.await_queryable(put.revision()).await.unwrap();
+        table.await_indexed(put.commit_point()).await.unwrap();
         let flush = table.request_checkpoint().unwrap();
         let ready = time::timeout(Duration::from_secs(5), flush.wait())
             .await
             .expect("compaction failure must release the flush lane")
             .unwrap();
-        assert_eq!(ready.target, put.revision());
+        assert_eq!(ready.target, put.commit_point());
         assert!(table.maintenance_sample().compaction.failure.is_some());
         table.publish_checkpoint().unwrap().wait().await.unwrap();
         table.discard_local_checkpoint().await.unwrap();

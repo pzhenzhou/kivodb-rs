@@ -12,7 +12,7 @@ use crate::checkpoint::build::{Directory, Failure, Input};
 use crate::checkpoint::compaction::{AttemptStage, Readers};
 use crate::checkpoint::{LocalReady, Utilization};
 use crate::common::config::CheckpointConfig;
-use crate::common::identity::RevisionToken;
+use crate::common::identity::CommitPoint;
 use crate::domain::error::EngineError;
 use crate::resources::encoding::EncodingRound;
 use crate::storage::analytics::file_write::DataObjects;
@@ -89,14 +89,14 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                     let id = output.publication().to_owned();
                     let report = LocalReady {
                         compaction: Some(evidence.clone()),
-                        target: RevisionToken {
-                            identity: view.identity().clone(),
-                            revision: view.queryable(),
+                        target: CommitPoint {
+                            history: view.identity().clone(),
+                            csn: view.indexed_csn(),
                         },
                         publication: Some(id.clone()),
                         utilization: Utilization {
                             winners: data.files.iter().map(|f| f.rows).sum(),
-                            result_records: view.queryable() - view.checkpoint(),
+                            result_records: view.indexed_csn() - view.checkpoint_csn(),
                             artifact_bytes: data.files.iter().map(|f| f.length).sum(),
                             artifact_count: data.files.len(),
                             workspace_bytes: config.memory_bytes,
@@ -286,14 +286,14 @@ impl<S: DataObjects + 'static> Backend for Builder<S> {
                     artifact_bytes += columns.values().map(|f| f.length()).sum::<u64>();
                     let report = LocalReady {
                         compaction: None,
-                        target: RevisionToken {
-                            identity: view.identity().clone(),
-                            revision: view.queryable(),
+                        target: CommitPoint {
+                            history: view.identity().clone(),
+                            csn: view.indexed_csn(),
                         },
                         publication: Some(id.clone()),
                         utilization: Utilization {
                             winners: data.files.iter().map(|f| f.rows).sum(),
-                            result_records: view.queryable() - view.checkpoint(),
+                            result_records: view.indexed_csn() - view.checkpoint_csn(),
                             artifact_bytes,
                             artifact_count,
                             workspace_bytes: config.memory_bytes,

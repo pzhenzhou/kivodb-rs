@@ -302,14 +302,14 @@ async fn upload_exact_shards_inner<S: DataObjects + 'static>(
                 break;
             }
         };
-        let ticket = match writer.upload_mapped_object(
+        let waiter = match writer.upload_mapped_object(
             candidate.shard_mapping(index),
             key,
             ObjectKind::PkShard,
             deadline,
             Some(output.clone()),
         ) {
-            Ok(ticket) => ticket,
+            Ok(waiter) => waiter,
             Err(error) => {
                 failure.get_or_insert(error);
                 break;
@@ -317,7 +317,7 @@ async fn upload_exact_shards_inner<S: DataObjects + 'static>(
         };
         let started = Instant::now();
         inflight.push(async move {
-            let result = ticket.wait().await;
+            let result = waiter.wait().await;
             let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
             result.map(|object| (index, name, object, elapsed_us))
         });
@@ -390,7 +390,7 @@ mod tests {
 
     use super::*;
     use crate::common::config::FileWriteConfig;
-    use crate::common::identity::LogIdentity;
+    use crate::common::identity::TableHistory;
     use crate::directory::checkpoint::PendingVersion;
     use crate::object_store::{
         MetadataObjects, Object, ObjectBytes, ObjectError, ObjectIdentity, ObjectKey,
@@ -499,9 +499,9 @@ mod tests {
                 ..Default::default()
             },
             dir.path().join("files"),
-            LogIdentity {
+            TableHistory {
                 table_id: "t".into(),
-                history_epoch: "h".into(),
+                history_id: "h".into(),
             },
         )
         .unwrap()
@@ -633,9 +633,9 @@ mod tests {
                 ..Default::default()
             },
             dir.path().join("files"),
-            LogIdentity {
+            TableHistory {
                 table_id: "t".into(),
-                history_epoch: "h".into(),
+                history_id: "h".into(),
             },
         )
         .unwrap()

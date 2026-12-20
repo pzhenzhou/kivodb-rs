@@ -9,7 +9,7 @@ use tokio::time::Instant;
 use super::Startup;
 use crate::catalog::{CatalogError, MetadataObjects};
 use crate::common::config::{AnalyticsFormatLimits, KivoConfig};
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::domain::error::EngineError;
 use crate::gc::snapshot::Recovered;
 use crate::gc::snapshot::recovery::Recovery;
@@ -68,9 +68,9 @@ pub(super) fn start<S: DataObjects>(
             request.ledger,
             config.analytics_write.clone(),
             PathBuf::from(&config.checkpoint.directory).join("gc"),
-            LogIdentity {
+            TableHistory {
                 table_id: request.database.clone(),
-                history_epoch: "gc-metadata".into(),
+                history_id: "gc-metadata".into(),
             },
         )?;
         let mut recovery = match request.startup {

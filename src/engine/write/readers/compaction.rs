@@ -19,7 +19,7 @@ use crate::checkpoint::analytics::data;
 use crate::checkpoint::compaction::{
     CompactionBatch, CompactionInput, CompactionItem, CompactionRequest, CompactionSource,
 };
-use crate::common::identity::VersionStamp;
+use crate::common::identity::MutationStamp;
 use crate::format::row_selection::RowSelection;
 use crate::format::{FileState, SELECTION_PAGE_ROWS};
 use crate::index::base::{
@@ -98,12 +98,12 @@ impl DescriptorStream for Files {
                 files.push(
                     FileState::new(
                         &r.snapshot.identity.table_id,
-                        &r.snapshot.identity.history_epoch,
+                        &r.snapshot.identity.history_id,
                         data,
                         root.clone(),
                     )
                     .map_err(format_error)?
-                    .with_overrides(entry.overrides),
+                    .with_patches(entry.patches),
                 );
                 self.row += 1;
             }
@@ -317,7 +317,7 @@ pub(in crate::write) struct SparseCursor {
     rows: u64,
     remaining: u64,
     last: Option<u64>,
-    current: Option<columns::Sparse>,
+    current: Option<columns::SparseDynamicPatch>,
 }
 
 impl SparseCursor {
@@ -384,7 +384,7 @@ impl SparseCursor {
             .remaining
             .checked_sub(batch.num_rows() as u64)
             .ok_or_else(|| corrupt("sparse coverage"))?;
-        let sparse = columns::Sparse::decode(&batch, self.rows)?;
+        let sparse = columns::SparseDynamicPatch::decode(&batch, self.rows)?;
         if self.last.is_some_and(|n| n >= ords.value(0)) {
             return Err(corrupt("sparse stream order"));
         }
@@ -532,7 +532,7 @@ impl<S: MetadataObjects> CompactionSource for Reader<S> {
             {
                 return Err(corrupt("compaction file schema"));
             }
-            let refs = r.file.overrides();
+            let refs = r.file.patches();
             let width = (r.output_bytes / crate::checkpoint::compaction::HEAD_ROW_BYTES)
                 .clamp(1, SELECTION_PAGE_ROWS as u64);
             let dense = if let Some(o) = refs.fixed() {
@@ -665,8 +665,8 @@ impl<S: MetadataObjects> CompactionInput for Rows<S> {
                 let mutations = stamp(root.num_columns() - 1)?;
                 let stamps = indices
                     .iter()
-                    .map(|&i| VersionStamp {
-                        revision: revisions.value(i as usize),
+                    .map(|&i| MutationStamp {
+                        csn: revisions.value(i as usize),
                         mutation_ordinal: mutations.value(i as usize),
                     })
                     .collect();

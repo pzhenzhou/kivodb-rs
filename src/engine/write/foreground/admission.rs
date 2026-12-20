@@ -8,7 +8,7 @@ use tokio::sync::watch;
 
 use super::table::WriteTable;
 use super::table_core::{Accepted, check_available};
-use crate::api::{CommitResult, Put, PutTicket, Writer};
+use crate::api::{CommitResult, PendingWrite, Put, Writer};
 use crate::common::config;
 use crate::common::schema::ValueMode;
 use crate::domain::error::{EngineError, ResourceRejection};
@@ -16,23 +16,23 @@ use crate::resources::{Claim, Lease, write_credit};
 use crate::write::{failed, input, worker};
 
 impl Writer for WriteTable {
-    fn try_submit_put(&self, input: Put) -> Result<PutTicket, EngineError> {
+    fn try_submit_put(&self, input: Put) -> Result<PendingWrite, EngineError> {
         self.try_submit(input.records, None)
             .inspect_err(|error| self.log_rejection("try_submit_put -> try_submit", error))
     }
 
-    async fn submit_put(&self, input: Put) -> Result<PutTicket, EngineError> {
+    async fn submit_put(&self, input: Put) -> Result<PendingWrite, EngineError> {
         self.submit_async(input.records, None, input.timeout)
             .await
             .inspect_err(|error| self.log_rejection("submit_put -> submit", error))
     }
 
-    fn try_submit_delete(&self, input: crate::api::Delete) -> Result<PutTicket, EngineError> {
+    fn try_submit_delete(&self, input: crate::api::Delete) -> Result<PendingWrite, EngineError> {
         self.try_submit(input.keys, Some(crate::write::mutation::Kind::Delete))
             .inspect_err(|error| self.log_rejection("try_submit_delete -> try_submit", error))
     }
 
-    async fn submit_delete(&self, input: crate::api::Delete) -> Result<PutTicket, EngineError> {
+    async fn submit_delete(&self, input: crate::api::Delete) -> Result<PendingWrite, EngineError> {
         self.submit_async(
             input.keys,
             Some(crate::write::mutation::Kind::Delete),
@@ -42,12 +42,12 @@ impl Writer for WriteTable {
         .inspect_err(|error| self.log_rejection("submit_delete -> submit", error))
     }
 
-    fn try_submit_update(&self, input: crate::api::Update) -> Result<PutTicket, EngineError> {
+    fn try_submit_update(&self, input: crate::api::Update) -> Result<PendingWrite, EngineError> {
         self.try_submit(input.records, Some(crate::write::mutation::Kind::Update))
             .inspect_err(|error| self.log_rejection("try_submit_update -> try_submit", error))
     }
 
-    async fn submit_update(&self, input: crate::api::Update) -> Result<PutTicket, EngineError> {
+    async fn submit_update(&self, input: crate::api::Update) -> Result<PendingWrite, EngineError> {
         self.submit_async(
             input.records,
             Some(crate::write::mutation::Kind::Update),
@@ -246,7 +246,7 @@ impl WriteTable {
         &self,
         records: arrow_array::RecordBatch,
         kind: Option<crate::write::mutation::Kind>,
-    ) -> Result<PutTicket, EngineError> {
+    ) -> Result<PendingWrite, EngineError> {
         let prepared = self.prepare_submit(&records, kind)?;
         let mut resources = self.inner.service.resources.lock();
         let mut gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
@@ -288,7 +288,7 @@ impl WriteTable {
         records: arrow_array::RecordBatch,
         kind: Option<crate::write::mutation::Kind>,
         timeout: Option<Duration>,
-    ) -> Result<PutTicket, EngineError> {
+    ) -> Result<PendingWrite, EngineError> {
         let effective_timeout =
             timeout.unwrap_or(self.inner.service.config.write.admission_timeout);
         if effective_timeout.is_zero() {
@@ -358,7 +358,7 @@ impl WriteTable {
         kind: Option<crate::write::mutation::Kind>,
         columns: input::Columns,
         bytes: u64,
-    ) -> Result<PutTicket, EngineError> {
+    ) -> Result<PendingWrite, EngineError> {
         // Arrow does not expose the allocation backing a custom buffer. Copy
         // under the accepted byte lease and release caller-owned arrays here.
         let detached = crate::storage::owned_arrays::owned(
@@ -406,7 +406,7 @@ impl WriteTable {
             None => worker::prepare(accepted, records, columns),
             Some(kind) => super::mutation::dispatch(accepted, kind, records, columns),
         }
-        Ok(PutTicket {
+        Ok(PendingWrite {
             identity: self.identity().clone(),
             operation,
             completion: receiver,

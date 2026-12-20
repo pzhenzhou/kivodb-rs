@@ -5,7 +5,7 @@ use arrow_array::types::Int32Type;
 use arrow_array::{ArrayRef, DictionaryArray, Int32Array, Int64Array, RecordBatch, StringArray};
 
 use super::WriteTable;
-use crate::api::{Put, QueryRequest, QueryableTracker, Reader, RecordCursor, Update, Writer};
+use crate::api::{IndexTracker, Put, QueryRequest, Reader, RecordCursor, Update, Writer};
 use crate::catalog::{CreateOptions, TableSpec};
 use crate::database::Database;
 use crate::write::publication_tests::{Memory, configured};
@@ -62,7 +62,7 @@ async fn assignment_does_not_reserve_repeated_omitted_values() {
             ))
             .await
             .unwrap();
-        t.await_queryable(r.revision()).await.unwrap();
+        t.await_indexed(r.commit_point()).await.unwrap();
     }
 
     let keys = std::iter::repeat_n(1, 32).chain(2..=16).collect::<Vec<_>>();
@@ -79,8 +79,8 @@ async fn assignment_does_not_reserve_repeated_omitted_values() {
     };
     let receipt = t.update(update).await.unwrap();
     assert_eq!(receipt.original.affected_rows, 47);
-    assert_eq!(receipt.original.revision, 17);
-    t.await_queryable(receipt.revision()).await.unwrap();
+    assert_eq!(receipt.original.csn, 17);
+    t.await_indexed(receipt.commit_point()).await.unwrap();
     assert_eq!(
         ints(&t, "SELECT rank FROM events ORDER BY id").await,
         (32..=47).collect::<Vec<_>>()
@@ -95,8 +95,8 @@ async fn assignment_does_not_reserve_repeated_omitted_values() {
     };
     let repeated = t.update(repeated_wide).await.unwrap();
     assert_eq!(repeated.original.affected_rows, 512);
-    assert_eq!(repeated.original.revision, 18);
-    t.await_queryable(repeated.revision()).await.unwrap();
+    assert_eq!(repeated.original.csn, 18);
+    t.await_indexed(repeated.commit_point()).await.unwrap();
     assert_eq!(ints(&t, "SELECT rank FROM events WHERE id=2").await, [0]);
     assert!(
         t.read_view()
@@ -105,7 +105,7 @@ async fn assignment_does_not_reserve_repeated_omitted_values() {
             .record(18)
             .unwrap()
             .record
-            .is_assignment()
+            .is_patch()
     );
     db.close().await.unwrap();
 }
@@ -169,7 +169,7 @@ async fn string_in_uses_exact_checkpoint_keys() {
             })
             .await
             .unwrap();
-        t.await_queryable(r.revision()).await.unwrap();
+        t.await_indexed(r.commit_point()).await.unwrap();
         t.request_checkpoint().unwrap().wait().await.unwrap();
         t.publish_checkpoint().unwrap().wait().await.unwrap();
         t.discard_local_checkpoint().await.unwrap();
@@ -228,7 +228,7 @@ async fn dictionary_and_hot_put_fit_default_budgets_and_replay() {
         .await
         .unwrap();
     assert_eq!(r.original.affected_rows, 128);
-    t.await_queryable(r.revision()).await.unwrap();
+    t.await_indexed(r.commit_point()).await.unwrap();
     let dictionary = t
         .inner
         .publication
@@ -250,7 +250,7 @@ async fn dictionary_and_hot_put_fit_default_budgets_and_replay() {
         .await
         .unwrap();
     assert_eq!(receipt.original.affected_rows, 2048);
-    t.await_queryable(receipt.revision()).await.unwrap();
+    t.await_indexed(receipt.commit_point()).await.unwrap();
     let hot = t
         .inner
         .publication
@@ -265,7 +265,7 @@ async fn dictionary_and_hot_put_fit_default_budgets_and_replay() {
         hot.q_workspace,
         hot.q_lease.as_ref().unwrap().amount("Q retained")
     );
-    let crate::wal::RecordBody::Data {
+    let crate::wal::CommitBody::Data {
         mutations,
         payload: Some(payload),
         ..
@@ -288,7 +288,7 @@ async fn dictionary_and_hot_put_fit_default_budgets_and_replay() {
         ))
         .await
         .unwrap();
-    t.await_queryable(interleaved.revision()).await.unwrap();
+    t.await_indexed(interleaved.commit_point()).await.unwrap();
     let sql = "SELECT count(*) FROM events WHERE id=0 AND variant_get(value,'$','STRING')='winner'";
     assert_eq!(ints(&t, sql).await, [1]);
     db.close().await.unwrap();
@@ -302,7 +302,7 @@ async fn dictionary_and_hot_put_fit_default_budgets_and_replay() {
     drop((db, t));
     let db = Database::open(objects, cfg, "db".into()).await.unwrap();
     let t = db.writer(&id).unwrap();
-    t.await_queryable(receipt.revision()).await.unwrap();
+    t.await_indexed(receipt.commit_point()).await.unwrap();
     assert_eq!(ints(&t, sql).await, [1]);
     assert_eq!(ints(&t, "SELECT count(*) FROM events").await, [128]);
     db.close().await.unwrap();
@@ -333,8 +333,8 @@ async fn profile_put_to_queryable() {
             .await
             .unwrap();
         let ingest = start.elapsed();
-        t.await_queryable(commit.revision()).await.unwrap();
-        let queryable = start.elapsed();
+        t.await_indexed(commit.commit_point()).await.unwrap();
+        let indexed_csn = start.elapsed();
         let pin = t
             .inner
             .publication
@@ -347,7 +347,7 @@ async fn profile_put_to_queryable() {
         eprintln!(
             "public_put,{label},rows=128,put_ns={},queryable_ns={},workspace={},retained={}",
             ingest.as_nanos(),
-            queryable.as_nanos(),
+            indexed_csn.as_nanos(),
             record.q_workspace,
             record.q_lease.as_ref().unwrap().amount("Q retained")
         );
@@ -394,7 +394,11 @@ async fn indexed_put_shrinks_q_retained_and_real_time_tolerates_unindexed_lag() 
     };
     // Verify all-null Dynamic input reservation stays tight and shrinks after indexing.
     t.inner.publication.lock().unwrap().index.pause = Some("measure pre-index".into());
-    let first = t.put(null_dynamic_batch(0, 100)).await.unwrap().revision();
+    let first = t
+        .put(null_dynamic_batch(0, 100))
+        .await
+        .unwrap()
+        .commit_point();
     let pre_index = {
         let pin = t
             .inner
@@ -409,7 +413,7 @@ async fn indexed_put_shrinks_q_retained_and_real_time_tolerates_unindexed_lag() 
     };
     t.inner.publication.lock().unwrap().index.pause = None;
     t.inner.service.index_lane.request(&t.inner);
-    t.await_queryable(first).await.unwrap();
+    t.await_indexed(first).await.unwrap();
     let post_index = {
         let pin = t
             .inner
@@ -472,6 +476,6 @@ async fn indexed_put_shrinks_q_retained_and_real_time_tolerates_unindexed_lag() 
     assert_eq!(del.original.affected_rows, 2);
     t.inner.publication.lock().unwrap().index.pause = None;
     t.inner.service.index_lane.request(&t.inner);
-    t.await_queryable(del.revision()).await.unwrap();
+    t.await_indexed(del.commit_point()).await.unwrap();
     db.close().await.unwrap();
 }

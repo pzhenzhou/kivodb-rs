@@ -22,7 +22,7 @@ impl<S: DataObjects + 'static> Ready<S> {
     ) -> Result<Arc<zonemap::Snapshot>, EngineError> {
         let layout = zonemap::Layout::new(
             &previous.identity.table_id,
-            &previous.identity.history_epoch,
+            &previous.identity.history_id,
             metadata::statistics_schema(self.view.schema()),
             previous.format.layout().bloom_keys().to_vec(),
         )
@@ -122,7 +122,7 @@ impl<S: DataObjects + 'static> Ready<S> {
                         for object in [entry.file.data(), entry.file.metadata(), &entry.sparse] {
                             children.push(references::identity(object)?);
                         }
-                        for bloom in entry.blooms.values().chain(entry.overrides.objects()) {
+                        for bloom in entry.blooms.values().chain(entry.patches.objects()) {
                             children.push(references::identity(bloom)?);
                         }
                     }

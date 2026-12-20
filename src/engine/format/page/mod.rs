@@ -18,6 +18,7 @@ use columns::Columns;
 
 use super::*;
 use crate::common::config::ArtifactCaps;
+use crate::common::identity::CommitSeq;
 pub use crate::domain::layout::FileKey;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LeafValue {
@@ -30,7 +31,7 @@ pub enum LeafValue {
     Operation {
         segment: Arc<ObjectRef>,
         record_index: u64,
-        revision: u64,
+        csn: CommitSeq,
     },
     Revision {
         segment: Arc<ObjectRef>,
@@ -273,8 +274,8 @@ impl Page {
                         LeafValue::Operation {
                             segment,
                             record_index,
-                            revision,
-                        } => vec![values::object(segment), U(*record_index), U(*revision)],
+                            csn,
+                        } => vec![values::object(segment), U(*record_index), U(*csn)],
                         LeafValue::Revision {
                             segment,
                             record_index,
@@ -568,14 +569,9 @@ fn validate_value(binding: &PageSchema, e: &LeafEntry) -> Result<(), FormatError
         (DirectoryKind::GcGraph, LeafValue::GcGraph(v)) => v.validate(&e.key),
         (DirectoryKind::GcGraphJob, LeafValue::GcGraphJob(v)) => v.validate(&e.key),
         (DirectoryKind::GcSweep, LeafValue::GcSweep(v)) => v.validate(&e.key),
-        (
-            DirectoryKind::Operation,
-            LeafValue::Operation {
-                segment, revision, ..
-            },
-        ) => {
+        (DirectoryKind::Operation, LeafValue::Operation { segment, csn, .. }) => {
             if segment.kind() != ObjectKind::Results
-                || *revision == 0
+                || *csn == 0
                 || e.key.len() > 256
                 || std::str::from_utf8(&e.key).is_err()
             {
@@ -602,10 +598,10 @@ fn entry_summary(binding: &PageSchema, e: &LeafEntry) -> Result<SubtreeSummary, 
         | (DirectoryKind::GcSweep, LeafValue::GcSweep(_))
         | (DirectoryKind::Operation, LeafValue::Operation { .. }) => Ok(SubtreeSummary::Count(1)),
         (DirectoryKind::Revision, LeafValue::Revision { kind, .. }) => {
-            let revision = numeric(&e.key)?;
+            let csn = numeric(&e.key)?;
             Ok(SubtreeSummary::Revisions(Coverage::new(
-                revision,
-                revision,
+                csn,
+                csn,
                 1,
                 u64::from(*kind == ResultKind::Data),
                 u64::from(*kind == ResultKind::Schema),

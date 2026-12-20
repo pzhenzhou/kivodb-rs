@@ -120,12 +120,12 @@ pub(crate) async fn project(
     Ok(batch)
 }
 
-pub(crate) struct Sparse {
+pub(crate) struct SparseDynamicPatch {
     ordinals: UInt64Array,
     values: ArrayRef,
 }
 
-impl Sparse {
+impl SparseDynamicPatch {
     pub(crate) fn decode(batch: &RecordBatch, rows: u64) -> Result<Self, EngineError> {
         let ordinals = batch
             .column(0)
@@ -225,9 +225,9 @@ fn m9_sparse_ranges_and_ordinals() {
         .unwrap()
     };
     for ids in [vec![], vec![2, 1], vec![1, 1], vec![16384]] {
-        assert!(Sparse::decode(&batch(ids), 16384).is_err());
+        assert!(SparseDynamicPatch::decode(&batch(ids), 16384).is_err());
     }
-    let sparse = Sparse::decode(&batch(vec![8192, 16383]), 16384).unwrap();
+    let sparse = SparseDynamicPatch::decode(&batch(vec![8192, 16383]), 16384).unwrap();
     assert!(!sparse.intersects(0..8192));
     assert!(sparse.intersects(8192..8193));
     let base: ArrayRef = Arc::new(UInt64Array::from(vec![1, 2]));

@@ -288,7 +288,7 @@ pub(super) use work::{close_work, handoff};
 #[test]
 fn compaction_override_cools_for_one_generation_unless_urgent_quiet_or_explicit() {
     use crate::checkpoint::compaction::catalog::{FileChange, Generation};
-    use crate::checkpoint::compaction::tests::{catalog, entry, with_override};
+    use crate::checkpoint::compaction::tests::{catalog, entry, with_patch};
     let base = entry("a", 1, 10, 10, 0, 1000);
     let config = CompactionConfig::default();
     let mut cat = catalog(std::slice::from_ref(&base));
@@ -298,7 +298,7 @@ fn compaction_override_cools_for_one_generation_unless_urgent_quiet_or_explicit(
         (4, 600, false),
         (5, 1000, true),
     ] {
-        let file = with_override(&base, bytes);
+        let file = with_patch(&base, bytes);
         cat = cat
             .apply(
                 Generation(generation),

@@ -9,7 +9,7 @@ use crate::catalog::{
     TableLifecycle,
 };
 use crate::common::config::{CapacityProfile, KivoConfig, SchemaLimits};
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::lifecycle::{EngineLifecycle, Readers};
 pub use crate::query::CacheSample;
 use crate::query::{QueryId, QueryInfo};
@@ -427,7 +427,7 @@ impl<O: MetadataObjects> Database<O> {
     /// Get a writer for an activated immutable table history.
     pub fn writer(
         &self,
-        identity: &LogIdentity,
+        identity: &TableHistory,
     ) -> Result<crate::write::WriteTable, crate::domain::error::EngineError> {
         if self
             .inner
@@ -441,7 +441,7 @@ impl<O: MetadataObjects> Database<O> {
         self.inner.lifecycle.writer(identity)
     }
 
-    pub fn is_table_active(&self, identity: &LogIdentity) -> bool {
+    pub fn is_table_active(&self, identity: &TableHistory) -> bool {
         self.inner.lifecycle.is_active(identity)
     }
 

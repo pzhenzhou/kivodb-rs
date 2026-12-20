@@ -11,7 +11,7 @@ mod stages;
 
 use tempfile::TempDir;
 
-use crate::api::QueryableTracker;
+use crate::api::IndexTracker;
 use crate::catalog::{CreateOptions, MetadataObjects, TableSpec};
 use crate::common::config::KivoConfig;
 use crate::database::Database;
@@ -58,7 +58,7 @@ fn config(dir: &TempDir, profile: &str) -> KivoConfig {
     c
 }
 async fn checkpoint(t: &WriteTable) -> Result<()> {
-    t.await_queryable(t.progress()?.ingested()).await?;
+    t.await_indexed(t.watermarks()?.committed()).await?;
     t.request_checkpoint()?.wait().await?;
     t.publish_checkpoint()?.wait().await?;
     t.discard_local_checkpoint().await?;

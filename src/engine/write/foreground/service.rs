@@ -14,7 +14,7 @@ use super::{checkpointing, indexing, input, maintenance, operation_id};
 use crate::admission::PutAdmission;
 use crate::checkpoint;
 use crate::common::config::KivoConfig;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::directory::bbtree::{ExactResources, local};
 use crate::domain::error::EngineError;
 use crate::protection::Registry;
@@ -92,13 +92,13 @@ impl WriteService {
         self.core.protection.recovered();
     }
 
-    pub(crate) fn mark_protection_retired(&self, identity: &LogIdentity) {
+    pub(crate) fn mark_protection_retired(&self, identity: &TableHistory) {
         self.core.protection.retired(identity);
     }
 
     pub(crate) fn install_retired_authority(
         &self,
-        identity: &LogIdentity,
+        identity: &TableHistory,
         authority: &crate::authority::BootstrapRoot,
     ) -> Result<(), EngineError> {
         let root = self.core.protection.bootstrap(authority)?;
@@ -111,10 +111,10 @@ impl WriteService {
 
     pub(crate) async fn try_retire_wal(
         &self,
-        identity: LogIdentity,
+        identity: TableHistory,
     ) -> Result<(), crate::wal::MaintenanceAdmission> {
-        let ticket = self.core.wal.try_retire(identity)?;
-        ticket
+        let observer = self.core.wal.try_retire(identity)?;
+        observer
             .wait()
             .await
             .map(|_| ())
@@ -123,7 +123,7 @@ impl WriteService {
 
     pub(crate) async fn create_wal_history(
         &self,
-        identity: LogIdentity,
+        identity: TableHistory,
         initial: crate::wal::SchemaDefinition,
     ) -> Result<(), crate::wal::WalError> {
         self.core.wal.create_history(identity, initial).await
@@ -133,7 +133,7 @@ impl WriteService {
         self.core.wal.close().await
     }
 
-    pub(crate) async fn retire_exact(&self, identity: &LogIdentity) -> Result<(), EngineError> {
+    pub(crate) async fn retire_exact(&self, identity: &TableHistory) -> Result<(), EngineError> {
         let directory =
             local::directory(Path::new(&self.core.config.checkpoint.directory), identity);
         let resources = self.core.exact_resources.clone();

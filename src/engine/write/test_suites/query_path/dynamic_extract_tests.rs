@@ -6,7 +6,7 @@ use datafusion::common::ScalarValue;
 use serde_json::{Value, json};
 
 use super::{cells, checkpoint, encoded_json, put, run};
-use crate::api::QueryableTracker;
+use crate::api::IndexTracker;
 use crate::domain::error::EngineError;
 use crate::write::analytics_checkpoint_tests::database::Database;
 use crate::write::maintenance_tests;
@@ -77,7 +77,7 @@ async fn complete_shredded_try_variant_get_skips_unshredding_and_preserves_pushd
             })
             .collect();
         let rev = put(&table, ids, encoded_json(&values)).await;
-        table.await_queryable(rev).await.unwrap();
+        table.await_indexed(rev).await.unwrap();
     }
     checkpoint(&table).await;
 
@@ -214,7 +214,7 @@ async fn virtual_dynamic_differential_matrix_preserves_all_semantics() {
         ]),
     )
     .await;
-    table.await_queryable(rev).await.unwrap();
+    table.await_indexed(rev).await.unwrap();
     checkpoint(&table).await;
 
     // File 2: partial shredded (`score` mixes i64, string, null, missing; SQL NULL root).
@@ -230,7 +230,7 @@ async fn virtual_dynamic_differential_matrix_preserves_all_semantics() {
         ]),
     )
     .await;
-    table.await_queryable(rev).await.unwrap();
+    table.await_indexed(rev).await.unwrap();
     checkpoint(&table).await;
 
     // File 3: unshredded sparse field (`rare_tag`).
@@ -244,7 +244,7 @@ async fn virtual_dynamic_differential_matrix_preserves_all_semantics() {
         ]),
     )
     .await;
-    table.await_queryable(rev).await.unwrap();
+    table.await_indexed(rev).await.unwrap();
     checkpoint(&table).await;
 
     // Live Tail rows (unshredded in-memory Variant).
@@ -257,7 +257,7 @@ async fn virtual_dynamic_differential_matrix_preserves_all_semantics() {
         ]),
     )
     .await;
-    table.await_queryable(rev).await.unwrap();
+    table.await_indexed(rev).await.unwrap();
 
     let trace = crate::query::path_probe::Trace::new(table.identity());
 
@@ -381,7 +381,7 @@ async fn shredding_budget_skip_is_counted_and_results_match() {
             })
             .collect();
         let rev = put(&table, ids, encoded_json(&values)).await;
-        table.await_queryable(rev).await.unwrap();
+        table.await_indexed(rev).await.unwrap();
     }
     checkpoint(&table).await;
 
@@ -462,7 +462,7 @@ async fn narrow_physical_paths_read_typed_values_only() {
             })
             .collect();
         let rev = put(&table, ids, encoded_json(&values)).await;
-        table.await_queryable(rev).await.unwrap();
+        table.await_indexed(rev).await.unwrap();
     }
     checkpoint(&table).await;
 
@@ -628,7 +628,7 @@ async fn narrow_paths_with_residual_stay_partial() {
         })
         .collect();
     let rev = put(&table, ids, encoded_json(&values)).await;
-    table.await_queryable(rev).await.unwrap();
+    table.await_indexed(rev).await.unwrap();
     checkpoint(&table).await;
 
     let trace = crate::query::path_probe::Trace::new(table.identity());
@@ -682,8 +682,8 @@ async fn resident_variant_paths_and_point_reads_skip_storage() {
             Some(value)
         })
         .collect::<Vec<_>>();
-    let revision = put(&table, ids, encoded_json(&values)).await;
-    table.await_queryable(revision).await.unwrap();
+    let csn = put(&table, ids, encoded_json(&values)).await;
+    table.await_indexed(csn).await.unwrap();
     checkpoint(&table).await;
     let trace = crate::query::path_probe::Trace::new(table.identity());
     let point = "SELECT id,value FROM telemetry WHERE id IN (3,19) ORDER BY id";
@@ -758,8 +758,8 @@ async fn predicate_publication_precedes_output_and_empty_masks_skip_output() {
         .iter()
         .map(|id| Some(json!({"n":id,"payload":"long-payload-for-materialization"})))
         .collect::<Vec<_>>();
-    let revision = put(&table, ids, encoded_json(&values)).await;
-    table.await_queryable(revision).await.unwrap();
+    let csn = put(&table, ids, encoded_json(&values)).await;
+    table.await_indexed(csn).await.unwrap();
     checkpoint(&table).await;
     assert_eq!(table.checkpoint_sample().shredded_data_files, 1);
     let trace = crate::query::path_probe::Trace::new(table.identity());
@@ -847,8 +847,8 @@ async fn exact_rows_decode_only_missing_physical_fields() {
                 .iter()
                 .map(|id| Some(json!({"reading": id})))
                 .collect::<Vec<_>>();
-            let revision = put(&table, ids, encoded_json(&values)).await;
-            table.await_queryable(revision).await.unwrap();
+            let csn = put(&table, ids, encoded_json(&values)).await;
+            table.await_indexed(csn).await.unwrap();
         }
         checkpoint(&table).await;
         assert_eq!(table.checkpoint_sample().data_files, 1);
@@ -955,8 +955,8 @@ async fn m9_persisted_sparse_assigned_document_masks_complete_shredded_paths_in_
         .unwrap();
     let table = maintenance_tests::create(&db, "telemetry").await;
     let values = vec![Some(json!({"score":7})); 2048];
-    let revision = put(&table, (0..2048).collect(), encoded_json(&values)).await;
-    table.await_queryable(revision).await.unwrap();
+    let csn = put(&table, (0..2048).collect(), encoded_json(&values)).await;
+    table.await_indexed(csn).await.unwrap();
     checkpoint(&table).await;
     let trace = crate::query::path_probe::Trace::new(table.identity());
     let sql = "SELECT id,try_variant_get(value,'$.score','BIGINT') FROM telemetry WHERE try_variant_get(value,'$.score','BIGINT')=91";
@@ -980,7 +980,7 @@ async fn m9_persisted_sparse_assigned_document_masks_complete_shredded_paths_in_
     )
     .unwrap();
     let result = table.update(Update::new(records)).await.unwrap();
-    table.await_queryable(result.revision()).await.unwrap();
+    table.await_indexed(result.commit_point()).await.unwrap();
     for i in 0..4 {
         if i == 1 {
             crate::query::cache_tests::clear(&table.inner.service.queries).await;
@@ -1029,8 +1029,12 @@ async fn m9_persisted_sparse_assigned_document_masks_complete_shredded_paths_in_
         ],
     )
     .unwrap();
-    let revision = table.update(Update::new(update)).await.unwrap().revision();
-    table.await_queryable(revision).await.unwrap();
+    let csn = table
+        .update(Update::new(update))
+        .await
+        .unwrap()
+        .commit_point();
+    table.await_indexed(csn).await.unwrap();
     assert_eq!(
         rows_matrix(&run(&table, sql).await.unwrap()),
         vec![vec![

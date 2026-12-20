@@ -56,9 +56,9 @@ fn writer(
         ledger,
         config,
         directory,
-        LogIdentity {
+        TableHistory {
             table_id: "t".into(),
-            history_epoch: "h".into(),
+            history_id: "h".into(),
         },
     )
     .unwrap()
@@ -274,8 +274,8 @@ async fn cancellation_drains_encoding_and_source_mutation_is_detected_before_net
         FileWriteConfig::default(),
         ledger.clone(),
     );
-    let ticket = writer.encode(batch(64, 64 << 10)).unwrap();
-    drop(ticket);
+    let observer = writer.encode(batch(64, 64 << 10)).unwrap();
+    drop(observer);
     writer.close().await.unwrap();
     assert_eq!(ledger.used("file encoding jobs"), 0);
     assert_eq!(ledger.used("file temporary"), 0);
@@ -637,9 +637,9 @@ async fn t2_shared_ledger_upload_admission_waits_for_metadata_and_bytes() {
             ledger.clone(),
             FileWriteConfig::default(),
             dir.path().join(sub),
-            LogIdentity {
+            TableHistory {
                 table_id: "t".into(),
-                history_epoch: "h".into(),
+                history_id: "h".into(),
             },
         )
         .unwrap()
@@ -662,7 +662,7 @@ async fn t2_shared_ledger_upload_admission_waits_for_metadata_and_bytes() {
             .wait()
             .await
             .unwrap();
-        let ticket = compaction_writer
+        let observer = compaction_writer
             .upload_object_owned(
                 file,
                 ObjectKey::new(format!("rust-analytics-1/compaction-{i}")).unwrap(),
@@ -671,7 +671,7 @@ async fn t2_shared_ledger_upload_admission_waits_for_metadata_and_bytes() {
                 None,
             )
             .unwrap();
-        held_tickets.push(ticket);
+        held_tickets.push(observer);
     }
     tokio::time::timeout(Duration::from_secs(5), store.entered.acquire_many(4))
         .await
@@ -728,8 +728,8 @@ async fn t2_shared_ledger_upload_admission_waits_for_metadata_and_bytes() {
     ));
 
     store.release.add_permits(5);
-    for ticket in held_tickets {
-        ticket.wait().await.unwrap();
+    for observer in held_tickets {
+        observer.wait().await.unwrap();
     }
     fifth_ticket.wait().await.unwrap();
     compaction_writer.close().await.unwrap();
@@ -760,7 +760,7 @@ fn t3_encode_artifact_offloads_closure_off_async_worker_and_detects_tamper() {
             );
             let barrier = Arc::new(Barrier::new(2));
             let worker_barrier = barrier.clone();
-            let ticket = writer
+            let observer = writer
                 .encode_artifact(1024, 4096, move || {
                     // If this closure ran on the single-threaded Tokio worker, this wait
                     // would deadlock because the sibling async task could never be polled.
@@ -775,7 +775,7 @@ fn t3_encode_artifact_offloads_closure_off_async_worker_and_detects_tamper() {
                 tokio::task::yield_now().await;
                 barrier.wait();
             });
-            let EncodedArtifact { file, .. } = ticket.wait().await.unwrap();
+            let EncodedArtifact { file, .. } = observer.wait().await.unwrap();
             unblocker.await.unwrap();
 
             // Tampering with the encoded temp file must still be rejected on reread SHA-256.

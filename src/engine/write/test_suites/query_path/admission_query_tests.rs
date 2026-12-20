@@ -11,7 +11,7 @@ use futures_util::poll;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
-use crate::api::{QueryState, QueryableTracker, Reader, RecordCursor, Visibility, Writer};
+use crate::api::{IndexTracker, QueryState, Reader, RecordCursor, Visibility, Writer};
 use crate::catalog::DropOptions;
 use crate::common::config::QueryConfig;
 use crate::domain::error::EngineError;
@@ -347,7 +347,7 @@ async fn t12_recaptures_after_write_and_does_not_lose_release() {
     let token = table.put(tests::batch(vec![8, 9])).await.unwrap();
     table.inner.publication.lock().unwrap().index.pause = None;
     table.inner.service.index_lane.request(&table.inner);
-    table.await_queryable(token.revision()).await.unwrap();
+    table.await_indexed(token.commit_point()).await.unwrap();
     drop(reservation);
     release.send(()).unwrap();
     let Poll::Ready(Ok((snapshot, grant))) = poll!(&mut waiting) else {
@@ -632,7 +632,7 @@ async fn admission_small_shrinks_do_not_recapture_below_minimum() {
     let table = maintenance_tests::create(&db, "small_shrinks").await;
     let expected = vec![11, 12, 13];
     let token = table.put(tests::batch(expected.clone())).await.unwrap();
-    table.await_queryable(token.revision()).await.unwrap();
+    table.await_indexed(token.commit_point()).await.unwrap();
     let minimum = QueryConfig::default().operator_min_bytes;
     let config = QueryConfig {
         memory_bytes: 2 * minimum,
@@ -731,7 +731,7 @@ async fn stateful_query_is_budgeted_before_snapshot_or_object_reads() {
         .unwrap();
     let table = maintenance_tests::create(&db, "budget").await;
     let put = table.put(tests::batch(vec![1, 2, 3])).await.unwrap();
-    table.await_queryable(put.revision()).await.unwrap();
+    table.await_indexed(put.commit_point()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     let sql = "SELECT id,count(*) AS n FROM budget GROUP BY id ORDER BY n,id";
@@ -873,7 +873,7 @@ async fn abandoned_query_after_snapshot_stops_before_scan() {
     .unwrap();
     let table = availability::create(&db, "events").await;
     let put = table.put(tests::batch(vec![1, 2])).await.unwrap();
-    table.await_queryable(put.revision()).await.unwrap();
+    table.await_indexed(put.commit_point()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     let (entered, release) = super::hold(&table);

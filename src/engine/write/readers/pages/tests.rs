@@ -78,7 +78,7 @@ async fn operation_lookup_checks_subtree_interval_before_returning_absence() {
     let caps = reader.format.limits().directory_page;
     let binding = |level| PageSchema {
         table: table.identity().table_id.clone(),
-        history: table.identity().history_epoch.clone(),
+        history: table.identity().history_id.clone(),
         directory: DirectoryKind::Operation,
         comparator: digest(b"kivodb.operation-utf8/1"),
         level,
@@ -101,7 +101,7 @@ async fn operation_lookup_checks_subtree_interval_before_returning_absence() {
                 value: LeafValue::Operation {
                     segment: segment.clone(),
                     record_index: 0,
-                    revision: 1,
+                    csn: 1,
                 },
             }]),
             256,
@@ -223,7 +223,7 @@ async fn page_source_load_deduplicates_pack_footer_reads() {
         .directory_page;
     let binding = PageSchema {
         table: table.identity().table_id.clone(),
-        history: table.identity().history_epoch.clone(),
+        history: table.identity().history_id.clone(),
         directory: DirectoryKind::Operation,
         comparator: digest(b"kivodb.operation-utf8/1"),
         level: 0,
@@ -246,7 +246,7 @@ async fn page_source_load_deduplicates_pack_footer_reads() {
                 value: LeafValue::Operation {
                     segment: segment.clone(),
                     record_index: 0,
-                    revision: 1,
+                    csn: 1,
                 },
             }]),
             256,

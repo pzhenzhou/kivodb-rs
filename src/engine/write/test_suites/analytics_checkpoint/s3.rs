@@ -3,7 +3,7 @@ use std::env;
 use tokio::time::Instant;
 
 use super::*;
-use crate::api::{OperationState, OperationTracker, QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{IndexTracker, OperationState, OperationTracker, ServiceLifecycle, Writer};
 use crate::authority;
 use crate::domain::error::{EngineError, RemotePhase, RetryClass};
 use crate::object_store::{ListedObject, MaintenanceObjects, ObjectError, ReadTarget};
@@ -20,7 +20,7 @@ async fn analytics_checkpoint_s3_pre_cas_windows_recover_automatically() {
             let dir = tempfile::tempdir().unwrap();
             let (c, table, s3) = s3_setup(&proxy.endpoint, &dir).await;
             let put = table.put(batch(vec![1, 2, 1])).await.unwrap();
-            table.await_queryable(put.revision()).await.unwrap();
+            table.await_indexed(put.commit_point()).await.unwrap();
             let old = table.read_view().unwrap();
             table.request_checkpoint().unwrap().wait().await.unwrap();
             let prefix = format!("/{}/{}rust-analytics-1/", c.s3.bucket, c.s3.prefix);
@@ -55,7 +55,7 @@ async fn analytics_checkpoint_s3_pre_cas_windows_recover_automatically() {
                 matches!(failed,EngineError::RemotePublication{phase,cas_may_have_started:false,source:ObjectError::OutcomeUnknown(_),..} if phase==if manifest{RemotePhase::RemoteManifest}else{RemotePhase::Artifact}),
                 "{failed:?}"
             );
-            assert_eq!(table.progress().unwrap().checkpoint().revision, 0);
+            assert_eq!(table.watermarks().unwrap().checkpointed().csn, 0);
             wait_s3(|| table.maintenance_sample().checkpoint_retry.rounds >= 2).await;
             let sample = table.checkpoint_sample();
             let orphan = table.maintenance_sample().last_orphan.unwrap();
@@ -72,8 +72,7 @@ async fn analytics_checkpoint_s3_pre_cas_windows_recover_automatically() {
                 sample.cleaned_bytes
             );
             proxy.release();
-            wait_s3(|| table.progress().unwrap().checkpoint().revision == put.original.revision)
-                .await;
+            wait_s3(|| table.watermarks().unwrap().checkpointed().csn == put.original.csn).await;
             if manifest && status.is_none() {
                 let view = table.read_view().unwrap();
                 let source = view.directories().unwrap().files.as_ref().unwrap();
@@ -95,8 +94,8 @@ async fn analytics_checkpoint_s3_pre_cas_windows_recover_automatically() {
                     2 + source.directory.shards.len()
                 );
             }
-            assert_eq!(old.checkpoint(), 0);
-            assert_eq!(old.queryable(), put.original.revision);
+            assert_eq!(old.checkpoint_csn(), 0);
+            assert_eq!(old.indexed_csn(), put.original.csn);
             let report = table.close().await.unwrap();
             assert!(report.failures.is_empty(), "{report:?}");
             s3.close().await;
@@ -121,14 +120,14 @@ async fn analytics_checkpoint_s3_current_fence_races_recover_automatically() {
         let dir = tempfile::tempdir().unwrap();
         let (c, table, s3) = s3_setup(&proxy.endpoint, &dir).await;
         let put = table.put(batch(vec![1, 2, 1])).await.unwrap();
-        table.await_queryable(put.revision()).await.unwrap();
+        table.await_indexed(put.commit_point()).await.unwrap();
         let old = table.read_view().unwrap();
         let local = table.request_checkpoint().unwrap().wait().await.unwrap();
         let original = local.publication.unwrap();
         let current_key = authority::current_key(table.identity()).unwrap();
         let path = format!("/{}/{}{}", c.s3.bucket, c.s3.prefix, current_key.as_str());
         proxy.arm_table(Fault::HoldBeforePut);
-        let ticket = table.publish_checkpoint().unwrap();
+        let waiter = table.publish_checkpoint().unwrap();
         proxy.reached().await;
         if scenario == "original_first" || scenario == "divergent" {
             proxy.window(path, true, &["GET"], Some(503), Duration::from_secs(15));
@@ -136,9 +135,9 @@ async fn analytics_checkpoint_s3_current_fence_races_recover_automatically() {
             proxy.arm_table(Fault::LoseNextPut);
         }
         assert!(
-            matches!(ticket.wait().await,Err(EngineError::PublicationUnknown{publication_id,..}) if publication_id==original)
+            matches!(waiter.wait().await,Err(EngineError::PublicationUnknown{publication_id,..}) if publication_id==original)
         );
-        assert_eq!(table.progress().unwrap().checkpoint().revision, 0);
+        assert_eq!(table.watermarks().unwrap().checkpointed().csn, 0);
         assert!(matches!(
             table.try_submit_put(batch(vec![3])),
             Err(EngineError::PublicationUnknown { .. })
@@ -178,7 +177,7 @@ async fn analytics_checkpoint_s3_current_fence_races_recover_automatically() {
             })
             .await;
             assert_eq!(proxy.writes(), 0);
-            assert_eq!(table.progress().unwrap().checkpoint().revision, 0);
+            assert_eq!(table.watermarks().unwrap().checkpointed().csn, 0);
             proxy.release_hold();
             wait_s3(|| proxy.writes() == 1).await;
             assert!(
@@ -203,7 +202,7 @@ async fn analytics_checkpoint_s3_current_fence_races_recover_automatically() {
             proxy.reached().await;
             wait_s3(|| table.maintenance_sample().checkpoint_retry.rounds >= 2).await;
         }
-        wait_s3(|| table.progress().unwrap().checkpoint().revision == put.original.revision).await;
+        wait_s3(|| table.watermarks().unwrap().checkpointed().csn == put.original.csn).await;
         let before = s3
             .read(ReadTarget::Latest(current_key.clone()), 65536)
             .await
@@ -223,8 +222,8 @@ async fn analytics_checkpoint_s3_current_fence_races_recover_automatically() {
                 .unwrap();
             assert_eq!(before.identity, after.identity);
         }
-        assert_eq!(old.queryable(), put.original.revision);
-        assert_eq!(old.checkpoint(), 0);
+        assert_eq!(old.indexed_csn(), put.original.csn);
+        assert_eq!(old.checkpoint_csn(), 0);
         table.put(batch(vec![3])).await.unwrap();
         let report = table.close().await.unwrap();
         assert!(report.failures.is_empty(), "{report:?}");
@@ -322,7 +321,7 @@ async fn analytics_checkpoint_s3_pk_artifacts_and_reused_shards() {
     let endpoint = format!("http://{}", env::var("KIVODB_E2E_S3_ADDR").unwrap());
     let (_, table, store) = s3_setup(&endpoint, &directory).await;
     let put = table.put(batch(vec![1, 2, 1])).await.unwrap();
-    table.await_queryable(put.revision()).await.unwrap();
+    table.await_indexed(put.commit_point()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     table.discard_local_checkpoint().await.unwrap();

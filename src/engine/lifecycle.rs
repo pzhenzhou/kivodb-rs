@@ -9,14 +9,14 @@ use crate::api::ServiceLifecycle;
 use crate::catalog::persistence::Limits;
 use crate::catalog::{ActivationProof, CatalogError, MetadataObjects, RejectedDdl, TableLifecycle};
 use crate::common::config::KivoConfig;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
 use crate::query::QueryObjects;
 use crate::runtime::{Executors, RuntimeObjects};
 use crate::storage::analytics::read::ObjectRangeSource;
 use crate::wal::{
-    RecoveryBaseline, RecoveryReader, RevisionToken, SchemaDefinition, WalStorage, WalStore,
+    CommitPoint, RecoveryBaseline, RecoveryReader, SchemaDefinition, WalStorage, WalStore,
 };
 use crate::write::recovery::RecoverySource;
 use crate::write::{RemoteBounds, WriteService, WriteTable};
@@ -66,7 +66,7 @@ pub struct EngineLifecycle<O: MetadataObjects> {
     limits: Limits,
     writers: Arc<WriteService>,
     slots: Arc<Semaphore>,
-    tables: Arc<Mutex<HashMap<LogIdentity, Arc<TableRuntime>>>>,
+    tables: Arc<Mutex<HashMap<TableHistory, Arc<TableRuntime>>>>,
     retirement: Arc<retirement::Owner>,
     closed: AtomicBool,
     recovery: Readers<O>,
@@ -180,7 +180,7 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
 
     pub fn writer(
         &self,
-        identity: &LogIdentity,
+        identity: &TableHistory,
     ) -> Result<WriteTable, crate::domain::error::EngineError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(crate::domain::error::EngineError::Closed);
@@ -196,7 +196,7 @@ impl<O: MetadataObjects> EngineLifecycle<O> {
     }
 
     /// Observe the activation barrier.
-    pub fn is_active(&self, identity: &LogIdentity) -> bool {
+    pub fn is_active(&self, identity: &TableHistory) -> bool {
         !self.closed.load(Ordering::Acquire)
             && self
                 .tables
@@ -378,9 +378,9 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
                 let (checkpoint, generation) = recovered_position;
                 let mut reader = wal
                     .recover(RecoveryBaseline {
-                        checkpoint: RevisionToken {
-                            identity: id,
-                            revision: checkpoint,
+                        checkpoint: CommitPoint {
+                            history: id,
+                            csn: checkpoint,
                         },
                         manifest_generation: generation,
                         schemas: vec![crate::wal::SchemaSnapshot {
@@ -474,7 +474,7 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
 
     async fn begin_drop(
         &self,
-        identity: LogIdentity,
+        identity: TableHistory,
         operation: String,
     ) -> Result<(), CatalogError> {
         let tables = self.tables.lock().map_err(|_| CatalogError::Closed)?;
@@ -487,7 +487,7 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
 
     async fn abort_drop(
         &self,
-        identity: LogIdentity,
+        identity: TableHistory,
         operation: String,
     ) -> Result<(), CatalogError> {
         if let Some(runtime) = self
@@ -564,7 +564,7 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
         Ok(())
     }
 
-    async fn check_histories(&self, active: Vec<LogIdentity>) -> Result<(), CatalogError> {
+    async fn check_histories(&self, active: Vec<TableHistory>) -> Result<(), CatalogError> {
         let wal = self.wal.clone();
         let schema_limits = self.limits.schema.clone();
         let self_retired = self.retirement.identities();
@@ -580,10 +580,7 @@ impl<O: MetadataObjects> TableLifecycle for EngineLifecycle<O> {
             for history in histories {
                 if !active.contains(&history.identity) && !self_retired.contains(&history.identity)
                 {
-                    if history.retired
-                        || history.last_revision != 0
-                        || history.reclaimed_through != 0
-                    {
+                    if history.retired || history.last_csn != 0 || history.reclaimed_through != 0 {
                         return Err(CatalogError::Corruption(
                             "nonempty orphan WAL history".into(),
                         ));

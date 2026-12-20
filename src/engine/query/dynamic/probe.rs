@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use vortex::array::expr::Expression;
 
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 
 #[derive(Default)]
 struct State {
@@ -27,8 +27,8 @@ pub(crate) struct OutputGate {
 
 pub(crate) struct Trace(String);
 impl Trace {
-    pub(crate) fn new(history: &LogIdentity) -> Self {
-        let key = history.history_epoch.clone();
+    pub(crate) fn new(history: &TableHistory) -> Self {
+        let key = history.history_id.clone();
         assert!(
             TRACES
                 .lock()
@@ -100,42 +100,42 @@ impl Drop for Trace {
         TRACES.lock().unwrap().remove(&self.0);
     }
 }
-pub(in crate::query) fn reference(history: &LogIdentity) -> bool {
+pub(in crate::query) fn reference(history: &TableHistory) -> bool {
     TRACES
         .lock()
         .unwrap()
-        .get(&history.history_epoch)
+        .get(&history.history_id)
         .is_some_and(|s| s.reference)
 }
 pub(in crate::query) fn record(
-    history: &LogIdentity,
+    history: &TableHistory,
     file: &str,
     projection: Option<&Expression>,
     filter: bool,
 ) {
-    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_epoch) {
+    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_id) {
         state
             .scans
             .push((file.into(), projection.map(ToString::to_string), filter));
     }
 }
-pub(in crate::query) fn record_unshred(history: &LogIdentity) {
-    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_epoch) {
+pub(in crate::query) fn record_unshred(history: &TableHistory) {
+    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_id) {
         state.unshred_calls += 1;
     }
 }
 
-pub(in crate::query) fn record_views(history: &LogIdentity, views: bool) {
-    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_epoch) {
+pub(in crate::query) fn record_views(history: &TableHistory, views: bool) {
+    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_id) {
         state.view_routes.push(views);
     }
 }
 
-pub(in crate::query) async fn pause_output(history: &LogIdentity) {
+pub(in crate::query) async fn pause_output(history: &TableHistory) {
     let gate = TRACES
         .lock()
         .unwrap()
-        .get_mut(&history.history_epoch)
+        .get_mut(&history.history_id)
         .and_then(|s| s.output_gate.take());
     if let Some(gate) = gate {
         gate.entered.add_permits(1);
@@ -143,28 +143,28 @@ pub(in crate::query) async fn pause_output(history: &LogIdentity) {
     }
 }
 
-pub(in crate::query) fn physical_projection(history: &LogIdentity, expr: &Expression) {
-    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_epoch) {
+pub(in crate::query) fn physical_projection(history: &TableHistory, expr: &Expression) {
+    if let Some(state) = TRACES.lock().unwrap().get_mut(&history.history_id) {
         state.physical_projections.push(expr.to_string());
     }
 }
 
-pub(in crate::query) fn unknown_exact_size(history: &LogIdentity) -> bool {
+pub(in crate::query) fn unknown_exact_size(history: &TableHistory) -> bool {
     TRACES
         .lock()
         .unwrap()
-        .get_mut(&history.history_epoch)
+        .get_mut(&history.history_id)
         .is_some_and(|state| std::mem::take(&mut state.unknown_exact_size))
 }
 
-pub(in crate::query) fn fixed_projection(history: &LogIdentity, rows: usize) {
-    if let Some(trace) = TRACES.lock().unwrap().get_mut(&history.history_epoch) {
+pub(in crate::query) fn fixed_projection(history: &TableHistory, rows: usize) {
+    if let Some(trace) = TRACES.lock().unwrap().get_mut(&history.history_id) {
         trace.column_work.0.push(rows);
     }
 }
 
-pub(in crate::query) fn runtime_overlay(history: &LogIdentity) {
-    if let Some(trace) = TRACES.lock().unwrap().get_mut(&history.history_epoch) {
+pub(in crate::query) fn runtime_overlay(history: &TableHistory) {
+    if let Some(trace) = TRACES.lock().unwrap().get_mut(&history.history_id) {
         trace.column_work.1 += 1;
     }
 }

@@ -360,7 +360,7 @@ impl Model {
                 if file.override_bytes == 0 {
                     entry
                 } else {
-                    tests::with_override(&entry, file.override_bytes)
+                    tests::with_patch(&entry, file.override_bytes)
                 }
             })
             .collect();
@@ -803,7 +803,7 @@ fn compaction_override_only_drain_reduces_potential_and_terminates() {
         &mut policy,
         Phase::Draining,
     );
-    assert_eq!(step.candidate.unwrap().reason, Reason::Overrides);
+    assert_eq!(step.candidate.unwrap().reason, Reason::Patches);
     assert!(model.compact_once(Phase::Draining, &mut policy));
     let after = model.potential();
     assert!(after < before);

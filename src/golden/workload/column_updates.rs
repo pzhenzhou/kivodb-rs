@@ -6,7 +6,7 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 
 use super::super::model::{Kind, Model, Op};
 use super::super::{Result, Table, checkpoint, config, create, oracle};
-use crate::api::{QueryRequest, QueryableTracker, Visibility};
+use crate::api::{IndexTracker, QueryRequest, Visibility};
 use crate::database::Database;
 use crate::write::WriteTable;
 use crate::write::publication_tests::Memory;
@@ -36,15 +36,15 @@ fn operation(kind: Kind, ids: &[i64], site: Option<&str>, value: Option<&str>) -
 async fn apply(t: &WriteTable, model: &mut Model, op: Op) -> Result<()> {
     let result = op.submit(t)?.wait().await?;
     assert_eq!(
-        model.apply(TABLE, result.original.revision, &op),
+        model.apply(TABLE, result.original.csn, &op),
         result.original.affected_rows
     );
-    t.await_queryable(result.revision()).await?;
+    t.await_indexed(result.commit_point()).await?;
     Ok(())
 }
 
 async fn verify(t: &WriteTable, model: &Model) -> Result<()> {
-    let rev = t.progress()?.ingested().revision;
+    let rev = t.watermarks()?.committed().csn;
     let ctx = oracle::context(TABLE, oracle::schema(t, TABLE).await?, &model.at(rev))?;
     let mut req = QueryRequest::new(
         "SELECT ts,site,value FROM telemetry WHERE ts % 1024 = 0 OR site = 'changed' ORDER BY ts",
@@ -73,11 +73,11 @@ fn layout(t: &WriteTable) -> (usize, usize, usize) {
         files.iter().filter(|f| f.data().row_count() > 8192).count(),
         files
             .iter()
-            .filter(|f| f.overrides().fixed().is_some())
+            .filter(|f| f.patches().fixed().is_some())
             .count(),
         files
             .iter()
-            .filter(|f| f.overrides().dynamic().is_some())
+            .filter(|f| f.patches().dynamic().is_some())
             .count(),
     )
 }

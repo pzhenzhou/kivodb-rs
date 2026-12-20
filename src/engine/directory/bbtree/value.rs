@@ -1,6 +1,6 @@
 //! Fixed value layout and immutable file-key dictionary shared by layers.
 use super::shard::Value;
-use crate::common::identity::VersionStamp;
+use crate::common::identity::MutationStamp;
 use crate::directory::ExactLocation;
 use crate::domain::error::EngineError;
 use crate::format::page::FileKey;
@@ -72,7 +72,7 @@ impl Files {
             self.numbers.insert(location.file.clone(), number);
             number
         };
-        bytes[..8].copy_from_slice(&location.stamp.revision.to_le_bytes());
+        bytes[..8].copy_from_slice(&location.stamp.csn.to_le_bytes());
         bytes[8..16].copy_from_slice(&location.stamp.mutation_ordinal.to_le_bytes());
         bytes[16..20].copy_from_slice(&number.to_le_bytes());
         bytes[20..28].copy_from_slice(&location.ordinal.to_le_bytes());
@@ -98,8 +98,8 @@ impl Files {
             });
         }
         Ok(Some(ExactLocation {
-            stamp: VersionStamp {
-                revision: u64::from_le_bytes(bytes[..8].try_into().expect("fixed value field")),
+            stamp: MutationStamp {
+                csn: u64::from_le_bytes(bytes[..8].try_into().expect("fixed value field")),
                 mutation_ordinal: u64::from_le_bytes(
                     bytes[8..16].try_into().expect("fixed value field"),
                 ),

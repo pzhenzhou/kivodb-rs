@@ -263,7 +263,7 @@ async fn real_time_capture_pins_the_unindexed_delta_and_releases_it() {
     table.put(batch(ids)).await.unwrap();
     {
         let publication = table.inner.publication.lock().unwrap();
-        assert!(publication.index.view.queryable < publication.runs.ingested_revision());
+        assert!(publication.index.view.indexed_csn < publication.runs.committed_csn());
     }
     let before = readers(&table);
     let mut cursor = table
@@ -301,13 +301,13 @@ mod spill_query_tests;
 async fn sql_value_errors_preserve_cursor_and_service_contracts() {
     use arrow_array::Array;
 
-    use crate::api::QueryableTracker;
+    use crate::api::IndexTracker;
 
     let dir = tempfile::tempdir().unwrap();
     let db = database(&dir).await;
     let table = create(&db, "events").await;
     let write = table.put(batch(vec![1])).await.unwrap();
-    table.await_queryable(write.revision()).await.unwrap();
+    table.await_indexed(write.commit_point()).await.unwrap();
 
     let error = table
         .query(indexed("SELECT CAST('bad' AS BIGINT)"))
@@ -336,7 +336,7 @@ async fn sql_value_errors_preserve_cursor_and_service_contracts() {
     .await;
 
     let write = table.put(batch(vec![2])).await.unwrap();
-    table.await_queryable(write.revision()).await.unwrap();
+    table.await_indexed(write.commit_point()).await.unwrap();
     let mut cursor = table
         .query(indexed(
             "SELECT TRY_CAST('bad' AS BIGINT), 100 / id FROM events WHERE id=2",
@@ -361,12 +361,12 @@ async fn sql_value_errors_preserve_cursor_and_service_contracts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn correctness_sql_timestamp_parse_errors() {
-    use crate::api::QueryableTracker;
+    use crate::api::IndexTracker;
     let dir = tempfile::tempdir().unwrap();
     let db = database(&dir).await;
     let table = create(&db, "events").await;
     let write = table.put(batch(vec![1])).await.unwrap();
-    table.await_queryable(write.revision()).await.unwrap();
+    table.await_indexed(write.commit_point()).await.unwrap();
     let error = match table
         .query(indexed("SELECT to_timestamp('not-a-date')"))
         .await
@@ -449,10 +449,10 @@ async fn operation_logs_cover_admission_stream_and_commit() {
     let dir = tempfile::tempdir().unwrap();
     let db = database(&dir).await;
     let table = create(&db, "diagnostics").await;
-    use crate::api::QueryableTracker;
+    use crate::api::IndexTracker;
 
     let commit = table.put(batch(vec![1])).await.unwrap();
-    table.await_queryable(commit.revision()).await.unwrap();
+    table.await_indexed(commit.commit_point()).await.unwrap();
     select_one(&table, indexed("SELECT 1")).await;
     assert!(table.put(batch(vec![])).await.is_err());
     assert!(

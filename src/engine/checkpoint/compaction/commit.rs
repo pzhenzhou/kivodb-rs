@@ -60,7 +60,7 @@ pub(crate) async fn prepare(
     for old in &mapping.inputs {
         let key = crate::format::page::FileKey::from_file(old.data());
         let current = catalog.entries.get(&key.encoded()).ok_or_else(reject)?;
-        if current.state.data() != old.data() || current.state.overrides() != old.overrides() {
+        if current.state.data() != old.data() || current.state.patches() != old.patches() {
             return Err(reject());
         }
         // A dense selection now needs one u64 per deleted row. Check the
@@ -218,7 +218,7 @@ pub(crate) async fn prepare(
     // Outputs contain only fresh Base data. Revalidated input overrides are removed.
     let consolidated = inputs
         .iter()
-        .any(|i| i.state.overrides().objects().next().is_some());
+        .any(|i| i.state.patches().objects().next().is_some());
     if capture_dead == 0 && outputs.len() == inputs.len() && !witness && !consolidated {
         return Err(reject());
     }
@@ -313,7 +313,7 @@ async fn deleted(
         if root.domain()
             != (
                 snapshot.identity.table_id.as_str(),
-                snapshot.identity.history_epoch.as_str(),
+                snapshot.identity.history_id.as_str(),
                 file.data().file_id(),
                 rows,
             )

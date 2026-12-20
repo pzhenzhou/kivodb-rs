@@ -1,20 +1,20 @@
-//! Immutable raw revision roots. Pins retain complete intervals independently of Close.
+//! Immutable raw CSN roots. Pins retain complete intervals independently of Close.
 use std::sync::Arc;
 
 use imbl::{HashMap, Vector};
 
 use crate::api::RetainedResult;
-use crate::common::identity::{LogIdentity, OperationId};
+use crate::common::identity::{CommitSeq, OperationId, TableHistory};
 use crate::domain::error::EngineError;
 pub(crate) use crate::storage::runs::ReaderLease;
 use crate::storage::runs::slice_records;
 pub use crate::storage::runs::{RawRecord, RunPin};
-use crate::wal::DecidedRecord;
+use crate::wal::CommitRecord;
 #[derive(Clone, Default)]
 pub(super) struct RunStore {
-    ingested: u64,
+    committed: CommitSeq,
     covered: u64,
-    /// Revision immediately before `runs[0]`; `runs` holds `base + 1 ..= ingested`.
+    /// CSN immediately before `runs[0]`; `runs` holds `base + 1 ..= committed`.
     base: u64,
     runs: Vector<Arc<RawRecord>>,
     results: HashMap<OperationId, RetainedResult>,
@@ -27,7 +27,7 @@ pub(super) struct RunStore {
     covered_results: u64,
 }
 pub(super) struct LagMetrics {
-    pub queryable_lag: u64,
+    pub index_lag: u64,
     pub checkpoint_lag: u64,
     pub uncheckpointed_bytes: u64,
     pub oldest_uncheckpointed_age: std::time::Duration,
@@ -38,19 +38,19 @@ pub(super) struct LagMetrics {
 impl RunStore {
     pub(super) fn recovered(checkpoint: u64) -> Self {
         Self {
-            ingested: checkpoint,
+            committed: checkpoint,
             covered: checkpoint,
             base: checkpoint,
             ..Self::default()
         }
     }
 
-    pub(super) fn ingested_revision(&self) -> u64 {
-        self.ingested
+    pub(super) fn committed_csn(&self) -> CommitSeq {
+        self.committed
     }
 
-    pub(super) fn next_revision(&self) -> Option<u64> {
-        self.ingested.checked_add(1)
+    pub(super) fn next_csn(&self) -> Option<CommitSeq> {
+        self.committed.checked_add(1)
     }
 
     pub(super) fn lookup_result(&self, id: &OperationId) -> Option<&RetainedResult> {
@@ -58,14 +58,14 @@ impl RunStore {
     }
 
     pub(super) fn uncheckpointed_result_count(&self, checkpoint: u64) -> usize {
-        (self.prefix_results(self.ingested) - self.prefix_results(checkpoint)) as usize
+        (self.prefix_results(self.committed) - self.prefix_results(checkpoint)) as usize
     }
 
-    fn prefix_results(&self, revision: u64) -> u64 {
-        if revision <= self.base {
+    fn prefix_results(&self, csn: CommitSeq) -> u64 {
+        if csn <= self.base {
             self.covered_results
         } else {
-            self.runs[(revision - self.base - 1) as usize].cumulative_results
+            self.runs[(csn - self.base - 1) as usize].cumulative_results
         }
     }
 
@@ -73,28 +73,28 @@ impl RunStore {
         self.result_bytes
     }
 
-    pub(super) fn lag_metrics(&self, checkpoint: u64, queryable: u64) -> LagMetrics {
+    pub(super) fn lag_metrics(&self, checkpoint: u64, indexed_csn: CommitSeq) -> LagMetrics {
         let age = |through: u64| {
             self.runs
                 .get(through.saturating_sub(self.base) as usize)
-                .map_or(std::time::Duration::ZERO, |r| r.ingested_at.elapsed())
+                .map_or(std::time::Duration::ZERO, |r| r.committed_at.elapsed())
         };
         LagMetrics {
-            queryable_lag: self.ingested - queryable,
-            checkpoint_lag: self.ingested - checkpoint,
+            index_lag: self.committed - indexed_csn,
+            checkpoint_lag: self.committed - checkpoint,
             uncheckpointed_bytes: self.total_raw_bytes - self.prefix_bytes(checkpoint),
             oldest_uncheckpointed_age: age(checkpoint),
-            index_backlog_bytes: self.total_raw_bytes - self.prefix_bytes(queryable),
-            oldest_unindexed_age: age(queryable),
+            index_backlog_bytes: self.total_raw_bytes - self.prefix_bytes(indexed_csn),
+            oldest_unindexed_age: age(indexed_csn),
         }
     }
 
     #[cfg(test)]
-    pub(super) fn run_at(&self, revision: u64) -> Option<&Arc<RawRecord>> {
-        if revision <= self.base || revision > self.ingested {
+    pub(super) fn run_at(&self, csn: CommitSeq) -> Option<&Arc<RawRecord>> {
+        if csn <= self.base || csn > self.committed {
             return None;
         }
-        self.runs.get((revision - self.base - 1) as usize)
+        self.runs.get((csn - self.base - 1) as usize)
     }
 
     #[cfg(test)]
@@ -104,7 +104,7 @@ impl RunStore {
 
     /// Readers own their interval roots; removing covered entries cannot revoke a pin.
     pub fn trim(&mut self, covered: u64) -> Vec<Arc<RawRecord>> {
-        let trim_through = covered.min(self.ingested);
+        let trim_through = covered.min(self.committed);
         let count = trim_through.saturating_sub(self.base) as usize;
         let mut removed = Vec::with_capacity(count);
         if count > 0 {
@@ -123,7 +123,7 @@ impl RunStore {
         removed
     }
 
-    /// The caller has already installed complete operation/revision roots.
+    /// The caller has already installed complete operation/CSN roots.
     /// Return leases so bulk release happens outside the publication lock.
     pub fn trim_results(
         &mut self,
@@ -132,7 +132,7 @@ impl RunStore {
         let keys: Vec<_> = self
             .results
             .iter()
-            .filter(|(_, r)| r.result.original.revision <= covered)
+            .filter(|(_, r)| r.result.original.csn <= covered)
             .map(|(id, _)| id.clone())
             .collect();
         let mut retired = Vec::with_capacity(keys.len());
@@ -149,11 +149,12 @@ impl RunStore {
 
     pub fn pin(
         &self,
-        identity: LogIdentity,
+        identity: TableHistory,
         after: u64,
         through: u64,
     ) -> Result<RunPin, EngineError> {
-        if after < self.covered || after < self.base || after > through || through > self.ingested {
+        if after < self.covered || after < self.base || after > through || through > self.committed
+        {
             return Err(EngineError::InvalidInput {
                 reason: "pin exceeds complete ingestion".into(),
             });
@@ -172,8 +173,8 @@ impl RunStore {
     #[cfg(test)]
     pub fn append(
         &mut self,
-        identity: &LogIdentity,
-        record: DecidedRecord,
+        identity: &TableHistory,
+        record: CommitRecord,
         budget: u64,
     ) -> Result<(), EngineError> {
         self.append_reserved(identity, record, budget, RevisionReservation::default())
@@ -181,19 +182,19 @@ impl RunStore {
 
     pub(super) fn append_reserved(
         &mut self,
-        identity: &LogIdentity,
-        mut record: DecidedRecord,
+        identity: &TableHistory,
+        mut record: CommitRecord,
         budget: u64,
         mut reservation: RevisionReservation,
     ) -> Result<(), EngineError> {
-        if self.ingested.checked_add(1) != Some(record.revision) {
+        if self.committed.checked_add(1) != Some(record.csn) {
             return Err(EngineError::Corruption {
                 reason: "nonconsecutive raw record".into(),
             });
         }
         let mut charge = 1024_u64;
-        let mut cumulative_mutations = self.prefix_mutations(self.ingested);
-        if let crate::wal::RecordBody::Data {
+        let mut cumulative_mutations = self.prefix_mutations(self.committed);
+        if let crate::wal::CommitBody::Data {
             operation_id,
             request_digest,
             result,
@@ -243,7 +244,7 @@ impl RunStore {
             );
         }
         let result_charge = match &record.body {
-            crate::wal::RecordBody::Data { operation_id, .. } => operation_id.len() as u64 + 256,
+            crate::wal::CommitBody::Data { operation_id, .. } => operation_id.len() as u64 + 256,
             _ => 0,
         };
         self.bytes = self
@@ -266,7 +267,7 @@ impl RunStore {
             Some(raw) => crate::storage::Retention::leased(Arc::new(raw)),
             None => crate::storage::Retention::new(None),
         });
-        if let crate::wal::RecordBody::Data {
+        if let crate::wal::CommitBody::Data {
             payload: Some(payload),
             ..
         } = &mut record.body
@@ -274,8 +275,9 @@ impl RunStore {
             *payload = crate::storage::retain_reservation(payload.clone(), retention.clone())
                 .map_err(super::input_shape::invalid)?;
         }
-        let cumulative_results = self.prefix_results(self.ingested) + u64::from(result_charge != 0);
-        self.ingested = record.revision;
+        let cumulative_results =
+            self.prefix_results(self.committed) + u64::from(result_charge != 0);
+        self.committed = record.csn;
         self.runs.push_back(Arc::new(RawRecord {
             record,
             q_lease: reservation.q,
@@ -286,7 +288,7 @@ impl RunStore {
             cumulative_results,
             retention,
             run: crate::common::identity::RunId::fresh(),
-            ingested_at: std::time::Instant::now(),
+            committed_at: std::time::Instant::now(),
             tail_bounds: std::sync::OnceLock::new(),
         }));
         Ok(())
@@ -314,21 +316,21 @@ pub(super) struct RevisionReservation {
 
 impl RunStore {
     /// The covered prefix survives trim even when no raw record remains.
-    pub(super) fn prefix_mutations(&self, revision: u64) -> u64 {
-        if revision <= self.base {
+    pub(super) fn prefix_mutations(&self, csn: CommitSeq) -> u64 {
+        if csn <= self.base {
             self.covered_mutations
         } else {
-            self.runs[(revision - self.base - 1) as usize].cumulative_mutations
+            self.runs[(csn - self.base - 1) as usize].cumulative_mutations
         }
     }
 
     /// Prefix sums live in immutable roots. Published counters exclude private preparation.
-    pub(super) fn prefix_bytes(&self, revision: u64) -> u64 {
-        if revision <= self.covered || revision <= self.base {
+    pub(super) fn prefix_bytes(&self, csn: CommitSeq) -> u64 {
+        if csn <= self.covered || csn <= self.base {
             self.covered_raw_bytes
         } else {
             self.runs
-                .get((revision - self.base - 1) as usize)
+                .get((csn - self.base - 1) as usize)
                 .map_or(self.total_raw_bytes, |r| r.cumulative_bytes)
         }
     }
@@ -337,26 +339,26 @@ impl RunStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::record::{OperationResult, OperationStatus, RecordBody};
+    use crate::domain::record::{CommitBody, OperationResult, OperationStatus};
 
-    fn identity() -> LogIdentity {
-        LogIdentity {
+    fn identity() -> TableHistory {
+        TableHistory {
             table_id: "runs-test".into(),
-            history_epoch: "epoch-1".into(),
+            history_id: "epoch-1".into(),
         }
     }
 
-    fn record(revision: u64) -> DecidedRecord {
-        DecidedRecord {
-            revision,
+    fn record(csn: CommitSeq) -> CommitRecord {
+        CommitRecord {
+            csn,
             schema_version: 1,
-            body: RecordBody::Data {
-                operation_id: format!("op-{revision}"),
+            body: CommitBody::Data {
+                operation_id: format!("op-{csn}"),
                 request_digest: [0; 32],
                 effect_digest: None,
                 result: OperationResult {
                     status: OperationStatus::Succeeded,
-                    revision,
+                    csn,
                     observed_checkpoint: 0,
                     affected_rows: 1,
                 },
@@ -369,9 +371,9 @@ mod tests {
     #[test]
     fn mutation_prefix_survives_a_full_trim_and_empty_revision() {
         let mut store = RunStore::recovered(9);
-        for (revision, count) in [(10, 3), (11, 0), (12, 2)] {
-            let mut next = record(revision);
-            if let RecordBody::Data { mutations, .. } = &mut next.body {
+        for (csn, count) in [(10, 3), (11, 0), (12, 2)] {
+            let mut next = record(csn);
+            if let CommitBody::Data { mutations, .. } = &mut next.body {
                 mutations.resize_with(count, || crate::wal::Mutation {
                     primary_key: vec![1],
                     kind: crate::wal::MutationKind::Delete,
@@ -379,7 +381,7 @@ mod tests {
                 });
             }
             store.append(&identity(), next, u64::MAX).unwrap();
-            if revision == 10 {
+            if csn == 10 {
                 store.trim(10);
             }
         }
@@ -399,7 +401,7 @@ mod tests {
     }
 
     fn pin_revs(pin: &RunPin) -> Vec<u64> {
-        pin.records().map(|r| r.record.revision).collect()
+        pin.records().map(|r| r.record.csn).collect()
     }
 
     #[test]
@@ -417,7 +419,7 @@ mod tests {
         let full = store.pin(id.clone(), 10, 30).unwrap();
         assert_eq!(pin_revs(&full), (11..=30).collect::<Vec<_>>());
         for rev in 11..=30 {
-            assert_eq!(full.record(rev).unwrap().record.revision, rev);
+            assert_eq!(full.record(rev).unwrap().record.csn, rev);
         }
         assert!(full.record(10).is_none() && full.record(31).is_none());
 
@@ -448,10 +450,7 @@ mod tests {
         // Trim advances base and returns removed records in order without revoking existing pins.
         let removed = store.trim(18);
         assert_eq!(
-            removed
-                .iter()
-                .map(|r| r.record.revision)
-                .collect::<Vec<_>>(),
+            removed.iter().map(|r| r.record.csn).collect::<Vec<_>>(),
             (11..=18).collect::<Vec<_>>()
         );
         assert!(store.pin(id.clone(), 17, 25).is_err());
@@ -464,8 +463,8 @@ mod tests {
         let after_trim = store.pin(id.clone(), 18, 35).unwrap();
         assert_eq!(pin_revs(&after_trim), (19..=35).collect::<Vec<_>>());
         for rev in 19..=35 {
-            assert_eq!(after_trim.record(rev).unwrap().record.revision, rev);
-            assert_eq!(store.run_at(rev).unwrap().record.revision, rev);
+            assert_eq!(after_trim.record(rev).unwrap().record.csn, rev);
+            assert_eq!(store.run_at(rev).unwrap().record.csn, rev);
         }
         assert!(store.run_at(18).is_none());
         assert_eq!(
@@ -480,7 +479,7 @@ mod tests {
         // Trim all remaining records and append again.
         let rest = store.trim(35);
         assert_eq!(
-            rest.iter().map(|r| r.record.revision).collect::<Vec<_>>(),
+            rest.iter().map(|r| r.record.csn).collect::<Vec<_>>(),
             (19..=35).collect::<Vec<_>>()
         );
         assert!(store.trim(35).is_empty());

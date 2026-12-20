@@ -12,7 +12,7 @@ use crate::index::{EncodedKey, KeyCodec};
 use crate::resources::Loan;
 use crate::storage::runs::RawRecord;
 use crate::visibility::ReadView;
-use crate::wal::{Mutation, RecordBody};
+use crate::wal::{CommitBody, Mutation};
 use crate::write::checkpoint_local::LocalProgress;
 use crate::write::checkpoint_state::{CatchUp, CatchUpCursor, InProgress};
 use crate::write::indexing::{self, LookupBudget};
@@ -32,17 +32,17 @@ pub(super) async fn advance(
     until: Instant,
     progress: &mut LocalProgress,
 ) -> Result<(), EngineError> {
-    if state.completed_h > endpoint.queryable() {
+    if state.completed_h > endpoint.indexed_csn() {
         return Err(corrupt("regressing Q"));
     }
-    if state.completed_h == endpoint.queryable() {
+    if state.completed_h == endpoint.indexed_csn() {
         return Ok(());
     }
     if state.work.is_none() {
         state.work = Some(InProgress {
             delta: endpoint
                 .tail()
-                .subinterval(state.completed_h, endpoint.queryable())?,
+                .subinterval(state.completed_h, endpoint.indexed_csn())?,
             cursor: CatchUpCursor {
                 completed_rev: state.completed_h,
                 ..Default::default()
@@ -53,7 +53,7 @@ pub(super) async fn advance(
     let budget = indexing::lookup_budget(table)?;
     loop {
         let work = state.work.as_ref().ok_or_else(failed)?;
-        if work.cursor.completed_rev == work.source.queryable() {
+        if work.cursor.completed_rev == work.source.indexed_csn() {
             break;
         }
         if Instant::now() >= until {
@@ -87,7 +87,7 @@ pub(super) async fn advance(
         let roots = Arc::get_mut(&mut state.roots).ok_or_else(failed)?;
         commit(work, roots, batch.end, progress)?;
         roots.fund_handoff(&mut state.handoff, state.mask_bytes)?;
-        if work.cursor.completed_rev < work.source.queryable() {
+        if work.cursor.completed_rev < work.source.indexed_csn() {
             tokio::task::yield_now().await;
         }
     }
@@ -111,7 +111,7 @@ pub(super) async fn advance(
     })
     .await??;
     let done = state.work.take().ok_or_else(failed)?;
-    state.completed_h = done.source.queryable();
+    state.completed_h = done.source.indexed_csn();
     super::release_roots(table, done).await;
     Ok(())
 }
@@ -123,12 +123,12 @@ struct Batch {
 }
 
 fn mutations(raw: &RawRecord) -> &[Mutation] {
-    if raw.record.is_assignment() {
+    if raw.record.is_patch() {
         return &[];
     }
     match &raw.record.body {
-        RecordBody::Data { mutations, .. } => mutations,
-        RecordBody::Schema { .. } => &[],
+        CommitBody::Data { mutations, .. } => mutations,
+        CommitBody::Schema { .. } => &[],
     }
 }
 
@@ -147,7 +147,7 @@ fn stage(
     let mut keys = Vec::new();
     let mut seen = BTreeSet::new();
     let codec = KeyCodec::new(table.definition.limits());
-    'batch: while end.completed_rev < work.source.queryable() {
+    'batch: while end.completed_rev < work.source.indexed_csn() {
         let raw = work
             .delta
             .record(end.completed_rev + 1)
@@ -221,7 +221,7 @@ fn commit(
             roots.copy_winner(&work.source.roots, &row.primary_key)?;
         }
         if cursor.in_rev_mutation_offset == 0 {
-            roots.retain_revision(raw);
+            roots.retain_commit(raw);
         }
         progress.slices += 1;
         if limit == rows.len() {
@@ -242,11 +242,11 @@ pub(super) fn prepare(
     let mut next = template.clone();
     next.tail = source
         .tail()
-        .subinterval(template.checkpoint(), state.completed_h)?;
+        .subinterval(template.checkpoint_csn(), state.completed_h)?;
     next.roots = state.roots.clone();
-    next.queryable = state.completed_h;
-    next.epoch = source
-        .epoch
+    next.indexed_csn = state.completed_h;
+    next.view_generation = source
+        .view_generation
         .checked_add(1)
         .ok_or_else(|| corrupt("index epoch overflow"))?;
     Ok(Arc::new(next))

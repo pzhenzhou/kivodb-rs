@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use super::{
-    Bundle, CheckpointState, CheckpointTicket, EngineError, Readers, RevisionToken, checkpoint,
+    Bundle, CheckpointState, CommitPoint, EngineError, PendingCheckpointBuild, Readers, checkpoint,
 };
 
 /// One compaction build. The handoff moves a ready bundle to the checkpoint
@@ -40,7 +40,7 @@ enum Stage {
 pub(crate) struct Work {
     readers: Option<Readers>,
     stage: Stage,
-    target: Option<RevisionToken>,
+    target: Option<CommitPoint>,
     completion: watch::Sender<Option<Result<checkpoint::LocalReady, EngineError>>>,
     idle: watch::Sender<bool>,
     failure: Option<EngineError>,
@@ -62,8 +62,8 @@ impl Default for Work {
 }
 
 pub(in crate::write) enum BeginCheck {
-    Started(CheckpointTicket),
-    Existing(CheckpointTicket),
+    Started(PendingCheckpointBuild),
+    Existing(PendingCheckpointBuild),
 }
 
 impl Work {
@@ -117,7 +117,7 @@ impl Work {
     /// Start a new check or join an in-flight check/build/handoff.
     pub(in crate::write) fn begin_check(
         &mut self,
-        target: RevisionToken,
+        target: CommitPoint,
         explicit: bool,
     ) -> Result<BeginCheck, EngineError> {
         match self.stage {
@@ -131,7 +131,7 @@ impl Work {
                 if let Stage::Checking { explicit: pending } = &mut self.stage {
                     *pending |= explicit;
                 }
-                return Ok(BeginCheck::Existing(CheckpointTicket {
+                return Ok(BeginCheck::Existing(PendingCheckpointBuild {
                     completion: self.completion.subscribe(),
                 }));
             }
@@ -140,7 +140,7 @@ impl Work {
         self.failure = None;
         self.completion = watch::channel(None).0;
         self.enter(Stage::Checking { explicit });
-        Ok(BeginCheck::Started(CheckpointTicket {
+        Ok(BeginCheck::Started(PendingCheckpointBuild {
             completion: self.completion.subscribe(),
         }))
     }

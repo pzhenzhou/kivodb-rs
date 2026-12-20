@@ -13,8 +13,8 @@ use tokio::time::Instant;
 use super::super::model::{Kind, Model, Op};
 use super::super::{Result as GoldenResult, Table, checkpoint, config, create, oracle, stages};
 use crate::api::{
-    CheckpointPhase, EngineError, QueryErrorCounts, QueryRequest, QueryableTracker, Reader,
-    RecordCursor, RevisionToken, Visibility,
+    CheckpointPhase, CommitPoint, EngineError, IndexTracker, QueryErrorCounts, QueryRequest,
+    Reader, RecordCursor, Visibility,
 };
 use crate::catalog::MetadataObjects;
 use crate::database::Database;
@@ -219,9 +219,9 @@ fn telemetry_batch(rows: Vec<(String, String, i64, String, Option<Value>)>) -> O
 
 async fn apply_write(table: &WriteTable, op: &Op, model: &mut Model) -> GoldenResult<u64> {
     let receipt = op.submit(table)?.wait().await?;
-    let expected_affected = model.apply(Table::Telemetry, receipt.original.revision, op);
+    let expected_affected = model.apply(Table::Telemetry, receipt.original.csn, op);
     assert_eq!(receipt.original.affected_rows, expected_affected);
-    Ok(receipt.original.revision)
+    Ok(receipt.original.csn)
 }
 
 async fn await_coverage_and_idle(table: &WriteTable) -> GoldenResult<()> {
@@ -380,13 +380,13 @@ async fn slow_streaming_query_preserves_snapshot_across_checkpoints_compaction_a
             .collect();
         let tail_rev = apply_write(&table, &telemetry_batch(tail_rows), &mut model).await?;
         table
-            .await_queryable(RevisionToken {
-                identity: table.identity().clone(),
-                revision: tail_rev,
+            .await_indexed(CommitPoint {
+                history: table.identity().clone(),
+                csn: tail_rev,
             })
             .await?;
 
-        let pinned_rev = table.progress()?.queryable().revision;
+        let pinned_rev = table.watermarks()?.indexed().csn;
         assert_eq!(pinned_rev, tail_rev);
         let schema = oracle::schema(&table, Table::Telemetry).await?;
 
@@ -461,7 +461,7 @@ async fn slow_streaming_query_preserves_snapshot_across_checkpoints_compaction_a
 
         for (round_idx, &targets) in round_targets.iter().enumerate() {
             let round = round_idx as i64;
-            let before_cp = table.progress()?.checkpoint().revision;
+            let before_cp = table.watermarks()?.checkpointed().csn;
 
             // Overwrite keys in the first target file of this round and insert
             // fresh keys so every round retires old base files and creates new ones.
@@ -533,7 +533,7 @@ async fn slow_streaming_query_preserves_snapshot_across_checkpoints_compaction_a
             apply_write(&table, &delete_op, &mut model).await?;
 
             checkpoint(&table).await?;
-            let after_cp = table.progress()?.checkpoint().revision;
+            let after_cp = table.watermarks()?.checkpointed().csn;
             assert!(
                 after_cp > before_cp,
                 "profile={profile} round={round} checkpoint must advance"
@@ -595,7 +595,7 @@ async fn slow_streaming_query_preserves_snapshot_across_checkpoints_compaction_a
 
         // Verify a concurrent fresh reader sees the latest mutated state while
         // the slow reader is still pinned to the old snapshot.
-        let latest_rev = table.progress()?.ingested().revision;
+        let latest_rev = table.watermarks()?.committed().csn;
         let ordered_sql = "SELECT tenant, device, ts, site, variant_to_json(value) AS v FROM telemetry ORDER BY tenant, device, ts";
         let (latest_actual, latest_error) =
             oracle::actual(&table, QueryRequest::new(ordered_sql)).await;

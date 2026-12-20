@@ -182,8 +182,8 @@ async fn analytics_checkpoint_retired_manifest_limit_keeps_head() {
     assert_eq!(after.directories().unwrap().generation, snapshot.generation);
     assert_eq!(after.directories().unwrap().manifest, snapshot.manifest);
     assert_eq!(after.directories().unwrap().files, snapshot.files);
-    assert_eq!(after.queryable(), before.queryable());
-    assert_eq!(after.checkpoint(), before.checkpoint());
+    assert_eq!(after.indexed_csn(), before.indexed_csn());
+    assert_eq!(after.checkpoint_csn(), before.checkpoint_csn());
     // Definite pre-CAS rejection releases the owner and leaves flush usable.
     compaction_flush_values(&table, vec![100]).await;
     table.close().await.unwrap();

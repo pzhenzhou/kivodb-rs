@@ -131,7 +131,7 @@ impl S3Store {
         deadline: tokio::time::Instant,
     ) -> Result<Presence, ObjectError> {
         let path = self.path(&object.key)?;
-        let expected = self.decode_token(&object.version)?;
+        let expected = self.decode_version_tag(&object.version)?;
         if expected.version.is_some() {
             return Err(ObjectError::Unsupported(
                 "version-specific physical GC".into(),
@@ -274,7 +274,7 @@ impl MaintenanceObjects for S3Store {
                     }
                     objects.push(ListedObject {
                         key,
-                        version: self.token(meta.e_tag, meta.version)?,
+                        version: self.version_tag(meta.e_tag, meta.version)?,
                         length: meta.size,
                     });
                 }

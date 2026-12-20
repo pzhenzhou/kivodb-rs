@@ -260,8 +260,8 @@ impl ScanFilter {
             let field = view.schema().fields()[check.column].id;
             let updates = view.roots().updates();
             let mut widened = *column;
-            for revision in revisions.clone() {
-                let source = crate::index::Container::Tail(revision);
+            for csn in revisions.clone() {
+                let source = crate::index::Container::Tail(csn);
                 for minimum in [true, false] {
                     for (values, row) in updates.bounds(field, &source, minimum) {
                         widened.include(values.as_ref(), row);

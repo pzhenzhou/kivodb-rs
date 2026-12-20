@@ -9,7 +9,7 @@ pub(super) use super::checkpoint_local::{CatchUp, CatchUpCursor, ConfirmedLocal,
 pub(crate) use super::checkpoint_remote::RemoteBounds;
 pub(super) use super::checkpoint_remote::{Remote, remote_error};
 pub use super::checkpoint_round::{
-    CheckpointSample, CheckpointTicket, OrphanDiagnostic, PublicationTicket,
+    CheckpointSample, OrphanDiagnostic, PendingCheckpointBuild, PublicationWaiter,
 };
 pub(super) use super::checkpoint_round::{
     Cleanup, EnqueueBuild, FenceAttempt, FinishPublication, InstallMode, MaintenanceCapture,
@@ -20,7 +20,7 @@ use super::proposal::{Backend, Bundle, Proposal, UnavailableBackend};
 use crate::api::CheckpointPhase;
 use crate::authority::Head;
 use crate::checkpoint::{self, LocalReady, Utilization};
-use crate::common::identity::{LogIdentity, RevisionToken};
+use crate::common::identity::{CommitPoint, TableHistory};
 use crate::domain::error::{EngineError, RemotePhase};
 use crate::object_store::{MetadataObjects, ObjectError, ObjectKey};
 #[cfg(test)]
@@ -36,7 +36,7 @@ use super::checkpoint_stats::Stats;
 use crate::storage::analytics::file_write::UploadStats;
 
 pub(super) enum UploadEvent<'a> {
-    Frozen(&'a UploadStats, &'a LogIdentity, &'a str),
+    Frozen(&'a UploadStats, &'a TableHistory, &'a str),
     Object(&'a str, u64),
     Attempt(u64),
 }
@@ -64,8 +64,8 @@ pub(in crate::write) struct CheckpointState {
     remote: Option<Arc<Remote>>,
     cleanup: DirectoryCleanup,
     local: LocalSample,
-    published: watch::Sender<Option<Result<RevisionToken, EngineError>>>,
-    target: Option<RevisionToken>,
+    published: watch::Sender<Option<Result<CommitPoint, EngineError>>>,
+    target: Option<CommitPoint>,
     completion: watch::Sender<Option<Result<LocalReady, EngineError>>>,
     analytics_backend: Arc<dyn Backend>,
     utilization: Utilization,
@@ -324,7 +324,7 @@ impl CheckpointState {
     pub(in crate::write) fn maintenance_capture(&self) -> MaintenanceCapture {
         MaintenanceCapture {
             round: self.snapshot(),
-            target: self.target.as_ref().map(|t| t.revision),
+            target: self.target.as_ref().map(|t| t.csn),
             pending: self.dispatch.pending.is_some(),
             blocked: self.dispatch.blocked.is_some(),
             bound: self.remote.is_some(),
@@ -402,9 +402,9 @@ impl CheckpointState {
         debug_assert!(self.idle(), "proposal handoff needs an idle round");
         // A rewrite can cross a flush. Freeze relocates against the current
         // parent C. The original build ticket still describes its captured Q.
-        self.target = self.dispatch.head.as_ref().map(|head| RevisionToken {
-            identity: head.current.history.clone(),
-            revision: head.current.checkpoint,
+        self.target = self.dispatch.head.as_ref().map(|head| CommitPoint {
+            history: head.current.history.clone(),
+            csn: head.current.checkpoint,
         });
         self.utilization = bundle.report.utilization.clone();
         self.outcome.failure = None;
@@ -439,7 +439,7 @@ impl CheckpointState {
                 input,
                 completion: watch::channel(None).0,
             });
-            return Ok(EnqueueBuild::Existing(CheckpointTicket {
+            return Ok(EnqueueBuild::Existing(PendingCheckpointBuild {
                 completion: deferred.completion.subscribe(),
             }));
         }
@@ -449,7 +449,7 @@ impl CheckpointState {
             });
         }
         if !matches!(self.round, Round::Idle) {
-            return Ok(EnqueueBuild::Existing(CheckpointTicket {
+            return Ok(EnqueueBuild::Existing(PendingCheckpointBuild {
                 completion: self.completion.subscribe(),
             }));
         }
@@ -470,31 +470,31 @@ impl CheckpointState {
         idle: &watch::Sender<bool>,
         completion: watch::Sender<Option<Result<LocalReady, EngineError>>>,
     ) -> EnqueueBuild {
-        let target = RevisionToken {
-            identity: input.capture().identity().clone(),
-            revision: input.capture().queryable(),
+        let target = CommitPoint {
+            history: input.capture().identity().clone(),
+            csn: input.capture().indexed_csn(),
         };
-        let checkpoint = input.capture().checkpoint();
+        let checkpoint = input.capture().checkpoint_csn();
         self.target = Some(target.clone());
         self.outcome.failure = None;
         self.utilization = Utilization::default();
         self.completion = completion;
-        let ticket = CheckpointTicket {
+        let waiter = PendingCheckpointBuild {
             completion: self.completion.subscribe(),
         };
-        if target.revision == checkpoint && !index_metadata_requested {
+        if target.csn == checkpoint && !index_metadata_requested {
             self.completion.send_replace(Some(Ok(LocalReady {
                 compaction: None,
                 target,
                 publication: None,
                 utilization: Utilization::default(),
             })));
-            return EnqueueBuild::ImmediateNoop(ticket);
+            return EnqueueBuild::ImmediateNoop(waiter);
         }
         self.round_deadline = Some(tokio::time::Instant::now() + retry_round_timeout);
         self.queued_at = Some(Instant::now());
         self.enter(idle, Round::Queued { input });
-        EnqueueBuild::Queued(ticket)
+        EnqueueBuild::Queued(waiter)
     }
 
     /// Queued -> Building, returning the queued build input.
@@ -554,7 +554,7 @@ impl CheckpointState {
     /// Begin cleanup of a non-active local checkpoint round.
     pub(in crate::write) fn begin_cleanup(
         &mut self,
-        identity: &LogIdentity,
+        identity: &TableHistory,
         idle: &watch::Sender<bool>,
     ) -> Result<Cleanup, EngineError> {
         self.dispatch.check_cleanup(identity, self.failure())?;
@@ -595,7 +595,8 @@ impl CheckpointState {
                     .send_replace(Some(Err(EngineError::Closed)));
             } else {
                 let captured = recaptured.expect("deferred flush captured after install");
-                let input = if deferred.input.capture().queryable() > captured.capture().queryable()
+                let input = if deferred.input.capture().indexed_csn()
+                    > captured.capture().indexed_csn()
                     && deferred.input.capture().base_manifest()
                         == captured.capture().base_manifest()
                 {
@@ -689,24 +690,24 @@ impl CheckpointState {
         idle.send_replace(false);
         self.dispatch.start();
         self.outcome.failure = None;
-        let ticket = self.new_ticket(&id);
+        let waiter = self.publication_waiter(&id);
         Ok(PreparedPublish {
             remote,
             head,
             id,
             proposal,
-            ticket,
+            waiter,
         })
     }
 
-    fn new_ticket(&mut self, id: &str) -> PublicationTicket {
+    fn publication_waiter(&mut self, id: &str) -> PublicationWaiter {
         self.dispatch.attempts = 0;
         self.published = watch::channel(None).0;
         self.join(id)
     }
 
-    fn join(&self, id: &str) -> PublicationTicket {
-        PublicationTicket {
+    fn join(&self, id: &str) -> PublicationWaiter {
+        PublicationWaiter {
             publication_id: id.into(),
             completion: self.published.subscribe(),
         }
@@ -730,14 +731,14 @@ impl CheckpointState {
         self.round.resume(remote.is_none())?;
         self.outcome.failure = None;
         idle.send_replace(false);
-        let ticket = self.new_ticket(id);
+        let waiter = self.publication_waiter(id);
         Ok(match remote {
             Some(remote) => ResolutionStart::Remote {
                 remote,
                 pending,
-                ticket,
+                waiter,
             },
-            None => ResolutionStart::Local { pending, ticket },
+            None => ResolutionStart::Local { pending, waiter },
         })
     }
 
@@ -914,9 +915,9 @@ impl CheckpointState {
 
     pub(in crate::write) fn finish_publication(
         &mut self,
-        identity: &LogIdentity,
+        identity: &TableHistory,
         idle: &watch::Sender<bool>,
-        result: &Result<RevisionToken, EngineError>,
+        result: &Result<CommitPoint, EngineError>,
     ) -> FinishPublication {
         let diagnostic = self
             .stats

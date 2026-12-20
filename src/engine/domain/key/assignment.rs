@@ -48,7 +48,7 @@ impl KeyCodec {
         Ok(())
     }
 
-    pub(crate) fn check_assignment(
+    pub(crate) fn check_patch(
         &self,
         def: &TableDef,
         patch: &RecordBatch,

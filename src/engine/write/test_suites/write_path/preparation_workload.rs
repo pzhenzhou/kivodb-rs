@@ -7,7 +7,7 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray, StructArray};
 use arrow_schema::{DataType, Field};
 
 use crate::api::{
-    Delete, Put, QueryRequest, QueryableTracker, Reader, RecordCursor, Update, Visibility, Writer,
+    Delete, IndexTracker, Put, QueryRequest, Reader, RecordCursor, Update, Visibility, Writer,
 };
 use crate::catalog::{CreateOptions, TableSpec};
 use crate::database::Database;
@@ -55,7 +55,7 @@ fn percentile(v: &[u64], p: usize) -> u64 {
 
 async fn checkpoint(writer: &crate::write::WriteTable) -> bool {
     writer
-        .await_queryable(writer.progress().unwrap().ingested())
+        .await_indexed(writer.watermarks().unwrap().committed())
         .await
         .unwrap();
     let ready = writer.request_checkpoint().unwrap().wait().await.unwrap();
@@ -176,7 +176,7 @@ async fn profile_preparation() {
         writer.inner.hooks.group.mutations.load(Ordering::Relaxed),
     );
     let before = writer.write_totals();
-    let before_progress = writer.progress().unwrap();
+    let before_progress = writer.watermarks().unwrap();
     super::start();
     let started = Instant::now();
     let origin = tokio::time::Instant::now();
@@ -242,7 +242,7 @@ async fn profile_preparation() {
     }
     stop.store(true, Ordering::Relaxed);
     let after = writer.write_totals();
-    let progress = writer.progress().unwrap();
+    let progress = writer.watermarks().unwrap();
     for (k, times) in latencies.iter_mut().enumerate() {
         if times.is_empty() {
             continue;
@@ -262,15 +262,15 @@ async fn profile_preparation() {
     let drain = Instant::now();
     checkpoint(&writer).await;
     let drain_ms = drain.elapsed().as_secs_f64() * 1000.0;
-    let final_progress = writer.progress().unwrap();
+    let final_progress = writer.watermarks().unwrap();
     assert_eq!(
-        progress.ingested().revision - before_progress.ingested().revision,
+        progress.committed().csn - before_progress.committed().csn,
         operations as u64
     );
-    assert_eq!(final_progress.ingested(), final_progress.checkpoint());
+    assert_eq!(final_progress.committed(), final_progress.checkpointed());
     eprintln!(
         "M0_RUN {}",
-        serde_json::json!({"mixed_groups":writer.inner.hooks.group.mixed.load(Ordering::Relaxed)-before_groups.0,"put_only_groups":writer.inner.hooks.group.puts.load(Ordering::Relaxed)-before_groups.1,"mutation_only_groups":writer.inner.hooks.group.mutations.load(Ordering::Relaxed)-before_groups.2,"admission_fallbacks":admission_fallbacks,"put_cpu_ns":put_cpu_ns,"mutation_cpu_ns":mutation_cpu_ns,"case":case,"operations":operations,"affected":affected,"seconds":load_seconds,"drain_ms":drain_ms,"reads":reads.len(),"read_p99_us":if reads.is_empty(){0}else{percentile(&reads,99)},"checkpoints":checkpoints,"i_q":progress.ingested().revision-progress.queryable().revision,"q_c":progress.queryable().revision-progress.checkpoint().revision,"put_requests":after.put_requests-before.put_requests,"put_groups":after.put_groups-before.put_groups,"mutation_requests":after.mutation_requests-before.mutation_requests,"mutation_lookup_us":after.mutation_lookup_us-before.mutation_lookup_us,"mutation_queue_us":after.mutation_queue_us-before.mutation_queue_us,"put_prepare_queue_us":after.put_prepare_queue_us-before.put_prepare_queue_us,"put_commit_queue_us":after.put_commit_queue_us-before.put_commit_queue_us,"mutation_base_files":after.mutation_base_files-before.mutation_base_files,"mutation_base_rows":after.mutation_base_rows-before.mutation_base_rows,"relookups":after.mutation_relookups-before.mutation_relookups,"mutation_us":after.mutation_prepare_us-before.mutation_prepare_us,"merge_us":after.mutation_merge_us-before.mutation_merge_us,"prepare_us":after.put_prepare_cpu_us-before.put_prepare_cpu_us,"commit_us":after.commit_decide_us-before.commit_decide_us,"wal_us":after.wal_append_us-before.wal_append_us,"sync_us":after.wal_sync_us-before.wal_sync_us,"sync_calls":after.wal_sync_calls-before.wal_sync_calls})
+        serde_json::json!({"mixed_groups":writer.inner.hooks.group.mixed.load(Ordering::Relaxed)-before_groups.0,"put_only_groups":writer.inner.hooks.group.puts.load(Ordering::Relaxed)-before_groups.1,"mutation_only_groups":writer.inner.hooks.group.mutations.load(Ordering::Relaxed)-before_groups.2,"admission_fallbacks":admission_fallbacks,"put_cpu_ns":put_cpu_ns,"mutation_cpu_ns":mutation_cpu_ns,"case":case,"operations":operations,"affected":affected,"seconds":load_seconds,"drain_ms":drain_ms,"reads":reads.len(),"read_p99_us":if reads.is_empty(){0}else{percentile(&reads,99)},"checkpoints":checkpoints,"i_q":progress.committed().csn-progress.indexed().csn,"q_c":progress.indexed().csn-progress.checkpointed().csn,"put_requests":after.put_requests-before.put_requests,"put_groups":after.put_groups-before.put_groups,"mutation_requests":after.mutation_requests-before.mutation_requests,"mutation_lookup_us":after.mutation_lookup_us-before.mutation_lookup_us,"mutation_queue_us":after.mutation_queue_us-before.mutation_queue_us,"put_prepare_queue_us":after.put_prepare_queue_us-before.put_prepare_queue_us,"put_commit_queue_us":after.put_commit_queue_us-before.put_commit_queue_us,"mutation_base_files":after.mutation_base_files-before.mutation_base_files,"mutation_base_rows":after.mutation_base_rows-before.mutation_base_rows,"relookups":after.mutation_relookups-before.mutation_relookups,"mutation_us":after.mutation_prepare_us-before.mutation_prepare_us,"merge_us":after.mutation_merge_us-before.mutation_merge_us,"prepare_us":after.put_prepare_cpu_us-before.put_prepare_cpu_us,"commit_us":after.commit_decide_us-before.commit_decide_us,"wal_us":after.wal_append_us-before.wal_append_us,"sync_us":after.wal_sync_us-before.wal_sync_us,"sync_calls":after.wal_sync_calls-before.wal_sync_calls})
     );
     db.close().await.unwrap();
     assert_eq!(writer.inner.service.resources.used("accepted bytes"), 0);

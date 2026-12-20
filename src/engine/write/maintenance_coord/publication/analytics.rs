@@ -12,7 +12,7 @@ use super::{PendingPublication, Remote, cpu, error, upload};
 use crate::api::CheckpointPhase;
 use crate::authority::{Current, Head};
 use crate::common::config::CURRENT_POINTER_BYTES;
-use crate::common::identity::RevisionToken;
+use crate::common::identity::{CommitPoint, CommitSeq};
 use crate::directory::DirectorySnapshot;
 use crate::domain::error::{EngineError, RemotePhase};
 use crate::format::page::FileKey;
@@ -33,13 +33,13 @@ pub(super) async fn start_analytics(
     head: Head,
     id: String,
     proposal: Arc<dyn Proposal>,
-) -> Result<RevisionToken, EngineError> {
+) -> Result<CommitPoint, EngineError> {
     let capture = proposal.view().clone();
     if (!proposal.physical_rewrite()
         && (capture.base_manifest() != Some(&head.current.manifest)
-            || capture.checkpoint() != head.current.checkpoint))
-        || capture.queryable() < capture.checkpoint()
-        || (capture.queryable() == capture.checkpoint()
+            || capture.checkpoint_csn() != head.current.checkpoint))
+        || capture.indexed_csn() < capture.checkpoint_csn()
+        || (capture.indexed_csn() == capture.checkpoint_csn()
             && !proposal.physical_rewrite()
             && !capture
                 .directories()
@@ -115,7 +115,7 @@ pub(super) async fn start_analytics(
             != if physical_rewrite {
                 head.current.checkpoint
             } else {
-                capture.queryable()
+                capture.indexed_csn()
             }
     {
         return Err(checkpoint::corrupt("analytics frozen capture"));
@@ -203,7 +203,7 @@ pub(super) async fn start_analytics(
         let target = snapshot.checkpoint;
         let (completed_h, mut roots, mask_bytes) = seed.map_or_else(
             || (target, IndexSnapshot::empty(&table.definition), 0),
-            |s| (s.queryable, s.resolved, s.mask_bytes),
+            |s| (s.indexed_csn, s.resolved, s.mask_bytes),
         );
         let tail = capture.tail().subinterval(target, target)?;
         let template = ReadView {
@@ -213,8 +213,8 @@ pub(super) async fn start_analytics(
             history_format: capture.history_format.clone(),
             base: Some(manifest.clone()),
             directories: Some(snapshot),
-            epoch: 0,
-            queryable: target,
+            view_generation: 0,
+            indexed_csn: target,
             roots: Arc::new(IndexSnapshot::empty(&table.definition)),
             tail,
         };
@@ -242,7 +242,7 @@ pub(super) async fn start_analytics(
             }
             let mut checkpoint = table.checkpoint.lock().map_err(|_| failed())?;
             let mut view = (*publication.index.view).clone();
-            view.epoch = view.epoch.checked_add(1).ok_or_else(failed)?;
+            view.view_generation = view.view_generation.checked_add(1).ok_or_else(failed)?;
             let previous = Arc::new(view);
             let old = mem::replace(&mut publication.index.view, previous.clone());
             publication.index.pause = Some(crate::write::lanes::IndexPause {
@@ -299,7 +299,7 @@ pub(super) async fn start_analytics(
         index_format: head.current.index_format.clone(),
         history: head.current.history.clone(),
         generation: head.current.generation + 1,
-        checkpoint: prepared.checkpoint(),
+        checkpoint: prepared.checkpoint_csn(),
         publication: id.clone(),
         fence: head.current.fence.clone(),
         manifest,
@@ -344,7 +344,7 @@ pub(super) async fn start_analytics(
     resolve(table, remote, pending, false, deadline, remaining).await
 }
 struct PreResolvedSurvivors {
-    queryable: u64,
+    indexed_csn: CommitSeq,
     resolved: IndexSnapshot,
     mask_bytes: u64,
 }
@@ -365,18 +365,18 @@ async fn pre_resolve_survivors(
             return Err(checkpoint::corrupt("stale analytics parent"));
         }
         let view = publication.index.view.clone();
-        if view.queryable <= snapshot.checkpoint {
+        if view.indexed_csn <= snapshot.checkpoint {
             return Ok(None);
         }
         view
     };
-    let queryable = pre_view.queryable;
+    let indexed_csn = pre_view.indexed_csn;
     let source = pre_view.roots.clone();
     let checkpoint = snapshot.checkpoint;
     let schema = pre_view.schema.clone();
     let pin = pre_view
         .tail()
-        .subinterval(checkpoint, pre_view.queryable())?;
+        .subinterval(checkpoint, pre_view.indexed_csn())?;
     let dirs = snapshot.clone();
     let limit = table.service.config.write.index_workspace_bytes;
     let mut rebased = super::on_cpu(table, move || {
@@ -402,7 +402,7 @@ async fn pre_resolve_survivors(
     )
     .await?;
     Ok(Some(PreResolvedSurvivors {
-        queryable,
+        indexed_csn,
         resolved: rebased,
         mask_bytes,
     }))
@@ -432,7 +432,7 @@ async fn prepare_analytics(
         p.runs.pin(
             table.definition.identity().clone(),
             snapshot.checkpoint,
-            previous.queryable,
+            previous.indexed_csn,
         )?
     };
     let roots = if let Some(relocation) = relocation {
@@ -511,8 +511,8 @@ async fn prepare_analytics(
         history_format: previous.history_format.clone(),
         base: Some(manifest),
         directories: Some(snapshot),
-        epoch: previous.epoch.checked_add(1).ok_or_else(failed)?,
-        queryable: previous.queryable,
+        view_generation: previous.view_generation.checked_add(1).ok_or_else(failed)?,
+        indexed_csn: previous.indexed_csn,
         roots,
         tail: pin,
     })

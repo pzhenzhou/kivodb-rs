@@ -15,7 +15,7 @@ pub(in crate::write) fn digest(
     hash.update(b"kivodb.logical-assign/1");
     hash.update(def.fingerprint());
     bytes(&mut hash, def.identity().table_id.as_bytes());
-    bytes(&mut hash, def.identity().history_epoch.as_bytes());
+    bytes(&mut hash, def.identity().history_id.as_bytes());
     hash.update(def.schema_version().to_le_bytes());
     hash.update((mutations.len() as u64).to_le_bytes());
     for mutation in mutations {

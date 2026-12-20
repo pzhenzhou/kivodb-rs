@@ -2,7 +2,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::super::checkpoint_state::CheckpointTicket;
+use super::super::checkpoint_state::PendingCheckpointBuild;
 use super::super::compaction_state::{BeginCheck, Queued};
 use super::super::table_core::{
     ServiceCore, Table, check_available, check_compaction_enabled, compaction_work,
@@ -11,7 +11,7 @@ use super::super::table_core::{
 use super::prepare_selection;
 use super::work::{complete_check, turn};
 use crate::checkpoint;
-use crate::common::identity::RevisionToken;
+use crate::common::identity::CommitPoint;
 use crate::domain::error::EngineError;
 use crate::index::IndexSnapshot;
 use crate::write::failed;
@@ -25,7 +25,7 @@ pub(in crate::write) enum Request {
 pub(in crate::write) fn request(
     table: &Arc<Table>,
     request: Request,
-) -> Result<CheckpointTicket, EngineError> {
+) -> Result<PendingCheckpointBuild, EngineError> {
     if check_compaction_enabled(table).is_err() {
         return Err(EngineError::Unsupported {
             operation: "compaction disabled",
@@ -36,30 +36,30 @@ pub(in crate::write) fn request(
     let input = {
         let publication = table.publication.lock().map_err(|_| failed())?;
         let mut view = (*publication.index.view).clone();
-        if view.history_format().is_none() || view.checkpoint() == 0 {
+        if view.history_format().is_none() || view.checkpoint_csn() == 0 {
             return Err(EngineError::Unsupported {
                 operation: "compaction requires analytics base",
             });
         }
-        view.queryable = view.checkpoint();
+        view.indexed_csn = view.checkpoint_csn();
         view.tail = publication.runs.pin(
             view.identity().clone(),
-            view.checkpoint(),
-            view.checkpoint(),
+            view.checkpoint_csn(),
+            view.checkpoint_csn(),
         )?;
         view.roots = Arc::new(IndexSnapshot::empty(&table.definition));
         checkpoint::build::Input::IndexedView(Arc::new(view))
     };
     let work = compaction_work(table)?;
-    let ticket = match work.lock().map_err(|_| failed())?.begin_check(
-        RevisionToken {
-            identity: input.capture().identity().clone(),
-            revision: input.capture().checkpoint(),
+    let observer = match work.lock().map_err(|_| failed())?.begin_check(
+        CommitPoint {
+            history: input.capture().identity().clone(),
+            csn: input.capture().checkpoint_csn(),
         },
         request == Request::Explicit,
     )? {
-        BeginCheck::Existing(ticket) => return Ok(ticket),
-        BeginCheck::Started(ticket) => ticket,
+        BeginCheck::Existing(observer) => return Ok(observer),
+        BeginCheck::Started(observer) => observer,
     };
     table
         .maintenance
@@ -84,7 +84,7 @@ pub(in crate::write) fn request(
                 complete_check(&owner, Err(checkpoint::worker_error(error)));
             }
         });
-    Ok(ticket)
+    Ok(observer)
 }
 
 async fn check_and_queue(table: Arc<Table>, input: checkpoint::build::Input, request: Request) {

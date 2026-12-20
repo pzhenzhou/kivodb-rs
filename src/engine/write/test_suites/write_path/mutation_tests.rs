@@ -6,7 +6,7 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use super::WriteTable;
 use super::publication_tests::{Memory, configured};
 use crate::api::{
-    Delete, OperationState, OperationTracker, Put, QueryRequest, QueryableTracker, Reader,
+    Delete, IndexTracker, OperationState, OperationTracker, Put, QueryRequest, Reader,
     RecordCursor, Update, Writer,
 };
 use crate::catalog::{CreateOptions, TableSpec};
@@ -26,7 +26,7 @@ fn cols(ids: &[i64], rank: Option<&[i64]>, values: Option<&[Option<&str>]>) -> R
     RecordBatch::try_from_iter(columns).unwrap()
 }
 async fn checkpoint(w: &WriteTable) {
-    w.await_queryable(w.progress().unwrap().ingested())
+    w.await_indexed(w.watermarks().unwrap().committed())
         .await
         .unwrap();
     w.request_checkpoint().unwrap().wait().await.unwrap();
@@ -56,7 +56,7 @@ async fn rows(w: &WriteTable, predicate: &str) -> Vec<(i64, i64, Option<String>)
     }
     rows
 }
-async fn events(db: &Database<Memory>) -> crate::common::identity::LogIdentity {
+async fn events(db: &Database<Memory>) -> crate::common::identity::TableHistory {
     let spec: TableSpec = serde_json::from_value(serde_json::json!({
             "name": "events",
             "columns": {"tenant": {"type": "int64"}, "id": {"type": "int64"}, "rank": {"type": "int64"}},
@@ -106,7 +106,7 @@ async fn native_mutations_survive_index_lag_checkpoint_and_restart() {
             checkpoint(&w).await;
             crate::query::cache_tests::clear(&w.inner.service.queries).await;
         } else {
-            assert!(w.read_view().unwrap().queryable() < w.progress().unwrap().ingested().revision);
+            assert!(w.read_view().unwrap().indexed_csn() < w.watermarks().unwrap().committed().csn);
         }
         objects.ranges.lock().unwrap().requests.clear();
         let left = w
@@ -138,7 +138,7 @@ async fn native_mutations_survive_index_lag_checkpoint_and_restart() {
             })
             .await
             .unwrap();
-        let before = w.progress().unwrap().ingested();
+        let before = w.watermarks().unwrap().committed();
         assert!(
             w.delete(Delete {
                 keys: cols(&[2], Some(&[9]), None),
@@ -173,7 +173,7 @@ async fn native_mutations_survive_index_lag_checkpoint_and_restart() {
             .await
             .is_err()
         );
-        assert_eq!(w.progress().unwrap().ingested(), before);
+        assert_eq!(w.watermarks().unwrap().committed(), before);
         let deleted = w
             .delete(Delete {
                 keys: cols(&[3, 3, 99], None, None),
@@ -247,10 +247,7 @@ async fn native_mutations_survive_index_lag_checkpoint_and_restart() {
         let erase = erase.unwrap().original;
         let patch = patch.unwrap().original;
         assert_eq!(erase.affected_rows, 1);
-        assert_eq!(
-            patch.affected_rows,
-            u64::from(patch.revision < erase.revision)
-        );
+        assert_eq!(patch.affected_rows, u64::from(patch.csn < erase.csn));
         assert!(rows(&w, "WHERE tenant=1 AND id=3").await.is_empty());
         db.close().await.unwrap();
     }
@@ -296,7 +293,7 @@ async fn correctness_dictionary_keys_survive_wal_and_checkpoint() {
         Some(&[10, 20, 30]),
         Some(&[Some("a"), Some("b"), Some("c")]),
     );
-    let before = w.progress().unwrap().ingested();
+    let before = w.watermarks().unwrap().committed();
     for bad in [
         dict(vec![Some(0), None, Some(1)], values.clone()),
         dict(
@@ -328,7 +325,7 @@ async fn correctness_dictionary_keys_survive_wal_and_checkpoint() {
         matches!(err, EngineError::ReservationRejected(_)),
         "{err:?}"
     );
-    assert_eq!(w.progress().unwrap().ingested(), before);
+    assert_eq!(w.watermarks().unwrap().committed(), before);
     assert!(rows(&w, "").await.is_empty());
     let expected = vec![(1, 30, Some("c".into())), (2, 20, Some("b".into()))];
     for records in [
@@ -353,7 +350,7 @@ async fn correctness_dictionary_keys_survive_wal_and_checkpoint() {
             .await
             .unwrap();
         assert_eq!(result.original.affected_rows, 3);
-        w.await_queryable(result.revision()).await.unwrap();
+        w.await_indexed(result.commit_point()).await.unwrap();
         assert_eq!(rows(&w, "").await, expected);
         assert_eq!(rows(&w, "WHERE tenant=1 AND id=2").await, expected[1..]);
     }
@@ -373,7 +370,7 @@ async fn correctness_dictionary_keys_survive_wal_and_checkpoint() {
         .await
         .unwrap();
     let w = db.writer(&id).unwrap();
-    assert_eq!(w.progress().unwrap().checkpoint().revision, 0);
+    assert_eq!(w.watermarks().unwrap().checkpointed().csn, 0);
     assert!(
         matches!(w.resolve_operation(r.operation.clone()).await.unwrap().state,OperationState::Committed(found) if found.result==r)
     );
@@ -393,7 +390,7 @@ async fn correctness_dictionary_keys_survive_wal_and_checkpoint() {
         .unwrap();
     assert_eq!(r.original.affected_rows, 1);
     assert_eq!(rows(&w, "WHERE tenant=1 AND id=1").await[0].1, 42);
-    w.await_queryable(r.revision()).await.unwrap();
+    w.await_indexed(r.commit_point()).await.unwrap();
     {
         let definition = &w.inner.definition;
         let codec = crate::index::KeyCodec::new(definition.limits());
@@ -550,7 +547,7 @@ async fn independent_assignment_repairs_membership_and_recaptures_trimmed_interv
         .unwrap();
         if trim {
             checkpoint(&w).await;
-            assert_eq!(w.progress().unwrap().checkpoint().revision, 2);
+            assert_eq!(w.watermarks().unwrap().checkpointed().csn, 2);
         }
         // Only an interval trimmed by the advancing checkpoint needs recapture.
         w.inner.hooks.mutation_lookup_resume.notify_waiters();

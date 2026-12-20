@@ -5,9 +5,10 @@ use arrow_ipc::MessageHeader;
 use arrow_ipc::reader::StreamReader;
 
 use super::{
-    DataMetadata, DecidedRecord, EnvelopeVersion, LogIdentity, Mutation, RecordBody,
-    SchemaMetadata, WalConfig, WalError, corrupt, limit, parse_json, validate,
+    CommitBody, CommitRecord, DataMetadata, EnvelopeVersion, Mutation, SchemaMetadata,
+    TableHistory, WalConfig, WalError, corrupt, limit, parse_json, validate,
 };
+use crate::common::identity::CommitSeq;
 
 fn unhex(text: &str) -> Result<Vec<u8>, WalError> {
     fn digit(byte: u8) -> Result<u8, WalError> {
@@ -124,11 +125,11 @@ pub(super) fn check_ipc(
 }
 
 pub(super) fn decode_inner(
-    id: &LogIdentity,
-    revision: u64,
+    id: &TableHistory,
+    csn: CommitSeq,
     bytes: &[u8],
     config: &WalConfig,
-) -> Result<DecidedRecord, WalError> {
+) -> Result<CommitRecord, WalError> {
     limit("record bytes", bytes.len() as u64, config.max_record_bytes)?;
     limit("decode bytes", bytes.len() as u64, config.max_decode_bytes)?;
     if bytes.len() < 28 || &bytes[..8] != b"KIVOWAL1" {
@@ -225,14 +226,14 @@ pub(super) fn decode_inner(
                 })
                 .collect::<Result<_, WalError>>()?;
             (
-                LogIdentity {
+                TableHistory {
                     table_id: data_metadata.table_id,
-                    history_epoch: data_metadata.history_epoch,
+                    history_id: data_metadata.history_id,
                 },
-                DecidedRecord {
-                    revision: data_metadata.revision,
+                CommitRecord {
+                    csn: data_metadata.csn,
                     schema_version: data_metadata.schema_version,
-                    body: RecordBody::Data {
+                    body: CommitBody::Data {
                         operation_id: data_metadata.operation_id,
                         effect_digest,
                         request_digest: digest,
@@ -255,14 +256,14 @@ pub(super) fn decode_inner(
             }
             let schema_metadata: SchemaMetadata = parse_json(metadata, config)?;
             (
-                LogIdentity {
+                TableHistory {
                     table_id: schema_metadata.table_id,
-                    history_epoch: schema_metadata.history_epoch,
+                    history_id: schema_metadata.history_id,
                 },
-                DecidedRecord {
-                    revision: schema_metadata.revision,
+                CommitRecord {
+                    csn: schema_metadata.csn,
                     schema_version: schema_metadata.schema_version,
-                    body: RecordBody::Schema {
+                    body: CommitBody::Schema {
                         definition: schema_metadata.schema_definition,
                     },
                 },
@@ -276,11 +277,11 @@ pub(super) fn decode_inner(
             actual: actual_id,
         });
     }
-    if record.revision != revision {
+    if record.csn != csn {
         return Err(WalError::RevisionMismatch {
             identity: id.clone(),
-            expected: revision,
-            actual: record.revision,
+            expected: csn,
+            actual: record.csn,
         });
     }
     validate(&record, config, version)?;

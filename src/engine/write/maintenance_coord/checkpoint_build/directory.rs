@@ -29,7 +29,7 @@ impl<S: DataObjects + 'static> Ready<S> {
             directory: kind,
             level: 0,
             table: self.view.identity().table_id.clone(),
-            history: self.view.identity().history_epoch.clone(),
+            history: self.view.identity().history_id.clone(),
             comparator,
         })
     }

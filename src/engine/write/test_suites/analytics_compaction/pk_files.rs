@@ -6,7 +6,7 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use super::{exact, fixtures};
-use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{IndexTracker, ServiceLifecycle, Writer};
 use crate::domain::error::EngineError;
 use crate::index::base::{DirectorySnapshot, PkRequest, PkSnapshot};
 use crate::index::pk_files::PkFiles;
@@ -36,7 +36,7 @@ async fn real_pk_projection_resolves_files_deletions_stamps_and_errors() {
     let (service, table, objects, reader) = fixtures::setup(&config).await;
     for values in [vec![1, 2, 3], vec![1, 4]] {
         let put = table.put(tests::batch(values)).await.unwrap();
-        table.await_queryable(put.revision()).await.unwrap();
+        table.await_indexed(put.commit_point()).await.unwrap();
         table.request_checkpoint().unwrap().wait().await.unwrap();
         table.publish_checkpoint().unwrap().wait().await.unwrap();
         table.discard_local_checkpoint().await.unwrap();
@@ -249,7 +249,7 @@ async fn cancelled_pk_observer_retains_full_input_charge_and_close_drains() {
     let config = publication_tests::configured(&dir);
     let (service, table, objects, reader) = fixtures::setup(&config).await;
     let put = table.put(tests::batch(vec![1, 2])).await.unwrap();
-    table.await_queryable(put.revision()).await.unwrap();
+    table.await_indexed(put.commit_point()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     let view = table.read_view().unwrap();
@@ -308,7 +308,7 @@ async fn analytics_checkpoint_s3_real_pk_projection() {
     let endpoint = format!("http://{}", std::env::var("KIVODB_E2E_S3_ADDR").unwrap());
     let (_, table, objects) = fixtures::s3_setup(&endpoint, &dir).await;
     let put = table.put(tests::batch(vec![1, 2, 3])).await.unwrap();
-    table.await_queryable(put.revision()).await.unwrap();
+    table.await_indexed(put.commit_point()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     let snapshot = table.read_view().unwrap().directories().unwrap().clone();

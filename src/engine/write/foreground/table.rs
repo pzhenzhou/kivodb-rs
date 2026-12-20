@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::sync::{Notify, mpsc, watch};
 
 use super::checkpoint_state::{
-    CheckpointSample, CheckpointState, CheckpointTicket, PublicationTicket, RemoteBounds,
+    CheckpointSample, CheckpointState, PendingCheckpointBuild, PublicationWaiter, RemoteBounds,
 };
 use super::compaction_state::State as CompactionState;
 use super::lanes::{GarbageState, IndexSample, IndexState};
@@ -29,7 +29,7 @@ use super::{
 #[cfg(test)]
 use super::{checkpoint_tests, index_tests, publication_tests, tests};
 use crate::authority::Head;
-use crate::common::identity::{LogIdentity, RevisionToken};
+use crate::common::identity::{CommitPoint, TableHistory};
 use crate::common::schema::TableDef;
 use crate::domain::error::EngineError;
 use crate::gc::{GcReport, GraphSource};
@@ -39,7 +39,7 @@ use crate::query::{Increment, QuerySnapshot, ReadSample, Visibility};
 use crate::resources::Claim;
 use crate::storage::analytics::{HistoryFormat, file_write};
 use crate::visibility::ReadView;
-use crate::wal::{DecidedRecord, RecordBody};
+use crate::wal::{CommitBody, CommitRecord};
 
 /// Immutable history handle. Preparation completion order determines commit order.
 #[derive(Clone)]
@@ -177,7 +177,7 @@ impl WriteTable {
         let mut view = (*publication.index.view).clone();
         view.base = Some(head.current.manifest.clone());
         view.protection = Some(root);
-        view.epoch += 1;
+        view.view_generation += 1;
         publication.index.view = Arc::new(view);
         Ok(())
     }
@@ -210,12 +210,12 @@ impl WriteTable {
     }
 
     /// Exact immutable table/history identity; names cannot rebind this handle.
-    pub fn identity(&self) -> &LogIdentity {
+    pub fn identity(&self) -> &TableHistory {
         self.inner.definition.identity()
     }
 
     /// Capture an ingestion interval. This does not expose a query capability.
-    pub fn pin_ingested(&self, after: u64, through: u64) -> Result<RunPin, EngineError> {
+    pub fn pin_committed(&self, after: u64, through: u64) -> Result<RunPin, EngineError> {
         let gate = self.inner.gate.lock().unwrap_or_else(|e| e.into_inner());
         if gate.dropped {
             return Err(EngineError::Dropped);
@@ -295,8 +295,8 @@ impl WriteTable {
                     .runs
                     .pin(
                         self.identity().clone(),
-                        publication.index.view.queryable,
-                        publication.runs.ingested_revision(),
+                        publication.index.view.indexed_csn,
+                        publication.runs.committed_csn(),
                     )
                     .expect("publication bounds"),
             )
@@ -309,7 +309,7 @@ impl WriteTable {
         for raw in pin.records() {
             sample.backlog_bytes = sample.backlog_bytes.saturating_add(raw.logical_bytes());
             sample.oldest_unindexed_age =
-                sample.oldest_unindexed_age.max(raw.ingested_at.elapsed());
+                sample.oldest_unindexed_age.max(raw.committed_at.elapsed());
         }
         sample
     }
@@ -351,13 +351,13 @@ impl WriteTable {
     }
 
     #[cfg(test)]
-    pub(crate) fn replay(&self, record: DecidedRecord) -> Result<(), EngineError> {
+    pub(crate) fn replay(&self, record: CommitRecord) -> Result<(), EngineError> {
         self.append_recovery(record, false)
     }
 
     /// Only the restore owner drives the inactive table. It can release
     /// excess credit on earlier records before reserving the next record.
-    pub(crate) fn replay_private(&self, record: DecidedRecord) -> Result<(), EngineError> {
+    pub(crate) fn replay_private(&self, record: CommitRecord) -> Result<(), EngineError> {
         if self.replay_pending()?
             >= self.inner.service.config.write.index_max_revisions.min(64) as u64
         {
@@ -375,7 +375,7 @@ impl WriteTable {
         if let Some(error) = &state.index.failure {
             return Err(error.clone());
         }
-        Ok(state.runs.ingested_revision() - state.index.view.queryable())
+        Ok(state.runs.committed_csn() - state.index.view.indexed_csn())
     }
 
     /// Called on the blocking WAL reader. Never schedule maintenance or
@@ -394,8 +394,8 @@ impl WriteTable {
         Ok(())
     }
 
-    fn append_recovery(&self, record: DecidedRecord, private: bool) -> Result<(), EngineError> {
-        if let RecordBody::Data {
+    fn append_recovery(&self, record: CommitRecord, private: bool) -> Result<(), EngineError> {
+        if let CommitBody::Data {
             payload: Some(batch),
             mutations,
             request_digest,
@@ -413,7 +413,7 @@ impl WriteTable {
             }
             if mutations
                 .first()
-                .is_some_and(|m| m.kind == crate::wal::MutationKind::Assign)
+                .is_some_and(|m| m.kind == crate::wal::MutationKind::Patch)
             {
                 let def = &self.inner.definition;
                 input::assignment::verify(
@@ -426,8 +426,7 @@ impl WriteTable {
                 if result.affected_rows != mutations.len() as u64
                     || batch.num_rows() != mutations.len()
                     || mutations.iter().enumerate().any(|(i, m)| {
-                        m.kind != crate::wal::MutationKind::Assign
-                            || m.payload_row != Some(i as u64)
+                        m.kind != crate::wal::MutationKind::Patch || m.payload_row != Some(i as u64)
                     })
                     || Some(
                         input::assignment::digest(def, mutations, Some(batch))
@@ -449,7 +448,7 @@ impl WriteTable {
                 }
             }
         }
-        if let RecordBody::Data {
+        if let CommitBody::Data {
             payload: None,
             mutations,
             effect_digest: Some(effect),
@@ -470,7 +469,7 @@ impl WriteTable {
                 operation: "schema evolution replay",
             });
         }
-        if let RecordBody::Schema { definition } = &record.body
+        if let CommitBody::Schema { definition } = &record.body
             && serde_json::to_value(self.inner.definition.as_ref()).map_err(input::invalid)?
                 != definition.definition
         {
@@ -480,16 +479,16 @@ impl WriteTable {
         }
         let config = &self.inner.service.config;
         let (raw, state, workspace) = match &record.body {
-            RecordBody::Data {
+            CommitBody::Data {
                 payload, mutations, ..
             } => {
                 let raw = runs::raw_bytes(payload.as_ref(), mutations);
                 let (state, scratch) = if let Some(batch) = payload
                     && mutations
                         .first()
-                        .is_some_and(|m| m.kind == crate::wal::MutationKind::Assign)
+                        .is_some_and(|m| m.kind == crate::wal::MutationKind::Patch)
                 {
-                    mutation::assignment_cost(batch, mutations, &config.write)
+                    mutation::patch_cost(batch, mutations, &config.write)
                 } else if let Some(batch) = payload {
                     input::index_cost(
                         &self.inner.definition,
@@ -506,7 +505,7 @@ impl WriteTable {
                 };
                 (raw, state, scratch.saturating_add(raw))
             }
-            RecordBody::Schema { .. } => (2048, 4096, 4096),
+            CommitBody::Schema { .. } => (2048, 4096, 4096),
         };
         if workspace > config.write.index_workspace_bytes {
             return Err(EngineError::ResourceExhausted {
@@ -525,9 +524,9 @@ impl WriteTable {
                 .view
                 .clone();
             let mut state = state;
-            if roots.checkpoint() > 0
-                && !record.is_assignment()
-                && let RecordBody::Data { mutations, .. } = &record.body
+            if roots.checkpoint_csn() > 0
+                && !record.is_patch()
+                && let CommitBody::Data { mutations, .. } = &record.body
             {
                 let mut fresh = 0;
                 for m in mutations {
@@ -640,13 +639,13 @@ impl WriteTable {
 
     /// Capture T=Q once. Repeated requests coalesce through LocalReady. This
     /// method neither waits for I nor publishes remote checkpoint authority.
-    pub fn request_checkpoint(&self) -> Result<CheckpointTicket, EngineError> {
+    pub fn request_checkpoint(&self) -> Result<PendingCheckpointBuild, EngineError> {
         checkpointing::request_build(&self.inner, false)
     }
 
     /// Build a physical rewrite at fixed C. Publication uses the same owner as
     /// flush. Disabling compaction leaves logical visibility unchanged.
-    pub fn request_compaction(&self) -> Result<CheckpointTicket, EngineError> {
+    pub fn request_compaction(&self) -> Result<PendingCheckpointBuild, EngineError> {
         compaction::request(&self.inner, compaction::Request::Explicit)
     }
 
@@ -671,7 +670,7 @@ impl WriteTable {
 
     /// Publish the already frozen LocalReady proposal. No new target is captured.
     /// This is explicit maintenance; it does not enable automatic checkpoints.
-    pub fn publish_checkpoint(&self) -> Result<PublicationTicket, EngineError> {
+    pub fn publish_checkpoint(&self) -> Result<PublicationWaiter, EngineError> {
         publication::publish(&self.inner)
     }
 
@@ -679,7 +678,7 @@ impl WriteTable {
     pub fn resume_publication(
         &self,
         publication_id: &str,
-    ) -> Result<PublicationTicket, EngineError> {
+    ) -> Result<PublicationWaiter, EngineError> {
         publication::resume(&self.inner, publication_id, false)
     }
 
@@ -691,21 +690,18 @@ impl WriteTable {
     pub fn recover_publication(
         &self,
         publication_id: &str,
-    ) -> Result<PublicationTicket, EngineError> {
+    ) -> Result<PublicationWaiter, EngineError> {
         publication::resume(&self.inner, publication_id, true)
     }
 
     /// Coalesce a full maintenance request through the captured I. A later I is
     /// a follow-up target, never a mutation of an in-progress checkpoint input.
-    /// Observe completion with await_checkpoint. Dropping the observer cancels nothing.
-    pub fn request_maintenance(&self) -> Result<RevisionToken, EngineError> {
+    /// Observe completion with await_checkpointed. Dropping the observer cancels nothing.
+    pub fn request_maintenance(&self) -> Result<CommitPoint, EngineError> {
         request_maintenance(&self.inner)
     }
 
-    pub fn retain_wal(
-        &self,
-        safe: RevisionToken,
-    ) -> Result<maintenance::WalRetention, EngineError> {
+    pub fn retain_wal(&self, safe: CommitPoint) -> Result<maintenance::WalRetention, EngineError> {
         maintenance::retain_wal(&self.inner, safe)
     }
 
@@ -768,7 +764,7 @@ impl WriteTable {
     }
 
     #[cfg(test)]
-    pub(crate) fn request_exact_rewrite(&self, identity: &LogIdentity) -> Result<(), EngineError> {
+    pub(crate) fn request_exact_rewrite(&self, identity: &TableHistory) -> Result<(), EngineError> {
         request_exact_rewrite(&self.inner, identity)
     }
 

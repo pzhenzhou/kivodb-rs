@@ -15,7 +15,7 @@ use super::WriteTable;
 use super::maintenance_tests::create;
 use super::query_tests::{database, indexed};
 use super::tests::batch;
-use crate::api::{Put, QueryRequest, QueryableTracker, Reader, RecordCursor, Visibility, Writer};
+use crate::api::{IndexTracker, Put, QueryRequest, Reader, RecordCursor, Visibility, Writer};
 use crate::catalog::{CreateOptions, TableSpec};
 use crate::domain::error::EngineError;
 use crate::query::{QuerySnapshot, tail_tests};
@@ -31,7 +31,7 @@ async fn read(table: &WriteTable, request: QueryRequest) -> Vec<RecordBatch> {
 
 async fn put(table: &WriteTable, records: Put) {
     let result = table.put(records).await.unwrap();
-    table.await_queryable(result.revision()).await.unwrap();
+    table.await_indexed(result.commit_point()).await.unwrap();
 }
 
 fn ids(batches: &[RecordBatch]) -> Vec<i64> {
@@ -68,14 +68,14 @@ async fn a1_tail_sql_matches_last_put_model() {
     let table = db.writer(&created.identity).unwrap();
     let mut model = BTreeMap::new();
     // Several revisions, with duplicate keys inside and across Put calls.
-    for (revision, keys) in [vec![5, 1, 5, 9, 11], vec![1, 7, 9], vec![2, 5, 9]]
+    for (csn, keys) in [vec![5, 1, 5, 9, 11], vec![1, 7, 9], vec![2, 5, 9]]
         .into_iter()
         .enumerate()
     {
         let scores: Vec<_> = keys
             .iter()
             .enumerate()
-            .map(|(row, _)| (revision * 100 + row) as i64)
+            .map(|(row, _)| (csn * 100 + row) as i64)
             .collect();
         for (&key, &score) in keys.iter().zip(&scores) {
             model.insert(key, score);
@@ -168,9 +168,9 @@ async fn a2_tail_groups_skip_overwritten_pages_and_empty_tables() {
             .is_empty()
     );
     let keys = vec![1, 2, 3];
-    for revision in 0..3 {
+    for csn in 0..3 {
         for &key in &keys {
-            model.insert(key, revision);
+            model.insert(key, csn);
         }
         put(&table, batch(keys.clone())).await;
     }
@@ -639,7 +639,10 @@ async fn t_tail_pruning_and_two_phase_dynamic_extraction() {
         })
         .await
         .unwrap();
-    table.await_queryable(del_commit.revision()).await.unwrap();
+    table
+        .await_indexed(del_commit.commit_point())
+        .await
+        .unwrap();
 
     // 19 exp-a rows remain (id=10 deleted); 18 have $.lat_ms (id=0 updated without $.lat_ms).
     let partial = read(
@@ -808,7 +811,7 @@ async fn sealed_tail_block_caches_virtual_dynamic_columns_and_respects_updates_d
     for batch_idx in 0..140_i64 {
         if batch_idx == 32 {
             table
-                .await_queryable(table.progress().unwrap().ingested())
+                .await_indexed(table.watermarks().unwrap().committed())
                 .await
                 .unwrap();
             table.request_checkpoint().unwrap().wait().await.unwrap();
@@ -878,8 +881,8 @@ async fn sealed_tail_block_caches_virtual_dynamic_columns_and_respects_updates_d
         })
         .await
         .unwrap()
-        .revision();
-    table.await_queryable(delete_token).await.unwrap();
+        .commit_point();
+    table.await_indexed(delete_token).await.unwrap();
 
     let sql = "SELECT count(*), sum(try_variant_get(value, '$.lat_ms', 'BIGINT')) \
                FROM sealed_events";
@@ -973,8 +976,8 @@ async fn sealed_tail_block_caches_virtual_dynamic_columns_and_respects_updates_d
     // stays cached. Only the 320 surviving rows of block zero and the tip
     // need extraction. Both visibility modes must keep the same aggregate.
     let installed = table.publish_checkpoint().unwrap().wait().await.unwrap();
-    assert_eq!(installed.revision, 32);
-    assert_eq!(table.read_view().unwrap().queryable(), 142);
+    assert_eq!(installed.csn, 32);
+    assert_eq!(table.read_view().unwrap().indexed_csn(), 142);
     for request in [indexed(sql), QueryRequest::new(sql)] {
         crate::query::reset_tail_counters(&identity);
         assert_eq!(read(&table, request).await, first);

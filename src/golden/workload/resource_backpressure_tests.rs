@@ -10,7 +10,7 @@ use serde_json::json;
 use super::super::model::{self, Kind, Model, Op};
 use super::super::{Result, Table, checkpoint, config, create, oracle, stages};
 use crate::api::{
-    Delete, EngineError, Put, QueryRequest, QueryableTracker, Update, Visibility, Writer,
+    Delete, EngineError, IndexTracker, Put, QueryRequest, Update, Visibility, Writer,
 };
 use crate::common::config::KivoConfig;
 use crate::database::Database;
@@ -68,7 +68,7 @@ async fn apply_async(
     timeout: Option<Duration>,
     model: &mut Model,
 ) -> Result<u64> {
-    let ticket = match op.kind {
+    let observer = match op.kind {
         Kind::Put => {
             table
                 .submit_put(Put {
@@ -94,10 +94,10 @@ async fn apply_async(
                 .await?
         }
     };
-    let receipt = ticket.wait().await?;
-    let expected = model.apply(kind, receipt.original.revision, op);
+    let receipt = observer.wait().await?;
+    let expected = model.apply(kind, receipt.original.csn, op);
     assert_eq!(receipt.original.affected_rows, expected);
-    Ok(receipt.original.revision)
+    Ok(receipt.original.csn)
 }
 
 // Multi-thread runtime overlaps background incremental checkpoint publication
@@ -163,7 +163,7 @@ async fn minimal_memory_limit_runs_incremental_checkpoints_and_concurrent_querie
 
         // Run a concurrent RealTime query every 4 batches and compare with oracle.
         if batch_idx % 4 == 3 {
-            let rev = table.progress()?.ingested().revision;
+            let rev = table.watermarks()?.committed().csn;
             let (actual, error) = oracle::actual(&table, QueryRequest::new(sql)).await;
             assert!(
                 error.is_none(),
@@ -183,16 +183,16 @@ async fn minimal_memory_limit_runs_incremental_checkpoints_and_concurrent_querie
 
     // Wait for automatic incremental checkpoints to advance through multiple
     // generations without exhausting memory or checkpoint capacity.
-    let final_ingested = table.progress()?.ingested();
-    table.await_queryable(final_ingested.clone()).await?;
+    let final_committed = table.watermarks()?.committed();
+    table.await_indexed(final_committed.clone()).await?;
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let progress = table.progress()?;
+            let progress = table.watermarks()?;
             let generation = table.read_view()?.directories().map_or(0, |d| d.generation);
-            if progress.checkpoint().revision >= final_ingested.revision && generation >= 2 {
+            if progress.checkpointed().csn >= final_committed.csn && generation >= 2 {
                 return Ok::<_, EngineError>(());
             }
-            if progress.checkpoint().revision < final_ingested.revision {
+            if progress.checkpointed().csn < final_committed.csn {
                 let _ = table.request_checkpoint();
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -207,13 +207,13 @@ async fn minimal_memory_limit_runs_incremental_checkpoints_and_concurrent_querie
     apply_async(&table, Table::Telemetry, &extra, None, &mut model).await?;
     checkpoint(&table).await?;
 
-    let final_rev = table.progress()?.ingested().revision;
+    let final_rev = table.watermarks()?.committed().csn;
     let final_gen = table.read_view()?.directories().map_or(0, |d| d.generation);
     assert!(
         final_gen >= 2,
         "expected >= 2 checkpoint generations under incremental checkpointing, got {final_gen}"
     );
-    assert_eq!(table.progress()?.checkpoint().revision, final_rev);
+    assert_eq!(table.watermarks()?.checkpointed().csn, final_rev);
 
     // Verify final RealTime and Indexed query equivalence against the oracle.
     let ctx = oracle::context(
@@ -267,10 +267,10 @@ async fn credit_backpressure_isolates_tables_and_enforces_put_timeout() -> Resul
     for batch_idx in 0..128_i64 {
         let op = padded_telemetry_batch(batch_idx, 4, 4 << 10);
         match op.submit(&heavy) {
-            Ok(ticket) => {
-                let receipt = ticket.wait().await?;
-                heavy.await_queryable(receipt.revision()).await?;
-                let expected = heavy_model.apply(Table::Telemetry, receipt.original.revision, &op);
+            Ok(observer) => {
+                let receipt = observer.wait().await?;
+                heavy.await_indexed(receipt.commit_point()).await?;
+                let expected = heavy_model.apply(Table::Telemetry, receipt.original.csn, &op);
                 assert_eq!(receipt.original.affected_rows, expected);
                 filled += 1;
             }
@@ -285,7 +285,7 @@ async fn credit_backpressure_isolates_tables_and_enforces_put_timeout() -> Resul
         filled > 0 && saturated,
         "expected heavy table to saturate write credits (filled={filled}, saturated={saturated})"
     );
-    heavy.await_queryable(heavy.progress()?.ingested()).await?;
+    heavy.await_indexed(heavy.watermarks()?.committed()).await?;
 
     // Pin the saturated view like an active slow reader so even when
     // backpressure triggers an urgent background checkpoint, the old retained
@@ -306,7 +306,7 @@ async fn credit_backpressure_isolates_tables_and_enforces_put_timeout() -> Resul
 
     // 2. Per-write timeout with zero side effects: a blocked `Put` on `heavy`
     //    times out before WAL append or revision assignment.
-    let rev_before_timeout = heavy.progress()?.ingested().revision;
+    let rev_before_timeout = heavy.watermarks()?.committed().csn;
     let timed_out_op = padded_telemetry_batch(100, 4, 4 << 10);
     let timed_out = heavy
         .submit_put(Put::with_timeout(
@@ -319,7 +319,7 @@ async fn credit_backpressure_isolates_tables_and_enforces_put_timeout() -> Resul
         "expected AdmissionTimeout while credits remain exhausted, got {timed_out:?}"
     );
     assert_eq!(
-        heavy.progress()?.ingested().revision,
+        heavy.watermarks()?.committed().csn,
         rev_before_timeout,
         "timed-out Put must not advance ingested revision"
     );
@@ -331,10 +331,10 @@ async fn credit_backpressure_isolates_tables_and_enforces_put_timeout() -> Resul
     let heavy_clone = heavy.clone();
     let waiting_batch = waiting_op.batch.clone();
     let waiter = tokio::spawn(async move {
-        let ticket = heavy_clone
+        let observer = heavy_clone
             .submit_put(Put::with_timeout(waiting_batch, Duration::from_secs(15)))
             .await?;
-        ticket.wait().await
+        observer.wait().await
     });
 
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -345,8 +345,7 @@ async fn credit_backpressure_isolates_tables_and_enforces_put_timeout() -> Resul
 
     drop(pin);
     let receipt = waiter.await??;
-    let expected_affected =
-        heavy_model.apply(Table::Telemetry, receipt.original.revision, &waiting_op);
+    let expected_affected = heavy_model.apply(Table::Telemetry, receipt.original.csn, &waiting_op);
     assert_eq!(receipt.original.affected_rows, expected_affected);
 
     // Verify both tables match the independent oracle exactly.
@@ -354,7 +353,7 @@ async fn credit_backpressure_isolates_tables_and_enforces_put_timeout() -> Resul
     let heavy_sql = "SELECT tenant, device, ts, site FROM telemetry ORDER BY tenant, device, ts";
     let (heavy_actual, heavy_err) = oracle::actual(&heavy, QueryRequest::new(heavy_sql)).await;
     assert!(heavy_err.is_none(), "heavy query failed: {heavy_err:?}");
-    let heavy_rev = heavy.progress()?.ingested().revision;
+    let heavy_rev = heavy.watermarks()?.committed().csn;
     let heavy_ctx = oracle::context(Table::Telemetry, heavy_schema, &heavy_model.at(heavy_rev))?;
     assert_eq!(
         heavy_actual,
@@ -365,7 +364,7 @@ async fn credit_backpressure_isolates_tables_and_enforces_put_timeout() -> Resul
     let peer_sql = "SELECT id FROM dyn_types ORDER BY id";
     let (peer_actual, peer_err) = oracle::actual(&peer, QueryRequest::new(peer_sql)).await;
     assert!(peer_err.is_none(), "peer query failed: {peer_err:?}");
-    let peer_rev = peer.progress()?.ingested().revision;
+    let peer_rev = peer.watermarks()?.committed().csn;
     let peer_ctx = oracle::context(Table::DynTypes, peer_schema, &peer_model.at(peer_rev))?;
     assert_eq!(
         peer_actual,

@@ -738,7 +738,7 @@ async fn gc_source_multilevel_cold_reopen_uses_dedicated_packs() {
     let mut mutations: Vec<_> = (0..160)
         .map(|index| {
             let mut source = source_record(index);
-            source.history.history_epoch = format!("history-{index:04}");
+            source.history.history_id = format!("history-{index:04}");
             let active = source.traversal.as_mut().unwrap();
             active.current.version = ObjectVersion("v".repeat(4096));
             active.target_head = active.current.clone();

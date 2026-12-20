@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use kivodb::api::{
-    Delete, EngineError, OperationState, OperationTracker, Put, QueryableTracker, Reader,
-    RecordCursor, Update, Visibility, Writer,
+    Delete, EngineError, IndexTracker, OperationState, OperationTracker, Put, Reader, RecordCursor,
+    Update, Visibility, Writer,
 };
 use kivodb::write::WriteTable;
 use tokio::time::timeout_at;
@@ -160,20 +160,20 @@ pub async fn execute(context: ExecutionContext, job: Job, planned: Instant) -> C
                 submitted_at = Some(submitted);
                 context.submissions.fetch_add(1, Ordering::Relaxed);
                 let progress_start = Instant::now();
-                let progress = context.table.progress()?;
+                let progress = context.table.watermarks()?;
                 let progress_us = progress_start.elapsed().as_micros() as u64;
                 output.lag = Some(
                     progress
-                        .ingested()
-                        .revision
-                        .saturating_sub(progress.queryable().revision),
+                        .committed()
+                        .csn
+                        .saturating_sub(progress.indexed().csn),
                 );
                 if policy != Policy::RealTime {
                     request.visibility = Visibility::Indexed;
                 }
                 if policy == Policy::WaitIndexed {
                     let wait_start = Instant::now();
-                    context.table.await_queryable(progress.ingested()).await?;
+                    context.table.await_indexed(progress.committed()).await?;
                     output.index_wait = Some(wait_start.elapsed());
                 }
                 let open_start = Instant::now();

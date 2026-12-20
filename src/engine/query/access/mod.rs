@@ -37,7 +37,7 @@ impl PkKeys {
         #[cfg(test)]
         if FORCE_SCAN.lock().unwrap().contains(&(
             table.identity().table_id.clone(),
-            table.identity().history_epoch.clone(),
+            table.identity().history_id.clone(),
         )) {
             return None;
         }

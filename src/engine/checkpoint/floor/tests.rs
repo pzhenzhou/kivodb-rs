@@ -12,7 +12,7 @@ use crate::checkpoint::compaction::catalog::{FileChange, Generation};
 use crate::checkpoint::compaction::plan::{Evaluation, Rejection};
 use crate::checkpoint::compaction::select;
 use crate::checkpoint::compaction::tests::{catalog, config, entry};
-use crate::format::ColumnOverrides;
+use crate::format::FilePatches;
 use crate::storage::data_write::DataInput;
 
 fn check_physical(sql: &str, names: &[&str], arrays: Vec<ArrayRef>) {
@@ -20,9 +20,9 @@ fn check_physical(sql: &str, names: &[&str], arrays: Vec<ArrayRef>) {
         .unwrap()
         .spec
         .compile(
-            crate::api::LogIdentity {
+            crate::api::TableHistory {
                 table_id: "t".into(),
-                history_epoch: "h".into(),
+                history_id: "h".into(),
             },
             &Default::default(),
         )
@@ -119,12 +119,12 @@ fn overrides_and_deletions_only_remove_supported_evidence() {
     let changed = entry("a", 1, 100, 100, 2, 1000)
         .state
         .clone()
-        .with_overrides(ColumnOverrides::new(Some(data.clone()), vec![1, 3].into(), None).unwrap());
+        .with_patches(FilePatches::new(Some(data.clone()), vec![1, 3].into(), None).unwrap());
     let retained = floor.rebase(&original.state, &changed);
     assert_eq!(retained.bytes(98, 10000), 9800 + 200 + 500 - 60);
-    let dynamic = changed.clone().with_overrides(
-        ColumnOverrides::new(Some(data.clone()), vec![1, 3].into(), Some(data)).unwrap(),
-    );
+    let dynamic = changed
+        .clone()
+        .with_patches(FilePatches::new(Some(data.clone()), vec![1, 3].into(), Some(data)).unwrap());
     assert_eq!(
         retained.rebase(&changed, &dynamic).bytes(98, 10000),
         9800 + 200 - 60
@@ -187,8 +187,8 @@ fn observed_or_local_bounds_reject_overlapping_windows_across_cuts() {
             .unwrap();
             assert!(selected.candidate.is_none());
 
-            let changed = f.state.clone().with_overrides(
-                ColumnOverrides::new(Some(f.state.data().data().clone()), vec![2].into(), None)
+            let changed = f.state.clone().with_patches(
+                FilePatches::new(Some(f.state.data().data().clone()), vec![2].into(), None)
                     .unwrap(),
             );
             let tail = entry(
@@ -304,12 +304,9 @@ fn check_remaining(def: &TableDef, logical: &RecordBatch) {
             let mut sources = vec![current.state.clone()];
             if let Some(f) = fixed {
                 for dynamic in [None, Some(object.clone())] {
-                    sources.push(
-                        current.state.clone().with_overrides(
-                            ColumnOverrides::new(Some(object.clone()), vec![f.id].into(), dynamic)
-                                .unwrap(),
-                        ),
-                    );
+                    sources.push(current.state.clone().with_patches(
+                        FilePatches::new(Some(object.clone()), vec![f.id].into(), dynamic).unwrap(),
+                    ));
                 }
             }
             for source in sources {

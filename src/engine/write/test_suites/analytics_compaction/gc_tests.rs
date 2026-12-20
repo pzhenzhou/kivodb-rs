@@ -7,10 +7,10 @@ use futures_util::future::BoxFuture;
 use tokio::time::Instant;
 
 use super::{FilesFixture, Reader, batch, fixture_files, proxy, s3_setup_configured};
-use crate::api::{CheckpointPhase, QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{CheckpointPhase, IndexTracker, ServiceLifecycle, Writer};
 use crate::checkpoint::compaction::Readers;
 use crate::common::config::AnalyticsFormatLimits;
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::domain::error::EngineError;
 use crate::gc::snapshot::recovery::Recovery;
 use crate::gc::{GraphRequest, GraphSource, owner};
@@ -39,7 +39,7 @@ async fn analytics_checkpoint_s3_compaction_gc_unknown_restart_and_reader_releas
     .await;
     for values in [vec![1, 2, 3], vec![2, 3]] {
         let result = table.put(batch(values)).await.unwrap();
-        table.await_queryable(result.revision()).await.unwrap();
+        table.await_indexed(result.commit_point()).await.unwrap();
         table.request_checkpoint().unwrap().wait().await.unwrap();
         table.publish_checkpoint().unwrap().wait().await.unwrap();
         table.discard_local_checkpoint().await.unwrap();
@@ -114,9 +114,9 @@ async fn analytics_checkpoint_s3_compaction_gc_unknown_restart_and_reader_releas
         table.inner.service.resources.clone(),
         config.analytics_write.clone(),
         directory.path().join("gc"),
-        LogIdentity {
+        TableHistory {
             table_id: "gc-compaction".into(),
-            history_epoch: "metadata".into(),
+            history_id: "metadata".into(),
         },
     )
     .unwrap();

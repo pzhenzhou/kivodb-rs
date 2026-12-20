@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 use super::super::publication_tests;
 use super::fixtures::{self, FilesFixture, compaction_flush_values, fixture_files};
 use super::*;
-use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{IndexTracker, ServiceLifecycle, Writer};
 use crate::checkpoint::compaction::Readers;
 use crate::runtime::RuntimeSet;
 use crate::runtime::probe::Hold;
@@ -66,7 +66,7 @@ async fn owned_runtimes_isolate_compaction_from_put_and_index() {
     let compaction = table.request_compaction().unwrap();
     entry.await.unwrap();
     let committed = table.put(batch(vec![100])).await.unwrap();
-    table.await_queryable(committed.revision()).await.unwrap();
+    table.await_indexed(committed.commit_point()).await.unwrap();
     assert!(matches!(release.send(()), Ok(())));
     compaction.wait().await.unwrap();
     for (job, expected) in [

@@ -11,7 +11,7 @@ use crate::format::page::FileKey;
 pub(crate) enum Reason {
     OpenFiles,
     DeadRows,
-    Overrides,
+    Patches,
 }
 /// The first selection check that one evaluated input set failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -339,7 +339,7 @@ impl Candidate {
             && !self
                 .inputs
                 .iter()
-                .any(|i| i.state.overrides().objects().next().is_some())
+                .any(|i| i.state.patches().objects().next().is_some())
         {
             return Err(reject());
         }

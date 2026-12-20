@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use super::model::{Kind, Op};
 use super::{Result, Table, config, create, oracle, stages};
-use crate::api::{EngineError, QueryRequest, QueryableTracker};
+use crate::api::{EngineError, IndexTracker, QueryRequest};
 use crate::common::config::{AnalyticsFormatLimits, index_node_charge};
 use crate::database::Database;
 use crate::write::publication_tests::Memory;
@@ -45,7 +45,7 @@ async fn structural_write_errors_under_q_retained_pressure() -> Result<()> {
         put.project(Kind::Delete, Table::Telemetry.keys()),
     ];
     let count = QueryRequest::new("SELECT count(*) FROM telemetry");
-    let start = table.progress()?.ingested();
+    let start = table.watermarks()?.committed();
     let submit = async |op: &Op| op.submit(&table)?.wait().await;
     let mut rejected = Vec::new();
     for pressured in [false, true] {
@@ -66,7 +66,7 @@ async fn structural_write_errors_under_q_retained_pressure() -> Result<()> {
                 );
             }
         }
-        assert_eq!(table.progress()?.ingested(), start);
+        assert_eq!(table.watermarks()?.committed(), start);
         let (out, error) = oracle::actual(&table, count.clone()).await;
         assert!(error.is_none(), "{error:?}");
         assert_eq!(out.rows, [[Some("0".into())]]);
@@ -77,7 +77,7 @@ async fn structural_write_errors_under_q_retained_pressure() -> Result<()> {
     for (op, remaining) in valid.iter().zip(["12", "12", "0"]) {
         let receipt = submit(op).await?;
         assert_eq!(receipt.original.affected_rows, 12);
-        table.await_queryable(receipt.revision()).await?;
+        table.await_indexed(receipt.commit_point()).await?;
         let (out, error) = oracle::actual(&table, count.clone()).await;
         assert!(error.is_none(), "{error:?}");
         assert_eq!(out.rows, [[Some(remaining.into())]]);

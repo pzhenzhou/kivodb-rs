@@ -53,7 +53,7 @@ fn entry(id: u64, lo: u64, hi: u64) -> Entry {
         ),
         sparse: object("sparse", ObjectKind::Sparse),
         blooms: BTreeMap::new(),
-        overrides: Default::default(),
+        patches: Default::default(),
         pk_covered: true,
         statistics: RecordBatch::try_new(
             layout().statistics,

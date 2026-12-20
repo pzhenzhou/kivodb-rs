@@ -42,8 +42,8 @@ struct Registry {
     state: State,
     executor_claimed: bool,
     calls: usize,
-    creating: HashSet<LogIdentity>,
-    histories: HashMap<LogIdentity, Entry>,
+    creating: HashSet<TableHistory>,
+    histories: HashMap<TableHistory, Entry>,
     directory_lock: Option<File>,
     close_error: Option<Arc<WalError>>,
 }
@@ -88,7 +88,7 @@ pub struct WalRecoveryReader {
     inner: super::history::HistoryRecoveryReader,
 }
 impl RecoveryReader for WalRecoveryReader {
-    fn next(&mut self) -> Result<Option<DecidedRecord>, WalError> {
+    fn next(&mut self) -> Result<Option<CommitRecord>, WalError> {
         let shared = self.owner.upgrade().ok_or(WalError::Closed)?;
         let store = WalStore { shared };
         let _call = store.enter(false, false)?;
@@ -152,7 +152,7 @@ impl WalStore {
         })
     }
 
-    fn entry(&self, id: &LogIdentity) -> Result<Entry, WalError> {
+    fn entry(&self, id: &TableHistory) -> Result<Entry, WalError> {
         self.shared
             .registry
             .lock()
@@ -165,7 +165,7 @@ impl WalStore {
             })
     }
 
-    fn log(&self, id: &LogIdentity) -> Result<Arc<HistoryLog>, WalError> {
+    fn log(&self, id: &TableHistory) -> Result<Arc<HistoryLog>, WalError> {
         match self.entry(id)? {
             Entry::Open(log) => Ok(log),
             Entry::Retired(_) => Err(WalError::Conflict {
@@ -208,11 +208,11 @@ impl WalStore {
         Ok(self.execution_config())
     }
 
-    pub(super) fn admit_append(&self, id: &LogIdentity) -> Result<EnteredAppend, WalError> {
+    pub(super) fn admit_append(&self, id: &TableHistory) -> Result<EnteredAppend, WalError> {
         self.admit(id, true)
     }
 
-    fn admit(&self, id: &LogIdentity, managed: bool) -> Result<EnteredAppend, WalError> {
+    fn admit(&self, id: &TableHistory, managed: bool) -> Result<EnteredAppend, WalError> {
         let call = self.enter(true, managed)?;
         let log = self.log(id)?;
         let entered = log.admit_append()?;
@@ -240,7 +240,7 @@ impl WalStore {
 
     /// Backend file-span estimate for this history, including rewrite files.
     /// This is not allocated disk blocks or a hard disk quota.
-    pub fn observed_bytes(&self, id: &LogIdentity) -> Result<u64, WalError> {
+    pub fn observed_bytes(&self, id: &TableHistory) -> Result<u64, WalError> {
         let _call = self.enter(false, false)?;
         match self.entry(id)? {
             Entry::Open(log) => log.observed_bytes(),
@@ -286,7 +286,7 @@ impl WalStore {
 
     fn create(
         &self,
-        id: LogIdentity,
+        id: TableHistory,
         schema: SchemaDefinition,
         managed: bool,
     ) -> Result<(), WalError> {
@@ -353,7 +353,7 @@ impl WalStore {
 
     fn create_directory(
         &self,
-        id: &LogIdentity,
+        id: &TableHistory,
         schema: SchemaDefinition,
     ) -> Result<Arc<HistoryLog>, WalError> {
         let parent = Path::new(&self.shared.config.dir).join(HISTORIES);
@@ -387,9 +387,9 @@ impl WalStore {
         let recovered = (|| -> Result<(), WalError> {
             // A newly published history contains only its initial schema, no data.
             let mut reader = log.recover(RecoveryBaseline {
-                checkpoint: RevisionToken {
-                    identity: id.clone(),
-                    revision: 0,
+                checkpoint: CommitPoint {
+                    history: id.clone(),
+                    csn: 0,
                 },
                 manifest_generation: 0,
                 schemas: vec![],
@@ -409,7 +409,7 @@ impl WalStore {
 
     pub(super) fn create_managed(
         &self,
-        id: LogIdentity,
+        id: TableHistory,
         schema: SchemaDefinition,
     ) -> Result<(), WalError> {
         self.create(id, schema, true)
@@ -428,17 +428,17 @@ impl WalStore {
         managed: bool,
     ) -> Result<ReclaimReport, WalError> {
         let _call = self.enter(true, managed)?;
-        let log = self.log(&boundary.safe_through.identity)?;
+        let log = self.log(&boundary.safe_through.history)?;
         let result = log.reclaim(boundary);
         self.check_log(&log);
         result
     }
 
-    pub(super) fn retire_managed(&self, id: LogIdentity) -> Result<(), WalError> {
+    pub(super) fn retire_managed(&self, id: TableHistory) -> Result<(), WalError> {
         self.retire_inner(id, true)
     }
 
-    fn retire_inner(&self, id: LogIdentity, managed: bool) -> Result<(), WalError> {
+    fn retire_inner(&self, id: TableHistory, managed: bool) -> Result<(), WalError> {
         let _call = self.enter(true, managed)?;
         if matches!(self.entry(&id)?, Entry::Retired(_)) {
             return Ok(());
@@ -449,11 +449,11 @@ impl WalStore {
         result
     }
 
-    pub(super) fn purge_managed(&self, id: &LogIdentity) -> Result<PurgeReport, WalError> {
+    pub(super) fn purge_managed(&self, id: &TableHistory) -> Result<PurgeReport, WalError> {
         self.purge_inner(id, true)
     }
 
-    fn purge_inner(&self, id: &LogIdentity, managed: bool) -> Result<PurgeReport, WalError> {
+    fn purge_inner(&self, id: &TableHistory, managed: bool) -> Result<PurgeReport, WalError> {
         let _call = self.enter(true, managed)?;
         if matches!(self.entry(id)?, Entry::Retired(_)) {
             return Ok(PurgeReport {
@@ -480,24 +480,24 @@ impl WalStore {
     }
 
     #[cfg(test)]
-    pub(crate) fn sync_fault(&self, id: &LogIdentity) -> Arc<super::filesystem::SyncFault> {
+    pub(crate) fn sync_fault(&self, id: &TableHistory) -> Arc<super::filesystem::SyncFault> {
         self.log(id).unwrap().sync_fault()
     }
 
     #[cfg(test)]
-    pub(crate) fn fail_next_write(&self, id: &LogIdentity) {
+    pub(crate) fn fail_next_write(&self, id: &TableHistory) {
         self.log(id).unwrap().fail_next_write();
     }
 
     #[cfg(test)]
-    pub(super) fn history_directory(&self, id: &LogIdentity) -> std::path::PathBuf {
+    pub(super) fn history_directory(&self, id: &TableHistory) -> std::path::PathBuf {
         Path::new(&self.shared.config.dir)
             .join(HISTORIES)
             .join(history_name(id))
     }
 
     #[cfg(test)]
-    pub(super) fn pause_next_backend_lock_fence(&self, id: &LogIdentity) -> BackendLockPause {
+    pub(super) fn pause_next_backend_lock_fence(&self, id: &TableHistory) -> BackendLockPause {
         history::pause_next_backend_lock_fence(self.history_directory(id))
     }
 
@@ -629,7 +629,7 @@ impl WalStore {
                 };
                 let log = Arc::new(HistoryLog::open(child_config, database_id.clone())?);
                 struct InspectedHistory {
-                    id: LogIdentity,
+                    id: TableHistory,
                     entry: Entry,
                 }
                 let inspected = (|| -> Result<InspectedHistory, WalError> {
@@ -706,9 +706,9 @@ impl WalStore {
         })
     }
 }
-fn history_name(id: &LogIdentity) -> String {
+fn history_name(id: &TableHistory) -> String {
     let mut digest = Sha256::new();
-    for part in [&id.table_id, &id.history_epoch] {
+    for part in [&id.table_id, &id.history_id] {
         digest.update((part.len() as u64).to_le_bytes());
         digest.update(part.as_bytes());
     }
@@ -733,7 +733,7 @@ impl WalStorage for WalStore {
         Self::start(config, database_id, false)
     }
 
-    fn create_history(&self, id: LogIdentity, schema: SchemaDefinition) -> Result<(), WalError> {
+    fn create_history(&self, id: TableHistory, schema: SchemaDefinition) -> Result<(), WalError> {
         self.create(id, schema, false)
     }
 
@@ -748,7 +748,7 @@ impl WalStorage for WalStore {
 
     fn recover(&self, baseline: RecoveryBaseline) -> Result<Self::Reader, WalError> {
         let _call = self.enter(false, false)?;
-        let log = self.log(&baseline.checkpoint.identity)?;
+        let log = self.log(&baseline.checkpoint.history)?;
         let result = log.recover(baseline);
         self.check_log(&log);
         result.map(|inner| WalRecoveryReader {
@@ -772,11 +772,11 @@ impl WalStorage for WalStore {
         self.reclaim_inner(boundary, false)
     }
 
-    fn retire_history(&self, id: LogIdentity) -> Result<(), WalError> {
+    fn retire_history(&self, id: TableHistory) -> Result<(), WalError> {
         self.retire_inner(id, false)
     }
 
-    fn purge(&self, id: &LogIdentity) -> Result<PurgeReport, WalError> {
+    fn purge(&self, id: &TableHistory) -> Result<PurgeReport, WalError> {
         self.purge_inner(id, false)
     }
 

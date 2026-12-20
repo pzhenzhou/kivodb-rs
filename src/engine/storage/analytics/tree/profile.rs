@@ -10,7 +10,7 @@ use super::*;
 use crate::common::config::{
     AnalyticsFormatLimits, ArtifactCaps, FileWriteConfig, TreeBuildConfig,
 };
-use crate::common::identity::LogIdentity;
+use crate::common::identity::{CommitSeq, TableHistory};
 use crate::domain::error::EngineError;
 use crate::format::page::{ChildEntry, Entries, LeafEntry, Page, VerifiedPage};
 use crate::object_store::{ObjectError, ObjectIdentity, ObjectKey, VerifiedBytes};
@@ -125,12 +125,12 @@ impl PageSource for Source {
 }
 /// Plan local references as an S3 adapter for a representative scope would.
 pub(crate) fn reference_bound() -> ReferenceBound {
-    ReferenceBound::new(crate::object_store::version_token_bound(
+    ReferenceBound::new(crate::object_store::version_tag_bound(
         "http://127.0.0.1:18334/kivodb/f3",
     ))
     .unwrap()
 }
-fn value(n: u64, files: u64, revision: u64) -> LeafValue {
+fn value(n: u64, files: u64, csn: CommitSeq) -> LeafValue {
     assert_eq!(files, 0, "data directory tree profiles are retired");
     LeafValue::Operation {
         segment: Arc::new(
@@ -144,7 +144,7 @@ fn value(n: u64, files: u64, revision: u64) -> LeafValue {
             .unwrap(),
         ),
         record_index: n,
-        revision,
+        csn,
     }
 }
 pub(crate) fn fixture(
@@ -386,9 +386,9 @@ async fn f3_directory_cost() {
     let ledger = Arc::new(Ledger::default());
     let sink = Arc::new(Sink::default());
     let dir = tempfile::tempdir().unwrap();
-    let identity = LogIdentity {
+    let identity = TableHistory {
         table_id: "f3".into(),
-        history_epoch: "f3-history".into(),
+        history_id: "f3-history".into(),
     };
     let writer = FileWriter::new(
         sink.clone(),

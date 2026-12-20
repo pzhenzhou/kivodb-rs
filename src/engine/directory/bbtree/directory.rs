@@ -14,7 +14,7 @@ use super::rewrite::{RewriteCounts, rewrite_shards};
 use super::shard::{KeyLayout, Shard, Value};
 use super::value::Files;
 use crate::common::config::{ArtifactCaps, EXACT_L0_LAYERS};
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::directory::{ExactDirectory, ExactEntries, ExactLocation, ExactMutation, Generation};
 use crate::domain::error::EngineError;
 use crate::domain::failure;
@@ -36,7 +36,7 @@ pub(super) struct ChargedLayer {
 #[derive(Clone)]
 pub struct BbtreeDirectory {
     pub(super) remote: Remote,
-    pub(super) identity: LogIdentity,
+    pub(super) identity: TableHistory,
     pub(super) generation: Generation,
     pub(super) shards: Vec<Arc<Shard>>,
     pub(super) tier: Option<Arc<ChargedLayer>>,
@@ -47,7 +47,7 @@ pub struct BbtreeDirectory {
 }
 impl BbtreeDirectory {
     pub fn empty(
-        identity: LogIdentity,
+        identity: TableHistory,
         generation: Generation,
         directory: PathBuf,
         resources: Arc<ExactResources>,
@@ -75,7 +75,7 @@ impl BbtreeDirectory {
     /// Build the initial local shards. The caller has already chosen winners.
     /// Remote persistence and publication are deliberately separate operations.
     pub fn from_entries(
-        identity: LogIdentity,
+        identity: TableHistory,
         generation: Generation,
         directory: PathBuf,
         resources: Arc<ExactResources>,
@@ -175,7 +175,7 @@ impl BbtreeDirectory {
     }
 }
 impl ExactDirectory for BbtreeDirectory {
-    fn identity(&self) -> &LogIdentity {
+    fn identity(&self) -> &TableHistory {
         &self.identity
     }
 
@@ -384,7 +384,7 @@ impl BbtreeDirectory {
     }
 
     pub(super) fn restored(
-        identity: LogIdentity,
+        identity: TableHistory,
         generation: Generation,
         directory: PathBuf,
         resources: Arc<ExactResources>,
@@ -621,9 +621,9 @@ impl BbtreeDirectory {
     #[cfg(test)]
     pub(crate) fn test_multi_shard(path: &std::path::Path, shard_count: usize) -> Self {
         let resources = ExactResources::new(crate::common::config::ExactConfig::default()).unwrap();
-        let identity = LogIdentity {
+        let identity = TableHistory {
             table_id: "t".into(),
-            history_epoch: "h".into(),
+            history_id: "h".into(),
         };
         let mut dir = Self::empty(identity, Generation(1), path.into(), resources);
         let mut ordinal = 0_u64;
@@ -633,8 +633,8 @@ impl BbtreeDirectory {
                 let mut key = vec![1_u8, 3_u8];
                 key.extend_from_slice(&ordinal.to_be_bytes());
                 let loc = ExactLocation {
-                    stamp: crate::common::identity::VersionStamp {
-                        revision: 1,
+                    stamp: crate::common::identity::MutationStamp {
+                        csn: 1,
                         mutation_ordinal: ordinal,
                     },
                     file: crate::format::page::FileKey::new(vec![0], "f0".into()).unwrap(),

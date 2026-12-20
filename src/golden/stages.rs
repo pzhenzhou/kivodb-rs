@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use super::model::{self, Kind, Model, Op};
 use super::report::Report;
 use super::{Result, Table, checkpoint, config, create, oracle, queries};
-use crate::api::{CommitResult, EngineError, OperationTracker, QueryableTracker, Visibility};
+use crate::api::{CommitResult, EngineError, IndexTracker, OperationTracker, Visibility};
 use crate::catalog::MetadataObjects;
 use crate::database::Database;
 use crate::object_store::ObjectError;
@@ -51,23 +51,23 @@ pub(super) async fn write(
     model: &mut Model,
     report: &mut Report,
 ) -> Result<CommitResult> {
-    let before = t.progress()?.ingested();
+    let before = t.watermarks()?.committed();
     let result = async { op.submit(t)?.wait().await }.await;
     if result.is_err() {
-        let after = t.progress()?.ingested();
+        let after = t.watermarks()?.committed();
         report.item(
             "operation",
             stage,
             "I after rejected write",
-            &after.revision.to_string(),
-            &before.revision.to_string(),
+            &after.csn.to_string(),
+            &before.csn.to_string(),
             after == before,
         );
     }
     let expected = result
         .as_ref()
         .ok()
-        .map(|r| model.apply(name, r.original.revision, op));
+        .map(|r| model.apply(name, r.original.csn, op));
     report.item(
         "write",
         &format!(
@@ -105,11 +105,11 @@ pub(super) async fn compare(
     report: &mut Report,
     anchor: bool,
 ) -> Result<()> {
-    let progress = t.progress()?;
+    let progress = t.watermarks()?;
     let (i, q, c) = (
-        progress.ingested().revision,
-        progress.queryable().revision,
-        progress.checkpoint().revision,
+        progress.committed().csn,
+        progress.indexed().csn,
+        progress.checkpointed().csn,
     );
     for visibility in [Visibility::RealTime, Visibility::Indexed] {
         let rev = match visibility {
@@ -361,7 +361,7 @@ pub(super) async fn anchor<O: MetadataObjects + DataObjects>(
             r.original.affected_rows == affected,
         );
     }
-    t.await_queryable(t.progress()?.ingested()).await?;
+    t.await_indexed(t.watermarks()?.committed()).await?;
     let schema = oracle::schema(&t, Table::Telemetry).await?;
     compare(
         &t,
@@ -413,9 +413,9 @@ async fn invalid(
     stage: &str,
     report: &mut Report,
 ) -> Result<()> {
-    let before = t.progress()?.ingested();
+    let before = t.watermarks()?.committed();
     let result = async { op.submit(t)?.wait().await }.await;
-    let after = t.progress()?.ingested();
+    let after = t.watermarks()?.committed();
     let unsupported = name == Table::DynTypes
         && op
             .batch
@@ -435,12 +435,12 @@ async fn invalid(
         "invalid",
         &format!("stage={stage} table={} {:?}", name.name(), op.kind),
         &op.input(),
-        &format!("{result:?} I={}", after.revision),
-        &format!("{expected_error} I={}", before.revision),
+        &format!("{result:?} I={}", after.csn),
+        &format!("{expected_error} I={}", before.csn),
         before == after && error_matches,
     );
     let schema = oracle::schema(t, name).await?;
-    let ctx = oracle::context(name, schema, &model.at(before.revision))?;
+    let ctx = oracle::context(name, schema, &model.at(before.csn))?;
     let case = queries::cases(name)
         .into_iter()
         .find(|c| matches!(c.id, "Q15" | "R06" | "F01" | "T01" | "S01"))
@@ -452,7 +452,7 @@ async fn invalid(
         &format!("id={} stage={stage} after-invalid", case.id),
         &case.req.sql,
         &format!("{} {error:?}", actual.preview()),
-        &format!("{} model@{}", expected.summary(), before.revision),
+        &format!("{} model@{}", expected.summary(), before.csn),
         error.is_none() && actual == expected,
     );
     if actual != expected {
@@ -556,7 +556,7 @@ pub(super) async fn staged<O: MetadataObjects + DataObjects>(
         .into_iter()
         .enumerate()
     {
-        let start = t.progress()?;
+        let start = t.watermarks()?;
         if stage == "B" {
             t.hold_index_builds();
         }
@@ -618,7 +618,7 @@ pub(super) async fn staged<O: MetadataObjects + DataObjects>(
             }
         }
         if stage != "B" {
-            t.await_queryable(t.progress()?.ingested()).await?;
+            t.await_indexed(t.watermarks()?.committed()).await?;
         }
         if matches!(stage, "C" | "E" | "F" | "I" | "J") {
             checkpoint(&t).await?;
@@ -630,18 +630,14 @@ pub(super) async fn staged<O: MetadataObjects + DataObjects>(
             db.close().await?;
             db = Database::open(objects()?, c.clone(), "db".into()).await?;
             t = db.writer(&id)?;
-            t.await_queryable(t.progress()?.ingested()).await?;
+            t.await_indexed(t.watermarks()?.committed()).await?;
             for r in receipts.iter().step_by(23) {
                 let state = t.resolve_operation(r.operation.clone()).await?.state;
                 report.item("resolve",&format!("stage={stage} journal=confirmed"),&format!("{:?}",r.operation),&format!("{state:?}"),&format!("{r:?}"),matches!(state,crate::api::OperationState::Committed(found) if found.result==*r));
             }
         }
-        let p = t.progress()?;
-        let (i, q, c) = (
-            p.ingested().revision,
-            p.queryable().revision,
-            p.checkpoint().revision,
-        );
+        let p = t.watermarks()?;
+        let (i, q, c) = (p.committed().csn, p.indexed().csn, p.checkpointed().csn);
         let files = t.maintenance_sample().base_files;
         let (condition, met) = match stage {
             "A" => ("C=0 Q=I", c == 0 && q == i),
@@ -652,7 +648,7 @@ pub(super) async fn staged<O: MetadataObjects + DataObjects>(
             "F" => ("C=I", c == i),
             "J" => (
                 "C and I advanced",
-                c > start.checkpoint().revision && i > start.ingested().revision,
+                c > start.checkpointed().csn && i > start.committed().csn,
             ),
             _ => unreachable!(),
         };
@@ -690,7 +686,7 @@ pub(super) async fn staged<O: MetadataObjects + DataObjects>(
                 checkpoint(&t).await?;
             }
         }
-        t.await_queryable(t.progress()?.ingested()).await?;
+        t.await_indexed(t.watermarks()?.committed()).await?;
         compare(
             &t,
             name,

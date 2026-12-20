@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use arrow_ipc::reader::FileReader;
 
 use super::fixtures;
-use crate::api::{QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{IndexTracker, ServiceLifecycle, Writer};
 use crate::directory::bbtree::BbtreeDirectory;
 use crate::domain::error::EngineError;
 use crate::write::{publication_tests, tests};
@@ -17,14 +17,14 @@ async fn pk_generations_unknown_and_empty_rewrite_preserve_objects() {
     let config = publication_tests::configured(&directory);
     let (service, table, objects, _) = fixtures::setup(&config).await;
     let first = table.put(tests::batch(vec![1, 2])).await.unwrap();
-    table.await_queryable(first.revision()).await.unwrap();
+    table.await_indexed(first.commit_point()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     let before = table.read_view().unwrap();
     objects.mode.store(1, Ordering::Release);
-    let ticket = table.publish_checkpoint().unwrap();
-    let id = ticket.publication_id.clone();
+    let observer = table.publish_checkpoint().unwrap();
+    let id = observer.publication_id.clone();
     assert!(matches!(
-        ticket.wait().await,
+        observer.wait().await,
         Err(EngineError::PublicationUnknown { .. })
     ));
     assert_eq!(
@@ -167,7 +167,7 @@ async fn pk_disk_exhaustion_keeps_confirmed_view_and_checkpoint() {
     config.exact.local_bytes = 1;
     let (service, table, objects, _) = fixtures::setup(&config).await;
     let first = table.put(tests::batch(vec![1])).await.unwrap();
-    table.await_queryable(first.revision()).await.unwrap();
+    table.await_indexed(first.commit_point()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     table.discard_local_checkpoint().await.unwrap();
@@ -184,8 +184,8 @@ async fn pk_disk_exhaustion_keeps_confirmed_view_and_checkpoint() {
         generation
     );
     assert_eq!(
-        table.read_view().unwrap().checkpoint(),
-        first.revision().revision
+        table.read_view().unwrap().checkpoint_csn(),
+        first.commit_point().csn
     );
     assert_eq!(objects.attempts.lock().unwrap().len(), attempts);
     table.close().await.unwrap();

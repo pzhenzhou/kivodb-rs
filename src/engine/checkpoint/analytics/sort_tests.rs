@@ -20,7 +20,7 @@ fn fixture() -> Fixture {
         .map(|ordinal| Row {
             cluster: vec![ordinal as u8],
             primary: vec![ordinal as u8],
-            revision: ordinal + 1,
+            csn: ordinal + 1,
             mutation: 0,
             payload_row: ordinal,
         })

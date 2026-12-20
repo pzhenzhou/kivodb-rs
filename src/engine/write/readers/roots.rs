@@ -117,7 +117,7 @@ impl<S: MetadataObjects> RecoverySource for Recovery<S> {
             let id = r.schema.identity();
             let layout = zonemap::Layout::new(
                 &id.table_id,
-                &id.history_epoch,
+                &id.history_id,
                 metadata::statistics_schema(&r.schema),
                 self.reader.format.layout().bloom_keys().to_vec(),
             )

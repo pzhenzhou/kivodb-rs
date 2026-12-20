@@ -1,6 +1,6 @@
 use super::{
-    AppendError, AppendGroup, DecidedRecord, DurableReceipt, LogIdentity, PurgeReport,
-    ReclaimBoundary, ReclaimReport, RecoveryBaseline, RecoverySummary, SchemaDefinition, WalError,
+    AppendError, AppendGroup, CommitRecord, DurableReceipt, PurgeReport, ReclaimBoundary,
+    ReclaimReport, RecoveryBaseline, RecoverySummary, SchemaDefinition, TableHistory, WalError,
 };
 use crate::common::config::WalConfig;
 
@@ -10,7 +10,7 @@ use crate::common::config::WalConfig;
 /// backpressure, and business request cancellation. Implementations protect
 /// directory ownership, history ordering, and lifecycle state internally.
 ///
-/// The caller assigns revisions and operation identities. A successful append
+/// The caller assigns commits and operation identities. A successful append
 /// proves WAL durability only. It does not publish Engine state or authorize
 /// checkpoint reclamation.
 ///
@@ -29,7 +29,7 @@ use crate::common::config::WalConfig;
 /// ```no_run
 /// use kivodb::common::config::WalConfig;
 /// use kivodb::wal::{
-///     AppendGroup, DecidedRecord, DurableReceipt, RecoveryBaseline, RecoveryReader,
+///     AppendGroup, CommitRecord, DurableReceipt, RecoveryBaseline, RecoveryReader,
 ///     RecoverySummary, SchemaDefinition, WalStorage,
 /// };
 ///
@@ -54,7 +54,7 @@ use crate::common::config::WalConfig;
 ///     store: &S,
 ///     baseline: RecoveryBaseline,
 ///     state: &mut T,
-///     mut apply: impl FnMut(&mut T, DecidedRecord) -> Result<(), Box<dyn std::error::Error>>,
+///     mut apply: impl FnMut(&mut T, CommitRecord) -> Result<(), Box<dyn std::error::Error>>,
 ///     finish_replay: impl FnOnce(&mut T) -> Result<(), Box<dyn std::error::Error>>,
 /// ) -> Result<RecoverySummary, Box<dyn std::error::Error>> {
 ///     let mut reader = store.recover(baseline)?;
@@ -97,7 +97,7 @@ pub trait WalStorage: Send + Sync {
     where
         Self: Sized;
 
-    /// Persist a new history with revision zero and initial schema version one.
+    /// Persist a new history with CSN zero and initial schema version one.
     ///
     /// The store must be open. A new history is ready for append. Retrying the
     /// same identity and schema succeeds without changing existing history state.
@@ -111,7 +111,7 @@ pub trait WalStorage: Send + Sync {
     /// inspect the creation outcome after a storage error.
     fn create_history(
         &self,
-        identity: LogIdentity,
+        identity: TableHistory,
         initial_schema: SchemaDefinition,
     ) -> Result<(), WalError>;
 
@@ -120,7 +120,7 @@ pub trait WalStorage: Send + Sync {
     /// The history must be ready. The call owns the group's data until return.
     /// Revisions must continue the durable prefix without duplicates or gaps.
     /// Serialize validation, write, and durable-position updates per history.
-    /// Concurrent callers receive no automatic revision reordering.
+    /// Concurrent callers receive no automatic CSN reordering.
     /// New records use envelope v2 and preserve repeated PK mutations in order.
     /// Encoding precedes the exclusive write lease. Close drains calls that
     /// entered before it sealed admission, including their encoding work.
@@ -187,7 +187,7 @@ pub trait WalStorage: Send + Sync {
     /// it logs preallocation-truncation errors and panics on fsync failure.
     fn close(&self) -> Result<(), WalError>;
 
-    /// Request logical reclamation through a caller-authorized safe revision.
+    /// Request logical reclamation through a caller-authorized safe CSN.
     ///
     /// Engine computes the boundary from installed checkpoint coverage and all
     /// required consumers. An implementation must validate local identity, durable
@@ -204,7 +204,7 @@ pub trait WalStorage: Send + Sync {
     ///
     /// A DROP request alone does not authorize removal. Retired identities must
     /// never be reused. The default returns Unsupported without changing storage.
-    fn retire_history(&self, _identity: LogIdentity) -> Result<(), WalError> {
+    fn retire_history(&self, _identity: TableHistory) -> Result<(), WalError> {
         Err(WalError::Unsupported {
             operation: "retire_history",
         })
@@ -214,7 +214,7 @@ pub trait WalStorage: Send + Sync {
     ///
     /// Logical compaction alone does not establish physical space release.
     /// The default returns Unsupported without reading or changing storage.
-    fn purge(&self, _identity: &LogIdentity) -> Result<PurgeReport, WalError> {
+    fn purge(&self, _identity: &TableHistory) -> Result<PurgeReport, WalError> {
         Err(WalError::Unsupported { operation: "purge" })
     }
 }
@@ -227,7 +227,7 @@ pub trait WalStorage: Send + Sync {
 /// the store is reopened.
 /// An idle cursor must not keep the backend or directory lock alive after close.
 pub trait RecoveryReader: Send {
-    /// Read and validate the next complete record in revision order.
+    /// Read and validate the next complete record in CSN order.
     ///
     /// Each output owns its metadata and Arrow references. The caller can retain
     /// records across calls. Return None only after validating the complete WAL
@@ -238,7 +238,7 @@ pub trait RecoveryReader: Send {
     ///
     /// Report the original read or validation error, never successful EOF.
     /// Subsequent calls return RecoveryFailed. Calls after store close return Closed.
-    fn next(&mut self) -> Result<Option<DecidedRecord>, WalError>;
+    fn next(&mut self) -> Result<Option<CommitRecord>, WalError>;
 
     /// Borrow successful WAL read statistics without performing I/O.
     ///

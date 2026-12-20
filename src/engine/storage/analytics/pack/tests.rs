@@ -82,7 +82,7 @@ async fn pack_unknown_reuses_bytes_and_identity_and_freezes_children_first() {
     use super::super::page::LeafValue;
     use super::super::tree::{Mutation, PageSet, Tree};
     use crate::common::config::{AnalyticsFormatLimits, FileWriteConfig};
-    use crate::common::identity::LogIdentity;
+    use crate::common::identity::TableHistory;
     let tree = Tree::empty(
         PageSchema {
             directory: DirectoryKind::Operation,
@@ -112,7 +112,7 @@ async fn pack_unknown_reuses_bytes_and_identity_and_freezes_children_first() {
             value: Some(LeafValue::Operation {
                 segment: segment.clone(),
                 record_index: i,
-                revision: i + 1,
+                csn: i + 1,
             }),
         })
         .collect::<Vec<_>>();
@@ -130,9 +130,9 @@ async fn pack_unknown_reuses_bytes_and_identity_and_freezes_children_first() {
             ..Default::default()
         },
         dir.path().into(),
-        LogIdentity {
+        TableHistory {
             table_id: "t".into(),
-            history_epoch: "h".into(),
+            history_id: "h".into(),
         },
     )
     .unwrap();

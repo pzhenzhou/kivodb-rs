@@ -130,7 +130,7 @@ impl FieldRead {
     fn fixed(&self, file: &FileScan) -> bool {
         file.visibility
             .file()
-            .overrides()
+            .patches()
             .fixed()
             .is_some_and(|o| *o.digest() == self.key.digest)
     }
@@ -304,7 +304,7 @@ impl BaseScan {
                 }
             });
         }
-        let refs = file.visibility.file().overrides();
+        let refs = file.visibility.file().patches();
         let object = file.visibility.file().data().data();
         let slot_keys = slots
             .iter()
@@ -493,7 +493,7 @@ impl Cursor {
             ProjectionSlot::Real(i) => *i,
             ProjectionSlot::Virtual(v) => v.source_index,
         };
-        self.file.visibility.file().overrides().dynamic().is_some()
+        self.file.visibility.file().patches().dynamic().is_some()
             && matches!(
                 self.file.visibility.schema.fields()[src].logical_type,
                 crate::common::schema::LogicalType::Dynamic

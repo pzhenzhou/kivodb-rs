@@ -4,11 +4,14 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::common::identity::LogIdentity;
+use crate::common::identity::TableHistory;
 use crate::common::schema::TableDef;
 pub use crate::object_store::MetadataObjects;
 use crate::object_store::control::ControlError;
 use crate::object_store::*;
+
+/// Version of the catalog namespace published by DDL.
+pub type CatalogGeneration = u64;
 
 /// Caller-known ID survives cancellation before the CREATE reply. Reuse requires
 /// the same normalized request; it is not permission to submit a different DDL.
@@ -21,8 +24,8 @@ pub struct CreateOptions {
 #[serde(deny_unknown_fields)]
 pub struct DdlReceipt {
     pub operation_id: String,
-    pub identity: LogIdentity,
-    pub generation: u64,
+    pub identity: TableHistory,
+    pub generation: CatalogGeneration,
     pub publication_id: String,
     pub created: bool,
     pub request_digest: [u8; 32],
@@ -38,8 +41,8 @@ pub struct DropOptions {
 #[serde(deny_unknown_fields)]
 pub struct DropReceipt {
     pub operation_id: String,
-    pub identity: Option<LogIdentity>,
-    pub generation: u64,
+    pub identity: Option<TableHistory>,
+    pub generation: CatalogGeneration,
     pub publication_id: String,
     pub request_digest: [u8; 32],
     pub expires_at_ms: u64,
@@ -57,8 +60,8 @@ pub struct RetiredHistory {
 #[derive(Clone, Debug)]
 pub struct ActivationProof {
     pub(super) operation: String,
-    pub(super) identity: LogIdentity,
-    pub(super) generation: u64,
+    pub(super) identity: TableHistory,
+    pub(super) generation: CatalogGeneration,
     pub(super) publication: String,
 }
 impl ActivationProof {
@@ -66,7 +69,7 @@ impl ActivationProof {
         &self.operation
     }
 
-    pub fn identity(&self) -> &LogIdentity {
+    pub fn identity(&self) -> &TableHistory {
         &self.identity
     }
 
@@ -81,14 +84,14 @@ impl ActivationProof {
 #[derive(Clone, Debug)]
 pub struct RejectedDdl {
     pub(super) operation: String,
-    pub(super) identity: LogIdentity,
+    pub(super) identity: TableHistory,
 }
 impl RejectedDdl {
     pub fn operation(&self) -> &str {
         &self.operation
     }
 
-    pub fn identity(&self) -> &LogIdentity {
+    pub fn identity(&self) -> &TableHistory {
         &self.identity
     }
 }
@@ -119,12 +122,12 @@ pub trait TableLifecycle: Send + Sync + 'static {
     /// Reject nonempty or unprovable local orphan histories before activation.
     fn check_histories(
         &self,
-        active: Vec<LogIdentity>,
+        active: Vec<TableHistory>,
     ) -> impl Future<Output = Result<(), CatalogError>> + Send;
     /// Seal new calls while Catalog publishes a DROP. Accepted work keeps its owner.
     fn begin_drop(
         &self,
-        _identity: LogIdentity,
+        _identity: TableHistory,
         _operation: String,
     ) -> impl Future<Output = Result<(), CatalogError>> + Send {
         async { Err(CatalogError::Unsupported("DROP lifecycle".into())) }
@@ -132,7 +135,7 @@ pub trait TableLifecycle: Send + Sync + 'static {
     /// Undo only this rejected DROP barrier; never reopen a closed runtime.
     fn abort_drop(
         &self,
-        _identity: LogIdentity,
+        _identity: TableHistory,
         _operation: String,
     ) -> impl Future<Output = Result<(), CatalogError>> + Send {
         async { Err(CatalogError::Unsupported("DROP lifecycle".into())) }

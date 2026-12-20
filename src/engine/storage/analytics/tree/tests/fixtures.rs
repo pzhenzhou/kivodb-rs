@@ -46,7 +46,7 @@ pub(super) fn mutation(key: u64, rev: u64) -> Mutation {
                 .unwrap(),
             ),
             record_index: key,
-            revision: rev,
+            csn: rev,
         }),
     }
 }

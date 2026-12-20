@@ -4,6 +4,7 @@ use std::sync::Arc;
 pub use super::schema::ResultKind;
 use super::{Coverage, FormatError, IpcBounds, ObjectKind, ObjectRef, PageShape, result_schema};
 use crate::common::config::ArtifactCaps;
+use crate::common::identity::CommitSeq;
 use crate::domain::record::{OperationResult, OperationStatus};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,18 +22,18 @@ pub enum OriginalResult {
 /// An immutable, individually representable revision record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RevisionRecord {
-    revision: u64,
+    csn: CommitSeq,
     schema: [u8; 32],
     body: OriginalResult,
 }
 impl RevisionRecord {
     pub fn new(
-        revision: u64,
+        csn: CommitSeq,
         schema: [u8; 32],
         body: OriginalResult,
         caps: ArtifactCaps,
     ) -> Result<Self, FormatError> {
-        if revision == 0 {
+        if csn == 0 {
             return Err(FormatError::Corruption("zero result revision"));
         }
         match &body {
@@ -45,8 +46,8 @@ impl RevisionRecord {
                 ..
             } if operation_id.is_empty()
                 || operation_id.len() > super::IDENTITY_CAP
-                || outcome.revision != revision
-                || outcome.observed_checkpoint > revision
+                || outcome.csn != csn
+                || outcome.observed_checkpoint > csn
                 || (outcome.status == OperationStatus::ConditionNotMet
                     && outcome.affected_rows != 0) =>
             {
@@ -71,15 +72,11 @@ impl RevisionRecord {
         if !bound.fits(caps.encoded, caps.decoded) {
             return Err(FormatError::ResourceExhausted("single original result"));
         }
-        Ok(Self {
-            revision,
-            schema,
-            body,
-        })
+        Ok(Self { csn, schema, body })
     }
 
-    pub fn revision(&self) -> u64 {
-        self.revision
+    pub fn csn(&self) -> CommitSeq {
+        self.csn
     }
 
     pub fn schema(&self) -> &[u8; 32] {
@@ -99,7 +96,7 @@ impl RevisionRecord {
 
     pub fn coverage(&self) -> Result<Coverage, FormatError> {
         let data = u64::from(self.kind() == ResultKind::Data);
-        Coverage::new(self.revision, self.revision, 1, data, 1 - data)
+        Coverage::new(self.csn, self.csn, 1, data, 1 - data)
     }
 }
 
@@ -115,7 +112,7 @@ pub(crate) fn batch(
     if records.is_empty()
         || records
             .windows(2)
-            .any(|r| r[0].revision.checked_add(1) != Some(r[1].revision))
+            .any(|r| r[0].csn.checked_add(1) != Some(r[1].csn))
     {
         return Err(FormatError::Corruption("result segment coverage"));
     }
@@ -143,7 +140,7 @@ pub(crate) fn batch(
     let mut columns = vec![Vec::with_capacity(records.len()); schema.fields().len()];
     for record in records {
         let mut row = vec![
-            U(record.revision),
+            U(record.csn),
             Bytes(record.schema.to_vec()),
             U(record.kind() as u64),
         ];
@@ -163,7 +160,7 @@ pub(crate) fn batch(
                     Bytes(request_digest.to_vec()),
                     U(status_tag(outcome.status) as u64),
                     U(outcome.affected_rows),
-                    U(outcome.revision),
+                    U(outcome.csn),
                     U(outcome.observed_checkpoint),
                 ]);
             }
@@ -211,7 +208,7 @@ mod tests {
         for status in [OperationStatus::Succeeded, OperationStatus::ConditionNotMet] {
             let outcome = OperationResult {
                 status,
-                revision: u64::MAX,
+                csn: u64::MAX,
                 observed_checkpoint: u64::MAX,
                 affected_rows: if status == OperationStatus::Succeeded {
                     u64::MAX

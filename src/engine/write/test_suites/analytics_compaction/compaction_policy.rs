@@ -3,7 +3,7 @@ use tokio::time::Instant;
 use super::super::compaction::PauseReason;
 use super::super::publication_tests;
 use super::*;
-use crate::api::{OperationState, OperationTracker, QueryableTracker, ServiceLifecycle, Writer};
+use crate::api::{IndexTracker, OperationState, OperationTracker, ServiceLifecycle, Writer};
 use crate::checkpoint;
 use crate::checkpoint::compaction::{
     CompactionRequest, Cursor, Readers, UnavailableCompactionSource,
@@ -20,12 +20,12 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
     c.write.maintenance_bytes += c.compaction.memory_bytes;
     let (_service, table, memory, reader) = setup(&c).await;
     let first = table.put(batch(vec![1, 2, 3])).await.unwrap();
-    table.await_queryable(first.revision()).await.unwrap();
+    table.await_indexed(first.commit_point()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     table.discard_local_checkpoint().await.unwrap();
     let second = table.put(batch(vec![2, 3])).await.unwrap();
-    table.await_queryable(second.revision()).await.unwrap();
+    table.await_indexed(second.commit_point()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     table.discard_local_checkpoint().await.unwrap();
@@ -65,7 +65,7 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
     assert!(ready.input_files > 0 && ready.output_files <= ready.input_files);
     assert!(ready.moved_rows > 0 && ready.encoded_bytes > 0);
     let third = table.put(batch(vec![1])).await.unwrap();
-    table.await_queryable(third.revision()).await.unwrap();
+    table.await_indexed(third.commit_point()).await.unwrap();
     let before_remap = table.read_view().unwrap();
     let full_rebases = table.inner.analytics_full_rebases.load(Ordering::Relaxed);
     memory.attempts.lock().unwrap().clear();
@@ -81,8 +81,8 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
         snapshot.generation
     );
     assert_eq!(
-        table.read_view().unwrap().checkpoint(),
-        second.original.revision
+        table.read_view().unwrap().checkpoint_csn(),
+        second.original.csn
     );
     let pending = table.maintenance_sample().compaction.lifecycle;
     assert_eq!((pending.publications, pending.index_pause_count), (0, 0));
@@ -91,7 +91,7 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
     super::super::compaction::test_commit_limits(&table.inner, [0, 0, 0]);
     assert_eq!(
         table.resume_publication(&id).unwrap().wait().await.unwrap(),
-        second.revision()
+        second.commit_point()
     );
     let done = table.maintenance_sample().compaction.lifecycle;
     assert_eq!((done.publications, done.index_pause_count), (1, 1));
@@ -106,8 +106,8 @@ async fn analytics_compaction_fixed_c_rebases_tail_and_preserves_results() {
     drop(attempts);
     let view = table.read_view().unwrap();
     let compacted = view.directories().unwrap();
-    assert_eq!(view.checkpoint(), second.original.revision);
-    assert_eq!(view.queryable(), third.original.revision);
+    assert_eq!(view.checkpoint_csn(), second.original.csn);
+    assert_eq!(view.indexed_csn(), third.original.csn);
     assert_eq!(compacted.generation, snapshot.generation + 1);
     assert_eq!(compacted.operations, snapshot.operations);
     assert_eq!(compacted.revisions, snapshot.revisions);
@@ -256,7 +256,7 @@ async fn analytics_compaction_full_delete_requires_exact_eof() {
     let (_service, table, _memory, reader) = setup(&c).await;
     for _ in 0..2 {
         let result = table.put(batch(vec![1, 2])).await.unwrap();
-        table.await_queryable(result.revision()).await.unwrap();
+        table.await_indexed(result.commit_point()).await.unwrap();
         table.request_checkpoint().unwrap().wait().await.unwrap();
         table.publish_checkpoint().unwrap().wait().await.unwrap();
         table.discard_local_checkpoint().await.unwrap();
@@ -301,7 +301,7 @@ async fn analytics_compaction_full_delete_requires_exact_eof() {
     assert_eq!(local.utilization.winners, 0);
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     let view = table.read_view().unwrap();
-    assert_eq!(view.checkpoint(), old.checkpoint());
+    assert_eq!(view.checkpoint_csn(), old.checkpoint_csn());
     assert_eq!(
         view.directories().unwrap().generation,
         snapshot.generation + 1
@@ -346,7 +346,7 @@ async fn analytics_compaction_rejects_repeated_ordinal_across_batches() {
     let c = publication_tests::configured(&dir);
     let (_service, table, _memory, reader) = setup(&c).await;
     let result = table.put(batch(vec![1, 2, 3])).await.unwrap();
-    table.await_queryable(result.revision()).await.unwrap();
+    table.await_indexed(result.commit_point()).await.unwrap();
     table.request_checkpoint().unwrap().wait().await.unwrap();
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     let view = table.read_view().unwrap();
@@ -376,8 +376,8 @@ async fn analytics_compaction_rejects_repeated_ordinal_across_batches() {
         Err(EngineError::Unsupported { .. })
     ));
     assert_eq!(
-        table.read_view().unwrap().checkpoint(),
-        result.original.revision
+        table.read_view().unwrap().checkpoint_csn(),
+        result.original.csn
     );
     table.close().await.unwrap();
 }
@@ -392,7 +392,7 @@ async fn analytics_compaction_small_files_resumes_capability() {
     let mut originals = Vec::new();
     for key in [1, 2] {
         let result = table.put(batch(vec![key])).await.unwrap();
-        table.await_queryable(result.revision()).await.unwrap();
+        table.await_indexed(result.commit_point()).await.unwrap();
         table.request_checkpoint().unwrap().wait().await.unwrap();
         table.publish_checkpoint().unwrap().wait().await.unwrap();
         table.discard_local_checkpoint().await.unwrap();
@@ -437,7 +437,7 @@ async fn analytics_compaction_small_files_resumes_capability() {
             .len(),
         1
     );
-    assert_eq!(view.checkpoint(), before.checkpoint());
+    assert_eq!(view.checkpoint_csn(), before.checkpoint_csn());
     assert!(matches!(
         failed.wait().await,
         Err(EngineError::Unsupported { .. })
@@ -448,7 +448,7 @@ async fn analytics_compaction_small_files_resumes_capability() {
         );
     }
     let third = table.put(batch(vec![3])).await.unwrap();
-    table.await_queryable(third.revision()).await.unwrap();
+    table.await_indexed(third.commit_point()).await.unwrap();
     table.close().await.unwrap();
 }
 
@@ -462,7 +462,7 @@ async fn analytics_compaction_uses_independent_output_row_capacity() {
     let (_service, table, _objects, reader) = setup(&config).await;
     for key in 1..=4 {
         let result = table.put(batch(vec![key])).await.unwrap();
-        table.await_queryable(result.revision()).await.unwrap();
+        table.await_indexed(result.commit_point()).await.unwrap();
         table.request_checkpoint().unwrap().wait().await.unwrap();
         table.publish_checkpoint().unwrap().wait().await.unwrap();
         table.discard_local_checkpoint().await.unwrap();
@@ -509,7 +509,7 @@ async fn analytics_compaction_f1_full_disjoint_files_are_not_candidates() {
             .put(batch(vec![key * 10, key * 10 + 1]))
             .await
             .unwrap();
-        table.await_queryable(result.revision()).await.unwrap();
+        table.await_indexed(result.commit_point()).await.unwrap();
         table.request_checkpoint().unwrap().wait().await.unwrap();
         table.publish_checkpoint().unwrap().wait().await.unwrap();
         table.discard_local_checkpoint().await.unwrap();
@@ -703,14 +703,14 @@ async fn same_checkpoint_remaps_assignments_without_a_deletion_overlay() {
         .update(crate::api::Update::new(batch(vec![1]).records))
         .await
         .unwrap();
-    table.await_queryable(result.revision()).await.unwrap();
+    table.await_indexed(result.commit_point()).await.unwrap();
     let old = table.read_view().unwrap();
     assert!(old.roots().overlays().next().is_none());
     table.publish_checkpoint().unwrap().wait().await.unwrap();
     table.inner.release_maintenance();
     let new = table.read_view().unwrap();
-    assert_eq!(new.checkpoint(), snapshot.checkpoint);
-    assert_eq!(new.queryable(), result.original.revision);
+    assert_eq!(new.checkpoint_csn(), snapshot.checkpoint);
+    assert_eq!(new.indexed_csn(), result.original.csn);
     let old_updates = old.roots().updates();
     let new_updates = new.roots().updates();
     let before = old_updates.base_files().next().unwrap().0;

@@ -7,7 +7,7 @@ use tokio::time::Instant;
 
 use super::{PendingPublication, block, error, finish};
 use crate::api::CheckpointPhase;
-use crate::common::identity::RevisionToken;
+use crate::common::identity::CommitPoint;
 use crate::domain::error::EngineError;
 use crate::write::failed;
 use crate::write::table_core::{Table, compaction_update, mark_service_failed};
@@ -21,13 +21,13 @@ pub(super) fn owns_parent(
     view.base.as_ref() == Some(&original.manifest)
         && view.identity() == &original.history
         && view.schema == pending.prepared.schema
-        && view.checkpoint() == original.checkpoint
-        && pending.current.checkpoint == pending.prepared.checkpoint()
+        && view.checkpoint_csn() == original.checkpoint
+        && pending.current.checkpoint == pending.prepared.checkpoint_csn()
         && match pending.mode.pause() {
             Some(id) => {
                 index.pause.as_ref().is_some_and(|p| p.id == id)
-                    && view.queryable == pending.prepared.queryable
-                    && view.epoch.checked_add(1) == Some(pending.prepared.epoch)
+                    && view.indexed_csn == pending.prepared.indexed_csn
+                    && view.view_generation.checked_add(1) == Some(pending.prepared.view_generation)
             }
             None => {
                 index
@@ -42,7 +42,7 @@ pub(super) fn owns_parent(
 pub(super) enum Attempt {
     Busy,
     Race,
-    Done(RevisionToken),
+    Done(CommitPoint),
 }
 
 pub(super) struct Candidate {
@@ -86,8 +86,8 @@ pub(super) async fn switch(
                 "confirmed publication lost parent",
             ));
         }
-        if p.index.view.queryable != prepared.queryable
-            || p.index.view.epoch.checked_add(1) != Some(prepared.epoch)
+        if p.index.view.indexed_csn != prepared.indexed_csn
+            || p.index.view.view_generation.checked_add(1) != Some(prepared.view_generation)
             || p.index.anchor_epoch != anchors.epoch
         {
             return Ok(Attempt::Race);
@@ -101,14 +101,14 @@ pub(super) async fn switch(
         let uploaded = state.compaction_uploaded_bytes();
         let mut maintenance = table.maintenance.lock().map_err(|_| failed())?;
         let checkpoint_bytes = p.runs.prefix_bytes(pending.current.checkpoint);
-        let remaining_rows = p.runs.prefix_mutations(prepared.queryable())
+        let remaining_rows = p.runs.prefix_mutations(prepared.indexed_csn())
             - p.runs.prefix_mutations(pending.current.checkpoint);
         let (retired, old) = table.service.protection.transfer(
             &pending.authority,
             &pending.original.current.manifest,
             || {
                 let index = &mut p.index;
-                if pending.current.checkpoint > index.view.checkpoint() {
+                if pending.current.checkpoint > index.view.checkpoint_csn() {
                     index.retry_cut = None;
                 }
                 index.checkpoint_raw_bytes = checkpoint_bytes;
@@ -116,7 +116,7 @@ pub(super) async fn switch(
                 index.anchor_epoch = index.anchor_epoch.wrapping_add(1);
                 if index.anchors.is_empty() {
                     index.anchor_raw_bytes =
-                        index.queryable_raw_bytes.saturating_sub(checkpoint_bytes);
+                        index.indexed_raw_bytes.saturating_sub(checkpoint_bytes);
                     index.anchor_rows = remaining_rows;
                 }
                 released = index.release_pause();
@@ -142,7 +142,7 @@ pub(super) async fn switch(
     drop((retired, previous_head));
     #[cfg(test)]
     crate::write::recovery_crashpoint("after_install");
-    let flushed = pending.current.checkpoint > old.checkpoint();
+    let flushed = pending.current.checkpoint > old.checkpoint_csn();
     let exact = table.service.exact_maintenance.installed(&prepared);
     #[cfg(test)]
     let exact = exact.and_then(|()| {
@@ -179,9 +179,9 @@ pub(super) async fn switch(
         }
     }
     super::release_roots(table, (old, anchors)).await;
-    Ok(Attempt::Done(RevisionToken {
-        identity: pending.current.history.clone(),
-        revision: pending.current.checkpoint,
+    Ok(Attempt::Done(CommitPoint {
+        history: pending.current.history.clone(),
+        csn: pending.current.checkpoint,
     }))
 }
 
@@ -214,7 +214,7 @@ pub(super) async fn hook(_table: &Table, _phase: CheckpointPhase) {
 /// publication occupies no CPU slot while it waits for the object store.
 pub(super) fn spawn_publication(
     table: Arc<Table>,
-    work: impl Future<Output = Result<RevisionToken, EngineError>> + Send + 'static,
+    work: impl Future<Output = Result<CommitPoint, EngineError>> + Send + 'static,
 ) {
     table
         .service

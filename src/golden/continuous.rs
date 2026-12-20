@@ -7,7 +7,7 @@ use super::model::{self, Kind, Model, Op, Random};
 use super::report::Report;
 use super::{Result, Table, config, create, oracle, queries, stages};
 use crate::api::{
-    CheckpointTracker, CommitResult, EngineError, Progress, QueryableTracker, Visibility,
+    CheckpointTracker, CommitResult, EngineError, IndexTracker, Visibility, Watermarks,
 };
 use crate::database::Database;
 use crate::write::WriteTable;
@@ -29,10 +29,10 @@ async fn writer(t: WriteTable, name: Table, seed: u64, active: Arc<AtomicUsize>)
     active.fetch_sub(1, Ordering::Release);
     journal
 }
-fn watermark(p: Progress, v: Visibility) -> u64 {
+fn watermark(p: Watermarks, v: Visibility) -> u64 {
     match v {
-        Visibility::RealTime => p.ingested().revision,
-        Visibility::Indexed => p.queryable().revision,
+        Visibility::RealTime => p.committed().csn,
+        Visibility::Indexed => p.indexed().csn,
     }
 }
 struct Observation {
@@ -87,7 +87,7 @@ async fn run_table(
         .map_err(|_| {
             format!(
                 "L2 main unresolved; progress={:?}, checkpoint={:?}",
-                t.progress(),
+                t.watermarks(),
                 t.checkpoint_sample()
             )
         })?
@@ -119,15 +119,15 @@ async fn main_phase(
                         continue;
                     }
                     case.req.visibility = v;
-                    let lo = watermark(t.progress()?, v);
+                    let lo = watermark(t.watermarks()?, v);
                     let (output, error) = oracle::actual(t, case.req.clone()).await;
-                    let p = t.progress()?;
-                    let c = p.checkpoint().revision;
+                    let p = t.watermarks()?;
+                    let c = p.checkpointed().csn;
                     let hi = watermark(p, v);
                     let sample = t.maintenance_sample();
                     let cp = t.checkpoint_sample();
                     report.line(&format!("sample table={} checkpoint={c} base_files={} compaction.checks={} phase={:?} failure={:?} last_remote_error={:?} attempts={} builds={} target={:?} waiting_for_workspace={} pause_age={:?} checkpoint_lag={} uncheckpointed_bytes={} queue_time={:?} turns={} compaction_active={} compaction.paused={:?} compaction.failure={:?} q_retained_bytes={}",
-                        name.name(),sample.base_files,sample.compaction.checks,cp.phase,cp.failure,cp.last_remote_error,cp.attempts,cp.builds,cp.target.map(|t|t.revision),cp.waiting_for_workspace,cp.pause_age,sample.checkpoint_lag,sample.uncheckpointed_bytes,sample.queue_time,sample.turns,sample.compaction_active,sample.compaction.paused,sample.compaction.failure,t.golden_retained_bytes()));
+                        name.name(),sample.base_files,sample.compaction.checks,cp.phase,cp.failure,cp.last_remote_error,cp.attempts,cp.builds,cp.target.map(|t|t.csn),cp.waiting_for_workspace,cp.pause_age,sample.checkpoint_lag,sample.uncheckpointed_bytes,sample.queue_time,sample.turns,sample.compaction_active,sample.compaction.paused,sample.compaction.failure,t.golden_retained_bytes()));
                     if let Some(e) = sample.failure {
                         report.item(
                             "operation",
@@ -207,7 +207,7 @@ async fn main_phase(
     );
     let mut journal = left;
     journal.extend(right);
-    journal.sort_by_key(|w| w.result.as_ref().map_or(0, |r| r.original.revision));
+    journal.sort_by_key(|w| w.result.as_ref().map_or(0, |r| r.original.csn));
     let mut previous = 1; // The bootstrap Put is the first commit in this history.
     for Write { op, result } in journal {
         let invalid = op.kind == Kind::Update && op.batch.num_columns() == name.keys().len();
@@ -229,21 +229,21 @@ async fn main_phase(
             continue;
         }
         if let Ok(receipt) = &result {
-            let revision = receipt.original.revision;
+            let csn = receipt.original.csn;
             report.item(
                 "operation",
                 &label,
                 "revision after preceding committed write",
-                &revision.to_string(),
+                &csn.to_string(),
                 &(previous + 1).to_string(),
-                revision == previous + 1,
+                csn == previous + 1,
             );
-            previous = revision;
+            previous = csn;
         }
         let expected = result
             .as_ref()
             .ok()
-            .map(|r| model.apply(name, r.original.revision, &op));
+            .map(|r| model.apply(name, r.original.csn, &op));
         report.item(
             "write",
             &label,
@@ -255,7 +255,7 @@ async fn main_phase(
                 .is_ok_and(|r| Some(r.original.affected_rows) == expected),
         );
     }
-    let final_i = t.progress()?.ingested().revision;
+    let final_i = t.watermarks()?.committed().csn;
     report.item(
         "operation",
         "L2",
@@ -300,13 +300,13 @@ async fn main_phase(
     report.checkpoint("barrier stage=L2-final await_queryable");
     tokio::time::timeout(
         Duration::from_secs(30),
-        t.await_queryable(t.progress()?.ingested()),
+        t.await_indexed(t.watermarks()?.committed()),
     )
     .await
     .map_err(|_| {
         format!(
             "unresolved queryability barrier: {:?} {:?}",
-            t.progress(),
+            t.watermarks(),
             t.checkpoint_sample()
         )
     })??;
@@ -325,7 +325,7 @@ async fn continuation(
         .map_err(|_| {
             format!(
                 "L2 continuation unresolved; progress={:?}, checkpoint={:?}",
-                t.progress(),
+                t.watermarks(),
                 t.checkpoint_sample()
             )
         })?
@@ -347,22 +347,22 @@ async fn finish_phase(
         report,
     )
     .await?;
-    let target = t.progress()?.ingested();
+    let target = t.watermarks()?.committed();
     report.checkpoint("barrier stage=L2-continue await_checkpoint");
     t.request_maintenance()?;
     // Bound observation of the service-owned maintenance request. Preserve
     // its diagnostic state if the checkpoint cannot finish.
-    if tokio::time::timeout(Duration::from_secs(30), t.await_checkpoint(target))
+    if tokio::time::timeout(Duration::from_secs(30), t.await_checkpointed(target))
         .await
         .map_err(|_| {
             format!(
                 "continuation barrier unresolved: {:?} {:?}",
-                t.progress(),
+                t.watermarks(),
                 t.checkpoint_sample()
             )
         })??
-        .revision
-        < t.progress()?.ingested().revision
+        .csn
+        < t.watermarks()?.committed().csn
     {
         return Err("continuation checkpoint did not cover final write".into());
     }

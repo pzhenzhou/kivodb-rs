@@ -48,7 +48,7 @@ pub(crate) async fn cancellation_between_pages(service: &QueryService, snapshot:
 fn tail_groups_bound_work_and_preserve_order() {
     let run = RunId::fresh();
     let mut pages = Vec::new();
-    for (revision, count) in [1, SELECTION_PAGE_ROWS - 1, SELECTION_PAGE_ROWS, 1, 2]
+    for (csn, count) in [1, SELECTION_PAGE_ROWS - 1, SELECTION_PAGE_ROWS, 1, 2]
         .into_iter()
         .enumerate()
     {
@@ -59,7 +59,7 @@ fn tail_groups_bound_work_and_preserve_order() {
         pages.push(TailPage {
             id: MemPageId {
                 run,
-                revision: revision as u64,
+                csn: csn as u64,
                 page: 0,
             },
             live: Arc::new(live),
